@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync, spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { delimiter, dirname, join } from 'path';
+import { delimiter, dirname, join, win32 } from 'path';
 import { fileURLToPath } from 'url';
 import { checkPersistentModes } from '../index.js';
 import type { StopContext } from '../../todo-continuation/index.js';
+import { getHardMaxIterations } from '../../../lib/security-config.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const ADVISOR_SCRIPT = join(REPO_ROOT, 'scripts', 'run-provider-advisor.js');
@@ -87,6 +88,13 @@ describe('Stop gate regressions', () => {
     });
   }
 
+  /** The attempt count of the pending Ralph verification of the session, or undefined once it is cleared. */
+  function verificationAttempts(sessionId: string): number | undefined {
+    const statePath = join(sessionDir(sessionId), 'ralph-verification-state.json');
+    if (!existsSync(statePath)) return undefined;
+    return (JSON.parse(readFileSync(statePath, 'utf8')) as { verification_attempts?: number }).verification_attempts;
+  }
+
   function writeTranscript(sessionId: string, entries: unknown[]): string {
     const transcriptPath = join(testDir, `${sessionId}.jsonl`);
     writeFileSync(transcriptPath, `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`);
@@ -98,14 +106,14 @@ describe('Stop gate regressions', () => {
   }
 
   /** One reviewer call as the transcript records it: a tool_use and the tool_result that answers it. */
-  function reviewerTurn(toolName: string, toolInput: Record<string, unknown>, resultText: string): unknown[] {
+  function reviewerTurn(toolName: string, toolInput: Record<string, unknown>, resultText: string, toolUseId = 'toolu-review'): unknown[] {
     const now = new Date().toISOString();
     return [
       {
         timestamp: now,
         message: {
           role: 'assistant',
-          content: [{ type: 'tool_use', id: 'toolu-review', name: toolName, input: toolInput }],
+          content: [{ type: 'tool_use', id: toolUseId, name: toolName, input: toolInput }],
         },
       },
       {
@@ -114,7 +122,7 @@ describe('Stop gate regressions', () => {
           role: 'user',
           content: [{
             type: 'tool_result',
-            tool_use_id: 'toolu-review',
+            tool_use_id: toolUseId,
             content: [{ type: 'text', text: resultText }],
           }],
         },
@@ -168,11 +176,11 @@ describe('Stop gate regressions', () => {
   function codexRunTurn(
     command: string,
     reply: string,
-    options: { prompt?: string; fileName?: string; mtimeAgoMs?: number; root?: string } = {},
+    options: { prompt?: string; fileName?: string; mtimeAgoMs?: number; root?: string; toolUseId?: string } = {},
   ): unknown[] {
     const artifactPath = join(options.root ?? testDir, '.omc', 'artifacts', 'ask', `${options.fileName ?? 'codex-verify-the-task'}.md`);
     const replyPath = artifactPath.replace(/\.md$/, '.reply.json');
-    const turn = reviewerTurn('Bash', { command }, `${artifactPath}\n`);
+    const turn = reviewerTurn('Bash', { command }, `${artifactPath}\n`, options.toolUseId);
     mkdirSync(dirname(artifactPath), { recursive: true });
     writeFileSync(artifactPath, askArtifact(options.prompt ?? 'verify the task', reply));
     writeFileSync(replyPath, JSON.stringify({ exitCode: 0, stdout: reply }));
@@ -483,6 +491,37 @@ describe('Stop gate regressions', () => {
       expect(result.message).not.toContain('CODEX CRITIC REJECTED');
     });
 
+    it.each([
+      ['inline label', `VERDICT: [REJECT / ITERATE / APPROVE]\nVERDICT: APPROVE\n${codexApproval}`],
+      ['bare label', `VERDICT:\n[REJECT | ITERATE | APPROVE]\nVERDICT: APPROVE\n${codexApproval}`],
+    ])('does not count a VERDICT template quoted in a reply (%s) as a rejection', async (form, reply) => {
+      expect(await blocksWith(`codex-template-${form.replace(/\W/g, '')}`, codexRunTurn(runCommand, reply))).toBe(false);
+    });
+
+    it('counts a rejection once across repeated stops', async () => {
+      const sessionId = 'codex-rejection-once';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, codexRunTurn(runCommand, 'VERDICT: REJECT\nMissing tests.', { toolUseId: 'toolu-rejection-1' }));
+      for (let stop = 0; stop < 4; stop += 1) {
+        await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      }
+      expect(verificationAttempts(sessionId)).toBe(1);
+    });
+
+    it('counts a rejection from a later run as its own attempt', async () => {
+      const sessionId = 'codex-rejection-later';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const first = codexRunTurn(runCommand, 'VERDICT: REJECT\nFirst gap.', { toolUseId: 'toolu-rejection-1', fileName: 'codex-first-run' });
+      const second = codexRunTurn(runCommand, 'VERDICT: REJECT\nSecond gap.', { toolUseId: 'toolu-rejection-2', fileName: 'codex-second-run' });
+      const transcriptPath = writeTranscript(sessionId, first);
+      await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      writeTranscript(sessionId, [...first, ...second]);
+      await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      expect(verificationAttempts(sessionId)).toBe(2);
+    });
+
     describe('codex run started in the background', () => {
       /**
        * A Codex critic run started with run_in_background, as Claude Code records it. The start is the Bash call and the line it
@@ -500,6 +539,7 @@ describe('Stop gate regressions', () => {
           outputPath?: string;
           launchText?: string;
           spawnedAt?: string;
+          toolUseResult?: Record<string, unknown>;
         } = {},
       ): { start: unknown[]; finish: unknown[] } {
         const taskId = options.taskId ?? 'bgcodex1';
@@ -517,7 +557,7 @@ describe('Stop gate regressions', () => {
         return {
           start: [
             { timestamp: spawned, message: { role: 'assistant', content: [{ type: 'tool_use', id: toolUseId, name: 'Bash', input: { command, run_in_background: true } }] } },
-            { timestamp: spawned, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text: launchText }] }] } },
+            { timestamp: spawned, toolUseResult: options.toolUseResult, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text: launchText }] }] } },
           ],
           finish: [{
             type: 'attachment',
@@ -553,6 +593,44 @@ describe('Stop gate regressions', () => {
           launchText: `Command did not complete within its 120s timeout and was moved to the background (ID: bgcodex1). Output is being written to: ${outputPath}. You will be notified when it completes. It is running now: do not start a second copy while it runs.`,
         });
         expect(await blocksWith('codex-background-timeout', [...run.start, ...run.finish])).toBe(false);
+      });
+
+      it('takes the run id from the tool result of a background launch before the launch sentence', async () => {
+        const outputPath = join(testDir, 'task-output', 'bgcodex1.output');
+        const run = backgroundRun(runCommand, codexApproval, {
+          outputPath,
+          toolUseResult: { backgroundTaskId: 'bgcodex1', backgroundOutputPath: outputPath },
+          launchText: `Command running in background with ID: stale-id. Output is being written to: ${outputPath}. You will be notified when it completes.`,
+        });
+        expect(await blocksWith('codex-background-field-first', [...run.start, ...run.finish])).toBe(false);
+      });
+
+      it('reads a run that the user moved to the background with Ctrl+B', async () => {
+        const outputPath = join(testDir, 'task-output', 'bgcodex1.output');
+        const run = backgroundRun(runCommand, codexApproval, {
+          outputPath,
+          launchText: `Command was manually backgrounded by user with ID: bgcodex1. Output is being written to: ${outputPath}. You will be notified when it completes.`,
+        });
+        expect(await blocksWith('codex-background-manual', [...run.start, ...run.finish])).toBe(false);
+      });
+
+      it('takes the run id from the tool result when the launch sentence names none', async () => {
+        const outputPath = join(testDir, 'task-output', 'bgcodex1.output');
+        const run = backgroundRun(runCommand, codexApproval, {
+          outputPath,
+          toolUseResult: { backgroundTaskId: 'bgcodex1' },
+          launchText: `Command running in background. Output is being written to: ${outputPath}. You will be notified when it completes.`,
+        });
+        expect(await blocksWith('codex-background-field-only', [...run.start, ...run.finish])).toBe(false);
+      });
+
+      it('does not take the period that ends the launch sentence as part of the output path', async () => {
+        const outputPath = join(testDir, 'task-output', 'bgcodex1.output');
+        const run = backgroundRun(runCommand, codexApproval, {
+          outputPath,
+          launchText: `Command running in background with ID: bgcodex1. Output is being written to: ${outputPath}.`,
+        });
+        expect(await blocksWith('codex-background-trailing-period', [...run.start, ...run.finish])).toBe(false);
       });
 
       it('reads a task notification that arrives as a message stamped with the task-notification origin', async () => {
@@ -617,6 +695,45 @@ describe('Stop gate regressions', () => {
         expect(result.shouldBlock).toBe(true);
         expect(result.message).toContain('CODEX CRITIC REJECTED');
       });
+
+      it('does not apply a rejection from an earlier run while a newer background run has not completed', async () => {
+        const result = await resultAfterRequest('codex-rejection-waits-for-run', () => {
+          const rejected = codexRunTurn(runCommand, 'VERDICT: REJECT\nMissing tests.', { toolUseId: 'toolu-rejection-1' });
+          const running = backgroundRun(runCommand, codexApproval, {
+            taskId: 'bgcodex-running',
+            fileName: 'codex-running-run',
+            spawnedAt: new Date(Date.now() + 1000).toISOString(),
+          });
+          return [...rejected, ...running.start];
+        });
+        expect(result.shouldBlock).toBe(true);
+        expect(result.message).toContain('[CODEX RUN STILL RUNNING]');
+        expect(result.message).not.toContain('CODEX CRITIC REJECTED');
+        expect(verificationAttempts('codex-rejection-waits-for-run')).toBe(0);
+      });
+
+      it('ends the loop at the hard iteration limit when a background run never completes', async () => {
+        const sessionId = 'codex-run-never-returns';
+        writeState(sessionId, 'ralph-state.json', {
+          active: true,
+          iteration: getHardMaxIterations() - 1,
+          max_iterations: 10,
+          session_id: sessionId,
+          started_at: nowIso(),
+          prompt: 'Finish the task',
+        });
+        writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        const run = backgroundRun(runCommand, codexApproval, {
+          taskId: 'bgcodex-never',
+          fileName: 'codex-never-run',
+          spawnedAt: new Date(Date.now() + 1000).toISOString(),
+        });
+        const transcriptPath = writeTranscript(sessionId, run.start);
+        const first = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+        expect(first.message).toContain('HARD LIMIT');
+        const next = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+        expect(next.shouldBlock).toBe(false);
+      });
     });
 
     describe('codex run in another worktree of the same repository', () => {
@@ -656,6 +773,20 @@ describe('Stop gate regressions', () => {
           rmSync(other, { recursive: true, force: true });
         }
       });
+    });
+  });
+
+  describe('worktree roots on Windows paths', () => {
+    it('matches a path under a root written with forward slashes, whatever the drive letter case', async () => {
+      const { isPathUnderWorktreeRoot } = await import('../index.js');
+      expect(isPathUnderWorktreeRoot('c:\\side\\.omc\\artifacts\\ask\\codex-run.md', 'C:/side', win32)).toBe(true);
+      expect(isPathUnderWorktreeRoot('C:\\side\\.omc\\artifacts\\ask\\codex-run.md', 'c:/side/', win32)).toBe(true);
+    });
+
+    it('does not match a sibling directory whose name starts with the root name', async () => {
+      const { isPathUnderWorktreeRoot } = await import('../index.js');
+      expect(isPathUnderWorktreeRoot('C:\\side-other\\.omc\\artifacts\\ask\\codex-run.md', 'C:/side', win32)).toBe(false);
+      expect(isPathUnderWorktreeRoot('D:\\side\\.omc\\artifacts\\ask\\codex-run.md', 'C:/side', win32)).toBe(false);
     });
   });
 

@@ -46,6 +46,8 @@ export interface VerificationState {
   critic_mode?: RalphCriticMode;
   /** Unique request id used to correlate approvals to the current verification attempt */
   request_id?: string;
+  /** Keys of the rejections already counted as attempts of this request, so one rejection costs one attempt. */
+  counted_rejections?: string[];
   /** Canonical criteria revision submitted to the reviewer for a story. */
   criteria_revision?: string;
 }
@@ -236,13 +238,15 @@ export function startVerification(
 }
 
 /**
- * Record architect feedback
+ * Record architect feedback. `rejectionKey` names the reviewer run that gave it: a rejection already counted for this request
+ * is not counted again.
  */
 export function recordArchitectFeedback(
   directory: string,
   approved: boolean,
   feedback: string,
-  sessionId?: string
+  sessionId: string | undefined,
+  rejectionKey: string
 ): VerificationState | null {
   const state = readVerificationState(directory, sessionId);
   if (!state) {
@@ -252,6 +256,7 @@ export function recordArchitectFeedback(
   state.verification_attempts += 1;
   state.architect_approved = approved;
   state.architect_feedback = feedback;
+  state.counted_rejections = [...(state.counted_rejections ?? []), rejectionKey];
 
   if (approved) {
     // Clear state on approval
