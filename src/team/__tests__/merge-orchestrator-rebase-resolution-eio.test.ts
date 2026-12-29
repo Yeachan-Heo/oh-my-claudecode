@@ -72,7 +72,7 @@ describe('a finished rebase keeps its base through a failed read', () => {
   }
 
   it.each(
-    ['fan-out', 'worker'].flatMap(starter => (['on', 'off'] as const).flatMap(reflogs => [
+    ['fan-out', 'worker', 'worker onto a foreign branch'].flatMap(starter => (['on', 'off'] as const).flatMap(reflogs => [
       ...[1, 2, 3, 4].map(failAt => [starter, reflogs, 'leader', failAt] as const),
       ...[1, 2, 3, 4, 5].map(failAt => [starter, reflogs, 'ancestry', failAt] as const),
       [starter, reflogs, 'reflog', 1] as const,
@@ -105,6 +105,7 @@ describe('a finished rebase keeps its base through a failed read', () => {
     });
     active = handle;
     const [peer, worker] = fixture.workers;
+    const foreign = starter === 'worker onto a foreign branch';
     if (starter === 'fan-out') {
       await handle.registerWorker(peer.name, base);
       await handle.registerWorker(worker.name, base);
@@ -114,16 +115,23 @@ describe('a finished rebase keeps its base through a failed read', () => {
     } else {
       await handle.registerWorker(worker.name, base);
       await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+      if (foreign) git(repoRoot, 'checkout', '-q', '-b', 'foreign');
       writeFileSync(join(repoRoot, 'shared.txt'), 'leader\n');
       git(repoRoot, 'add', 'shared.txt');
       git(repoRoot, 'commit', '-q', '-m', 'leader work');
-      expect(() => git(worker.worktreePath, 'rebase', fixture.leaderBranch)).toThrow();
+      if (foreign) git(repoRoot, 'checkout', '-q', fixture.leaderBranch);
+      expect(() => git(worker.worktreePath, 'rebase', foreign ? 'foreign' : fixture.leaderBranch)).toThrow();
       await handle.pollOnce();
     }
     expect(git(worker.worktreePath, 'status')).toContain('rebase in progress');
-    writeFileSync(join(worker.worktreePath, 'shared.txt'), 'resolved\n');
-    git(worker.worktreePath, 'add', 'shared.txt');
-    git(worker.worktreePath, 'rebase', '--continue');
+    if (foreign) {
+      git(worker.worktreePath, 'rebase', '--abort');
+      await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    } else {
+      writeFileSync(join(worker.worktreePath, 'shared.txt'), 'resolved\n');
+      git(worker.worktreePath, 'add', 'shared.txt');
+      git(worker.worktreePath, 'rebase', '--continue');
+    }
     const resolved = fixture.getBranchSha(worker.branch);
 
     Object.assign(fault, { kind, ref: `refs/heads/${fixture.leaderBranch}`, failAt, reads: 0 });

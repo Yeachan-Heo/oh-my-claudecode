@@ -103,9 +103,10 @@ function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
  * the only platform where /proc exposes another process's environment block; other
  * platforms return unknown (never a guessed kill on command-line evidence).
  *
- * A hook can clear its environment (`env -i`) but stays in the process group of the operation. An orphan in one of
- * `processGroups` without the marker is therefore unknown, not stopped. A process whose parent runs in the same
- * session is no orphan: a script or shell that also ran the operation started it.
+ * A hook can clear its environment (`env -i`) but stays in the process group of the operation. A process in one of
+ * `processGroups` that started after the operation is therefore unknown without the marker, not stopped. Its parent
+ * does not tell more: a subreaper, also one in the same session, adopts the orphans below it. Only the parents
+ * of the inspecting process, which wait for it, and its own children are known to be no leftover hooks.
  *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
  * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
@@ -134,6 +135,19 @@ export function inspectScaleUpDescendants(
     if (state !== null) return state;
   }
   return { status: 'unknown', reason: 'proc_entries_changing' };
+}
+
+/** The parents of the process, nearest first, without init. Undefined when one of them exits meanwhile. Throws when one cannot be read. */
+function linuxAncestors(pid: number): number[] | undefined {
+  const ancestors: number[] = [];
+  for (let at = pid; ;) {
+    const stat = readLinuxProcStat(at);
+    if (!stat) return undefined;
+    // A PID can be reused while the parents are read, so a circle ends the walk too.
+    if (stat.ppid <= 1 || ancestors.includes(stat.ppid)) return ancestors;
+    ancestors.push(stat.ppid);
+    at = stat.ppid;
+  }
 }
 
 /** One scan; null when a process that may have left a child behind exited during it. Adds the processes it rules out to `unrelated`. */
@@ -233,11 +247,11 @@ function scanScaleUpDescendants(
       unrelated.add(pid);
       continue;
     }
-    // It is read again in a repeated scan, because its parent may have exited by then.
     try {
-      const parent = current.ppid > 1 ? readLinuxProcStat(current.ppid) : undefined;
-      if (parent === null || parent?.exiting) exited = true;
-      else if (parent?.session !== current.session) unknown.push({ pid, reason: `proc_orphan_in_operation_group:${pid}` });
+      const inspectorAncestors = linuxAncestors(process.pid);
+      if (!inspectorAncestors) exited = true;
+      else if (current.ppid === process.pid || inspectorAncestors.includes(pid)) unrelated.add(pid);
+      else unknown.push({ pid, reason: `proc_unmarked_in_operation_group:${pid}` });
     } catch {
       unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });
     }

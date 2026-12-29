@@ -1783,15 +1783,18 @@ export async function startMergeOrchestrator(
     } catch {
       // Leave the base unknown when its ancestry cannot be verified, and keep the evidence for the next poll,
       // drain or owner. A rebase that was adopted, not started here, has none saved yet, and without a reflog
-      // only the target seen while the rebase ran can prove the outcome.
+      // only the target seen while the rebase ran can prove the outcome. That target may not be in the leader.
       const saved = entry.retiredBase;
       const baseSha = rebase.baseSha ?? saved?.baseSha;
-      if (baseSha && rebase.onto && (!saved || saved.originalSha === rebase.originalSha)) {
-        entry.baseSha = undefined;
-        entry.retiredBase = {
+      const kept: RetiredBaseEvidence | undefined = baseSha && rebase.onto
+        ? {
           baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto, kind: 'rebase', observed: true,
           target: rebase.onto,
-        };
+        }
+        : saved ?? rebase.evidence;
+      if (kept && (!saved || saved.originalSha === rebase.originalSha)) {
+        entry.baseSha = undefined;
+        entry.retiredBase = kept;
       }
     }
   }

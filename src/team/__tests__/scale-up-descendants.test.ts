@@ -272,7 +272,7 @@ describe('scale-up descendant inspection', () => {
   );
 
   it.skipIf(process.platform !== 'linux')(
-    'blocks a graceful shutdown while an orphan without the marker runs in the group of a dead operation',
+    'blocks a graceful shutdown while a process without the marker runs in the group of a dead operation',
     async () => {
       const start = testStartIdentity();
       // The operation is the leader of its group. Its child clears the environment and outlives it.
@@ -293,15 +293,15 @@ describe('scale-up descendant inspection', () => {
           { epoch: 1, nonce: 'owner', pid: 2_147_483_647, process_started_at: start },
           force,
         );
-        // While its parent runs in the same session, the child belongs to that parent.
+        // A parent in the same session can be a subreaper that adopted the child.
         expect(inspectScaleUpDescendants(marker, start, undefined, 'scale_up', [group]))
-          .not.toMatchObject({ pids: expect.arrayContaining([orphan]) });
+          .toMatchObject({ status: 'unknown', pids: expect.arrayContaining([orphan]) });
 
         operation.kill('SIGKILL');
         await new Promise(resolve => operation.once('exit', resolve));
         const blocked = decide([group]);
         expect(blocked.block.active_scale_up).toBe(true);
-        expect(blocked.detail?.active_scale_up).toContain(`proc_orphan_in_operation_group:${orphan}`);
+        expect(blocked.detail?.active_scale_up).toContain(`proc_unmarked_in_operation_group:${orphan}`);
         expect(decide([group], true).release.active_scale_up).toBe(true);
 
         process.kill(orphan, 'SIGKILL');
@@ -313,6 +313,23 @@ describe('scale-up descendant inspection', () => {
           // already gone
         }
       }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'does not hold the inspecting process, its parents or its children against an operation in the same group',
+    async () => {
+      const stat = (pid: number) => readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1)!.split(' ');
+      const child = spawn('sleep', ['60'], { stdio: 'ignore' });
+      children.push(child);
+      await new Promise(resolve => child.once('spawn', resolve));
+      expect(stat(child.pid!)[2]).toBe(stat(process.pid)[2]);
+      // Without a start time nothing counts as older than the operation.
+      const groups = [Number(stat(process.pid)[2]), Number(stat(process.ppid)[2])];
+      const state = inspectScaleUpDescendants(`scale-up-own-${process.pid}`, undefined, undefined, 'scale_up', groups);
+      const reported = state.status === 'stopped' ? [] : state.pids ?? [];
+      expect(reported).not.toContain(child.pid);
+      expect(reported).not.toContain(process.ppid);
     },
   );
 

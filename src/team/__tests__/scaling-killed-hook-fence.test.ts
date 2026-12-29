@@ -210,7 +210,7 @@ describe('killed scale-up fence even with a surviving hook', () => {
         await vi.waitFor(() => expect(inspect().status).toBe(environment === 'clears' ? 'unknown' : 'alive'), { timeout: 5_000 });
 
         const { shutdownTeamV2 } = await import('../runtime-v2.js');
-        const reason = environment === 'clears' ? 'unverified:proc_orphan_in_operation_group' : 'alive';
+        const reason = environment === 'clears' ? 'unverified:proc_unmarked_in_operation_group' : 'alive';
         await expect(shutdownTeamV2(teamName, repoDir, {
           force: environment === 'keeps',
           timeoutMs: 0,
