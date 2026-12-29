@@ -229,9 +229,8 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_NOTIFY', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'On when notifications.enabled is true in the config file; OMC_NOTIFY=0 turns it off.' },
       reader: 'NOTIFY',
-      onDefersToReader: true,
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'Session notices go to the enabled chat platforms; in tmux, idle and end notices carry terminal lines unless verbosity is minimal.' },
+        { kind: 'sends-data', when: 'on', text: 'The switch only allows sending: the config file (notifications.enabled, or the profile in use) decides what goes out and where. Session notices go to the enabled chat platforms; in tmux, idle and end notices carry terminal lines unless verbosity is minimal.' },
         { kind: 'sends-data', when: 'off', text: 'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY. An enabled stopHookCallbacks chat entry still sends a message at session end, whatever this switch says.' },
       ],
       surface: 'session',

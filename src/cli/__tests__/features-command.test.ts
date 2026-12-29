@@ -1226,6 +1226,36 @@ describe('omc features', () => {
     });
   });
 
+  describe('notify when the config file holds its keys', () => {
+    it('list --json shows notify on when OMC_NOTIFY=1 in settings.json, whatever the file says', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_NOTIFY: '1' } }));
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
+      expect(await stateNow('notify')).toBe('on');
+    });
+
+    it('list --json shows notify as not set when OMC_NOTIFY is unset and the file holds the keys, the state depends', async () => {
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
+      expect(await stateNow('notify')).toBe('not set');
+    });
+
+    it('enable notify with the file on writes OMC_NOTIFY=1 and does not say the state is not set', async () => {
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
+      await run('enable', 'notify');
+      expect(exitCodeNow()).toBe(0);
+      const changes = vi.mocked(applyChangesWith).mock.calls.flatMap((call) => call[1] as Array<{ target: { feature?: string }; to: string }>);
+      expect(changes).toContainEqual(expect.objectContaining({ target: { feature: 'notify' }, to: 'on' }));
+      expect(output()).not.toContain('not set');
+    });
+
+    it('doctor without an id checks notify when OMC_NOTIFY=1, even though the file holds the keys', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_NOTIFY: '1' } }));
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
+      vi.mocked(diagnoseFeature).mockClear();
+      await run('doctor');
+      expect(vi.mocked(diagnoseFeature).mock.calls.map((call) => call[0])).toContain('notify');
+    });
+  });
+
   describe('the screen or the list', () => {
     it('opens the screen on a terminal that can show it, and prints no list', async () => {
       vi.mocked(canShowScreen).mockReturnValue(true);

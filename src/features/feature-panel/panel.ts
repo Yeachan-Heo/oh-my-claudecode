@@ -344,7 +344,6 @@ interface Resolved {
   howTo?: string;
   revision: string;
   secondSource?: SecondSource;
-  undecided?: true;
 }
 
 /** The state an on/off switch has for a value: `custom` for a value the registry does not know. */
@@ -424,12 +423,10 @@ function withSecondSource(own: Resolved, reader: ReaderName | undefined, name: s
  * The state of a variable that no layer sets: the answer of its reader when it has one, else `whenUnset`. A `null` answer means
  * `whenUnset`.
  */
-function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source' | 'note' | 'undecided'> {
+function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source' | 'note'> {
   const answer = readerAnswer(reader, name, ctx);
   if (answer === undefined || answer === null) return { state: whenUnset.state, source: 'default' };
-  if (answer.undecided === true) return { state: 'depends', source: answer.source, note: answer.note, undecided: true };
-  const alsoOn = answer.on && isAlsoOnReader(reader) ? ALSO_ON[reader] : undefined;
-  const note = [alsoOn, answer.note].filter((text): text is string => text !== undefined).join(' ') || undefined;
+  const note = answer.on && isAlsoOnReader(reader) ? ALSO_ON[reader] : undefined;
   return { state: answer.on ? 'on' : 'off', source: answer.source, note };
 }
 
@@ -462,13 +459,8 @@ function withSecondSourceOf(resolved: Resolved, name: string, item: string | und
   return second === undefined ? resolved : { ...resolved, secondSource: second };
 }
 
-const DEFERRED_OFF_NOTE = 'The variable is on, but the config file says off; the config file decides.';
-
-/**
- * The state of an env switch. With `defers` (onDefersToReader), an on value counts as off when the reader says off: the reader's file
- * decides, as the feature's own code reads it. A reader that says on or gives no answer leaves the variable's state as it is.
- */
-function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx, defers: boolean): Resolved {
+/** The state of an env switch: its variable's value, with the second source of its reader. */
+function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
   const revision = revisionOf(ctx.layers.user(name));
   const found = ctx.layers.lookup(name);
   if (found === undefined) {
@@ -478,18 +470,7 @@ function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: Reade
   const userValue = ctx.layers.user(name);
   const note = found.source === 'shell' && userValue !== undefined && userValue !== found.value ? SHELL_NOTE : undefined;
   const own: Resolved = { state: classified.state, mode: classified.mode, source: found.source, note, canToggle: true, revision };
-  const deferred = defers && classified.state === 'on' ? readerAnswer(reader, name, ctx) : undefined;
-  if (deferred?.undecided === true) {
-    // The variable says on, but the file decides and cannot say so: depends, and the note names what to check.
-    const text = [note, deferred.note].filter((part): part is string => part !== undefined).join(' ') || undefined;
-    return { ...own, state: 'depends', source: deferred.source, note: text, undecided: true };
-  }
-  if (deferred !== undefined && deferred !== null && !deferred.on) {
-    const text = note === undefined ? DEFERRED_OFF_NOTE : `${note} ${DEFERRED_OFF_NOTE}`;
-    return withSecondSourceOf({ ...own, state: 'off', source: deferred.source, note: text }, name, undefined, reader, ctx);
-  }
-  const withReaderNote = deferred?.note === undefined ? own : { ...own, note: own.note === undefined ? deferred.note : `${own.note} ${deferred.note}` };
-  return withSecondSourceOf(withSecondSource(withReaderNote, reader, name, ctx), name, undefined, reader, ctx);
+  return withSecondSourceOf(withSecondSource(own, reader, name, ctx), name, undefined, reader, ctx);
 }
 
 function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
@@ -694,10 +675,10 @@ function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
   return { state: whenUnset.state, source: 'default', canToggle: false, howTo: sw.howTo, revision };
 }
 
-function resolveSwitch(sw: Switch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx, defers = false): Resolved {
+function resolveSwitch(sw: Switch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
   switch (sw.kind) {
     case 'env':
-      return resolveEnv(sw.env, sw, whenUnset, reader, ctx, defers);
+      return resolveEnv(sw.env, sw, whenUnset, reader, ctx);
     case 'list':
       return resolveList(sw, whenUnset, reader, ctx);
     case 'config':
@@ -888,7 +869,7 @@ function buildPanel(deps: PanelDeps): Built {
         featureCtx,
         withProjectNote(
           feature.surface,
-          withProjectProblemNote(featureCtx.layers, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx, feature.onDefersToReader === true)),
+          withProjectProblemNote(featureCtx.layers, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
         ),
       ),
     };

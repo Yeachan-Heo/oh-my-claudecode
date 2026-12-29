@@ -53,40 +53,6 @@ function readRawConfig(): Record<string, unknown> | null {
 }
 
 /**
- * The notification keys of the config file: `notifications`, `notificationProfiles` and a non-empty `stopHookCallbacks`. When the file
- * has one of them, it decides whether notices go out, so the panel reads neither on nor off from their values. `profiles` names the
- * objects of `notificationProfiles`, in the file's order. Undefined when the file has none of the keys.
- * A file that is not JSON still counts when its text names a key: the sender cannot read it, and the panel cannot tell from it either.
- */
-export function notificationsFileKeys(): { profiles: string[] } | undefined {
-  const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
-  const file = configFilePath();
-  if (!existsSync(file)) return undefined;
-  let text: string;
-  try {
-    text = readFileSync(file, "utf-8");
-  } catch {
-    return undefined;
-  }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    return /"(notifications|notificationProfiles|stopHookCallbacks)"\s*:/.test(text) ? { profiles: [] } : undefined;
-  }
-  if (!isObject(raw)) return undefined;
-  // A null value is the same as no key, as in getNotificationConfig.
-  const hasSection = raw.notifications !== undefined && raw.notifications !== null;
-  const profilesRaw = raw.notificationProfiles;
-  const hasProfiles = profilesRaw !== undefined && profilesRaw !== null;
-  const legacy = raw.stopHookCallbacks;
-  const hasLegacy = isObject(legacy) && Object.keys(legacy).length > 0;
-  if (!hasSection && !hasProfiles && !hasLegacy) return undefined;
-  const profiles = isObject(profilesRaw) ? Object.entries(profilesRaw).filter(([, profile]) => isObject(profile)).map(([name]) => name) : [];
-  return { profiles };
-}
-
-/**
  * Whether the notifications file passes JSON.parse, the way the sender reads it: a file that does not is read as if it had no sections.
  * A missing file passes. A file that cannot be read passes too, since it has no text to fail; its read problem is reported elsewhere.
  */

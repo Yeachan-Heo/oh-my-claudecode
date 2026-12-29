@@ -94,8 +94,8 @@ export interface BundlePlan {
 
 const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
 const SECOND_SOURCE_OFF_NOTE = 'Reset would leave it on through another place, so it is set off.';
-const READER_DEPENDS_OFF_NOTE = 'Nothing in the config file decides it, so it is set off.';
-const UNDECIDED_ON_NOTE = 'After saving, the state stays depends: the config file decides whether notices go out.';
+const READER_DEPENDS_OFF_NOTE = 'OMC_NOTIFY is not set, so the config file may still send notices; this sets it off.';
+const STRICT_RERUN_NOTE = 'Once security is saved off, run this command again to turn this switch off.';
 const CUSTOM_TEXT = 'holds a value the panel does not know';
 const ON_BY_DEFAULT = 'on by default';
 const NOT_REMEMBERED = 'does not remember that you turned it off';
@@ -445,7 +445,6 @@ const CATEGORY = { uses: 1, core: 2, route: 3, part: 4, addon: 5 } as const;
 function memberDraft(model: PanelModel, m: Member, to: 'on' | 'off' | 'reset', order: number, note?: string): Draft {
   const view = viewOf(model, m.feature);
   const listNote = to === 'on' && entryOf(m.feature)?.switch.kind === 'list' && view.state === 'off' ? LIST_NOTE : undefined;
-  const undecidedNote = to === 'on' && view.undecided === true ? UNDECIDED_ON_NOTE : undefined;
   return draftOf({
     target: { feature: m.feature },
     id: m.feature,
@@ -458,7 +457,7 @@ function memberDraft(model: PanelModel, m: Member, to: 'on' | 'off' | 'reset', o
     mode: to === 'on' ? m.mode : undefined,
     gaps: view.gaps,
     onBecause: m.spec?.onBecause,
-    note: [note, listNote, undecidedNote].filter((text): text is string => text !== undefined).join(' ') || undefined,
+    note: [note, listNote].filter((text): text is string => text !== undefined).join(' ') || undefined,
   });
 }
 
@@ -886,9 +885,10 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
       byHand.push({ id: m.feature, title: view.title, howTo: `Undo by hand: ${view.howTo ?? ''}` });
       continue;
     }
-    // A limit that OMC_SECURITY=strict forces is not held once this plan turns strict off too (`also` names security): the same write removes the force.
-    if (view.held !== undefined && !(view.forcedByStrict === true && also.has('security'))) {
-      byHand.push({ id: m.feature, title: view.title, howTo: view.held });
+    if (view.held !== undefined) {
+      // With `also` naming security, the write turns strict off, but only once it is saved: the limit is then set by running the command again.
+      const again = view.forcedByStrict === true && also.has('security') ? ` ${STRICT_RERUN_NOTE}` : '';
+      byHand.push({ id: m.feature, title: view.title, howTo: `${view.held}${again}` });
       continue;
     }
     // Another place keeps it on after a reset, and `off` does not turn it off either: only the place named in the note can.
