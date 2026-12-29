@@ -132,6 +132,7 @@ interface PersistedState {
 }
 
 const OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const HEX_SHA = /^[0-9a-f]+$/;
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
 
@@ -290,6 +291,75 @@ function gitOutput(cwd: string, ...args: string[]): string {
     stdio: 'pipe',
     windowsHide: true,
   }).trim();
+}
+
+// Patch ids compare changes rather than commit ids, so a rebased or cherry-picked
+// copy of an undone commit is recognised. Force the diff format with command-line
+// options so the user's Git configuration cannot change which commits match.
+const PATCH_LOG_OPTIONS = [
+  '--no-merges',
+  '--root',
+  '-p',
+  '--binary',
+  '--full-index',
+  '--no-renames',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-color',
+  '--no-show-signature',
+  '--no-decorate',
+  '--no-notes',
+  '--no-relative',
+  '--diff-algorithm=myers',
+  '--no-indent-heuristic',
+  '--unified=3',
+  '--inter-hunk-context=0',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+  '--format=commit %H',
+];
+const PATCH_BUFFER_SIZE = 64 * 1024 * 1024;
+
+interface PatchSet {
+  byCommit: Map<string, string>;
+  ids: Set<string>;
+}
+
+function computePatchSet(cwd: string, include: string, exclude: string): PatchSet {
+  const diff = execFileSync('git', [
+    'log',
+    ...PATCH_LOG_OPTIONS,
+    include,
+    `^${exclude}`,
+  ], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+    maxBuffer: PATCH_BUFFER_SIZE,
+  });
+  const byCommit = new Map<string, string>();
+  const ids = new Set<string>();
+  if (!diff.trim()) return { byCommit, ids };
+  const patchIds = execFileSync('git', ['patch-id', '--stable'], {
+    cwd,
+    input: diff,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+    maxBuffer: PATCH_BUFFER_SIZE,
+  });
+  for (const line of patchIds.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length !== 2 || !HEX_SHA.test(parts[0]!) || !HEX_SHA.test(parts[1]!)) {
+      throw new Error('patch_id_parse_failed');
+    }
+    byCommit.set(parts[1]!, parts[0]!);
+    ids.add(parts[0]!);
+  }
+  return { byCommit, ids };
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {
@@ -503,10 +573,14 @@ function formatWorkerWithdrawnMessage(input: {
     'New commits on this branch are not being merged while it still contains them.',
     '',
     'To resolve it, either:',
-    `- restore the undone commits on \`${input.leaderBranch}\`, or`,
-    `- move ${input.workerName}'s own newer commits onto the current \`${input.leaderBranch}\` without the undone commits.`,
+    `- restore the undone commits on \`${input.leaderBranch}\` (a cherry-pick or rebased copy with a new id counts), or`,
+    `- move ${input.workerName}'s own newer commits onto the current \`${input.leaderBranch}\` without the undone commits:`,
+    `  \`git rebase --onto ${input.leaderBranch} <last undone commit>\``,
+    `  A plain \`git rebase\` onto \`${input.leaderBranch}\` copies the undone commits to new ids and keeps this worker held.`,
     '',
-    'Merging resumes for this worker once its branch no longer contains the undone work.',
+    `To get the undone change back through ${input.workerName} on purpose, restore it on \`${input.leaderBranch}\`; merging then resumes without dropping it from the worker branch.`,
+    '',
+    'Merging resumes for this worker once the undone work is restored on the leader or its branch no longer contains it.',
   ].join('\n');
 }
 
@@ -711,6 +785,52 @@ export async function startMergeOrchestrator(
     }
   }
 
+  // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
+  const patchSets = new Map<string, PatchSet>();
+  function patchSetNotIn(include: string, exclude: string): PatchSet {
+    const key = `${include}:${exclude}`;
+    const cached = patchSets.get(key);
+    if (cached) return cached;
+    const computed = computePatchSet(config.repoRoot, include, exclude);
+    if (patchSets.size >= 128) {
+      const oldest = patchSets.keys().next().value;
+      if (oldest !== undefined) patchSets.delete(oldest);
+    }
+    patchSets.set(key, computed);
+    return computed;
+  }
+
+  /**
+   * True when the worker carries a change from a recorded tip that is not in the leader.
+   * Commits already shared by id are checked first; patch ids then catch rebased or
+   * cherry-picked copies with new commit ids. A change present on the leader again as a
+   * copied commit counts as restored and does not hold the worker.
+   */
+  function carriesWithdrawnWork(
+    outsideLeader: Array<{ sha: string; sharedBases: string[] }>,
+    workerSha: string,
+    leaderSha: string,
+  ): boolean {
+    let workerPatches: PatchSet | undefined;
+    for (const { sha: mergedSha, sharedBases } of outsideLeader) {
+      const recordedPatches = patchSetNotIn(mergedSha, leaderSha);
+      if (recordedPatches.ids.size > 0) {
+        workerPatches ??= patchSetNotIn(workerSha, leaderSha);
+        let leaderPatches: PatchSet | undefined;
+        for (const patchId of recordedPatches.ids) {
+          if (!workerPatches.ids.has(patchId)) continue;
+          leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
+          if (!leaderPatches.ids.has(patchId)) return true;
+        }
+      }
+      // Merge and empty commits have no patch id; keep the id-based hold for them.
+      for (const base of sharedBases) {
+        if (!recordedPatches.byCommit.has(base)) return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Record a tip that reached the leader. Its private ref is the only durable record; the
    * in-memory set stays an ancestry antichain: an existing tip is dropped when the new tip
@@ -798,6 +918,7 @@ export async function startMergeOrchestrator(
       entry.consecutiveFailures = 0;
       return 'integrated';
     }
+    const outsideLeader: Array<{ sha: string; sharedBases: string[] }> = [];
     for (const mergedSha of Array.from(mergedTips)) {
       let mergedInLeader: boolean;
       try {
@@ -820,12 +941,17 @@ export async function startMergeOrchestrator(
       }
       // Every commit reachable from a recorded tip was merged, so a shared commit outside the
       // leader means the worker still carries withdrawn work even if its branch was rewound.
-      for (const base of bases) {
-        if (!isAncestor(base, leaderSha)) return 'withdrawn';
-      }
+      const sharedBases = bases.filter((base) => !isAncestor(base, leaderSha));
+      outsideLeader.push({ sha: mergedSha, sharedBases });
+    }
+    if (outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) {
+      return 'withdrawn';
     }
     if (isInheritedTip(entry, workerSha)) return 'inherited';
     const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha];
+    // After a held worker is released by a restored (copied) change, its old base can be the
+    // common ancestor rather than the tip remembered while it was held.
+    if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
       if (!baseSha || (i > 0 && baseSha === baseCandidates[0])) continue;
