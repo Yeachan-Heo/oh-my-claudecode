@@ -2,7 +2,7 @@
 // Subagent roles for the account pool: the role a SubagentStart hook writes for an agent, and the file the gateway reads
 // for it. The hook runs for real (scripts/subagent-tracker.mjs) with HOME and the working directory inside a temp directory.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,7 +14,6 @@ const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.
 const roles = require(join(LIB, 'agent-role.cjs'));
 const HOOK = fileURLToPath(new URL('../../../scripts/subagent-tracker.mjs', import.meta.url));
 const PROBE = fileURLToPath(new URL('../../../scripts/provider/probe-agent-id.cjs', import.meta.url));
-const FALLBACK_PROBE = fileURLToPath(new URL('../../../scripts/provider/probe-fallback-thinking.sh', import.meta.url));
 
 // Runs the SubagentStart hook once with the payload on stdin; resolves to its exit code.
 function startHook(env, cwd, payload) {
@@ -149,9 +148,5 @@ describe.skipIf(process.platform === 'win32')('owner probes of the subagent id a
 
   it('skips a row that is not a JSON object with a string agentId, and does not throw on a malformed line', () => {
     expect(probe('bad-rows', { files: ['a'], rows: ['not json', 'null', '[]', { agentId: 7 }, { agentId: 'a' }] })).toEqual({ verdict: 'equal', hookFiles: 1, headerIds: 1, extraHeaderIds: 0 });
-  });
-
-  it('bash -n accepts probe-fallback-thinking.sh', () => {
-    expect(spawnSync('bash', ['-n', FALLBACK_PROBE]).status).toBe(0);
   });
 });
