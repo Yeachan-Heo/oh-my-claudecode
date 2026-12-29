@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -118,5 +118,60 @@ describe('owner process tree path detection', () => {
       restorePowerShell();
       if (original) Object.defineProperty(process, 'platform', original);
     }
+  });
+
+  describe.skipIf(process.platform === 'win32')('children of a Windows owner that exited', () => {
+    const owner = 2_147_483_647;
+    const ownerRow = `${owner}|1|1000|node.exe|node owner`;
+    const child = `2147483640|${owner}|2000|git.exe|git merge`;
+    const table = (...rows: string[]): string => `${['1|0|1|System|', ...rows].join('\n')}\n`;
+
+    async function onWindows<T>(rows: string, termination: string, run: () => T | Promise<T>): Promise<T> {
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell(rows, termination);
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        return await run();
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    }
+    const terminate = () => terminateServiceOwnerProcessGroup(owner, 'win32:1000', 'win32:1000', 10_000);
+    /** Helper commands that count their calls and leave these rows for the next look at the processes. */
+    const leaving = (calls: string, rows: string): string => `echo call >> '${calls}'; printf '%s' '${rows}' > "$(dirname "$0")/table.txt"`;
+
+    it.each([
+      ['whose PID is free', table(child)],
+      ['whose PID a later process has', table(`${owner}|1|3000|other.exe|other`, child)],
+    ])('does not stop a child it cannot tie to an owner %s', async (_name, rows) => {
+      const calls = join(tempDir('omc-owner-orphan-'), 'calls');
+      const [state, result] = await onWindows(rows, leaving(calls, table()), async () => [
+        inspectServiceOwnerGroup(owner, 'win32:1000', 'win32:1000'), await terminate(),
+      ] as const);
+      expect(state).toEqual({ status: 'unknown', pids: [2_147_483_640] });
+      expect(result).toBe('unknown');
+      expect(existsSync(calls)).toBe(false);
+    });
+
+    it('stops a child it saw under the live owner', async () => {
+      const calls = join(tempDir('omc-owner-orphan-'), 'calls');
+      const helper = `if [ -e '${calls}' ]; then ${leaving(calls, table())}; else ${leaving(calls, table(child))}; exit 2; fi`;
+      expect(await onWindows(table(ownerRow, child), helper, terminate)).toBe('terminated');
+      expect(readFileSync(calls, 'utf8')).toBe('call\ncall\n');
+    });
+
+    it('does not stop another process that got the PID of a child it saw', async () => {
+      const calls = join(tempDir('omc-owner-orphan-'), 'calls');
+      const helper = `${leaving(calls, table(child.replace('|2000|', '|2500|')))}; exit 2`;
+      expect(await onWindows(table(ownerRow, child), helper, terminate)).toBe('unknown');
+      expect(readFileSync(calls, 'utf8')).toBe('call\n');
+    });
+
+    it('ignores the shutdown process when its parent had the PID of the owner', async () => {
+      const rows = table(`${process.pid}|${owner}|2000|node.exe|node shutdown`);
+      expect(await onWindows(rows, 'exit 6', () => inspectServiceOwnerGroup(owner, 'win32:1000', 'win32:1000')))
+        .toEqual({ status: 'stopped' });
+    });
   });
 });

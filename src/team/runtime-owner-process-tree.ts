@@ -169,6 +169,11 @@ function windowsOwnerStartTicks(
  * children created by the new incarnation. An unreadable child under an owned
  * process makes the tree unknown so cleanup fails closed.
  *
+ * Once the owner is dead, a parent link alone proves nothing: another process
+ * may have had its PID in the meantime and left the child. Such a child counts
+ * as the owner's only if it is in `verified`, the processes (`pid:startTicks`)
+ * found under the live owner before. Any other makes the tree unknown.
+ *
  * A hook grandchild can outlive its direct parent, breaking the parent chain.
  * Once the owner is dead, we also inspect the same table for processes started
  * at or after the owner whose parent is missing or was replaced by a newer
@@ -184,6 +189,7 @@ function readWindowsOwnerTree(
   pid: number,
   rootStartTicks: string,
   teamPaths: readonly string[] = [],
+  verified: ReadonlySet<string> = new Set(),
 ): WindowsOwnerTree {
   if (!Number.isInteger(pid) || pid <= 1 || !/^[1-9]\d*$/.test(rootStartTicks)) return { status: 'unknown' };
   const table = readWindowsProcessTableSync();
@@ -218,8 +224,9 @@ function readWindowsOwnerTree(
   const queue: Array<{ pid: number; startTicks: bigint; depth: number }> = [];
   let ambiguous = false;
   const ambiguousPids = new Set<number>();
+  const selfAndAncestors = rootAlive ? new Set<number>() : windowsSelfAndAncestorPids(table);
   for (const child of byParent.get(pid) ?? []) {
-    if (child.pid === pid) continue;
+    if (child.pid === pid || selfAndAncestors.has(child.pid)) continue;
     if (child.startTicks === null || !/^[1-9]\d*$/.test(child.startTicks)) {
       ambiguous = true;
       ambiguousPids.add(child.pid);
@@ -228,6 +235,11 @@ function readWindowsOwnerTree(
     const ticks = BigInt(child.startTicks);
     if (ticks < rootTicks) continue;
     if (excludeChildAtOrAfter !== undefined && ticks >= excludeChildAtOrAfter) continue;
+    if (!rootAlive && !verified.has(`${child.pid}:${child.startTicks}`)) {
+      ambiguous = true;
+      ambiguousPids.add(child.pid);
+      continue;
+    }
     if (seen.has(child.pid)) continue;
     seen.add(child.pid);
     members.push({ pid: child.pid, startTicks: child.startTicks, depth: 0 });
@@ -252,7 +264,6 @@ function readWindowsOwnerTree(
   }
   const orphanPids = new Set<number>();
   if (!rootAlive && teamPaths.length > 0) {
-    const selfAndAncestors = windowsSelfAndAncestorPids(table);
     for (const [candidatePid, entry] of table) {
       if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)
         || selfAndAncestors.has(candidatePid)) continue;
@@ -698,10 +709,12 @@ export async function terminateServiceOwnerProcessGroup(
     if (initial.status === 'unknown') return 'unknown';
     const deadline = Date.now() + deadlineMs;
     let result: ServiceOwnerGroupTermination = 'already-dead';
+    const verified = new Set(initial.members.map(member => `${member.pid}:${member.startTicks}`));
     while (true) {
-      const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths);
+      const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths, verified);
       if (tree.status === 'unknown') return 'unknown';
       if (tree.status === 'stopped') return result;
+      for (const member of tree.members) verified.add(`${member.pid}:${member.startTicks}`);
       const remaining = deadline - Date.now();
       if (remaining <= 0) return 'deadline-exceeded';
       const targets = (tree.leaderAlive
