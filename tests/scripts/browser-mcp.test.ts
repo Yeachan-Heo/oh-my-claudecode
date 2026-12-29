@@ -604,11 +604,16 @@ describe('firefox profile', () => {
 
   it.each([
     [{ mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' }, /"firefox" is not allowed with mode "attach"/],
-    [{ executablePath: '/tmp/bin/firefox' }, /executablePath is not allowed with browser "firefox"/],
+    [{ driver: 'playwright', executablePath: '/tmp/bin/firefox' }, /executablePath is not allowed with browser "firefox"/],
     [{ dialogPolicy: 'auto_dismiss' }, /dialogPolicy "auto_dismiss" is not allowed with browser "firefox"/],
   ])('refuses %j for a firefox profile, with its message', async (fields, message) => {
     await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'firefox', ...fields } } } })))
       .rejects.toThrow(message);
+  });
+
+  it('accepts executablePath for a firefox profile on the native driver, which runs the installed Firefox', async () => {
+    const profiles = await loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'firefox', executablePath: '/tmp/bin/firefox' } } } }));
+    expect(profiles.get('x')).toMatchObject({ browser: 'firefox', driver: 'native', executablePath: '/tmp/bin/firefox' });
   });
 });
 

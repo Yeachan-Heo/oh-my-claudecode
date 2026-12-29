@@ -10,7 +10,7 @@ The `omc-browser` MCP server gives the agent a browser it can navigate, snapshot
 
 ## Setup
 
-1. Install Chrome or Chromium, Node.js 22 or newer and npm. The launcher looks for Chrome, Brave, Edge, Chromium or Chrome Canary on PATH and in install folders, then, on Linux only, in the Playwright browser cache (`$XDG_CACHE_HOME/ms-playwright` or `~/.cache/ms-playwright`); Opera last. On macOS and Windows a Playwright browser is used only when `PLAYWRIGHT_BROWSERS_PATH` names its folder as an absolute path; a relative value or `0` is an error. Set `CHROME_PATH` to a browser executable to choose one. It refuses a managed profile whose data dir is, lies in or contains a personal browser profile (Chrome, Chromium, Edge, Brave, Opera), also through a symlink. On Windows `enable` and `disable` run `claude.exe` or the npm `claude.cmd` shim from PATH.
+1. Install Chrome or Chromium, Node.js 22 or newer and npm. The launcher finds Chrome, Brave, Edge, Chromium or Opera on its own; `CHROME_PATH` picks one. It refuses a managed profile whose data dir is or holds a personal browser profile. Search order, `PLAYWRIGHT_BROWSERS_PATH` and Windows `claude` shims are in [reference.md](reference.md).
 2. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" doctor` checks the browser, npx, the endpoint and the profile directory. Add `--deep` to list the server's tools.
 3. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" enable` registers the server at user scope. Restart Claude Code to load it. Run `enable` again after a plugin update: the registration holds the script path of the installed version.
 
@@ -18,18 +18,9 @@ The launcher needs Node.js 22 or newer and no npm package: its dialog guard uses
 
 ## Profiles
 
-Profiles live under `browser.profiles`. There are two config files:
+Profiles live under `browser.profiles`, in the user config or in the project file `.claude/omc.jsonc`. A cloned repository controls the project file, so it may only add managed profiles. Both config files and every option are in [reference.md](reference.md).
 
-- The user config `claude-omc/config.jsonc` under the user config directory (`$XDG_CONFIG_HOME`, else `~/.config`; `%APPDATA%` on Windows). Every option is allowed here.
-- The project file `.claude/omc.jsonc`. A cloned repository controls this file, so it may only add managed profiles and set `browser`, `driver`, `headless` and `allowedOrigins`. It cannot declare `mode: "attach"`, a `cdpUrl`, or `dialogPolicy: "auto_accept"`. A profile of the user config with the same name replaces the project one.
-
-The profile `omc` always exists: managed, headless, Chrome, data in `~/.omc/browser/omc`.
-
-- `browser`: `"chrome"` (default) or `"firefox"`, see Firefox below.
-- `driver`: `"native"` (default) or `"playwright"`, see Drivers below.
-- `mode: "managed"` (default, Chrome only): the launcher starts Chrome with its own data directory and a DevTools port from 18800 to 18899. Chrome stops when the last Claude Code session using it ends.
-- `mode: "attach"` with `cdpUrl` (user config only): connect to a browser that is already running. `cdpUrl` may be an `http://host:port` base, a `ws://host:port/devtools/browser/...` WebSocket, or a bare `ws://host:port` root.
-- `headless`, `allowedOrigins`, `storageState`, `dialogPolicy` (`must_respond` by default, `auto_dismiss`, `auto_accept`). `auto_accept` is refused for `mode: "attach"`.
+The profile `omc` always exists: managed, headless, Chrome, data in `~/.omc/browser/omc`. `dialogPolicy` is `must_respond` by default, `auto_dismiss` or `auto_accept`; `auto_accept` is refused for an attached browser and for the project file.
 
 Select a profile with `OMC_BROWSER_PROFILE=<name>` or `--profile <name>`.
 
@@ -37,7 +28,7 @@ All repositories on the machine share a profile's managed Chrome; its state is i
 
 ## Drivers
 
-`driver` picks the MCP server that drives the browser:
+`driver` picks the MCP server that drives it:
 
 - `native` (default): the browser maker's server. Chrome uses `chrome-devtools-mcp`, Firefox uses `@mozilla/firefox-mcp`. It drives an installed browser and needs no Playwright package.
 - `playwright`: Playwright MCP, for Chrome or for Playwright's own Firefox build.
@@ -48,21 +39,11 @@ Google officially supports only Chrome and Chrome for Testing. Edge, Brave, Chro
 
 ## Firefox
 
-Declare `{"browser": "firefox"}` for a profile. With the native driver it runs the Firefox installed on the machine: found on PATH, in `/Applications/Firefox.app`, in Program Files, or at `executablePath`. Logins are kept in `~/.omc/browser/<name>`. A Firefox from Snap (the default on Ubuntu) cannot read `~/.omc`, so `run` and `doctor` refuse it: install Firefox from the Mozilla deb package or from mozilla.org, or set `"driver": "playwright"`.
-
-The first session of a profile runs on that data dir. A session that starts while another one holds it runs on a copy of the data dir, logins included, under `~/.omc/browser/<name>.sessions/<pid>`. The copy is removed when its session ends, so what a later session saves is discarded; the profile keeps what the first session saved. `mode: "attach"` and a `dialogPolicy` other than `must_respond` are refused for Firefox.
-
-With `driver: "playwright"` the Firefox is Playwright's own build, and only `headless`, `allowedOrigins` and `storageState` apply. Install that build once: `npx @playwright/mcp@0.0.88 install-browser firefox`. A Firefox you installed yourself does not work: Playwright relies on patches in its build. Each session starts its own Firefox in memory and saves nothing, so `storageState` (a Playwright storage-state file) is the way to start logged in. `doctor` checks for a `firefox-<number>` folder in the Playwright cache.
+Declare `{"browser": "firefox"}` for a profile. With the native driver it runs the installed Firefox; a Snap Firefox is refused. A session that starts while another holds the profile's data dir runs on a copy under `~/.omc/browser/<name>.sessions/<pid>`, and what it saves is discarded. With `driver: "playwright"` Firefox is Playwright's own build, installed with `npx @playwright/mcp@0.0.88 install-browser firefox`: a Firefox you installed yourself does not work. Details: [reference.md](reference.md).
 
 ## Your own Chrome
 
-To attach to a browser you started yourself, start it with its own data directory, not your everyday profile:
-
-```
-chrome --remote-debugging-port=9222 --user-data-dir=/path/to/separate/dir
-```
-
-Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profile in the user config. Recent Chrome versions refuse remote debugging on the default data directory.
+To attach to a browser you started yourself, start it with its own data directory, not your everyday profile; the start command and the `attach` profile are in [reference.md](reference.md).
 
 The dialog guard watches every tab of an attached browser, not only the tabs this agent drives. Any dialog in your tabs is answered by the guard: under `must_respond` it is rejected after 300 seconds if nobody answers it, and `auto_dismiss` cancels it at once.
 
