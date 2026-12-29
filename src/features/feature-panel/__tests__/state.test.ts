@@ -1107,6 +1107,13 @@ describe('missingNeeds', () => {
     expect(missingNeeds(budget, env({}))).toEqual([expect.stringContaining('Or: Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.')]);
   });
 
+  it('a need with values holds only for the value it names: OMC_OBSERVATIONS=0 does not meet read-gate-history', () => {
+    const history = REGISTRY.features.find((feature) => feature.id === 'read-gate-history')?.needs ?? [];
+    const env = (values: Record<string, string>) => context({ envValue: (name) => values[name] });
+    expect(missingNeeds(history, env({ OMC_OBSERVATIONS: '0' }))).toEqual(['Set OMC_OBSERVATIONS=1.']);
+    expect(missingNeeds(history, env({ OMC_OBSERVATIONS: '1' }))).toEqual([]);
+  });
+
   it('does not check a need whose condition does not hold', () => {
     const needs = [{ kind: 'env' as const, anyOf: ['OMC_NEED_X'], when: { env: 'OMC_NEED_MODE', value: 'on' } }];
     expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_NEED_MODE' ? 'off' : undefined) }))).toEqual([]);

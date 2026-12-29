@@ -243,6 +243,17 @@ describe('the checks on sample data', () => {
     ]);
   });
 
+  it('refuses a readByOmc value whose name looks like a secret', () => {
+    const group: GroupFile = {
+      features: [feature('a')],
+      settings: [{ kind: 'value', name: 'OMC_TEST_API_KEY', feature: 'a', readByOmc: true }],
+      internal: [],
+    };
+    expect(entryProblems(new Map<EntryFile, GroupFile>([['code', group]]), { complete: false, docExists: () => true })).toEqual([
+      'OMC_TEST_API_KEY: a secret cannot be read by the omc commands from settings.json (readByOmc)',
+    ]);
+  });
+
   it('does not count a command item as a place of its adapter', () => {
     const policy = (item: string): SettingEntry => ({
       kind: 'option',

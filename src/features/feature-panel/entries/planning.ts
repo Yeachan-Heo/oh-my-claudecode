@@ -532,7 +532,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [
-        { kind: 'env', anyOf: ['OMC_OBSERVATIONS'] },
+        { kind: 'env', anyOf: ['OMC_OBSERVATIONS'], values: { OMC_OBSERVATIONS: '1' } },
       ],
       docs: 'docs/HOOKS.md#observation-timeline-in-the-read-gate-read-gate-historymjs',
     },

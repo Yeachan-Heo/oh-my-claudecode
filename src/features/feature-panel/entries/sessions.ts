@@ -216,7 +216,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'session',
     needs: [
-      { kind: 'env', anyOf: ['OMC_OBSERVATIONS'] },
+      { kind: 'env', anyOf: ['OMC_OBSERVATIONS'], values: { OMC_OBSERVATIONS: '1' } },
       { kind: 'env', anyOf: ['OMC_OBS_REMOTE_URL'] },
       { kind: 'env', anyOf: ['OMC_OBS_REMOTE_SECRET_ENV'] },
     ],

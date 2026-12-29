@@ -188,6 +188,11 @@ export type SettingEntry =
       /** A variable name, `<file>:<path>`, or `policy:<name>`. */
       name: string;
       feature: string;
+      /**
+       * `readByOmc`: the omc commands also read this variable from settings.json, so any text that is not blank there is loaded
+       * (see loadableVariables). Not for a secret: entryProblems refuses it.
+       */
+      readByOmc?: true;
     };
 
 /** What one group file holds. The registry joins the group files into one list. */

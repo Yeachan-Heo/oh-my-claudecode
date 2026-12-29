@@ -387,7 +387,7 @@ const features: FeatureEntry[] = [
         text: 'Each worker is asked to push its branch omc-team/<team>/<worker> to origin and open a pull request with gh.',
       },
     ],
-    surface: 'session',
+    surface: 'both',
     needs: [
       { kind: 'program', anyOf: ['git'] },
       { kind: 'program', anyOf: ['gh'] },
@@ -419,7 +419,7 @@ const features: FeatureEntry[] = [
     summary: 'Plugin only: under omc team, guards shell and edits of Claude read-only workers; Codex workers can edit.',
     switch: {
       kind: 'manual',
-      howTo: 'Set OMC_TEAM_WORKER_PERMISSIONS to guarded or probe in your shell before omc team starts. The launcher then sets OMC_TEAM_READ_GUARD=1 for Claude read-only workers.',
+      howTo: 'Set OMC_TEAM_WORKER_PERMISSIONS to guarded or probe in your shell or in settings.json before omc team starts. The launcher then sets OMC_TEAM_READ_GUARD=1 for Claude read-only workers.',
     },
     whenUnset: { state: 'off' },
     effects: [
@@ -429,7 +429,7 @@ const features: FeatureEntry[] = [
         text: 'Shell and edit calls of a Claude read-only worker outside its profile are refused. Codex and other CLIs are not covered.',
       },
     ],
-    surface: 'session',
+    surface: 'both',
     needs: [],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
@@ -767,7 +767,7 @@ const features: FeatureEntry[] = [
     summary: 'Tune how team workers start, stop and recover. Each option below says what you get from it.',
     switch: {
       kind: 'manual',
-      howTo: 'Set the OMC_TEAM_* variable in your shell before you start a team. The option below says what it changes.',
+      howTo: 'Set the OMC_TEAM_* variable in your shell before you start a team; the timeouts and the task lease also count in settings.json. The option below says what it changes.',
     },
     whenUnset: { state: 'depends', note: 'The built-in runtime settings apply until a variable is set.' },
     effects: [],
@@ -893,9 +893,9 @@ const features: FeatureEntry[] = [
 ];
 
 const settings: SettingEntry[] = [
-  { kind: 'value', name: 'OMC_HOST_LOAD_THRESHOLD', feature: 'host-load-gate' },
-  { kind: 'value', name: 'OMC_FREE_MEMORY_THRESHOLD', feature: 'host-load-gate' },
-  { kind: 'value', name: 'OMC_MAX_SIBLING_SESSIONS', feature: 'host-load-gate' },
+  { kind: 'value', name: 'OMC_HOST_LOAD_THRESHOLD', feature: 'host-load-gate', readByOmc: true },
+  { kind: 'value', name: 'OMC_FREE_MEMORY_THRESHOLD', feature: 'host-load-gate', readByOmc: true },
+  { kind: 'value', name: 'OMC_MAX_SIBLING_SESSIONS', feature: 'host-load-gate', readByOmc: true },
   {
     kind: 'option',
     name: 'OMC_HOST_LOAD_GATE_DISABLED',
@@ -1328,6 +1328,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_CONTAINER_IMAGE',
     feature: 'team-container',
+    readByOmc: true,
   },
   {
     kind: 'option',
@@ -1427,6 +1428,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'option',
@@ -1442,6 +1444,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_READY_TIMEOUT_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'option',
@@ -1463,21 +1466,25 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_SHELL_READY_TIMEOUT_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'value',
     name: 'OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'value',
     name: 'OMC_TEAM_START_ACK_TIMEOUT_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'value',
     name: 'OMC_TEAM_START_SUBMIT_TIMEOUT_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'option',
@@ -1509,6 +1516,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_TASK_LEASE_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'value',

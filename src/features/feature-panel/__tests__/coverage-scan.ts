@@ -556,10 +556,14 @@ export function needCycles(features: readonly FeatureEntry[]): string[][] {
   return cycles;
 }
 
+/** A variable name that looks like a credential. Setting entries have no secret marker, so the name is the test. */
+const SECRET_NAME = /TOKEN|KEY|SECRET|PASSWORD|WEBHOOK/;
+
 /**
  * Problems in the loaded entries: duplicate ids or variables (buildRegistry throws on the first), missing `effects`,
  * effects of an unknown kind, over-long titles or summaries, docs paths that do not exist, a setting whose `feature` or a
- * `needs` target that no entry defines (only when `complete`), and loops in `needs`.
+ * `needs` target that no entry defines (only when `complete`), loops in `needs`, and a `readByOmc` value whose name looks like
+ * a secret (the setting has no secret marker, so the name decides).
  */
 export function entryProblems(
   loaded: ReadonlyMap<EntryFile, GroupFile>,
@@ -603,6 +607,9 @@ export function entryProblems(
   for (const setting of settings) {
     if (options.complete && !featureIds.has(setting.feature)) {
       problems.push(`${setting.name}: feature ${setting.feature}, which no entry defines`);
+    }
+    if (setting.kind === 'value' && setting.readByOmc === true && SECRET_NAME.test(setting.name)) {
+      problems.push(`${setting.name}: a secret cannot be read by the omc commands from settings.json (readByOmc)`);
     }
     if (setting.kind !== 'option') continue;
     checkEffects(setting.name, setting.effects);

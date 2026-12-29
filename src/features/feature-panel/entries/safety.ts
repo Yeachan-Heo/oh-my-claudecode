@@ -221,7 +221,7 @@ const group: GroupFile = {
           text: 'Those limits stop applying, and persistent loops may run up to 500 iterations.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [],
       docs: 'SECURITY.md',
     },

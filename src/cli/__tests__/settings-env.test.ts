@@ -9,7 +9,7 @@ import { execFileSync, spawn } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import type { FeatureEntry } from '../../features/feature-panel/types.js';
+import type { FeatureEntry, SettingEntry } from '../../features/feature-panel/types.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import { resolveHeadroomLaunch } from '../commands/headroom.js';
 
@@ -248,5 +248,77 @@ describe('registry switches that omc loads at start', () => {
     });
     expect(shellLoaded.has(rtk.env)).toBe(false);
     expect(shell[rtk.env]).toBe(rtk.off);
+  });
+});
+
+describe('switches of the both surface and readByOmc values that omc loads at start', () => {
+  const argv = ['node', 'omc', 'team', '1:claude', 'task'];
+  const loadRegistry = (env: NodeJS.ProcessEnv, dir: string, reportError = vi.fn()): Map<string, string> =>
+    settingsEnv.loadSettingsSwitches({ env, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError });
+
+  it.each(['team-pr-flow', 'security'])('loads the %s switch from settings.json, and a shell value wins', (id) => {
+    const sw = envSwitchOf(id);
+    const dir = configDir(`both-${id}`, { env: { [sw.env]: sw.on } });
+    expect(loadRegistry({}, dir).get(sw.env)).toBe(sw.on);
+
+    // Control: a value the registry does not know is not loaded.
+    const unknown = configDir(`both-${id}-unknown`, { env: { [sw.env]: 'not-a-known-value' } });
+    expect(loadRegistry({}, unknown).has(sw.env)).toBe(false);
+
+    // A shell value wins over the file, also the off value.
+    const shell: NodeJS.ProcessEnv = { [sw.env]: sw.off };
+    expect(loadRegistry(shell, dir).has(sw.env)).toBe(false);
+    expect(shell[sw.env]).toBe(sw.off);
+  });
+
+  it('loads the permission option of team-read-guard in each of its values, and a shell value wins', () => {
+    const name = 'OMC_TEAM_WORKER_PERMISSIONS';
+    for (const value of ['guarded', 'probe', 'bypass']) {
+      const dir = configDir(`permissions-${value}`, { env: { [name]: value } });
+      expect(loadRegistry({}, dir).get(name)).toBe(value);
+    }
+    const dir = configDir('permissions-guarded-shell', { env: { [name]: 'guarded' } });
+    const shell: NodeJS.ProcessEnv = { [name]: 'bypass' };
+    expect(loadRegistry(shell, dir).has(name)).toBe(false);
+    expect(shell[name]).toBe('bypass');
+  });
+
+  it('loads the container image of team workers from settings.json', () => {
+    const name = 'OMC_TEAM_CONTAINER_IMAGE';
+    const image = 'ghcr.io/example/worker:1';
+    const dir = configDir('container-image', { env: { [name]: image } });
+    expect(loadRegistry({}, dir).get(name)).toBe(image);
+  });
+
+  it('loads a readByOmc value of a command-line feature with any text, and skips a blank one', () => {
+    const name = 'OMC_TEAM_TASK_LEASE_MS';
+    const dir = configDir('readbyomc-lease', { env: { [name]: '900000' } });
+    expect(loadRegistry({}, dir).get(name)).toBe('900000');
+
+    const shell: NodeJS.ProcessEnv = { [name]: '1000' };
+    expect(loadRegistry(shell, dir).has(name)).toBe(false);
+    expect(shell[name]).toBe('1000');
+
+    const empty = configDir('readbyomc-empty', { env: { [name]: '' } });
+    expect(loadRegistry({}, empty).has(name)).toBe(false);
+    const blank = configDir('readbyomc-blank', { env: { [name]: '   ' } });
+    expect(loadRegistry({}, blank).has(name)).toBe(false);
+  });
+
+  it('does not load a value without readByOmc', () => {
+    const dir = configDir('value-without-flag', { env: { OMC_TEAM_MULTIPLEXER: 'tmux' } });
+    expect(loadRegistry({}, dir).has('OMC_TEAM_MULTIPLEXER')).toBe(false);
+  });
+
+  it('loads a readByOmc value only when its feature is outside the session surface', () => {
+    const name = 'OMC_INVENTED_VALUE';
+    const setting: SettingEntry = { kind: 'value', name, feature: 'invented-session-owner', readByOmc: true };
+    const sessionOwner: FeatureEntry = { ...feature, id: 'invented-session-owner', surface: 'session' };
+    const dir = configDir('readbyomc-session-owner', { env: { [name]: 'x' } });
+    const loadWith = (owner: FeatureEntry, value: SettingEntry): Map<string, string> =>
+      settingsEnv.loadSettingsSwitches({ env: {}, argv, configDir: dir, features: [owner], settings: [value], reportError: vi.fn() });
+    expect(loadWith(sessionOwner, setting).has(name)).toBe(false);
+    // Control: the same value under a command-line feature is loaded.
+    expect(loadWith(feature, { ...setting, feature: feature.id }).get(name)).toBe('x');
   });
 });
