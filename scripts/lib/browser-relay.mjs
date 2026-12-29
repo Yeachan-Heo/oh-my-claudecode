@@ -4,8 +4,8 @@
  * client and the server, in order, as newline-delimited JSON. Two results change, and nothing else does:
  *   - new_page without isolatedContext opens its page in the session's window (openTabInWindow). The page is found in
  *     Target.getTargets by its tag and recorded in `sessionWindow.tabs`, then its number is read from list_pages and
- *     navigate_page moves it to the URL, keeping the request's _meta. When the number is not found, or the new_page is cancelled,
- *     the marked page is closed.
+ *     navigate_page moves it to the URL, keeping the request's _meta. When the number is not found, or the new_page is cancelled
+ *     before its answer reaches the client, the marked page is closed and no answer is sent.
  *   - When the window cannot be used, the new_page goes to the server unchanged. The page the server opens is recorded in
  *     `sessionWindow.tabs` only when it is the one new page of that call (recordFallbackPage).
  *   - A window that was closed by someone else is opened again, and that is reported on stderr.
@@ -267,7 +267,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       return;
     }
     openedPages.push(pageId);
-    clientPending.set(keyOf(message.id), { opened: pageId });
+    clientPending.set(keyOf(message.id), { opened: pageId, targetId });
     toServer(JSON.stringify({
       jsonrpc: '2.0',
       id: message.id,
@@ -345,6 +345,9 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     const key = keyOf(requestId);
     if (opening !== null && opening.key === key) opening.controller.abort();
     else if (waiting.some((item) => keyOf(item.message.id) === key)) cancelled.add(key);
+    // The navigate_page of a new_page is in flight: its page is closed when the answer comes, and the answer is not sent.
+    const pending = clientPending.get(key);
+    if (pending !== undefined && 'opened' in pending) pending.cancelled = true;
   };
 
   const handle = (line) => {
@@ -389,6 +392,12 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       return;
     }
     clientPending.delete(id);
+    if (pending.cancelled === true) {
+      const at = openedPages.indexOf(pending.opened);
+      if (at !== -1) openedPages.splice(at, 1);
+      closeTab(pending.targetId);
+      return;
+    }
     if ('fallback' in pending) {
       toClient(line);
       if (message.result !== undefined && !message.result.isError) recordFallbackPage(pending.fallback);

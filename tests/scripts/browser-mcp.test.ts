@@ -3034,7 +3034,11 @@ process.stdin.on('data', (chunk) => {
       if (delay > 0) setTimeout(answer, delay);
       else answer();
     } else if (name === 'navigate_page') {
-      reply(message.id, { content: [{ type: 'text', text: 'navigated page ' + args.pageId + ' to ' + args.url }] });
+      // FAKE_NAVIGATE_DELAY_MS delays the answer, so a cancel can arrive while the navigate is in flight.
+      const navDelay = Number(process.env.FAKE_NAVIGATE_DELAY_MS || 0);
+      const answer = () => reply(message.id, { content: [{ type: 'text', text: 'navigated page ' + args.pageId + ' to ' + args.url }] });
+      if (navDelay > 0) setTimeout(answer, navDelay);
+      else answer();
     } else {
       reply(message.id, { content: [{ type: 'text', text: name + ' ok' }] });
     }
@@ -3550,6 +3554,26 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 80, reason: 'user' } });
       await new Promise((resolveWait) => setTimeout(resolveWait, 1_500));
       expect(serverLines(sb).some((line) => line.includes('"new_page"'))).toBe(false);
+      expect(browser.closed).toEqual(['T1']);
+      expect(sessionWindow.tabs).toEqual([]);
+      expect(relay.clientLines()).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('closes the page of a new_page that the client cancels while its navigate_page is in flight, and sends no answer', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_NAVIGATE_DELAY_MS: '800' });
+    try {
+      relay.send(newPage(82, { url: 'https://example.com/v' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"navigate_page"')));
+      relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 82, reason: 'user' } });
+      await waitFor(() => browser.closed.length === 1);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1_200));
       expect(browser.closed).toEqual(['T1']);
       expect(sessionWindow.tabs).toEqual([]);
       expect(relay.clientLines()).toEqual([]);
