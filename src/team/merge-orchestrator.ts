@@ -865,11 +865,10 @@ export async function startMergeOrchestrator(
       // replace that record so another owner validates the adopted rewrite instead of the old retirement.
       // Saved rebase evidence stays until its rewrite is settled: a later read can be incomplete or see
       // a leader reset that drops proof the target was removed. Only the incomplete record this owner
-      // wrote for the same rebase, or an unobserved one that now has a readable target, can be replaced.
+      // wrote for the same rebase can be replaced once the files are readable again.
       const replaceRetired = !saved
         || saved.kind === 'merge'
-        || (earlier?.incomplete === true && saved === earlier.evidence)
-        || (!saved.observed && evidence.observed === true && saved.originalSha === originalSha);
+        || (earlier?.incomplete === true && saved === earlier.evidence);
       if (replaceRetired) {
         const fence = saved?.kind === 'merge'
           ? { originalSha: saved.originalSha, ontoSha: saved.ontoSha }
