@@ -92,7 +92,7 @@ export interface CheckpointOptions {
   readonly nested?: NestedRepositoryMode;
   /**
    * Keeps the OMC state directory (`.omc/`) in the snapshot: its tracked files with their uncommitted changes, and its untracked
-   * files that the ignore rules do not cover. Automatic restore points leave it out. A sandbox fork restores the whole tree, so a
+   * files that the ignore rules do not cover. Automatic checkpoints leave it out. A sandbox fork restores the whole tree, so a
    * state file missing from it would look deleted, or never have been written.
    */
   readonly includeOmcState?: boolean;

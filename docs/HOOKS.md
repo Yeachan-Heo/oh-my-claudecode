@@ -243,7 +243,7 @@ Fires immediately before Claude uses a tool.
 
 Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions (e.g., blocking Write/Edit for read-only agents).
 
-Automatic restore points are taken from this hook too: before the first write tool of each turn and agent. They are on in a git repository by default, and `OMC_AUTO_CHECKPOINT=0` turns them off. Outside git they need `OMC_AUTO_CHECKPOINT=1`. See [REFERENCE.md](REFERENCE.md#omc-checkpoint).
+Automatic checkpoints are taken from this hook too: before the first write tool of each turn and agent. They are on in a git repository by default, and `OMC_AUTO_CHECKPOINT=0` turns them off. Outside git they need `OMC_AUTO_CHECKPOINT=1`. See [REFERENCE.md](REFERENCE.md#omc-checkpoint).
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 
@@ -324,7 +324,7 @@ On by default; `OMC_PLAN_REMINDER=0` turns it off. A plan that `ExitPlanMode` na
 
 Opt-in with `OMC_PROJECT_REGISTERS=1` (off by default). The SessionStart context gets a `<project-registers>` block with up to two lines: `Designs on branch <branch>: N revisions, latest <file>` (the revisions under `<state root>/designs/` whose file name is a revision name and whose frontmatter names the current branch; with `OMC_CONTEXT_TEXT_SANITIZE` on, the branch is cleaned as host text and the file name is written as an identifier) and `Open issues: N (k critical, m high)` (from `<state root>/ISSUES.md`). A line is left out when its register has no entry. The two lines stay within 440 bytes; when they do not, the designs line is dropped. The block is fitted after the advisories and before the workspace layout block, through the shared start budget (`OMC_SESSION_START_CONTEXT_BUDGET`), so it never pushes out the restore or an advisory that fits. The `design-lineage` and `issues` skills write the registers. The block is listed in the text-cleaning section below. The registers belong to the state root, not to one repository: every repository that shares a state root (the repositories of a workspace, or a submodule that uses its superproject's `.omc/`) shares its designs and `ISSUES.md`, and a design matches the branch by name only.
 
-### Show the map at session start (`scripts/lib/repo-map-start.mjs`)
+### Repo map at session start (`scripts/lib/repo-map-start.mjs`)
 
 Opt-in with `OMC_REPO_MAP_START=1` (off by default; without it the start context is unchanged). The block is `<repo-map>`: the ranked definitions of the working directory, the same map the `repo_map` tool prints, cut to `OMC_REPO_MAP_START_TOKENS` tokens (default `1024`, at most `4096`; other values fall back to the default). Focus is the files changed in the recent git commits.
 

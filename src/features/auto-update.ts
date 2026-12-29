@@ -677,7 +677,7 @@ export interface OMCConfig {
   /** Absolute path to the Node.js binary detected at setup time.
    *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
   nodeBinary?: string;
-  /** Anonymous update reports (off by default). OMC_TELEMETRY_URL overrides endpoint. */
+  /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
   telemetry?: { enabled?: boolean; endpoint?: string };
 }
 

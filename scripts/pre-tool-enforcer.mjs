@@ -5367,7 +5367,7 @@ async function main() {
       }
     }
 
-    // Automatic restore points (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and first-write turn saves (OMC_AUTO_COMMIT=1). Only calls that
+    // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and first-write turn saves (OMC_AUTO_COMMIT=1). Only calls that
     // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
     const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
     // A program tool can name another directory than the session's, so with OMC_PRESERVE_DIRTY saveWork makes that test itself.

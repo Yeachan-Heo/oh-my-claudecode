@@ -13,7 +13,7 @@ import { applyPatch, type AppliedPatch } from './patch/apply.js';
 import { resolvePatchTarget } from './patch/paths.js';
 import { undoPatch } from './patch/undo.js';
 
-const APPLY_DESCRIPTION = `Edit several files with one patch: add, delete, update and move several files in a single call. Pass the whole patch as input:
+const APPLY_DESCRIPTION = `Edit project files with one patch: add, delete, update and move several files in a single call. Pass the whole patch as input:
 
 *** Begin Patch
 *** Add File: path          every following line starts with + (the file must not exist)

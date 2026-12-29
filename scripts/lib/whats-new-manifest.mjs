@@ -16,7 +16,7 @@ export const WHATS_NEW_MANIFEST = Object.freeze([
     env: 'OMC_REPLY_ENABLED',
     value: 'true',
     since: '5.13.0',
-    summary: 'Answer a notice in your chat app, and OMC types your reply into the Claude session that sent it.',
+    summary: 'Type your chat replies to notifications into the session (Telegram, Discord, Slack, Feishu and others).',
     decision: 'required',
     requires: 'telegram-token',
   }),

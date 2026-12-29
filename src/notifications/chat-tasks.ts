@@ -1,5 +1,5 @@
 /**
- * Start sessions from chat (OMC_CHAT_SESSIONS=1). One sender in one routed chat keeps up to CHAT_TASK_LIMIT named tasks, each
+ * Named chat tasks (OMC_CHAT_SESSIONS=1). One sender in one routed chat keeps up to CHAT_TASK_LIMIT named tasks, each
  * a tmux pane running a session. The file is version 1 JSON in the global state root and is replaced atomically, so
  * a reader never sees a half-written file. A closed task stays in the file with state closed.
  */

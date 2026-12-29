@@ -341,7 +341,7 @@ export async function notify(
     const isExplicitAskUserQuestionEvent =
       event === "ask-user-question" &&
       config.events?.["ask-user-question"]?.enabled === true;
-    // Notice of a shortened conversation is off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
+    // Compaction notices are off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
     // enable) is user intent, like ask-user-question, and no verbosity level turns them on.
     const isSwitchedCompactEvent = isCompactionEventSwitchedOn(config, event);
     if (
