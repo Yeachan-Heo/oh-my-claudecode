@@ -1214,14 +1214,17 @@ const MAX_CODEX_REJECTION_FEEDBACK_CHARS = 2000;
  * or starts with one and ends there or continues with `:`, `.`, `,`, `;` or ` - `. Markdown markers, `#`, `>`, `-`, backticks
  * and spaces are removed from the start and end of the line first. Other prose does not reject, so "No critical issues
  * found." or "Rejected inputs are handled correctly." do not. The feedback keeps the verdict line and the findings after
- * it, bounded so a long reply cannot bloat the verification state or continuation prompt.
+ * it, or before it when the reply ends with the verdict, bounded so a long reply cannot bloat the verification state or
+ * continuation prompt.
  */
 function codexReplyVerdict(text: string): { rejected: boolean; feedback: string } {
   const lines = text.split('\n');
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index].replace(/^[\s*#>\-`]+|[\s*#>\-`]+$/g, '');
     if (CODEX_VERDICT_LINE.test(line)) {
-      const feedback = lines.slice(index).join('\n').trim();
+      const findingsFollow = lines.slice(index + 1).some((following) => following.trim() !== '');
+      const kept = findingsFollow ? lines.slice(index) : [lines[index], ...lines.slice(0, index)];
+      const feedback = kept.join('\n').trim();
       return {
         rejected: true,
         feedback: feedback.length > MAX_CODEX_REJECTION_FEEDBACK_CHARS

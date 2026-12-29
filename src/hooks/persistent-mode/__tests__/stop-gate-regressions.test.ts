@@ -652,6 +652,15 @@ describe('Stop gate regressions', () => {
       expect(state.architect_feedback).toContain('Fix: add a test for the caller path.');
     });
 
+    it('keeps the findings of a Codex rejection that ends with its verdict', async () => {
+      const run = await codexRun('codex-run-reject-last', {
+        stdout: `Critical: the guard has no regression test.\n\n**VERDICT: REJECT**\n`,
+      });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('**VERDICT: REJECT**');
+      expect(run.message).toContain('Critical: the guard has no regression test.');
+    });
+
     it('bounds long Codex rejection feedback', async () => {
       const sessionId = 'codex-run-reject-long';
       const run = await codexRun(sessionId, {
