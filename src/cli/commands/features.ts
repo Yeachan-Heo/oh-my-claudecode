@@ -11,12 +11,15 @@ import {
   defaultDeps,
   defaultStateOf,
   keepersOf,
+  loadBundlePanelWith,
   loadPanelWith,
   type Keeper,
   type PanelDeps,
+  withoutOldSessionValues,
 } from '../../features/feature-panel/panel.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import type {
+  Catalog,
   Change,
   ChangeResult,
   Effect,
@@ -692,12 +695,14 @@ async function doctor(id: string | undefined, options: { json?: boolean }): Prom
 // ---- screen
 
 /** The deps of the screen. Each save and each diagnosis goes through the functions that the commands above use. */
-function screenDeps(): ScreenDeps {
+function screenDeps(catalog: Catalog): ScreenDeps {
   return {
-    model: loadPanelWith(commandDeps()),
-    reload: () => loadPanelWith(commandDeps()),
+    model: loadBundlePanelWith(commandDeps()),
+    catalog,
+    reload: () => loadBundlePanelWith(commandDeps()),
     // `shouldStop` is asked by the panel before each command, so a stop of the screen keeps the commands that did not start.
-    apply: (changes, onResult, shouldStop) => applyChangesWith(commandDeps(), changes, onResult, shouldStop),
+    apply: (changes, onResult, shouldStop) =>
+      applyChangesWith(withoutOldSessionValues(commandDeps()).deps, changes, onResult, shouldStop),
     diagnose: (id) => diagnoseFeature(id, { loadedFromSettings }),
   };
 }
@@ -716,7 +721,9 @@ async function features(options: ListOptions): Promise<void> {
     list(options);
     return;
   }
-  process.exitCode = await runFeaturesScreen(screenDeps());
+  // The catalog is loaded here, not at import: the bundle data is read only when the screen opens.
+  const { catalog } = await import('../../features/feature-panel/catalog.js');
+  process.exitCode = await runFeaturesScreen(screenDeps(catalog));
 }
 
 // ---- commands

@@ -22,7 +22,7 @@ import {
   type ConfigValue,
 } from './config-store.js';
 import { GROUPS } from './groups.js';
-import { featureChoices, missingNeeds, type NeedContext } from './needs.js';
+import { featureChoices, missingGaps, missingNeeds, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import {
@@ -108,6 +108,8 @@ function listedIn(variable: string, item: string, value: unknown): boolean {
 interface Lookup {
   value: unknown;
   source: Source;
+  /** For a project layer: the project file that holds the value, e.g. `.claude/settings.json`. */
+  file?: string;
 }
 
 /**
@@ -175,8 +177,8 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   const allIn = (name: string, withProject: boolean): Lookup[] => {
     const found: Lookup[] = [];
     if (Object.hasOwn(deps.env, name)) found.push({ value: deps.env[name], source: 'shell' });
-    if (withProject && Object.hasOwn(local.env, name)) found.push({ value: local.env[name], source: 'project' });
-    if (withProject && Object.hasOwn(project.env, name)) found.push({ value: project.env[name], source: 'project' });
+    if (withProject && Object.hasOwn(local.env, name)) found.push({ value: local.env[name], source: 'project', file: '.claude/settings.local.json' });
+    if (withProject && Object.hasOwn(project.env, name)) found.push({ value: project.env[name], source: 'project', file: '.claude/settings.json' });
     const value = user(name);
     if (value !== undefined) found.push({ value, source: 'settings' });
     return found;
@@ -671,10 +673,62 @@ function isSetOf(sw: Switch, ctx: Ctx): boolean {
   }
 }
 
-/** The view of a switch. `layers` are the session layers `applyWith` reads, so the view shows what a change would refuse. */
-function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], layers: Layers): SwitchView {
-  const view: SwitchView = { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
-  if (resolved.state === 'custom' || !storedCustom(sw, view, layers)) return view;
+/** The variable a switch of kind `env`, `list` or `command` writes. Config and manual switches are not session variables. */
+function sessionVariableOf(sw: Switch): string | undefined {
+  if (sw.kind === 'env' || sw.kind === 'list') return sw.env;
+  if (sw.kind === 'command') return sw.env?.env;
+  return undefined;
+}
+
+/** The place a layer names in a ready sentence: the shell, the project file, or settings.json. */
+function placeOf(found: Lookup): string {
+  if (found.source === 'shell') return 'the shell';
+  if (found.source === 'project') return found.file ?? '.claude/settings.json';
+  return 'settings.json';
+}
+
+/** Whether the user's settings.json switches the switch off: its `off` or `offAlso` value (env), or its file value (config). */
+function offByUserOf(sw: Switch, ctx: Ctx): boolean {
+  if (sw.kind === 'env') {
+    const stored = ctx.layers.user(sw.env);
+    return stored !== undefined && classify(stored, sw).state === 'off';
+  }
+  if (sw.kind === 'config') {
+    const read = ctx.config(sw.file, sw.path);
+    return read.ok && read.present && read.value === sw.off;
+  }
+  return false;
+}
+
+/** The ready sentence that another place decides the state of the switch, or undefined when none does. Read in the order of FeatureView.held. */
+function heldOf(sw: Switch, ctx: Ctx): string | undefined {
+  if (sw.kind === 'list') {
+    const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
+    if (disabled !== undefined && listedIn('OMC_DISABLE_TOOLS', sw.item, disabled.value)) {
+      return `Remove ${sw.item} from OMC_DISABLE_TOOLS in ${placeOf(disabled)}.`;
+    }
+  }
+  const name = variableOf(sw);
+  const found = name === undefined ? undefined : ctx.layers.lookup(name);
+  if (name === undefined || found === undefined) return undefined;
+  if (found.source === 'project') return `${placeOf(found)} sets it; change it there.`;
+  if (found.source === 'shell' && ctx.layers.user(name) !== found.value) return 'The shell sets it; change it there.';
+  return undefined;
+}
+
+/** The view of a switch. `ctx` is the session context, so the view shows what a change would refuse. */
+function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], ctx: Ctx): SwitchView {
+  const held = heldOf(sw, ctx);
+  const view: SwitchView = {
+    ...resolved,
+    modes: modesOf(sw),
+    whenUnset,
+    effects,
+    canReset: sw.kind !== 'command',
+    offByUser: offByUserOf(sw, ctx),
+    ...(held === undefined ? {} : { held }),
+  };
+  if (resolved.state === 'custom' || !storedCustom(sw, view, ctx.layers)) return view;
   // A list in settings.json that is not text is never replaced from here: howTo says so, and the screen names it instead of asking.
   if (sw.kind === 'list') return { ...view, storedCustom: true, howTo: 'Fix it by hand in settings.json.' };
   return { ...view, storedCustom: true };
@@ -696,7 +750,7 @@ function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): 
     setting.switch,
     setting.whenUnset,
     setting.effects,
-    ctx.layers,
+    ctx,
   );
   return {
     name: setting.name,
@@ -753,13 +807,16 @@ function buildPanel(deps: PanelDeps): Built {
   const features: FeatureView[] = pairs.map(({ feature, ctx: featureCtx, resolved }) => {
     const settings = deps.registry.settings.filter((setting) => setting.feature === feature.id);
     const variable = variableOf(feature.switch);
+    const gaps = missingGaps(feature.needs, needsOf(feature, featureCtx), deps.registry);
     return {
-      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, ctx.layers),
+      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, ctx),
       id: feature.id,
       title: feature.title,
       summary: feature.summary,
       group: feature.group,
-      missing: missingNeeds(feature.needs, needsOf(feature, featureCtx)),
+      missing: gaps.map((gap) => gap.text),
+      gaps,
+      offeredByHand: feature.switch.kind === 'manual' && feature.switch.env === undefined,
       requires: feature.needs.flatMap((need) => featureChoices(need)),
       appliesAfter: appliesAfterOf(feature),
       settings: settings.map((setting) => settingViewOf(setting, feature, ctx)),
@@ -784,6 +841,81 @@ export function loadPanel(): PanelModel {
 /** `loadPanel` with explicit dependencies: the tests point it at their own project, home and adapters. */
 export function loadPanelWith(deps: PanelDeps): PanelModel {
   return buildPanel(deps).model;
+}
+
+/** The variables whose shell value a Claude Code session may hold from an earlier value: see `withoutOldSessionValues`. */
+function sessionNamesOf(registry: Registry): Set<string> {
+  const names = new Set<string>(['OMC_DISABLE_TOOLS']);
+  const add = (sw: Switch): void => {
+    const name = sessionVariableOf(sw);
+    if (name !== undefined) names.add(name);
+  };
+  for (const feature of registry.features) add(feature.switch);
+  for (const setting of registry.settings) {
+    if (setting.kind === 'option') add(setting.switch);
+  }
+  return names;
+}
+
+const SESSION_PROBE = 'OMC_PANEL_PROBE';
+
+/**
+ * In a Claude Code session, drops the shell values of switches that differ from settings.json, also when settings.json lacks them. The
+ * session keeps the environment it started with, so a shell value there is an earlier value, not the one the file holds. Outside a
+ * Claude Code session, or when settings.json cannot be read, nothing changes. `old` names the variables that were dropped.
+ */
+export function withoutOldSessionValues(deps: PanelDeps): { deps: PanelDeps; old: ReadonlySet<string> } {
+  const unchanged = { deps, old: new Set<string>() };
+  if (deps.env.CLAUDECODE !== '1') return unchanged;
+  try {
+    readUserSettingsEnv(SESSION_PROBE);
+  } catch {
+    return unchanged;
+  }
+  const env: NodeJS.ProcessEnv = { ...deps.env };
+  const old = new Set<string>();
+  for (const name of sessionNamesOf(deps.registry)) {
+    if (!Object.hasOwn(deps.env, name)) continue;
+    if (readUserSettingsEnv(name) === deps.env[name]) continue;
+    delete env[name];
+    old.add(name);
+  }
+  return { deps: { ...deps, env }, old };
+}
+
+const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
+
+/** The view with `oldInSession` and its note, when its variable was dropped by `withoutOldSessionValues`. */
+function markOld<T extends SwitchView>(view: T, sw: Switch | undefined, old: ReadonlySet<string>): T {
+  const name = sw === undefined ? undefined : sessionVariableOf(sw);
+  if (name === undefined || !old.has(name)) return view;
+  const note = view.note === undefined ? SESSION_OLD_NOTE : `${view.note} ${SESSION_OLD_NOTE}`;
+  return { ...view, oldInSession: true, note };
+}
+
+/**
+ * The panel model that the bundles and the screen read: `loadPanelWith` on the deps of `withoutOldSessionValues`, with each switch whose
+ * shell value was dropped marked `oldInSession`.
+ */
+export function loadBundlePanelWith(deps: PanelDeps): PanelModel {
+  const { deps: current, old } = withoutOldSessionValues(deps);
+  const model = loadPanelWith(current);
+  if (old.size === 0) return model;
+  const featureSwitch = new Map(deps.registry.features.map((feature) => [feature.id, feature.switch] as const));
+  const optionSwitch = new Map(
+    deps.registry.settings.flatMap((setting) => (setting.kind === 'option' ? [[setting.name, setting.switch] as const] : [])),
+  );
+  return {
+    ...model,
+    features: model.features.map((feature) => ({
+      ...markOld(feature, featureSwitch.get(feature.id), old),
+      settings: feature.settings.map((setting) =>
+        setting.control === undefined
+          ? setting
+          : { ...setting, control: markOld(setting.control, optionSwitch.get(setting.name), old) },
+      ),
+    })),
+  };
 }
 
 /** Where a change goes: a feature or a setting of the registry, with the view it is made on. */

@@ -122,6 +122,7 @@ describe('omc features', () => {
 
   beforeEach(() => {
     // The panel reads the shell and the project: the developer's variables and project files must not change what these tests see.
+    delete process.env.CLAUDECODE;
     savedOmc = {};
     for (const name of Object.keys(process.env)) {
       if (name.startsWith('OMC_')) {

@@ -35,6 +35,7 @@ function switchView(overrides: Partial<SwitchView> = {}): SwitchView {
     effects: [],
     canToggle: true,
     canReset: true,
+    offByUser: false,
     revision: SECRET,
     ...overrides,
   };
@@ -48,6 +49,8 @@ function feature(id: string, title: string, overrides: Partial<FeatureView> = {}
     summary: `What ${title} gives you.`,
     group: 'memory',
     missing: [],
+    gaps: [],
+    offeredByHand: false,
     requires: [],
     appliesAfter: 'restart',
     settings: [],
@@ -59,8 +62,8 @@ function feature(id: string, title: string, overrides: Partial<FeatureView> = {}
 
 const GROUPS: Array<{ id: GroupId; title: string }> = [
   { id: 'memory', title: 'Memory and knowledge' },
-  { id: 'messages', title: 'Messages and notifications' },
   { id: 'cost', title: 'Cost and context' },
+  { id: 'messages', title: 'Messages and notifications' },
 ];
 
 const settings: SettingView[] = [
@@ -217,20 +220,20 @@ describe('features screen: the lists', () => {
   });
 
   it('shows a feature that is on but lacks a condition unlike one that works', () => {
-    const driver = new Driver().press('down', 'down', 'down', 'enter', 'end');
+    const driver = new Driver().press('down', 'down', 'down', 'down', 'enter', 'end');
     expect(rowOf(driver, 'Watch pull requests')).toContain('! check setup');
     expect(rowOf(driver, 'Watch pull requests')).not.toContain('●');
     expect(driver.text()).toContain('omc pr-watch daemon start');
   });
 
   it('keeps the cursor visible in a group of 42 features and moves to the next group with Tab', () => {
-    const driver = new Driver().press('end', 'enter');
+    const driver = new Driver().press('down', 'down', 'down', 'enter');
     for (let index = 0; index < 42; index += 1) {
       expect(driver.lines().some((line) => line.startsWith('› ') && line.includes(`number ${String(index).padStart(2, '0')}`))).toBe(true);
       driver.press('down');
     }
     expect(driver.text()).toContain('42 of 42');
-    expect(driver.press('tab').text()).toContain('OMC features › Memory and knowledge');
+    expect(driver.press('tab').text()).toContain('OMC features › Messages and notifications');
     expect(driver.press('back-tab').text()).toContain('OMC features › Cost and context');
   });
 
@@ -739,7 +742,7 @@ describe('features screen: sizes and colour', () => {
   /** Every view, each on its own driver. */
   const views: Array<[name: string, open: (driver: Driver) => Driver]> = [
     ['groups', (driver) => driver],
-    ['group', (driver) => driver.press('end', 'enter', 'page-down')],
+    ['group', (driver) => driver.press('down', 'down', 'down', 'enter', 'page-down')],
     ['search', (driver) => driver.press('/', 'cost')],
     ['details', (driver) => driver.find('recall').press('enter')],
     ['effects', (driver) => driver.find('everything').press('enter', 'page-down')],
@@ -767,7 +770,7 @@ describe('features screen: sizes and colour', () => {
   });
 
   it('works at 50x20 with short words and without descriptions', () => {
-    const driver = new Driver(sample(), { columns: 50, rows: 20 }).press('end', 'enter');
+    const driver = new Driver(sample(), { columns: 50, rows: 20 }).press('down', 'down', 'down', 'enter');
     expect(rowOf(driver, 'Cost feature number 00')).toContain('○ off');
     expect(driver.text()).not.toContain('A long description');
     driver.press(' ');

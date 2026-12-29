@@ -228,6 +228,12 @@ export interface SwitchView {
   storedCustom?: boolean;
   /** A fingerprint of the previous value. It is kept in memory only, never in JSON or on the screen. */
   revision: string;
+  /** True when the user's settings.json switches this off (`off` or `offAlso`, or the file's off value for a config switch). */
+  offByUser: boolean;
+  /** A ready sentence: another place decides the state, and the sentence names it. */
+  held?: string;
+  /** True when the shell value of this session was dropped because it differs from settings.json (see loadBundlePanelWith). */
+  oldInSession?: true;
 }
 
 export interface SettingView {
@@ -240,6 +246,15 @@ export interface SettingView {
   control?: SwitchView;
 }
 
+/** A missing need. `switch`: another switch can meet it, see `anyOf`; `unchecked`: the panel cannot see it; `missing`: nothing in the panel helps. */
+export interface Gap {
+  kind: 'missing' | 'unchecked' | 'switch';
+  /** The same sentence as in `missing`. */
+  text: string;
+  /** For `switch`: the switches that can meet the need. */
+  anyOf?: SwitchId[];
+}
+
 export interface FeatureView extends SwitchView {
   id: string;
   title: string;
@@ -247,6 +262,10 @@ export interface FeatureView extends SwitchView {
   group: GroupId;
   /** Ready sentences. A non-empty list with state `on` means the feature does not work yet. */
   missing: string[];
+  /** The same needs as `missing`, with their kind. `gaps[i].text === missing[i]`. */
+  gaps: Gap[];
+  /** A manual switch with no variable: the panel cannot see its state. */
+  offeredByHand: boolean;
   /** The `feature` needs as choices: each list names the features of one need, and one of them on is enough. */
   requires: string[][];
   appliesAfter: 'restart' | 'next-command' | 'now';
@@ -299,6 +318,7 @@ export interface FeatureAdapter {
 
 export interface ScreenDeps {
   model: PanelModel;
+  catalog: Catalog;
   reload(): PanelModel;
   /** `shouldStop` is asked before each command; once it says yes, the commands that did not start are skipped. */
   apply(changes: Change[], onResult: (result: ChangeResult) => void, shouldStop?: () => boolean): Promise<ChangeResult[]>;
@@ -323,3 +343,116 @@ export type DiagnoseFeature = (
 
 /** Runs the screen and resolves to the exit code. */
 export type RunFeaturesScreen = (deps: ScreenDeps) => Promise<number>;
+
+/** A feature id, or `option:<setting name>`, e.g. 'telegram' or 'option:OMC_REPLY_ROUTES'. */
+export type SwitchId = string;
+
+export interface BundleMember {
+  feature: string;
+  /** Required when the switch has modes: the mode the bundle turns on. */
+  mode?: string;
+  /** Options that `needs` requires, or the option that really switches a `manual` feature. */
+  options?: { name: string; mode?: string }[];
+}
+
+/** The texts of a member that a user may leave out. Each is at most 110 characters. */
+export interface OptionalTexts {
+  without?: string;       // what is lost when it is off
+  startsOff?: string;     // why it does not come on with the bundle
+  onBecause?: string;     // why it comes on with the bundle although it has a serious effect
+}
+
+export type BundlePick = 'one' | 'any' | 'all';
+export interface BundleChoiceItem extends BundleMember, OptionalTexts {}
+export interface BundleChoice {
+  id: string;
+  title: string;          // at most 40 characters
+  /** one: exactly one may be on. any: at least one, the panel asks. all: equal parts, the panel marks them. */
+  pick: BundlePick;
+  of: BundleChoiceItem[];
+}
+
+export interface BundleAddon extends BundleMember, OptionalTexts {
+  without: string;
+}
+
+export interface BundleEntry {
+  id: string;
+  group: GroupId;         // the area it is listed under
+  title: string;          // at most 40
+  summary: string;        // at most 110
+  /** Position in "Good to start with", from 1. The home of the bundle stays its area. */
+  starter?: number;
+  /** `onBecause`: why the core sends data, blocks or costs money. The preview shows it. */
+  core: (BundleMember & { onBecause?: string })[];
+  choices: BundleChoice[];
+  addons: BundleAddon[];
+  /** Feature ids whose home is elsewhere. One id of each list must be on. */
+  uses: { anyOf: string[] }[];
+  /** Skill names without the slash, e.g. 'guard'. */
+  skills: string[];
+}
+
+export const STANDALONE_REASONS = [
+  'OWN_SERVICE', 'ONE_COMMAND', 'SINGLE_TOOL', 'GENERAL_RULE', 'OFF_SWITCH',
+  'CONFLICT', 'DEV_ONLY', 'DEPRECATED', 'OWN_CONSENT',
+] as const;
+export interface StandaloneEntry {
+  feature: string;
+  kind: (typeof STANDALONE_REASONS)[number];
+  reason: string;         // 20 to 110 characters
+}
+
+/** Two features that get in each other's way when both are on. */
+export interface FeatureConflict {
+  a: string;
+  b: string;
+  text: string;           // one sentence, at most 110: what happens
+}
+
+export interface FeatureGuide {
+  does: string;           // at most 280
+  when: string;           // at most 200
+  example?: string;       // at most 200
+  after: string;          // at most 320: what changes, and its limits
+  with: { feature: string; why: string }[]; // at most 3, why at most 90
+}
+
+export interface BundleGuide {
+  does: string;           // at most 280
+  when: string;           // at most 200
+  after: string;          // at most 320
+  youNeed: string;        // at most 200, or 'Nothing else.'
+}
+
+export interface GuideFile {
+  bundles: Record<string, BundleGuide>;
+  features: Record<string, FeatureGuide>;
+  /** Key: the setting name. At most 240 characters. */
+  options: Record<string, string>;
+}
+
+export interface Catalog {
+  bundles: readonly BundleEntry[];
+  standalone: readonly StandaloneEntry[];
+  conflicts: readonly FeatureConflict[];
+  guides: GuideFile;
+}
+
+/** A bundle as the list, the screen and the JSON show it. */
+export interface BundleView {
+  id: string;
+  group: GroupId;
+  starter?: number;
+  title: string;
+  summary: string;
+  state: 'on' | 'off' | 'partly' | 'setup' | 'hand';
+  /** Required places: core, choices and uses. */
+  places: { on: number; total: number };
+  /** Absent when the bundle has neither parts nor add-ons. */
+  counter?: { kind: 'add-ons' | 'parts'; on: number; total: number };
+  /** Places that are switched by hand and cannot be checked. */
+  byHand: number;
+  /** Ready sentences: another mode, two routes at once, an earlier value in the session. */
+  notes: string[];
+}

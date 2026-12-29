@@ -16,7 +16,7 @@ import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/se
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ConfigRead } from './config-store.js';
-import type { CheckName, ConfigFile, Need, NeedWhen } from './types.js';
+import type { CheckName, ConfigFile, Gap, Need, NeedWhen, OnOff, Registry, Switch, SwitchId } from './types.js';
 
 export interface NeedContext {
   /** The value a variable has in the first layer that sets it; undefined when no layer does. */
@@ -345,4 +345,115 @@ export function featureChoices(need: Need): string[][] {
     return [need.of.flatMap((member) => (member.kind === 'feature' ? member.anyOf : []))];
   }
   return [];
+}
+
+/** The variable a switch reads through `env`, `list` or `command`. */
+function variableName(sw: Switch): string | undefined {
+  if (sw.kind === 'env' || sw.kind === 'list') return sw.env;
+  if (sw.kind === 'command') return sw.env?.env;
+  return undefined;
+}
+
+/** The on/off values of a switch that writes a variable (`env`, or the variable of a `command`). Undefined for a list or a config switch. */
+function onOffOf(sw: Switch): OnOff | undefined {
+  if (sw.kind === 'env') return sw;
+  if (sw.kind === 'command') return sw.env;
+  return undefined;
+}
+
+/** Whether the switch turns on for the value: its `on`, an `onAlso` value or one of its modes. No value given: any switch. */
+function acceptsValue(sw: Switch, value: string | undefined): boolean {
+  if (value === undefined) return true;
+  const onOff = onOffOf(sw);
+  if (onOff === undefined) return false;
+  return value === onOff.on || onOff.onAlso?.includes(value) === true || onOff.modes?.some((mode) => mode.value === value) === true;
+}
+
+/** The ids of the features and options (`option:<name>`) whose switch matches. */
+function switchIdsWhere(registry: Registry, matches: (sw: Switch) => boolean): SwitchId[] {
+  const features = registry.features.filter((feature) => matches(feature.switch)).map((feature) => feature.id);
+  const options = registry.settings.flatMap((setting) =>
+    setting.kind === 'option' && matches(setting.switch) ? [`option:${setting.name}`] : [],
+  );
+  return [...features, ...options];
+}
+
+/**
+ * The switches that can meet a need by themselves: feature ids, or `option:<name>` for an option. An `env` need is met by a switch
+ * only when every one of its names has such a switch (and, with `values`, the switch turns on for that value). Empty when none.
+ */
+export function switchesOf(need: Need, registry: Registry): SwitchId[] {
+  switch (need.kind) {
+    case 'feature':
+      return [...need.anyOf];
+    case 'listed':
+      return switchIdsWhere(registry, (sw) => sw.kind === 'list' && sw.env === need.env && sw.item === need.item);
+    case 'env': {
+      const values: Record<string, string> = need.values ?? {};
+      const ids = new Set<SwitchId>();
+      for (const name of need.anyOf) {
+        const found = switchIdsWhere(registry, (sw) => variableName(sw) === name && acceptsValue(sw, values[name]));
+        if (found.length === 0) return [];
+        for (const id of found) ids.add(id);
+      }
+      return [...ids];
+    }
+    case 'config':
+      return switchIdsWhere(registry, (sw) => sw.kind === 'config' && sw.file === need.file && sw.path === need.path);
+    case 'check':
+      return need.name === 'reply-listening' ? ['reply-enabled'] : [];
+    case 'any':
+      return [...new Set(need.of.flatMap((member) => switchesOf(member, registry)))];
+    default:
+      return [];
+  }
+}
+
+/** The gaps of one need that generic rules give: `switch` when a switch can meet it, else `missing`. */
+function gapsByKind(need: Need, texts: readonly string[], registry: Registry): Gap[] {
+  const anyOf = switchesOf(need, registry);
+  return texts.map((text): Gap => (anyOf.length > 0 ? { kind: 'switch', text, anyOf } : { kind: 'missing', text }));
+}
+
+/**
+ * The gaps of one need, with the kind of each: `unchecked` when the panel cannot see it, `switch` when a switch can meet it, else
+ * `missing`. The text of each gap is the sentence `missingOf` gives, so `gapsOf(...).map(g => g.text)` equals `missingNeeds`.
+ */
+export function gapsOf(need: Need, context: NeedContext, registry: Registry): Gap[] {
+  if (!needActive(need, context)) return [];
+  const texts = missingOf(need, context);
+  if (texts.length === 0) return [];
+  switch (need.kind) {
+    case 'program': {
+      // A version is never checked here: a program that is found but needs a version is unchecked.
+      const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);
+      return [{ kind: found ? 'unchecked' : 'missing', text: texts[0] }];
+    }
+    case 'command': {
+      // The run is never seen by the panel; a check of the command gives its own gaps.
+      const checks = need.check === undefined ? [] : gapsOf({ kind: 'check', name: need.check }, context, registry);
+      return [{ kind: 'unchecked', text: texts[0] }, ...checks];
+    }
+    case 'check':
+      return checkResult(need.name, context).met === null
+        ? [{ kind: 'unchecked', text: texts[0] }]
+        : gapsByKind(need, texts, registry);
+    case 'any': {
+      const members = need.of.filter((member) => needActive(member, context));
+      const memberGaps = members.flatMap((member) => gapsOf(member, context, registry));
+      if (memberGaps.some((gap) => gap.kind === 'unchecked')) return [{ kind: 'unchecked', text: texts[0] }];
+      if (memberGaps.some((gap) => gap.kind === 'switch')) return [{ kind: 'switch', text: texts[0], anyOf: switchesOf(need, registry) }];
+      return [{ kind: 'missing', text: texts[0] }];
+    }
+    case 'platform':
+    case 'node':
+      return texts.map((text): Gap => ({ kind: 'missing', text }));
+    default:
+      return gapsByKind(need, texts, registry);
+  }
+}
+
+/** The gaps of every need that is not met, in the order of `needs`. `missingNeeds` gives their texts. */
+export function missingGaps(needs: readonly Need[], context: NeedContext, registry: Registry): Gap[] {
+  return needs.flatMap((need) => gapsOf(need, context, registry));
 }
