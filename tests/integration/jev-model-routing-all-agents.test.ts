@@ -216,6 +216,18 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for every agent call", () => 
     expect(requests).toHaveLength(0);
   }, 15000);
 
+  it.each([
+    ["with frontmatter naming another agent", "---\nname: other-agent\n---\n\nYou are an agent.\n"],
+    ["without frontmatter", "You are an agent.\n"],
+  ])("a project file named like the call, %s, does not hide a user definition that names fable", async (_label, body) => {
+    mkdirSync(join(cwd, ".claude", "agents", "docs"), { recursive: true });
+    writeFileSync(join(cwd, ".claude", "agents", "docs", "nested-agent.md"), body, "utf8");
+    writeAgent(join(cwd, "claude", "agents"), "nested-agent", "model: fable\n");
+    const input = agentInput({ subagent_type: "nested-agent" });
+    expect(await routedInput(input, { OMC_JEV_MODEL_ROUTING_ALL_AGENTS: "1" })).toEqual(input.tool_input);
+    expect(requests).toHaveLength(0);
+  }, 15000);
+
   it("asks about a call whose name no definition declares, while another definition in a subdirectory names fable", async () => {
     mkdirSync(join(cwd, ".claude", "agents", "team"), { recursive: true });
     writeFileSync(join(cwd, ".claude", "agents", "team", "other.md"), "---\nname: other-agent\nmodel: fable\n---\n\nYou are an agent.\n", "utf8");

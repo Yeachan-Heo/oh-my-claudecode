@@ -351,7 +351,7 @@ function resolveBaselineEffort(callEffort, subagentType, directory) {
   const sessionEffort = process.env.CLAUDE_CODE_EFFORT_LEVEL || null;
   // The definition findOwnAgentDefinitionFile resolves to wins, with or without an effort: a missing field does not
   // let a lower-priority definition of the same bare name take over.
-  const own = findOwnAgentDefinitionFile(subagentType, directory);
+  const own = findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOnly: true });
   if (own !== null) return readAgentFileEffort(own) || sessionEffort;
   return readAgentDefinitionEffort(subagentType) || sessionEffort;
 }
@@ -1022,7 +1022,7 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
   if (fromPlugin || typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return fromPlugin;
   // The first definition file found wins, with or without a model: a missing field does not
   // let a lower-priority definition of the same name take over.
-  const file = findOwnAgentDefinitionFile(subagentType, directory);
+  const file = findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOnly: true });
   return file === null ? null : readAgentFileModel(file);
 }
 
@@ -1051,13 +1051,15 @@ function hasOwnAgentDefinition(subagentType, directory) {
   return findOwnAgentDefinitionFile(subagentType, directory) !== null;
 }
 
-// The definition file a bare name resolves to in the scope of hasOwnAgentDefinition, or null. The agents directories of the scope are
-// visited in order (the working directory, then its ancestors up to the repository root, then the user directory). In each one, a file
-// <name>.md directly in it comes first, then the first file declaring the name in its subdirectories; the next directory is visited only
-// when the current one has neither. The direct file is checked without the walk, so it is found even after the entry budget is used up.
-function findOwnAgentDefinitionFile(subagentType, directory) {
+// The definition file a bare name resolves to, or null. The agents directories of the scope are visited in order (the working directory,
+// then its ancestors up to the repository root, then the user directory). In each one, a file <name>.md directly in it comes first; then the
+// first file in its subdirectories that declares the name; the next directory is visited only when the current one has neither. The direct
+// file is checked without the walk, so it is found even after the entry budget is used up. A file in a subdirectory declares the name when
+// its frontmatter `name:` is it; a file named <name>.md there counts too, unless frontmatterNameOnly is set. hasOwnAgentDefinition keeps the
+// file-name rule. The model and effort lookups set frontmatterNameOnly, so they read a subdirectory file only when its frontmatter name is the name.
+function findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOnly = false } = {}) {
   if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return null;
-  const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null };
+  const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null, frontmatterNameOnly };
   for (const agentsDir of agentDirsOwnDefinitionScope(directory)) {
     const direct = join(agentsDir, `${subagentType}.md`);
     if (existsSync(direct)) return direct;
@@ -1097,8 +1099,8 @@ const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
 // Bytes read from the start of an agent definition file to find its frontmatter; the rest of the file is not read.
 const FRONTMATTER_READ_LIMIT = 64 * 1024;
 
-// The first file in agentsDir, or in a subdirectory of it, that declares <name>: a file <name>.md, or an .md file whose frontmatter
-// `name:` is <name>; null when there is none. A subdirectory is searched when it is a directory, or a symlink or junction that leads to
+// The first file in agentsDir, or in a subdirectory of it, that declares <name>: an .md file whose frontmatter
+// `name:` is <name>, or a file <name>.md unless walk.frontmatterNameOnly is set; null when there is none. A subdirectory is searched when it is a directory, or a symlink or junction that leads to
 // one; enterableDirectory says which links are not entered. walk is shared by the agents directories of one call: seen holds the realpath
 // of each directory searched, so a link back to one already searched is not searched again; entriesLeft is the entry budget; top is the
 // realpath of agentsDir. A directory or file that cannot be read declares nothing.
@@ -1133,7 +1135,8 @@ function searchAgentsDir(agentsDir, real, name, walk) {
         const found = target === null ? null : searchAgentsDir(path, target, name, walk);
         if (found !== null) return found;
       } else if (entry.name.endsWith('.md')) {
-        if (entry.name === `${name}.md` ? existsSync(path) : frontmatterDeclares(path, name)) return path;
+        const byFileName = !walk.frontmatterNameOnly && entry.name === `${name}.md` && existsSync(path);
+        if (byFileName || frontmatterDeclares(path, name)) return path;
       }
     }
     return null;
