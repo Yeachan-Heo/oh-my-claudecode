@@ -25,6 +25,7 @@ const edit = require('./lib/accounts-edit.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 
 hardenWindowsExeSearch();
 
@@ -388,6 +389,8 @@ async function main(argv, env, options = {}) {
 }
 
 if (require.main === module) {
+  // The switches of the user's settings.json go into the environment before main reads it.
+  loadUserSwitches(process.env);
   main(process.argv.slice(2), process.env).then((code) => {
     process.exitCode = code;
   });

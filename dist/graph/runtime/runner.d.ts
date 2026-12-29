@@ -12,6 +12,8 @@
  */
 import type { JournalRecord, RunOptions, RunResult } from "./types.js";
 import type { GraphSchedulerProjection, SealedGraphDescriptor } from "../types.js";
+export declare const DEFAULT_RUNS_ROOT_SEGMENTS: string[];
+export declare function outputRouteEnabled(): boolean;
 /** The projection of a run before any record is committed: the entry activations are ready. */
 export declare function initialRunProjection(stored: SealedGraphDescriptor): GraphSchedulerProjection;
 /**

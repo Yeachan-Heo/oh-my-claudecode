@@ -5,6 +5,7 @@ export interface SessionFrictionReportCommandOptions {
     since?: string;
     project?: string;
     json?: boolean;
+    hygiene?: boolean;
     workingDirectory?: string;
 }
 interface LoggerLike {

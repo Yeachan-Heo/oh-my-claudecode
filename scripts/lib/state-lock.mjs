@@ -117,10 +117,20 @@ export function processStartIdentity(pid, timeoutMs = 3000) {
   }
 }
 
+// The ps lstart text is rendered in the zone and locale of the process that runs ps. Reading it with both fixed gives every process
+// the same text for the same process.
+const PS_START_ENV = { LC_ALL: 'C', TZ: 'UTC' };
+
+function psStartText(pid, env) {
+  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env });
+  const out = ps.status === 0 ? ps.stdout.trim() : '';
+  return out === '' ? null : out;
+}
+
 /**
  * The start identity that the Chrome launcher and the remote runner record for a pid. On Windows it is processStartIdentity.
- * Elsewhere it is read the way those records always were: field 22 of /proc/<pid>/stat on Linux, the ps lstart text on other
- * Unix systems, so records written before stay valid. Null when the identity cannot be read, or the process is gone.
+ * On Linux it is field 22 of /proc/<pid>/stat. Elsewhere it is the ps lstart text read in UTC, so every process reads the same text.
+ * Null when the identity cannot be read, or the process is gone.
  */
 export function recordedStartIdentity(pid) {
   if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID === String(pid)) return null;
@@ -140,9 +150,7 @@ export function recordedStartIdentity(pid) {
       return null;
     }
   }
-  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' });
-  const out = ps.status === 0 ? ps.stdout.trim() : '';
-  return out === '' ? null : out;
+  return psStartText(pid, { ...process.env, ...PS_START_ENV });
 }
 
 /**
@@ -154,7 +162,11 @@ export function compareStartIdentity(pid, recorded) {
   if (typeof recorded !== 'string' || recorded === '') return 'unknown';
   const current = recordedStartIdentity(pid);
   if (current === null) return 'unknown';
-  return current === recorded ? 'same' : 'other';
+  if (current === recorded) return 'same';
+  // A record written before the text was read in UTC holds the text of the zone and locale of its writer. This process still reads
+  // that text when it runs in the same zone and locale.
+  if (process.platform !== 'linux' && process.platform !== 'win32' && psStartText(pid, process.env) === recorded) return 'same';
+  return 'other';
 }
 
 function mutationDbPath(lockPath) {

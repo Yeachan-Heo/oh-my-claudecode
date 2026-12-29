@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 /**
  * Typed path builders for all team state files.
  * All paths are relative to cwd.
@@ -55,6 +55,23 @@ export function canonicalTeamCwd(cwd) {
             return resolved;
         }
     }
+}
+/**
+ * Identity of the team owned by `cwd`: the canonical session state anchor of
+ * `cwd`. Any two directories of the same repository (its root and every
+ * subdirectory) yield the same identity; a linked worktree or a directory
+ * outside git is its own identity.
+ */
+export function teamIdentityCwd(cwd) {
+    return canonicalTeamCwd(resolveSessionStateAnchor(cwd));
+}
+/**
+ * The single derivation of a team's state root (the `.omc` directory that holds
+ * `state/team/{name}`). Every caller goes through this function; the panels'
+ * working directory is never used to pick the root.
+ */
+export function teamOmcRoot(cwd) {
+    return getOmcRoot(teamIdentityCwd(cwd));
 }
 function canonicalStoragePath(path) {
     let cursor = resolve(path);
@@ -164,6 +181,7 @@ export const TeamPaths = {
     recoveryIntent: (teamName, recoveryId) => `.omc/state/team/${teamName}/recovery/intents/${recoveryId}.json`,
     recoveryAttempts: (teamName) => `.omc/state/team/${teamName}/recovery/attempts`,
     recoveryAttempt: (teamName, recoveryId) => `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.json`,
+    recoveryRefusalSettlement: (teamName, recoveryId) => `.omc/state/team/${teamName}/recovery/refusal-settlement/${recoveryId}.json`,
     recoveryActivation: (teamName, recoveryId, paneAttemptId) => `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}`,
     recoveryReady: (teamName, recoveryId, paneAttemptId) => `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}/ready.json`,
     recoveryActivate: (teamName, recoveryId, paneAttemptId) => `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}/activate.json`,
@@ -199,13 +217,13 @@ export function absPath(cwd, relativePath) {
     if (isAbsolute(relativePath))
         return relativePath;
     if (relativePath === '.omc' || relativePath.startsWith('.omc/')) {
-        return join(getOmcRoot(cwd), relativePath.slice('.omc'.length).replace(/^\//, ''));
+        return join(teamOmcRoot(cwd), relativePath.slice('.omc'.length).replace(/^\//, ''));
     }
     return join(cwd, relativePath);
 }
 /** Canonical OMC storage root, with symlink aliases collapsed when possible. */
 export function canonicalTeamOmcRoot(cwd) {
-    return canonicalStoragePath(getOmcRoot(canonicalTeamCwd(cwd)));
+    return canonicalStoragePath(teamOmcRoot(cwd));
 }
 /**
  * Canonical absolute path for an OMC-relative state path.  Lifecycle and
@@ -215,8 +233,9 @@ export function canonicalTeamOmcRoot(cwd) {
 export function canonicalTeamStatePath(cwd, relativePath) {
     if (isAbsolute(relativePath)) {
         const target = resolve(relativePath);
-        const rawAnchor = resolve(getOmcRoot(canonicalTeamCwd(cwd)));
-        const suffix = relative(rawAnchor, target);
+        // teamOmcRoot() is canonical for every spelling of cwd, so the suffix test
+        // against it maps any path under the team root onto the canonical root.
+        const suffix = relative(teamOmcRoot(cwd), target);
         if (suffix !== '..' && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix)) {
             return join(canonicalTeamOmcRoot(cwd), suffix);
         }

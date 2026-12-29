@@ -5,4 +5,5 @@ export interface ParsedAutoresearchArgs {
     deprecated: true;
 }
 export declare function parseAutoresearchArgs(args: readonly string[]): ParsedAutoresearchArgs;
+/** @deprecated The omc autoresearch command is deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export declare function autoresearchCommand(args: string[]): Promise<void>;

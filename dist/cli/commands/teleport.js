@@ -264,14 +264,16 @@ function sanitize(str, maxLen = 30) {
 /**
  * Get current git repo info
  */
-function getCurrentRepo() {
+function getCurrentRepo(cwd) {
     try {
         const root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+            cwd,
             encoding: 'utf-8',
             timeout: 5000,
             windowsHide: true,
         }).trim();
         const remoteUrl = execFileSync('git', ['remote', 'get-url', 'origin'], {
+            cwd,
             encoding: 'utf-8',
             timeout: 5000,
             windowsHide: true,
@@ -395,7 +397,7 @@ export async function teleportCommand(ref, options) {
     const baseBranch = options.base || 'main';
     const worktreeRoot = options.worktreePath || DEFAULT_WORKTREE_ROOT;
     // Get current repo info
-    const currentRepo = getCurrentRepo();
+    const currentRepo = getCurrentRepo(options.cwd);
     if (!currentRepo) {
         const error = 'Not in a git repository. Run this command from within a git repo.';
         if (!options.json) {

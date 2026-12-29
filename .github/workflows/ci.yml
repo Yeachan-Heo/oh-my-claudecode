@@ -154,7 +154,7 @@ jobs:
           echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
 
       - name: Run browser launcher suites
-        run: npx vitest run tests/scripts/browser-mcp.test.ts
+        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
 
   test-windows:
     name: Test (Windows path suite)
@@ -441,6 +441,9 @@ jobs:
       # The shipping gate requires bridge/repo-map-refresh.cjs; it is gitignored, so a clean checkout builds it here.
       - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
+
+      - name: Generate Firefox hub bundle
+        run: node scripts/build-firefox-hub.mjs
 
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
@@ -830,6 +833,9 @@ jobs:
 
       - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
+
+      - name: Generate Firefox hub bundle
+        run: node scripts/build-firefox-hub.mjs
 
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify

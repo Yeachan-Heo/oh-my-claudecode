@@ -19,6 +19,7 @@ const { BatchError } = require('./lib/batch-plan.cjs');
 const { contextOf } = require('./lib/batch-context.cjs');
 const engine = require('./lib/batch-engine.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 
 hardenWindowsExeSearch();
 
@@ -104,6 +105,8 @@ async function main(argv, env) {
   }
 }
 
+// The switches of the user's settings.json go into the environment before main reads it.
+loadUserSwitches(process.env);
 main(process.argv.slice(2), process.env).then(
   (lines) => {
     for (const line of lines) console.log(line);

@@ -22,6 +22,13 @@ function sanitizeConflictPath(path) {
     return path.replace(/[`\r\n]/g, '?');
 }
 /**
+ * Single-quote one value for the POSIX shell recipe, so `$(...)`, `;`, spaces
+ * and a leading `-` stay one literal argument.
+ */
+function shellQuote(value) {
+    return `'${value.replace(/'/g, "'\\''")}'`;
+}
+/**
  * Format a merge conflict notification destined for the leader inbox.
  * Pure: same input → same output.
  */
@@ -30,6 +37,7 @@ export function formatMergeConflictForLeader(args) {
     const ts = new Date(observedAt).toISOString();
     const safeFiles = conflictingFiles.map(sanitizeConflictPath);
     const fileList = safeFiles.map((f) => `- \`${f}\``).join('\n');
+    const shellFiles = safeFiles.map(shellQuote).join(' ');
     return `### Merge conflict: ${workerName} → ${leaderBranch}
 
 **Worker branch:** \`${workerBranch}\`
@@ -43,9 +51,9 @@ ${fileList}
 **Leader: choose strategy.** To resolve, run:
 
 \`\`\`sh
-git checkout ${leaderBranch} && git merge --no-ff ${workerBranch}
+git checkout ${shellQuote(leaderBranch)} && git merge --no-ff ${shellQuote(workerBranch)}
 # resolve conflicts in the files listed above
-git add ${safeFiles.join(' ')}
+git add -- ${shellFiles}
 git commit
 \`\`\`
 

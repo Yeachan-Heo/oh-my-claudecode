@@ -9,6 +9,7 @@
  * - Store version metadata for installed components
  * - Configurable update notifications
  */
+import { type SpawnSyncOptions } from 'child_process';
 import { TaskTool } from '../hooks/beads-context/types.js';
 import type { NotificationConfig } from '../notifications/types.js';
 /** GitHub repository information */
@@ -23,7 +24,10 @@ export declare function syncPluginCache(verbose?: boolean): {
     activeRootsSynced: boolean;
     errors: string[];
 };
-/** Installation paths (respects CLAUDE_CONFIG_DIR env var) */
+/**
+ * Installation paths (respects CLAUDE_CONFIG_DIR env var at import time).
+ * Functions resolve their files per call, so a later change to the env var is honored.
+ */
 export declare const CLAUDE_CONFIG_DIR: string;
 export declare const VERSION_FILE: string;
 export declare const CONFIG_FILE: string;
@@ -126,6 +130,11 @@ export interface OMCConfig {
     /** Absolute path to the Node.js binary detected at setup time.
      *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
     nodeBinary?: string;
+    /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
+    telemetry?: {
+        enabled?: boolean;
+        endpoint?: string;
+    };
 }
 /**
  * Read the OMC configuration
@@ -140,12 +149,6 @@ export declare function isSilentAutoUpdateEnabled(): boolean;
  * Returns true by default - users must explicitly opt out
  */
 export declare function isAutoUpgradePromptEnabled(): boolean;
-/**
- * Check if team feature is enabled
- * Returns false by default - requires explicit opt-in
- * Checks ~/.claude/settings.json first, then env var fallback
- */
-export declare function isTeamEnabled(): boolean;
 /**
  * Version metadata stored after installation
  */
@@ -219,10 +222,14 @@ export declare function fetchLatestRelease(): Promise<ReleaseInfo>;
  * Returns: -1 if a < b, 0 if a == b, 1 if a > b
  */
 export declare function compareVersions(a: string, b: string): number;
+export interface CheckForUpdatesOptions {
+    /** Do not wait for telemetry sends; set by the silent paths that run inside the SessionStart hook. */
+    background?: boolean;
+}
 /**
  * Check for available updates
  */
-export declare function checkForUpdates(): Promise<UpdateCheckResult>;
+export declare function checkForUpdates(options?: CheckForUpdatesOptions): Promise<UpdateCheckResult>;
 /**
  * Reconcile runtime state after update
  *
@@ -234,16 +241,24 @@ export declare function reconcileUpdateRuntime(options?: {
     skipGracePeriod?: boolean;
     pluginCacheAlreadySynced?: boolean;
 }): UpdateReconcileResult;
-/**
- * Download and execute the install script to perform an update
- */
-export declare function performUpdate(options?: {
+export interface PerformUpdateOptions {
     skipConfirmation?: boolean;
     verbose?: boolean;
     standalone?: boolean;
     clean?: boolean;
     unattended?: boolean;
-}): Promise<UpdateResult>;
+    /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
+    background?: boolean;
+    /** Silent-path log file that receives the update-reconcile warnings (used with `unattended`). */
+    logFile?: string;
+}
+/**
+ * Download and execute the install script to perform an update
+ *
+ * Holds the shared update lock for the whole install and reconcile, so a silent auto-update and a manual `omc update` never run
+ * at once. A busy lock installs nothing and says so. `omc update --check` does not reach this function.
+ */
+export declare function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult>;
 /**
  * Get a formatted update notification message
  */
@@ -276,6 +291,11 @@ export interface SilentUpdateConfig {
     maxRetries?: number;
 }
 /**
+ * Runs the update-reconcile child. Non-verbose runs capture its stderr and hand it to `sink`,
+ * so hand-edit warnings printed by the child reach the user or the silent update log.
+ */
+export declare function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void;
+/**
  * Perform a completely silent update check and installation
  *
  * This function runs without any user interaction or console output.
@@ -291,7 +311,9 @@ export interface SilentUpdateConfig {
  * @param config - Silent update configuration
  * @returns Promise resolving to update result or null if skipped
  *
- * @deprecated Use `omc update` for manual updates; removal in the next major.
+ * Callers:
+ * - `omc update --background` (src/cli/index.ts), which the standalone SessionStart hook starts detached when silentAutoUpdate is true.
+ * - initSilentAutoUpdate, which the session-start path of src/hooks/bridge.ts calls. scripts/session-start.mjs (the plugin hook) does not.
  */
 export declare function silentAutoUpdate(config?: SilentUpdateConfig): Promise<UpdateResult | null>;
 /**
@@ -321,6 +343,6 @@ export declare function getPendingUpdateVersion(): string | null;
  *
  * @param config - Silent update configuration
  *
- * @deprecated Use `omc update` for manual updates; removal in the next major.
+ * Caller: src/hooks/bridge.ts, on the session-start path of the bridge. The plugin hook (scripts/session-start.mjs) does not call it.
  */
 export declare function initSilentAutoUpdate(config?: SilentUpdateConfig): void;

@@ -1,9 +1,9 @@
-import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { z } from 'zod';
 import { allCustomTools, toSdkToolFormat } from '../../tools/index.js';
 import { getAgentDefinitions } from '../../agents/definitions.js';
+import { sha256, sortJson, stableStringify } from '../../lib/stable-hash.js';
 export const CAPABILITIES_LOCK_SCHEMA_VERSION = '1.0';
 export const DEFAULT_CAPABILITIES_LOCKFILE = 'omc-capabilities.lock.json';
 const FIXTURE_KINDS = [
@@ -14,23 +14,6 @@ const FIXTURE_KINDS = [
     'no_hallucinated_tool',
     'tool_restraint',
 ];
-function stableStringify(value) {
-    return JSON.stringify(sortJson(value), null, 2);
-}
-function sortJson(value) {
-    if (Array.isArray(value)) {
-        return value.map(sortJson);
-    }
-    if (value && typeof value === 'object') {
-        return Object.fromEntries(Object.entries(value)
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([key, entry]) => [key, sortJson(entry)]));
-    }
-    return value;
-}
-function sha256(value) {
-    return createHash('sha256').update(value).digest('hex');
-}
 function resolveLockfilePath(lockfile) {
     return resolve(process.cwd(), lockfile ?? DEFAULT_CAPABILITIES_LOCKFILE);
 }

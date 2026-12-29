@@ -4,11 +4,28 @@
  */
 import { execFile } from 'child_process';
 import { existsSync } from 'fs';
-import { join } from 'path';
+import { delimiter, isAbsolute, join } from 'path';
 const PROBE_TIMEOUT_MS = 30_000;
-export const runProbe = (command, args) => new Promise((resolve) => {
-    execFile(command, args, { timeout: PROBE_TIMEOUT_MS, windowsHide: true }, (error) => resolve(error === null));
+export const runProbe = (command, args, env) => new Promise((resolve) => {
+    execFile(command, args, { env, timeout: PROBE_TIMEOUT_MS, windowsHide: true }, (error) => resolve(error === null));
 });
+/**
+ * The pyghidra check's program. `python3 -c` puts the working directory ('') on sys.path; dropping it keeps a
+ * repository's pyghidra.py from being imported.
+ */
+export const PYGHIDRA_PROBE_SCRIPT = 'import sys; sys.path[:] = [p for p in sys.path if p]; import pyghidra';
+/**
+ * The pyghidra probe's environment: PYTHONPATH keeps only its non-empty absolute entries. An empty entry makes python3
+ * put the working directory on sys.path again, so the script alone does not keep a repository's pyghidra.py out.
+ */
+function probeEnv(env) {
+    const childEnv = { ...env };
+    delete childEnv.PYTHONPATH;
+    const entries = (env.PYTHONPATH ?? '').split(delimiter).filter((entry) => entry !== '' && isAbsolute(entry));
+    if (entries.length > 0)
+        childEnv.PYTHONPATH = entries.join(delimiter);
+    return childEnv;
+}
 /** The three checks, in order: Ghidra, the JDK, pyghidra. */
 export async function diagnoseBinary(env, run = runProbe) {
     const dir = env.GHIDRA_INSTALL_DIR?.trim();
@@ -26,7 +43,7 @@ export async function diagnoseBinary(env, run = runProbe) {
     const jdk = jdkOk
         ? { id: 'jdk', ok: true, message: 'javac runs' }
         : { id: 'jdk', ok: false, message: 'javac did not run: install a JDK (Ghidra needs JDK 17 or later)' };
-    const pyghidraOk = await run('python3', ['-c', 'import pyghidra']);
+    const pyghidraOk = await run('python3', ['-c', PYGHIDRA_PROBE_SCRIPT], probeEnv(env));
     const pyghidra = pyghidraOk
         ? { id: 'pyghidra', ok: true, message: 'pyghidra imports' }
         : { id: 'pyghidra', ok: false, message: 'pyghidra cannot be imported: install it for python3 (pip install pyghidra)' };

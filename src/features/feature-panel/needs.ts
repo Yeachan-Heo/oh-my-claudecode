@@ -6,17 +6,23 @@
  * writes nothing: a file it reads is read as it is, with no pin or cache written on the way.
  */
 
-import { findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../scripts/lib/browser-detect.mjs';
+import { findFirefox, findOnPath, findPlaywrightFirefox, isSnapFirefox, profileExecutable } from '../../../scripts/lib/browser-detect.mjs';
 // @ts-expect-error browser-profiles.mjs is a standalone JavaScript module without a declaration file
 import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { registeredBrowserProfile } from './adapters/browser.js';
-import { getNotificationConfig, getReplyListenerPlatformConfig, replyEnabledOf } from '../../notifications/config.js';
+import { REGISTRY } from './registry.js';
+import {
+  getNotificationConfig,
+  getReplyListenerPlatformConfig,
+  notificationsFileIsJson,
+  replyEnabledOf,
+} from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ConfigRead } from './config-store.js';
-import type { CheckName, ConfigFile, Need, NeedWhen } from './types.js';
+import type { CheckName, ConfigFile, Gap, Need, NeedWhen, OnOff, Registry, Switch, SwitchId } from './types.js';
 
 export interface NeedContext {
   /** The value a variable has in the first layer that sets it; undefined when no layer does. */
@@ -42,6 +48,7 @@ export interface CheckResult {
 interface BrowserProfile {
   mode: 'managed' | 'attach';
   browser: 'chrome' | 'firefox';
+  driver: 'native' | 'playwright';
   executablePath?: string;
 }
 
@@ -54,6 +61,8 @@ const MEDIA_TEXT = 'Add a video or music model to the media config.';
 const BROWSER_CHROME_TEXT = 'Install Chrome, Chromium or Brave, or set CHROME_PATH to a browser executable.';
 const BROWSER_EXECUTABLE_TEXT = 'Set the executablePath of the browser profile to a browser executable.';
 const BROWSER_FIREFOX_TEXT = `Install Firefox for Playwright: npx @playwright/mcp@${PLAYWRIGHT_MCP_VERSION} install-browser firefox.`;
+const BROWSER_FIREFOX_NATIVE_TEXT = 'Install Firefox, or set the executablePath of the browser profile to a Firefox executable.';
+const BROWSER_FIREFOX_SNAP_TEXT = 'Firefox from Snap cannot read the profile folder: install Firefox from the Mozilla deb package or mozilla.org, or set the driver of the browser profile to playwright.';
 const BROWSER_CONFIG_TEXT = 'Fix the browser profiles in the config file.';
 const MEDIA_CONFIG_TEXT = 'Fix the media settings in the config file.';
 const PROFILE_CONFIG_TEXT = 'Fix the provider profiles file.';
@@ -180,7 +189,8 @@ function browserProfileName(env: NodeJS.ProcessEnv): string {
 
 /**
  * Whether the browser of the chosen profile can start, found by its files only. An attach profile needs no program. A
- * Firefox profile needs Playwright's Firefox folder. A Chrome-family profile needs the browser profileExecutable finds, which
+ * Firefox profile needs the Firefox findFirefox finds, which is not a Snap package, and a playwright Firefox profile needs Playwright's Firefox folder. A
+ * Chrome-family profile needs the browser profileExecutable finds, which
  * reads CHROME_PATH first, or the executablePath of the profile.
  */
 function browserResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResult {
@@ -193,6 +203,11 @@ function browserResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResul
   if (profile === undefined) return { met: null, text: BROWSER_CONFIG_TEXT };
   if (profile.mode === 'attach') return { met: true, text: BROWSER_CHROME_TEXT };
   if (profile.browser === 'firefox') {
+    if (profile.driver === 'native') {
+      const firefox = findFirefox({ executablePath: profile.executablePath, env });
+      if (firefox !== null && isSnapFirefox(firefox)) return { met: false, text: BROWSER_FIREFOX_SNAP_TEXT };
+      return { met: firefox !== null, text: BROWSER_FIREFOX_NATIVE_TEXT };
+    }
     return { met: findPlaywrightFirefox({ env }) !== null, text: BROWSER_FIREFOX_TEXT };
   }
   try {
@@ -247,6 +262,42 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
   return need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
 }
 
+/**
+ * The need `notifications.enabled`, decided in the order getNotificationConfig reads the file. A profile named by OMC_NOTIFY_PROFILE decides
+ * alone when it exists in `notificationProfiles`. Without one, an existing `notifications` section decides. Without either, the environment
+ * decides, as on origin/dev, and `blockRequired` asks for the key. The need is met when the decider has `enabled: true`. An enabled profile
+ * that is not named meets nothing, and the legacy `stopHookCallbacks` block never meets it. A read that fails counts as no key, and a value
+ * that is null, false, 0 or empty counts as absent, as it does in getNotificationConfig.
+ */
+function notificationsNeedOf(context: NeedContext, file: ConfigFile, blockRequired: boolean): string[] {
+  const keyOf = (path: string): unknown => {
+    const read = context.config(file, path);
+    return read.ok && read.present && read.value ? read.value : undefined;
+  };
+  const section = keyOf('notifications');
+  const profilesRaw = keyOf('notificationProfiles');
+  const profiles: Record<string, unknown> = isObjectValue(profilesRaw) ? profilesRaw : {};
+  const enabledNames = Object.entries(profiles)
+    .filter(([, profile]) => isObjectValue(profile) && profile.enabled === true)
+    .map(([name]) => name);
+  const hint = enabledNames.length === 0 ? '' : `, or name an enabled profile in OMC_NOTIFY_PROFILE: ${enabledNames.join(', ')}`;
+
+  const selected = context.envValue('OMC_NOTIFY_PROFILE');
+  // The same lookup as getNotificationConfig: a name that is not in the file falls through to the section below.
+  const named = selected && profilesRaw ? (profilesRaw as Record<string, unknown>)[selected] : undefined;
+  if (selected && named) {
+    return isObjectValue(named) && named.enabled === true ? [] : [`Set notificationProfiles.${selected}.enabled to true in the config file.`];
+  }
+  if (section !== undefined) {
+    return isObjectValue(section) && section.enabled === true ? [] : [`Set notifications.enabled to true in the config file${hint}.`];
+  }
+  return blockRequired ? [`Set notifications.enabled in the config file${hint}.`] : [];
+}
+
+function isObjectValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 /** Whether the condition of a need holds: its variable has the value, or, with `not`, any other value. */
 function whenHolds(when: NeedWhen, context: NeedContext): boolean {
   const holds = context.envValue(when.env) === when.value;
@@ -267,7 +318,7 @@ export function activeLeafNeeds(needs: readonly Need[], context: NeedContext): N
   });
 }
 
-function missingOf(need: Need, context: NeedContext): string[] {
+function missingOf(need: Need, context: NeedContext, registry: Registry): string[] {
   // A need with a condition is not checked while the condition does not hold.
   if (!needActive(need, context)) return [];
   switch (need.kind) {
@@ -288,18 +339,24 @@ function missingOf(need: Need, context: NeedContext): string[] {
       };
       return need.anyOf.some(holds) ? [] : [`Set ${envNeedNames(need).join(' or ')}.`];
     }
-    case 'feature':
-      return need.anyOf.some((id) => context.featureOn(id)) ? [] : [`Turn on ${need.anyOf.join(' or ')} first.`];
+    case 'feature': {
+      if (need.anyOf.some((id) => context.featureOn(id))) return [];
+      const names = need.anyOf.join(' or ');
+      // A feature the panel cannot see is never shown as on, so the sentence says the panel cannot tell.
+      return unseenNeed(need, registry)
+        ? [`Turn on ${names} first; the panel cannot see whether ${need.anyOf.length > 1 ? 'they are' : 'it is'} on.`]
+        : [`Turn on ${names} first.`];
+    }
     case 'listed':
       return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
     case 'config': {
+      // The sender reads this file with JSON.parse and reads a file that fails it as if it had no sections, so the key values do not decide.
+      if (need.file === 'omc-config' && need.path === 'notifications.enabled' && !notificationsFileIsJson()) {
+        return ['The config file .omc-config.json is not valid JSON, so OMC does not read it: remove comments and trailing commas.'];
+      }
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
-      if (need.path === 'notifications.enabled' && need.blockRequired !== true) {
-        // getNotificationConfig reads the notifications block first; without one, the environment alone turns notifications on.
-        const block = context.config(need.file, 'notifications');
-        if (block.ok && (!block.present || !block.value)) return [];
-      }
+      if (need.path === 'notifications.enabled') return notificationsNeedOf(context, need.file, need.blockRequired === true);
       return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
     }
     case 'command': {
@@ -323,7 +380,7 @@ function missingOf(need: Need, context: NeedContext): string[] {
       // A member whose own condition does not hold is left out: it neither meets the need nor is missing.
       const members = need.of.filter((member) => needActive(member, context));
       if (members.length === 0) return [];
-      const missing = members.map((member) => missingOf(member, context));
+      const missing = members.map((member) => missingOf(member, context, registry));
       if (missing.some((sentences) => sentences.length === 0)) return [];
       return [missing.map((sentences) => sentences.join(' ')).join(' Or: ')];
     }
@@ -331,8 +388,8 @@ function missingOf(need: Need, context: NeedContext): string[] {
 }
 
 /** The sentences of every need that is not met, in the order of `needs`. */
-export function missingNeeds(needs: readonly Need[], context: NeedContext): string[] {
-  return needs.flatMap((need) => missingOf(need, context));
+export function missingNeeds(needs: readonly Need[], context: NeedContext, registry: Registry = REGISTRY): string[] {
+  return needs.flatMap((need) => missingOf(need, context, registry));
 }
 
 /**
@@ -345,4 +402,154 @@ export function featureChoices(need: Need): string[][] {
     return [need.of.flatMap((member) => (member.kind === 'feature' ? member.anyOf : []))];
   }
   return [];
+}
+
+/**
+ * The features that the active needs of a feature depend on, as alternative lists, for `requires`. A need of features alone gives one
+ * list. A need that mixes features with other needs gives its list only while those other needs are unmet: then turning the features
+ * off stops the feature; while one of them holds, it does not.
+ */
+export function requiredChoices(needs: readonly Need[], context: NeedContext, registry: Registry = REGISTRY): string[][] {
+  return needs.flatMap((need) => {
+    if (!needActive(need, context)) return [];
+    if (need.kind === 'feature') return [need.anyOf];
+    if (need.kind !== 'any') {
+      // A variable, list item or check that the switch of another feature sets: that feature carries the need.
+      const ids = switchesOf(need, registry).filter((id) => !id.startsWith('option:'));
+      return ids.length > 0 ? [ids] : [];
+    }
+    const leaves = activeLeafNeeds([need], context);
+    const features = leaves.flatMap((leaf) => (leaf.kind === 'feature' ? leaf.anyOf : []));
+    if (features.length === 0) return [];
+    const others = leaves.filter((leaf) => leaf.kind !== 'feature');
+    return others.every((leaf) => missingOf(leaf, context, registry).length > 0) ? [features] : [];
+  });
+}
+
+/** The variable a switch reads through `env`, `list` or `command`. */
+function variableName(sw: Switch): string | undefined {
+  if (sw.kind === 'env' || sw.kind === 'list') return sw.env;
+  if (sw.kind === 'command') return sw.env?.env;
+  return undefined;
+}
+
+/** The on/off values of a switch that writes a variable (`env`, or the variable of a `command`). Undefined for a list or a config switch. */
+function onOffOf(sw: Switch): OnOff | undefined {
+  if (sw.kind === 'env') return sw;
+  if (sw.kind === 'command') return sw.env;
+  return undefined;
+}
+
+/** Whether the switch turns on for the value: its `on`, an `onAlso` value or one of its modes. No value given: any switch. */
+function acceptsValue(sw: Switch, value: string | undefined): boolean {
+  if (value === undefined) return true;
+  const onOff = onOffOf(sw);
+  if (onOff === undefined) return false;
+  return value === onOff.on || onOff.onAlso?.includes(value) === true || onOff.modes?.some((mode) => mode.value === value) === true;
+}
+
+/** The ids of the features and options (`option:<name>`) whose switch matches. */
+function switchIdsWhere(registry: Registry, matches: (sw: Switch) => boolean): SwitchId[] {
+  const features = registry.features.filter((feature) => matches(feature.switch)).map((feature) => feature.id);
+  const options = registry.settings.flatMap((setting) =>
+    setting.kind === 'option' && matches(setting.switch) ? [`option:${setting.name}`] : [],
+  );
+  return [...features, ...options];
+}
+
+/**
+ * The switches that can meet a need by themselves: feature ids, or `option:<name>` for an option. An `env` need is met by a switch
+ * only when every one of its names has such a switch (and, with `values`, the switch turns on for that value). Empty when none.
+ */
+export function switchesOf(need: Need, registry: Registry): SwitchId[] {
+  switch (need.kind) {
+    case 'feature':
+      return [...need.anyOf];
+    case 'listed':
+      return switchIdsWhere(registry, (sw) => sw.kind === 'list' && sw.env === need.env && sw.item === need.item);
+    case 'env': {
+      const values: Record<string, string> = need.values ?? {};
+      const ids = new Set<SwitchId>();
+      for (const name of need.anyOf) {
+        const found = switchIdsWhere(registry, (sw) => variableName(sw) === name && acceptsValue(sw, values[name]));
+        if (found.length === 0) return [];
+        for (const id of found) ids.add(id);
+      }
+      return [...ids];
+    }
+    case 'config':
+      return switchIdsWhere(registry, (sw) => sw.kind === 'config' && sw.file === need.file && sw.path === need.path);
+    case 'check':
+      return need.name === 'reply-listening' ? ['reply-enabled'] : [];
+    case 'any':
+      return [...new Set(need.of.flatMap((member) => switchesOf(member, registry)))];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Whether the panel cannot see a feature's state: its switch is a manual one with no variable. The user turns such a feature on by
+ * hand, so the panel reads no value for it.
+ */
+function unseenFeature(registry: Registry, id: string): boolean {
+  const feature = registry.features.find((candidate) => candidate.id === id);
+  return feature?.switch.kind === 'manual' && feature.switch.env === undefined;
+}
+
+/** A feature need that the panel cannot check: every feature it names is one the panel cannot see. */
+function unseenNeed(need: Extract<Need, { kind: 'feature' }>, registry: Registry): boolean {
+  return need.anyOf.length > 0 && need.anyOf.every((id) => unseenFeature(registry, id));
+}
+
+/** The gaps of one need that generic rules give: `switch` when a switch can meet it, else `missing`. */
+function gapsByKind(need: Need, texts: readonly string[], registry: Registry): Gap[] {
+  const anyOf = switchesOf(need, registry);
+  return texts.map((text): Gap => (anyOf.length > 0 ? { kind: 'switch', text, anyOf } : { kind: 'missing', text }));
+}
+
+/**
+ * The gaps of one need, with the kind of each: `unchecked` when the panel cannot see it, `switch` when a switch can meet it, else
+ * `missing`. The text of each gap is the sentence `missingOf` gives, so `gapsOf(...).map(g => g.text)` equals `missingNeeds`.
+ */
+export function gapsOf(need: Need, context: NeedContext, registry: Registry): Gap[] {
+  if (!needActive(need, context)) return [];
+  const texts = missingOf(need, context, registry);
+  if (texts.length === 0) return [];
+  switch (need.kind) {
+    case 'program': {
+      // A version is never checked here: a program that is found but needs a version is unchecked.
+      const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);
+      return [{ kind: found ? 'unchecked' : 'missing', text: texts[0] }];
+    }
+    case 'command': {
+      // The run is never seen by the panel; a check of the command gives its own gaps.
+      const checks = need.check === undefined ? [] : gapsOf({ kind: 'check', name: need.check }, context, registry);
+      return [{ kind: 'unchecked', text: texts[0] }, ...checks];
+    }
+    case 'check':
+      return checkResult(need.name, context).met === null
+        ? [{ kind: 'unchecked', text: texts[0] }]
+        : gapsByKind(need, texts, registry);
+    case 'any': {
+      const members = need.of.filter((member) => needActive(member, context));
+      const memberGaps = members.flatMap((member) => gapsOf(member, context, registry));
+      if (memberGaps.some((gap) => gap.kind === 'unchecked')) return [{ kind: 'unchecked', text: texts[0] }];
+      if (memberGaps.some((gap) => gap.kind === 'switch')) return [{ kind: 'switch', text: texts[0], anyOf: switchesOf(need, registry) }];
+      return [{ kind: 'missing', text: texts[0] }];
+    }
+    case 'feature':
+      // The user turns such a feature on by hand and the panel reads no value for it, so it blocks nothing.
+      return unseenNeed(need, registry) ? [{ kind: 'unchecked', text: texts[0] }] : gapsByKind(need, texts, registry);
+    case 'platform':
+    case 'node':
+      return texts.map((text): Gap => ({ kind: 'missing', text }));
+    default:
+      return gapsByKind(need, texts, registry);
+  }
+}
+
+/** The gaps of every need that is not met, in the order of `needs`. `missingNeeds` gives their texts. */
+export function missingGaps(needs: readonly Need[], context: NeedContext, registry: Registry): Gap[] {
+  return needs.flatMap((need) => gapsOf(need, context, registry));
 }

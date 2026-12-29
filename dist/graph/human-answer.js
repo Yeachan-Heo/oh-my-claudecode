@@ -32,7 +32,8 @@ export function checkHumanAnswer(fields, value, fileOf) {
     }
     const answer = {};
     for (const field of fields) {
-        const raw = input[field.name];
+        // An own key only: a field named like an Object.prototype member (`constructor`) is omitted when the answer leaves it out.
+        const raw = Object.hasOwn(input, field.name) ? input[field.name] : undefined;
         if (raw === undefined) {
             if (field.required) {
                 throw new HumanAnswerInvalidError(`missing required field ${field.name}`);

@@ -134,6 +134,8 @@ export interface AutopilotState {
     /** Metrics and timestamps */
     started_at: string;
     completed_at: string | null;
+    /** Written by the autopilot skill before a pause, null on resume; a string Date.parse reads pauses the run */
+    paused_at?: string | null;
     phase_durations: Record<string, number>;
     total_agents_spawned: number;
     wisdom_entries: number;

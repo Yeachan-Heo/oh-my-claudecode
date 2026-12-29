@@ -494,7 +494,8 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect((await launch(f)).status).toBe(0);
     await waitReady(f);
     writeFileSync(join(f.dir, 'fail-forever'), '');
-    expect(await waitProcessGone(serverPid(f), 8000)).toBe(true);
+    // Up to readyTimeoutMs (3 s), one tick (1 s), one probe (2 s) and the wait before SIGKILL (5 s), plus room for a busy runner.
+    expect(await waitProcessGone(serverPid(f), 20000)).toBe(true);
     rmSync(join(f.dir, 'fail-forever'));
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
