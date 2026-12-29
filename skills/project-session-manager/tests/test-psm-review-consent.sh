@@ -658,6 +658,20 @@ review_ok "read-only with a tmux session that cannot be created: psm review succ
 check_eq "read-only with a tmux session that cannot be created: the warning is printed" yes "$(grep -qF -- "$READONLY_WARN" "$OUT" && echo yes || echo no)"
 check_eq "read-only with a tmux session that cannot be created: claude is not started" no "$(logged '--strict-mcp-config')"
 
+# --- the tmux warnings of psm review: a session that exists, and a session that cannot be created ---
+
+new_fork_case tmux-warning-exists
+: > "$TMUX_STATE"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7 false false
+review_ok "a tmux session that exists: psm review succeeds"
+check_eq "a tmux session that exists: the warning is printed" yes "$(grep -qF 'Tmux session already exists' "$OUT" && echo yes || echo no)"
+check_eq "a tmux session that exists: no new session is created" no "$(logged 'new-session')"
+
+new_fork_case tmux-warning-not-created
+run_psm TMUX_STATE="${CASE_DIR}/no-such-dir/tmux-state" OMC_PSM_PR_CONSENT=1 review o/r#7 false false
+review_ok "a tmux session that cannot be created: psm review succeeds"
+check_eq "a tmux session that cannot be created: the warning is printed" yes "$(grep -qF 'Could not create tmux session' "$OUT" && echo yes || echo no)"
+
 # --- review, approve, review: the second review recreates the session with the normal arguments ---
 
 new_fork_case approve-cycle

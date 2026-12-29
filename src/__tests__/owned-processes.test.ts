@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { once } from 'events';
 import { randomUUID } from 'crypto';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
-import { listOwned, registerOwned, unregisterOwned } from '../../scripts/lib/owned-processes.mjs';
+import { groupAlive, listOwned, registerOwned, unregisterOwned } from '../../scripts/lib/owned-processes.mjs';
 import { dispatch } from '../../scripts/lib/council/runner.mjs';
 // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
@@ -112,6 +112,28 @@ describe('owned process registry', () => {
         // The group has already ended.
       }
     }
+  });
+
+  // Same pattern as the zombie test in advisor-limit.test.mjs (L21): the parent does not reap the leader, and the synchronous waits
+  // below keep the event loop from collecting it, so it stays a zombie with its group id.
+  it.skipIf(process.platform !== 'linux')('reads a group whose only member is a zombie as not alive', () => {
+    const leader = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+    children.push(leader);
+    const pid = leader.pid as number;
+    expect(groupAlive(pid)).toBe(true);
+
+    leader.kill('SIGKILL');
+    const zombie = () => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+      } catch {
+        return false;
+      }
+    };
+    for (let tries = 100; !zombie() && tries > 0; tries -= 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    expect(zombie(), 'the leader did not become a zombie').toBe(true);
+    expect(groupAlive(pid)).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('keeps a group record while its group lives, then removes it at the next registration once the group is gone', async () => {

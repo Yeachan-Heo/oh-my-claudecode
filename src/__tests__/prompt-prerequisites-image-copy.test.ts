@@ -208,6 +208,7 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
     // Opening a FIFO without a writer blocks, so a hook that opens it runs into the timeout of runScript.
     postTool(sb, 'Read', { file_path: copy }, DOWNSCALE);
     expect(completedNames(stateOf(sb) as string)).toEqual([]);
+    expect(entriesUnder(dirname(dirname(copy))).filter((path) => basename(path).startsWith('image-source-'))).toEqual([]);
   }, 60_000);
 
   it.skipIf(copyOff)('keeps no source record in a session without prerequisites', () => {
@@ -246,11 +247,12 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
     ].join('\n'));
     postTool(sb, 'Read', { file_path: copyPath }, {
       ...DOWNSCALE,
-      NODE_OPTIONS: `--require="${preload}"`,
+      NODE_OPTIONS: `--require="${preload.replace(/\\/g, '/')}"`,
       OMC_TEST_READ_LOG: log,
     });
 
     const reads = existsSync(log) ? readFileSync(log, 'utf8').split('\n') : [];
+    expect(reads.some((line) => line.includes('wide.png'))).toBe(true);
     expect(reads.some((line) => line.includes('oversized.png'))).toBe(false);
     expect(completedNames(stateOf(sb) as string)).toEqual(['wide.png']);
   });

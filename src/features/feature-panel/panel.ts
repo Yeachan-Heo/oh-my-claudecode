@@ -183,8 +183,11 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   };
   const problem = userProblem;
   const projectProblem = local.problem ?? project.problem;
-  const projectProblemFile =
-    local.problem !== undefined ? '.claude/settings.local.json' : project.problem !== undefined ? '.claude/settings.json' : undefined;
+  const badProjectFiles = [
+    ...(local.problem !== undefined ? ['.claude/settings.local.json'] : []),
+    ...(project.problem !== undefined ? ['.claude/settings.json'] : []),
+  ];
+  const projectProblemFile = badProjectFiles.length === 0 ? undefined : badProjectFiles.join(' and ');
   return {
     session: {
       problem,
@@ -444,7 +447,10 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
     if (reader !== undefined) return { ...unsetState(sw.env, whenUnset, reader, ctx), canToggle: true, revision };
     return { state: (sw.unsetItems ?? []).includes(sw.item) ? 'on' : 'off', source: 'default', canToggle: true, revision };
   }
-  if (typeof found.value !== 'string') return { state: 'custom', source: found.source, canToggle: true, revision };
+  if (typeof found.value !== 'string') {
+    const note = 'The variable is not a text value; fix it by hand.';
+    return { state: 'custom', source: found.source, note, canToggle: false, howTo: 'Fix it by hand in settings.json.', revision };
+  }
   const own: Resolved = { state: listedIn(sw.env, sw.item, found.value) ? 'on' : 'off', source: found.source, canToggle: true, revision };
   return withSecondSource(own, reader, sw.env, ctx);
 }
@@ -812,6 +818,10 @@ function storedCustom(sw: Switch, view: SwitchView, layers: Layers): boolean {
   if (sw.kind === 'list') {
     const stored = layers.user(sw.env);
     return stored !== undefined && typeof stored !== 'string';
+  }
+  if (sw.kind === 'command' && sw.env) {
+    const stored = layers.user(sw.env.env);
+    return view.state === 'custom' || (stored !== undefined && classify(stored, sw.env).state === 'custom');
   }
   return view.state === 'custom';
 }

@@ -123,7 +123,16 @@ let activeBudget = null;
 // Every budget of one reading ends at the deadline of the first.
 function freshBudget() {
   const deadline = activeBudget?.deadline ?? Math.min(Date.now() + READ_LIMIT_MS, hookDeadline - COPY_MS);
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), branches: new Map(), deadline };
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), branches: new Map(), deadline, functions: activeBudget?.functions ?? false };
+}
+// Whether a command line defines a shell function: f() or function f. A function may source a here-document of a trap action (. /dev/stdin <<E), so
+// such a line reads every trap action with a here-document whole (actionCommands). A word of the line that only looks like a definition gives the same reading: it may only add assignments.
+const FUNCTION_DEFINITION = /(?:^|[\s;&|({])function\s+[^\s;&|(){}]|[^\s;&|(){}]\s*\(\s*\)/;
+// The budget of the reading of one command line: it records whether the line defines a function (functions), and the readings inside it inherit that.
+function commandBudget(command) {
+  const budget = freshBudget();
+  budget.functions = FUNCTION_DEFINITION.test(command);
+  return budget;
 }
 // Ends a reading that is past its deadline. Called for each command and each assignment read.
 function checkTime() {
@@ -1251,20 +1260,38 @@ function inShellAssignments(commands) {
   }
 }
 
-// The names a command writes without a NAME=value word (namesWrittenBy): the NAME of NAME[i]=value, the variable of printf -v (-v NAME or -vNAME), each later word
-// of read, mapfile, readarray or getopts that is a variable name, the NAME of for NAME, and the value of a NAME=VAR word of declare, typeset or local with a -n option
-// (a nameref, whose target is the name written). These words may follow {, then, do, command or builtin, so the whole word list is read. A word that is not a variable
-// name is not kept. A read names every later variable-like word (read p <<< git also names git): that adds an unknown value, never a missing one.
+// The names a command writes without a NAME=value word (namesWrittenBy): the NAME of NAME[i]=value, the variable of printf -v (-v NAME or -vNAME), each word
+// after read, mapfile, readarray or getopts that names a variable (a subscript ends the name: p[0] writes p; read -aNAME names NAME), the NAME of for NAME, and the
+// value of a NAME=VAR word of declare, typeset or local with a -n option (a nameref, whose target is the name written). read and mapfile with no name write REPLY
+// and MAPFILE. The words read, mapfile, readarray, getopts and for do not count in a command whose first word is echo or printf: there they are arguments.
+// A read names every later variable-like word (read p <<< git also names git): that adds an unknown value, never a missing one.
 const READ_BUILTINS = new Set(['read', 'mapfile', 'readarray', 'getopts']);
+const DEFAULT_READ_NAMES = new Map([
+  ['read', 'REPLY'],
+  ['mapfile', 'MAPFILE'],
+  ['readarray', 'MAPFILE'],
+]);
 const DECLARE_BUILTINS = new Set(['declare', 'typeset', 'local']);
-const VARIABLE_NAME = /^[A-Za-z_]\w*$/;
+// A name with the subscript that may follow it: p[0] writes p.
+const NAMED_WORD = /^([A-Za-z_]\w*)(?:\[[\s\S]*)?$/;
+// The array name of read -a with the name glued to it: read -ap writes p, read -aarr writes arr (the first a of the word is the option). The letters
+// before that a are not a, so the first a is the one matched and the pattern is linear in the word length.
+const GLUED_ARRAY_NAME = /^-[b-zA-Z]*a(\w+)$/;
+// The commands whose arguments are words to print: a read or for among them writes nothing.
+const PRINTING_COMMANDS = new Set(['echo', 'printf']);
 function namesWrittenBy(words) {
   const names = [];
   const addName = (word) => {
-    if (word !== undefined && VARIABLE_NAME.test(word)) names.push(word);
+    const named = word === undefined ? null : NAMED_WORD.exec(word);
+    if (named === null) return false;
+    names.push(named[1]);
+    return true;
   };
+  const printing = PRINTING_COMMANDS.has(words[0]);
+  // The first read, mapfile, readarray or getopts of the command, and whether a name of its own follows it.
+  let reader = null;
+  let readerNamed = false;
   let printf = false;
-  let read = false;
   let declare = false;
   let nameref = false;
   words.forEach((word, i) => {
@@ -1273,15 +1300,22 @@ function namesWrittenBy(words) {
     if (word === 'printf') printf = true;
     else if (printf && word === '-v') addName(words[i + 1]);
     else if (printf && word.startsWith('-v')) addName(word.slice(2));
-    if (READ_BUILTINS.has(word)) read = true;
-    else if (read) addName(word);
-    if (word === 'for') addName(words[i + 1]);
+    if (!printing && reader === null && READ_BUILTINS.has(word)) reader = word;
+    else if (reader !== null) {
+      const glued = reader === 'read' ? GLUED_ARRAY_NAME.exec(word) : null;
+      if (glued !== null) {
+        names.push(glued[1]);
+        readerNamed = true;
+      } else if (addName(word)) readerNamed = true;
+    }
+    if (!printing && word === 'for') addName(words[i + 1]);
     if (DECLARE_BUILTINS.has(word)) {
       declare = true;
       nameref = false;
     } else if (declare && word.startsWith('-') && word.includes('n')) nameref = true;
     else if (nameref && isAssignment(word)) addName(assignmentOf(word).value);
   });
+  if (reader !== null && !readerNamed && DEFAULT_READ_NAMES.has(reader)) names.push(DEFAULT_READ_NAMES.get(reader));
   return names;
 }
 
@@ -1303,7 +1337,9 @@ function inShellAssignmentsAt(commands, depth, reading) {
     activeBudget.remaining -= text.length;
     if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) {
       const found = (text.match(/(?<![A-Za-z0-9_])[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf);
-      return [...own, ...found, ...found.map((assignment) => ({ ...assignment, append: true }))];
+      // A trap action read this way also keeps the names its words write: namesWrittenBy over the words of this text (one level, no further reading).
+      const written = reading === 'action' || command.trap ? shellCommands(text).flatMap(namesWrittenBy).map((name) => ({ name, value: '', append: false, inEval: false })) : [];
+      return [...own, ...found, ...found.map((assignment) => ({ ...assignment, append: true })), ...written];
     }
     let inside = 'child';
     if (reading === 'action' || command.trap) inside = 'action';
@@ -1314,11 +1350,11 @@ function inShellAssignmentsAt(commands, depth, reading) {
 
 // The commands of a trap action or an eval text, without its here-document bodies. A text that sources a file may run a body in this shell (. /dev/stdin <<E), and one
 // with a tokenizer error has no reliable tokens, so their lines are all read as commands: that may only add assignments. A text that runs eval or trap next to
-// a here-document may run its body too, so such a text is read as a whole as well.
+// a here-document may run its body too, so such a text is read as a whole as well, and so is every such text of a command line that defines a function (commandBudget).
 function actionCommands(text) {
   const parsed = tokenizeBash(text);
   const commands = parsedSubcommands(text, parsed.tokens, parsed.heredocs);
-  const runsBody = parsed.heredocs.length > 0 && commands.some(runsInShell);
+  const runsBody = parsed.heredocs.length > 0 && (activeBudget?.functions === true || commands.some(runsInShell));
   return parsed.errors.length > 0 || commands.some(sourcesFile) || runsBody ? shellCommands(text) : commands;
 }
 
@@ -2183,7 +2219,7 @@ function fedTexts(source, tokens) {
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
 export function destructiveCommandTargets(command, cwd) {
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = commandBudget(command);
   try {
     const commands = shellCommands(command);
     const topLevel = commands.length;
@@ -2296,7 +2332,8 @@ export function destructiveCommandTargets(command, cwd) {
     const addParsedTarget = (skipped) => {
       activeBudget = freshBudget();
       const previousSkip = skippedLabels;
-      const trapLabels = targets.filter((target) => fromTrap.has(target)).map((target) => target.label);
+      // A clean of a trap action is not skipped: a clean the command line runs itself (`>/dev/null git clean -fdx`) has its own arguments, so it is a target too.
+      const trapLabels = targets.filter((target) => fromTrap.has(target) && target.label !== LABELS.clean).map((target) => target.label);
       skippedLabels = new Set([...skipped, ...trapLabels]);
       let label;
       try {
@@ -2469,7 +2506,7 @@ export function commandLabels(command) {
     if (label && !labels.includes(label)) labels.push(label);
   };
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = commandBudget(command);
   try {
     const commands = shellCommands(command);
     for (let index = 0; index < commands.length; index += 1) {
@@ -2934,11 +2971,11 @@ function refusedAliasExpansion(subcommand, words) {
   return words !== subcommand && (shellCommand(words) !== null || words.includes(GIT_ALIAS_UNKNOWN));
 }
 
-// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text
+// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text too large to read is marked 'oversized' and reported with its reason. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
 export function parsedDeliveryStages(command) {
   const previousBudget = activeBudget;
-  activeBudget ??= freshBudget();
+  activeBudget ??= commandBudget(command);
   try {
     return deliveryStages(command, new Map(), []);
   } finally {
@@ -2948,7 +2985,7 @@ export function parsedDeliveryStages(command) {
 
 function deliveryStages(command, inherited, out) {
   if (inheritedSpent()) {
-    out.push('alias');
+    out.push('oversized');
     return out;
   }
   const parsed = tokenizeBash(command);
@@ -2973,7 +3010,7 @@ function deliveryStages(command, inherited, out) {
       const nestedCommand = words === subcommand ? shellCommand(words) : null;
       // One too large to read gets the mark of an unread alias, which the delivery check refuses.
       if (nestedCommand === null) continue;
-      if (nestedCommand.includes(OVERSIZED)) out.push('alias');
+      if (nestedCommand.includes(OVERSIZED)) out.push('oversized');
       else deliveryStages(nestedCommand, assigned, out);
     }
   }
@@ -3061,7 +3098,7 @@ function blankRanges(text, ranges) {
 export function deliveryTargets(command, cwd) {
   const found = [];
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = commandBudget(command);
   try {
     // The data bodies of here-documents are blanked first: their words are not commands, as the second reading (parsedDeliveryStages) does not read them.
     const commands = shellCommands(blankRanges(command, dataHeredocRanges(command)));
@@ -3123,6 +3160,8 @@ export function deliveryTargets(command, cwd) {
       if (marker.startsWith('hidden-')) unreadStages.add(marker.slice('hidden-'.length));
     }
     // One alias target refuses the call, whichever reading finds the alias first; the counts above do not include it.
+    // A text too large to read, or the inherited variables that are too large, is refused as unread with its reason, not as an alias.
+    if (read.includes('oversized')) found.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, why: OVERSIZED_LABEL });
     if (read.includes('alias') && !found.some((target) => target.alias)) found.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, alias: true });
     for (const stage of unreadStages) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
     return found;

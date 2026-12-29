@@ -360,6 +360,21 @@ describe('prompt prerequisites on the plugin hooks', () => {
       expect(stateJson(stateOf(sb) as string)).toEqual(before);
     });
 
+    it('records the read under the skeleton path when the skeleton file is gone', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
+      submit(sb, PROMPT);
+      const first = preTool(sb, 'Read', { file_path: 'src/big.ts' }, SKELETON);
+      const skeletonPath = String(first.hookSpecificOutput?.updatedInput?.file_path);
+      const statePath = stateOf(sb) as string;
+      const state = stateJson(statePath);
+      writeFileSync(statePath, JSON.stringify({ ...state, required_file_paths: [...state.required_file_paths, skeletonPath] }));
+      expect(existsSync(skeletonPath)).toBe(true);
+      rmSync(skeletonPath);
+      postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
+      expect(stateJson(statePath).completed_file_paths).toEqual([skeletonPath]);
+    });
+
     it('leaves the required file open when the skeleton header is invalid', () => {
       const sb = sandbox(ENABLED);
       writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
@@ -385,6 +400,18 @@ describe('prompt prerequisites on the plugin hooks', () => {
     submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/app.db`, `src/scan.bmp`, `src/shot.png`, `src/photo.jpg` and `src/guide.pdf` before editing.\n');
     const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
     expect(required).toEqual(['guide.pdf', 'notes.md', 'photo.jpg', 'shot.png']);
+  });
+
+  // A file whose extension is not on the binary-extension list is judged by its first 8 KB: a NUL byte there makes it binary, so no
+  // requirement is saved for it. A NUL byte after those 8 KB does not.
+  it('saves no requirement on a file with a NUL byte in its first 8 KB, and keeps a text file or one whose NUL comes later', () => {
+    const sb = sandbox(ENABLED);
+    writeFileSync(join(sb.project, 'src', 'blob.raw'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
+    writeFileSync(join(sb.project, 'src', 'plain.txt'), 'just text\n');
+    writeFileSync(join(sb.project, 'src', 'late-nul.txt'), Buffer.concat([Buffer.alloc(8192, 0x61), Buffer.from([0x00])]));
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/blob.raw`, `src/plain.txt` and `src/late-nul.txt` before editing.\n');
+    const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
+    expect(required).toEqual(['late-nul.txt', 'notes.md', 'plain.txt']);
   });
 
   // OMC_IMAGE_DOWNSCALE: a full Read of a large PNG runs on its copy in <state>/images, named by a hash of the bytes it was made from. PostToolUse

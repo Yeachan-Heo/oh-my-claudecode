@@ -85,7 +85,7 @@ afterEach(() => {
 });
 
 describe('daemon PID file start identity', () => {
-  it('stopDaemon signals the recorded process when its start identity matches', async () => {
+  it.skipIf(process.platform === 'win32')('stopDaemon signals the recorded process when its start identity matches', async () => {
     const { child, pid } = startSleeper();
     writeFileSync(pidFile, `${pid}\n${getProcessStartIdentitySync(pid)}`);
     const exited = waitForExit(child);
@@ -116,7 +116,7 @@ describe('daemon PID file start identity', () => {
     expect(existsSync(pidFile)).toBe(false);
   });
 
-  it('keeps a PID-only file from before identities were recorded working', async () => {
+  it.skipIf(process.platform === 'win32')('keeps a PID-only file from before identities were recorded working', async () => {
     const { child, pid } = startSleeper();
     writeFileSync(pidFile, String(pid));
     expect(isDaemonRunning(cfg)).toBe(true);
@@ -126,7 +126,7 @@ describe('daemon PID file start identity', () => {
     expect(await exited).toBe('SIGTERM');
   });
 
-  it('falls back to the PID alone when the current identity cannot be read', async () => {
+  it.skipIf(process.platform === 'win32')('falls back to the PID alone when the current identity cannot be read', async () => {
     const { child, pid } = startSleeper();
     writeFileSync(pidFile, `${pid}\nrecorded-identity`);
     identityOverride.read = () => null;

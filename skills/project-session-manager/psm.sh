@@ -527,6 +527,9 @@ cmd_review() {
         if [[ "$consent_on" == 1 ]]; then export GIT_LFS_SKIP_SMUDGE=1; fi
         psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch" "$precheck_sha" "$review_skip_deps"
     ) || worktree_rc=$?
+    if [[ "$worktree_rc" -ne 0 && -z "$worktree_result" ]]; then
+        return 1
+    fi
 
     local worktree_status
     local worktree_path
@@ -878,6 +881,9 @@ cmd_fix() {
     log_info "Creating worktree and branch..."
     local worktree_result worktree_rc=0
     worktree_result=$(psm_create_issue_worktree "$local_path" "$alias" "$issue_number" "$slug" "$base") || worktree_rc=$?
+    if [[ "$worktree_rc" -ne 0 && -z "$worktree_result" ]]; then
+        return 1
+    fi
 
     local worktree_status worktree_path branch_name
     IFS='|' read -r worktree_status worktree_path branch_name <<< "$worktree_result"
@@ -976,6 +982,9 @@ cmd_feature() {
     log_info "Creating worktree and branch..."
     local worktree_result worktree_rc=0
     worktree_result=$(psm_create_feature_worktree "$local_path" "$project" "$feature_name" "$base") || worktree_rc=$?
+    if [[ "$worktree_rc" -ne 0 && -z "$worktree_result" ]]; then
+        return 1
+    fi
 
     local worktree_status worktree_path branch_name
     IFS='|' read -r worktree_status worktree_path branch_name <<< "$worktree_result"

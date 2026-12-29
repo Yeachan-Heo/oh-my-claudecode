@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { diagnoseFeatureWith } from '../diagnose.js';
 import { REGISTRY } from '../registry.js';
 import { applyChangesWith, loadPanelWith, type PanelDeps } from '../panel.js';
 import { featureChoices, missingNeeds, type NeedContext } from '../needs.js';
@@ -494,6 +495,104 @@ describe('panel state (loadPanel)', () => {
   });
 });
 
+describe('values the panel does not read as the registry expects', () => {
+  let root: string;
+  let config: string;
+  let project: string;
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-panel-unexpected-'));
+    config = join(root, 'claude');
+    project = join(root, 'project');
+    home = join(root, 'home');
+    mkdirSync(config, { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    mkdirSync(home, { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = config;
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const depsOf = (features: FeatureEntry[], env: NodeJS.ProcessEnv = {}, settings: SettingEntry[] = []): PanelDeps => ({
+    registry: registryOf(features, settings),
+    env,
+    cwd: project,
+    home,
+    adapters: adaptersWith(commandAdapter().adapter),
+  });
+
+  const writeSettings = (env: Record<string, unknown>): void => {
+    writeFileSync(join(config, 'settings.json'), JSON.stringify({ env }));
+  };
+
+  it('marks a stored value the registry does not know as stored custom, though a shell value sets the state', () => {
+    writeSettings({ OMC_STORED_SWITCH: 'INVENTED' });
+    const sw = feature('stored-switch', { kind: 'env', env: 'OMC_STORED_SWITCH', on: '1', off: '0' });
+    const model = loadPanelWith(depsOf([sw], { OMC_STORED_SWITCH: '1' }));
+    expect(viewOf(model, 'stored-switch')).toMatchObject({ state: 'on', source: 'shell', storedCustom: true });
+  });
+
+  it('marks a stored value the registry does not know as stored custom for an option too', () => {
+    writeSettings({ OMC_STORED_OPTION: 'INVENTED' });
+    const host = feature('stored-host', { kind: 'env', env: 'OMC_STORED_HOST', on: '1', off: '0' });
+    const option: SettingEntry = {
+      kind: 'option',
+      name: 'OMC_STORED_OPTION',
+      feature: 'stored-host',
+      title: 'Stored option',
+      summary: 'An option whose stored value is not known.',
+      switch: { kind: 'env', env: 'OMC_STORED_OPTION', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
+    };
+    const model = loadPanelWith(depsOf([host], { OMC_STORED_OPTION: '1' }, [option]));
+    const setting = viewOf(model, 'stored-host').settings.find((candidate) => candidate.name === 'OMC_STORED_OPTION');
+    expect(setting?.control).toMatchObject({ state: 'on', storedCustom: true });
+  });
+
+  it('shows a list variable that is not text as custom, and not switchable from here', () => {
+    writeSettings({ OMC_ENABLE_TOOLS: ['teams'] });
+    const model = loadPanelWith(depsOf([feature('list-bad', { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'teams' })]));
+    expect(viewOf(model, 'list-bad')).toMatchObject({
+      state: 'custom',
+      canToggle: false,
+      note: 'The variable is not a text value; fix it by hand.',
+    });
+  });
+
+  it('names both project files when both cannot be read, and no file when neither is broken', () => {
+    const any = feature('any-switch', { kind: 'env', env: 'OMC_ANY_SWITCH', on: '1', off: '0' });
+    expect(loadPanelWith(depsOf([any])).projectProblemFile).toBeUndefined();
+    writeFileSync(join(project, '.claude', 'settings.json'), '{"env": {');
+    writeFileSync(join(project, '.claude', 'settings.local.json'), '{"env": [');
+    expect(loadPanelWith(depsOf([any])).projectProblemFile).toBe('.claude/settings.local.json and .claude/settings.json');
+  });
+
+  it('tells the user that each settings file must hold a JSON object, when the user settings is an array', async () => {
+    writeFileSync(join(config, 'settings.json'), '[]');
+    const diag = feature('diag-json', { kind: 'env', env: 'OMC_DIAG_JSON', on: '1', off: '0' });
+    const findings = await diagnoseFeatureWith(
+      { ...depsOf([diag]), pluginRoot: project, platform: process.platform, spawnProgram: childProcess.spawn },
+      'diag-json',
+      { loadedFromSettings: new Map<string, string>() },
+    );
+    expect(findings).toContainEqual(
+      expect.objectContaining({
+        status: 'problem',
+        nextStep:
+          'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json each hold a JSON object.',
+      }),
+    );
+  });
+});
+
 describe('panel changes (applyChanges)', () => {
   let root: string;
   let config: string;
@@ -567,6 +666,32 @@ describe('panel changes (applyChanges)', () => {
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'group-teams' }, to: 'on', expected: view.revision }]);
     expect(result.status).toBe('changed');
     expect(readSettings()).toEqual({ env: { OMC_ENABLE_TOOLS: 'foo,teams' } });
+  });
+
+  it('refuses to replace a list variable that is not text, and names the way to fix it by hand', async () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_ENABLE_TOOLS: ['teams'] } }));
+    const deps = depsWith([feature('list-bad', { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'teams' })], commandAdapter().adapter);
+    const view = viewOf(loadPanelWith(deps), 'list-bad');
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'list-bad' }, to: 'on', expected: view.revision }]);
+    expect(result.status).toBe('refused');
+    expect(result.message).toContain('switched by hand: Fix it by hand in settings.json.');
+    expect(readSettings()).toEqual({ env: { OMC_ENABLE_TOOLS: ['teams'] } });
+  });
+
+  it('refuses to replace a command variable whose stored value is unknown, though the shell value is known', async () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_CMD_STORED: 'INVENTED-TOKEN-385' } }));
+    const { adapter, calls } = commandAdapter();
+    const deps = depsWith(
+      [feature('cmd-stored', { kind: 'command', adapter: 'telemetry', env: { env: 'OMC_CMD_STORED', on: '1', off: '0' } })],
+      adapter,
+      { OMC_CMD_STORED: '0' },
+    );
+    const view = viewOf(loadPanelWith(deps), 'cmd-stored');
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'cmd-stored' }, to: 'on', expected: view.revision }]);
+    expect(result.status).toBe('refused');
+    expect(result.message).toContain('--force');
+    expect(JSON.stringify(result)).not.toContain('INVENTED-TOKEN-385');
+    expect(calls).toHaveLength(0);
   });
 
   it('runs no command when settings.json cannot be read', async () => {
@@ -948,6 +1073,35 @@ describe('missingNeeds', () => {
     expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_NEED_MODE' ? 'on' : undefined) }))).toEqual([
       'Set OMC_NEED_X.',
     ]);
+  });
+
+  it('leaves out an any member whose condition does not hold, and reports the members that do hold', () => {
+    const needs = [
+      {
+        kind: 'any' as const,
+        of: [
+          { kind: 'env' as const, anyOf: ['OMC_ANY_A'], when: { env: 'OMC_ANY_MODE', value: 'on' } },
+          { kind: 'env' as const, anyOf: ['OMC_ANY_B'] },
+        ],
+      },
+    ];
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_ANY_MODE' ? 'off' : undefined) }))).toEqual([
+      'Set OMC_ANY_B.',
+    ]);
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_ANY_B' ? '1' : undefined) }))).toEqual([]);
+  });
+
+  it('reports nothing for an any whose members all have conditions that do not hold', () => {
+    const needs = [
+      {
+        kind: 'any' as const,
+        of: [
+          { kind: 'env' as const, anyOf: ['OMC_ANY_A'], when: { env: 'OMC_ANY_MODE', value: 'on' } },
+          { kind: 'env' as const, anyOf: ['OMC_ANY_C'], when: { env: 'OMC_ANY_MODE', value: 'on' } },
+        ],
+      },
+    ];
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_ANY_MODE' ? 'off' : undefined) }))).toEqual([]);
   });
 
   it('reports a platform and a Node version that do not match', () => {

@@ -214,6 +214,17 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
     expect(readState('session-wl').breaker === true && readState('session-wl').gate_denials === 3, 'state: breaker and gate_denials 3').toBe(true);
   });
 
+  it('(8b) parked and breaker at once: the breaker is checked first, so a check run is let through (PreToolUse gives null); parked alone denies', () => {
+    clean();
+    const cmd = 'node --test tests/x.mjs';
+    const counter = join(STATE, 'tasks', 'session-pb', 'counter.json');
+    mkdirSync(join(STATE, 'tasks', 'session-pb'), { recursive: true });
+    writeFileSync(counter, js({ parked: true, breaker: true, gate_denials: 3, awaiting_consultation: true }));
+    expect(answer(pre(cmd, 'pb')), 'parked and breaker: the check run is let through').toBe(null);
+    writeFileSync(counter, js({ parked: true, breaker: false }));
+    expect(answer(pre(cmd, 'pb'))?.hookSpecificOutput?.permissionDecision, 'parked alone: the check run is denied').toBe('deny');
+  });
+
   it('(9) parameters: a bad value of the mode, threshold or limit gives a message on stderr and the default (rescueParams)', () => {
     const errors = [];
     const p = rescue.rescueParams({ OMC_PROVIDER_RESCUE: 'TURBO', OMC_PROVIDER_RESCUE_THRESHOLD: 'x', OMC_PROVIDER_RESCUE_ADVISOR_LIMIT: '-3' }, (t) => errors.push(t));

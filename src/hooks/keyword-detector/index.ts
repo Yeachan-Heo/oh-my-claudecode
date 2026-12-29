@@ -243,6 +243,8 @@ function stripPastedCommandPayloads(text: string): string {
 
   for (const line of lines) {
     const trimmed = line.trim();
+    // Patterns that end in `$` are tested on the line without its CR, so CRLF input matches like LF.
+    const bare = line.replace(/\r$/, '');
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -253,7 +255,7 @@ function stripPastedCommandPayloads(text: string): string {
         continue;
       }
 
-      if (USER_REQUEST_LINE_PATTERN.test(line)) {
+      if (USER_REQUEST_LINE_PATTERN.test(bare)) {
         magicBlockSawUserRequest = true;
         magicBlockSawRequestPayload = false;
         continue;
@@ -277,7 +279,7 @@ function stripPastedCommandPayloads(text: string): string {
       continue;
     }
 
-    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
+    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(bare)) {
       insideMagicKeywordBlock = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
@@ -305,18 +307,18 @@ function stripPastedCommandPayloads(text: string): string {
       continue;
     }
 
-    if (USER_REQUEST_LINE_PATTERN.test(line) || SKILL_TRANSCRIPT_LINE_PATTERN.test(line)) {
-      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(line);
+    if (USER_REQUEST_LINE_PATTERN.test(bare) || SKILL_TRANSCRIPT_LINE_PATTERN.test(bare)) {
+      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(bare);
       continue;
     }
 
-    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(line) && !/^\s*\$\w/.test(line)) {
+    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(bare) && !/^\s*\$\w/.test(bare)) {
       continue;
     }
 
     if (insideDiffBlock) {
       // Diff context lines start with a space, so the untrimmed line is tested as well.
-      if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed) || pattern.test(line))) {
+      if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed) || pattern.test(bare))) {
         continue;
       }
       insideDiffBlock = false;

@@ -124,7 +124,7 @@ psm_set_project() {
 }
 
 # Get default worktree root. A relative value counts from $HOME, the base of the ~ expansion, so every caller gets the same path.
-# A POSIX path, a drive-letter path (D:/psm, C:\psm) and a UNC path are absolute and returned as they are.
+# A POSIX path, a drive-letter path (D:/psm, C:\psm) and a UNC path are treated as absolute and returned as they are (the drive-letter and UNC forms are meaningful on Windows only).
 # Returns 1 with an error on stderr when projects.json cannot be read or worktree_root is empty; a missing key gives the default.
 psm_get_worktree_root() {
     local root

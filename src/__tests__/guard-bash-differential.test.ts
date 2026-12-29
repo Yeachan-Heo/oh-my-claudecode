@@ -134,7 +134,7 @@ async function runByBash(words: string[], commands: string[]): Promise<string[]>
   return [...new Set(started.split('\n').filter(Boolean))].map((index) => commands[Number(index)]);
 }
 
-describe('the guards refuse a destructive command in every form that bash runs', () => {
+describe.skipIf(process.platform === 'win32')('the guards refuse a destructive command in every form that bash runs', () => {
   it.concurrent.each([
     { guard: 'git guardrails', words: ['git', 'reset', '--hard'], wraps: WRAPS, refuses: (command: string) => destructiveCommandTargets(command, root).length > 0 },
     { guard: 'careful mode', words: ['rm', '-rf', 'build'], wraps: WRAPS_WITHOUT_EVAL, refuses: (command: string) => carefulLabel(command) !== null },

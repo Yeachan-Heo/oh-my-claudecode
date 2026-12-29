@@ -181,9 +181,10 @@ extract_skill_block() {
 
 # Runs the block of SKILL.md that follows <!-- MARKER --> for project demo and PR 1 in <case>, with the fixture clone
 # <case>/local as local_path and the stubs first in PATH. $3 is the value of OMC_PSM_REVIEW_SANDBOX, or unset for no
-# variable. $4 is the value of OMC_PSM_PR_CONSENT, or unset for no variable (default). Sets BLOCK_RC and BLOCK_OUT.
+# variable. $4 is the value of OMC_PSM_PR_CONSENT, or unset for no variable (default). $5 is the value of OMC_PSM_PR_PRECHECK,
+# or unset (default). $6 replaces <head_sha> in the block; the default leaves the placeholder. Sets BLOCK_RC and BLOCK_OUT.
 run_block() {
-    local marker="$1" case_dir="$2" mode="$3" consent="${4:-unset}"
+    local marker="$1" case_dir="$2" mode="$3" consent="${4:-unset}" precheck="${5:-unset}" head_sha="${6:-<head_sha>}"
     local script="${case_dir}/block.sh"
     {
         if [[ "$mode" == unset ]]; then
@@ -196,12 +197,17 @@ run_block() {
         else
             echo "export OMC_PSM_PR_CONSENT='${consent}'"
         fi
+        if [[ "$precheck" == unset ]]; then
+            echo "unset OMC_PSM_PR_PRECHECK"
+        else
+            echo "export OMC_PSM_PR_PRECHECK='${precheck}'"
+        fi
         echo "project_alias=demo"
         echo "project=demo"
         echo "repo=\"example/demo\""
         echo "pr_number=1"
         echo "local_path=\"${case_dir}/local\""
-        extract_skill_block "$marker"
+        extract_skill_block "$marker" | sed "s|<head_sha>|${head_sha}|"
     } > "$script"
     BLOCK_RC=0
     BLOCK_OUT="$(PSM_TEST_CASE="$case_dir" HOME="${case_dir}/home" PATH="${case_dir}/bin:${PATH}" bash "$script" 2>&1)" || BLOCK_RC=$?
@@ -350,6 +356,22 @@ write_custom_root_projects "$case_dir"
 run_block psm-review-context "$case_dir" unset
 assert_equals "custom root, step 4: the block succeeds" "0" "$BLOCK_RC"
 assert_equals "custom root, step 4: the metadata is under the configured root" "yes" "$(exists "${case_dir}/custom-root/demo/pr-1/.psm-session.json")"
+
+echo ""
+echo "=== step 4 with OMC_PSM_PR_PRECHECK=1: the fetched head must be the head the precheck assessed ==="
+
+case_dir="$(new_case "precheck-head-assessed")"
+setup_case "$case_dir" false
+run_block psm-review-context "$case_dir" unset unset 1 "$(git -C "${case_dir}/origin.git" rev-parse refs/pull/1/head)"
+assert_equals "precheck, assessed head is the fetched head: step 4 exits 0" "0" "$BLOCK_RC"
+assert_equals "precheck, assessed head is the fetched head: step 4 creates the worktree" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/.psm-session.json")"
+
+case_dir="$(new_case "precheck-head-moved")"
+setup_case "$case_dir" false
+run_block psm-review-context "$case_dir" unset unset 1 "$(git -C "${case_dir}/origin.git" rev-parse refs/heads/main)"
+assert_equals "precheck, assessed head is not the fetched head: step 4 exits 1" "1" "$BLOCK_RC"
+assert_contains "precheck, assessed head is not the fetched head: step 4 says the head moved" "head moved after the precheck" "$BLOCK_OUT"
+assert_equals "precheck, assessed head is not the fetched head: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
 
 case_dir="$(new_case "custom-root-step7")"
 setup_case "$case_dir" false
@@ -626,7 +648,7 @@ for command in 'env PYTHONPATH=/opt/x:lib python3 /abs/f.py' 'PYTHONPATH=/opt/x:
 done
 
 # Ordinary filters are not refused: the env options before the command are skipped, the command is not an interpreter.
-for command in "git-lfs smudge -- %f" "git-lfs smudge -- '%f'" "env --unset=VAR git-lfs smudge -- %f" "env PATH=/usr/bin git-lfs smudge -- %f"; do
+for command in "git-lfs smudge -- %f" "git-lfs smudge -- '%f'" "env --unset=VAR git-lfs smudge -- %f" "PATH=/usr/bin git-lfs smudge -- %f" "env PATH=/usr/bin git-lfs smudge -- %f"; do
     case_dir="$(new_case "plain-filter-${command// /-}")"
     make_pr_repo "$case_dir"
     git -C "${case_dir}/local" config filter.lfs.smudge "$command"
@@ -656,7 +678,9 @@ assert_equals "empty filter value under set -u: psm_relative_filter returns 1 an
 i=0
 for filter_cmd in "env -i sh smudge.sh" "env -u VAR sh smudge.sh" "env -i -u VAR sh smudge.sh" "env -C 'sub dir' sh smudge.sh" "env VAR=\"a b\" sh smudge.sh" "VAR=\"a b\" sh smudge.sh" "env -C sub\ dir sh smudge.sh" \
     "'env' -C 'sub dir' sh smudge.sh" "\\env -C 'sub dir' sh smudge.sh" "/usr/bin/env -C 'sub dir' sh smudge.sh" "env --unset=VAR sh smudge.sh" \
-    "env PATH=bin:/usr/bin git-lfs smudge -- %f" "perl -I /usr/lib filter.pl" "node -r /abs/reg.js filter.js"; do
+    "env PATH=bin:/usr/bin git-lfs smudge -- %f" "PATH=. git-lfs smudge -- %f" "PATH=bin git-lfs smudge -- %f" "PATH= git-lfs smudge -- %f" \
+    "perl -I /usr/lib filter.pl" "node -r /abs/reg.js filter.js" \
+    "env -- a.b=1 sh smudge.sh" "env -- - sh smudge.sh" ". PATH=/x/f" "nice PATH=/x/f" "perl -wI /usr/lib filter.pl" "bash --rcfile /abs script.sh"; do
     i=$((i + 1))
     case_dir="$(new_case "env-option-filter-${i}")"
     make_pr_repo "$case_dir"

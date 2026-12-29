@@ -40,6 +40,7 @@ export interface StopResult {
 const STOP_DEADLINE_MS = 5000;
 const ENDED_POLL_MS = 100;
 const PID_TEXT = /^[1-9]\d*$/;
+const GROUP_MEMBERS_KEPT = 'the group leader has ended, but other members of its process group are still running; OMC does not stop them';
 
 function refusal(pid: string, reason: string): StopResult {
   return { pid, outcome: 'refused', reason };
@@ -54,7 +55,11 @@ function hasEnded(pid: number): boolean {
   if (!isProcessAlive(pid)) return true;
   if (process.platform !== 'linux') return false;
   try {
-    return /\) [ZX]/.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+    // The command name may contain ') '; the state field follows the closing ')' at the last such delimiter.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    const state = close === -1 ? '' : stat.slice(close + 1).trimStart().charAt(0);
+    return state === 'Z' || state === 'X';
   } catch {
     return true;
   }
@@ -88,6 +93,12 @@ async function stopRecord(text: string): Promise<StopResult> {
   if (record.state !== 'orphan') {
     return refusal(text, `the record is ${record.state}; only an orphan record is stopped`);
   }
+  // A leader that has ended but is not reaped (a zombie) is not signalled again: the record is dropped instead.
+  if (hasEnded(pid)) {
+    if (record.group && groupAlive(pid)) return refusal(text, GROUP_MEMBERS_KEPT);
+    unregisterOwned({ id: record.id, pid, group: record.group });
+    return { pid: text, outcome: 'already-ended', reason: 'the process had already ended' };
+  }
 
   const deadlineAt = new Date(Date.now() + STOP_DEADLINE_MS).toISOString();
   let outcome: string;
@@ -96,7 +107,7 @@ async function stopRecord(text: string): Promise<StopResult> {
     if (!captured) {
       // The leader has ended and its group still has members: they are not stopped, and the refusal says so.
       if (hasEnded(pid) && groupAlive(pid)) {
-        return refusal(text, 'the group leader has ended, but other members of its process group are still running; OMC does not stop them');
+        return refusal(text, GROUP_MEMBERS_KEPT);
       }
       return refusal(text, 'the start identity or process group cannot be read now');
     }

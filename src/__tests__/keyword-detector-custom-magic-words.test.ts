@@ -169,6 +169,27 @@ describe.each([
     expect(run('Znajdź błąd', layers)).toEqual(QUIET);
   });
 
+  it('does not start a mode from a pasted transcript, with LF or CRLF line endings', () => {
+    const transcript = [
+      'Look at the output I pasted earlier:',
+      '',
+      '[MAGIC KEYWORD: RALPH]',
+      'Skill: oh-my-claudecode:ralph',
+      'User request:',
+      'ralph fix parser',
+      'ralph fix the cache too',
+      '',
+      'Summarize the failure mode only.',
+    ].join('\n');
+    for (const text of [transcript, transcript.replace(/\n/g, '\r\n')]) {
+      expect(contextOf(run(text))).not.toContain('[MAGIC KEYWORD');
+    }
+  });
+
+  it('starts a mode from a typed command with CRLF line endings', () => {
+    expect(contextOf(run('run ralph on src/parser.ts\r\nkeep the tests green'))).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
   it('keeps the built-in trigger working when custom words are set', () => {
     const output = run('find in codebase the auth bug', { project: { magicKeywords: { search: ['znajdź'] } } });
     expect(contextOf(output)).toContain('<search-mode>');

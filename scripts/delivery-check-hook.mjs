@@ -14,6 +14,9 @@ import { readStdin } from './lib/stdin.mjs';
 import { MAX_TIMEOUT_S, runDeliveryCheck } from './lib/delivery-check.mjs';
 import { powershellDelivery } from './lib/delivery-powershell.mjs';
 
+// The time a PowerShell call may take to read; a longer reading is refused as a call that cannot be read.
+const PS_READ_LIMIT_MS = 10_000;
+
 function refuse(reason) {
   process.stderr.write(`Delivery check refused: ${reason}\n`);
   process.exit(2);
@@ -60,7 +63,11 @@ async function main() {
   let checks;
   let headMoves;
   if (payload.tool_name === 'PowerShell') {
-    ({ checks, headMoves } = powershellDelivery(command, cwd));
+    const readDeadlineMs = Date.now() + PS_READ_LIMIT_MS;
+    const checkReadTime = () => {
+      if (Date.now() > readDeadlineMs) throw new RangeError('reading it takes too long');
+    };
+    ({ checks, headMoves } = powershellDelivery(command, cwd, checkReadTime));
   } else {
     const guard = await import('./git-guardrails.mjs');
     checks = checksFor(command, cwd, guard);

@@ -377,6 +377,12 @@ describe('Factcheck Guard review findings', () => {
     expect(cutProjectDirs('//serwer/udzial/../w2/a', ['//serwer/udzial'])).toBe('//serwer/udzial/../w2/a');
   });
 
+  it('a quoted path with a space that leaves the project is not cut', () => {
+    const out = 'rm -rf "/repo/.omc/w/a b/../../w2"';
+    expect(cutProjectDirs(out, ['/repo/.omc/w'])).toBe(out);
+    expect(cutProjectDirs('ls "/repo/.omc/w/a b"', ['/repo/.omc/w'])).toBe(`ls "${sep}/a b"`);
+  });
+
   it('a // project root matches the same path spelled with single slashes', () => {
     expect(cutProjectDirs('ls /fileserver/share/app/build', ['//fileserver/share/app'])).toBe(`ls ${sep}/build`);
   });

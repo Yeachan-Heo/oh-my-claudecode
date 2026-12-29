@@ -255,14 +255,15 @@ function readPidFile(config: Required<DaemonConfig>): DaemonPidRecord | null {
 }
 
 /**
- * Write PID file with secure permissions.
- * The start identity is read synchronously, so it must be captured right after spawn.
- * If it cannot be read, the file holds only the PID.
+ * Write PID file with secure permissions, in two steps: the PID first, then the start identity.
+ * The identity is read synchronously, so it must be read right after spawn; the file holds
+ * only the PID until it is read, and stays that way if it cannot be read.
  */
 function writePidFile(pid: number, config: Required<DaemonConfig>): void {
   ensureStateDir(config);
+  writeSecureFile(config.pidFilePath, String(pid));
   const startIdentity = getProcessStartIdentitySync(pid);
-  writeSecureFile(config.pidFilePath, startIdentity === null ? String(pid) : `${pid}\n${startIdentity}`);
+  if (startIdentity !== null) writeSecureFile(config.pidFilePath, `${pid}\n${startIdentity}`);
 }
 
 /**
