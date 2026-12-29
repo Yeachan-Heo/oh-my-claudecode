@@ -38,8 +38,9 @@ function codeBefore(code: string, end: number, ends: RegExp): string {
 /**
  * The strings of an awk program that may name a file it opens or a command it runs: with getline, system(), a pipe, an
  * include, ARGV or printing into a file. Strings also count when they get there through a variable, an array or a function.
+ * Printed strings count when they go into a pipe, also one after the program (`passesOn`).
  */
-export function awkProgramNames(program: string): string[] {
+export function awkProgramNames(program: string, passesOn = false): string[] {
   // The program with each string replaced by its quoted number, and without comments and regular expressions.
   const strings: string[] = [];
   let code = '';
@@ -88,6 +89,7 @@ export function awkProgramNames(program: string): string[] {
     const printed = codeUntil(code, start, /[;\n>|]/);
     const target = /^(?:>>?|\|&?)/.exec(code.slice(start + printed.length));
     if (target) use(codeUntil(code, start + printed.length + target[0].length, /[;\n]/));
+    if (target ? target[0].startsWith('|') : passesOn) use(printed);
   }
   for (const command of argumentsOf(/\bsystem\s*\(/g)) use(command);
   for (const included of code.matchAll(/@(?:include|load)\b[^\n;]*/g)) use(included[0]);

@@ -68,6 +68,7 @@ import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
 import { awkProgramNames, sedScriptNames } from './inline-programs.js';
+import { usesText } from './inline-code.js';
 import { expandShellGlob } from './shell-glob.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
@@ -685,7 +686,7 @@ interface ExpressionCommand {
   short: Record<string, ExpressionOption>;
   long: Record<string, ExpressionOption>;
   /** The files and commands that the expression itself names, if it is a program. */
-  expressionNames?: (expression: string) => string[];
+  expressionNames?: (expression: string, passesOn: boolean) => string[];
 }
 const GREP_COMMAND: ExpressionCommand = {
   short: { e: 'expression', f: 'expressionFile', A: 'text', B: 'text', C: 'text', m: 'text', D: 'text', d: 'text' },
@@ -1297,29 +1298,64 @@ function commandMentionsLeaderPath(
   inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', '.']]),
 ): boolean {
   const choices: Array<{ taken: number; count: number }> = [];
+  const seen = new Set<string>();
+  const values = new Set<string>();
   for (let run = 0; run < SHELL_BRANCH_LIMIT; run += 1) {
     let next = 0;
-    const choose = (count: number): number => {
-      if (next === choices.length) choices.push({ taken: 0, count });
-      next += 1;
-      return choices[next - 1]!.taken;
+    const search: ShellSearch = {
+      values,
+      stopped: false,
+      choose: (count, state) => {
+        if (search.stopped) return 0;
+        if (next === choices.length) {
+          // An earlier run got here with the same variables and has tried everything that can follow.
+          const key = state();
+          if (seen.has(key)) {
+            search.stopped = true;
+            return 0;
+          }
+          seen.add(key);
+          choices.push({ taken: 0, count });
+        }
+        next += 1;
+        return choices[next - 1]!.taken;
+      },
     };
-    if (shellRunMentionsLeaderPath(cwd, commandText, incomingTree, outputIsShown, inherited, choose)) return true;
+    if (shellRunMentionsLeaderPath(cwd, commandText, incomingTree, outputIsShown, inherited, search)) return true;
     while (choices.length > 0 && choices.at(-1)!.taken + 1 === choices.at(-1)!.count) choices.pop();
     if (choices.length === 0) return false;
     choices.at(-1)!.taken += 1;
   }
-  return false;
+  // Too many combinations to read them all, so any value that a variable can have counts as if the command opened it.
+  for (const [, value] of commandText.matchAll(/\$\{\w+:?[-=+]([^}]*)\}/g)) values.add(value!);
+  return [...values].some(value => leaderPathWords(cwd, value, incomingTree).length > 0);
 }
 
-/** commandMentionsLeaderPath for one run of the command. `choose` picks one of several possible outcomes of a branch. */
+/** The positions of the words of a text that name a path in the leader checkout only. */
+function leaderPathWords(cwd: string, text: string, incomingTree?: string): number[] {
+  return [...text.matchAll(/[^\s'"`$(){};|&<>=,]+/g)].filter(([name]) => isLeaderCommandPath(name)
+    && (hasPathSeparator(name) || existsSync(join(cwd, name)))
+    && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined).map(match => match.index);
+}
+
+/** What the runs of commandMentionsLeaderPath share. */
+interface ShellSearch {
+  /** Picks one of several possible outcomes of a branch. `state` tells all that decides what the rest of the run finds. */
+  choose: (count: number, state: () => string) => number;
+  /** An earlier run has read the rest from here. */
+  stopped: boolean;
+  /** Every value that a variable got. */
+  values: Set<string>;
+}
+
+/** commandMentionsLeaderPath for one run of the command. */
 function shellRunMentionsLeaderPath(
   cwd: string,
   commandText: string,
   incomingTree: string | undefined,
   outputIsShown: boolean,
   inherited: ReadonlyMap<string, string>,
-  choose: (count: number) => number,
+  search: ShellSearch,
 ): boolean {
   const variables = new Map(inherited);
   const { command: splitCommand, documents } = splitShellText(commandText);
@@ -1365,11 +1401,21 @@ function shellRunMentionsLeaderPath(
     variables.clear();
     for (const [name, value] of saved) variables.set(name, value);
   };
+  /** Picks an outcome for a scope that `scopes` may no longer hold. */
+  const choose = (count: number, chosen: ShellScope): number => search.choose(count, () => {
+    const changes = (values: ReadonlyMap<string, string>): unknown => [
+      [...values].filter(([name, value]) => inherited.get(name) !== value).sort(([first], [second]) => (first < second ? -1 : 1)),
+      [...inherited.keys()].filter(name => !values.has(name)),
+    ];
+    return JSON.stringify([position, command, count, variables, ...scopes, chosen], (_key, value: unknown) => (
+      value instanceof Map ? changes(value as Map<string, string>) : value
+    ));
+  });
   const finishCommand = (scope: ShellScope): void => {
     if (scope.piped || scope.skipped) restoreVariables(scope.commandStart);
     if (scope.skipped) return;
     scope.result = undefined;
-    if (scope.operator && !sameVariables(variables, scope.commandStart) && choose(2) === 1) {
+    if (scope.operator && !sameVariables(variables, scope.commandStart) && choose(2, scope) === 1) {
       // The command did not run, which tells the result of the one before it.
       restoreVariables(scope.commandStart);
       scope.result = scope.operator === 'and' ? 'failed' : 'ok';
@@ -1389,7 +1435,7 @@ function shellRunMentionsLeaderPath(
     if (!scope.base) return;
     const outcomes = [...scope.outcomes, ...(scope.inBranch ? [new Map(variables)] : []), ...(scope.complete ? [] : [scope.base])];
     const different = outcomes.filter((outcome, index) => outcomes.findIndex(other => sameVariables(other, outcome)) === index);
-    if (different.length > 0) restoreVariables(different[different.length > 1 ? choose(different.length) : 0]!);
+    if (different.length > 0) restoreVariables(different[different.length > 1 ? choose(different.length, scope) : 0]!);
   };
   const changeScope = (change: ShellScopeChange | undefined): void => {
     if (!change) return;
@@ -1457,6 +1503,7 @@ function shellRunMentionsLeaderPath(
     if (assignment) {
       const [, name, append, value] = assignment;
       variables.set(name!, append ? (variables.get(name!) ?? '') + value! : value!);
+      search.values.add(variables.get(name!)!);
     }
   };
   /** The word is the program unless it is a shell keyword, an assignment, or belongs to a command that runs another. */
@@ -1559,7 +1606,10 @@ function shellRunMentionsLeaderPath(
       variables.delete(word);
     } else if (INTERPRETER.test(program)) {
       const isCode = inlineCodeNext || /^-[\s\S]*[\s'"(]/.test(word);
-      if (isCode && documentNamesPath(word)) opensPath = true;
+      const names = isCode ? leaderPathWords(cwd, word, incomingTree) : [];
+      const code = word;
+      const templates = /^(?:node|bun)/.test(program);
+      if (names.some(at => !printedTextIsData() || usesText(code, at, templates))) opensPath = true;
       inlineCodeNext = INLINE_CODE_OPTION.test(word);
     } else if (program === 'test' || program === '[') {
       testArguments.push({ word, leaderPath });
@@ -1568,9 +1618,7 @@ function shellRunMentionsLeaderPath(
     }
     if (!takesExpression && program !== 'unset' && (leaderPath || attachedPath)) mentionsPath = true;
   };
-  const documentNamesPath = (body: string): boolean => body.split(/[\s'"`$(){};|&<>=,]+/).some(name => isLeaderCommandPath(name)
-    && (hasPathSeparator(name) || existsSync(join(cwd, name)))
-    && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined);
+  const documentNamesPath = (body: string): boolean => leaderPathWords(cwd, body, incomingTree).length > 0;
   const documentMentionsPath = ({ body: text, quoted }: HereDocument): boolean => {
     const body = quoted ? text : resolveDefaultValues(text, variables).replace(new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}`, 'g'), (...match) => (
       match[0] === '\\\n' ? '' : match[0].startsWith('\\') ? match[0] : shellExpansionValue(cwd, match as unknown as RegExpExecArray, variables) ?? match[0]
@@ -1587,7 +1635,7 @@ function shellRunMentionsLeaderPath(
     const expressionCommand = EXPRESSION_COMMANDS[program]!;
     const { files, expression } = expressionFileOperands(expressionCommand, expressionArguments);
     return files.some(file => [file, ...attachedOperands(file)].some(name => namesLeaderPath(name)))
-      || (expressionCommand.expressionNames?.(expression) ?? []).some(name => namesLeaderPath(name) || documentNamesPath(name));
+      || (expressionCommand.expressionNames?.(expression, !printedTextIsData()) ?? []).some(name => namesLeaderPath(name) || documentNamesPath(name));
   };
   const mentionsFile = (): boolean => !scopes.some(({ skipped }) => skipped)
     && (opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand())) || expressionCommandOpensPath()
@@ -1676,6 +1724,7 @@ function shellRunMentionsLeaderPath(
         unsetsFunctions = false;
         inlineCodeNext = false;
         changeScope(flow.scopeChanges.get(index));
+        if (search.stopped) return false;
         commandDocuments = [];
         opensPath = false;
         program = undefined;
@@ -1705,6 +1754,7 @@ function shellRunMentionsLeaderPath(
     }
     // A word such as `{`, `then` or `done` that opens, divides or closes a group.
     if (!started) changeScope(flow.scopeChanges.get(index));
+    if (search.stopped) return false;
     add(char, false);
     started = true;
   }
