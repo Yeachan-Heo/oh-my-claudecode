@@ -2,10 +2,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { switchesOf } from '../needs.js';
+import { gapsOf, missingNeeds, switchesOf, type NeedContext } from '../needs.js';
 import { REGISTRY } from '../registry.js';
 import { applyChangesWith, defaultDeps, loadBundlePanelWith, loadPanelWith, withoutOldSessionValues, type PanelDeps } from '../panel.js';
-import type { FeatureView, Gap, Need, PanelModel } from '../types.js';
+import type { FeatureView, Gap, Need, PanelModel, Registry } from '../types.js';
 
 // One test per row of the tables in part 5 of the plan (state and switches). Each expected value comes from running the code.
 
@@ -193,5 +193,70 @@ describe('part 5: kind of a gap (missing, unchecked, switch)', () => {
   it('an env need whose names are not switches is missing', () => {
     const view = featureOf(loadPanelWith(noPrograms()), 'email');
     expect(gapOf(view, 'Set OMC_EMAIL_AUTHSERV_ID or OMC_EMAIL_TRUST_FROM.').kind).toBe('missing');
+  });
+
+  it('a feature that needs a feature the user switches by hand, with no variable, is unchecked', () => {
+    const view = featureOf(loadPanelWith(noPrograms()), 'provider-model-catalog');
+    const gap = gapOf(view, 'Turn on provider-workers first; the panel cannot see whether it is on.');
+    expect(gap.kind).toBe('unchecked');
+    expect(view.state).toBe('off');
+  });
+
+  it('a feature with two such needs gives one unchecked gap for each', () => {
+    const view = featureOf(loadPanelWith(noPrograms()), 'provider-translated-main');
+    expect(gapOf(view, 'Turn on provider-workers first; the panel cannot see whether it is on.').kind).toBe('unchecked');
+    expect(gapOf(view, 'Turn on provider-proxy first; the panel cannot see whether it is on.').kind).toBe('unchecked');
+  });
+});
+
+describe('part 5: a feature need on a feature the panel cannot see (gapsOf)', () => {
+  // provider-workers is switched by hand with no variable, so the panel reads no state for it. The other features of this
+  // registry are the cases the rule must keep apart: a switch the panel reads, and a manual switch that has a variable.
+  const byHand = REGISTRY.features.find((feature) => feature.id === 'provider-workers')!;
+  const registry: Registry = {
+    ...REGISTRY,
+    features: [
+      byHand,
+      { ...byHand, id: 'env-off', switch: { kind: 'env', env: 'OMC_TEST_ENV_OFF', on: '1', off: '0' } },
+      { ...byHand, id: 'by-hand-env', switch: { kind: 'manual', env: 'OMC_TEST_BY_HAND', howTo: 'Set OMC_TEST_BY_HAND in your shell.' } },
+    ],
+  };
+  const context = (overrides: Partial<NeedContext> = {}): NeedContext => ({
+    envValue: () => undefined,
+    processEnv: { PATH: '/nonexistent-dir' },
+    featureOn: () => false,
+    config: () => ({ ok: true, present: false }),
+    ...overrides,
+  });
+
+  it('a feature the user switches by hand, with no variable, is unchecked and blocks nothing', () => {
+    const need: Need = { kind: 'feature', anyOf: ['provider-workers'] };
+    expect(gapsOf(need, context(), registry)).toEqual([
+      { kind: 'unchecked', text: 'Turn on provider-workers first; the panel cannot see whether it is on.' },
+    ]);
+  });
+
+  it('one checkable feature among the names keeps the need a switch, as before', () => {
+    const need: Need = { kind: 'feature', anyOf: ['provider-workers', 'env-off'] };
+    expect(gapsOf(need, context(), registry)).toEqual([
+      { kind: 'switch', text: 'Turn on provider-workers or env-off first.', anyOf: ['provider-workers', 'env-off'] },
+    ]);
+  });
+
+  it('a manual feature with a variable is checkable, so a need on it is a switch', () => {
+    const need: Need = { kind: 'feature', anyOf: ['by-hand-env'] };
+    expect(gapsOf(need, context(), registry)).toEqual([{ kind: 'switch', text: 'Turn on by-hand-env first.', anyOf: ['by-hand-env'] }]);
+  });
+
+  it('a need on a feature that is on gives no gap', () => {
+    const need: Need = { kind: 'feature', anyOf: ['provider-workers'] };
+    expect(gapsOf(need, context({ featureOn: (id) => id === 'provider-workers' }), registry)).toEqual([]);
+  });
+
+  it('missingNeeds gives the sentence of the unchecked gap', () => {
+    const need: Need = { kind: 'feature', anyOf: ['provider-workers'] };
+    expect(missingNeeds([need], context(), registry)).toEqual([
+      'Turn on provider-workers first; the panel cannot see whether it is on.',
+    ]);
   });
 });

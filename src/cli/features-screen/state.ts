@@ -992,8 +992,10 @@ function freshAnswers(to: 'on' | 'off'): Answers {
  */
 function flow(state: ScreenState, id: string, answers: Answers): Step {
   // A part or add-on that was changed by hand and still waits counts as the plan's `with` or `without`: the bundle does not undo it.
+  // A route is not one of them: the plan reads a route that was changed by hand from the model with the waiting changes.
   const bundle = state.catalog.bundles.find((candidate) => candidate.id === id);
-  const optional = [...(bundle?.choices.flatMap((choice) => choice.of) ?? []), ...(bundle?.addons ?? [])].map((member) => member.feature);
+  const parts = bundle?.choices.filter((choice) => choice.pick === 'all').flatMap((choice) => choice.of) ?? [];
+  const optional = [...parts, ...(bundle?.addons ?? [])].map((member) => member.feature);
   const handChanges = optional.flatMap((feature) => {
     const waiting = state.pending.get(`feature:${feature}`);
     return waiting === undefined || waiting.bundle !== undefined ? [] : [[feature, waiting.to] as const];

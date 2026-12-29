@@ -23,6 +23,7 @@ import type {
   Change,
   ChangeResult,
   Effect,
+  FeatureGuide,
   FeatureView,
   Finding,
   Mode,
@@ -37,7 +38,7 @@ import type {
 } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
-import { bundleCommand } from './features-bundle.js';
+import { bundleCommand, conflictsOfFeature, type FeaturePlace, placesOfFeature } from './features-bundle.js';
 
 /** `on` and `off` are the state; `not set` leaves the code default; `other` is a value the registry does not know. */
 type StateWord = 'on' | 'off' | 'not set' | 'other';
@@ -246,6 +247,8 @@ interface SettingDetails {
   isSet: boolean;
   title?: string;
   summary?: string;
+  /** The description of the setting in the guides. */
+  description?: string;
   control?: Control;
 }
 
@@ -259,6 +262,11 @@ interface FeatureDetails extends Control {
   missing: string[];
   searchNames: string[];
   settings: SettingDetails[];
+  /** The guide of the feature; null when it has none. */
+  guide: FeatureGuide | null;
+  /** The places of the feature in the bundles; empty when it is in no bundle. */
+  bundle: FeaturePlace[];
+  conflicts: Array<{ feature: string; other: string; text: string }>;
 }
 
 /**
@@ -283,19 +291,23 @@ function controlOf(view: SwitchView): Control {
   };
 }
 
-function settingDetails(setting: SettingView): SettingDetails {
-  if (setting.kind === 'value') return { name: setting.name, kind: 'value', isSet: setting.isSet };
+function settingDetails(setting: SettingView, description: string | undefined): SettingDetails {
+  const described = description === undefined ? {} : { description };
+  if (setting.kind === 'value') return { name: setting.name, kind: 'value', isSet: setting.isSet, ...described };
   return {
     name: setting.name,
     kind: 'option',
     isSet: setting.isSet,
     ...(setting.title === undefined ? {} : { title: setting.title }),
     ...(setting.summary === undefined ? {} : { summary: setting.summary }),
+    ...described,
     ...(setting.control === undefined ? {} : { control: controlOf(setting.control) }),
   };
 }
 
-function detailsOf(view: FeatureView): FeatureDetails {
+/** The details of one feature, with its guide, its places in the bundles and the pairs that get in its way from the catalog. */
+function detailsOf(view: FeatureView, catalog: Catalog): FeatureDetails {
+  const guide: FeatureGuide | undefined = catalog.guides.features[view.id];
   return {
     ...controlOf(view),
     id: view.id,
@@ -306,7 +318,10 @@ function detailsOf(view: FeatureView): FeatureDetails {
     appliesAfter: view.appliesAfter,
     missing: view.missing,
     searchNames: view.searchNames,
-    settings: view.settings.map(settingDetails),
+    settings: view.settings.map((setting) => settingDetails(setting, catalog.guides.options[setting.name])),
+    guide: guide ?? null,
+    bundle: placesOfFeature(catalog, view.id),
+    conflicts: conflictsOfFeature(catalog, view.id).map((row) => ({ feature: view.id, ...row })),
   };
 }
 
@@ -347,8 +362,36 @@ function settingLines(featureId: string, setting: SettingDetails): string[] {
   return lines;
 }
 
-function showLines(details: FeatureDetails): string[] {
+/** The title of a feature, or its id when the model has no such feature. */
+function titleOf(model: PanelModel, id: string): string {
+  return model.features.find((view) => view.id === id)?.title ?? id;
+}
+
+function placeText(place: FeaturePlace): string {
+  if (place.role === 'core') return 'core';
+  if (place.role === 'route') return `a route of ${place.choice ?? ''}`.trimEnd();
+  if (place.role === 'part') return `a part of ${place.choice ?? ''}`.trimEnd();
+  if (place.role === 'addon') return 'an add-on';
+  return 'listed under Also needs';
+}
+
+function showLines(details: FeatureDetails, model: PanelModel): string[] {
   const lines = [details.title, `${details.id} (group ${details.group})`, details.summary, '', ...controlLines(details)];
+  const guide = details.guide;
+  if (guide !== null) {
+    lines.push('', `Does: ${guide.does}`, `When: ${guide.when}`);
+    if (guide.example !== undefined) lines.push(`Example: ${guide.example}`);
+    lines.push(`After: ${guide.after}`);
+    if (guide.with.length > 0) {
+      lines.push('Works with:', ...guide.with.map((item) => `  ${titleOf(model, item.feature)}: ${item.why}`));
+    }
+  }
+  if (details.bundle.length > 0) {
+    lines.push('', 'Bundles:', ...details.bundle.map((place) => `  ${place.title} (${place.id}): ${placeText(place)}`));
+  }
+  if (details.conflicts.length > 0) {
+    lines.push('', 'Conflicts:', ...details.conflicts.map((row) => `  Gets in the way of ${titleOf(model, row.other)}: ${row.text}`));
+  }
   if (details.canToggle) lines.push(`Turn on or off: omc features enable|disable ${details.id}`);
   lines.push(`Applies: ${APPLY_NOTE[details.appliesAfter]}`, ...missingLines(details.missing));
   if (details.settings.length > 0) {
@@ -359,13 +402,15 @@ function showLines(details: FeatureDetails): string[] {
   return lines;
 }
 
-function show(id: string, options: { json?: boolean }): void {
+async function show(id: string, options: { json?: boolean }): Promise<void> {
   const model = loadModel();
   if (model === undefined) return;
   const view = featureOf(model, id);
   if (view === undefined) return;
-  const details = detailsOf(view);
-  say(options.json === true ? JSON.stringify(details, null, 2) : showLines(details).join('\n'));
+  // The catalog and the guides are read only here: the other commands never load them.
+  const { catalog } = await import('../../features/feature-panel/catalog.js');
+  const details = detailsOf(view, catalog);
+  say(options.json === true ? JSON.stringify(details, null, 2) : showLines(details, model).join('\n'));
 }
 
 // ---- changes

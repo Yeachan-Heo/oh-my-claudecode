@@ -314,7 +314,8 @@ function saveCommand(plan: BundlePlan, options: PlanCommandOptions): string {
     ...(options.with ?? []).flatMap((id) => ['--with', id]),
     ...(options.without ?? []).flatMap((id) => ['--without', id]),
     ...(options.also ?? []).flatMap((id) => ['--also', id]),
-    ...plan.consent.flatMap((group) => ['--allow', group.kind]),
+    // Only the kinds the caller already passed: the line never agrees to a cost or a removed protection by itself.
+    ...[...new Set(options.allow ?? [])].flatMap((kind) => ['--allow', kind]),
   ];
   const verb = plan.to === 'on' ? 'enable' : 'disable';
   return ['omc features bundle', verb, plan.bundle, ...flags, '--plan', plan.code, '--yes'].join(' ');
@@ -515,6 +516,46 @@ async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', optio
     const code = resultExitCode(results);
     if (code !== 0) host.exit(code);
   }
+}
+
+// ---- a feature's places
+
+/** A place of a feature in a bundle: its core, a route or a part of a choice, an add-on, or a `uses` list of the bundle. */
+export interface FeaturePlace {
+  id: string;
+  title: string;
+  role: 'core' | 'route' | 'part' | 'addon' | 'uses';
+  /** The title of the choice, for a route or a part. */
+  choice?: string;
+}
+
+/** The places of a feature in the bundles of the catalog. An empty list means the feature is in no bundle. */
+export function placesOfFeature(catalog: Catalog, feature: string): FeaturePlace[] {
+  return catalog.bundles.flatMap((bundle) => {
+    const at = (role: FeaturePlace['role'], choice?: string): FeaturePlace => ({
+      id: bundle.id,
+      title: bundle.title,
+      role,
+      ...(choice === undefined ? {} : { choice }),
+    });
+    const places: FeaturePlace[] = [];
+    if (bundle.core.some((member) => member.feature === feature)) places.push(at('core'));
+    for (const choice of bundle.choices) {
+      if (choice.of.some((member) => member.feature === feature)) places.push(at(choice.pick === 'all' ? 'part' : 'route', choice.title));
+    }
+    if (bundle.addons.some((member) => member.feature === feature)) places.push(at('addon'));
+    if (bundle.uses.some((use) => use.anyOf.includes(feature))) places.push(at('uses'));
+    return places;
+  });
+}
+
+/** The pairs of the catalog that name a feature, each with the other feature of the pair. */
+export function conflictsOfFeature(catalog: Catalog, feature: string): Array<{ other: string; text: string }> {
+  return catalog.conflicts.flatMap((pair) => {
+    if (pair.a === feature) return [{ other: pair.b, text: pair.text }];
+    if (pair.b === feature) return [{ other: pair.a, text: pair.text }];
+    return [];
+  });
 }
 
 // ---- commands

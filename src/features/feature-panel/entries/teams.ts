@@ -1400,7 +1400,6 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_MULTIPLEXER',
     feature: 'team-runtime',
-    readByOmc: true,
   },
   {
     kind: 'option',

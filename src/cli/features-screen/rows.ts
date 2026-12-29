@@ -284,12 +284,20 @@ export function isSelectableBundle(row: BundleRow): boolean {
   return row.kind !== 'heading';
 }
 
-/** Routes and needs show at least this many lines, and every one that is on. The rest is behind `more`. */
+/** Routes and needs show at least this many lines, every one that is on in the files, and every one with a change waiting. The rest is behind `more`. */
 const VISIBLE_ROUTES = 3;
 
-function routeOrder(a: Control, b: Control): number {
-  const rank = (control: Control): number => (control.view.state === 'on' ? 0 : control.feature.missing.length === 0 && control.view.canToggle ? 1 : 2);
-  return rank(a) - rank(b);
+/** Which models a bundle's lists read: the order and the number of visible rows come from the saved files, the states and notes from the model with the waiting changes. */
+interface Lists {
+  now: PanelModel;
+  saved: PanelModel;
+  pending: ScreenState['pending'];
+}
+
+/** The sort of a route: the ones that are on first, then the ones that are ready, then the ones that need setup. */
+function routeRank(control: Control | undefined): number {
+  if (control === undefined) return 3;
+  return control.view.state === 'on' ? 0 : control.feature.missing.length === 0 && control.view.canToggle ? 1 : 2;
 }
 
 function memberRow(model: PanelModel, member: BundleMember, role: MemberRole, choice?: string): Array<Extract<BundleRow, { kind: 'member' }>> {
@@ -299,24 +307,34 @@ function memberRow(model: PanelModel, member: BundleMember, role: MemberRole, ch
   return [{ kind: 'member', control, role, ...(choice === undefined ? {} : { choice }), ...(note === undefined ? {} : { note }) }];
 }
 
-/** Routes, or the features of a need: the first few, and `more` for the rest. */
-function limitedRows(model: PanelModel, members: readonly BundleMember[], role: 'route' | 'uses', choice: string, expanded: readonly string[]): BundleRow[] {
-  const all = members.flatMap((member) => memberRow(model, member, role, choice)).sort((a, b) => routeOrder(a.control, b.control));
-  const shown = expanded.includes(choice) ? all.length : Math.max(VISIBLE_ROUTES, all.filter(({ control }) => control.view.state === 'on').length);
-  const rows: BundleRow[] = all.slice(0, shown);
-  if (all.length > shown) rows.push({ kind: 'more', choice, hidden: all.length - shown });
+/** Routes, or the features of a need, in the order of the saved files: the first few, and `more` for the rest. A route with a change waiting is always shown, in its place. */
+function limitedRows(lists: Lists, members: readonly BundleMember[], role: 'route' | 'uses', choice: string, expanded: readonly string[]): BundleRow[] {
+  const { now, saved, pending } = lists;
+  const ranked = members
+    .map((member) => ({ member, saved: memberControl(saved, member), now: memberControl(now, member) }))
+    .sort((a, b) => routeRank(a.saved) - routeRank(b.saved));
+  const onInFiles = ranked.filter(({ saved: control }) => control?.view.state === 'on').length;
+  const shown = expanded.includes(choice) ? ranked.length : Math.max(VISIBLE_ROUTES, onInFiles);
+  const rows: BundleRow[] = [];
+  let hidden = 0;
+  ranked.forEach(({ member, saved: savedControl, now: nowControl }, position) => {
+    const waiting = [savedControl, nowControl].some((control) => control !== undefined && pending.has(control.key));
+    if (position < shown || waiting) rows.push(...memberRow(now, member, role, choice));
+    else hidden += 1;
+  });
+  if (hidden > 0) rows.push({ kind: 'more', choice, hidden });
   return rows;
 }
 
-function choiceRows(model: PanelModel, choice: BundleChoice, expanded: readonly string[]): BundleRow[] {
+function choiceRows(lists: Lists, choice: BundleChoice, expanded: readonly string[]): BundleRow[] {
   if (choice.pick === 'all') {
     return [
       { kind: 'heading', text: `Parts: ${choice.title}. Each one works without the others.` },
-      ...choice.of.flatMap((member) => memberRow(model, member, 'part', choice.id)),
+      ...choice.of.flatMap((member) => memberRow(lists.now, member, 'part', choice.id)),
     ];
   }
   const heading = choice.pick === 'one' ? `Pick one: ${choice.title}` : `Pick at least one: ${choice.title}`;
-  return [{ kind: 'heading', text: heading }, ...limitedRows(model, choice.of, 'route', choice.id, expanded)];
+  return [{ kind: 'heading', text: heading }, ...limitedRows(lists, choice.of, 'route', choice.id, expanded)];
 }
 
 /** The rows of a bundle, in the order of the screen: about, core, choices, uses, add-ons. */
@@ -325,15 +343,16 @@ export function bundleRowsOf(state: ScreenState, id: string, expanded: readonly 
   const bundle = board.bundles.get(id);
   if (bundle === undefined) return [];
   const { now } = board;
+  const lists: Lists = { now, saved: state.model, pending: state.pending };
   const rows: BundleRow[] = [{ kind: 'about', skills: bundle.skills }];
   if (bundle.core.length > 0) {
     rows.push({ kind: 'heading', text: 'Core' });
     rows.push(...bundle.core.flatMap((member) => memberRow(now, member, 'core')));
   }
-  for (const choice of bundle.choices) rows.push(...choiceRows(now, choice, expanded));
+  for (const choice of bundle.choices) rows.push(...choiceRows(lists, choice, expanded));
   bundle.uses.forEach((use, index) => {
     rows.push({ kind: 'heading', text: use.anyOf.length > 1 ? 'Also needs (one of)' : 'Also needs' });
-    rows.push(...limitedRows(now, use.anyOf.map((feature) => ({ feature })), 'uses', `uses-${index + 1}`, expanded));
+    rows.push(...limitedRows(lists, use.anyOf.map((feature) => ({ feature })), 'uses', `uses-${index + 1}`, expanded));
   });
   if (bundle.addons.length > 0) {
     rows.push({ kind: 'heading', text: 'Add-ons' });

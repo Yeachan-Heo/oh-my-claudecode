@@ -11,6 +11,7 @@ import { findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../s
 import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { registeredBrowserProfile } from './adapters/browser.js';
+import { REGISTRY } from './registry.js';
 import { getNotificationConfig, getReplyListenerPlatformConfig, replyEnabledOf } from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
@@ -267,7 +268,7 @@ export function activeLeafNeeds(needs: readonly Need[], context: NeedContext): N
   });
 }
 
-function missingOf(need: Need, context: NeedContext): string[] {
+function missingOf(need: Need, context: NeedContext, registry: Registry): string[] {
   // A need with a condition is not checked while the condition does not hold.
   if (!needActive(need, context)) return [];
   switch (need.kind) {
@@ -288,8 +289,14 @@ function missingOf(need: Need, context: NeedContext): string[] {
       };
       return need.anyOf.some(holds) ? [] : [`Set ${envNeedNames(need).join(' or ')}.`];
     }
-    case 'feature':
-      return need.anyOf.some((id) => context.featureOn(id)) ? [] : [`Turn on ${need.anyOf.join(' or ')} first.`];
+    case 'feature': {
+      if (need.anyOf.some((id) => context.featureOn(id))) return [];
+      const names = need.anyOf.join(' or ');
+      // A feature the panel cannot see is never shown as on, so the sentence says the panel cannot tell.
+      return unseenNeed(need, registry)
+        ? [`Turn on ${names} first; the panel cannot see whether ${need.anyOf.length > 1 ? 'they are' : 'it is'} on.`]
+        : [`Turn on ${names} first.`];
+    }
     case 'listed':
       return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
     case 'config': {
@@ -323,7 +330,7 @@ function missingOf(need: Need, context: NeedContext): string[] {
       // A member whose own condition does not hold is left out: it neither meets the need nor is missing.
       const members = need.of.filter((member) => needActive(member, context));
       if (members.length === 0) return [];
-      const missing = members.map((member) => missingOf(member, context));
+      const missing = members.map((member) => missingOf(member, context, registry));
       if (missing.some((sentences) => sentences.length === 0)) return [];
       return [missing.map((sentences) => sentences.join(' ')).join(' Or: ')];
     }
@@ -331,8 +338,8 @@ function missingOf(need: Need, context: NeedContext): string[] {
 }
 
 /** The sentences of every need that is not met, in the order of `needs`. */
-export function missingNeeds(needs: readonly Need[], context: NeedContext): string[] {
-  return needs.flatMap((need) => missingOf(need, context));
+export function missingNeeds(needs: readonly Need[], context: NeedContext, registry: Registry = REGISTRY): string[] {
+  return needs.flatMap((need) => missingOf(need, context, registry));
 }
 
 /**
@@ -409,6 +416,20 @@ export function switchesOf(need: Need, registry: Registry): SwitchId[] {
   }
 }
 
+/**
+ * Whether the panel cannot see a feature's state: its switch is a manual one with no variable. The user turns such a feature on by
+ * hand, so the panel reads no value for it.
+ */
+function unseenFeature(registry: Registry, id: string): boolean {
+  const feature = registry.features.find((candidate) => candidate.id === id);
+  return feature?.switch.kind === 'manual' && feature.switch.env === undefined;
+}
+
+/** A feature need that the panel cannot check: every feature it names is one the panel cannot see. */
+function unseenNeed(need: Extract<Need, { kind: 'feature' }>, registry: Registry): boolean {
+  return need.anyOf.length > 0 && need.anyOf.every((id) => unseenFeature(registry, id));
+}
+
 /** The gaps of one need that generic rules give: `switch` when a switch can meet it, else `missing`. */
 function gapsByKind(need: Need, texts: readonly string[], registry: Registry): Gap[] {
   const anyOf = switchesOf(need, registry);
@@ -421,7 +442,7 @@ function gapsByKind(need: Need, texts: readonly string[], registry: Registry): G
  */
 export function gapsOf(need: Need, context: NeedContext, registry: Registry): Gap[] {
   if (!needActive(need, context)) return [];
-  const texts = missingOf(need, context);
+  const texts = missingOf(need, context, registry);
   if (texts.length === 0) return [];
   switch (need.kind) {
     case 'program': {
@@ -445,6 +466,9 @@ export function gapsOf(need: Need, context: NeedContext, registry: Registry): Ga
       if (memberGaps.some((gap) => gap.kind === 'switch')) return [{ kind: 'switch', text: texts[0], anyOf: switchesOf(need, registry) }];
       return [{ kind: 'missing', text: texts[0] }];
     }
+    case 'feature':
+      // The user turns such a feature on by hand and the panel reads no value for it, so it blocks nothing.
+      return unseenNeed(need, registry) ? [{ kind: 'unchecked', text: texts[0] }] : gapsByKind(need, texts, registry);
     case 'platform':
     case 'node':
       return texts.map((text): Gap => ({ kind: 'missing', text }));

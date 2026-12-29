@@ -12,7 +12,7 @@ import {
 } from '../../../features/feature-panel/types.js';
 import { stringWidth, stripAnsi } from '../../../utils/string-width.js';
 import { closingLines, plainLines, render, type Size } from '../render.js';
-import { homeRows, type HomeRow } from '../rows.js';
+import { bundleRows, homeRows, isSelectableBundle, selectableAt, type HomeRow } from '../rows.js';
 import {
   exitCodeOf,
   initialState,
@@ -201,7 +201,7 @@ class Driver {
   /** The text of a view that scrolls, from its first to its last line. */
   wholeText(): string {
     const parts = [this.press('home').text()];
-    while (this.state.view.name !== 'groups' && this.state.view.name !== 'list' && this.state.view.scroll < this.state.layout.maxScroll) {
+    while (this.state.view.name !== 'groups' && this.state.view.name !== 'list' && 'scroll' in this.state.view && this.state.view.scroll < this.state.layout.maxScroll) {
       parts.push(this.press('page-down').text());
     }
     return parts.join('\n');
@@ -880,6 +880,19 @@ function cursorToArea(driver: Driver, group: GroupId): Driver {
 const viewName = (driver: Driver): string => driver.state.view.name;
 const pendingKeys = (driver: Driver): string[] => [...driver.state.pending.keys()].sort();
 
+/** The switch under the cursor of the open bundle, or undefined on a row that names none. */
+const cursorKey = (driver: Driver): string | undefined => {
+  const rows = bundleRows(driver.state);
+  const row = rows[selectableAt(rows, (driver.state.view as { cursor: number }).cursor, isSelectableBundle)];
+  return row?.kind === 'member' ? row.control.key : undefined;
+};
+
+/** The fixture with `route-dc` on in the files, so that a route can be turned off by hand. */
+function routeDcOn(): PanelModel {
+  const model = fixtureModel();
+  return { ...model, features: model.features.map((feature) => (feature.id === 'route-dc' ? { ...feature, state: 'on' as const, source: 'settings' as const } : feature)) };
+}
+
 describe('features screen: the home list', () => {
   it('opens with the two shortcuts, the starter section, then the areas one after another', () => {
     const driver = bundleDriver();
@@ -1046,6 +1059,18 @@ describe('features screen: a bundle', () => {
       expect(driver.lines().some((line) => line.startsWith(' › '))).toBe(true);
     }
   });
+
+  it('two presses on a route in the middle leave nothing waiting, and the cursor stays on the same switch', () => {
+    const driver = cursorToBundle(bundleDriver(), 'multi', 'area').press('enter', 'down', 'down');
+    const before = cursorKey(driver);
+    expect(before).toBe('feature:way-2');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:way-2']);
+    expect(cursorKey(driver)).toBe(before);
+    driver.press(' ');
+    expect(driver.state.pending.size).toBe(0);
+    expect(cursorKey(driver)).toBe(before);
+  });
 });
 
 describe('features screen: picks and menus', () => {
@@ -1137,6 +1162,25 @@ describe('features screen: waiting changes and the confirmation', () => {
 });
 
 describe('features screen: a change made by hand while a bundle is planned', () => {
+  it('a route turned on by hand is seen by its bundle, and does not block the bundle', () => {
+    const driver = cursorToArea(bundleDriver(), 'messages').press('enter', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:route-tg']);
+    cursorToBundle(driver, 'chat').press(' ');
+    expect(driver.state.message).toBe('1 change waiting for Chat notifications. s saves them.');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-tg']);
+    expect(driver.state.pending.get('feature:route-tg')?.bundle).toBeUndefined();
+  });
+
+  it('a route turned off by hand stays off when its bundle is turned on with another route', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    cursorToArea(driver, 'messages').press('enter', 'down', 'down', ' ', 'escape');
+    expect(driver.state.pending.get('feature:route-dc')?.to).toBe('off');
+    cursorToBundle(driver, 'chat').press(' ', 'down', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-dc', 'feature:route-tg']);
+    expect(driver.state.pending.get('feature:route-dc')?.to).toBe('off');
+    expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
+  });
+
   it('a part or add-on that waits by hand stays by hand, and the plan takes it as the bundle\'s own', () => {
     const driver = cursorToArea(bundleDriver(), 'safety');
     driver.press('enter', 'down', 'down', ' ', 'escape');

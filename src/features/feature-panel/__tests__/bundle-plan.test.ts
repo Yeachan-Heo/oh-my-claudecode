@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -919,5 +920,99 @@ describe('plan options and code', () => {
     expect(first.code).toMatch(/^[0-9a-f]{12}$/);
     expect(again.code).toBe(first.code);
     expect(other.code).not.toBe(first.code);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Disable of a switch that another place keeps on
+
+const AUTO_CHECK_CORE = bundleOf('edit-checks', { core: [{ feature: 'auto-check' }] });
+const DISCIPLINE_CORE = bundleOf('verified-done', { core: [{ feature: 'discipline' }] });
+const REPLY_CORE = bundleOf('chat-control', { core: [{ feature: 'reply-enabled' }] });
+const HOME_ASSISTANT_CORE = bundleOf('home-assistant', { core: [{ feature: 'homeassistant' }] });
+const GIT_ADDON = bundleOf('git-check', { addons: [{ feature: 'auto-checkpoint', without: 'Changes are not saved before a turn.' }] });
+
+const AUTO_CHECK_REPOS = { autoCheck: { repos: { '/work/repo': { lint: { '.ts': { argv: ['true'] } } } } } };
+const HOME_ASSISTANT_HELD =
+  'Also on through another variable: OMC_HOMEASSISTANT=1, or homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Turn those off too.';
+
+function writeOmcConfig(value: unknown): void {
+  writeFileSync(join(config, '.omc-config.json'), JSON.stringify(value));
+}
+
+describe('disable with a second source', () => {
+  it('auto-check saved on, repos in the config file: the plan sets it off, not reset, and the write turns it off', async () => {
+    writeOmcConfig(AUTO_CHECK_REPOS);
+    const d = depsWith({}, { OMC_AUTO_CHECK: '1' });
+    const plan = planBundle(loadPanelWith(d), catalogOf([AUTO_CHECK_CORE]), 'edit-checks', 'off');
+    expect(plan.rows.map((row) => [row.id, row.from, row.to, row.note])).toEqual([
+      ['auto-check', 'on', 'off', 'Reset would leave it on through another place, so it is set off.'],
+    ]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_AUTO_CHECK: '0' });
+    expect(viewOf(loadPanelWith(d), 'auto-check').state).toBe('off');
+  });
+
+  it('auto-check with the variable unset and repos in the config file: set off, and the write saves 0', async () => {
+    writeOmcConfig(AUTO_CHECK_REPOS);
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), catalogOf([AUTO_CHECK_CORE]), 'edit-checks', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['auto-check', 'off']]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_AUTO_CHECK: '0' });
+    expect(viewOf(loadPanelWith(d), 'auto-check').state).toBe('off');
+  });
+
+  it('discipline saved on, and the variable unset with the file enabled: both set off; the file itself stays', async () => {
+    mkdirSync(join(home, '.omc'), { recursive: true });
+    writeFileSync(join(home, '.omc', 'discipline.json'), JSON.stringify({ enabled: true, since: '2026-01-01T00:00:00Z' }));
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), catalogOf([DISCIPLINE_CORE]), 'verified-done', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['discipline', 'off']]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_DISCIPLINE: '0' });
+    expect(viewOf(loadPanelWith(d), 'discipline').state).toBe('off');
+    expect(readFileSync(join(home, '.omc', 'discipline.json'), 'utf8')).toContain('"enabled":true');
+  });
+
+  it('reply saved on, reply.enabled true in the config file: set off with false, and the switch reads off', async () => {
+    writeOmcConfig({ notifications: { reply: { enabled: true } } });
+    const d = depsWith({}, { OMC_REPLY_ENABLED: 'true' });
+    const plan = planBundle(loadPanelWith(d), catalogOf([REPLY_CORE]), 'chat-control', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['reply-enabled', 'off']]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_REPLY_ENABLED: 'false' });
+    expect(viewOf(loadPanelWith(d), 'reply-enabled').state).toBe('off');
+  });
+
+  it('Home Assistant kept on by a list in the settings file: no change, and the note names the places to change by hand', () => {
+    const d = depsWith({}, { OMC_HOMEASSISTANT: '1', OMC_CHANNEL_SOURCES: 'homeassistant' });
+    const model = loadPanelWith(d);
+    const plan = planBundle(model, catalogOf([HOME_ASSISTANT_CORE]), 'home-assistant', 'off');
+    expect(plan.status).toBe('nothing');
+    expect(plan.changes).toEqual([]);
+    expect(plan.byHand).toEqual([{ id: 'homeassistant', title: titleOf(model, 'homeassistant'), howTo: HOME_ASSISTANT_HELD }]);
+    expect(viewOf(model, 'homeassistant').state).toBe('on');
+  });
+
+  it('the consent for removing protection is asked the same for off as for reset: kept without --also, asked with it', async () => {
+    // A git repository, so that auto-checkpoint reads its default from the repository.
+    execFileSync('git', ['init', '-q', project]);
+    const d = depsWith();
+    const kept = planBundle(loadPanelWith(d), catalogOf([GIT_ADDON]), 'git-check', 'off');
+    expect(kept.status).toBe('nothing');
+    expect(kept.left.map((item) => item.text)).toEqual(['kept: turning it off removes protection']);
+
+    const plan = planBundle(loadPanelWith(d), catalogOf([GIT_ADDON]), 'git-check', 'off', { also: ['auto-checkpoint'] });
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['auto-checkpoint', 'off']]);
+    expect(plan.consent).toEqual([
+      {
+        kind: 'removes-protection',
+        items: [{ id: 'auto-checkpoint', title: titleOf(loadPanelWith(d), 'auto-checkpoint'), role: 'addon', text: 'No restore point is saved before a turn.' }],
+      },
+    ]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_AUTO_CHECKPOINT: '0' });
+    expect(viewOf(loadPanelWith(d), 'auto-checkpoint').state).toBe('off');
   });
 });

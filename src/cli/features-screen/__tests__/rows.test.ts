@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { membersOf, pickQuestion, selectableAt, sectionStarts, bundleRowsOf, aboutOf, aboutOfBundle, homeRows, homeTop, bundleTop, pickRows, searchRows, waitingOf, controlOfSwitch, boardOf, type HomeRow, type BundleRow } from '../rows.js';
-import { initialState, update, withPending, type ScreenState } from '../state.js';
+import { initialState, update, withPending, type Control, type ScreenState } from '../state.js';
 import { fixtureCatalog, fixtureModel } from './bundle-fixture.js';
 
 const CATALOG = fixtureCatalog();
@@ -95,6 +95,24 @@ describe('rows: a bundle', () => {
     const rows = bundleRowsOf(stateOf(), 'multi', []);
     const members = rows.flatMap((row) => (row.kind === 'member' ? [row.control.title] : []));
     expect(members).toEqual(['Way 1', 'Way 2', 'Way 3']);
+    expect(rows.at(-1)).toEqual({ kind: 'more', choice: 'ways', hidden: 2 });
+  });
+
+  it('keeps the saved order of the routes, and a route with a change waiting keeps its place and stays out of "more"', () => {
+    const control = controlOfSwitch(fixtureModel(), 'way-5') as Control;
+    const pending: ScreenState['pending'] = new Map([['feature:way-5', { control, to: 'on' as const, force: false, bundle: 'multi' }]]);
+    const rows = bundleRowsOf({ ...stateOf(), pending }, 'multi', []);
+    expect(rows.flatMap((row) => (row.kind === 'member' ? [row.control.title] : []))).toEqual(['Way 1', 'Way 2', 'Way 3', 'Way 5']);
+    expect(rows.at(-1)).toEqual({ kind: 'more', choice: 'ways', hidden: 1 });
+  });
+
+  it('orders the routes by the saved files: a route that is on there stays first while its change to off waits', () => {
+    const model = fixtureModel();
+    const saved = { ...model, features: model.features.map((feature) => (feature.id === 'way-4' ? { ...feature, state: 'on' as const, source: 'settings' as const } : feature)) };
+    const control = controlOfSwitch(saved, 'way-4') as Control;
+    const pending: ScreenState['pending'] = new Map([['feature:way-4', { control, to: 'off' as const, force: false, bundle: 'multi' }]]);
+    const rows = bundleRowsOf({ ...initialState(saved, CATALOG), pending }, 'multi', []);
+    expect(rows.flatMap((row) => (row.kind === 'member' ? [row.control.title] : []))).toEqual(['Way 4', 'Way 1', 'Way 2']);
     expect(rows.at(-1)).toEqual({ kind: 'more', choice: 'ways', hidden: 2 });
   });
 

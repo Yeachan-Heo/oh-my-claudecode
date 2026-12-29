@@ -48,6 +48,7 @@ import type {
   PanelModel,
   ReaderName,
   Registry,
+  SecondSource,
   SettingEntry,
   SettingView,
   Source,
@@ -339,6 +340,7 @@ interface Resolved {
   canToggle: boolean;
   howTo?: string;
   revision: string;
+  secondSource?: SecondSource;
 }
 
 /** The state an on/off switch has for a value: `custom` for a value the registry does not know. */
@@ -425,15 +427,46 @@ function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | und
   return { state: answer.on ? 'on' : 'off', source: answer.source, note };
 }
 
+/**
+ * The layers as they are when `item` of the variable `name` is left out: the variable itself is gone, or, for a list, only that item.
+ * The reader of a switch reads the rest through this, so its answer is the one it gives once the switch is reset.
+ */
+function withoutItem(name: string, item: string | undefined, ctx: Ctx): Ctx {
+  const lookup = (variable: string): Lookup | undefined => {
+    if (variable !== name) return ctx.layers.lookup(variable);
+    const found = ctx.layers.lookup(name);
+    if (item === undefined || found === undefined || typeof found.value !== 'string') return undefined;
+    return { ...found, value: listItemsOf(name, found.value).filter((listed) => listed !== item).join(',') };
+  };
+  return { ...ctx, layers: { ...ctx.layers, lookup } };
+}
+
+/**
+ * The second source of a switch: its reader says on once the own variable (or the list item) is left out. Undefined when there is none.
+ * The value `off` turns the feature off too, unless the reader is one of ALSO_ON: those say on whatever the own value is.
+ */
+function secondSourceOf(name: string, item: string | undefined, reader: ReaderName | undefined, ctx: Ctx): SecondSource | undefined {
+  const answer = readerAnswer(reader, name, withoutItem(name, item, ctx));
+  if (answer === undefined || answer === null || !answer.on) return undefined;
+  return isAlsoOnReader(reader) ? { offWorks: false, note: ALSO_ON[reader] } : { offWorks: true };
+}
+
+function withSecondSourceOf(resolved: Resolved, name: string, item: string | undefined, reader: ReaderName | undefined, ctx: Ctx): Resolved {
+  const second = secondSourceOf(name, item, reader, ctx);
+  return second === undefined ? resolved : { ...resolved, secondSource: second };
+}
+
 function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
   const revision = revisionOf(ctx.layers.user(name));
   const found = ctx.layers.lookup(name);
-  if (found === undefined) return { ...unsetState(name, whenUnset, reader, ctx), canToggle: true, revision };
+  if (found === undefined) {
+    return withSecondSourceOf({ ...unsetState(name, whenUnset, reader, ctx), canToggle: true, revision }, name, undefined, reader, ctx);
+  }
   const classified = classify(found.value, sw);
   const userValue = ctx.layers.user(name);
   const note = found.source === 'shell' && userValue !== undefined && userValue !== found.value ? SHELL_NOTE : undefined;
   const own: Resolved = { state: classified.state, mode: classified.mode, source: found.source, note, canToggle: true, revision };
-  return withSecondSource(own, reader, name, ctx);
+  return withSecondSourceOf(withSecondSource(own, reader, name, ctx), name, undefined, reader, ctx);
 }
 
 function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
@@ -447,7 +480,9 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
   }
   const found = ctx.layers.lookup(sw.env);
   if (found === undefined) {
-    if (reader !== undefined) return { ...unsetState(sw.env, whenUnset, reader, ctx), canToggle: true, revision };
+    if (reader !== undefined) {
+      return withSecondSourceOf({ ...unsetState(sw.env, whenUnset, reader, ctx), canToggle: true, revision }, sw.env, sw.item, reader, ctx);
+    }
     return { state: (sw.unsetItems ?? []).includes(sw.item) ? 'on' : 'off', source: 'default', canToggle: true, revision };
   }
   if (typeof found.value !== 'string') {
@@ -459,7 +494,7 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
     return { state: 'custom', source: found.source, note, canToggle: false, howTo, revision };
   }
   const own: Resolved = { state: listedIn(sw.env, sw.item, found.value) ? 'on' : 'off', source: found.source, canToggle: true, revision };
-  return withSecondSource(own, reader, sw.env, ctx);
+  return withSecondSourceOf(withSecondSource(own, reader, sw.env, ctx), sw.env, sw.item, reader, ctx);
 }
 
 /** The note of a security switch that OMC_SECURITY=strict forces on. */

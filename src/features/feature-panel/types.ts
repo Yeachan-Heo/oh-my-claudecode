@@ -243,7 +243,12 @@ export interface SwitchView {
   held?: string;
   /** True when the shell value of this session was dropped because it differs from settings.json (see loadBundlePanelWith). */
   oldInSession?: true;
+  /** Set when another place still turns the feature on once its own variable is gone. */
+  secondSource?: SecondSource;
 }
+
+/** A place other than the switch's own variable that keeps its feature on. `off` only when the value off turns the feature off too. */
+export type SecondSource = { offWorks: true } | { offWorks: false; note: string };
 
 export interface SettingView {
   name: string;

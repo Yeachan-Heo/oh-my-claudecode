@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { diagnoseFeature } from '../../features/feature-panel/diagnose.js';
 import { applyChangesWith } from '../../features/feature-panel/panel.js';
+import { conflictsOfFeature, placesOfFeature } from '../commands/features-bundle.js';
 import { featuresCommand } from '../commands/features.js';
+import type { Catalog } from '../../features/feature-panel/types.js';
 
 vi.mock('../settings-env.js', () => ({ loadedFromSettings: new Map<string, string>() }));
 vi.mock('../../features/feature-panel/diagnose.js', () => ({ diagnoseFeature: vi.fn() }));
@@ -14,10 +16,10 @@ vi.mock('../../features/feature-panel/panel.js', async (importOriginal) => {
 });
 
 /** The expected values come from one run of these commands. The chat-notifications bundle is the only one with data. */
-const CODE_TELEGRAM = '3ec7eb03e86b';
-const CODE_TWO_ROUTES = '0986f034bc90';
-const CODE_WITH_NOTIFY_SEND = '481a30dd604d';
-const CODE_WITHOUT_COMPACTION = '19d97a549f7b';
+const CODE_TELEGRAM = 'e709497f3319';
+const CODE_TWO_ROUTES = '76d349052b8a';
+const CODE_WITH_NOTIFY_SEND = 'ebb1ff6dd29e';
+const CODE_WITHOUT_COMPACTION = '7fde1dd95133';
 const CODE_DISABLE_BOTH = '61dce5e8b9ca';
 const CODE_SHELL_TELEGRAM = '9777bf99a869';
 
@@ -153,7 +155,7 @@ describe('omc features bundle enable', () => {
     await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram');
     expect(exitCodeNow()).toBe(0);
     expect(output()).toContain('Chat notifications: 4 changes. Nothing is saved yet.');
-    expect(output()).toContain('Sends data: Session notifications, Telegram notifications, Compaction notices');
+    expect(output()).toContain('Sends data: Telegram notifications, Session notifications, Compaction notices');
     expect(output()).toContain(`Plan: ${CODE_TELEGRAM}`);
     expect(output()).toContain(
       `To save: omc features bundle enable chat-notifications --pick telegram --plan ${CODE_TELEGRAM} --yes`,
@@ -172,6 +174,31 @@ describe('omc features bundle enable', () => {
     expect(exitCodeNow()).toBe(2);
     expect(errors()).toContain(`The plan is now ${CODE_TELEGRAM}, not 000000000000`);
     expect(savedSettings()).toBeUndefined();
+  });
+
+  it('a paid route without --allow: the To save line has no --allow, and that line run as it is exits 2 and saves nothing', async () => {
+    await run('bundle', 'enable', 'chat-notifications', '--pick', 'sms');
+    expect(output()).toContain('To agree, add: --allow costs-money');
+    const saveLine = output().split('\n').find((line) => line.startsWith('To save: ')) ?? '';
+    expect(saveLine).toMatch(/^To save: omc features bundle enable chat-notifications --pick sms --plan \w+ --yes$/);
+    stdout = [];
+    stderr = [];
+    process.exitCode = undefined;
+    await run(...saveLine.slice('To save: omc features '.length).split(' '));
+    expect(exitCodeNow()).toBe(2);
+    expect(errors()).toContain('Nothing was saved. To agree, add: --allow costs-money');
+    expect(savedSettings()).toBeUndefined();
+  });
+
+  it('a paid route with --allow costs-money: the To save line carries that flag, and the line saves', async () => {
+    await run('bundle', 'enable', 'chat-notifications', '--pick', 'sms', '--allow', 'costs-money');
+    const saveLine = output().split('\n').find((line) => line.startsWith('To save: ')) ?? '';
+    expect(saveLine).toContain(' --allow costs-money --plan ');
+    stdout = [];
+    process.exitCode = undefined;
+    await run(...saveLine.slice('To save: omc features '.length).split(' '));
+    expect(exitCodeNow()).toBe(0);
+    expect(savedSettings()).toBeDefined();
   });
 
   it('--pick telegram --yes writes the four variables of the plan', async () => {
@@ -236,7 +263,7 @@ describe('omc features bundle enable', () => {
     ]);
     await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram', '--yes');
     expect(exitCodeNow()).toBe(1);
-    expect(errors()).toContain('Session notifications: failed. The write failed.');
+    expect(errors()).toContain('Telegram notifications: failed. The write failed.');
   });
 });
 
@@ -263,6 +290,51 @@ describe('omc features bundle disable', () => {
     await run('bundle', 'disable', 'chat-notifications', '--also', 'nope');
     expect(exitCodeNow()).toBe(2);
     expect(errors()).toContain('nope is not a feature of this bundle.');
+  });
+});
+
+describe('the places and the conflicts of a feature', () => {
+  const catalog = {
+    bundles: [
+      {
+        id: 'b-one',
+        group: 'safety',
+        title: 'Bundle one',
+        summary: 'A bundle for the test.',
+        core: [{ feature: 'core-f' }],
+        choices: [
+          { id: 'one', title: 'Pick one', pick: 'one', of: [{ feature: 'route-f' }] },
+          { id: 'all', title: 'All parts', pick: 'all', of: [{ feature: 'part-f' }] },
+        ],
+        addons: [{ feature: 'addon-f', without: 'Nothing else.' }],
+        uses: [{ anyOf: ['uses-f', 'other-f'] }],
+        skills: [],
+      },
+    ],
+    standalone: [],
+    conflicts: [{ a: 'core-f', b: 'pair-f', text: 'They fight over the file.' }, { a: 'pair-g', b: 'core-f', text: 'Second pair.' }],
+    guides: { bundles: {}, features: {}, options: {} },
+  } as unknown as Catalog;
+
+  it('lists each place of the feature: core, route, part, add-on and a uses list', () => {
+    expect(placesOfFeature(catalog, 'core-f')).toEqual([{ id: 'b-one', title: 'Bundle one', role: 'core' }]);
+    expect(placesOfFeature(catalog, 'route-f')).toEqual([{ id: 'b-one', title: 'Bundle one', role: 'route', choice: 'Pick one' }]);
+    expect(placesOfFeature(catalog, 'part-f')).toEqual([{ id: 'b-one', title: 'Bundle one', role: 'part', choice: 'All parts' }]);
+    expect(placesOfFeature(catalog, 'addon-f')).toEqual([{ id: 'b-one', title: 'Bundle one', role: 'addon' }]);
+    expect(placesOfFeature(catalog, 'other-f')).toEqual([{ id: 'b-one', title: 'Bundle one', role: 'uses' }]);
+  });
+
+  it('gives nothing for a feature in no bundle', () => {
+    expect(placesOfFeature(catalog, 'no-such-f')).toEqual([]);
+    expect(conflictsOfFeature(catalog, 'no-such-f')).toEqual([]);
+  });
+
+  it('gives each pair that names the feature, on either side, with the other feature', () => {
+    expect(conflictsOfFeature(catalog, 'core-f')).toEqual([
+      { other: 'pair-f', text: 'They fight over the file.' },
+      { other: 'pair-g', text: 'Second pair.' },
+    ]);
+    expect(conflictsOfFeature(catalog, 'pair-f')).toEqual([{ other: 'core-f', text: 'They fight over the file.' }]);
   });
 });
 

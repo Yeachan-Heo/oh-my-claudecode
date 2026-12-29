@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { catalog } from '../catalog.js';
 import { REGISTRY, variableOf } from '../registry.js';
-import { leafNeeds, type BundleGuide, type FeatureGuide, type SettingEntry } from '../types.js';
+import { leafNeeds, type BundleGuide, type BundleMember, type FeatureGuide, type OptionalTexts, type SettingEntry } from '../types.js';
 import { readInputs } from './coverage-scan.js';
 import { senderAllowed } from '../../../notifications/platforms/inbound.js';
 import { platformAdapters, platformSwitchName } from '../../../notifications/platforms/registry.js';
@@ -107,7 +107,7 @@ function fieldValues(): Record<'does' | 'when' | 'after' | 'without', Text[]> {
     out.after.push({ where: `bundle ${id}`, text: guide.after });
   }
   for (const bundle of catalog.bundles) {
-    const members = [...bundle.core, ...bundle.choices.flatMap((choice) => choice.of), ...bundle.addons];
+    const members: (BundleMember & OptionalTexts)[] = [...bundle.core, ...bundle.choices.flatMap((choice) => choice.of), ...bundle.addons];
     for (const member of members) {
       if (member.without !== undefined) out.without.push({ where: `bundle ${bundle.id} ${member.feature}`, text: member.without });
     }

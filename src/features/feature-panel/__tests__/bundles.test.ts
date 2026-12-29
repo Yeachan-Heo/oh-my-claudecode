@@ -34,8 +34,9 @@ const ALL_SETS_IN_REPO = false;
 
 const SKILLS = fileURLToPath(new URL('../../../../skills', import.meta.url));
 const repo = ruleInput(REGISTRY, catalog, (name) => existsSync(join(SKILLS, name, 'SKILL.md')), ALL_SETS_IN_REPO);
-const [base] = repo.bundles;
-if (base === undefined) throw new Error('the repo catalog has no bundle');
+// The tests copy this bundle. It is looked up by id, so the order of the catalog does not matter.
+const base = repo.bundles.find((bundle) => bundle.id === 'chat-notifications');
+if (base === undefined) throw new Error('the repo catalog has no bundle chat-notifications');
 
 const manual: Lookup = { switch: { kind: 'manual', howTo: 'Set it by hand.' }, effects: [], title: 'Manual test feature', needs: [] };
 /** Needs the reply feature, which no chat platform of the repo bundle provides. */
@@ -222,7 +223,8 @@ describe('rule 10: onBecause is not on a road, startsOff is not on the core', ()
   });
 
   it('flags startsOff in the core', () => {
-    expect(ruleTen({ ...repo, bundles: [{ ...base, core: [{ feature: 'notify', startsOff: 'Set it up first.' }] }] })).not.toEqual([]);
+    const core = [{ feature: 'notify', startsOff: 'Set it up first.' }];
+    expect(ruleTen({ ...repo, bundles: [{ ...base, core }] })).not.toEqual([]);
   });
 
   it('flags onBecause on a road of a choice', () => {
@@ -269,7 +271,8 @@ describe('rule 13: starters are 1 to 8, each used once', () => {
 
   it('flags two bundles with the same starter', () => {
     const copy = { ...base, id: 'copy-of-chat-notifications' };
-    expect(ruleThirteen({ ...repo, bundles: [base, copy] })).not.toEqual([]);
+    // complete: false checks the duplicate alone, also once ALL_SETS_IN_REPO is true.
+    expect(ruleThirteen({ ...repo, complete: false, bundles: [base, copy] })).not.toEqual([]);
   });
 });
 

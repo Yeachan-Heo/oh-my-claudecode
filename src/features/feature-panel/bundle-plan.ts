@@ -92,6 +92,7 @@ export interface BundlePlan {
 }
 
 const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
+const SECOND_SOURCE_OFF_NOTE = 'Reset would leave it on through another place, so it is set off.';
 const CUSTOM_TEXT = 'holds a value the panel does not know';
 const ON_BY_DEFAULT = 'on by default';
 const NOT_REMEMBERED = 'does not remember that you turned it off';
@@ -643,20 +644,36 @@ function isOnNow(model: PanelModel, id: SwitchId): boolean {
   return viewOf(model, id).state === 'on';
 }
 
-/** The switches that a draft's need depends on, from the registry: a feature turned on by another change is needed by it. */
+/** The switches that a feature needs, from the registry. An option has no needs of its own. */
+function needsOf(id: SwitchId): Set<SwitchId> {
+  const needs = new Set<SwitchId>();
+  if (id.startsWith('option:')) return needs;
+  for (const need of entryOf(id)?.needs ?? []) for (const switchId of switchesOf(need, REGISTRY)) needs.add(switchId);
+  return needs;
+}
+
+/** The switches that a draft's need depends on: a feature turned on by another change is needed by it. */
 function neededBy(drafts: Draft[]): Set<SwitchId> {
   const needed = new Set<SwitchId>();
-  for (const draft of drafts) {
-    if (draft.id.startsWith('option:')) continue;
-    for (const need of entryOf(draft.id)?.needs ?? []) for (const id of switchesOf(need, REGISTRY)) needed.add(id);
-  }
+  for (const draft of drafts) for (const id of needsOf(draft.id)) needed.add(id);
   return needed;
 }
 
+/**
+ * The order of the changes: a change that another change of the plan needs comes first; the rest keep the order of their categories
+ * and of the data. A change waits only for the changes it needs. A loop of needs has no first change, so the first one waiting goes.
+ */
 function sortDrafts(drafts: Draft[]): Draft[] {
   const needed = neededBy(drafts);
   const rank = (draft: Draft): number => (needed.has(draft.id) ? 0 : draft.category);
-  return [...drafts].sort((a, b) => rank(a) - rank(b) || a.order - b.order);
+  const waiting = [...drafts].sort((a, b) => rank(a) - rank(b) || a.order - b.order);
+  const needs = new Map<Draft, Set<SwitchId>>(drafts.map((draft) => [draft, needsOf(draft.id)]));
+  const sorted: Draft[] = [];
+  while (waiting.length > 0) {
+    const ready = waiting.findIndex((draft) => !waiting.some((other) => other !== draft && needs.get(draft)?.has(other.id) === true));
+    sorted.push(...waiting.splice(ready < 0 ? 0 : ready, 1));
+  }
+  return sorted;
 }
 
 function askable(model: PanelModel, m: Member): boolean {
@@ -850,6 +867,12 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
       byHand.push({ id: m.feature, title: view.title, howTo: view.held });
       continue;
     }
+    // Another place keeps it on after a reset, and `off` does not turn it off either: only the place named in the note can.
+    const second = view.secondSource;
+    if (second?.offWorks === false && view.whenUnset.state !== 'on') {
+      byHand.push({ id: m.feature, title: view.title, howTo: second.note });
+      continue;
+    }
     if (view.whenUnset.state === 'on' && view.source === 'default') {
       left.push(leftOf(model, m, ON_BY_DEFAULT));
       continue;
@@ -911,12 +934,14 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
       left.push(leftOf(model, m, reason));
       continue;
     }
-    if (view.canReset) {
+    // A reset that leaves the feature on through another place is replaced by `off`, which turns it off; a default that is on still resets.
+    const viaOff = view.secondSource !== undefined && view.whenUnset.state !== 'on';
+    if (view.canReset && !viaOff) {
       const note = view.whenUnset.state === 'on' ? SET_BY_YOU_NOTE : view.whenUnset.state === 'depends' ? DEPENDS_NOTE : undefined;
       drafts.push(withNote(memberDraft(model, m, 'reset', order++), note));
       continue;
     }
-    drafts.push(withNote(memberDraft(model, m, 'off', order++), NOT_REMEMBERED));
+    drafts.push(withNote(memberDraft(model, m, 'off', order++), viaOff ? SECOND_SOURCE_OFF_NOTE : NOT_REMEMBERED));
   }
 
   return assemble({
