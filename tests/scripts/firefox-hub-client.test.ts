@@ -69,6 +69,64 @@ server.listen(0, '127.0.0.1', () => {
 });
 `;
 
+const NEWER_HUB = 'omc-browser: the Firefox hub of this profile is newer than this session; start this session again';
+
+// A hub that starts late: after 1.5 s it runs the bundle as its own main, so it writes its state and serves like a real hub.
+const SLOW_HUB = (bundlePath: string) => `setTimeout(() => require(${JSON.stringify(bundlePath)}), 1500);\n`;
+
+// A hub that never finishes its start.
+const HANG_HUB = 'setInterval(() => {}, 1000000);\n';
+
+// A hub with a state file that answers each registration, then drops that connection after 200 ms. Every registration is logged.
+const FLAP_HUB = (statePath: string, logPath: string, protocol: number) => `const fs = require('node:fs');
+const net = require('node:net');
+const server = net.createServer((socket) => {
+  socket.on('error', () => socket.destroy());
+  let text = '';
+  socket.on('data', (chunk) => {
+    text += chunk.toString('utf8');
+    const end = text.indexOf('\\n');
+    if (end < 0) return;
+    const line = JSON.parse(text.slice(0, end));
+    if (line.op !== 'register') {
+      socket.destroy();
+      return;
+    }
+    fs.appendFileSync(${JSON.stringify(logPath)}, 'register\\n');
+    socket.write(JSON.stringify({ ok: true, agent: 'a1' }) + '\\n');
+    setTimeout(() => socket.destroy(), 200);
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify({ protocol: ${protocol}, pid: process.pid, start: '', port: server.address().port, token: 'flap' }));
+});
+`;
+
+// A hub with a state file that answers each registration and, for every other command, sends a reply line and then `bytes` bytes, and ends.
+const BYTES_HUB = (statePath: string, bytes: number) => `const fs = require('node:fs');
+const net = require('node:net');
+const payload = Buffer.alloc(${bytes}, 0x61);
+const server = net.createServer((socket) => {
+  socket.on('error', () => socket.destroy());
+  let text = '';
+  socket.on('data', (chunk) => {
+    text += chunk.toString('utf8');
+    const end = text.indexOf('\\n');
+    if (end < 0) return;
+    const line = JSON.parse(text.slice(0, end));
+    if (line.op === 'register') {
+      socket.write(JSON.stringify({ ok: true, agent: 'a1' }) + '\\n');
+      return;
+    }
+    socket.write(JSON.stringify({ ok: true }) + '\\n');
+    socket.end(payload);
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify({ protocol: ${HUB_PROTOCOL}, pid: process.pid, start: '', port: server.address().port, token: 'bytes' }));
+});
+`;
+
 type Launcher = { child: ChildProcess; port: number; hub: number };
 
 let work: string;
@@ -133,13 +191,27 @@ const envOf = (dir: string) => ({
   OMC_FIREFOX_HUB_IDLE_MS: '1500',
 });
 
-function startLauncher(dir: string): Promise<Launcher> {
+// A launcher process that has not yet opened its session. The caller decides when it is killed.
+function spawnLauncher(env: NodeJS.ProcessEnv): ChildProcess {
+  const child = spawn(process.execPath, [join(work, 'tools', 'launcher.mjs'), CLIENT_URL, PROTOCOL_URL], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  launchers.push(child);
+  return child;
+}
+
+function writeStub(name: string, text: string): string {
+  const path = join(work, 'tools', name);
+  writeFileSync(path, text);
+  return path;
+}
+
+const startingFile = (dir: string) => join(dir, '.omc', 'browser', '.state', `${PROFILE}.firefox.starting`);
+
+function startLauncher(dir: string, env: NodeJS.ProcessEnv = envOf(dir)): Promise<Launcher> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(work, 'tools', 'launcher.mjs'), CLIENT_URL, PROTOCOL_URL], {
-      env: envOf(dir),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    launchers.push(child);
+    const child = spawnLauncher(env);
     const lines = createInterface({ input: child.stdout as NodeJS.ReadableStream });
     lines.once('line', (line) => {
       const value = JSON.parse(line);
@@ -450,4 +522,132 @@ describe('the hub going away', () => {
       expect(await eventually(() => pidsWhoseCommandIncludes(bundle).length === 0, 10000)).toBe(true);
     }
   }, 60000);
+});
+
+describe('a hub that starts late or never', () => {
+  it('a launcher killed while its hub starts leaves that hub to the next launcher, which does not start a second one', async () => {
+    const slow = writeStub('slow-hub.cjs', SLOW_HUB(bundle));
+    const first = spawnLauncher({ ...envOf(home), OMC_FIREFOX_HUB_SCRIPT: slow });
+    expect(await eventually(() => pidsWhoseCommandIncludes(slow).length === 1, 10000)).toBe(true);
+    await sleep(200);
+    first.kill('SIGKILL');
+    await exitOf(first, 5000);
+    const [hub] = pidsWhoseCommandIncludes(slow);
+
+    const second = await startLauncher(home);
+    expect(second.hub).toBe(hub);
+    expect(await greets(second.port)).toBe(true);
+    expect(pidsWhoseCommandIncludes(bundle).length).toBe(0);
+    expect(existsSync(startingFile(home))).toBe(false);
+  }, 60000);
+
+  it('a hub that is not up at the start limit is ended, and the start fails with that', async () => {
+    const hang = writeStub('hang-hub.cjs', HANG_HUB);
+    let message = '';
+    try {
+      await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: { ...envOf(home), OMC_FIREFOX_HUB_SCRIPT: hang }, firefoxPath: MISSING_FIREFOX });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe(`omc-browser: the Firefox hub did not start; see ${logFile(home)}`);
+    expect(await eventually(() => pidsWhoseCommandIncludes(hang).length === 0, 10000)).toBe(true);
+  }, 60000);
+
+  it('close while the launcher reconnects starts nothing more and leaves no registration behind', async () => {
+    const slow = writeStub('slow-hub.cjs', SLOW_HUB(bundle));
+    const env = envOf(home);
+    const session = await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env, firefoxPath: MISSING_FIREFOX });
+    const hub = readHubState(stateFile(home))?.pid as number;
+    env.OMC_FIREFOX_HUB_SCRIPT = slow;
+    process.kill(hub, 'SIGKILL');
+    expect(await eventually(() => pidsWhoseCommandIncludes(slow).length === 1, 10000)).toBe(true);
+    const [starting] = pidsWhoseCommandIncludes(slow);
+    await session.close();
+    // The hub comes up after close, takes no agent and leaves on its idle timer.
+    expect(await eventually(() => !isAlive(starting), 15000)).toBe(true);
+  }, 60000);
+});
+
+describe('the profile copies and a hub of a newer protocol', () => {
+  it('a profile copy whose owner is gone stays while a Firefox still runs on it', async () => {
+    const sessions = `${browserDataDir(PROFILE)}.sessions`;
+    const dead = spawnSync(process.execPath, ['-e', '0']).pid as number;
+    const running = join(sessions, 'running');
+    writeOwner(running, { pid: dead, start: null });
+    mkdirSync(join(running, FIREFOX_PROFILE_DIR), { recursive: true });
+    symlinkSync(`host:+${process.pid}`, join(running, FIREFOX_PROFILE_DIR, 'lock'));
+    const session = await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: envOf(home), firefoxPath: MISSING_FIREFOX });
+    expect(existsSync(running)).toBe(true);
+    await session.close();
+  }, 40000);
+
+  it('a hub of a newer protocol is not stopped; the error asks to start this session again', async () => {
+    mkdirSync(join(home, '.omc', 'browser', '.state'), { recursive: true });
+    writeFileSync(stateFile(home), JSON.stringify({ protocol: HUB_PROTOCOL + 1, pid: process.pid, start: startTimeOf(process.pid) ?? '', port: 1, token: 'newer' }));
+    let message = '';
+    try {
+      await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: envOf(home), firefoxPath: MISSING_FIREFOX });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe(NEWER_HUB);
+    expect(existsSync(stateFile(home))).toBe(true);
+  }, 40000);
+});
+
+describe('the hub log, the hub environment and the bytes', () => {
+  it('a hub that crashes at start fails with its reason and the log, not with the Node.js version line', async () => {
+    let message = '';
+    try {
+      await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: { ...envOf(home), OMC_FIREFOX_HUB_SCRIPT: join(work, 'missing-hub.cjs') }, firefoxPath: MISSING_FIREFOX });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain('Cannot find module');
+    expect(message.endsWith(`; see ${logFile(home)}`)).toBe(true);
+    expect(message).not.toContain('Node.js v');
+  }, 40000);
+
+  it('the hub gets only the variables it needs, not the other variables of the session', async () => {
+    if (!existsSync('/proc')) return;
+    const env = { ...envOf(home), R3_SESSION_SECRET: 'not-for-the-hub', DISPLAY: ':77' };
+    const session = await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env, firefoxPath: MISSING_FIREFOX });
+    const hub = readHubState(stateFile(home))?.pid as number;
+    const vars = readFileSync(`/proc/${hub}/environ`, 'utf8').split('\0');
+    expect(vars.some((entry) => entry.startsWith('R3_SESSION_SECRET='))).toBe(false);
+    expect(vars).toContain('DISPLAY=:77');
+    expect(vars).toContain(`HOME=${home}`);
+    expect(vars).toContain('OMC_FIREFOX_HUB_IDLE_MS=1500');
+    await session.close();
+  }, 40000);
+
+  it('a reply that the hub ends reaches an agent connection that reads late, in full', async () => {
+    const bytes = 32 * 1024 * 1024;
+    const stub = writeStub('bytes-hub.cjs', BYTES_HUB(stateFile(home), bytes));
+    const launcher = await startLauncher(home, { ...envOf(home), OMC_FIREFOX_HUB_SCRIPT: stub });
+    const client = net.connect(launcher.port, '127.0.0.1');
+    client.pause();
+    await sleep(300);
+    let received = 0;
+    client.on('data', (chunk: Buffer) => {
+      received += chunk.length;
+    });
+    await new Promise<void>((resolve, reject) => {
+      client.once('close', () => resolve());
+      client.once('error', reject);
+      client.resume();
+    });
+    expect(received).toBe(bytes);
+  }, 60000);
+
+  it('a hub that drops each registration soon after it is made is registered again a few times, then the launcher waits', async () => {
+    const regLog = writeStub('registrations.log', '');
+    rmSync(regLog, { force: true });
+    const flap = writeStub('flap-hub.cjs', FLAP_HUB(stateFile(home), regLog, HUB_PROTOCOL));
+    const session = await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: { ...envOf(home), OMC_FIREFOX_HUB_SCRIPT: flap }, firefoxPath: MISSING_FIREFOX });
+    await sleep(4000);
+    const registrations = existsSync(regLog) ? readFileSync(regLog, 'utf8').split('\n').filter((line) => line !== '').length : 0;
+    expect(registrations).toBe(3);
+    await session.close();
+  }, 40000);
 });
