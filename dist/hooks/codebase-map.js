@@ -6,7 +6,7 @@
  *
  * Issue #804 - Startup codebase map injection hook
  */
-import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, lstatSync, readFileSync } from 'node:fs';
 import { join, extname } from 'node:path';
 // Directories always skipped during scan
 const SKIP_DIRS = new Set([
@@ -74,7 +74,7 @@ export function shouldSkipEntry(name, isDir, ignorePatterns) {
 /**
  * Recursively build a tree structure for the directory.
  */
-export function buildTree(dir, depth, maxDepth, fileCount, maxFiles, ignorePatterns) {
+export function buildTree(dir, depth, maxDepth, fileCount, maxFiles, ignorePatterns, skipSymlinks = false) {
     if (depth > maxDepth || fileCount.value >= maxFiles)
         return [];
     let entries;
@@ -84,17 +84,23 @@ export function buildTree(dir, depth, maxDepth, fileCount, maxFiles, ignorePatte
     catch {
         return [];
     }
-    // Sort: dirs first, then files — both alphabetically
-    const withMeta = entries.map((name) => {
+    // Sort: dirs first, then files — both alphabetically.
+    // With skipSymlinks, symlinks are left out: following them can list files
+    // outside the project, loop back into the tree, or count dangling targets.
+    const withMeta = [];
+    for (const name of entries) {
         let isDir = false;
         try {
-            isDir = statSync(join(dir, name)).isDirectory();
+            const path = join(dir, name);
+            if (skipSymlinks && lstatSync(path).isSymbolicLink())
+                continue;
+            isDir = statSync(path).isDirectory();
         }
         catch {
             // ignore stat errors
         }
-        return { name, isDir };
-    });
+        withMeta.push({ name, isDir });
+    }
     withMeta.sort((a, b) => {
         if (a.isDir && !b.isDir)
             return -1;
@@ -109,7 +115,7 @@ export function buildTree(dir, depth, maxDepth, fileCount, maxFiles, ignorePatte
         if (shouldSkipEntry(name, isDir, ignorePatterns))
             continue;
         if (isDir) {
-            const children = buildTree(join(dir, name), depth + 1, maxDepth, fileCount, maxFiles, ignorePatterns);
+            const children = buildTree(join(dir, name), depth + 1, maxDepth, fileCount, maxFiles, ignorePatterns, skipSymlinks);
             nodes.push({ name, isDir: true, children });
         }
         else {
@@ -167,12 +173,12 @@ export function extractPackageMetadata(directory) {
  * file-search tool calls by 30-50%.
  */
 export function generateCodebaseMap(directory, options = {}) {
-    const { maxFiles = 200, maxDepth = 4, ignorePatterns = [], includeMetadata = true, } = options;
+    const { maxFiles = 200, maxDepth = 4, ignorePatterns = [], includeMetadata = true, skipSymlinks = false, } = options;
     if (!existsSync(directory)) {
         return { map: '', totalFiles: 0, truncated: false };
     }
     const fileCount = { value: 0 };
-    const tree = buildTree(directory, 0, maxDepth, fileCount, maxFiles, ignorePatterns);
+    const tree = buildTree(directory, 0, maxDepth, fileCount, maxFiles, ignorePatterns, skipSymlinks);
     const treeLines = [];
     renderTree(tree, '', treeLines);
     const treeStr = treeLines.join('\n');

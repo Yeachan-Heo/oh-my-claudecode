@@ -23,6 +23,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { isHudDebugOn } from './debug.js';
 const CACHE_TTL_MS = 30_000;
 const DEFAULT_TIMEOUT_MS = 800;
 function getCachePath() {
@@ -188,7 +189,7 @@ export async function executeCustomProvider(config) {
         const stdout = await spawnWithTimeout(config.command, timeoutMs);
         const buckets = parseOutput(stdout, config.periods);
         if (buckets === null) {
-            if (process.env.OMC_DEBUG) {
+            if (isHudDebugOn()) {
                 console.error('[custom-rate-provider] Invalid output format from command');
             }
             if (cache)
@@ -199,7 +200,7 @@ export async function executeCustomProvider(config) {
         return { buckets, stale: false };
     }
     catch (err) {
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
             console.error('[custom-rate-provider] Command failed:', err instanceof Error ? err.message : err);
         }
         if (cache)

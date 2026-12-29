@@ -2,10 +2,23 @@ export const ACP_MESSAGE_TOO_LARGE = 'ACP_MESSAGE_TOO_LARGE';
 const DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 export class AcpError extends Error {
     code;
+    rpcCode;
+    constructor(code, message, 
+    /** The agent's JSON-RPC error code, for ACP_RPC_ERROR. */
+    rpcCode) {
+        super(message);
+        this.code = code;
+        this.rpcCode = rpcCode;
+        this.name = 'AcpError';
+    }
+}
+/** A handler failure that answers the request with this JSON-RPC error code (for example -32601). */
+export class JsonRpcError extends Error {
+    code;
     constructor(code, message) {
         super(message);
         this.code = code;
-        this.name = 'AcpError';
+        this.name = 'JsonRpcError';
     }
 }
 /**
@@ -73,6 +86,7 @@ export class JsonRpcPeer {
         for (const entry of this.pending.values())
             entry.reject(error);
         this.pending.clear();
+        this.handlers.onFatal?.(error);
     }
     write(message) {
         this.output.write(`${JSON.stringify(message)}\n`);
@@ -125,7 +139,7 @@ export class JsonRpcPeer {
         }
         const { id, method, params } = message;
         if (typeof method === 'string' && (typeof id === 'number' || typeof id === 'string')) {
-            Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then((result) => this.respond(id, result), (error) => this.respondError(id, -32603, error instanceof Error ? error.message : String(error)));
+            Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then((result) => this.respond(id, result), (error) => this.respondError(id, error instanceof JsonRpcError ? error.code : -32603, error instanceof Error ? error.message : String(error)));
             return;
         }
         if (typeof method === 'string') {
@@ -139,7 +153,7 @@ export class JsonRpcPeer {
             this.pending.delete(id);
             const error = message.error;
             if (error) {
-                entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`));
+                entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`, error.code));
             }
             else {
                 entry.resolve(message.result);

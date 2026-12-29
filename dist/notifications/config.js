@@ -7,21 +7,38 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
+import { parseReplyRoutes } from "./inbound-router.js";
+import { markRoomRoutes, parseRooms } from "./room-events.js";
+import { parseXReplyConfig } from "./x-poll.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
+import { parseChatRef } from "../features/commitments/store.js";
 import { getHookConfig, mergeHookConfigIntoNotificationConfig, } from "./hook-config.js";
-const CONFIG_FILE = join(getClaudeConfigDir(), ".omc-config.json");
+import { secretsEnvironment } from "./secrets-helper.js";
+import { outboxEnabled } from "./outbox.js";
 const DEFAULT_TMUX_TAIL_LINES = 15;
+/** The path is resolved on each call, so it follows CLAUDE_CONFIG_DIR as the process has it then. */
+function configFilePath() {
+    return join(getClaudeConfigDir(), ".omc-config.json");
+}
 /**
  * Read raw config from .omc-config.json
  */
 function readRawConfig() {
-    if (!existsSync(CONFIG_FILE))
+    const file = configFilePath();
+    if (!existsSync(file))
         return null;
     try {
-        return JSON.parse(readFileSync(CONFIG_FILE, "utf-8"));
+        return JSON.parse(readFileSync(file, "utf-8"));
     }
     catch {
         return null;
     }
+}
+/** The legacy tagList of a stopHookCallbacks block, kept on the migrated platform config so the send still tags it. */
+function legacyTagList(block) {
+    return Array.isArray(block.tagList)
+        ? { tagList: block.tagList.filter((tag) => typeof tag === "string") }
+        : {};
 }
 /**
  * Migrate old stopHookCallbacks config to new notification format.
@@ -44,6 +61,7 @@ function migrateStopHookCallbacks(raw) {
             enabled: true,
             botToken: telegram.botToken || "",
             chatId: telegram.chatId || "",
+            ...legacyTagList(telegram),
         };
         config.telegram = telegramConfig;
     }
@@ -53,6 +71,7 @@ function migrateStopHookCallbacks(raw) {
         const discordConfig = {
             enabled: true,
             webhookUrl: discord.webhookUrl || "",
+            ...legacyTagList(discord),
         };
         config.discord = discordConfig;
     }
@@ -170,13 +189,13 @@ function parseFeishuDomain(envValue) {
  * Build notification config from environment variables.
  * This enables zero-config notification setup - just set env vars in .zshrc.
  */
-export function buildConfigFromEnv() {
+export function buildConfigFromEnv(env = process.env) {
     const config = { enabled: false };
     let hasAnyPlatform = false;
-    const discordMention = validateMention(process.env.OMC_DISCORD_MENTION);
+    const discordMention = validateMention(env.OMC_DISCORD_MENTION);
     // Discord Bot (token + channel)
-    const discordBotToken = process.env.OMC_DISCORD_NOTIFIER_BOT_TOKEN;
-    const discordChannel = process.env.OMC_DISCORD_NOTIFIER_CHANNEL;
+    const discordBotToken = env.OMC_DISCORD_NOTIFIER_BOT_TOKEN;
+    const discordChannel = env.OMC_DISCORD_NOTIFIER_CHANNEL;
     if (discordBotToken && discordChannel) {
         config["discord-bot"] = {
             enabled: true,
@@ -187,7 +206,7 @@ export function buildConfigFromEnv() {
         hasAnyPlatform = true;
     }
     // Discord Webhook
-    const discordWebhook = process.env.OMC_DISCORD_WEBHOOK_URL;
+    const discordWebhook = env.OMC_DISCORD_WEBHOOK_URL;
     if (discordWebhook) {
         config.discord = {
             enabled: true,
@@ -197,11 +216,11 @@ export function buildConfigFromEnv() {
         hasAnyPlatform = true;
     }
     // Telegram (support both OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_NOTIFIER_BOT_TOKEN)
-    const telegramToken = process.env.OMC_TELEGRAM_BOT_TOKEN ||
-        process.env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
-    const telegramChatId = process.env.OMC_TELEGRAM_CHAT_ID ||
-        process.env.OMC_TELEGRAM_NOTIFIER_CHAT_ID ||
-        process.env.OMC_TELEGRAM_NOTIFIER_UID;
+    const telegramToken = env.OMC_TELEGRAM_BOT_TOKEN ||
+        env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
+    const telegramChatId = env.OMC_TELEGRAM_CHAT_ID ||
+        env.OMC_TELEGRAM_NOTIFIER_CHAT_ID ||
+        env.OMC_TELEGRAM_NOTIFIER_UID;
     if (telegramToken && telegramChatId) {
         config.telegram = {
             enabled: true,
@@ -211,43 +230,46 @@ export function buildConfigFromEnv() {
         hasAnyPlatform = true;
     }
     // Slack Webhook
-    const slackWebhook = process.env.OMC_SLACK_WEBHOOK_URL;
+    const slackWebhook = env.OMC_SLACK_WEBHOOK_URL;
     if (slackWebhook) {
         config.slack = {
             enabled: true,
             webhookUrl: slackWebhook,
-            mention: validateSlackMention(process.env.OMC_SLACK_MENTION),
+            mention: validateSlackMention(env.OMC_SLACK_MENTION),
         };
         hasAnyPlatform = true;
     }
     // Slack Bot (app token + bot token + channel)
-    const slackBotToken = process.env.OMC_SLACK_BOT_TOKEN;
-    const slackBotChannel = process.env.OMC_SLACK_BOT_CHANNEL;
+    const slackBotToken = env.OMC_SLACK_BOT_TOKEN;
+    const slackBotChannel = env.OMC_SLACK_BOT_CHANNEL;
     if (slackBotToken && slackBotChannel) {
         config["slack-bot"] = {
             enabled: true,
-            appToken: process.env.OMC_SLACK_APP_TOKEN,
+            appToken: env.OMC_SLACK_APP_TOKEN,
             botToken: slackBotToken,
             channelId: slackBotChannel,
-            mention: validateSlackMention(process.env.OMC_SLACK_MENTION),
+            mention: validateSlackMention(env.OMC_SLACK_MENTION),
         };
         hasAnyPlatform = true;
     }
     // Feishu / Lark (app credentials + group chat). The switch is OMC_FEISHU=1, checked by isPlatformActivated.
-    const feishuAppId = process.env.OMC_FEISHU_APP_ID;
-    const feishuAppSecret = process.env.OMC_FEISHU_APP_SECRET;
-    const feishuChatId = process.env.OMC_FEISHU_CHAT_ID;
-    if (process.env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
+    const feishuAppId = env.OMC_FEISHU_APP_ID;
+    const feishuAppSecret = env.OMC_FEISHU_APP_SECRET;
+    const feishuChatId = env.OMC_FEISHU_CHAT_ID;
+    if (env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
         config.feishu = {
             enabled: true,
             appId: feishuAppId,
             appSecret: feishuAppSecret,
             chatId: feishuChatId,
-            domain: parseFeishuDomain(process.env.OMC_FEISHU_DOMAIN),
-            authorizedOpenIds: parseFeishuOpenIds(process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
+            domain: parseFeishuDomain(env.OMC_FEISHU_DOMAIN),
+            authorizedOpenIds: parseFeishuOpenIds(env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
         };
         hasAnyPlatform = true;
     }
+    // A chat adapter is switched on by OMC_<ID>=1 and reads its own settings, so the switch alone is a configuration.
+    if (platformAdapters().some((adapter) => isAdapterActivated(adapter.id)))
+        hasAnyPlatform = true;
     if (!hasAnyPlatform)
         return null;
     config.enabled = true;
@@ -357,23 +379,85 @@ function mergeEnvIntoFileConfig(fileConfig, envConfig) {
  * Hook config event flags override event enabled/disabled (Priority 1).
  * Env platforms fill missing blocks (Priority 3).
  */
-function applyHookAndEnvMerge(config) {
+function applyHookAndEnvMerge(config, env) {
     // Priority 1: Hook config event overrides
     const hookConfig = getHookConfig();
     let merged = config;
     if (hookConfig?.enabled && hookConfig.events) {
         merged = mergeHookConfigIntoNotificationConfig(hookConfig, merged);
     }
-    return applyEnvMerge(merged);
+    return applyEnvMerge(merged, env);
+}
+/**
+ * Fills the blank fields of a platform block the file already has from the env, one field at a time. buildConfigFromEnv
+ * builds a block only when every required value is set, so a value that completes a file block (a token from the secrets
+ * helper while the channel sits in the file) would otherwise be lost. File values keep precedence.
+ */
+function fillFileBlocksFromEnv(config, env) {
+    let merged = config;
+    if (merged["discord-bot"]) {
+        merged = {
+            ...merged,
+            "discord-bot": {
+                ...merged["discord-bot"],
+                botToken: merged["discord-bot"].botToken || env.OMC_DISCORD_NOTIFIER_BOT_TOKEN,
+                channelId: merged["discord-bot"].channelId || env.OMC_DISCORD_NOTIFIER_CHANNEL,
+            },
+        };
+    }
+    if (merged.telegram) {
+        // botToken and chatId are required strings in the type, so a value the env lacks keeps the file's value (??).
+        const botToken = merged.telegram.botToken || env.OMC_TELEGRAM_BOT_TOKEN || env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
+        const chatId = merged.telegram.chatId || env.OMC_TELEGRAM_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_UID;
+        merged = {
+            ...merged,
+            telegram: { ...merged.telegram, botToken: botToken ?? merged.telegram.botToken, chatId: chatId ?? merged.telegram.chatId },
+        };
+    }
+    if (merged["slack-bot"]) {
+        merged = {
+            ...merged,
+            "slack-bot": {
+                ...merged["slack-bot"],
+                appToken: merged["slack-bot"].appToken || env.OMC_SLACK_APP_TOKEN,
+                botToken: merged["slack-bot"].botToken || env.OMC_SLACK_BOT_TOKEN,
+                channelId: merged["slack-bot"].channelId || env.OMC_SLACK_BOT_CHANNEL,
+            },
+        };
+    }
+    if (merged.feishu && env.OMC_FEISHU === "1") {
+        merged = {
+            ...merged,
+            feishu: {
+                ...merged.feishu,
+                appId: merged.feishu.appId || env.OMC_FEISHU_APP_ID,
+                appSecret: merged.feishu.appSecret || env.OMC_FEISHU_APP_SECRET,
+                chatId: merged.feishu.chatId || env.OMC_FEISHU_CHAT_ID,
+            },
+        };
+    }
+    return merged;
 }
 /**
  * Apply env-var mention patching and platform merge to a notification config.
  * Shared logic used by both profile and default config resolution paths.
  */
-function applyEnvMerge(config) {
+function applyEnvMerge(config, env) {
     // Deep-merge: env platforms fill missing blocks in file config
-    const envConfig = buildConfigFromEnv();
-    let merged = envConfig ? mergeEnvIntoFileConfig(config, envConfig) : config;
+    const envConfig = buildConfigFromEnv(env);
+    let merged = fillFileBlocksFromEnv(config, env);
+    if (envConfig) {
+        merged = mergeEnvIntoFileConfig(merged, envConfig);
+    }
+    else {
+        // Without env platforms, file Discord mentions are still validated; Slack mentions keep their previous handling.
+        if (merged["discord-bot"]) {
+            merged = { ...merged, "discord-bot": { ...merged["discord-bot"], mention: validateMention(merged["discord-bot"].mention) } };
+        }
+        if (merged.discord) {
+            merged = { ...merged, discord: { ...merged.discord, mention: validateMention(merged.discord.mention) } };
+        }
+    }
     // Apply env mention to any Discord config that still lacks one.
     // This must run after mergeEnvIntoFileConfig so that file-only discord
     // platforms (not present in env) also receive the env mention.
@@ -413,10 +497,18 @@ const SESSION_EVENTS = new Set([
     // Approval requests gate a blocked pipeline; like ask-user-question they
     // must never be silently dropped by a coarse verbosity setting.
     "approval-request",
+    // An escalation is raised on purpose (omc escalate) and must reach the user at any verbosity.
+    "escalation",
     // An open question waits for a person's answer; like approval requests it is never dropped by verbosity.
     "human-ask",
     // A scheduled script's output is the reason the job exists; never dropped by verbosity.
     "cron-output",
+    // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
+    "agent-stuck",
+    // Like agent-stuck: sent only when the session-stop event is explicitly enabled, so it is never dropped by verbosity.
+    "session-stop",
+    // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
+    "script-message",
 ]);
 /** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
 const COMPACTION_EVENTS = new Set(["compact-start"]);
@@ -454,6 +546,25 @@ export function getTmuxTailLines(config) {
     return DEFAULT_TMUX_TAIL_LINES;
 }
 /**
+ * Events sent by `omc event-watch`. The daemon is switched on on purpose, so
+ * these pass every verbosity level.
+ */
+const EVENT_WATCH_EVENTS = new Set([
+    "git-commit",
+    "git-branch",
+    "tmux-stale",
+    "tmux-keyword",
+    "github-pr",
+    "github-run",
+    "github-status",
+    "ws-event",
+    "deploy-drift",
+]);
+/** True for the events sent by `omc event-watch`: they take no chat reply and no pane. */
+export function isEventWatchEvent(event) {
+    return EVENT_WATCH_EVENTS.has(event);
+}
+/**
  * Check if an event is allowed by the given verbosity level.
  *
  * Level matrix:
@@ -466,6 +577,8 @@ export function getTmuxTailLines(config) {
 export function isEventAllowedByVerbosity(verbosity, event) {
     if (COMPACTION_EVENTS.has(event))
         return false;
+    if (EVENT_WATCH_EVENTS.has(event))
+        return true;
     switch (verbosity) {
         case "verbose":
             return true;
@@ -497,6 +610,22 @@ export function shouldIncludeTmuxTail(verbosity) {
     return verbosity !== "minimal";
 }
 /**
+ * Environment a session-end process needs to deliver and record a notification: the outbox and ledger switches and,
+ * with the outbox on, the variables that any configured webhook names in secretEnv.
+ */
+export function deliveryEnvironmentKeys(env = process.env) {
+    const switches = ["OMC_NOTIFY_OUTBOX", "OMC_EVENT_LEDGER"];
+    if (!outboxEnabled(env))
+        return switches;
+    const raw = readRawConfig();
+    const profiles = (raw?.notificationProfiles ?? {});
+    const configs = [raw?.notifications, ...Object.values(profiles)];
+    const secretNames = configs
+        .flatMap((config) => [config?.webhook, ...Object.values(config?.events ?? {}).map((event) => event?.webhook)])
+        .flatMap((webhook) => (typeof webhook?.secretEnv === "string" ? [webhook.secretEnv] : []));
+    return [...switches, ...secretNames];
+}
+/**
  * Get the notification configuration.
  *
  * When a profile name is provided (or set via OMC_NOTIFY_PROFILE env var),
@@ -510,10 +639,15 @@ export function shouldIncludeTmuxTail(verbosity) {
  * Returns null if no notification config is found.
  *
  * @param profileName - Optional profile name (overrides OMC_NOTIFY_PROFILE env var)
+ * @param environment - Where the platform secrets come from. The default adds the secrets helper, which starts a program
+ *   when OMC_SECRETS_HELPER=1; a caller that must start no program passes the process environment.
+ * @param options - `quiet` drops the warning for a profile that is not found; the config is the same either way.
  */
-export function getNotificationConfig(profileName) {
+export function getNotificationConfig(profileName, environment = secretsEnvironment, options = {}) {
     const raw = readRawConfig();
     const effectiveProfile = profileName || process.env.OMC_NOTIFY_PROFILE;
+    // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1. The helper
+    // runs only once a path below needs the environment, so an invalid config returns before it.
     // Priority 0: Named profile from notificationProfiles
     if (effectiveProfile && raw) {
         const profiles = raw.notificationProfiles;
@@ -522,10 +656,12 @@ export function getNotificationConfig(profileName) {
             if (typeof profileConfig.enabled !== "boolean") {
                 return null;
             }
-            return applyHookAndEnvMerge(profileConfig);
+            return applyHookAndEnvMerge(profileConfig, environment());
         }
         // Profile requested but not found — warn and fall through to default
-        console.warn(`[notifications] Profile "${effectiveProfile}" not found, using default`);
+        if (!options.quiet) {
+            console.warn(`[notifications] Profile "${effectiveProfile}" not found, using default`);
+        }
     }
     // Priority 2: Explicit notifications config in .omc-config.json
     if (raw) {
@@ -534,18 +670,36 @@ export function getNotificationConfig(profileName) {
             if (typeof notifications.enabled !== "boolean") {
                 return null;
             }
-            return applyHookAndEnvMerge(notifications);
+            return applyHookAndEnvMerge(notifications, environment());
         }
     }
     // Priority 2: Environment variables (zero-config)
-    const envConfig = buildConfigFromEnv();
-    if (envConfig)
-        return envConfig;
+    const envConfig = buildConfigFromEnv(environment());
+    // A chat adapter switch alone adds no platform block (its settings are read by the adapter), so it must not hide
+    // a legacy stopHookCallbacks migration that has one.
+    const envHasPlatformBlock = envConfig !== null && Object.keys(envConfig).some((key) => key !== "enabled");
     // Priority 3: Legacy stopHookCallbacks migration
-    if (raw) {
-        return migrateStopHookCallbacks(raw);
-    }
-    return null;
+    const migrated = raw ? migrateStopHookCallbacks(raw) : null;
+    if (envConfig && (envHasPlatformBlock || !migrated))
+        return envConfig;
+    return migrated;
+}
+/**
+ * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
+ * Validation and defaults live in escalation.ts (getEscalationSettings).
+ */
+export function getEscalationSection() {
+    return readRawConfig()?.escalation;
+}
+/**
+ * The discord-bot token that a scheduled job reads from .omc-config.json. The job starts with an empty environment, so only the
+ * `notifications` section reaches it, and getNotificationConfig gives no config for a section without a boolean `enabled`.
+ */
+export function getFileDiscordBotToken() {
+    const notifications = readRawConfig()?.notifications;
+    if (typeof notifications?.enabled !== "boolean")
+        return undefined;
+    return notifications["discord-bot"]?.botToken || undefined;
 }
 /**
  * Check if a platform is activated for this session.
@@ -578,34 +732,9 @@ export function isEventEnabled(config, event) {
     // If event is explicitly disabled
     if (eventConfig && eventConfig.enabled === false)
         return false;
-    // If event has no specific config, check if any top-level platform is enabled
-    if (!eventConfig) {
-        return !!((isPlatformActivated("discord") && config.discord?.enabled) ||
-            (isPlatformActivated("discord-bot") && config["discord-bot"]?.enabled) ||
-            (isPlatformActivated("telegram") && config.telegram?.enabled) ||
-            (isPlatformActivated("slack") && config.slack?.enabled) ||
-            (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
-            (isPlatformActivated("feishu") && config.feishu?.enabled) ||
-            (isPlatformActivated("webhook") && config.webhook?.enabled));
-    }
-    // Check event-specific platform overrides
-    if ((isPlatformActivated("discord") && eventConfig.discord?.enabled) ||
-        (isPlatformActivated("discord-bot") && eventConfig["discord-bot"]?.enabled) ||
-        (isPlatformActivated("telegram") && eventConfig.telegram?.enabled) ||
-        (isPlatformActivated("slack") && eventConfig.slack?.enabled) ||
-        (isPlatformActivated("slack-bot") && eventConfig["slack-bot"]?.enabled) ||
-        (isPlatformActivated("feishu") && eventConfig.feishu?.enabled) ||
-        (isPlatformActivated("webhook") && eventConfig.webhook?.enabled)) {
-        return true;
-    }
-    // Fall back to top-level platforms
-    return !!((isPlatformActivated("discord") && config.discord?.enabled) ||
-        (isPlatformActivated("discord-bot") && config["discord-bot"]?.enabled) ||
-        (isPlatformActivated("telegram") && config.telegram?.enabled) ||
-        (isPlatformActivated("slack") && config.slack?.enabled) ||
-        (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
-        (isPlatformActivated("feishu") && config.feishu?.enabled) ||
-        (isPlatformActivated("webhook") && config.webhook?.enabled));
+    // Same platform resolution as getEnabledPlatforms, so an event-level
+    // `enabled: false` on a platform overrides the top-level default.
+    return getEnabledPlatforms(config, event).length > 0;
 }
 /**
  * Get list of enabled platforms for an event.
@@ -646,13 +775,20 @@ export function getEnabledPlatforms(config, event) {
     checkPlatform("slack-bot");
     checkPlatform("feishu");
     checkPlatform("webhook");
+    // A chat adapter needs only its OMC_<ID>=1 switch to send: no platform block is read here. The top-level enabled gate
+    // above and an event with enabled: false still turn the adapters off.
+    if (eventConfig?.enabled !== false) {
+        for (const adapter of platformAdapters()) {
+            if (isAdapterActivated(adapter.id))
+                platforms.push(adapter.id);
+        }
+    }
     return platforms;
 }
 /**
  * Events checked when resolving reply-capable platform config.
  * Order matters for deterministic fallback when only event-level config exists.
  */
-// "session-stop" is a legacy config key only: it is read here, never emitted.
 const REPLY_PLATFORM_EVENTS = [
     "session-start",
     "ask-user-question",
@@ -704,14 +840,32 @@ export function getReplyListenerPlatformConfig(config) {
         feishuChatId: feishuConfig?.chatId,
         feishuDomain: feishuConfig?.domain,
         authorizedFeishuOpenIds: feishuConfig?.authorizedOpenIds,
-        telegramBotToken: telegramConfig?.botToken || config.telegram?.botToken,
-        telegramChatId: telegramConfig?.chatId || config.telegram?.chatId,
-        discordBotToken: discordBotConfig?.botToken || config["discord-bot"]?.botToken,
-        discordChannelId: discordBotConfig?.channelId || config["discord-bot"]?.channelId,
-        discordMention: discordBotConfig?.mention || config["discord-bot"]?.mention,
-        slackAppToken: slackBotConfig?.appToken || config["slack-bot"]?.appToken,
-        slackBotToken: slackBotConfig?.botToken || config["slack-bot"]?.botToken,
-        slackChannelId: slackBotConfig?.channelId || config["slack-bot"]?.channelId,
+        // Top-level fallbacks apply only when a platform resolved to an enabled config;
+        // a disabled platform must not hand out its credentials.
+        telegramBotToken: telegramConfig
+            ? telegramConfig.botToken || config.telegram?.botToken
+            : undefined,
+        telegramChatId: telegramConfig
+            ? telegramConfig.chatId || config.telegram?.chatId
+            : undefined,
+        discordBotToken: discordBotConfig
+            ? discordBotConfig.botToken || config["discord-bot"]?.botToken
+            : undefined,
+        discordChannelId: discordBotConfig
+            ? discordBotConfig.channelId || config["discord-bot"]?.channelId
+            : undefined,
+        discordMention: discordBotConfig
+            ? discordBotConfig.mention || config["discord-bot"]?.mention
+            : undefined,
+        slackAppToken: slackBotConfig
+            ? slackBotConfig.appToken || config["slack-bot"]?.appToken
+            : undefined,
+        slackBotToken: slackBotConfig
+            ? slackBotConfig.botToken || config["slack-bot"]?.botToken
+            : undefined,
+        slackChannelId: slackBotConfig
+            ? slackBotConfig.channelId || config["slack-bot"]?.channelId
+            : undefined,
     };
 }
 /**
@@ -733,6 +887,29 @@ function parseSlackUserIds(envValue, configValue) {
     if (Array.isArray(configValue)) {
         const ids = configValue
             .filter((id) => typeof id === "string" && /^[UW][A-Z0-9]{8,11}$/.test(id));
+        if (ids.length > 0)
+            return ids;
+    }
+    return [];
+}
+/**
+ * Parse Telegram user IDs from environment variable or config array.
+ * Returns empty array if neither is valid.
+ */
+function parseTelegramUserIds(envValue, configValue) {
+    if (envValue) {
+        const ids = envValue
+            .split(",")
+            .map((id) => id.trim())
+            .filter((id) => /^\d{5,15}$/.test(id));
+        if (ids.length > 0)
+            return ids;
+    }
+    if (Array.isArray(configValue)) {
+        // Telegram reports user ids as JSON numbers, so a configured integer id counts the same as its string form.
+        const ids = configValue
+            .map((id) => (typeof id === "number" && Number.isSafeInteger(id) ? String(id) : id))
+            .filter((id) => typeof id === "string" && /^\d{5,15}$/.test(id));
         if (ids.length > 0)
             return ids;
     }
@@ -786,11 +963,115 @@ function parsePositiveInt(value) {
     return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 /**
+ * The reply-capable platforms (discord-bot, telegram, slack-bot) that are enabled. Empty when notifications are
+ * disabled. Supports event-level platform config (not just top-level defaults).
+ */
+export function getReplyPlatforms() {
+    const notifConfig = getNotificationConfig();
+    if (!notifConfig?.enabled)
+        return [];
+    const platforms = [];
+    if (getEnabledReplyPlatformConfig(notifConfig, "discord-bot")) {
+        platforms.push("discord-bot");
+    }
+    if (getEnabledReplyPlatformConfig(notifConfig, "telegram")) {
+        platforms.push("telegram");
+    }
+    if (getEnabledReplyPlatformConfig(notifConfig, "slack-bot")) {
+        platforms.push("slack-bot");
+    }
+    return platforms;
+}
+/** Whether Feishu is an enabled reply platform. getReplyPlatforms does not list it. */
+export function isFeishuReplyEnabled() {
+    const notifConfig = getNotificationConfig();
+    return !!notifConfig?.enabled && isPlatformActivated("feishu") && !!getEnabledReplyPlatformConfig(notifConfig, "feishu");
+}
+/**
+ * `notifications.followThrough` of .omc-config.json: the owner's platform id and the chats whose messages may be read.
+ * Throws on a malformed source so a typo never widens what is read.
+ */
+export function getFollowThroughConfig() {
+    const raw = readRawConfig();
+    const followThrough = raw?.notifications?.followThrough;
+    const rawOwnerId = followThrough?.ownerId;
+    // Telegram ids are numbers in JSON as often as strings; a whole number is the same id as its digits.
+    const ownerId = typeof rawOwnerId === "number" && Number.isSafeInteger(rawOwnerId) ? String(rawOwnerId) : rawOwnerId;
+    if (ownerId !== undefined && (typeof ownerId !== "string" || ownerId.trim() === "")) {
+        throw new Error("notifications.followThrough.ownerId must be a non-empty platform id");
+    }
+    const sources = followThrough?.sources ?? [];
+    if (!Array.isArray(sources))
+        throw new Error("notifications.followThrough.sources must be an array");
+    return {
+        ownerId: typeof ownerId === "string" ? ownerId.trim() : undefined,
+        sources: sources.map((source) => parseChatRef(String(source))),
+    };
+}
+/** A relay connector counts as a reply source when OMC_RELAY=1 and its URL is set. */
+function relayInboundConfigured(notifConfig) {
+    return process.env.OMC_RELAY === "1" && !!notifConfig.adapters?.relay?.url;
+}
+/**
+ * What the reply listener daemon runs, or null when there is nothing to run.
+ *
+ * With reply listening on, it is the full reply config with the platform tokens. With reply listening off and a relay
+ * configured, it is the relay inbound alone (relayOnly): no platform tokens, no routes, no X, and no other platform polled.
+ * An explicit OMC_REPLY_ENABLED=false turns the whole daemon off, relay included.
+ */
+export function getReplyListenerConfig() {
+    const notifConfig = getNotificationConfig();
+    const replyConfig = getReplyConfig();
+    if (replyConfig)
+        return { ...replyConfig, ...getReplyListenerPlatformConfig(notifConfig) };
+    if (process.env.OMC_REPLY_ENABLED === "false")
+        return null;
+    if (!notifConfig?.enabled || !relayInboundConfigured(notifConfig))
+        return null;
+    const replyRaw = readRawConfig()?.notifications?.reply;
+    return { ...readReplySettings(replyRaw), enabled: false, routes: [], rooms: [], x: undefined, relayOnly: true };
+}
+/** The limits and the authorized senders from the environment and the file. */
+function readReplySettings(replyRaw) {
+    return {
+        pollIntervalMs: parsePositiveInt(process.env.OMC_REPLY_POLL_INTERVAL_MS) ??
+            parsePositiveInt(replyRaw?.pollIntervalMs) ??
+            3000,
+        maxMessageLength: replyRaw?.maxMessageLength ?? 500,
+        rateLimitPerMinute: parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
+            parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
+            10,
+        includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX === "true"
+            ? true
+            : process.env.OMC_REPLY_INCLUDE_PREFIX === "false"
+                ? false
+                : replyRaw?.includePrefix !== false,
+        authorizedDiscordUserIds: parseDiscordUserIds(process.env.OMC_REPLY_DISCORD_USER_IDS, replyRaw?.authorizedDiscordUserIds),
+        authorizedTelegramUserIds: parseTelegramUserIds(process.env.OMC_REPLY_TELEGRAM_USER_IDS, replyRaw?.authorizedTelegramUserIds),
+        authorizedSlackUserIds: parseSlackUserIds(process.env.OMC_REPLY_SLACK_USER_IDS, replyRaw?.authorizedSlackUserIds),
+        mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
+    };
+}
+/**
+ * Whether reply listening is on: OMC_REPLY_ENABLED=false turns it off, =true turns it on, and an unset variable falls back to
+ * `notifications.reply.enabled`. Reads only the given environment and the reply section.
+ */
+export function replyEnabledOf(env, replyRaw) {
+    if (env.OMC_REPLY_ENABLED === "false")
+        return false;
+    return env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
+}
+/** replyEnabledOf with the reply section of the config file. Starts no process. */
+export function replyEnabledFromConfig(env) {
+    return replyEnabledOf(env, readRawConfig()?.notifications?.reply);
+}
+/**
  * Get reply injection configuration.
  *
  * Returns null when:
  * - Reply listening is disabled
- * - No reply-capable bot platform (discord-bot or telegram) is configured
+ * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
+ *   active chat adapter that takes input (startInbound); the relay adapter counts only with its URL set
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -799,47 +1080,89 @@ function parsePositiveInt(value) {
  * - OMC_REPLY_POLL_INTERVAL_MS: polling interval in ms (default: 3000)
  * - OMC_REPLY_RATE_LIMIT: max messages per minute (default: 10)
  * - OMC_REPLY_DISCORD_USER_IDS: comma-separated authorized Discord user IDs
+ * - OMC_REPLY_TELEGRAM_USER_IDS: comma-separated authorized Telegram user IDs (required for group chats)
  * - OMC_REPLY_INCLUDE_PREFIX: include visual prefix (default: true)
  *
  * SECURITY: Logs warning when Discord bot is enabled but authorizedDiscordUserIds is empty.
  */
 export function getReplyConfig() {
+    // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
     const notifConfig = getNotificationConfig();
     if (!notifConfig?.enabled)
         return null;
-    // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
-    // Supports event-level platform config (not just top-level defaults).
-    const hasDiscordBot = !!getEnabledReplyPlatformConfig(notifConfig, "discord-bot");
-    const hasTelegram = !!getEnabledReplyPlatformConfig(notifConfig, "telegram");
-    const hasSlackBot = !!getEnabledReplyPlatformConfig(notifConfig, "slack-bot");
-    const hasFeishu = isPlatformActivated("feishu") &&
-        !!getEnabledReplyPlatformConfig(notifConfig, "feishu");
-    if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu)
+    const platforms = getReplyPlatforms();
+    // Feishu also counts as reply-capable; getReplyPlatforms lists the three bot platforms only.
+    // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
+    const hasInboundAdapter = platformAdapters().some((adapter) => adapter.startInbound !== undefined &&
+        isAdapterActivated(adapter.id) &&
+        (adapter.id !== "relay" || relayInboundConfigured(notifConfig)));
+    const hasChatBot = platforms.length > 0 || isFeishuReplyEnabled();
+    if (!hasChatBot && !hasInboundAdapter) {
+        // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
+        if (readRawConfig()?.notifications?.reply?.x?.enabled === true) {
+            console.warn("[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled");
+        }
         return null;
+    }
     // Read reply-specific config
     const raw = readRawConfig();
     const replyRaw = raw?.notifications?.reply;
-    const enabled = process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
-    if (!enabled)
+    if (!replyEnabledOf(process.env, replyRaw))
         return null;
-    const authorizedDiscordUserIds = parseDiscordUserIds(process.env.OMC_REPLY_DISCORD_USER_IDS, replyRaw?.authorizedDiscordUserIds);
+    const settings = readReplySettings(replyRaw);
     // SECURITY: If Discord bot is enabled but no authorized user IDs, log warning
-    if (hasDiscordBot && authorizedDiscordUserIds.length === 0) {
+    if (platforms.includes("discord-bot") && settings.authorizedDiscordUserIds.length === 0) {
         console.warn("[notifications] Discord reply listening disabled: authorizedDiscordUserIds is empty. " +
             "Set OMC_REPLY_DISCORD_USER_IDS or add to .omc-config.json notifications.reply.authorizedDiscordUserIds");
     }
-    const authorizedSlackUserIds = parseSlackUserIds(process.env.OMC_REPLY_SLACK_USER_IDS, replyRaw?.authorizedSlackUserIds);
+    // A group chat takes replies only from listed senders, so an empty list there rejects every reply: say so at start.
+    const telegramChatId = getEnabledReplyPlatformConfig(notifConfig, "telegram")?.chatId;
+    if (platforms.includes("telegram") && settings.authorizedTelegramUserIds.length === 0 && Number(telegramChatId) < 0) {
+        console.warn("[notifications] Telegram group replies are rejected: authorizedTelegramUserIds is empty. " +
+            "Set OMC_REPLY_TELEGRAM_USER_IDS or add to .omc-config.json notifications.reply.authorizedTelegramUserIds");
+    }
+    // Routes are read only with OMC_REPLY_ROUTES=1. A route or a room that fails validation turns the routes off and logs
+    // why; the rest of the reply configuration still starts. Rooms are read only while OMC_ROOM_EVENTS=1; without the switch
+    // every route keeps its own visible replies.
+    let routes = [];
+    let rooms = [];
+    if (process.env.OMC_REPLY_ROUTES === "1") {
+        try {
+            const parsed = parseReplyRoutes(replyRaw?.routes);
+            if (process.env.OMC_ROOM_EVENTS === "1") {
+                const listened = getReplyListenerPlatformConfig(notifConfig);
+                rooms = parseRooms(replyRaw?.rooms, parsed, {
+                    discordChannelId: listened.discordChannelId,
+                    slackChannelId: listened.slackChannelId,
+                });
+            }
+            routes = markRoomRoutes(parsed, rooms);
+        }
+        catch (error) {
+            console.warn(`[notifications] Chat routes disabled: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+    // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
+    // It needs a chat bot (docs/REFERENCE.md): the ntfy adapter alone passes the gate above, so X is not read without one.
+    let x = undefined;
+    if (!hasChatBot) {
+        if (replyRaw?.x?.enabled === true) {
+            console.warn("[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled");
+        }
+    }
+    else {
+        try {
+            x = parseXReplyConfig(replyRaw?.x);
+        }
+        catch (error) {
+            console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
     return {
         enabled: true,
-        pollIntervalMs: parsePositiveInt(process.env.OMC_REPLY_POLL_INTERVAL_MS) ??
-            parsePositiveInt(replyRaw?.pollIntervalMs) ??
-            3000,
-        maxMessageLength: replyRaw?.maxMessageLength ?? 500,
-        rateLimitPerMinute: parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
-            parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
-            10,
-        includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
-        authorizedDiscordUserIds,
-        authorizedSlackUserIds,
+        ...settings,
+        routes,
+        rooms,
+        x,
     };
 }

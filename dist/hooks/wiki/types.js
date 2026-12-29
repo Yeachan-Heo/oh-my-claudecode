@@ -12,7 +12,6 @@
 export const WIKI_SCHEMA_VERSION = 1;
 /** Default wiki configuration. */
 export const DEFAULT_WIKI_CONFIG = {
-    autoCapture: true,
     staleDays: 30,
     maxPageSize: 10_240, // 10KB
 };

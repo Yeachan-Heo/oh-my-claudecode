@@ -70,14 +70,32 @@ function truncate(text) {
 }
 export class AgentNodeExecutor {
     queryImpl;
+    cwd;
+    spend;
     kinds = ["agent"];
-    constructor(queryImpl) {
+    /**
+     * `cwd` is the SDK working directory: the host checkout by default, the run workspace when the
+     * run has a graph target, so the model reads the same revision the container nodes run.
+     */
+    constructor(queryImpl, cwd = process.cwd(), spend) {
         this.queryImpl = queryImpl;
+        this.cwd = cwd;
+        this.spend = spend;
+    }
+    /** Adds the USD cost of an SDK result message to the run's spend. A timed-out or aborted query sends no result. */
+    recordCost(message) {
+        if (!isRecord(message) || message.type !== "result")
+            return;
+        if (typeof message.total_cost_usd === "number")
+            this.spend?.add(message.total_cost_usd);
     }
     async execute(context) {
         const node = context.node;
         if (node.kind !== "agent") {
             return failed(context, `unsupported node kind ${node.kind}`);
+        }
+        if (this.spend?.exhausted()) {
+            return failed(context, "run budget reached: no new agent node is started");
         }
         if (node.effect_policy.policy === "reconcile") {
             return failed(context, "reconcile policy requires a custom executor");
@@ -120,7 +138,7 @@ export class AgentNodeExecutor {
                     prompt,
                     options: {
                         abortController,
-                        cwd: process.cwd(),
+                        cwd: this.cwd,
                         env: childEnv(buildAgentEnv(idempotencyKey)),
                         tools: [...READ_ONLY_AGENT_TOOLS],
                         permissionMode: "dontAsk",
@@ -134,6 +152,7 @@ export class AgentNodeExecutor {
                     stopQuery(activeQuery);
                 if (!isAsyncIterable(returned)) {
                     const value = await returned;
+                    this.recordCost(value);
                     const final = sdkResult(value);
                     if (final) {
                         if (!final.ok)
@@ -146,6 +165,7 @@ export class AgentNodeExecutor {
                 // land their full output in output_summary, not just the last chunk.
                 const parts = [];
                 for await (const message of returned) {
+                    this.recordCost(message);
                     const final = sdkResult(message);
                     if (final) {
                         if (!final.ok)

@@ -8,9 +8,9 @@
 /** Verbosity levels for notification filtering (ordered most to least verbose) */
 export type VerbosityLevel = "verbose" | "agent" | "session" | "minimal";
 /** Events that can trigger notifications */
-export type NotificationEvent = "session-start" | "session-end" | "session-idle" | "ask-user-question" | "agent-call" | "approval-request" | "compact-start" | "human-ask" | "cron-output";
-/** Supported notification platforms */
-export type NotificationPlatform = "discord" | "discord-bot" | "telegram" | "slack" | "slack-bot" | "feishu" | "webhook";
+export type NotificationEvent = "session-start" | "session-end" | "session-idle" | "session-stop" | "ask-user-question" | "agent-call" | "approval-request" | "escalation" | "compact-start" | "human-ask" | "cron-output" | "agent-stuck" | "script-message" | "git-commit" | "git-branch" | "tmux-stale" | "tmux-keyword" | "github-pr" | "github-run" | "github-status" | "ws-event" | "deploy-drift";
+/** Notification platform id: a built-in platform or an adapter registered under platforms/ */
+export type NotificationPlatform = string;
 /** Discord webhook configuration */
 export interface DiscordNotificationConfig {
     enabled: boolean;
@@ -20,6 +20,8 @@ export interface DiscordNotificationConfig {
     username?: string;
     /** Optional mention to prepend to messages (e.g. "<@123456>" for user, "<@&789>" for role) */
     mention?: string;
+    /** Tags put above the session-end message, e.g. "@here", "role:123" (migrated from the legacy stopHookCallbacks tagList) */
+    tagList?: string[];
 }
 /** Discord Bot API configuration (bot token + channel ID) */
 export interface DiscordBotNotificationConfig {
@@ -40,6 +42,8 @@ export interface TelegramNotificationConfig {
     chatId: string;
     /** Parse mode: Markdown or HTML (default: Markdown) */
     parseMode?: "Markdown" | "HTML";
+    /** Tags put above the session-end message, e.g. "@alice" (migrated from the legacy stopHookCallbacks tagList) */
+    tagList?: string[];
 }
 /** Slack platform configuration */
 export interface SlackNotificationConfig {
@@ -66,6 +70,8 @@ export interface SlackBotNotificationConfig {
     channelId?: string;
     /** Optional mention to prepend to messages */
     mention?: string;
+    /** Longest text in one Slack message, read only when OMC_CHANNEL_MEDIA=1; at least 1000 (default 8000) */
+    textChunkLimit?: number;
 }
 /** Feishu / Lark bot configuration (app credentials, one group chat; enabled only with OMC_FEISHU=1) */
 export interface FeishuNotificationConfig {
@@ -105,6 +111,18 @@ export interface WebhookNotificationConfig {
     headers?: Record<string, string>;
     /** Optional HTTP method override (default: POST) */
     method?: "POST" | "PUT";
+    /**
+     * Request body as a JSON object. Its strings take the event's variables, for example {{projectName}} or
+     * {{#if reason}}...{{/if}}; numbers and booleans stay as written. Without it the body is the fixed field set.
+     */
+    bodyTemplate?: Record<string, unknown>;
+    /**
+     * Name of the environment variable that holds the HMAC secret for the
+     * X-Hub-Signature-256 header (OMC_NOTIFY_OUTBOX=1 only). The secret itself is never stored in the config.
+     */
+    secretEnv?: string;
+    /** Queue failed deliveries for a later retry (OMC_NOTIFY_OUTBOX=1 only). Default true; false disables the queue for this webhook. */
+    retry?: boolean;
 }
 /** Platform config union */
 export type PlatformConfig = DiscordNotificationConfig | DiscordBotNotificationConfig | TelegramNotificationConfig | SlackNotificationConfig | SlackBotNotificationConfig | FeishuNotificationConfig | WebhookNotificationConfig;
@@ -121,10 +139,23 @@ export interface EventNotificationConfig {
     feishu?: FeishuNotificationConfig;
     webhook?: WebhookNotificationConfig;
 }
+/** Relay connector the agent sends through (OMC_RELAY=1). The secret is not here: enrollment stores it in a 0600 file. */
+export interface RelayAdapterConfig {
+    /** Connector base URL: https, or plain http to a loopback literal */
+    url: string;
+    /** Platform the connector sends to: telegram (default), discord or slack */
+    platform?: string;
+    /** Chat, channel or user id on that platform; empty means the connector's own default */
+    target?: string;
+}
 /** Top-level notification configuration (stored in .omc-config.json) */
 export interface NotificationConfig {
     /** Global enable/disable for all notifications */
     enabled: boolean;
+    /** Settings of adapters under platforms/ that need more than their environment switch */
+    adapters?: {
+        relay?: RelayAdapterConfig;
+    };
     /** Verbosity level controlling which events fire and tmux tail inclusion */
     verbosity?: VerbosityLevel;
     /** Number of tmux pane lines to capture for notification tail content */
@@ -140,16 +171,29 @@ export interface NotificationConfig {
     /** Per-event configuration */
     events?: {
         "session-start"?: EventNotificationConfig;
-        /** Legacy key: no runtime path emits this event; still read to start the reply listener */
+        /** Sent only when explicitly enabled: the session continues after a Stop hook. */
         "session-stop"?: EventNotificationConfig;
         "session-end"?: EventNotificationConfig;
         "session-idle"?: EventNotificationConfig;
         "ask-user-question"?: EventNotificationConfig;
         "agent-call"?: EventNotificationConfig;
         "approval-request"?: EventNotificationConfig;
+        escalation?: EventNotificationConfig;
         "compact-start"?: EventNotificationConfig;
         "human-ask"?: EventNotificationConfig;
         "cron-output"?: EventNotificationConfig;
+        /** Sent only when explicitly enabled: a report_stuck call (OMC_REPORT_STUCK=1). */
+        "agent-stuck"?: EventNotificationConfig;
+        "script-message"?: EventNotificationConfig;
+        "git-commit"?: EventNotificationConfig;
+        "git-branch"?: EventNotificationConfig;
+        "tmux-stale"?: EventNotificationConfig;
+        "tmux-keyword"?: EventNotificationConfig;
+        "github-pr"?: EventNotificationConfig;
+        "github-run"?: EventNotificationConfig;
+        "github-status"?: EventNotificationConfig;
+        "ws-event"?: EventNotificationConfig;
+        "deploy-drift"?: EventNotificationConfig;
     };
 }
 /** Payload sent with each notification */
@@ -158,6 +202,8 @@ export interface NotificationPayload {
     event: NotificationEvent;
     /** Session identifier */
     sessionId: string;
+    /** Caller-supplied event identifier; the event ledger dedupes on it when set. No production caller sets it yet. */
+    eventId?: string;
     /** Pre-formatted message text */
     message: string;
     /** ISO timestamp */
@@ -172,6 +218,8 @@ export interface NotificationPayload {
     modesUsed?: string[];
     /** Context summary of what was done */
     contextSummary?: string;
+    /** Text of the last assistant reply (session-idle, shown only at a verbosity that includes the pane tail) */
+    lastAssistantMessage?: string;
     /** Session duration in milliseconds */
     durationMs?: number;
     /** Number of agents spawned */
@@ -211,6 +259,11 @@ export interface NotificationPayload {
     agentType?: string;
     /** Output of a scheduled cron script (for cron-output events) */
     cronOutput?: string;
+    /** Category and detail of an agent-stuck event (report_stuck) */
+    stuckReport?: {
+        category: string;
+        detail: string;
+    };
     /** Captured tmux pane content (last N lines) */
     tmuxTail?: string;
     /** Max meaningful lines to display from tmux tail */
@@ -229,7 +282,11 @@ export interface NotificationResult {
     platform: NotificationPlatform;
     success: boolean;
     error?: string;
+    /** Every message id of a split message that went out, set by the chunked senders; a partial result keeps the sent parts. */
+    messageIds?: string[];
     messageId?: string;
+    /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
+    threadId?: string;
 }
 /** Result of dispatching notifications for an event */
 export interface DispatchResult {
@@ -241,6 +298,8 @@ export interface DispatchResult {
 /** Reply injection configuration */
 export interface ReplyConfig {
     enabled: boolean;
+    /** Set on the daemon config when reply listening is off and only the relay inbound runs (getReplyListenerConfig). */
+    relayOnly?: boolean;
     /** Polling interval in milliseconds (default: 3000) */
     pollIntervalMs: number;
     /** Maximum message length (default: 500) */
@@ -251,6 +310,74 @@ export interface ReplyConfig {
     includePrefix: boolean;
     /** Authorized Discord user IDs (REQUIRED for Discord, empty = Discord disabled) */
     authorizedDiscordUserIds: string[];
+    /** Authorized Telegram user IDs; a sender outside this list is rejected (fail-closed when empty) */
+    authorizedTelegramUserIds?: string[];
     /** Authorized Slack user IDs (empty = all channel users allowed) */
     authorizedSlackUserIds: string[];
+    /** Largest inbound file in megabytes, read only when OMC_CHANNEL_MEDIA=1 (default 20) */
+    mediaMaxMb?: number;
+    /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
+    routes?: ReplyRoute[];
+    /** Rooms (platform:chat): recorded for room_events, never injected; read only when OMC_ROOM_EVENTS=1 and OMC_REPLY_ROUTES=1 */
+    rooms?: string[];
+    /** X mention adapter; undefined unless notifications.reply.x.enabled is true */
+    x?: XReplyConfig;
+}
+/** Renewal of the X access token with its refresh token (OAuth 2.0 user tokens live about 2 hours). */
+export interface XRefresh {
+    /** Refresh token from the authorization that granted offline.access; X replaces it at each renewal */
+    refreshToken: string;
+    /** OAuth2 client id of the X app, sent with each renewal */
+    clientId: string;
+    /** Client secret of a confidential app, sent as HTTP Basic with each renewal */
+    clientSecret?: string;
+}
+/** X (Twitter) mention adapter: answers mentions of the bot account from its allowFrom authors. */
+export interface XReplyConfig {
+    enabled: true;
+    /** Numeric id of the bot account whose mentions are read */
+    botUserId: string;
+    /** OAuth2 user access token (tweet.read, tweet.write, users.read, offline.access) */
+    accessToken: string;
+    /** Renews the access token after a 401; undefined when notifications.reply.x.refreshToken is not set */
+    refresh?: XRefresh;
+    /** Numeric author ids answered with the agent in the owner working directory */
+    allowFrom: string[];
+    /** Maximum reads of the mentions endpoint per day */
+    dailyReadLimit: number;
+    /** Guest mode: a read-only agent answers other authors, a few times a day per author */
+    guests: {
+        enabled: boolean;
+        perAuthorPerDay: number;
+    };
+    /** Time between two polls of the mentions */
+    pollIntervalMs: number;
+}
+/** A chat route: messages in a listed chat that are not replies go to its pane or session. */
+export interface ReplyRoute {
+    platform: string;
+    /** Feishu/Lark only: the app whose chat this route reads; one enabled route per app and chat */
+    appId?: string;
+    /** Telegram chat id, Discord channel id, Slack channel id or Feishu chat id */
+    chat: string;
+    /** Telegram forum topic, Discord thread or Slack thread id */
+    thread?: string;
+    /** Exactly one of: a pane id, or a session id resolved to the pane of its latest registry entry */
+    target: {
+        pane?: string;
+        session?: string;
+    };
+    /** chat: one conversation per chat; thread: one per thread; sender: one per thread and sender */
+    scope: "chat" | "thread" | "sender";
+    /** Sender ids allowed to write into the route. The first id is the owner who may change activation. */
+    allowFrom: string[];
+    activation: "mention" | "always";
+    /** Regular expressions (source strings) that count as a mention in a conversation */
+    mentionPatterns: string[];
+    /** Messages kept for context while waiting for a mention */
+    historyLimit: number;
+    /** Maximum length of one injected text */
+    maxInjectChars: number;
+    /** auto: injected as the route says; message_tool: a room, recorded for room_events and never injected */
+    visibleReplies: "auto" | "message_tool";
 }

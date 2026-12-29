@@ -10,6 +10,11 @@ import type { NotificationPayload } from "./types.js";
  */
 export declare function formatSessionStart(payload: NotificationPayload): string;
 /**
+ * Format session-stop notification message.
+ * Sent when a Stop hook lets the session continue (persistent mode), with the mode and iteration.
+ */
+export declare function formatSessionStop(payload: NotificationPayload): string;
+/**
  * Format session-end notification message.
  * Full summary with duration, agents, modes, and context.
  */
@@ -42,6 +47,11 @@ export declare function formatApprovalRequest(payload: NotificationPayload): str
  * Sent when the host starts a context compaction (PreCompact).
  */
 export declare function formatCompactStart(payload: NotificationPayload): string;
+/**
+ * Format agent-stuck notification message.
+ * Sent when an agent reports with report_stuck and the agent-stuck event is enabled.
+ */
+export declare function formatAgentStuck(payload: NotificationPayload): string;
 /**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.

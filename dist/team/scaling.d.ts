@@ -9,6 +9,7 @@
  * - File-based scaling lock prevents concurrent scale operations
  * - 'draining' worker status for graceful transitions during scale_down
  */
+import type { CanonicalTeamRole } from "../shared/types.js";
 import { type WorkerInfo } from "./team-ops.js";
 import { type TeamConfig } from "./types.js";
 export declare function isScalingEnabled(env?: NodeJS.ProcessEnv): boolean;
@@ -28,6 +29,13 @@ export interface ScaleError {
     ok: false;
     error: string;
 }
+/**
+ * The explicit role every owned task of the worker names (task.role), normalized as the start path reads it; undefined unless they all name the same role. A role that the task
+ * text routed is never returned, so a scale-up worker gets no OMC_TEAM_ROLE from it.
+ */
+export declare function explicitWorkerRole(tasks: readonly {
+    role?: string;
+}[]): CanonicalTeamRole | undefined;
 /**
  * Returns true if the active_scale_up fence blocks team mutations.
  * A 'committed' fence proves workers were durably persisted and the

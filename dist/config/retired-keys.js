@@ -1,0 +1,88 @@
+/**
+ * Retired settings: each one changes nothing, so the config loader, the CLI and scripts/session-start.mjs name it
+ * together with its replacement and with what that replacement does not do.
+ *
+ * One table. scripts/session-start.mjs imports retiredKeyNotice from dist/config/retired-keys.js.
+ * Only the raw user and project config files and the environment are checked, never defaults.
+ * An entry is listed only when nothing reads it; a setting that still works does not belong here.
+ */
+// A switch counts as on only when it is true (a JSON boolean or the string "true", as the loader reads the variable).
+// Every other set value is named.
+const notTrue = (value) => value !== true && value !== "true";
+export const RETIRED_KEYS = [
+    {
+        names: ["routing.enabled", "OMC_ROUTING_ENABLED"],
+        replacement: "agents.<name>.model for one agent (not in standalone installs)",
+        notReplaced: "No single switch turns routing off: routing.enabled is not read. forceInherit is described in docs/GETTING-STARTED.md, Model routing configuration.",
+    },
+    {
+        names: [
+            "routing.defaultTier",
+            "routing.escalationEnabled",
+            "routing.maxEscalations",
+            "routing.agentOverrides",
+            "routing.escalationKeywords",
+            "routing.simplificationKeywords",
+            "OMC_ROUTING_DEFAULT_TIER",
+            "OMC_ESCALATION_ENABLED",
+        ],
+        replacement: "agents.<name>.model",
+        notReplaced: "No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model.",
+    },
+    {
+        names: [
+            "delegationRouting.defaultProvider",
+            "delegationRouting.enabled",
+            "delegationRouting.roles",
+            "OMC_DELEGATION_ROUTING_ENABLED",
+            "OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER",
+        ],
+        replacement: "/team with team.roleRouting for Codex or Gemini CLI workers, and agents.<name>.model for a route to Claude",
+        notReplaced: "Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task. Standalone installs do not apply agents.<name>.model.",
+    },
+    {
+        names: ["externalModels.rolePreferences", "externalModels.taskPreferences"],
+        replacement: "team.roleRouting",
+        notReplaced: "It works only in /team and picks by role, not by task type.",
+    },
+    {
+        names: ["features.parallelExecution", "OMC_PARALLEL_EXECUTION"],
+        when: notTrue,
+        replacement: "permissions.maxBackgroundTasks",
+        notReplaced: "It does not limit parallel agents in the foreground. Only the plugin applies it; standalone installs do not.",
+    },
+];
+function valueAt(source, path) {
+    let current = source;
+    for (const part of path.split(".")) {
+        if (typeof current !== "object" || current === null || Array.isArray(current))
+            return undefined;
+        current = current[part];
+    }
+    return current;
+}
+function isSet(value) {
+    return value !== undefined && value !== null && value !== "";
+}
+function nameInUse(name, entry, sources) {
+    const counts = (value) => isSet(value) && (entry.when === undefined || entry.when(value));
+    if (name.includes(".")) {
+        return [sources.user, sources.project].some((file) => counts(valueAt(file, name)));
+    }
+    return counts(sources.env[name]);
+}
+/**
+ * One line naming each retired setting that is set, with its replacement, or null when none is set.
+ * A name set in both files and in the environment is listed once. Values are never printed.
+ */
+export function retiredKeyNotice(sources) {
+    const parts = [];
+    for (const entry of RETIRED_KEYS) {
+        const names = entry.names.filter((name) => nameInUse(name, entry, sources));
+        if (names.length > 0)
+            parts.push(`${names.join(", ")}: use ${entry.replacement}. ${entry.notReplaced}`);
+    }
+    if (parts.length === 0)
+        return null;
+    return `[OMC] Retired settings in use (no effect): ${parts.join(" | ")}`;
+}

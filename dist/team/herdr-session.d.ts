@@ -27,6 +27,8 @@ export declare const HERDR_TEAM_WORKSPACE_LABEL_PREFIX = "omc-team-";
 export interface HerdrExecOptions {
     timeoutMs?: number;
     env?: NodeJS.ProcessEnv;
+    /** Explicit binary; defaults to resolveHerdrBinary(env). */
+    bin?: string;
     /** Injectable for tests. */
     execFn?: typeof execFileAsync;
 }
@@ -142,6 +144,11 @@ export declare function herdrSendKey(paneId: string, key: "enter" | "esc" | "esc
  * when agents exit, so presence here is the liveness proof.
  */
 export declare function listHerdrAgents(options?: {
+    env?: NodeJS.ProcessEnv;
+    execFn?: HerdrExecOptions["execFn"];
+}): Promise<HerdrAgentLikeInfo[]>;
+/** Live labelled team workers for the herdr-core transport. */
+export declare function listHerdrCoreAgents(options?: {
     env?: NodeJS.ProcessEnv;
     execFn?: HerdrExecOptions["execFn"];
 }): Promise<HerdrAgentLikeInfo[]>;

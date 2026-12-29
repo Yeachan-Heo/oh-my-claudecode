@@ -9,14 +9,14 @@ This guide covers migrations from v4.x onward. Find your current version below.
 ## Table of Contents
 
 - [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
-- [Unreleased: `project_memory_add_note` Removed](#unreleased-project_memory_add_note-removed)
-- [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
-- [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
-- [Unreleased: babysit Skill Deprecated](#unreleased-babysit-skill-deprecated)
-- [Unreleased: Deprecated Names](#unreleased-deprecated-names)
-- [Unreleased: Deprecated MCP Tools](#unreleased-deprecated-mcp-tools)
+- [v5.31.0: `project_memory_add_note` Removed](#v5310-project_memory_add_note-removed)
+- [v5.31.0: Removed CLI Commands](#v5310-removed-cli-commands)
+- [v5.31.0: Deprecated APIs](#v5310-deprecated-apis)
+- [v5.31.0: babysit Skill Deprecated](#v5310-babysit-skill-deprecated)
+- [v5.31.0: Deprecated Names](#v5310-deprecated-names)
+- [v5.31.0: Deprecated MCP Tools](#v5310-deprecated-mcp-tools)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
-- [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
+- [v5.31.0: Removed Jev Points and Variables](#v5310-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
 - [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
@@ -49,7 +49,7 @@ A placeholder inside text that a second shell reads (`sh -c`, `ssh host`, `eval`
 
 ---
 
-## Unreleased: `project_memory_add_note` Removed
+## v5.31.0: `project_memory_add_note` Removed
 
 The `project_memory_add_note` MCP tool is removed. Remember requests now go to one store by kind: ordinary requests go to Claude Code auto memory, stable team rules to CLAUDE.md, and project memory keeps only rules with an expiry or priority, or ones you explicitly ask to store there.
 
@@ -67,7 +67,7 @@ Migration path:
 
 ---
 
-## Unreleased: Removed CLI Commands
+## v5.31.0: Removed CLI Commands
 
 These commands are removed. Typing one prints a single line with its replacement and exits with code 1. Nothing on disk is deleted by the removal. `omc teleport` is not removed yet: it still works, prints a notice on stderr, and is removed in the next major release.
 
@@ -77,7 +77,7 @@ These commands are removed. Typing one prints a single line with its replacement
 
 ---
 
-## Unreleased: Deprecated APIs
+## v5.31.0: Deprecated APIs
 
 These symbols are deprecated in the next release and are removed in the next major. A row whose name is a code declaration is marked `@deprecated` in the source. A row about a flag, an environment variable, a directory, an MCP tool or a CLI command has no declaration to mark, so the row is its only notice.
 
@@ -92,7 +92,7 @@ These symbols are deprecated in the next release and are removed in the next maj
 
 ---
 
-## Unreleased: babysit Skill Deprecated
+## v5.31.0: babysit Skill Deprecated
 
 The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both still run in this release and are removed in the next major release. Their name is kept as a pointer until then.
 
@@ -102,7 +102,7 @@ The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both sti
 
 ---
 
-## Unreleased: Deprecated Names
+## v5.31.0: Deprecated Names
 
 These names are deprecated and keep working until the next major release. Exports are marked `@deprecated` in the source. Skills, commands and agents are announced here only: their files stay. Move to the replacement now.
 
@@ -116,7 +116,7 @@ These names are deprecated and keep working until the next major release. Export
 
 ---
 
-## Unreleased: Deprecated MCP Tools
+## v5.31.0: Deprecated MCP Tools
 
 These MCP tools still run. Each one is marked `[DEPRECATED]` in its tool description, and each is removed in the next major. The replacement column names the path to use now.
 
@@ -167,7 +167,7 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 
 ---
 
-## Unreleased: Removed Jev Points and Variables
+## v5.31.0: Removed Jev Points and Variables
 
 The Jev points `skill-trigger`, `task-size`, `slop-warning` and `ralph-verdict` are removed. The registry keeps nine points. There is no replacement for the settings below; each one is ignored:
 

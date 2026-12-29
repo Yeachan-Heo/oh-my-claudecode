@@ -88,6 +88,11 @@ export declare function getManualSection(directory: string): string | null;
  */
 export declare function setPriorityContext(directory: string, content: string, config?: NotepadConfig): PriorityContextResult;
 /**
+ * Add an agent note to the end of Priority Context without replacing the user's text. The section stays within
+ * priorityMaxChars; a note that does not fit goes to MANUAL, so nothing is dropped.
+ */
+export declare function addPriorityNote(directory: string, content: string, config?: NotepadConfig): boolean;
+/**
  * Add entry to Working Memory with timestamp
  */
 export declare function addWorkingMemoryEntry(directory: string, content: string): boolean;

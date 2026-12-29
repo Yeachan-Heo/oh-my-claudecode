@@ -30,14 +30,17 @@ export interface HookOutput {
 /**
  * Ensure all required directories exist
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function ensureDirectoryStructure(directory: string): string[];
 /**
  * Validate that config files exist and are readable
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function validateConfigFiles(directory: string): string[];
 /**
  * Set environment variables for OMC initialization
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function setEnvironmentVariables(): string[];
 /**
  * On Windows, rewrite hook invocations to `command: node` plus `args`.
@@ -53,6 +56,7 @@ export declare function setEnvironmentVariables(): string[];
  * Input may be find-node.sh, the split shell string, or exec form. Exec form
  * is left unchanged. The file is written only when a command changed.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function patchHooksJsonForWindows(pluginRoot: string): void;
 /**
  * Ensure ~/.claude/hooks/lib/stdin.mjs points to the current plugin version.
@@ -66,24 +70,32 @@ export declare function patchHooksJsonForWindows(pluginRoot: string): void;
  * creating the new symlink, so we never leave the setup in a broken state.
  * Falls back to copy if symlink is unavailable on the platform.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function ensureStdinSymlink(pluginRoot: string): void;
 /**
  * Process setup init trigger
+ *
+ * @deprecated Use `processSetup({ trigger: 'init', ... })`; removed in the next major. See docs/MIGRATION.md.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function processSetupInit(input: SetupInput): Promise<HookOutput>;
 /**
  * Prune old state files from .omc/state directory
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function pruneOldStateFiles(directory: string, maxAgeDays?: number): number;
 /**
  * Clean up orphaned state files (state files without corresponding active sessions)
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function cleanupOrphanedState(directory: string): number;
 /**
  * Process setup maintenance trigger
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function processSetupMaintenance(input: SetupInput): Promise<HookOutput>;
 /**
  * Process setup hook based on trigger type
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export declare function processSetup(input: SetupInput): Promise<HookOutput>;

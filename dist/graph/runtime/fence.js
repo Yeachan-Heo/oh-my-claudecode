@@ -22,7 +22,7 @@ import { randomBytes } from "crypto";
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { isProcessAlive } from "../../platform/index.js";
 import { resolveRunDirHandle } from "./run-dir.js";
-import { readOperationFileNoFollow, withContainedOperations, } from "./safe-fs.js";
+import { readOperationFileNoFollow, removeOrphanedRollbackLinks, withContainedOperations, } from "./safe-fs.js";
 import { FenceError } from "./types.js";
 const DEFAULT_STALE_GRACE_MS = 30_000;
 const LOCK_FILE_NAME = "owner.lock";
@@ -135,6 +135,8 @@ export class FileOwnershipFence {
                 // any other concurrent takeover rather than racing it.
                 return { outcome: "busy" };
             }
+            // A publication killed while persisting owner.epoch leaves its rollback link beside it (nlink 2).
+            removeOrphanedRollbackLinks(operations, epochFilePath);
             const ceiling = readSidecarCeiling(operations, epochFilePath);
             if (ceiling === Number.MAX_SAFE_INTEGER) {
                 throw new Error("owner.epoch has no representable successor");

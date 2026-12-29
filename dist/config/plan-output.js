@@ -13,8 +13,14 @@ function sanitizePlanOutputSegment(value) {
         .replace(/^-|-$/g, "");
     return sanitized || "plan";
 }
+/** A setting counts only when it is text. Any other JSON type, such as a number or an array, is ignored. */
+function textSetting(value) {
+    if (typeof value !== "string")
+        return undefined;
+    return value.trim() || undefined;
+}
 export function getPlanOutputDirectory(config) {
-    const directory = config?.planOutput?.directory?.trim();
+    const directory = textSetting(config?.planOutput?.directory);
     if (!directory)
         return DEFAULT_PLAN_OUTPUT_DIRECTORY;
     try {
@@ -26,7 +32,7 @@ export function getPlanOutputDirectory(config) {
     }
 }
 export function getPlanOutputFilenameTemplate(config) {
-    const template = config?.planOutput?.filenameTemplate?.trim();
+    const template = textSetting(config?.planOutput?.filenameTemplate);
     if (!template)
         return DEFAULT_PLAN_OUTPUT_FILENAME_TEMPLATE;
     if (template.includes("/") ||

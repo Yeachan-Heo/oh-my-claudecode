@@ -3,6 +3,8 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { isCorePane, isCoreWorkspace } from "./pane-id.js";
+import { coreCommand, corePanes, createCoreWorker, listCoreWorkerPanes } from "./herdr-core.js";
 /**
  * Herdr team runtime backend (issue #3241, Phase 2).
  *
@@ -73,6 +75,16 @@ function extractErrorDetail(stderr) {
     }
     return { code: "error", message: trimmed.slice(0, 300) };
 }
+/** stdout is an error source only when it is a Herdr error envelope. */
+function stdoutErrorEnvelope(stdout) {
+    try {
+        const parsed = JSON.parse(stdout.trim());
+        return parsed?.error ? stdout : "";
+    }
+    catch {
+        return "";
+    }
+}
 /**
  * Resolve the Herdr binary. HERDR_BIN_PATH wins when it is an absolute path to
  * an existing file (same trust-pinning as the Phase 1 bridge); otherwise the
@@ -96,7 +108,7 @@ export async function isHerdrBinaryCallable(bin = resolveHerdrBinary()) {
     });
 }
 export async function runHerdr(args, options = {}) {
-    const bin = resolveHerdrBinary(options.env);
+    const bin = options.bin ?? resolveHerdrBinary(options.env);
     if (bin === null) {
         throw new HerdrError("binary_missing", "herdr binary not found");
     }
@@ -106,11 +118,15 @@ export async function runHerdr(args, options = {}) {
         env: options.env,
         maxBuffer: 8 * 1024 * 1024,
     }).catch((error) => {
-        const detail = extractErrorDetail(String(error.stderr ?? error.stdout ?? ""));
+        const stderr = String(error.stderr ?? "");
+        const errorText = stderr.trim()
+            ? stderr
+            : stdoutErrorEnvelope(String(error.stdout ?? "")) || stderr;
+        const detail = extractErrorDetail(errorText);
         const code = error.code === "ENOENT"
             ? "binary_missing"
             : (detail?.code ?? "spawn_failed");
-        throw new HerdrError(code, detail?.message ?? error.message, String(error.stderr ?? ""));
+        throw new HerdrError(code, detail?.message ?? error.message, errorText);
     });
     const envelope = parseHerdrEnvelope(String(stdout));
     if (envelope.error) {
@@ -159,7 +175,7 @@ export async function ensureHerdrServer(options = {}) {
         throw new HerdrError("binary_missing", "herdr binary not found");
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
-            await runHerdr(["agent", "list"], { env, execFn: options.execFn });
+            await runHerdr(["agent", "list"], { env, bin, execFn: options.execFn });
             return "running";
         }
         catch (error) {
@@ -189,7 +205,7 @@ export async function ensureHerdrServer(options = {}) {
             if (spawnError)
                 throw spawnError;
             try {
-                await runHerdr(["agent", "list"], { env, execFn: options.execFn });
+                await runHerdr(["agent", "list"], { env, bin, execFn: options.execFn });
                 return "started";
             }
             catch {
@@ -251,7 +267,7 @@ export function herdrWorkspaceIdFromSessionTarget(sessionTarget) {
         throw new HerdrError("invalid_session_target", `not a herdr session target: ${sessionTarget}`);
     }
     const workspaceId = sessionTarget.slice(prefix.length).split(":")[0];
-    if (!/^w[0-9a-z]+$/i.test(workspaceId)) {
+    if (!isCoreWorkspace(workspaceId) && !/^w[0-9a-z]+$/i.test(workspaceId)) {
         throw new HerdrError("invalid_session_target", `not a herdr session target: ${sessionTarget}`);
     }
     return workspaceId;
@@ -279,6 +295,8 @@ export async function herdrCreateTeamWorkspace(cwd, label, options = {}) {
 }
 /** Split-equivalent: one tab per worker, returning the new root pane id. */
 export async function herdrCreateWorkerTab(workspaceId, cwd, label, options = {}) {
+    if (isCoreWorkspace(workspaceId))
+        return createCoreWorker(workspaceId, cwd, label, options);
     const tab = await runHerdrResult(buildTabCreateArgs(workspaceId, cwd, label), {
         env: options.env,
         execFn: options.execFn,
@@ -292,6 +310,12 @@ export async function herdrCreateWorkerTab(workspaceId, cwd, label, options = {}
 }
 /** Deliver a shell command (team start command) into a worker pane. */
 export async function herdrRunPaneCommand(paneId, command, options = {}) {
+    if (isCorePane(paneId)) {
+        // Replace the bootstrap shell so terminal exit proves worker exit.
+        const launch = `exec bash -c '${command.replace(/'/g, `'"'"'`)}'`;
+        await coreCommand(paneId, "send", ["--", launch], options);
+        return;
+    }
     // `pane run` acknowledges admission silently (no JSON envelope), like the
     // other text-surface commands; stderr still decodes typed errors.
     await runHerdrRaw(["pane", "run", paneId, command], {
@@ -305,6 +329,10 @@ export async function herdrRunPaneCommand(paneId, command, options = {}) {
  * honors bracketed paste, and refuses to type into approval dialogs.
  */
 export async function herdrSendPrompt(paneId, text, options = {}) {
+    if (isCorePane(paneId)) {
+        await coreCommand(paneId, "send", ["--", text], options);
+        return;
+    }
     await runHerdr(["agent", "prompt", paneId, text], {
         env: options.env,
         execFn: options.execFn,
@@ -312,6 +340,10 @@ export async function herdrSendPrompt(paneId, text, options = {}) {
 }
 /** Send a logical key (esc/enter/ctrl+c) to the agent occupying the pane. */
 export async function herdrSendKey(paneId, key, options = {}) {
+    if (isCorePane(paneId)) {
+        await coreCommand(paneId, "keys", [key === "escape" ? "esc" : key], options);
+        return;
+    }
     await runHerdr(["agent", "send-keys", paneId, key], {
         env: options.env,
         execFn: options.execFn,
@@ -327,6 +359,13 @@ export async function listHerdrAgents(options = {}) {
     const agents = Array.isArray(result?.agents) ? result.agents : [];
     return agents.filter((agent) => typeof agent.pane_id === "string" && agent.pane_id.length > 0);
 }
+/** Live labelled team workers for the herdr-core transport. */
+export async function listHerdrCoreAgents(options = {}) {
+    return (await listCoreWorkerPanes(options)).map(({ paneId, name }) => ({
+        pane_id: paneId,
+        ...(name ? { name } : {}),
+    }));
+}
 /**
  * Capture worker output for the shared pane-text classifiers
  * (`paneLooksReady` / `paneHasActiveTask`, src/scripts/tmux-hook-engine).
@@ -334,6 +373,8 @@ export async function listHerdrAgents(options = {}) {
  * joined, ANSI stripped.
  */
 export async function captureHerdrWorkerPane(paneId, lines = 80, options = {}) {
+    if (isCorePane(paneId))
+        return coreCommand(paneId, "read", ["--lines", String(lines)], options);
     return runHerdrRaw(buildPaneReadArgs(paneId, lines), {
         env: options.env,
         execFn: options.execFn,
@@ -350,6 +391,9 @@ export async function captureHerdrWorkerPane(paneId, lines = 80, options = {}) {
  * proves the worker gone.
  */
 export async function isHerdrWorkerAlive(paneId, options = {}) {
+    if (isCorePane(paneId)) {
+        return (await corePanes(herdrWorkspaceIdFromPaneId(paneId), options)).includes(paneId);
+    }
     const result = await runHerdrResult(["agent", "list"], { env: options.env, execFn: options.execFn });
     const agents = Array.isArray(result?.agents) ? result.agents : [];
     return agents.some((agent) => agent.pane_id === paneId);
@@ -375,6 +419,11 @@ export function buildWorkspacePaneListArgs(workspaceId) {
  */
 export async function herdrPaneWorkspaceMembership(paneId, workspaceId, options = {}) {
     try {
+        if (isCoreWorkspace(workspaceId)) {
+            return (await corePanes(workspaceId, options)).includes(paneId) ? "member" : "foreign";
+        }
+        if (isCorePane(paneId))
+            return "foreign";
         const result = await runHerdrResult(buildWorkspacePaneListArgs(workspaceId), { env: options.env, execFn: options.execFn });
         const panes = Array.isArray(result?.panes) ? result.panes : [];
         return panes.some((pane) => pane.pane_id === paneId) ? "member" : "foreign";
@@ -389,6 +438,10 @@ export async function herdrPaneWorkspaceMembership(paneId, workspaceId, options 
  * teardown addresses the pane directly.
  */
 export async function teardownHerdrWorker(paneId, options = {}) {
+    if (isCorePane(paneId)) {
+        await coreCommand(paneId, "kill", [], options);
+        return;
+    }
     await runHerdr(["pane", "close", paneId], {
         env: options.env,
         execFn: options.execFn,
@@ -396,6 +449,12 @@ export async function teardownHerdrWorker(paneId, options = {}) {
 }
 /** Close the whole team workspace (session teardown). */
 export async function destroyHerdrTeam(workspaceId, options = {}) {
+    if (isCoreWorkspace(workspaceId)) {
+        for (const pane of await corePanes(workspaceId, options)) {
+            await teardownHerdrWorker(pane, options);
+        }
+        return;
+    }
     await runHerdr(["workspace", "close", workspaceId], {
         env: options.env,
         execFn: options.execFn,

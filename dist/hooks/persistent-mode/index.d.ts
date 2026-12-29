@@ -11,6 +11,8 @@
 import { StopContext } from '../todo-continuation/index.js';
 import type { IdleNotificationRepoState } from './idle-repo-state.js';
 export interface ToolErrorState {
+    /** 2 for a repeated-failure series state (post-tool-use-failure hook); absent for the plain error. */
+    version?: number;
     tool_name: string;
     tool_input_preview?: string;
     error: string;
@@ -26,7 +28,7 @@ export interface PersistentModeResult {
      * Which mode triggered the block.
      * @deprecated 'todo-continuation' is no longer produced (the todo gate was unreachable from every entry point); the member is removed in the next major.
      */
-    mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'none';
+    mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'research-gate' | 'none';
     /** Additional metadata */
     metadata?: {
         todoCount?: number;
@@ -50,7 +52,8 @@ export declare function shouldWriteStateBack(statePath: string | null | undefine
 export declare function hasPendingOwnedAsyncWork(directory: string, sessionId?: string): boolean;
 /**
  * Read the last tool error recorded for this session.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 export declare function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null;
 /**
@@ -78,6 +81,10 @@ export declare function shouldSendIdleNotification(stateDir: string, sessionId?:
  * Record that the session-idle notification was sent at the current timestamp.
  */
 export declare function recordIdleNotificationSent(stateDir: string, sessionId?: string, repoState?: IdleNotificationRepoState | null): void;
+/**
+ * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
+ */
+export declare function recordRepoStateSent(stateDir: string, sessionId?: string, repoState?: IdleNotificationRepoState | null): void;
 /**
  * Main persistent mode checker.
  * Resolves which mode (if any) should block, then applies the thinking-only

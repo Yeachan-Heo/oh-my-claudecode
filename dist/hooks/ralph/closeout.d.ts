@@ -11,6 +11,7 @@
  * whether the pass ran, and a stale record cannot be reused after the story
  * criteria change.
  */
+import { writeStateFileLockedIf } from '../../lib/mode-state-io.js';
 export declare const RALPH_CLOSEOUT_FILENAME = "ralph-closeout.json";
 export declare const DESLOP_STATUSES: readonly ["completed", "skipped"];
 export type DeslopStatus = (typeof DESLOP_STATUSES)[number];
@@ -26,6 +27,11 @@ export declare function isDeslopStatus(value: unknown): value is DeslopStatus;
 export declare function closeoutPath(stateRoot: string, sessionId: string): string;
 export declare function readCloseout(path: string): RalphCloseout | null;
 export declare function writeCloseout(path: string, record: Omit<RalphCloseout, 'version' | 'recordedAt'>, now?: Date): boolean;
+/**
+ * A verified closeout ends the run: the sibling ralph-state.json of the same session becomes inactive. The state is rewritten
+ * under its lock and atomically, and only while it is still this session's active ralph state.
+ */
+export declare function deactivateRalphStateForCloseout(stateRoot: string, sessionId: string, now?: Date): ReturnType<typeof writeStateFileLockedIf>;
 /**
  * True when the record covers the criteria revision that is complete now.
  * A record written before a criteria amendment must not satisfy the gate.

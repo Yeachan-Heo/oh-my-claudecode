@@ -95,7 +95,7 @@ function directVersionOptions() {
         windowsHide: true,
     };
 }
-function isLiteralSafeBatchPath(resolvedPath) {
+export function isLiteralSafeBatchPath(resolvedPath) {
     return SAFE_BATCH_PATH.test(resolvedPath);
 }
 function isBatchPath(resolvedPath, model) {
@@ -261,5 +261,8 @@ export function detectAllClis() {
         cursor: detectCli('cursor-agent'),
         grok: detectCli('grok'),
         antigravity: detectCli('agy'),
+        opencode: detectCli('opencode'),
+        blackbox: detectCli('blackbox'),
+        openhands: detectCli('openhands'),
     };
 }

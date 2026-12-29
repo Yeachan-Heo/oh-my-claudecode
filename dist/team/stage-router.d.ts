@@ -10,7 +10,7 @@
  * Config edits mid-team-life do NOT change routing; user must create a new
  * team to pick up new routing. Enforced by runtime-v2 / scaling consumers.
  */
-import type { CanonicalTeamRole, PluginConfig, RoleAssignment, TeamRoleAssignmentSpec } from '../shared/types.js';
+import type { CanonicalTeamRole, CliHome, PluginConfig, RoleAssignment, TeamRoleAssignmentSpec, TeamRoleProvider } from '../shared/types.js';
 /**
  * Alias-aware lookup for a `/team` role-routing entry.
  *
@@ -19,6 +19,14 @@ import type { CanonicalTeamRole, PluginConfig, RoleAssignment, TeamRoleAssignmen
  * PluginConfig or when the merged config preserves the user's spelling.
  */
 export declare function getRoleRoutingSpec(roleRouting: Record<string, TeamRoleAssignmentSpec | undefined> | undefined, role: string): TeamRoleAssignmentSpec | undefined;
+/**
+ * Resolve a user-supplied `model` value for an external provider worker.
+ *
+ * Tier names are Claude-centric and not meaningful for codex/gemini/grok/cursor/antigravity,
+ * so tier input (or absent input) maps to the provider's builtin default. Only
+ * an explicit non-tier model ID is passed through.
+ */
+export declare function resolveExternalModel(provider: Exclude<TeamRoleProvider, 'claude'>, raw: string | undefined, cfg: PluginConfig): string;
 /**
  * Pure resolver: (canonical role, PluginConfig) → concrete RoleAssignment.
  *
@@ -32,6 +40,11 @@ export declare function getRoleRoutingSpec(roleRouting: Record<string, TeamRoleA
  *      agent=canonical agent for the role.
  */
 export declare function resolveRoleAssignment(role: CanonicalTeamRole, cfg: PluginConfig): RoleAssignment;
+/**
+ * Env of the worker of a role that names a CLI account: its CLI home variable only. The launch allow-lists do not carry it,
+ * so a role without an account never inherits one.
+ */
+export declare function cliHomeEnv(home: CliHome | undefined): Record<string, string>;
 /**
  * Pre-resolve EVERY canonical role into a `{ primary, fallback }` pair.
  *

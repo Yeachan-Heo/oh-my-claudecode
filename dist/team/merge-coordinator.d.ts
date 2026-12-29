@@ -12,20 +12,12 @@ export declare function validateBranchName(branch: string): void;
  * are disjoint. See issue #3224.
  */
 export declare const HARNESS_MERGE_PATHS: readonly ["AGENTS.md", ".claude/**"];
+export declare function configureHarnessMergeAttributes(repoRoot: string): string;
 /**
- * Configure a trivial `merge=ours` driver for harness overlay files so the
- * team auto-merge / auto-rebase never conflicts on infrastructure (#3224).
- *
- * Registers the built-in-style `ours` driver (`true` keeps the current
- * version and exits 0) and writes `<path> merge=ours` lines into the repo's
- * shared `info/attributes`. Both apply across every linked worktree because
- * worktrees share the common git dir, so a single call from a team merge
- * entry point covers the merger worktree and all worker worktrees.
- *
- * Idempotent: re-registers the driver (a no-op set) and only appends
- * attribute lines that are not already present.
+ * Release a lease from `configureHarnessMergeAttributes`. When the last lease goes, restore the `ours` driver to its value before OMC
+ * and drop only the attribute lines OMC appended. A driver or line the user set stays.
  */
-export declare function configureHarnessMergeAttributes(repoRoot: string): void;
+export declare function removeHarnessMergeAttributes(repoRoot: string, lease: string): void;
 export interface MergeResult {
     workerName: string;
     branch: string;
@@ -49,7 +41,7 @@ interface PinnedMergeTarget {
 /**
  * Merge a worker's branch back to the base branch.
  * Uses --no-ff to preserve merge history.
- * On failure, always aborts to prevent leaving repo dirty.
+ * On failure, aborts the merge this call started to prevent leaving repo dirty.
  * A pinned merge returns undefined when it can no longer use the checked snapshot.
  */
 export declare function mergeWorkerBranch(workerBranch: string, baseBranch: string, repoRoot: string): MergeResult;

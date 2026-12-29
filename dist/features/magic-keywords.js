@@ -34,8 +34,19 @@ function isInformationalKeywordContext(text, position, keywordLength) {
 function escapeRegExp(s) {
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+/**
+ * A trigger as a whole word. Each side follows its own edge character: an edge that is an ASCII letter, digit or underscore keeps \b,
+ * so `search해줘` still matches as before; any other edge (a non-ASCII letter such as the `ź` of `znajdź`, or ASCII punctuation such as
+ * the `#` of `#deep` or the `+` of `c++`) uses the Unicode test, since \b needs a word character on that side. The same rule
+ * is in customMagicKeywordPattern (scripts/keyword-detector.mjs and templates/hooks/keyword-detector.mjs).
+ */
+function triggerPattern(trigger) {
+    const start = /^[A-Za-z0-9_]/.test(trigger) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[A-Za-z0-9_]$/.test(trigger) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    return new RegExp(`${start}${escapeRegExp(trigger)}${end}`, 'giu');
+}
 function hasActionableTrigger(text, trigger) {
-    const pattern = new RegExp(`\\b${escapeRegExp(trigger)}\\b`, 'gi');
+    const pattern = triggerPattern(trigger);
     for (const match of text.matchAll(pattern)) {
         if (match.index === undefined) {
             continue;

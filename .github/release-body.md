@@ -1,86 +1,55 @@
-# oh-my-claudecode v5.30.0: treat Russian questions, register native skills, observe unresolved threads
+# oh-my-claudecode v5.31.0: save the work, guard a Claude, send X-Pplx-Integration header
 
 ## Release Notes
 
-Release with **15 new features**, **1 security improvement**, **21 bug fixes**, **7 other changes** across **60 merged PRs**.
+#6267: context-guard-stop no longer blocks a stop to ask for /compact; it shows one notice per session and continues.
+
+Release with **4 new features**, **16 bug fixes**, **4 other changes** across **25 merged PRs**.
 
 ### Highlights
 
-- **feat(keyword-detector): treat Russian questions about a mode as informational** (#5234)
-- **feat(agents): register native skills in the canonical registry** (#5492)
-- **feat(watch-pr): observe unresolved threads and stack priority** (#5493)
-- **feat(ledger): add verification receipts and assessment** (#5494)
-- **feat(installer): fuse the native installer and package entry** (#5496)
-- **fix(security): lowercase /computemetadata in SSRF DANGEROUS_PATHS** (#6238)
+- **fix(guard): context-guard-stop no longer blocks a stop to ask for /compact; it shows one notice per session and continues** (#6267)
+- **feat(checkpoint): save the work tree before every program call** (#6282)
+- **feat(team): guard a Claude worker's push in git under the PR flow** (#6281)
+- **feat(web-search): send X-Pplx-Integration header on Perplexity Search** (#6270)
+- **perf(worktree-paths): start no git process outside a repository** (#6269)
 
 ### New Features
 
-- **feat(keyword-detector): treat Russian questions about a mode as informational** (#5234)
-- **feat(agents): register native skills in the canonical registry** (#5492)
-- **feat(watch-pr): observe unresolved threads and stack priority** (#5493)
-- **feat(ledger): add verification receipts and assessment** (#5494)
-- **feat(skills): fuse the pstack playbook catalog and capability contract** (#5487)
-- **feat(session): scope session history to the active workspace** (#5495)
-- **feat(installer): fuse the native installer and package entry** (#5496)
-- **perf(worktree-paths): skip git probes that no .git entry can answer** (#5510)
-- **feat(hooks): budget Bash output by context pressure and deliver Stop context as deltas** (#5974)
-- **feat(memory): add memory utility scoring and an external memory provider** (#5980)
-- **feat(memory): portable memory bundles with snapshots, imports and folder sync** (#5997)
-- **feat(session): bind pull requests to sessions by hand behind OMC_SESSION_PR** (#6020)
-- **feat(hooks): keep the last turn as a per-branch note and offer it at start** (#6220)
-- **feat(session-search): answer past-session questions in a forked context** (#6222)
-- **feat(budget): run cost limit with bundled prices, graph mode and unpriced models** (#6223)
-
-### Security & Hardening
-
-- **fix(security): lowercase /computemetadata in SSRF DANGEROUS_PATHS** (#6238)
+- **feat(checkpoint): save the work tree before every program call** (#6282)
+- **feat(team): guard a Claude worker's push in git under the PR flow** (#6281)
+- **feat(web-search): send X-Pplx-Integration header on Perplexity Search** (#6270)
+- **perf(worktree-paths): start no git process outside a repository** (#6269)
 
 ### Bug Fixes
 
-- **fix(hooks): run git-guardrails for the PowerShell tool as well** (#5232)
-- **fix(ralph): read a reviewer's report that arrives as a hand-back** (#5508)
-- **fix(omc-doctor): pin source and require diff confirmation for CLAUDE.md** (#5530)
-- **fix(directory-context): do not inject AGENTS.md/README.md from outside cwd** (#5551)
-- **fix(hud): add modelBrackets option to disable model brackets** (#6121)
-- **fix(notepad): write $ sequences in priority notes literally in the template hook** (#6127)
-- **fix(wiki): check the file sources of a page when it is read** (#6219)
-- **fix: address Codex review findings from #6229** (#6230)
-- **fix(bridge): make standalone v5.29.2 bundles start and catch divergence in CI** (#6231)
-- **fix(release): keep the checkout clean and accept the omc-acp bin** (#6235)
-- **fix(hooks): skip pressure storage while the secret store is unreadable** (#6236)
-- **fix(deck): mask stored value whitespace in the written question** (#6237)
-- **fix(mcp): merge non-adjacent Codex mcp_servers .env and .headers subtables** (#6239)
-- **fix: hang up failed calls, separate mail replies and bound auto-memory sources** (#6243)
-- **fix: keep local edits on prune, mail replies after a restart, and closed connections closed** (#6244)
-- **fix: make Teams transcripts, WhatsApp pairing and phone calls work with the real services** (#6245)
-- **fix: keep phone calls connected, watch reopened PRs and survive session-file errors** (#6246)
-- **fix(team): start detached teams on tmux servers without a current target** (#6044)
-- **fix(hooks): apply the ralplan gate for ralph: in the standalone hook template** (#5604)
-- **fix(acp): quote Windows adapter command lines for cmd.exe** (#6117)
-- **fix: keep unsaved log rows in memory backups and time out stalled channel sends** (#6247)
-
-### Documentation
-
-- **docs(team): drop claims about behavior that no longer exists** (#5554)
-- **docs(skills): note ralplan gate applies only on the TypeScript bridge path** (#5600)
-- **docs: link the MarginLab Claude Code tracker without a live badge** (#5601)
-- **docs(plan): note ralplan stop-hook state applies to the TypeScript hook path** (#5602)
-- **docs(deep-interview): note ralplan gate scope by hook path** (#5603)
-- **docs(jev): say the local ONNX models are not validated for the shipped points** (#6129)
+- **fix: review follow-ups for work points, the acp_run guard and features show** (#6294)
+- **fix: close review follow-ups in process checks, checkpoints, agent definitions and the features screen** (#6292)
+- **fix: read nested agent definitions for model routing and count processes with live threads as running** (#6291)
+- **fix(guard): check the time limit while scanning PowerShell for git and gh calls** (#6289)
+- **fix: review follow-ups, batch 11** (#6288)
+- **fix: respect a user's own agents and Claude model names, and close more review follow-ups** (#6284)
+- **fix(guard): read the command that trap runs** (#6276)
+- **fix: honor an autopilot pause in the bridge, and close more review follow-ups** (#6280)
+- **fix: count a downscaled required picture, and close more review follow-ups** (#6275)
+- **fix(guard): apply the PR flow to the command that trap runs** (#6279)
+- **fix(guard): keep the dirty worktree when a push shares the line** (#6278)
+- **fix: refuse to write a repeated setting, and close more review follow-ups** (#6273)
+- **fix(hooks): let OMC_ROUTING_FORCE_INHERIT=false win over config files** (#6271)
+- **fix: stop asking the session to run /compact, and close more review follow-ups** (#6267)
+- **fix: second batch of review follow-ups and three small features** (#6261)
+- **fix: close the review follow-ups of earlier batches** (#6260)
 
 ### Other Changes
 
-- **chore(team): remove wrappers that live paths replaced** (#5552)
-- **chore(team): remove team helpers nothing calls** (#5553)
-- **test(hooks): retry parity sandbox cleanup on ENOTEMPTY** (#5597)
-- **Keep session data and settings across a preserve-mode relaunch** (#6153)
-- **Refuse more destructive git forms and read shell-fed text as commands** (#6154)
-- **Wake OpenClaw from the script hooks** (#6157)
-- **Add omc sandbox merge to apply a sandbox's change to the main tree** (#6224)
+- **Close the open git guard findings and further review follow-ups** (#6286)
+- **ci: skip the release acceptance step on heads that predate its script** (#6274)
+- **ci: report list and count mismatches from the lint job** (#6272)
+- **ci: fail releases whose committed plugin build is outdated** (#6265)
 
 ### Stats
 
-- **60 PRs merged** | **15 new features** | **21 bug fixes** | **1 security/hardening improvement** | **7 other changes**
+- **25 PRs merged** | **4 new features** | **16 bug fixes** | **0 security/hardening improvements** | **4 other changes**
 
 ### Install / Update
 
@@ -89,7 +58,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.30.0
+npm install -g oh-my-claude-sisyphus@5.31.0
 ```
 
 **Claude Code plugin:**
@@ -98,10 +67,10 @@ npm install -g oh-my-claude-sisyphus@5.30.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.29.2...v5.30.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.30.1...v5.31.0
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@agerescue @Alexyodude @iyoda @maciejdrazkowski @pangpang778 @seunggabi @willowite @Yeachan-Heo @zhengqiuyang
+@Bensonluo @iyoda @maciejdrazkowski @seunggabi @Yeachan-Heo

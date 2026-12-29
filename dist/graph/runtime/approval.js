@@ -69,7 +69,15 @@ export function createStdinApprovalGate(input) {
                 }
             });
         }
+        readlineInterface.resume();
         return readlineInterface;
+    }
+    /**
+     * Pauses the interface after each answer, so a paused stdin does not keep the process alive. The interface is kept
+     * rather than closed: closing it drops a last line that has no newline yet (`printf 'y\ny'`) before the next prompt.
+     */
+    function releaseInterface() {
+        readlineInterface?.pause();
     }
     /** Resolves with the next line, or null when the stream hit EOF/closed. */
     function readLine() {
@@ -88,18 +96,23 @@ export function createStdinApprovalGate(input) {
     return {
         async prompt(request) {
             process.stdout.write(`\n[approval] ${request.node_id}: ${request.prompt_text}\nApprove? [y/n] `);
-            let answer = await readLine();
-            if (answer !== null) {
-                const parsed = parseAnswer(answer);
-                if (parsed !== null) {
-                    return parsed;
+            try {
+                let answer = await readLine();
+                if (answer !== null) {
+                    const parsed = parseAnswer(answer);
+                    if (parsed !== null) {
+                        return parsed;
+                    }
+                    // Unrecognized answer: re-prompt once, then default to denied.
+                    process.stdout.write("Approve? [y/n] ");
+                    answer = await readLine();
                 }
-                // Unrecognized answer: re-prompt once, then default to denied.
-                process.stdout.write("Approve? [y/n] ");
-                answer = await readLine();
+                const retryParsed = answer === null ? null : parseAnswer(answer);
+                return retryParsed === "approved" ? "approved" : "denied";
             }
-            const retryParsed = answer === null ? null : parseAnswer(answer);
-            return retryParsed === "approved" ? "approved" : "denied";
+            finally {
+                releaseInterface();
+            }
         },
     };
 }

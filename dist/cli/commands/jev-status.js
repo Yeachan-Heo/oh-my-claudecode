@@ -17,7 +17,8 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
-import { NAMED_ONLY_POINTS, parseJevConfig } from '../../hooks/jev/config.js';
+import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
+import { endpointProfileText, JEV_DEFAULT_ENDPOINT, NAMED_ONLY_POINTS, parseJevConfig } from '../../hooks/jev/config.js';
 import { jevEnvironment, readJevLiveState, readPointStates, } from '../../hooks/jev/live-state.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
 import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
@@ -36,6 +37,15 @@ const ROTATED_SHADOW_LOG = /^shadow-(\d{8}-\d{6})-\d+\.jsonl$/;
 export function jevPointNames() {
     const declared = Object.keys(JUDGMENT_POINTS);
     return [...declared, ...[...NAMED_ONLY_POINTS].filter((name) => !declared.includes(name))];
+}
+/** Points that no longer exist: an OMC_JEV entry that names one is ignored, and this command and `omc doctor jev` say so. */
+const REMOVED_POINTS = ['skill-trigger', 'task-size', 'slop-warning', 'ralph-verdict'];
+/** The removed points that OMC_JEV names. Empty when Jev is switched off, since every entry is then ignored. */
+export function ignoredPointNames(env, masterOff) {
+    if (masterOff)
+        return [];
+    const names = new Set((env.OMC_JEV ?? '').split(',').map((entry) => entry.split(':')[0].trim()));
+    return REMOVED_POINTS.filter((name) => names.has(name));
 }
 export function jevPointStates(config, registry = JEV_POINTS) {
     return jevPointStatuses(readPointStates(config, jevPointNames()), registry);
@@ -282,6 +292,13 @@ function describeFailure(row) {
     }
     return typeof row.reason === 'string' ? row.reason : 'no detail logged';
 }
+/**
+ * Whether a key is set in this environment: TYPESAFE_API_KEY, or the key of the endpoint profile, taken with the external LLM switch
+ * off. The switch withholds the key from a remote request, so it does not make the key unset. Only whether it is set is read.
+ */
+export function apiKeyIsSet(env) {
+    return Boolean(jevProfileSelection(env, false).key);
+}
 export function collectJevStatus(env = process.env, now = Date.now(), registry = JEV_POINTS, settingsFile = null) {
     const config = parseJevConfig(env, keyCheckedWarning(env));
     const live = readJevLiveState(env, config, jevPointNames(), now);
@@ -294,7 +311,7 @@ export function collectJevStatus(env = process.env, now = Date.now(), registry =
     const status = {
         state,
         reason: state === 'off' ? offReason(config, env) : null,
-        apiKey: config.apiKey === null ? 'missing' : 'set',
+        apiKey: apiKeyIsSet(env) ? 'set' : 'missing',
         endpoint: displayEndpoint(config.endpoint, config.apiKey),
         model: {
             requested: config.model,
@@ -303,6 +320,7 @@ export function collectJevStatus(env = process.env, now = Date.now(), registry =
         },
         logDir: config.logDir,
         points,
+        ignoredPoints: ignoredPointNames(env, config.masterOff),
         profile: config.profile === null ? null : { name: config.profile, known: config.profileKnown },
         breaker: {
             enabled: settings?.breaker === true,
@@ -316,9 +334,23 @@ export function collectJevStatus(env = process.env, now = Date.now(), registry =
 }
 /** The key the status and the doctor name when TYPESAFE_API_KEY is set to an empty value: the empty value stays, and it hides any key of the settings. */
 export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings';
+/**
+ * What the endpoint refusal is about. A refused profile is named as a profile. With no profile chosen, the refused address is the
+ * default one only when it equals JEV_DEFAULT_ENDPOINT; a value of OMC_JEV_ENDPOINT is named as that variable, never as the default.
+ * The address itself is not printed here: the status and the doctor print it through displayEndpoint, with the key withheld.
+ */
+export function endpointNotUsed(config) {
+    if (config.endpointProfileReason !== 'external_llm_disabled' || config.endpointProfile !== null)
+        return 'endpoint profile not used';
+    return config.endpoint === JEV_DEFAULT_ENDPOINT
+        ? 'the default endpoint is not used'
+        : 'the endpoint set by OMC_JEV_ENDPOINT is not used';
+}
 function offReason(config, env) {
     if (config.masterOff)
         return 'OMC_JEV=off';
+    if (config.endpointProfileReason)
+        return `${endpointNotUsed(config)}, so Jev is off: ${endpointProfileText(config.endpointProfileReason)}`;
     if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint))
         return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
     return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
@@ -353,6 +385,7 @@ export function renderJevStatus(status, apiKey = null) {
         `Profile: ${profileText(status.profile)}`,
         'Points (state, registry status):',
         ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${registryColumn(point)}`),
+        ...(status.ignoredPoints.length > 0 ? [`ignored, unknown points: ${status.ignoredPoints.join(', ')}`] : []),
         status.breaker.enabled
             ? `Breaker: ${status.breaker.open ? `open until ${status.breaker.open.until} (${status.breaker.open.reason})` : 'closed'}`
             : 'Breaker: off (OMC_JEV_BREAKER is not 1)',

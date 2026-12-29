@@ -12,16 +12,41 @@ import { type PermissionContext } from './permissions.js';
  * (the process env may hold `Path`), so there the names are compared upper-cased; the original key is kept.
  */
 export declare function adapterEnv(envAllow: string[], env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform): NodeJS.ProcessEnv;
+export interface AdapterInvocation {
+    command: string;
+    args: string[];
+    /** Passed to spawn on Windows so cmd.exe receives the already quoted command line unchanged. */
+    windowsVerbatimArguments?: boolean;
+}
 /**
- * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and the adapter
- * is started through cmd.exe (shell: true): a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends the
- * tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
+ * The directory the adapter process starts in. npx runs a built-in adapter from its working directory and reads that directory's
+ * node_modules/.bin and .npmrc, so a built-in adapter starts in the home directory. A project command starts in the project. The
+ * session directory goes over the protocol either way; with no project directory (doctor) the caller's default applies.
+ */
+export declare function adapterStartDir(spec: AcpAgentSpec, projectCwd: string | undefined, home: string): string | undefined;
+/**
+ * Whether `command` names a file the adapter can start: a path (relative to startDir), or a name on PATH. On win32 the PATHEXT
+ * extensions count, and the extensionless name is the last candidate. `isFile` is injected for tests.
+ */
+export declare function programOnPath(command: string, startDir: string, env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform, isFile?: (file: string) => boolean): boolean;
+/**
+ * The process to spawn for an adapter. Off Windows the command and args go straight to spawn. On Windows a .cmd or .bat shim
+ * (including a bare command such as npx, found through PATH and PATHEXT) runs through COMSPEC with every value quoted for it;
+ * any other adapter is spawned directly with no shell (issue #6093).
+ */
+export declare function resolveAdapterInvocation(command: string, args: string[], platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv, exists?: (file: string) => boolean, cwd?: string): AdapterInvocation;
+/**
+ * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and a
+ * batch shim is started through cmd.exe: a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends
+ * the tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
  */
 export declare function signalAdapter(child: ChildProcess, signal: NodeJS.Signals, platform?: NodeJS.Platform, spawnTaskkill?: (pid: number) => ChildProcess): void;
 export interface OpenOptions {
     spec: AcpAgentSpec;
     cwd: string;
     env?: NodeJS.ProcessEnv;
+    /** Provider credentials of this adapter only (see credentials.ts); added after the base allowlist. */
+    credentials?: Record<string, string>;
     onUpdate(params: unknown): void;
     permission: PermissionContext;
     /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
@@ -40,6 +65,8 @@ export declare class AcpConnection {
     readonly protocolVersion: number;
     readonly loadSession: boolean;
     private readonly stderrOf;
+    /** The config options of the latest session result, read only when the agent has no session/set_model. */
+    private configOptions;
     private constructor();
     static open(options: OpenOptions): Promise<AcpConnection>;
     get pid(): number | undefined;
@@ -53,6 +80,10 @@ export declare class AcpConnection {
     resumeSession(sessionId: string, cwd: string): Promise<string>;
     /** Reply text of one prompt turn; resolves with the stop reason when the turn ends. */
     prompt(sessionId: string, text: string): Promise<string>;
+    /**
+     * session/set_model. An agent without that method (OpenCode 2) gets the model as its model config option, when the session offered one.
+     * A model the agent rejects is an error; it is not retried with the other method.
+     */
     setModel(sessionId: string, modelId: string): Promise<void>;
     /** Notification: the adapter answers the turn with stopReason "cancelled". Held permission requests are cancelled too. */
     cancel(sessionId: string): void;

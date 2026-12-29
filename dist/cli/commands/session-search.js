@@ -1,8 +1,7 @@
 import chalk from 'chalk';
-import { searchSessionHistory, } from '../../features/session-history-search/index.js';
-function terminalText(value) {
-    return value.replace(/[\x00-\x1f\x7f-\x9f]/g, character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
-}
+import { terminalText } from '../../lib/terminal-text.js';
+import { resolveCurrentSearchRoots, searchSessionHistory, } from '../../features/session-history-search/index.js';
+import { listPullRequestBindings, requireSessionPrSwitch } from '../../features/session-pr/store.js';
 function formatTimestamp(timestamp) {
     if (!timestamp)
         return 'unknown time';
@@ -34,13 +33,27 @@ export function formatSessionSearchReport(report) {
     return lines.join('\n').trimEnd();
 }
 export async function sessionSearchCommand(query, options, logger = console) {
+    let allowedSessionIds;
+    if (options.pr !== undefined) {
+        requireSessionPrSwitch();
+        if (options.project !== undefined && options.project !== 'current') {
+            throw new Error('--pr reads bindings from the current project only; drop --project or use --project current');
+        }
+        const roots = resolveCurrentSearchRoots({ workingDirectory: options.workingDirectory, workspaceOnly: options.workspaceOnly });
+        allowedSessionIds = new Set(roots.flatMap((directory) => listPullRequestBindings({
+            directory,
+            prNumber: options.pr,
+        }).map((entry) => entry.sessionId)));
+    }
     const report = await searchSessionHistory({
         query,
         limit: options.limit,
         sessionId: options.session,
+        allowedSessionIds,
         since: options.since,
         project: options.project,
         workspaceOnly: options.workspaceOnly,
+        includeArchived: options.includeArchived,
         caseSensitive: options.caseSensitive,
         contextChars: options.context,
         workingDirectory: options.workingDirectory,

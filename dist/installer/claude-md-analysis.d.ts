@@ -3,6 +3,18 @@ import { type LegacyGuideVariant } from './legacy-claude-md-corpus.js';
 export declare function decodeClaudeMdUtf8(bytes: Buffer, path: string): string;
 export declare const OMC_START_MARKER = "<!-- OMC:START -->";
 export declare const OMC_END_MARKER = "<!-- OMC:END -->";
+/**
+ * Reads the text between the OMC markers: the digest OMC recorded when it wrote the block, the digest of the block
+ * as it stands, and the body both digests cover. The body is BOM-free LF text without the DIGEST line, so a line-ending
+ * or byte-order change alone is not a hand edit.
+ */
+export declare function omcBlockDigestState(content: string): {
+    recorded: string | null;
+    actual: string;
+    body: string;
+};
+/** Line diff of two block bodies: "- " for a line only in before, "+ " for a line only in after, in order. */
+export declare function omcBlockLineDiff(before: string, after: string): string[];
 export interface ClaudeMdLine {
     start: number;
     contentEnd: number;

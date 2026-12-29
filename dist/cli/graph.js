@@ -6,19 +6,23 @@
  */
 import { Command } from 'commander';
 import chalk from 'chalk';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { canonicalJson, parseSealedGraphDescriptor, sealGraphDescriptor, } from '../graph/descriptor.js';
+import { ZodError } from 'zod';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { budgetOmcRoot } from '../lib/worktree-paths.js';
+import { canonicalJson, GraphDescriptorValidationError, parseSealedGraphDescriptor, sealGraphDescriptor, } from '../graph/descriptor.js';
 import { EXIT_CODES, FenceError, JournalCorruptionError, } from '../graph/runtime/types.js';
 import { createStdinApprovalGate } from '../graph/runtime/approval.js';
-import { createHumanAskPrompter, createRemoteApprovalGate, listPendingApprovals, writeApprovalDecision, writeHumanAnswer, } from '../graph/runtime/remote-approval.js';
+import { createGatePrompter, createHumanAskPrompter, createRemoteApprovalGate, listPendingApprovals, readRecordedApprovalDecision, writeApprovalDecision, writeHumanAnswer, } from '../graph/runtime/remote-approval.js';
 import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
 import { fenceText } from '../notifications/formatter.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
+import { outputRouteEnabled } from '../graph/runtime/runner.js';
 import { resolveRunDirHandle } from '../graph/runtime/run-dir.js';
 import { runGraphGc } from '../graph/runtime/run-gc.js';
 import { readRunStatus } from '../graph/runtime/run-status.js';
 import { assertContainedFsSupported, readContainedFileNoFollow, readFileNoFollow, } from '../graph/runtime/safe-fs.js';
+import { addGraphTarget, assertGraphTargetsEnabled, graphTargetRegistryPath, listGraphTargets, prepareGraphTarget, removeGraphTarget, } from '../graph/runtime/targets.js';
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
@@ -28,6 +32,9 @@ function errorMessage(error) {
  * frozen EXIT_CODES surface.
  */
 const CRASH_EXIT_CODE = 70;
+const DEFAULT_RUNS_ROOT = '.omc/graph-runs';
+/** `omc graph validate` exit code for a draft descriptor that fails validation (CLI-only). */
+const INVALID_DESCRIPTOR_EXIT_CODE = 2;
 function fail(message, code) {
     console.error(chalk.red(`Error: ${message}`));
     process.exitCode = code;
@@ -44,8 +51,21 @@ function clipUtf8(text, maxBytes) {
         return text;
     return bytes.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '');
 }
+/** A path as one shell word: plain paths as they are, others in single quotes (double quotes on Windows, where cmd.exe passes single quotes through). */
+function shellWord(path) {
+    if (/^[\w@%+=:,./-]+$/.test(path))
+        return path;
+    return process.platform === 'win32' ? `"${path}"` : `'${path.replace(/'/g, "'\\''")}'`;
+}
+/**
+ * The command that answers a question. A non-default runs root is named, so the command finds the run from any directory.
+ */
+function answerCommand(record, runsRoot) {
+    const runsRootArg = runsRoot === DEFAULT_RUNS_ROOT ? '' : ` --runs-root ${shellWord(resolve(runsRoot))}`;
+    return `omc graph approvals answer ${record.run_id} ${record.activation_id}${runsRootArg} --input answer.json`;
+}
 /** Text of a human-ask question for the notification channel: prompt, fields, deadline, answer command. */
-function questionMessage(request, record) {
+function questionMessage(request, record, runsRoot) {
     const fieldLines = request.fields.map((field) => {
         const values = field.values === undefined ? '' : `: ${field.values.join(' | ')}`;
         return `- ${field.name} (${field.type}${field.required ? ', required' : ''}${values})`;
@@ -59,8 +79,81 @@ function questionMessage(request, record) {
         fenceText(clipUtf8(fieldLines.join('\n'), QUESTION_FIELDS_MAX_BYTES)),
         '',
         `Deadline: ${record.deadline_at ?? 'unknown'}`,
-        `Answer: \`omc graph approvals answer ${record.run_id} ${record.activation_id} --input answer.json\``,
+        `Answer: \`${answerCommand(record, runsRoot)}\``,
     ].join('\n');
+}
+/** Issues of a rejected draft: the descriptor's own list, zod paths, or the raw message. */
+function descriptorIssues(error) {
+    if (error instanceof GraphDescriptorValidationError)
+        return [...error.issues];
+    if (error instanceof ZodError) {
+        return error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`);
+    }
+    return [errorMessage(error)];
+}
+/**
+ * Deterministic warnings for a valid draft. Built-in executors emit a route only with OMC_GRAPH_OUTPUT_ROUTE=on, so
+ * conditional and back_edge edges end in route_required without it; human and gate nodes wait for a person or for gh.
+ */
+function validationWarnings(sealed, descriptorPath) {
+    const warnings = [];
+    const routeFromOutput = outputRouteEnabled();
+    for (const edge of sealed.edges) {
+        if (edge.kind === 'conditional' || edge.kind === 'back_edge') {
+            warnings.push(routeFromOutput
+                ? `route_required: edge ${edge.id} (${edge.kind}) needs a route: built-in executors take it from a ROUTE: or SCORE: line of the node result (OMC_GRAPH_OUTPUT_ROUTE=on)`
+                : `route_required: edge ${edge.id} (${edge.kind}) needs a route from a custom executor; built-in executors never emit one unless OMC_GRAPH_OUTPUT_ROUTE=on`);
+        }
+    }
+    for (const node of sealed.nodes) {
+        if (node.kind === 'human-approval') {
+            warnings.push(`node ${node.id} (human-approval) must run interactively: ! omc graph run ${descriptorPath}`);
+        }
+        else if (node.kind === 'human-ask') {
+            warnings.push(`node ${node.id} (human-ask) waits for an answer: omc graph approvals answer; --suspend-when-blocked exits 22 while it waits`);
+        }
+        else if (node.kind === 'gate') {
+            warnings.push(`node ${node.id} (gate) waits for its condition; a missing or unauthenticated gh keeps a gh gate open`);
+        }
+    }
+    return warnings;
+}
+/** Checks a draft descriptor without running it: exit 0 with its seal digest, or exit 2 with the issues. */
+function validateDescriptor(descriptorPath) {
+    let source;
+    try {
+        source = readFileNoFollow(descriptorPath);
+    }
+    catch (error) {
+        fail(`cannot read descriptor file "${descriptorPath}": ${errorMessage(error)}`, 1);
+        return;
+    }
+    let sealed;
+    try {
+        sealed = sealGraphDescriptor(JSON.parse(source));
+    }
+    catch (error) {
+        console.error(`invalid graph descriptor "${descriptorPath}":`);
+        for (const issue of descriptorIssues(error))
+            console.error(`  - ${issue}`);
+        process.exitCode = INVALID_DESCRIPTOR_EXIT_CODE;
+        return;
+    }
+    console.log(`Valid graph descriptor ${sealed.run_id}`);
+    console.log(`descriptor_hash ${sealed.descriptor_hash}`);
+    for (const warning of validationWarnings(sealed, descriptorPath)) {
+        console.log(`warning: ${warning}`);
+    }
+}
+/** Runs one `graph target` operation once the OMC_GRAPH_TARGETS switch is on. */
+function targetAction(operation) {
+    try {
+        assertGraphTargetsEnabled(process.env);
+        operation();
+    }
+    catch (error) {
+        fail(errorMessage(error), 1);
+    }
 }
 async function loadSealedDescriptor(descriptorPath, runsRoot) {
     let parsedUser;
@@ -73,7 +166,8 @@ async function loadSealedDescriptor(descriptorPath, runsRoot) {
     }
     let fresh;
     try {
-        fresh = sealGraphDescriptor(parsedUser);
+        // The when switch is checked below, for new runs only, so a resume works in a shell where it is unset.
+        fresh = sealGraphDescriptor(parsedUser, { checkWhenSwitch: false });
     }
     catch (error) {
         fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
@@ -92,6 +186,13 @@ async function loadSealedDescriptor(descriptorPath, runsRoot) {
         return null;
     }
     if (!existsSync(storedPath)) {
+        try {
+            sealGraphDescriptor(parsedUser);
+        }
+        catch (error) {
+            fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
+            return null;
+        }
         return fresh;
     }
     let stored;
@@ -124,6 +225,22 @@ async function runAction(descriptorPath, runsRoot, approvalOptions = { approvalM
     const sealed = await loadSealedDescriptor(descriptorPath, runsRoot);
     if (sealed === null)
         return;
+    // A named target runs command nodes on the committed revision; without one the run is local.
+    let resolvedTarget;
+    try {
+        resolvedTarget = prepareGraphTarget({
+            env: process.env,
+            ...(approvalOptions.target === undefined ? {} : { targetName: approvalOptions.target }),
+            runsRoot,
+            runId: sealed.run_id,
+            repoDir: process.cwd(),
+            registryPath: graphTargetRegistryPath(process.cwd()),
+        });
+    }
+    catch (error) {
+        fail(errorMessage(error), 1);
+        return;
+    }
     // Optional pre-run safety net: snapshot the working tree so a denied or
     // failed run can be rolled back. Best-effort — a checkpoint failure must
     // not block the run unless the user asked for one explicitly.
@@ -193,7 +310,7 @@ async function runAction(descriptorPath, runsRoot, approvalOptions = { approvalM
             await notify('human-ask', {
                 sessionId: record.run_id,
                 question: request.prompt_text,
-                message: questionMessage(request, record),
+                message: questionMessage(request, record, runsRoot),
                 projectPath: process.cwd(),
                 reason: `graph question: ${record.node_id}`,
                 // An empty pane and session opt out of the current-pane default: a chat reply must not be typed into a shell.
@@ -202,17 +319,45 @@ async function runAction(descriptorPath, runsRoot, approvalOptions = { approvalM
             });
         },
     });
+    // Gates read files and gh; an escalating gate that fails or expires posts one line to the approval-request channel.
+    const gatePrompter = createGatePrompter({
+        runsRoot,
+        runId: sealed.run_id,
+        notifier: async (message) => {
+            const { notify } = await import('../notifications/index.js');
+            await notify('approval-request', {
+                sessionId: sealed.run_id,
+                question: message,
+                message,
+                projectPath: process.cwd(),
+                reason: 'graph gate',
+                // No approval reference: a chat reply is not an approval decision, so it must not be typed into the pane that runs the graph.
+                tmuxPaneId: '',
+                tmuxSession: '',
+            });
+        },
+    });
+    const stateRoot = budgetOmcRoot(process.cwd());
+    const startedAt = new Date().toISOString();
+    const limit = graphRunLimit(stateRoot, startedAt);
+    const spend = new GraphRunSpend(limit.enforce === 'hard' ? limit.usd : null, graphRunSpentBefore(stateRoot, sealed.run_id), (spentUsd) => setGraphRunState(stateRoot, sealed.run_id, true, spentUsd, startedAt));
     const signal = installGraphSignalCleanup();
     const options = {
         runsRoot,
-        executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
+        executors: [
+            new CommandNodeExecutor(process.cwd(), resolvedTarget),
+            new AgentNodeExecutor(undefined, resolvedTarget?.workdir, spend),
+        ],
         prompter,
         askPrompter,
+        gatePrompter,
         suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
         reporter: createAsciiProgressReporter(),
         // AbortSignal only when OMC_GRAPH_SIGNAL_CLEANUP=1 (see installGraphSignalCleanup).
         ...(signal === undefined ? {} : { signal }),
     };
+    // A run that a signal kills keeps active: true, but its pid is dead by then, so the unattended modes do not count it.
+    setGraphRunState(stateRoot, sealed.run_id, true, spend.spent, startedAt);
     try {
         const result = await runGraph(sealed, options);
         process.exitCode = result.exit_code;
@@ -229,11 +374,102 @@ async function runAction(descriptorPath, runsRoot, approvalOptions = { approvalM
         }
         fail(`[crash] ${errorMessage(error)}`, CRASH_EXIT_CODE);
     }
+    finally {
+        if (spend.exhausted())
+            writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
+        setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
+    }
+}
+// The same window as RUN_LIMIT_SLACK_MS in scripts/lib/run-budget.mjs.
+const RUN_LIMIT_SLACK_MS = 10 * 60 * 1000;
+/**
+ * One state file per run: <state>/state/graph-runs/<run_id>.json. The budget hooks read it as an unattended mode
+ * (GUARDED_MODES in scripts/lib/unattended-mode.mjs) while `active` is set and `pid` is alive. spent_usd carries the
+ * spend over a resume. The field names are shared with scripts/lib/unattended-mode.mjs and src/cli/commands/budget.ts.
+ */
+function setGraphRunState(stateRoot, runId, active, spentUsd, startedAt) {
+    const dir = join(stateRoot, 'state', 'graph-runs');
+    mkdirSync(dir, { recursive: true });
+    const state = {
+        active,
+        run_id: runId,
+        pid: process.pid,
+        started_at: startedAt,
+        updated_at: new Date().toISOString(),
+        spent_usd: spentUsd,
+    };
+    writeFileSync(join(dir, `${encodeURIComponent(runId)}.json`), `${JSON.stringify(state)}\n`);
+}
+function graphRunSpentBefore(stateRoot, runId) {
+    try {
+        const path = join(stateRoot, 'state', 'graph-runs', `${encodeURIComponent(runId)}.json`);
+        const state = JSON.parse(readFileSync(path, 'utf8'));
+        return typeof state.spent_usd === 'number' && state.spent_usd >= 0 ? state.spent_usd : 0;
+    }
+    catch {
+        return 0;
+    }
+}
+/** The USD limit of this run and whether it is enforced: OMC_RUN_BUDGET_USD and a run limit file for mode graph, the lower one. */
+function graphRunLimit(stateRoot, startedAt) {
+    const amounts = [];
+    const envUsd = Number(process.env.OMC_RUN_BUDGET_USD);
+    if (Number.isFinite(envUsd) && envUsd > 0)
+        amounts.push(envUsd);
+    let fileApplies = false;
+    try {
+        const file = JSON.parse(readFileSync(join(stateRoot, 'state', 'run-limit.json'), 'utf8').replace(/^\uFEFF/, ''));
+        const setAt = Date.parse(file?.started_at);
+        fileApplies = file?.mode === 'graph' && Number.isFinite(setAt) && setAt >= Date.parse(startedAt) - RUN_LIMIT_SLACK_MS;
+        if (fileApplies && typeof file.usd === 'number' && file.usd > 0)
+            amounts.push(file.usd);
+    }
+    catch {
+        // no run limit file
+    }
+    return {
+        usd: amounts.length > 0 ? Math.min(...amounts) : null,
+        enforce: process.env.OMC_BUDGET_ENFORCE || (fileApplies ? 'hard' : 'shadow'),
+    };
+}
+/** Spend of one graph run. Agent nodes stop starting once it reaches the limit; a null limit is not enforced. */
+class GraphRunSpend {
+    limitUsd;
+    persist;
+    spentUsd;
+    constructor(limitUsd, spentUsd, persist) {
+        this.limitUsd = limitUsd;
+        this.persist = persist;
+        this.spentUsd = spentUsd;
+    }
+    get spent() {
+        return this.spentUsd;
+    }
+    exhausted() {
+        return this.limitUsd !== null && this.spentUsd >= this.limitUsd;
+    }
+    add(usd) {
+        this.spentUsd += usd;
+        this.persist(this.spentUsd);
+    }
+}
+/** The report the budget hooks point to. Agent nodes that had not started failed without a model call. */
+function writeGraphBudgetReport(stateRoot, runId, spend) {
+    const lines = [
+        `# Budget report: graph run ${runId}`,
+        '',
+        `Spent ~${spend.spent.toFixed(4)} USD of ${spend.limitUsd} USD. Agent nodes that had not started failed without a model call; command nodes ran as usual.`,
+        '',
+        'To continue: raise the limit with `omc budget usd <amount>`, then run the same run id again.',
+        '',
+    ];
+    writeFileSync(join(stateRoot, 'state', 'budget-report.md'), lines.join('\n'));
 }
 /**
  * Returns the `graph` command:
  *
  *   omc graph run <descriptorPath> [--runs-root <dir>]
+ *   omc graph validate <descriptorPath>
  */
 export function graphCommand() {
     const command = new Command('graph');
@@ -247,6 +483,7 @@ export function graphCommand() {
         .option('--approval-timeout-policy <policy>', 'Remote approvals: resolution for an expired request: deny (default, fail-closed) or approve', 'deny')
         .option('--checkpoint', 'Snapshot the working tree before the run (restore with omc checkpoint rollback)', false)
         .option('--suspend-when-blocked', 'Exit 22 when nothing runs and only human-ask questions wait; rerun with the same run id to resume', false)
+        .option('--target <name>', 'Run command nodes on a named graph target at the committed revision, as a git archive (requires OMC_GRAPH_TARGETS=1)')
         .addHelpText('after', `
 Examples:
   $ omc graph run ./my-graph.json
@@ -259,7 +496,7 @@ Exit codes:
   19  fenced out by another owner
   20  corrupt journal
   21  descriptor mismatch on resume
-  22  suspended: waiting for human answers (--suspend-when-blocked)
+  22  suspended: waiting for human answers or gates (--suspend-when-blocked)
   70  runtime crash (unmapped error)`)
         .action(async (descriptorPath, options) => {
         if (!['stdin', 'remote'].includes(options.approvalMode)) {
@@ -276,6 +513,17 @@ Exit codes:
             return;
         }
         await runAction(descriptorPath, options.runsRoot, options);
+    });
+    command
+        .command('validate <descriptorPath>')
+        .description('Check a draft graph descriptor without running it and print its seal digest')
+        .addHelpText('after', `
+Exit codes:
+  0   valid (warnings may follow)
+  1   descriptor file cannot be read
+  2   invalid descriptor (issues listed)`)
+        .action((descriptorPath) => {
+        validateDescriptor(descriptorPath);
     });
     const approvals = command
         .command('approvals')
@@ -294,7 +542,7 @@ Exit codes:
             console.log(`${chalk.bold(entry.run_id)}  ${chalk.cyan(entry.activation_id)}  node=${entry.node_id}  created=${entry.created_at}`);
             console.log(`  ${entry.prompt_text.replace(/\n/g, '\n  ')}`);
             console.log(entry.kind === 'answer'
-                ? `  answer: omc graph approvals answer ${entry.run_id} ${entry.activation_id} --input answer.json`
+                ? `  answer: ${answerCommand(entry, options.runsRoot)}`
                 : `  decide: omc graph approvals decide ${entry.run_id} ${entry.activation_id} <approved|denied>`);
         }
     });
@@ -345,8 +593,15 @@ Exit codes:
             console.log(`Recorded ${chalk.bold(record.decision)} for ${chalk.cyan(activationId)} (run ${runId}).`);
         }
         catch (error) {
-            fail(`cannot record decision: ${errorMessage(error)}`, 1);
-            return;
+            // A repeated denial that asks for a rollback goes on to the rollback: the recorded denial stands.
+            // Any other decision, or a repeat without --rollback, is still refused.
+            if (options.rollback === undefined
+                || decision !== 'denied'
+                || readRecordedApprovalDecision(options.runsRoot, runId, activationId) !== 'denied') {
+                fail(`cannot record decision: ${errorMessage(error)}`, 1);
+                return;
+            }
+            console.log(`Denial for ${chalk.cyan(activationId)} (run ${runId}) is already recorded.`);
         }
         if (options.rollback !== undefined) {
             if (decision === 'approved') {
@@ -392,25 +647,41 @@ Exit codes:
         .option('--runs-root <dir>', 'Directory holding per-run state', '.omc/graph-runs')
         .option('--to <dir>', 'Copy every artifact into this directory')
         .action((runId, options) => {
+        let artifacts;
         try {
-            const artifacts = listRunArtifacts(resolveRunDirHandle(options.runsRoot, runId));
-            if (artifacts.length === 0) {
-                console.log('No published artifacts.');
-                return;
-            }
-            for (const artifact of artifacts) {
-                console.log(`${artifact.sha256}  ${artifact.size}  ${artifact.name}`);
-            }
-            if (options.to !== undefined) {
-                mkdirSync(options.to, { recursive: true });
-                for (const artifact of artifacts) {
-                    // wx: never follow a link or overwrite a file already at the destination.
-                    writeFileSync(join(options.to, artifact.name), artifact.bytes, { flag: 'wx' });
-                }
-            }
+            artifacts = listRunArtifacts(resolveRunDirHandle(options.runsRoot, runId));
         }
         catch (error) {
             fail(`cannot list artifacts: ${errorMessage(error)}`, 1);
+            return;
+        }
+        if (artifacts.length === 0) {
+            console.log('No published artifacts.');
+            return;
+        }
+        const destination = options.to;
+        if (destination !== undefined) {
+            // Every name is checked before the first copy, so a refused run copies nothing.
+            const clashes = artifacts.filter(artifact => existsSync(join(destination, artifact.name))).map(artifact => artifact.name);
+            if (clashes.length > 0) {
+                fail(`cannot copy artifacts: already in ${destination}: ${clashes.join(', ')}`, 1);
+                return;
+            }
+        }
+        for (const artifact of artifacts) {
+            console.log(`${artifact.sha256}  ${artifact.size}  ${artifact.name}`);
+        }
+        if (destination !== undefined) {
+            try {
+                mkdirSync(destination, { recursive: true });
+                for (const artifact of artifacts) {
+                    // wx: never follow a link or overwrite a file already at the destination.
+                    writeFileSync(join(destination, artifact.name), artifact.bytes, { flag: 'wx' });
+                }
+            }
+            catch (error) {
+                fail(`cannot copy artifacts: ${errorMessage(error)}`, 1);
+            }
         }
     });
     command
@@ -431,5 +702,40 @@ Exit codes:
             json: options.json === true,
         }, process.env, process.stdout, process.stderr);
     });
+    const target = command
+        .command('target')
+        .description('Manage named graph execution targets (requires OMC_GRAPH_TARGETS=1)');
+    target
+        .command('add <name>')
+        .description('Add a named target that runs command nodes in a container or a Kubernetes pod')
+        .requiredOption('--kind <kind>', 'docker, podman or kubernetes')
+        .requiredOption('--image <image>', 'container image with the tools the command nodes need')
+        .option('--namespace <name>', 'Kubernetes namespace (kubernetes only)')
+        .option('--context <name>', 'kubectl context (kubernetes only)')
+        .action((name, options) => targetAction(() => {
+        addGraphTarget(graphTargetRegistryPath(process.cwd()), name, options);
+        console.log(`Added graph target ${chalk.bold(name)}.`);
+    }));
+    target
+        .command('list')
+        .description('List registered graph targets')
+        .action(() => targetAction(() => {
+        const targets = listGraphTargets(graphTargetRegistryPath(process.cwd()));
+        const names = Object.keys(targets);
+        if (names.length === 0) {
+            console.log('No graph targets registered.');
+            return;
+        }
+        for (const name of names) {
+            console.log(`${chalk.bold(name)}  ${JSON.stringify(targets[name])}`);
+        }
+    }));
+    target
+        .command('remove <name>')
+        .description('Remove a named graph target')
+        .action((name) => targetAction(() => {
+        removeGraphTarget(graphTargetRegistryPath(process.cwd()), name);
+        console.log(`Removed graph target ${chalk.bold(name)}.`);
+    }));
     return command;
 }

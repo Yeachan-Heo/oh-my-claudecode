@@ -1,0 +1,48 @@
+/**
+ * The second source of a switch: the state of a feature when no layer sets its variable. Each reader calls the function the
+ * feature itself uses to decide, so the panel and the feature cannot disagree. The reader gets the environment without the
+ * switch variable, so only the second source can answer.
+ *
+ * A reader that returns `null` cannot tell from what it has; the panel then shows the feature's `whenUnset` state. A reader
+ * that is not in READERS is not reachable from here yet, and its feature shows `whenUnset` too.
+ */
+import { autoCheckpointsOn } from '../../../scripts/lib/auto-checkpoint-switch.mjs';
+import { hasAutoCheckEntries } from '../../../scripts/lib/auto-check-config.mjs';
+import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
+// @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
+import { disciplineOn as disciplineOnScript } from '../../../scripts/lib/discipline.mjs';
+import { homeassistantSwitchOn } from '../../notifications/channel-actions.js';
+import { replyEnabledFromConfig } from '../../notifications/config.js';
+/** The discipline switch, typed here: the script has no declaration file (see the import above). */
+const disciplineOn = disciplineOnScript;
+function fileOutcome(on, source) {
+    return { on, source: on ? source : 'default' };
+}
+/** The variables that name the Home Assistant channel, in the order homeassistantSwitchOn reads them. */
+const HOMEASSISTANT_LISTS = ['OMC_ENABLE_TOOLS', 'OMC_CHANNEL_SOURCES'];
+export const READERS = {
+    DISCIPLINE: ({ env, home }) => fileOutcome(disciplineOn(env, home), 'other-file'),
+    AUTO_MEMORY: ({ env, cwd }) => fileOutcome(autoMemoryEnabled(env, cwd), 'other-file'),
+    AUTO_CHECK: () => fileOutcome(hasAutoCheckEntries(), 'config-file'),
+    AUTO_CHECKPOINT: ({ env, cwd }) => ({ on: autoCheckpointsOn(cwd, env), source: 'default' }),
+    REPLY_ENABLED: ({ env }) => fileOutcome(replyEnabledFromConfig(env), 'config-file'),
+    // The channel is on through a list that names it. Each list is checked alone, by the function the channel uses, so the
+    // source is the layer of the list that names it; the first list in order wins.
+    HOMEASSISTANT: ({ lookup }) => {
+        for (const variable of HOMEASSISTANT_LISTS) {
+            const found = lookup(variable);
+            if (found === undefined || typeof found.value !== 'string')
+                continue;
+            if (homeassistantSwitchOn({ [variable]: found.value }))
+                return fileOutcome(true, found.source);
+        }
+        return fileOutcome(false, 'default');
+    },
+    // The tool group is on through OMC_HOMEASSISTANT=1, or through OMC_ENABLE_TOOLS (which the switch itself reads). A list in
+    // OMC_CHANNEL_SOURCES does not switch it on. The value must be exactly '1', as in opt-in-tools.ts groupOn.
+    // An explicit value is an answer of its layer, also when it is off: OMC_HOMEASSISTANT=0 in settings.json says so, not a rule of the code.
+    HOMEASSISTANT_TOOLS: ({ lookup }) => {
+        const found = lookup('OMC_HOMEASSISTANT');
+        return { on: found !== undefined && found.value === '1', source: found?.source ?? 'default' };
+    },
+};

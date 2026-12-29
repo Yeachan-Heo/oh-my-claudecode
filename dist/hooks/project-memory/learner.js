@@ -5,6 +5,7 @@
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from './storage.js';
 import { trackAccess } from './hot-path-tracker.js';
 import { detectDirectivesFromMessage, addDirective } from './directive-detector.js';
+import { hasPrivate, stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 /**
  * Per-projectRoot async mutex to prevent concurrent load-modify-save races.
  * Maps projectRoot -> promise chain tail.
@@ -17,7 +18,7 @@ const writeMutexes = new Map();
  */
 function withMutex(projectRoot, fn) {
     const prev = writeMutexes.get(projectRoot) ?? Promise.resolve();
-    const next = prev.then(() => fn()).catch(() => fn());
+    const next = prev.then(() => fn());
     // Store the chain tail without the result so callers don't chain errors forward
     const tail = next.then(() => { }, () => { });
     writeMutexes.set(projectRoot, tail);
@@ -41,11 +42,14 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
             if (!memory) {
                 return;
             }
+            // OMC_PRIVATE_TAGS=1: private blocks never reach the memory. Paths of a tool call that carries one are not recorded.
+            const privateTags = process.env.OMC_PRIVATE_TAGS === '1';
+            const recordPaths = !(privateTags && hasPrivate(toolInput));
             let updated = false;
             // Track file accesses from Read/Edit/Write tools
             if (toolName === 'Read' || toolName === 'Edit' || toolName === 'Write') {
                 const filePath = toolInput?.file_path || toolInput?.filePath;
-                if (filePath) {
+                if (filePath && recordPaths) {
                     memory.hotPaths = trackAccess(memory.hotPaths, filePath, projectRoot, 'file');
                     updated = true;
                 }
@@ -53,15 +57,16 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
             // Track directory accesses from Glob/Grep
             if (toolName === 'Glob' || toolName === 'Grep') {
                 const dirPath = toolInput?.path;
-                if (dirPath) {
+                if (dirPath && recordPaths) {
                     memory.hotPaths = trackAccess(memory.hotPaths, dirPath, projectRoot, 'directory');
                     updated = true;
                 }
             }
             // Detect directives from user messages
-            if (userMessage) {
+            const message = privateTags && userMessage ? stripPrivate(userMessage) : userMessage;
+            if (message) {
                 memory.userDirectives = Array.isArray(memory.userDirectives) ? memory.userDirectives : [];
-                const detectedDirectives = detectDirectivesFromMessage(userMessage);
+                const detectedDirectives = detectDirectivesFromMessage(message);
                 for (const directive of detectedDirectives) {
                     memory.userDirectives = addDirective(memory.userDirectives, directive);
                     updated = true;
@@ -75,8 +80,10 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
                 return;
             }
             try {
-                // Extract environment hints from output
-                const hints = extractEnvironmentHints(toolOutput);
+                // A result that holds a private block is not learned from, with or without OMC_PRIVATE_TAGS: the block marks text
+                // that must stay out of the memory, so the whole result is skipped rather than cut.
+                const text = toolOutputText(toolOutput);
+                const hints = hasPrivate(text) ? [] : extractEnvironmentHints(text);
                 if (hints.length > 0) {
                     memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
                     for (const hint of hints) {
@@ -87,10 +94,7 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
                             updated = true;
                         }
                     }
-                    // Limit custom notes to 20 entries
-                    if (memory.customNotes.length > 20) {
-                        memory.customNotes = memory.customNotes.slice(-20);
-                    }
+                    memory.customNotes = keepRecentCustomNotes(memory.customNotes);
                 }
                 // Save if updated
                 if (updated) {
@@ -105,13 +109,40 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
     });
 }
 /**
+ * The text of a tool result: a string as it is, a Bash result object ({ stdout, stderr }) as its two text fields joined by a
+ * line break. Any other shape has no text.
+ */
+function toolOutputText(output) {
+    if (typeof output === 'string')
+        return output;
+    if (output === null || typeof output !== 'object')
+        return '';
+    const { stdout, stderr } = output;
+    return [stdout, stderr].filter((part) => typeof part === 'string').join('\n');
+}
+const CUSTOM_NOTE_LIMIT = 20;
+/**
+ * Keeps the newest custom notes up to the limit. Learned notes go first, so a manual
+ * note is dropped only when no learned note is left to drop.
+ */
+function keepRecentCustomNotes(notes) {
+    let excess = notes.length - CUSTOM_NOTE_LIMIT;
+    if (excess <= 0)
+        return notes;
+    const kept = notes.filter((note) => {
+        if (excess > 0 && note.source === 'learned') {
+            excess -= 1;
+            return false;
+        }
+        return true;
+    });
+    return kept.slice(-CUSTOM_NOTE_LIMIT);
+}
+/**
  * Extract environment hints from tool output
  * Returns custom notes to add to project memory
  */
 function extractEnvironmentHints(output) {
-    if (typeof output !== 'string') {
-        return [];
-    }
     const hints = [];
     const timestamp = Date.now();
     // Detect Node.js version
@@ -191,10 +222,7 @@ export async function addCustomNote(projectRoot, category, content) {
                     category,
                     content,
                 });
-                // Limit to 20 entries
-                if (memory.customNotes.length > 20) {
-                    memory.customNotes = memory.customNotes.slice(-20);
-                }
+                memory.customNotes = keepRecentCustomNotes(memory.customNotes);
                 await saveProjectMemory(projectRoot, memory);
             }
             catch (error) {

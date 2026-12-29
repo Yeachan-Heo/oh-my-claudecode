@@ -31,11 +31,13 @@ export interface SecurityConfig {
     /** Disable external LLM providers (Codex, Gemini) in team mode */
     disableExternalLLM: boolean;
 }
+export declare const TIGHTENING_FLAGS: readonly ["restrictToolPaths", "pythonSandbox", "disableProjectSkills", "disableAutoUpdate", "disableRemoteMcp", "disableExternalLLM"];
 /**
  * Resolve the full security configuration.
  * Precedence: config file > OMC_SECURITY env > defaults
+ * With `projectDir`, the project file is read from that directory and the result is not cached.
  */
-export declare function getSecurityConfig(): SecurityConfig;
+export declare function getSecurityConfig(projectDir?: string): SecurityConfig;
 /** Clear cached config (for testing) */
 export declare function clearSecurityConfigCache(): void;
 /** Convenience: is tool path restriction enabled? */
@@ -50,5 +52,8 @@ export declare function isAutoUpdateDisabled(): boolean;
 export declare function getHardMaxIterations(): number;
 /** Convenience: are remote MCP servers disabled? */
 export declare function isRemoteMcpDisabled(): boolean;
-/** Convenience: are external LLM providers disabled? */
-export declare function isExternalLLMDisabled(): boolean;
+/**
+ * Whether security.disableExternalLLM is set: by the process configuration (cached, as before), or with `projectDir`
+ * by the project file of that directory.
+ */
+export declare function isExternalLLMDisabled(projectDir?: string): boolean;

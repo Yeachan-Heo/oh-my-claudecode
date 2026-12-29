@@ -75,7 +75,7 @@ function isSecureRuntimeDir(dir) {
  * getRuntimeDir();
  * // Linux with XDG: '/run/user/1000/omc'
  * // macOS: '~/Library/Caches/omc/runtime'
- * // Fallback: '/tmp/omc/runtime'
+ * // Fallback: '/tmp/omc-1000/runtime'
  */
 export function getRuntimeDir() {
     // Priority 1: XDG_RUNTIME_DIR (Linux standard, usually /run/user/{uid})
@@ -89,16 +89,47 @@ export function getRuntimeDir() {
         return path.join(os.homedir(), "Library", "Caches", "omc", "runtime");
     }
     else if (platform === "linux") {
-        // Linux fallback - use /tmp (XDG validation failed)
-        return path.join("/tmp", "omc", "runtime");
+        // Linux fallback - use a per-user root in /tmp (XDG validation failed).
+        // A shared /tmp/omc root would be created by the first user and block other
+        // users from creating their own daemon files and start locks.
+        return perUserRuntimeDir("/tmp");
     }
     else if (platform === "win32") {
-        // Windows: use LOCALAPPDATA (e.g., C:\Users\<user>\AppData\Local)
-        const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-        return path.join(localAppData, "omc", "runtime");
+        // Windows: use the shared temp directory. MSIX-packaged apps can see a
+        // private, redirected LOCALAPPDATA while the Python bridge process does
+        // not (issue #5715), so LOCALAPPDATA cannot be used to exchange the
+        // session directory and socket/port files between Node and Python.
+        return path.join(os.tmpdir(), "omc", "runtime");
     }
     // Priority 3: Final fallback to os.tmpdir() for any other platform
-    return path.join(os.tmpdir(), "omc", "runtime");
+    return perUserRuntimeDir(os.tmpdir());
+}
+function perUserRuntimeDir(base) {
+    const uid = process.getuid?.();
+    const user = uid !== undefined
+        ? String(uid)
+        : os.userInfo().username.replace(/[^A-Za-z0-9_.-]/g, "_");
+    const userRoot = path.join(base, `omc-${user}`);
+    ensurePrivateDir(userRoot);
+    const dir = path.join(userRoot, "runtime");
+    ensurePrivateDir(dir);
+    return dir;
+}
+/**
+ * Create a directory that only this user can use, or throw.
+ * mkdir keeps the owner and mode of a directory that already exists, so an existing one is made private
+ * when this user owns it, and refused otherwise (another local user may have planted it in /tmp).
+ */
+function ensurePrivateDir(dir) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // lstat does not follow a link: a link planted at this path is refused below, and its target's mode is never changed.
+    const entry = fs.lstatSync(dir);
+    if (entry.isDirectory() && entry.uid === process.getuid?.()) {
+        fs.chmodSync(dir, 0o700);
+    }
+    if (!isSecureRuntimeDir(dir)) {
+        throw new Error(`${dir} is not a private directory owned by this user`);
+    }
 }
 // =============================================================================
 // SESSION PATH UTILITIES
@@ -207,6 +238,11 @@ export function validatePathSegment(segment, name) {
     // Prevent null bytes
     if (normalized.includes("\0")) {
         throw new Error(`Invalid ${name}: contains null byte`);
+    }
+    // On Windows, reject colons (drive-relative paths, NTFS alternate data streams, "CON:" style
+    // device names) and ASCII control characters; other platforms accept them as before
+    if (process.platform === "win32" && [...normalized].some((ch) => ch === ":" || ch.charCodeAt(0) < 0x20)) {
+        throw new Error(`Invalid ${name}: contains colon or control character`);
     }
     // Limit byte length (filesystems typically limit to 255 bytes, not chars)
     if (Buffer.byteLength(normalized, "utf8") > 255) {

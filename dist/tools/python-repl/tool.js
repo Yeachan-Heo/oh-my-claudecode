@@ -6,7 +6,7 @@
  *
  * Actions:
  * - execute: Run Python code in the persistent environment
- * - interrupt: Send interrupt to running code with signal escalation
+ * - interrupt: Stop running code; the session state is kept, signals only escalate
  * - reset: Clear the execution namespace
  * - get_state: Get memory usage and variable list
  *
@@ -16,13 +16,19 @@ import { z } from 'zod';
 import { validatePathSegment } from './paths.js';
 import { SessionLock, LockTimeoutError } from './session-lock.js';
 import { sendSocketRequest, SocketConnectionError, SocketTimeoutError, JsonRpcError } from './socket-client.js';
-import { ensureBridge, killBridgeWithEscalation, spawnBridgeServer } from './bridge-manager.js';
+import { ensureBridge, findLiveBridge, killBridgeWithEscalation, spawnBridgeServer, } from './bridge-manager.js';
 import { PYTHON_REPL_SANDBOX_BOUNDARY } from './sandbox.js';
+import { TOOL_CATEGORIES } from '../../constants/index.js';
+import { appendCell, executionCell, readRun, researchRunDir, timeoutCell, writeRun, } from '../../lib/research-notebook.js';
+import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 // =============================================================================
 // CONSTANTS
 // =============================================================================
 const DEFAULT_EXECUTION_TIMEOUT_MS = 300000; // 5 minutes
 const DEFAULT_QUEUE_TIMEOUT_MS = 30000; // 30 seconds
+// Largest execution timeout whose socket wait (plus the 10 s response allowance)
+// still fits Node's 32-bit setTimeout limit; larger values fire at once.
+const MAX_EXECUTION_TIMEOUT_MS = 2147483647 - 10000;
 // JSON-RPC error codes
 const _ERROR_INVALID_ACTION = -32600;
 const _ERROR_QUEUE_TIMEOUT = -32004;
@@ -58,6 +64,7 @@ export const pythonReplSchema = z.object({
     executionTimeout: z
         .number()
         .positive()
+        .max(MAX_EXECUTION_TIMEOUT_MS)
         .default(DEFAULT_EXECUTION_TIMEOUT_MS)
         .describe('Timeout for code execution in milliseconds (default: 300000 = 5 min)'),
     queueTimeout: z
@@ -200,6 +207,14 @@ function formatResetResult(result, sessionId) {
     lines.push('=== Namespace Cleared ===');
     return lines.join('\n');
 }
+/** The detail of a cancelled call that never took the session: its code was not run. */
+const CANCELLED_BEFORE_RUN = 'The task was cancelled before its code ran: nothing was executed in this session.';
+/** The detail of a cancelled execute: its bridge was stopped, so the session's variables are gone. */
+const CANCELLED_WHILE_RUNNING = 'The task was cancelled while its code ran. The bridge of this session was stopped, so its variables are lost; ' +
+    'the next execute starts a new bridge.';
+function formatCancelledResult(sessionId, detail) {
+    return ['=== Python REPL Cancelled ===', `Session: ${sessionId}`, 'Status: cancelled', '', detail].join('\n');
+}
 /**
  * Format interrupt result into a readable string.
  */
@@ -215,7 +230,12 @@ function formatInterruptResult(result, sessionId) {
         lines.push(`Termination Time: ${result.terminationTimeMs}ms`);
     }
     lines.push('');
-    lines.push('=== Execution Interrupted ===');
+    if (result.status === 'interrupted' || result.status === 'force_killed') {
+        lines.push('=== Execution Interrupted ===');
+    }
+    if (result.status === 'force_killed') {
+        lines.push('The bridge was stopped: the variables of this session are lost. The next execute starts a new bridge.');
+    }
     return lines.join('\n');
 }
 /**
@@ -277,6 +297,31 @@ function formatGeneralError(error, sessionId, action) {
 // ACTION HANDLERS
 // =============================================================================
 /**
+ * Adds a cell for this execution to the notebook of the research run with the same id, when the research group is
+ * enabled and the run is not closed. A drafted run (status incomplete) becomes active again with the cell. The caller
+ * holds the session lock. A write error goes to stderr and leaves the result of the execution as it is.
+ */
+async function recordResearchCell(sessionId, cell) {
+    if (!isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+        return;
+    }
+    try {
+        const runDir = researchRunDir(sessionId);
+        const run = await readRun(runDir);
+        if (run === null || run.status === 'closed')
+            return;
+        await appendCell(runDir, cell);
+        if (run.status === 'incomplete') {
+            run.status = 'active';
+            run.updatedAt = new Date().toISOString();
+            await writeRun(runDir, run);
+        }
+    }
+    catch (error) {
+        console.error(`python_repl: the research notebook was not updated: ${error.message}`);
+    }
+}
+/**
  * Handle the 'execute' action - run Python code.
  */
 async function handleExecute(sessionId, socketPath, code, executionTimeout, executionLabel) {
@@ -285,6 +330,16 @@ async function handleExecute(sessionId, socketPath, code, executionTimeout, exec
         // Send execute request with extra time for response
         const result = await sendSocketRequest(socketPath, 'execute', { code, timeout: executionTimeout / 1000 }, executionTimeout + 10000 // Allow extra time for response
         );
+        await recordResearchCell(sessionId, executionCell({
+            source: 'python_repl',
+            code,
+            success: result.success,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            error: result.error
+                ? { name: result.error.type, message: result.error.message, traceback: result.error.traceback }
+                : null,
+        }));
         return formatExecuteResult(result, sessionId, executionLabel, executionCount);
     }
     catch (error) {
@@ -294,15 +349,16 @@ async function handleExecute(sessionId, socketPath, code, executionTimeout, exec
         }
         if (error instanceof SocketTimeoutError) {
             // Execution timeout - the code took too long
+            await recordResearchCell(sessionId, timeoutCell('python_repl', code, executionTimeout / 1000));
+            // The bridge did not answer within the socket wait, so its own limit did not stop the code.
+            const interruptLines = await describeInterruptAfterTimeout(sessionId, socketPath);
             return [
                 '=== Execution Timeout ===',
                 `Session: ${sessionId}`,
                 `Label: ${executionLabel || '(none)'}`,
                 '',
                 `The code execution exceeded the timeout of ${executionTimeout / 1000} seconds.`,
-                '',
-                'The execution is still running in the background.',
-                'Use the "interrupt" action to stop it.',
+                ...interruptLines,
             ].join('\n');
         }
         if (error instanceof JsonRpcError) {
@@ -367,27 +423,62 @@ async function handleGetState(sessionId, socketPath) {
     }
 }
 /**
- * Handle the 'interrupt' action - stop running code with signal escalation.
+ * Interrupt the running execute and keep the session namespace. Signal escalation is only for a
+ * bridge that does not answer or code that does not stop within the grace period (for example a
+ * long C call). Throws only when the escalation itself fails.
  */
 async function handleInterrupt(sessionId, socketPath, gracePeriodMs = 5000) {
-    // First try graceful interrupt via socket
+    let result = null;
+    let requestError;
     try {
-        const result = await sendSocketRequest(socketPath, 'interrupt', {}, Math.min(gracePeriodMs, 5000));
-        return formatInterruptResult({
-            ...result,
-            status: result.status || 'interrupted',
-            terminatedBy: 'graceful',
-        }, sessionId);
+        result = await sendSocketRequest(socketPath, 'interrupt', {}, Math.min(gracePeriodMs, 5000));
     }
-    catch {
-        // Graceful interrupt failed - escalate with signals
-        const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
-        return formatInterruptResult({
-            status: 'force_killed',
-            terminatedBy: escalationResult.terminatedBy,
-            terminationTimeMs: escalationResult.terminationTimeMs,
-        }, sessionId);
+    catch (error) {
+        requestError = error.message;
     }
+    if (result && result.status !== 'still_running') {
+        return result.status === 'interrupted' ? { ...result, terminatedBy: 'graceful' } : result;
+    }
+    // Graceful interrupt failed - escalate with signals
+    const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
+    return {
+        status: 'force_killed',
+        terminatedBy: escalationResult.terminatedBy,
+        terminationTimeMs: escalationResult.terminationTimeMs,
+        requestError,
+    };
+}
+/**
+ * Interrupt the code that outlived its socket wait, and describe for the user what became of the
+ * code and the session variables. An interrupt that throws is reported with its message.
+ */
+async function describeInterruptAfterTimeout(sessionId, socketPath) {
+    let outcome;
+    try {
+        outcome = await handleInterrupt(sessionId, socketPath);
+    }
+    catch (error) {
+        return [`Interrupt failed: ${error.message}`, 'The state of the bridge is unknown.'];
+    }
+    const lines = [];
+    if (outcome.requestError !== undefined) {
+        lines.push(`Interrupt request failed: ${outcome.requestError}`);
+    }
+    switch (outcome.status) {
+        case 'interrupted':
+            lines.push('The code was interrupted. The variables of this session are kept.');
+            break;
+        case 'idle':
+            lines.push('The code had already finished before the interrupt. The variables of this session are kept.');
+            break;
+        case 'force_killed':
+            lines.push('The bridge did not stop the code, so it was killed. The variables of this session are lost; ' +
+                'the next execute starts a new bridge.');
+            break;
+        default:
+            lines.push(`Interrupt status: ${outcome.status}`);
+    }
+    return lines;
 }
 // =============================================================================
 // MAIN HANDLER
@@ -407,7 +498,9 @@ async function handleInterrupt(sessionId, socketPath, gracePeriodMs = 5000) {
  * });
  * ```
  */
-export async function pythonReplHandler(input) {
+export async function pythonReplHandler(input, options = {}) {
+    // Aborted when the MCP task that runs this call is cancelled.
+    const { signal } = options;
     // Step 1: Validate input with Zod
     const parseResult = pythonReplSchema.safeParse(input);
     if (!parseResult.success) {
@@ -449,18 +542,51 @@ export async function pythonReplHandler(input) {
             '  code: "print(\'Hello!\')"',
         ].join('\n');
     }
+    // Interrupt runs without the session lock: the lock is held by the execute it must
+    // stop, and it spawns no bridge, since a session without one has nothing to stop.
+    if (action === 'interrupt') {
+        const liveBridge = await findLiveBridge(sessionId);
+        if (!liveBridge) {
+            return [
+                '=== Python REPL Interrupt ===',
+                `Session: ${sessionId}`,
+                'Status: idle',
+                '',
+                'No bridge is running for this session. Nothing to interrupt.',
+            ].join('\n');
+        }
+        return formatInterruptResult(await handleInterrupt(sessionId, liveBridge.socketPath), sessionId);
+    }
     // Step 4: Acquire session lock
     const lock = new SessionLock(sessionId);
     try {
-        await lock.acquire(queueTimeout);
+        await lock.acquire(queueTimeout, signal);
     }
     catch (error) {
+        // A cancelled call that waits for the lock gives up its place in the queue: its code never runs.
+        if (signal?.aborted)
+            return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
         if (error instanceof LockTimeoutError) {
             return formatLockTimeoutError(error, sessionId);
         }
         return formatGeneralError(error, sessionId, action);
     }
+    // The bridge stop a cancel starts for this call's execute. The lock is released only after it has finished.
+    let stopping;
     try {
+        // A call cancelled after it took the lock neither starts a bridge nor runs its code.
+        if (signal?.aborted)
+            return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
+        // Reset on a session without a bridge has nothing to clear: report that instead of spawning one.
+        if (action === 'reset' && !(await findLiveBridge(sessionId))) {
+            return [
+                '=== Python REPL Reset ===',
+                `Session: ${sessionId}`,
+                'Status: idle',
+                '',
+                'No bridge is running for this session. Nothing to clear.',
+            ].join('\n');
+        }
         // Step 5: Ensure bridge is running
         let meta;
         try {
@@ -479,15 +605,29 @@ export async function pythonReplHandler(input) {
         }
         // Step 6: Dispatch to action handler
         switch (action) {
-            case 'execute':
+            case 'execute': {
+                if (signal?.aborted)
+                    return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
+                // Only this call's own execute is stopped by a cancel. The stop starts here, not in the task store, so it
+                // never reaches the code of another call. It is added right before the request, so no other request is in between.
+                // A cancel stops the bridge itself: an interrupt request that arrives before the code runs is answered idle.
+                const stopBridge = () => {
+                    stopping = killBridgeWithEscalation(sessionId).catch(() => undefined);
+                };
+                signal?.addEventListener('abort', stopBridge, { once: true });
                 try {
                     return await handleExecute(sessionId, meta.socketPath, code, executionTimeout, executionLabel);
                 }
                 catch (error) {
+                    if (signal?.aborted)
+                        return formatCancelledResult(sessionId, CANCELLED_WHILE_RUNNING);
                     // On connection error, try respawning the bridge once
                     if (error instanceof SocketConnectionError) {
                         try {
                             meta = await spawnBridgeServer(sessionId, projectDir);
+                            // A cancel during the respawn must not send the code to the new bridge.
+                            if (signal?.aborted)
+                                return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
                             return await handleExecute(sessionId, meta.socketPath, code, executionTimeout, executionLabel);
                         }
                         catch (retryError) {
@@ -498,6 +638,10 @@ export async function pythonReplHandler(input) {
                     }
                     return formatGeneralError(error, sessionId, action);
                 }
+                finally {
+                    signal?.removeEventListener('abort', stopBridge);
+                }
+            }
             case 'reset':
                 return await handleReset(sessionId, meta.socketPath);
             case 'get_state':
@@ -510,8 +654,6 @@ export async function pythonReplHandler(input) {
                     }
                     return formatGeneralError(error, sessionId, action);
                 }
-            case 'interrupt':
-                return await handleInterrupt(sessionId, meta.socketPath);
             default:
                 return [
                     '=== Unknown Action ===',
@@ -527,7 +669,10 @@ export async function pythonReplHandler(input) {
         }
     }
     finally {
-        // Step 7: Always release lock
+        // Step 7: Always release lock. After a cancel, that waits for the bridge stop to finish, including signal escalation
+        // and removal of the old bridge's socket, so the next call never binds a new bridge to a path still being cleaned up.
+        if (stopping)
+            await stopping;
         await lock.release();
     }
 }
@@ -544,8 +689,8 @@ export const pythonReplTool = {
         'Actions: execute (run code), interrupt (stop execution), reset (clear state), get_state (view memory/variables). ' +
         PYTHON_REPL_SANDBOX_BOUNDARY,
     schema: pythonReplSchema.shape,
-    handler: async (args) => {
-        const output = await pythonReplHandler(args);
+    handler: async (args, options) => {
+        const output = await pythonReplHandler(args, options);
         return {
             content: [{ type: 'text', text: output }],
         };

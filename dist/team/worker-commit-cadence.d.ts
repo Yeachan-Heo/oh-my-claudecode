@@ -1,9 +1,10 @@
 import { readFile, writeFile } from 'fs/promises';
+import type { CliAgentType } from './model-contract.js';
 export interface WorkerCadenceContext {
     teamName: string;
     workerName: string;
     worktreePath: string;
-    agentType: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+    agentType: CliAgentType;
     enabled: boolean;
 }
 /** Service ownership fence supplied by the persistent runtime owner. */
@@ -13,12 +14,12 @@ export interface CadenceOwnership {
 }
 export type CadenceMethod = 'hook' | 'fallback-poll' | 'none';
 /**
- * Writes `{worktreePath}/.claude/settings.json` containing a PostToolUse hook
+ * Writes `{worktreePath}/.claude/settings.local.json` containing a PostToolUse hook
  * that auto-commits after every Write/Edit/MultiEdit.
  *
  * Skips installation if the .hook-paused sentinel is present.
  */
-export declare function installPostToolUseHook(worktreePath: string, workerName: string): Promise<void>;
+export declare function installPostToolUseHook(worktreePath: string, workerName: string): Promise<CadenceMethod>;
 /**
  * Touches `{worktreePath}/.hook-paused` to suppress auto-commits.
  * Idempotent — no error if already paused.
@@ -34,6 +35,11 @@ export declare function resumeHookViaSentinel(worktreePath: string): Promise<voi
  * Synchronous for use inside shell-hook preamble checks and tight loops.
  */
 export declare function isHookPaused(worktreePath: string): boolean;
+/**
+ * Why a worker worktree must not be committed right now, undefined when it may be. It applies the preamble of the auto-commit hook:
+ * an unfinished rebase or merge, or the `.hook-paused` sentinel the leader sets while it rebases the worktree.
+ */
+export declare function workerWorktreeCommitBlock(worktreePath: string): string | undefined;
 export interface FallbackPollerHandle {
     stop: () => void;
 }
@@ -44,12 +50,12 @@ export interface FallbackPollerHandle {
  *
  * Intended for codex/gemini workers that lack PostToolUse hook support.
  */
-export declare function startFallbackPoller(worktreePath: string, workerName: string, opts?: {
+export declare function startFallbackPoller(worktreePath: string, workerName: string, repoRoot: string, opts?: {
     intervalMs?: number;
 }): FallbackPollerHandle;
 /**
  * Installs the appropriate commit cadence for the worker agent type.
- * - claude  → PostToolUse hook in .claude/settings.json
+ * - claude  → PostToolUse hook in .claude/settings.local.json
  * - codex / gemini / cursor / antigravity → fallback fs-watch poller (caller owns the handle)
  *
  * Returns the chosen method. The fallback-poll handle is NOT started here;
@@ -59,7 +65,7 @@ export declare function installCommitCadence(ctx: WorkerCadenceContext & Partial
     method: CadenceMethod;
 }>;
 /**
- * Removes the auto-commit PostToolUse hook from .claude/settings.json.
+ * Removes the auto-commit PostToolUse hook from .claude/settings.local.json.
  * For fallback-poll workers the caller is responsible for stopping the poller handle.
  */
 export declare function uninstallCommitCadence(ctx: WorkerCadenceContext & Partial<CadenceOwnership>, io?: {

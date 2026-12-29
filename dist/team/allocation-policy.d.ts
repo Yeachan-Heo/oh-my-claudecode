@@ -1,3 +1,4 @@
+import type { TrustLevel } from './track-record.js';
 /**
  * Task allocation policy for team worker assignment.
  *
@@ -11,11 +12,26 @@ export interface TaskAllocationInput {
     description: string;
     /** Desired role hint (from role-router or explicit assignment) */
     role?: string;
+    /** Task risk from `metadata.risk`; `critical` prefers a proven worker, `low` a tentative or operational one. */
+    risk?: string;
+}
+/**
+ * Declared capability of a worker (`.omc/team/profiles.json`). Keywords match the
+ * task subject and description case-insensitively.
+ */
+export interface WorkerProfile {
+    handles?: string[];
+    does_not_handle?: string[];
+    example_tasks?: string[];
+    anti_examples?: string[];
 }
 export interface WorkerAllocationInput {
     name: string;
     role: string;
     currentLoad: number;
+    profile?: WorkerProfile;
+    /** Trust level from the team track record; absent when routing state is not loaded. */
+    trust?: TrustLevel;
 }
 export interface AllocationResult {
     taskId: string;

@@ -19,12 +19,17 @@ export interface OrchestratorHandle {
     /**
      * Stop polling and reconcile every worker's live branch. Bounded by drainTimeoutMs.
      */
-    drainAndStop(): Promise<{
+    /** `handOff`: the work moves to another owner, so unmerged work is not reported as left at shutdown. */
+    drainAndStop(options?: {
+        handOff?: boolean;
+    }): Promise<{
         unmerged: Array<{
             workerName: string;
             reason: string;
         }>;
     }>;
+    /** Holds merges (polls) while the team state cannot be read. Registration and drain still run. */
+    setPaused(paused: boolean): void;
     /** Run one poll cycle immediately (testing / debugging). */
     pollOnce(): Promise<void>;
     /** Inspect in-memory state (testing / debugging). */
@@ -34,7 +39,7 @@ export interface OrchestratorHandle {
         mergerWorktreePath: string;
     };
 }
-export type OrchestratorEventType = 'commit_observed' | 'merge_attempted' | 'merge_succeeded' | 'merge_conflict' | 'rebase_triggered' | 'rebase_skipped_in_progress' | 'rebase_succeeded' | 'rebase_conflict' | 'rebase_resolved' | 'restart_recovery';
+export type OrchestratorEventType = 'commit_observed' | 'merge_attempted' | 'merge_succeeded' | 'merge_conflict' | 'leader_blocked' | 'rebase_triggered' | 'rebase_skipped_in_progress' | 'rebase_succeeded' | 'rebase_conflict' | 'rebase_start_failed' | 'rebase_resolved' | 'restart_recovery';
 export declare function startMergeOrchestrator(config: OrchestratorConfig): Promise<OrchestratorHandle>;
 export declare function recoverFromRestart(config: OrchestratorConfig): Promise<{
     orphanedRebases: string[];

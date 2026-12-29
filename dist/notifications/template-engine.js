@@ -10,7 +10,7 @@ import { basename } from "path";
 const KNOWN_VARIABLES = new Set([
     // Raw payload fields
     "event", "sessionId", "message", "timestamp", "tmuxSession",
-    "projectPath", "projectName", "modesUsed", "contextSummary",
+    "projectPath", "projectName", "modesUsed", "contextSummary", "lastAssistantMessage",
     "durationMs", "agentsSpawned", "agentsCompleted",
     "reason", "activeMode", "iteration", "maxIterations",
     "question", "questionOptions", "incompleteTasks", "agentName", "agentType",
@@ -91,6 +91,7 @@ export function computeTemplateVariables(payload) {
     vars.projectName = payload.projectName || "";
     vars.modesUsed = payload.modesUsed?.join(", ") || "";
     vars.contextSummary = payload.contextSummary || "";
+    vars.lastAssistantMessage = payload.lastAssistantMessage || "";
     vars.durationMs =
         payload.durationMs != null ? String(payload.durationMs) : "";
     vars.agentsSpawned =
@@ -210,4 +211,14 @@ export function validateTemplate(template) {
         }
     }
     return { valid: unknownVars.length === 0, unknownVars };
+}
+/**
+ * Fill the strings of a JSON body template. Keys and non-string values stay as they are.
+ * The template is copied before filling, so the caller's object is never changed.
+ */
+export function renderBodyTemplate(template, payload, mapValue = (text) => text) {
+    const vars = computeTemplateVariables(payload);
+    for (const name of Object.keys(vars))
+        vars[name] = mapValue(vars[name]);
+    return JSON.parse(JSON.stringify(template), (_key, value) => typeof value === "string" ? replaceVariables(processConditionals(value, vars), vars) : value);
 }

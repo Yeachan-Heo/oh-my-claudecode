@@ -6,7 +6,7 @@
  *
  * Actions:
  * - execute: Run Python code in the persistent environment
- * - interrupt: Send interrupt to running code with signal escalation
+ * - interrupt: Stop running code; the session state is kept, signals only escalate
  * - reset: Clear the execution namespace
  * - get_state: Get memory usage and variable list
  *
@@ -27,16 +27,16 @@ export declare const pythonReplSchema: z.ZodObject<{
     queueTimeout: z.ZodDefault<z.ZodNumber>;
     projectDir: z.ZodOptional<z.ZodString>;
 }, "strip", z.ZodTypeAny, {
-    action: "execute" | "interrupt" | "reset" | "get_state";
     researchSessionID: string;
+    action: "reset" | "execute" | "interrupt" | "get_state";
     executionTimeout: number;
     queueTimeout: number;
     code?: string | undefined;
     executionLabel?: string | undefined;
     projectDir?: string | undefined;
 }, {
-    action: "execute" | "interrupt" | "reset" | "get_state";
     researchSessionID: string;
+    action: "reset" | "execute" | "interrupt" | "get_state";
     code?: string | undefined;
     executionLabel?: string | undefined;
     executionTimeout?: number | undefined;
@@ -64,7 +64,9 @@ declare function getNextExecutionCount(sessionId: string): number;
  * });
  * ```
  */
-export declare function pythonReplHandler(input: PythonReplInput): Promise<string>;
+export declare function pythonReplHandler(input: PythonReplInput, options?: {
+    signal?: AbortSignal;
+}): Promise<string>;
 /**
  * Tool definition for registration with the tool registry.
  */
@@ -80,7 +82,9 @@ export declare const pythonReplTool: {
         queueTimeout: z.ZodDefault<z.ZodNumber>;
         projectDir: z.ZodOptional<z.ZodString>;
     };
-    handler: (args: unknown) => Promise<{
+    handler: (args: unknown, options?: {
+        signal?: AbortSignal;
+    }) => Promise<{
         content: {
             type: "text";
             text: string;

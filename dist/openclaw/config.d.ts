@@ -7,6 +7,11 @@
  */
 import type { OpenClawConfig, OpenClawHookEvent, OpenClawGatewayConfig } from "./types.js";
 /**
+ * Parse one OpenClaw config file. Returns null when the file is missing, is not valid JSON, or
+ * has enabled false or no gateways or hooks. The doctor check in `omc adapt` uses the same rule.
+ */
+export declare function loadOpenClawConfigFile(path: string): OpenClawConfig | null;
+/**
  * Read and cache the OpenClaw configuration.
  *
  * Returns null when:

@@ -16,9 +16,9 @@ import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
 import { resolveToWorktreeRoot, resolveSessionStatePaths, getOmcRoot } from '../../lib/worktree-paths.js';
-import { captureModeStateCleanup, captureStateFileGeneration, clearModeStateFile, clearStateFileLockedIf, canClearStateForSession, readModeState, readModeStateWithMeta, recoverEmergencyStateFile, writeModeState, withStateFileMutationLock, } from '../../lib/mode-state-io.js';
+import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
+import { captureModeStateCleanup, captureStateFileGeneration, clearModeStateFile, clearStateFileLockedIf, canClearStateForSession, getStateSessionOwner, readModeState, readModeStateWithMeta, recoverEmergencyStateFile, writeModeState, writeStateFileLockedIf, withStateFileMutationLock, } from '../../lib/mode-state-io.js';
 import { readRalphState, writeRalphState, restoreRalphStateIfAbsent, incrementRalphIteration, clearRalphState, findPrdPath, getPrdCompletionStatus, getRalphContext, readPrd, getStory, markStoryIncomplete, consumeStoryArchitectApproval, consumeCompletionArchitectApproval, getPrdGoverningCriteriaRevision, readVerificationState, startVerification, recordArchitectFeedback, getArchitectVerificationPrompt, getArchitectRejectionContinuationPrompt, detectArchitectApproval, detectArchitectRejection, hasRejectionSignal, clearVerificationState, consumeVerificationRequest, restoreVerificationRequestIfAbsent, } from '../ralph/index.js';
-import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
 import { isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import { isAutopilotActive, } from '../autopilot/index.js';
 import { checkAutopilot } from '../autopilot/enforcement.js';
@@ -28,6 +28,7 @@ import { applyLoopContinuationShadow } from './jev-shadow.js';
 import { truncatePromptForEcho } from '../../lib/truncate-prompt.js';
 import { isModeActive } from '../mode-registry/index.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowState } from '../autopilot/named-workflow-resume-validator.js';
+import { checkResearchGate } from '../../../scripts/lib/research-gate.mjs';
 const CANCEL_SIGNAL_TTL_MS = 30_000;
 const CANCEL_SIGNAL_CLOCK_SKEW_MS = 5_000;
 const STALE_STATE_THRESHOLD_MS = 2 * 60 * 60 * 1000;
@@ -45,6 +46,18 @@ const TERMINAL_WORKFLOW_PHASES = new Set([
     'done',
     'stopped',
 ]);
+/**
+ * Non-blocking results that only report an inactive or terminal mode. Such a result
+ * releases the stop for its own mode. With OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1,
+ * resolvePersistentModeBlock asks the lower-priority modes first and returns it only
+ * when none of them blocks.
+ */
+const inactiveModeResults = new WeakSet();
+/** Tags a non-blocking inactive or terminal result so resolvePersistentModeBlock can fall through past it. */
+function markInactive(result) {
+    inactiveModeResults.add(result);
+    return result;
+}
 /** Deterministic test-only publication between request consumption and cleanup. */
 function forceTerminalCleanupReplacementForTest() {
     if (process.env.NODE_ENV !== 'test' ||
@@ -306,6 +319,10 @@ function readPendingWakeupState(directory, sessionId) {
 function hasPendingScheduledWakeup(directory, sessionId) {
     const now = Date.now();
     return readPendingWakeupState(directory, sessionId).some((state) => {
+        // A deactivated or non-pending wakeup is not owned async work, whatever its due time says.
+        if (state.active === false || state.pending === false) {
+            return false;
+        }
         const status = typeof state.status === 'string' ? state.status.toLowerCase() : '';
         if (['completed', 'complete', 'cancelled', 'canceled', 'failed', 'expired'].includes(status)) {
             return false;
@@ -381,9 +398,18 @@ function resolveToolErrorStatePath(directory, sessionId) {
         ? resolveSessionStatePaths('last-tool-error', sessionId, directory).sessionScoped
         : resolveSessionStatePaths('last-tool-error', undefined, directory, { fileName: 'last-tool-error.json' }).legacy;
 }
+// Failure-series window and nudge threshold: the same rule as scripts/lib/jev-failure-signature.mjs (SERIES_WINDOW_MS,
+// nudgeThreshold). Keep the two in step.
+const SERIES_WINDOW_MS = 30 * 60 * 1000;
+const DEFAULT_SERIES_NUDGE_THRESHOLD = 3;
+function seriesNudgeThreshold(env = process.env) {
+    const parsed = Number.parseInt(String(env.OMC_JEV_FAILURE_SERIES_NUDGE ?? ''), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SERIES_NUDGE_THRESHOLD;
+}
 /**
  * Read the last tool error recorded for this session.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 export function readLastToolError(directory, sessionId) {
     try {
@@ -396,13 +422,15 @@ export function readLastToolError(directory, sessionId) {
         if (!toolError || !toolError.timestamp) {
             return null;
         }
-        // Check staleness - errors older than 60 seconds are ignored
+        // Check staleness - plain errors older than 60 seconds are ignored, series states older than the series window
         const parsedTime = new Date(toolError.timestamp).getTime();
         if (!Number.isFinite(parsedTime)) {
             return null;
         }
         const age = Date.now() - parsedTime;
-        if (age > 60000) {
+        const seriesWindow = toolError.version === 2 && Number(toolError.retry_count) >= seriesNudgeThreshold();
+        const maxAgeMs = seriesWindow ? SERIES_WINDOW_MS : 60000;
+        if (age > maxAgeMs) {
             return null;
         }
         return toolError;
@@ -544,30 +572,45 @@ export function shouldSendIdleNotification(stateDir, sessionId, repoState) {
     }
     return true;
 }
+function repoStateCooldownFields(repoState) {
+    return repoState ? { repoSignature: repoState.signature, backlogZero: repoState.backlogZero } : {};
+}
 /**
- * Record that the session-idle notification was sent at the current timestamp.
+ * Merge the given fields into the cooldown record of the session and, when the repo state has a zero backlog, into the
+ * global record too. Stored fields the caller does not set are kept, so a write of one kind never drops the other.
  */
-export function recordIdleNotificationSent(stateDir, sessionId, repoState) {
+function writeIdleNotificationCooldownFields(stateDir, sessionId, fields, repoState) {
     const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
+    const globalPath = getGlobalIdleNotificationCooldownPath(stateDir);
     try {
-        const record = {
-            lastSentAt: new Date().toISOString(),
-        };
-        if (repoState) {
-            record.repoSignature = repoState.signature;
-            record.backlogZero = repoState.backlogZero;
-        }
-        atomicWriteJsonSync(cooldownPath, record);
-        if (repoState?.backlogZero && cooldownPath !== getGlobalIdleNotificationCooldownPath(stateDir)) {
-            atomicWriteJsonSync(getGlobalIdleNotificationCooldownPath(stateDir), record);
+        atomicWriteJsonSync(cooldownPath, { ...readIdleNotificationCooldownRecord(cooldownPath), ...fields });
+        if (repoState?.backlogZero && cooldownPath !== globalPath) {
+            atomicWriteJsonSync(globalPath, { ...readIdleNotificationCooldownRecord(globalPath), ...fields });
         }
     }
     catch {
         // ignore write errors
     }
 }
+/**
+ * Record that the session-idle notification was sent at the current timestamp.
+ */
+export function recordIdleNotificationSent(stateDir, sessionId, repoState) {
+    writeIdleNotificationCooldownFields(stateDir, sessionId, { lastSentAt: new Date().toISOString(), ...repoStateCooldownFields(repoState) }, repoState);
+}
+/**
+ * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
+ */
+export function recordRepoStateSent(stateDir, sessionId, repoState) {
+    if (!repoState)
+        return;
+    writeIdleNotificationCooldownFields(stateDir, sessionId, repoStateCooldownFields(repoState), repoState);
+}
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
 const TRANSCRIPT_TAIL_BYTES = 32 * 1024; // 32 KB
+// The thinking-only classifier reads a wider tail, so a turn with a large tool_result or long
+// thinking blocks still reaches its user record. Only a window that ends before that record counts as truncated.
+const TURN_CLASSIFY_TAIL_BYTES = 1024 * 1024; // 1 MB
 /**
  * Max bytes to scan when looking for a reviewer-authored approval marker.
  *
@@ -635,14 +678,15 @@ function splitTranscriptLines(transcriptPath, content, maxBytes) {
 function readTranscriptTailLines(transcriptPath, maxBytes = TRANSCRIPT_TAIL_BYTES) {
     return splitTranscriptLines(transcriptPath, readTranscriptTail(transcriptPath, maxBytes), maxBytes);
 }
-const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent']);
+const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_Agent']);
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
- * tool_use, a codex command, or the tool_result that answers one; everything
- * else in a multi-megabyte transcript is skipped without parsing.
+ * tool_use, a codex command, the tool_result that answers one, or the message
+ * that hands a subagent's report back; everything else in a multi-megabyte
+ * transcript is skipped without parsing.
  */
-const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt'];
+const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"'];
 function normalizeReviewerPath(subagentType) {
     if (typeof subagentType !== 'string') {
         return null;
@@ -662,9 +706,89 @@ function normalizeReviewerPath(subagentType) {
     }
     return null;
 }
+/**
+ * Codex critic run matcher. By default it matches as on dev: any `ask codex --agent-prompt critic`
+ * text in the command counts, compound commands included. Setting
+ * OMC_STOP_GATE_STRICT_CRITIC_MATCH=1 switches to the strict matcher below.
+ */
 function isCodexReviewerCommand(command) {
+    if (process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH === '1') {
+        return isStrictCodexReviewerCommand(command);
+    }
     return typeof command === 'string'
         && /\bask\s+codex\s+--agent-prompt\s+critic\b/i.test(command);
+}
+/**
+ * True only for one simple `omc ask codex ... --agent-prompt critic` command (or the
+ * bridge form `node .../cli.cjs ask codex ...`), optionally behind env assignments,
+ * a `timeout` or `npx` wrapper, redirections and a trailing comment. Echoed text and
+ * compound commands (`&&`, `;`, `|`, `&`, newline) do not count as a Codex critic run:
+ * a compound would put whatever follows the critic run into the same tool result.
+ */
+function isStrictCodexReviewerCommand(command) {
+    if (typeof command !== 'string') {
+        return false;
+    }
+    const parsed = tokenizeBash(command);
+    if (parsed.errors.length > 0) {
+        return false;
+    }
+    const words = [];
+    let redirectTarget = false;
+    for (const token of parsed.tokens) {
+        if (token.type === 'comment') {
+            continue;
+        }
+        if (token.type === 'redir') {
+            // A here-document delimiter is part of the operator token; other redirections take the next word.
+            redirectTarget = token.value !== '<<' && token.value !== '<<-';
+            continue;
+        }
+        if (token.type !== 'word') {
+            return false;
+        }
+        if (redirectTarget) {
+            redirectTarget = false;
+            continue;
+        }
+        words.push(wordValue(token, command));
+    }
+    let start = 0;
+    while (start < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[start] ?? '')) {
+        start++;
+    }
+    if (words[start] === 'timeout') {
+        start++;
+        while (words[start]?.startsWith('-')) {
+            start++;
+        }
+        start++;
+    }
+    else if (words[start] === 'npx') {
+        start++;
+        while (words[start]?.startsWith('-')) {
+            start++;
+        }
+    }
+    const argv = words.slice(start);
+    const executable = argv[0]?.split(/[\\/]/).pop()?.toLowerCase();
+    let askIndex = -1;
+    if (executable === 'omc' || executable === 'omc.cmd' || executable === 'omc.exe') {
+        askIndex = 1;
+    }
+    else if (argv[0] === 'node' && argv[1]?.endsWith('cli.cjs')) {
+        askIndex = 2;
+    }
+    if (askIndex < 0 || argv[askIndex] !== 'ask' || argv[askIndex + 1] !== 'codex') {
+        return false;
+    }
+    const args = argv.slice(askIndex + 2);
+    return args.some((word, index) => {
+        if (word === '--agent-prompt') {
+            return args[index + 1]?.toLowerCase() === 'critic';
+        }
+        return word.toLowerCase() === '--agent-prompt=critic';
+    });
 }
 function extractTranscriptText(content) {
     if (typeof content === 'string') {
@@ -686,12 +810,11 @@ function matchesVerificationReviewerPath(reviewerPath, verificationState) {
     return reviewerPath === expected;
 }
 /**
- * Reviewer-authored tool results in the scanned window, in transcript order.
- *
- * Approval and rejection both have to be attributed to the reviewer that the
- * current verification request spawned — a stale verdict left anywhere else in
- * the transcript must not decide the current story. Attribution lives here so
- * the two callers cannot drift apart.
+ * Reviewer-authored tool results and hand-backs in the scanned window, in
+ * transcript order. Each output carries the time its reviewer was spawned, so a
+ * caller can tell which request the reviewer answers. A stale verdict left
+ * anywhere else in the transcript must not decide the current story. Attribution
+ * lives here so the two callers cannot drift apart.
  */
 function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, prefilter) {
     let content;
@@ -704,7 +827,10 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
     if (prefilter && !prefilter(content)) {
         return [];
     }
+    // tool_use id -> spawn time of the reviewer it started (null when untimed).
     const reviewerToolUses = new Map();
+    // reviewer agent id -> spawn time of that reviewer.
+    const reviewerAgentIds = new Map();
     const outputs = [];
     for (const line of splitTranscriptLines(transcriptPath, content, maxBytes)) {
         if (!line.trim() || !REVIEWER_LINE_HINTS.some((hint) => line.includes(hint))) {
@@ -717,25 +843,42 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
         catch {
             continue;
         }
+        const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+        const at = Number.isFinite(parsedAt) ? parsedAt : null;
+        // A hand-back arrives as its own message, whose origin Claude Code stamps.
+        // A flag or a note there means its safety review did not pass the report.
+        // It only counts when a reviewer this transcript spawned sent it. Approval
+        // is then bound by the request-id tag; rejection by the caller's spawn time.
+        const origin = entry.attachment?.origin ?? entry.origin;
+        if (origin?.handback === true) {
+            const text = origin.handbackReportText;
+            const spawnedAt = origin.senderTaskId ? reviewerAgentIds.get(origin.senderTaskId) : undefined;
+            if (!('flagged' in origin) &&
+                !origin.handbackNote &&
+                spawnedAt !== undefined &&
+                verificationState?.request_id &&
+                typeof text === 'string') {
+                outputs.push({ text, spawnedAt });
+            }
+            continue;
+        }
         const blocks = entry.message?.content;
         if (!Array.isArray(blocks)) {
             continue;
         }
-        const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
-        const at = Number.isFinite(parsedAt) ? parsedAt : null;
         for (const block of blocks) {
             if (block?.type === 'tool_use' && block.id && block.name) {
                 if (REVIEWER_TASK_TOOL_NAMES.has(block.name)) {
                     const reviewerPath = normalizeReviewerPath(block.input?.subagent_type);
                     if (reviewerPath && matchesVerificationReviewerPath(reviewerPath, verificationState)) {
-                        reviewerToolUses.set(block.id, reviewerPath);
+                        reviewerToolUses.set(block.id, at);
                     }
                     continue;
                 }
                 if (REVIEWER_COMMAND_TOOL_NAMES.has(block.name)) {
                     const command = block.input?.command;
                     if (isCodexReviewerCommand(command) && matchesVerificationReviewerPath('codex', verificationState)) {
-                        reviewerToolUses.set(block.id, 'codex');
+                        reviewerToolUses.set(block.id, at);
                     }
                 }
                 continue;
@@ -743,12 +886,20 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
             if (block?.type !== 'tool_result' || !block.tool_use_id) {
                 continue;
             }
-            if (!reviewerToolUses.has(block.tool_use_id)) {
+            const spawnedAt = reviewerToolUses.get(block.tool_use_id);
+            if (spawnedAt === undefined) {
+                continue;
+            }
+            if (entry.toolUseResult?.agentId) {
+                reviewerAgentIds.set(entry.toolUseResult.agentId, spawnedAt);
+            }
+            // Handed back: read from its own message above, never from this result.
+            if (entry.toolUseResult?.handback) {
                 continue;
             }
             const text = extractTranscriptText(block.content);
             if (text) {
-                outputs.push({ text, at });
+                outputs.push({ text, spawnedAt });
             }
         }
     }
@@ -762,22 +913,40 @@ function checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationSta
     const outputs = collectReviewerOutputs(transcriptPath, verificationState, maxBytes, (content) => /verified_complete/i.test(content));
     return outputs.some((output) => detectArchitectApproval(output.text, verificationState));
 }
+function finiteNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
 function estimateTranscriptContextPercent(transcriptPath) {
     if (!transcriptPath || !existsSync(transcriptPath)) {
         return 0;
     }
     try {
-        const content = readTranscriptTail(transcriptPath);
-        const windowMatches = [...content.matchAll(/"context_window"\s{0,5}:\s{0,5}(\d+)/g)];
-        const inputMatches = [...content.matchAll(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g)];
-        const lastWindow = windowMatches.at(-1)?.[1];
-        const lastInput = inputMatches.at(-1)?.[1];
-        if (!lastWindow || !lastInput) {
-            return 0;
+        // Newest value wins for each field, taken separately: the window and the input count may
+        // sit on different records. Only JSON fields of a record count, so keys inside tool
+        // arguments cannot decide the stop.
+        const lines = readTranscriptTailLines(transcriptPath);
+        let contextWindow;
+        let inputTokens;
+        for (let index = lines.length - 1; index >= 0; index -= 1) {
+            const line = lines[index]?.trim();
+            if (!line)
+                continue;
+            let entry;
+            try {
+                entry = JSON.parse(line);
+            }
+            catch {
+                continue;
+            }
+            const usage = entry?.message?.usage ?? entry?.usage;
+            contextWindow ??= finiteNumber(usage?.context_window)
+                ?? finiteNumber(entry?.message?.context_window)
+                ?? finiteNumber(entry?.context_window);
+            inputTokens ??= finiteNumber(usage?.input_tokens);
+            if (contextWindow !== undefined && inputTokens !== undefined)
+                break;
         }
-        const contextWindow = parseInt(lastWindow, 10);
-        const inputTokens = parseInt(lastInput, 10);
-        if (!Number.isFinite(contextWindow) || contextWindow <= 0 || !Number.isFinite(inputTokens)) {
+        if (contextWindow === undefined || contextWindow <= 0 || inputTokens === undefined) {
             return 0;
         }
         return Math.round((inputTokens / contextWindow) * 100);
@@ -851,8 +1020,9 @@ function checkArchitectApprovalInTranscript(sessionId, verificationState, transc
 /**
  * Check for architect rejection in session transcript.
  *
- * A rejection is only accepted from the reviewer that the active verification
- * request spawned, and only from a turn at or after that request was created.
+ * A rejection is only accepted from a reviewer that the active verification
+ * request spawned, meaning one spawned at or after that request was created.
+ * Hand-backs are matched the same way; their wording never names the request.
  * `detectArchitectRejection()` matches loose wording without any correlation,
  * so reading raw transcript text would let a previous story's rejection mark
  * the story now under review as incomplete.
@@ -889,9 +1059,10 @@ function checkArchitectRejectionInTranscript(sessionId, verificationState, trans
             // wording that detectArchitectRejection() would have accepted.
             (content) => hasRejectionSignal(content));
             for (const output of outputs) {
-                // An output with no timestamp cannot be placed relative to the request,
-                // so it is not treated as this request's verdict.
-                if (sinceMs !== null && (output.at === null || output.at < sinceMs)) {
+                // Only a reviewer spawned at or after this request was created can answer
+                // it. A reviewer spawned earlier answered an older request, and a spawn
+                // without a timestamp cannot be placed, so neither decides this one.
+                if (sinceMs !== null && (output.spawnedAt === null || output.spawnedAt < sinceMs)) {
                     continue;
                 }
                 const result = detectArchitectRejection(output.text);
@@ -905,18 +1076,6 @@ function checkArchitectRejectionInTranscript(sessionId, verificationState, trans
         }
     }
     return { rejected: false, feedback: '' };
-}
-/**
- * Bounded criteria excerpt for the ralph-verdict Jev shadow point: the story
- * under review's acceptance criteria, or every PRD story's criteria for
- * completion-scope verification. The resolver bounds the string before
- * send/log.
- */
-function verificationCriteriaExcerpt(workingDir, sessionId, story) {
-    const criteria = story?.acceptanceCriteria
-        ?? readPrd(workingDir, sessionId)?.userStories.flatMap(s => s.acceptanceCriteria)
-        ?? [];
-    return criteria.join('; ');
 }
 /**
  * Check Ralph Loop state and determine if it should continue
@@ -1021,22 +1180,6 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
             if (sessionId) {
                 // Check for architect approval
                 if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
-                    // Jev ralph-verdict shadow: the detected approval is the twin;
-                    // in active mode, use Jev's verdict instead.
-                    const verdict = await applyRalphVerdictShadow({
-                        verdict: true,
-                        prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-                        claim: verificationState.completion_claim,
-                        criticMode: verificationState.critic_mode,
-                    });
-                    if (!verdict) {
-                        // Jev active-mode override: completion verdict is false, continue loop
-                        return {
-                            shouldBlock: true,
-                            message: '[jev-verdict] completion criteria not met; continuing iteration',
-                            mode: 'ralph',
-                        };
-                    }
                     if (verificationState.verification_scope === 'story' && verificationState.story_id) {
                         const consumed = consumeStoryArchitectApproval(workingDir, verificationState.story_id, verificationState.criteria_revision ?? '', sessionId, undefined, undefined, () => consumeVerificationRequest(workingDir, verificationState.request_id, sessionId));
                         if (!consumed) {
@@ -1120,22 +1263,6 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
                     ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
                     : { rejected: false, feedback: '' };
                 if (verificationState && rejection.rejected) {
-                    // Jev ralph-verdict shadow: the detected rejection is the twin;
-                    // in active mode, use Jev's verdict instead.
-                    const verdict = await applyRalphVerdictShadow({
-                        verdict: false,
-                        prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-                        claim: verificationState.completion_claim,
-                        criticMode: verificationState.critic_mode,
-                    });
-                    if (verdict) {
-                        // Jev active-mode override: completion verdict is true, exit loop
-                        return {
-                            shouldBlock: false,
-                            message: '[jev-verdict] completion criteria met; exiting iteration',
-                            mode: 'none',
-                        };
-                    }
                     if (verificationState.verification_scope === 'story' && verificationState.story_id) {
                         markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
                     }
@@ -1363,14 +1490,17 @@ function userRecordHasToolResult(content) {
  */
 function classifyLastAssistantTurn(transcriptPath) {
     let lines;
+    let truncated;
     try {
-        lines = readTranscriptTailLines(transcriptPath);
+        lines = readTranscriptTailLines(transcriptPath, TURN_CLASSIFY_TAIL_BYTES);
+        truncated = statSync(transcriptPath).size > TURN_CLASSIFY_TAIL_BYTES;
     }
     catch {
         return 'indeterminate';
     }
     let sawAssistant = false;
     let hasThinking = false;
+    let sawUserBoundary = false;
     for (let index = lines.length - 1; index >= 0; index -= 1) {
         const line = lines[index]?.trim();
         if (!line)
@@ -1411,11 +1541,16 @@ function classifyLastAssistantTurn(transcriptPath) {
                 return 'tool_use';
             }
             // A real user message marks the start of the most recent assistant turn.
+            sawUserBoundary = true;
             break;
         }
         // Other record types (system/summary/…) are turn-neutral; keep scanning.
     }
     if (!sawAssistant)
+        return 'indeterminate';
+    // A truncated window that never reached a user record may have cut off the rest of
+    // this turn (for example a large tool_result), so it cannot be confirmed thinking-only.
+    if (truncated && !sawUserBoundary)
         return 'indeterminate';
     return hasThinking ? 'thinking_only' : 'indeterminate';
 }
@@ -1483,21 +1618,23 @@ async function checkTeamPipeline(sessionId, directory, cancelInProgress) {
     }
     if (!teamState.active) {
         writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-        return {
+        const inactive = {
             shouldBlock: false,
             message: '',
             mode: 'team'
         };
+        inactiveModeResults.add(inactive);
+        return inactive;
     }
     // Session isolation: readTeamPipelineState already checks session_id match
     // and returns null on mismatch (team-pipeline/state.ts:81)
     // Cancel-in-progress bypass
     if (cancelInProgress) {
-        return {
+        return markInactive({
             shouldBlock: false,
             message: '',
             mode: 'team'
-        };
+        });
     }
     // Read phase from canonical team-pipeline/current_phase shape first,
     // then fall back to bridge.ts / legacy stage fields for compatibility.
@@ -1509,44 +1646,44 @@ async function checkTeamPipeline(sessionId, directory, cancelInProgress) {
     if (typeof rawPhase !== 'string') {
         // Fail-open but still claim mode='team' so bridge.ts defers to this result
         // instead of running its own team enforcement (which could falsely block).
-        return { shouldBlock: false, message: '', mode: 'team' };
+        return markInactive({ shouldBlock: false, message: '', mode: 'team' });
     }
     const phase = rawPhase.trim().toLowerCase();
     // Terminal phases — allow stop
     if (phase === 'complete' || phase === 'completed' || phase === 'failed' || phase === 'cancelled' || phase === 'canceled' || phase === 'cancel') {
         writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-        return {
+        return markInactive({
             shouldBlock: false,
             message: '',
             mode: 'team'
-        };
+        });
     }
     // Fail-open: only known active phases should block.
     // Missing, malformed, or unknown phases do not block (safety principle).
     const KNOWN_ACTIVE_PHASES = new Set(['team-plan', 'team-prd', 'team-exec', 'team-verify', 'team-fix']);
     if (!KNOWN_ACTIVE_PHASES.has(phase)) {
         // Still claim mode='team' so bridge.ts defers
-        return { shouldBlock: false, message: '', mode: 'team' };
+        return markInactive({ shouldBlock: false, message: '', mode: 'team' });
     }
     // Status-level terminal check (bridge.ts format uses `status` field)
     const rawStatus = teamState.status;
     const status = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : null;
     if (status === 'cancelled' || status === 'canceled' || status === 'cancel' || status === 'failed' || status === 'complete' || status === 'completed') {
         writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-        return {
+        return markInactive({
             shouldBlock: false,
             message: '',
             mode: 'team'
-        };
+        });
     }
     // Cancel requested on team state — allow stop
     if (teamState.cancel?.requested) {
         writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-        return {
+        return markInactive({
             shouldBlock: false,
             message: '',
             mode: 'team'
-        };
+        });
     }
     // Circuit breaker
     const breakerCount = readStopBreaker(workingDir, 'team-pipeline', sessionId, TEAM_PIPELINE_STOP_BLOCKER_TTL_MS) + 1;
@@ -1604,50 +1741,105 @@ function getAutoresearchDeadlineMs(state) {
     }
     return null;
 }
+// The autoresearch state a Stop acts on. Autoresearch predates session-scoped state files: strict sessioned reads come
+// first, then a narrow legacy bridge for matching or unbound state. sourceSessionId is unset when the legacy file was read.
+function readAutoresearchStopState(workingDir, sessionId) {
+    const state = readModeState('autoresearch', workingDir, sessionId);
+    if (state || !sessionId) {
+        return { state, sourceSessionId: sessionId };
+    }
+    const legacyEnvelope = readModeStateWithMeta('autoresearch', workingDir);
+    const legacyState = legacyEnvelope && canClearStateForSession(legacyEnvelope, sessionId)
+        ? (() => {
+            const { _meta: _, ...payload } = legacyEnvelope;
+            return payload;
+        })()
+        : null;
+    if (legacyState && (!legacyState.session_id || legacyState.session_id === sessionId)) {
+        return { state: legacyState };
+    }
+    return { state: null, sourceSessionId: sessionId };
+}
+// The file the state was loaded from: the session file for a session's own state, else the legacy file.
+function autoresearchStatePath(workingDir, sourceSessionId) {
+    const paths = resolveSessionStatePaths('autoresearch', sourceSessionId, workingDir);
+    return sourceSessionId ? paths.sessionScoped : paths.legacy;
+}
+// A mission is stale only when it carries timestamps and they are old.
+function isStaleAutoresearch(state) {
+    const record = state;
+    const hasTimestampFields = ['updated_at', 'started_at'].some((key) => typeof record[key] === 'string' && String(record[key]).length > 0);
+    return hasTimestampFields && isStaleState(state);
+}
+// complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1. Unset, they keep
+// blocking the stop as on dev, where only completed, cancelled, failed and stopped are terminal.
+function isTerminalAutoresearchPhase(currentPhase) {
+    const phase = typeof currentPhase === 'string' ? currentPhase.trim().toLowerCase() : '';
+    const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
+    return phase === 'completed'
+        || phase === 'cancelled'
+        || phase === 'failed'
+        || phase === 'stopped'
+        || (inactiveFallthrough && (phase === 'complete' || phase === 'canceled'));
+}
+// Stamps last_checked_at on the file a live mission was loaded from, so isStaleState() keeps it while the loop runs.
+// The predicate re-reads the file under its lock. Best-effort: a failed or skipped write never changes the Stop answer.
+function touchAutoresearchHeartbeat(path, loaded) {
+    try {
+        const owner = getStateSessionOwner(loaded);
+        writeStateFileLockedIf(path, (current) => current.active === true
+            && current.mission_slug === loaded.mission_slug
+            && getStateSessionOwner(current) === owner
+            && !isTerminalAutoresearchPhase(current.current_phase), (current) => ({ ...current, last_checked_at: new Date().toISOString() }));
+    }
+    catch {
+        // Best-effort: the Stop answer does not depend on the heartbeat.
+    }
+}
+// Keeps a live mission's heartbeat fresh while a Stop releases for pending owned async work. Another session's state, a
+// stale, expired, terminal or cancelled mission is left alone.
+function refreshAutoresearchHeartbeat(workingDir, sessionId, cancelInProgress) {
+    try {
+        const { state, sourceSessionId } = readAutoresearchStopState(workingDir, sessionId);
+        if (!state || !state.active || cancelInProgress)
+            return;
+        if (sessionId && state.session_id && state.session_id !== sessionId)
+            return;
+        if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state.current_phase))
+            return;
+        const deadlineMs = getAutoresearchDeadlineMs(state);
+        if (deadlineMs != null && Date.now() >= deadlineMs)
+            return;
+        touchAutoresearchHeartbeat(autoresearchStatePath(workingDir, sourceSessionId), state);
+    }
+    catch {
+        // Best-effort: the release does not depend on the heartbeat.
+    }
+}
 async function checkAutoresearch(sessionId, directory, cancelInProgress) {
     const workingDir = resolveToWorktreeRoot(directory);
-    let stateSourceSessionId = sessionId;
-    let state = readModeState('autoresearch', workingDir, sessionId);
-    // Autoresearch predates session-scoped state files. Preserve strict sessioned reads
-    // first, then allow a narrow legacy/shared bridge only for matching or unbound state.
-    if (!state && sessionId) {
-        const legacyEnvelope = readModeStateWithMeta('autoresearch', workingDir);
-        const legacyState = legacyEnvelope && canClearStateForSession(legacyEnvelope, sessionId)
-            ? (() => {
-                const { _meta: _, ...payload } = legacyEnvelope;
-                return payload;
-            })()
-            : null;
-        if (legacyState && (!legacyState.session_id || legacyState.session_id === sessionId)) {
-            state = legacyState;
-            stateSourceSessionId = undefined;
-        }
-    }
-    const stateRecord = state;
-    const hasTimestampFields = Boolean(stateRecord
-        && ['updated_at', 'started_at'].some((key) => typeof stateRecord[key] === 'string' && String(stateRecord[key]).length > 0));
-    if (!state || !state.active || (hasTimestampFields && isStaleState(state))) {
+    const { state, sourceSessionId: stateSourceSessionId } = readAutoresearchStopState(workingDir, sessionId);
+    if (!state || !state.active || isStaleAutoresearch(state)) {
         return null;
     }
     if (sessionId && state.session_id && state.session_id !== sessionId) {
         return null;
     }
     if (cancelInProgress) {
-        return {
+        return markInactive({
             shouldBlock: false,
             message: '',
             mode: 'autoresearch',
-        };
+        });
     }
-    const phase = typeof state.current_phase === 'string'
-        ? state.current_phase.trim().toLowerCase()
-        : '';
-    if (phase === 'completed' || phase === 'failed' || phase === 'stopped' || phase === 'cancelled') {
-        return {
+    if (isTerminalAutoresearchPhase(state.current_phase)) {
+        const terminal = {
             shouldBlock: false,
             message: '',
             mode: 'autoresearch',
         };
+        inactiveModeResults.add(terminal);
+        return terminal;
     }
     const deadlineMs = getAutoresearchDeadlineMs(state);
     if (deadlineMs != null && Date.now() >= deadlineMs) {
@@ -1658,14 +1850,14 @@ async function checkAutoresearch(sessionId, directory, cancelInProgress) {
             completed_at: new Date().toISOString(),
             stop_reason: 'max-runtime ceiling reached',
         }, workingDir, stateSourceSessionId);
-        return {
+        return markInactive({
             shouldBlock: false,
             message: '[AUTORESEARCH COMPLETE] Max-runtime ceiling reached. Stop hook released the stateful autoresearch run.',
             mode: 'autoresearch',
             metadata: {
                 iteration: typeof state.iteration === 'number' ? state.iteration : undefined,
             },
-        };
+        });
     }
     const remaining = deadlineMs == null
         ? 'unknown'
@@ -1673,6 +1865,7 @@ async function checkAutoresearch(sessionId, directory, cancelInProgress) {
     const missionSlug = typeof state.mission_slug === 'string' && state.mission_slug
         ? state.mission_slug
         : 'unknown-mission';
+    touchAutoresearchHeartbeat(autoresearchStatePath(workingDir, stateSourceSessionId), state);
     return {
         shouldBlock: true,
         message: `<autoresearch-continuation>
@@ -1739,7 +1932,9 @@ async function checkRalplan(sessionId, directory, cancelInProgress) {
     const currentPhase = getNormalizedRalplanPhase(state);
     if (currentPhase && RALPLAN_TERMINAL_PHASES.has(currentPhase)) {
         writeStopBreaker(workingDir, 'ralplan', 0, sessionId);
-        return { shouldBlock: false, message: '', mode: 'ralplan' };
+        const terminal = { shouldBlock: false, message: '', mode: 'ralplan' };
+        inactiveModeResults.add(terminal);
+        return terminal;
     }
     // Cancel-in-progress bypass
     if (cancelInProgress) {
@@ -1945,6 +2140,7 @@ async function resolvePersistentModeBlock(sessionId, directory, stopContext // N
     // Code will notify on background completion or resume via ScheduleWakeup.
     // Do not convert that waiting window into a Ralph/persistent-mode stall loop.
     if (hasPendingOwnedAsyncWork(workingDir, sessionId)) {
+        refreshAutoresearchHeartbeat(workingDir, sessionId, cancelInProgress);
         return {
             shouldBlock: false,
             message: '',
@@ -2045,31 +2241,43 @@ async function resolvePersistentModeBlock(sessionId, directory, stopContext // N
         if (autopilotResult)
             return autopilotResult;
     }
+    // OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: an inactive or terminal mode below is only a fallback,
+    // and the lower-priority modes still get to block. Unset, such a result ends the check as on dev.
+    const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
+    let inactiveFallback = null;
     // Priority 1.6: Autoresearch (stateful single-mission runtime)
     const autoresearchResult = await checkAutoresearch(sessionId, workingDir, cancelInProgress);
     if (autoresearchResult) {
-        return autoresearchResult;
+        if (!inactiveFallthrough || !inactiveModeResults.has(autoresearchResult))
+            return autoresearchResult;
+        inactiveFallback ??= autoresearchResult;
     }
     // Priority 1.7: Ralplan (standalone consensus planning)
     // Ralplan consensus loops (Planner/Architect/Critic) need hard-blocking.
     // When ralplan runs under ralph, checkRalphLoop() handles it (Priority 1).
     // Return ANY non-null result (including circuit breaker shouldBlock=false with message).
+    // With OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1 an inactive or terminal one is kept as the fallback.
     // Suppressed when the ralplan slot is tombstoned so noisy re-handoff stops
     // on completion until the tombstone TTL expires or a fresh slot reopens.
     if (!tombstonedWorkflowModes.has('ralplan')) {
         const ralplanResult = await checkRalplan(sessionId, workingDir, cancelInProgress);
         if (ralplanResult) {
-            return ralplanResult;
+            if (!inactiveFallthrough || !inactiveModeResults.has(ralplanResult))
+                return ralplanResult;
+            inactiveFallback ??= ralplanResult;
         }
     }
     // Priority 1.8: Team Pipeline (standalone team mode)
     // When team runs without ralph, this provides stop-hook blocking.
     // When team runs with ralph, checkRalphLoop() handles it (Priority 1).
     // Return ANY non-null result (including circuit breaker shouldBlock=false with message).
+    // With OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1 an inactive or terminal one is kept as the fallback.
     if (!tombstonedWorkflowModes.has('team')) {
         const teamResult = await checkTeamPipeline(sessionId, workingDir, cancelInProgress);
         if (teamResult) {
-            return teamResult;
+            if (!inactiveFallthrough || !inactiveModeResults.has(teamResult))
+                return teamResult;
+            inactiveFallback ??= teamResult;
         }
     }
     // Priority 2: Skill Active State (issue #1033)
@@ -2092,8 +2300,16 @@ async function resolvePersistentModeBlock(sessionId, directory, stopContext // N
     catch {
         // If skill-state module is unavailable, skip gracefully
     }
-    // No blocking needed
-    return {
+    // Priority 3: Research gate (OMC_RESEARCH_GATE=1), last after every mode. Mirrors the research gate block of
+    // scripts/persistent-mode.mjs; a re-entry of a continuation (stop_hook_active) is not blocked again.
+    if (process.env.OMC_RESEARCH_GATE === '1' && stopContext?.stop_hook_active !== true) {
+        const gate = await checkResearchGate(workingDir, sessionId, process.env);
+        if (gate?.decision === 'block') {
+            return { shouldBlock: true, message: gate.reason, mode: 'research-gate' };
+        }
+    }
+    // No blocking needed. An inactive or terminal mode result is reported here when nothing else blocked.
+    return inactiveFallback ?? {
         shouldBlock: false,
         message: '',
         mode: 'none'

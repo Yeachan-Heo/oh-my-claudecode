@@ -13,6 +13,7 @@
  * the host's full environment.
  */
 import type { ExecutableKind, NodeExecutionContext, NodeExecutionOutput, NodeExecutor } from "../types.js";
+import { type ResolvedGraphTarget } from "../targets.js";
 /** Per-stream captured output cap; the TAIL is kept. */
 export declare const STREAM_TAIL_CHARS = 2000;
 /**
@@ -32,6 +33,13 @@ export interface CommandExecutionOutput extends NodeExecutionOutput {
     readonly external_idempotency_key?: string;
 }
 export declare class CommandNodeExecutor implements NodeExecutor {
+    private readonly cwd;
+    private readonly target?;
     readonly kinds: readonly ExecutableKind[];
+    /**
+     * `cwd` is the working directory of local commands: the process working directory unless given.
+     * Without a target, command nodes run on this host through the local shell.
+     */
+    constructor(cwd?: string, target?: ResolvedGraphTarget | undefined);
     execute(context: NodeExecutionContext): Promise<NodeExecutionOutput>;
 }

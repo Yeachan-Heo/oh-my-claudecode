@@ -13,8 +13,11 @@ import { join, resolve } from "path";
 import { mkdir, readFile, rm } from "fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { buildWorkerArgv, clearResolvedPathCache, getWorkerEnv as getModelWorkerEnv, resolveDefaultWorkerModel, assertHeadlessSupported, resolveValidatedBinaryPath, validateWorkerLaunchDescriptor, } from "./model-contract.js";
+import { buildValidatedWorkerLaunchDescriptor, buildWorkerArgv, clearResolvedPathCache, getWorkerEnv as getModelWorkerEnv, readGuardDecision, withPrFlowEnv, resolveDefaultWorkerModel, assertHeadlessSupported, removeWorkerContainer, resolveValidatedBinaryPath, validateWorkerLaunchDescriptor, hostLaunchBinary, assertSandboxAllowsWorktreeFlow, } from "./model-contract.js";
+import { assertWorkerBinaryAttested, attestWorkerBinary, isWorkerBinaryAttestEnabled, } from "./binary-attestation.js";
+import { containerForwardedEnv, isContainerLaunch, resolveExecutionBackend, } from "./container-launch.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
+import { cliHomeEnv } from "./stage-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { routeTaskToRole } from "./role-router.js";
 import { teamReadConfig, teamWriteWorkerIdentity, teamReadWorkerStatus, teamAppendEvent, writeAtomic, } from "./team-ops.js";
@@ -24,24 +27,21 @@ import { adoptWorkerPaneOwnership, capturePaneProcessTree, terminatePaneProcessT
 import { capturePaneProcessTreeOfWorkerPane, readFencedPaneTree, serializePaneTree, uniquePaneTrees, } from "./pane-tree-read.js";
 import { herdrWorkspaceIdFromSessionTarget } from "./herdr-session.js";
 import { parseReadyTimeoutMs } from "./ready-timeout.js";
-import { TeamPaths, absPath, canonicalTeamCwd, canonicalTeamStatePath, teamStateRoot as resolveTeamStateRoot, } from "./state-paths.js";
+import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd, teamOmcRoot, teamStateRoot as resolveTeamStateRoot, } from "./state-paths.js";
+import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
+import { prFlowPublishBase, shouldInjectContract, } from "./cli-worker-contract.js";
 import { ensureWorkerWorktree, installWorktreeRootAgents, prepareWorkerWorktreeForRemoval, removeWorkerWorktree, restoreWorktreeRootAgents, } from "./git-worktree.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
+import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
 import { currentProcessStartIdentity, isProcessIdentityDead, } from "./team-owner-epoch.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { addToWorkerLaunchFencedCapture, discardWorkerLaunchFencedCapture, loadWorkerLaunchAttempt, retireAndCleanupCurrentWorkerLaunchAttempt, } from "./worker-launch-ack.js";
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, TeamInstanceError, withTeamInstanceLifecycleLock, } from "./team-instance.js";
+import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
+import { customProviderFingerprint } from "./custom-providers.js";
+import { registerTeamCustomProviders } from "../config/loader.js";
 // ── Environment gate ──────────────────────────────────────────────────────────
 const OMC_TEAM_SCALING_ENABLED_ENV = "OMC_TEAM_SCALING_ENABLED";
-const CLI_AGENT_TYPES = new Set([
-    "claude",
-    "codex",
-    "gemini",
-    "grok",
-    "cursor",
-    "antigravity",
-]);
 /** The read of the pane process tree for a cleanup that signals it (see capturePaneProcessTreeOfWorkerPane for what it requires of the pane). */
 const paneTreeReadOps = {
     verifyTeamTargetOwnership: (target) => verifyTeamTargetOwnership(target),
@@ -67,10 +67,10 @@ function assertScalingEnabled(env = process.env) {
     }
 }
 function asCliAgentType(agentType) {
-    if (CLI_AGENT_TYPES.has(agentType)) {
+    if (isKnownProvider(agentType)) {
         return agentType;
     }
-    throw new Error(`Unknown agent type: ${agentType}. Supported: ${Array.from(CLI_AGENT_TYPES).join(", ")}`);
+    throw new Error(`Unknown agent type: ${agentType}. Supported: ${listKnownProviders().join(", ")}`);
 }
 function configuredTmuxTarget(tmuxSession) {
     const expectedTarget = typeof tmuxSession === "string" ? tmuxSession.trim() : "";
@@ -109,6 +109,19 @@ async function validateSplitTargetPaneInConfiguredSession(splitTarget, tmuxSessi
     }
     return null;
 }
+/**
+ * The explicit role every owned task of the worker names (task.role), normalized as the start path reads it; undefined unless they all name the same role. A role that the task
+ * text routed is never returned, so a scale-up worker gets no OMC_TEAM_ROLE from it.
+ */
+export function explicitWorkerRole(tasks) {
+    if (tasks.length === 0)
+        return undefined;
+    const normalized = new Set(tasks.map((t) => (t.role ? normalizeDelegationRole(t.role) : undefined)));
+    if (normalized.size !== 1)
+        return undefined;
+    const [only] = normalized;
+    return only !== undefined && CANONICAL_TEAM_ROLES.includes(only) ? only : undefined;
+}
 function scaleUpAttempt(config) {
     return config.active_scale_up;
 }
@@ -130,7 +143,7 @@ async function assertScalingInstanceUnderLock(config, teamName, cwd, expectedIns
     }
     if (config.name !== teamName ||
         (config.leader_cwd !== undefined &&
-            canonicalTeamCwd(config.leader_cwd) !== canonicalTeamCwd(cwd))) {
+            teamIdentityCwd(config.leader_cwd) !== teamIdentityCwd(cwd))) {
         throw new Error("team_instance_mismatch");
     }
     if (expectedInstanceId !== undefined &&
@@ -227,12 +240,20 @@ export function scaleUpFenceBlocks(config) {
  */
 export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env = process.env) {
     assertScalingEnabled(env);
+    registerTeamCustomProviders(cwd);
     const cliAgentType = asCliAgentType(agentType);
     if (!Number.isInteger(count) || count < 1) {
         return {
             ok: false,
             error: `count must be a positive integer (got ${count})`,
         };
+    }
+    // An invalid permission switch fails here, before any worker is reserved or launched.
+    try {
+        parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
+    }
+    catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
     const sanitized = sanitizeName(teamName);
     const leaderCwd = resolve(cwd);
@@ -243,6 +264,8 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
         }
         let config = revisioned.config;
         let configRevision = revisioned.stateRevision;
+        // New workers start in the directory the team was started from (leader_cwd), not in the caller's cwd.
+        const workCwd = revisioned.config.leader_cwd ?? leaderCwd;
         if (!config.instance_id)
             return { ok: false, error: "team_instance_authority_missing" };
         let originalInstanceId = config.instance_id;
@@ -510,6 +533,8 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                 }
             }
         };
+        // Containers started by this scale-up, removed by name on rollback: the pane kill stops only the runtime client.
+        const createdContainers = [];
         const rollbackScaleUp = async (error, paneId, orphanFailure) => {
             const cleanupFailures = orphanFailure ? [orphanFailure] : [];
             let authorityFailure;
@@ -647,13 +672,23 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                         }
                         if (cleaned)
                             cleanedWorktrees.add(worker.name);
-                        if (!cleaned || existsSync(worker.worktree_path))
+                        if (!cleaned ||
+                            (worker.worktree_created === true &&
+                                existsSync(worker.worktree_path)))
                             cleanupFailures.push(`${worker.name}:worktree:${worker.worktree_path}`);
                     }
                 }
                 await cleanupIdentity(worker.name);
                 if (idx >= 0 && !preserveIdentity.has(worker.name))
                     config.workers.splice(idx, 1);
+            }
+            for (const container of createdContainers) {
+                try {
+                    removeWorkerContainer(container.descriptor, sanitized, container.workerName, workCwd);
+                }
+                catch {
+                    cleanupFailures.push(`${container.workerName}:container:remove_failed`);
+                }
             }
             for (const pending of pendingWorktrees) {
                 if (preserveIdentity.has(pending.workerName)) {
@@ -670,7 +705,7 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                             /* retry */
                         }
                     }
-                    if (!cleaned || existsSync(pending.path))
+                    if (!cleaned || (pending.created && existsSync(pending.path)))
                         cleanupFailures.push(`${pending.workerName}:pending-worktree:${pending.path}`);
                 }
                 await cleanupIdentity(pending.workerName);
@@ -827,7 +862,8 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                 // Only override caller's agentType when the worker's inferred role came
                 // from an explicit `task.role` (user opt-in). Pre-patch semantics: callers
                 // passing `--agent-type codex` stay on codex regardless of task text.
-                const hasExplicitOwnedRole = ownedRoles.length === 1;
+                const permissionRole = explicitWorkerRole(workerTasks);
+                const hasExplicitOwnedRole = permissionRole !== undefined;
                 const resolvedRoute = canonical === null
                     ? undefined
                     : config.resolved_routing?.[canonical];
@@ -842,14 +878,18 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                     ? resolvedRoute
                     : undefined;
                 let workerReasoningEffort;
+                let workerCliHome;
                 if (routedPair) {
                     const { primary } = routedPair;
                     const primaryProvider = primary.provider;
-                    if (CLI_AGENT_TYPES.has(primaryProvider)) {
-                        workerAgentType = primaryProvider;
-                        workerModel = primary.model;
-                        workerReasoningEffort = primary.reasoningEffort;
+                    if (!isKnownProvider(primaryProvider)) {
+                        // A stored route names the provider the team runs on; starting another CLI would silently change it.
+                        return await rollbackScaleUp(`Routed provider ${primaryProvider} for ${workerName} is not a registered team provider`);
                     }
+                    workerAgentType = primaryProvider;
+                    workerModel = primary.model;
+                    workerReasoningEffort = primary.reasoningEffort;
+                    workerCliHome = primary.cliHome;
                     if (!workerModel) {
                         const modelEnv = workerAgentType === "claude" ||
                             config.external_models_defaults === undefined
@@ -867,10 +907,20 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                     workerModel = resolveDefaultWorkerModel(workerAgentType, modelEnv, config.external_models_defaults);
                 }
                 let launchBinary;
+                let launchAttestation;
                 try {
                     assertHeadlessSupported(workerAgentType);
                     clearResolvedPathCache();
                     launchBinary = resolveValidatedBinaryPath(workerAgentType);
+                    launchAttestation = attestWorkerBinary(workerAgentType, hostLaunchBinary(launchBinary, env));
+                    // Refused before any worktree or argv is built: a sandboxed Codex worker cannot commit or push for the flow.
+                    assertSandboxAllowsWorktreeFlow({
+                        agentType: workerAgentType,
+                        sandboxMode: env.OMC_SANDBOX_MODE,
+                        hasWorktree: worktreeMode !== "disabled",
+                        prFlow: config.pr_flow_base_branch !== undefined,
+                        stackBase: config.stack_base === true,
+                    });
                 }
                 catch (error) {
                     return await rollbackScaleUp(`Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`);
@@ -880,13 +930,16 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                 await mkdir(workerDirPath, { recursive: true });
                 let worktree = null;
                 if (worktreeMode !== "disabled") {
+                    const worktreePath = join(teamOmcRoot(leaderCwd), "team", sanitized, "worktrees", workerName);
+                    // A path that already exists was not made by this scale-up: when
+                    // ensureWorkerWorktree refuses it, rollback must not remove it.
                     const pending = {
                         workerName,
-                        created: true,
-                        path: join(getOmcRoot(leaderCwd), "team", sanitized, "worktrees", workerName),
+                        created: !existsSync(worktreePath),
+                        path: worktreePath,
                     };
                     pendingWorktrees.push(pending);
-                    worktree = ensureWorkerWorktree(sanitized, workerName, leaderCwd, {
+                    worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
                         mode: worktreeMode,
                         requireCleanLeader: true,
                     });
@@ -895,36 +948,83 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                         pending.path = worktree.path;
                     }
                 }
-                const workerCwd = worktree?.path ?? leaderCwd;
-                let launchArgs;
-                try {
-                    const [, ...args] = buildWorkerArgv(workerAgentType, {
-                        teamName: sanitized,
-                        workerName,
-                        cwd: workerCwd,
-                        resolvedBinaryPath: launchBinary,
-                        ...(workerModel ? { model: workerModel } : {}),
-                        ...(workerReasoningEffort
-                            ? { reasoningEffort: workerReasoningEffort }
-                            : {}),
-                    });
-                    launchArgs = args;
-                }
-                catch (error) {
-                    return await rollbackScaleUp(`Failed strict provider argv construction for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`);
-                }
+                const workerCwd = worktree?.path ?? workCwd;
                 let launchDescriptor;
+                if (resolveExecutionBackend(env) === "host") {
+                    let launchArgs;
+                    try {
+                        const [, ...args] = buildWorkerArgv(workerAgentType, {
+                            teamName: sanitized,
+                            workerName,
+                            cwd: workerCwd,
+                            leaderCwd: workCwd,
+                            resolvedBinaryPath: launchBinary,
+                            // Only a role that all owned tasks name explicitly selects the permission profile.
+                            ...(permissionRole ? { role: permissionRole } : {}),
+                            ...(workerCliHome ? { cliHome: workerCliHome } : {}),
+                            stateRoot: teamStateRoot,
+                            ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
+                            ...(workerModel ? { model: workerModel } : {}),
+                            ...(workerReasoningEffort
+                                ? { reasoningEffort: workerReasoningEffort }
+                                : {}),
+                        });
+                        launchArgs = args;
+                    }
+                    catch (error) {
+                        return await rollbackScaleUp(`Failed strict provider argv construction for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`);
+                    }
+                    try {
+                        launchDescriptor = validateWorkerLaunchDescriptor({
+                            schema_version: 1,
+                            provider: workerAgentType,
+                            model: workerModel ?? null,
+                            binary: launchBinary,
+                            args: [...launchArgs],
+                            ...(isBuiltinAgentType(workerAgentType)
+                                ? {}
+                                : { provider_config_sha256: customProviderFingerprint(workerAgentType) }),
+                            ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
+                        });
+                    }
+                    catch (error) {
+                        return await rollbackScaleUp(`Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`);
+                    }
+                }
+                else {
+                    // A container backend builds the descriptor with the shared builder (run argv, runtime binary).
+                    try {
+                        const builtDescriptor = buildValidatedWorkerLaunchDescriptor(workerAgentType, {
+                            teamName: sanitized,
+                            workerName,
+                            cwd: workerCwd,
+                            leaderCwd: workCwd,
+                            resolvedBinaryPath: launchBinary,
+                            ...(permissionRole ? { role: permissionRole } : {}),
+                            ...(workerCliHome ? { cliHome: workerCliHome } : {}),
+                            stateRoot: teamStateRoot,
+                            ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
+                            ...(workerModel ? { model: workerModel } : {}),
+                            ...(workerReasoningEffort
+                                ? { reasoningEffort: workerReasoningEffort }
+                                : {}),
+                        }, [], env);
+                        launchDescriptor = launchAttestation
+                            ? { ...builtDescriptor, binary_attestation: launchAttestation }
+                            : builtDescriptor;
+                    }
+                    catch (error) {
+                        return await rollbackScaleUp(`Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`);
+                    }
+                }
+                createdContainers.push({ workerName, descriptor: launchDescriptor });
+                // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
+                // termination a failed scale-up would have to track without a launch receipt.
                 try {
-                    launchDescriptor = validateWorkerLaunchDescriptor({
-                        schema_version: 1,
-                        provider: workerAgentType,
-                        model: workerModel ?? null,
-                        binary: launchBinary,
-                        args: [...launchArgs],
-                    });
+                    assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
                 }
                 catch (error) {
-                    return await rollbackScaleUp(`Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`);
+                    return await rollbackScaleUp(`Failed worker binary re-attestation for ${workerName}: ${error instanceof Error ? error.message : String(error)}`);
                 }
                 const workerTaskRoles = tasks
                     .filter((t) => t.owner === workerName)
@@ -934,6 +1034,7 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                 const workerRole = workerTaskRoles.length > 0 && uniqueTaskRoles.size === 1
                     ? workerTaskRoles[0]
                     : agentType;
+                const readGuard = readGuardDecision(workerAgentType, permissionRole, env);
                 const reservedWorker = {
                     name: workerName,
                     index: workerIndex,
@@ -941,12 +1042,14 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                     assigned_tasks: [],
                     worker_cli: launchDescriptor.provider,
                     launch_descriptor: launchDescriptor,
+                    ...(workerCliHome ? { cli_home: workerCliHome } : {}),
+                    ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
                     operational_state: "starting",
                     working_dir: workerCwd,
                     team_state_root: teamStateRoot,
                     ...(worktree
                         ? {
-                            worktree_repo_root: leaderCwd,
+                            worktree_repo_root: workCwd,
                             worktree_path: worktree.path,
                             worktree_branch: worktree.branch,
                             worktree_detached: worktree.detached,
@@ -969,38 +1072,65 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                 reservedLaunchDescriptors.set(workerName, launchDescriptor);
                 // Rebuild env using the final agentType (fallback may have swapped it).
                 const extraEnv = {
-                    ...getModelWorkerEnv(sanitized, workerName, workerAgentType, env, canonical && hasExplicitOwnedRole ? canonical : undefined),
+                    ...getModelWorkerEnv(sanitized, workerName, workerAgentType, withPrFlowEnv(env, config.pr_flow_base_branch), permissionRole, readGuard),
+                    ...cliHomeEnv(workerCliHome),
                     OMC_TEAM_STATE_ROOT: teamStateRoot,
-                    OMC_TEAM_LEADER_CWD: leaderCwd,
+                    OMC_TEAM_LEADER_CWD: workCwd,
                     ...(worktree
                         ? {
                             OMC_TEAM_WORKTREE_PATH: worktree.path,
                             OMC_TEAM_WORKER_CWD: workerCwd,
                         }
                         : {}),
+                    ...containerForwardedEnv(env),
                 };
-                if (worktree) {
-                    try {
-                        const workerOverlayParams = {
-                            teamName: sanitized,
-                            workerName,
-                            agentType: workerAgentType,
-                            tasks: tasks.map((t, idx) => ({
-                                id: String(idx + 1),
-                                subject: t.subject,
-                                description: t.description,
-                            })),
-                            cwd: leaderCwd,
-                            instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
-                        };
-                        const overlayPath = await writeWorkerOverlay(workerOverlayParams);
+                let guardEnv;
+                try {
+                    guardEnv = externalWorkerPushGuardEnv({
+                        agentType: workerAgentType,
+                        cwd: leaderCwd,
+                        teamName: sanitized,
+                        workerName,
+                        worktree: workerCwd,
+                        prFlow: extraEnv.OMC_TEAM_PR_FLOW === "1",
+                        inherited: extraEnv,
+                    });
+                }
+                catch (error) {
+                    return await rollbackScaleUp(error instanceof Error ? error.message : String(error));
+                }
+                Object.assign(extraEnv, guardEnv);
+                try {
+                    const workerOverlayParams = {
+                        teamName: sanitized,
+                        workerName,
+                        agentType: workerAgentType,
+                        tasks: tasks.map((t, idx) => ({
+                            id: String(idx + 1),
+                            subject: t.subject,
+                            description: t.description,
+                        })),
+                        cwd: workCwd,
+                        instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
+                        // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
+                        ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
+                            ? { prFlowBaseBranch: config.pr_flow_base_branch }
+                            : {}),
+                        ...(canonical && shouldInjectContract(canonical, workerAgentType)
+                            ? { reviewerRole: true }
+                            : {}),
+                        readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
+                    };
+                    // The overlay and the read role's protocol files are written with or without a worktree, as at team start.
+                    const overlayPath = await writeWorkerOverlay(workerOverlayParams);
+                    if (worktree) {
                         const overlayContent = await readFile(overlayPath, "utf-8");
-                        installWorktreeRootAgents(sanitized, workerName, leaderCwd, worktree.path, overlayContent);
+                        installWorktreeRootAgents(sanitized, workerName, workCwd, worktree.path, overlayContent);
                     }
-                    catch (error) {
-                        const reason = error instanceof Error ? error.message : String(error);
-                        return await rollbackScaleUp(`Failed to install worker overlay for ${workerName}: ${reason}`);
-                    }
+                }
+                catch (error) {
+                    const reason = error instanceof Error ? error.message : String(error);
+                    return await rollbackScaleUp(`Failed to install worker overlay for ${workerName}: ${reason}`);
                 }
                 // Allocate an empty pane through the guarded provider API so the exact
                 // server incarnation remains bound from split through launch.
@@ -1054,6 +1184,10 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                         launchBootstrapPath: resolveRuntimeCliPath(),
                         launchStateCwd: leaderCwd,
                         launchContext: { kind: "initial" },
+                        ...(launchDescriptor.binary_attestation &&
+                            isWorkerBinaryAttestEnabled()
+                            ? { binaryAttestation: launchDescriptor.binary_attestation }
+                            : {}),
                         ...(ownershipResult.ownership.tmuxServerIdentity
                             ? {
                                 tmuxServerIdentity: ownershipResult.ownership.tmuxServerIdentity,
@@ -1077,6 +1211,8 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                     assigned_tasks: [],
                     worker_cli: launchDescriptor.provider,
                     launch_descriptor: launchDescriptor,
+                    ...(workerCliHome ? { cli_home: workerCliHome } : {}),
+                    ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
                     operational_state: "active",
                     pane_id: paneId,
                     launch_attempt_id: startupContext.attempt.attempt_id,
@@ -1084,7 +1220,7 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                     team_state_root: teamStateRoot,
                     ...(worktree
                         ? {
-                            worktree_repo_root: leaderCwd,
+                            worktree_repo_root: workCwd,
                             worktree_path: worktree.path,
                             worktree_branch: worktree.branch,
                             worktree_detached: worktree.detached,
@@ -1766,14 +1902,19 @@ export async function scaleDownOwned(teamName, cwd, options = {}, env = process.
                 ? await getOwnedWorkerLiveness(initialOwnership)
                 : "unknown";
             let paneOwnership = null;
-            if (initialPaneLiveness !== "dead") {
+            // A dead Herdr agent does not prove its tab is closed (the agent
+            // inventory lists live agents only), so its pane is adopted too. For a
+            // dead agent a refused adoption is not a failure: the tab may be gone.
+            const herdrPane = providerForTeamTarget(config.tmux_session, paneId) === "herdr";
+            if (initialPaneLiveness !== "dead" || herdrPane) {
                 const ownershipResult = await adoptWorkerPaneOwnership(workerPaneOwnershipInput(config, worker.name, paneId));
-                if (!ownershipResult.ok) {
+                if (!ownershipResult.ok && initialPaneLiveness !== "dead") {
                     const reason = `pane_cleanup_failed:${worker.name}:${ownershipResult.reason}`;
                     await markScaleDownFailed(reason);
                     return { ok: false, error: reason };
                 }
-                paneOwnership = ownershipResult.ownership;
+                if (ownershipResult.ok)
+                    paneOwnership = ownershipResult.ownership;
             }
             // Opt-in tree kill: read once more before the provider is ended, for what the worker started after the read before the drain request.
             const earlyPaneTree = earlyPaneTrees.get(worker.name);
@@ -1909,7 +2050,19 @@ export async function scaleDownOwned(teamName, cwd, options = {}, env = process.
             await markScaleDownFailed(error);
             return { ok: false, error };
         }
+        // Container names are keyed on the team's leader_cwd, as at team start and scale-up.
+        const workCwd = config.leader_cwd ?? leaderCwd;
         for (const w of targetWorkers) {
+            if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, workCwd)) {
+                try {
+                    removeWorkerContainer(w.launch_descriptor, sanitized, w.name, workCwd);
+                }
+                catch (err) {
+                    const reason = `Failed to remove container for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
+                    await markScaleDownFailed(reason);
+                    return { ok: false, error: reason };
+                }
+            }
             if (w.worktree_path) {
                 try {
                     if (w.worktree_created) {

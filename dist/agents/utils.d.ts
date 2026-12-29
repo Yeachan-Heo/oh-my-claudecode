@@ -55,6 +55,8 @@ export declare function validateAgentConfig(config: AgentConfig): string[];
  * Parse disallowedTools from agent markdown frontmatter
  */
 export declare function parseDisallowedTools(agentName: string): string[] | undefined;
+/** Names of the agent definitions shipped in the agents directory (the file names without `.md`). */
+export declare function listAgentNames(): string[];
 /**
  * Parse the tools allowlist from agent markdown frontmatter for the SDK path.
  * Plugin-session MCP names are dropped because SDK sessions do not recognise them;

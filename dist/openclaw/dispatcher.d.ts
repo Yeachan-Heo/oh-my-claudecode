@@ -44,7 +44,8 @@ export declare function wakeGateway(gatewayName: string, gatewayConfig: OpenClaw
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. All variable
- * values are shell-escaped before interpolation to prevent injection.
+ * A {{variable}} placeholder must be unquoted (see placeholderRefusal); a refused template
+ * runs nothing and is reported once per gateway. A value made only of plain characters is
+ * inserted as it is; any other value is shell-escaped (see PLAIN_VALUE).
  */
 export declare function wakeCommandGateway(gatewayName: string, gatewayConfig: OpenClawCommandGatewayConfig, variables: Record<string, string | undefined>, payload?: OpenClawPayload): Promise<OpenClawResult>;

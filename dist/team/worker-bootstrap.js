@@ -2,7 +2,7 @@ import { mkdir, writeFile, appendFile } from 'fs/promises';
 import { join, dirname } from 'path';
 import { sanitizePromptContent } from '../agents/prompt-helpers.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
-import { sanitizeName } from './tmux-session.js';
+import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
 import { teamStateRoot } from './state-paths.js';
 const DEFAULT_INSTRUCTION_STATE_ROOT = '.omc/state';
@@ -37,6 +37,29 @@ export function generateMailboxTriggerMessage(teamName, workerName, count = 1, t
     }
     return `${normalizedCount} new msg(s). Read ${mailboxPath}, act now, report concrete progress.`;
 }
+// Leader injection takes at most 200 characters and prepends an 18-character marker (see tmux-session.ts).
+const LEADER_INJECTION_LIMIT = 200;
+const LEADER_INJECTION_MARKER = '[OMC_TMUX_INJECT] ';
+function fitsLeaderInjection(trigger) {
+    return trigger.length + LEADER_INJECTION_MARKER.length <= LEADER_INJECTION_LIMIT;
+}
+/**
+ * Trigger for a leader mailbox message. It names the mailbox path, which is absolute when the leader runs outside the
+ * repository root. When that path would overflow the leader injection, it names the read command instead, with the
+ * `omc` or plugin-bridge prefix from `formatOmcCliInvocation`. The closing ` act and report progress.` is dropped only
+ * when the sentence would overflow the injection with it, which the longer bridge prefix does for long team names.
+ */
+export function generateLeaderMailboxTriggerMessage(teamName, teamStateRoot = DEFAULT_INSTRUCTION_STATE_ROOT, count = 1) {
+    const pathTrigger = generateMailboxTriggerMessage(teamName, 'leader-fixed', count, teamStateRoot);
+    if (fitsLeaderInjection(pathTrigger))
+        return pathTrigger;
+    const normalizedCount = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
+    const readCommand = formatOmcCliInvocation(`team api mailbox-list --input '{"team_name":"${teamName}","worker":"leader-fixed"}' --json`);
+    const fullSentence = `${normalizedCount} new msg(s): run ${readCommand}, act and report progress.`;
+    if (fitsLeaderInjection(fullSentence))
+        return fullSentence;
+    return `${normalizedCount} new msg(s): run ${readCommand}.`;
+}
 /** Render owner-adopted continuation data only after the activation gate opens. */
 export function renderRecoveryContinuationInstruction(instruction) {
     const checkpoint = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${instruction.teamName}\\",\\"task_id\\":\\"${instruction.taskId}\\",\\"worker\\":\\"${instruction.workerName}\\",\\"claim_token\\":\\"${instruction.claimToken}\\",\\"task_version\\":${instruction.taskVersion},\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
@@ -49,6 +72,10 @@ export function renderRecoveryContinuationInstruction(instruction) {
     ].join('\n');
 }
 /** Exit sentence shared by the worker overlay and the initial task inbox. */
+// A branch name is read from git and pasted into a command the worker runs: a name that is not a plain word is single-quoted.
+export function shellWord(value) {
+    return /^[A-Za-z0-9._/-]+$/.test(value) ? value : shellQuote(value);
+}
 export function renderWorkerExitContract(agentType, reviewerRole = false) {
     const transitionTaskStatusCommand = formatOmcCliInvocation('team api transition-task-status');
     if (agentType === 'cursor' && reviewerRole) {
@@ -112,10 +139,19 @@ function agentTypeGuidance(agentType, reviewerRole = false) {
                 '- Keep commit-sized changes scoped to assigned files only; no broad refactors.',
                 `- CRITICAL: You MUST run \`${claimTaskCommand}\` before starting work and \`${transitionTaskStatusCommand}\` when done. Do not exit without transitioning the task status.`,
             ].join('\n');
+        case 'opencode':
+        case 'blackbox':
+        case 'openhands':
+            return [
+                `### Agent-Type Guidance (${agentType})`,
+                '- Execute task work in small, verifiable increments and report each milestone to leader-fixed.',
+                '- Keep commit-sized changes scoped to assigned files only; no broad refactors.',
+                `- CRITICAL: You MUST run \`${claimTaskCommand}\` before starting work and \`${transitionTaskStatusCommand}\` when done. Do not exit without transitioning the task status.`,
+            ].join('\n');
         case 'claude':
         default:
             return [
-                '### Agent-Type Guidance (claude)',
+                `### Agent-Type Guidance (${agentType})`,
                 '- Keep reasoning focused on assigned task IDs and send concise progress acks to leader-fixed.',
                 '- Before any risky command, send a blocker/proposal message to leader-fixed and wait for updated inbox instructions.',
             ].join('\n');
@@ -128,7 +164,7 @@ function agentTypeGuidance(agentType, reviewerRole = false) {
  * Does NOT mutate the project AGENTS.md.
  */
 export function generateWorkerOverlay(params) {
-    const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole } = params;
+    const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch } = params;
     const instructionStateRoot = params.instructionStateRoot ?? DEFAULT_INSTRUCTION_STATE_ROOT;
     // Sanitize all task content before embedding
     const sanitizedTasks = tasks.map(t => ({
@@ -144,7 +180,9 @@ export function generateWorkerOverlay(params) {
     const quotedSentinelPath = shellPath(sentinelPath);
     const claimTaskCommand = formatOmcCliInvocation(`team api claim-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
     const sendAckCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"ACK: ${workerName} initialized\\"}" --json`);
-    const completeTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session\\"}" --json`);
+    const sendHelpCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"HELP: gh pr create failed: <stderr>\\"}" --json`);
+    const prResultLine = prFlowBaseBranch === undefined ? '' : '\\\\nPR: <url>';
+    const completeTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}\\"}" --json`);
     const failTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\"}" --json`);
     const readTaskCommand = formatOmcCliInvocation(`team api read-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\"}" --json`);
     const releaseClaimCommand = formatOmcCliInvocation(`team api release-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
@@ -154,11 +192,47 @@ export function generateWorkerOverlay(params) {
     const checkpointTaskCommand = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\",\\"claim_token\\":\\"<claim_token>\\",\\"task_version\\":<current_task_version>,\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
     const teamApiCommand = formatOmcCliInvocation('team api');
     const teamCommand = formatOmcCliInvocation('team');
+    // A read role may not run mkdir or touch, and it changes its protocol files with Edit, which takes a bare absolute path.
+    const readOnlyRole = params.readOnlyRole === true;
+    const firstAction = readOnlyRole
+        ? [
+            'The leader created your ready sentinel and your protocol files (status.json, heartbeat.json, shutdown-ack.json) before your launch. Do NOT create them yourself with shell commands: a read role may not run those. Change the protocol files only with the Edit tool, reading each file first, at these absolute paths:',
+            `- ready sentinel: ${sentinelPath} (it exists already; nothing to write)`,
+            `- status: ${statusPath}`,
+            `- heartbeat: ${heartbeatPath}`,
+            `- shutdown ack: ${shutdownAckPath}`,
+        ].join('\n')
+        : [
+            'Before doing anything else, write your ready sentinel file:',
+            '```bash',
+            `mkdir -p "$(dirname ${quotedSentinelPath})" && touch ${quotedSentinelPath}`,
+            '```',
+        ].join('\n');
+    const readOnlyEdit = (path, what) => `Edit ${path} (read it first, then ${what})`;
+    const statusUpdate = readOnlyRole ? readOnlyEdit(statusPath, 'replace its content') : `Write to ${statusPath}`;
+    const heartbeatUpdate = readOnlyRole ? readOnlyEdit(heartbeatPath, 'replace its content') : `Update ${heartbeatPath}`;
+    const shutdownUpdate = readOnlyRole
+        ? `${readOnlyEdit(shutdownAckPath, 'replace its content')} with your decision`
+        : `Write your decision to: ${shutdownAckPath}`;
+    const blockedLine = readOnlyRole
+        ? '- If blocked, Edit your status file (read it first) to {"state": "blocked", "reason": "..."}'
+        : '- If blocked, write {"state": "blocked", "reason": "..."} to your status file';
     const taskList = sanitizedTasks.length > 0
         ? sanitizedTasks.map(t => `- **Task ${t.id}**: ${t.subject}\n  Description: ${t.description}\n  Status: pending`).join('\n')
         : '- No tasks assigned yet. Check your inbox for assignments.';
     const cursorReviewer = agentType === 'cursor' && reviewerRole === true;
     const persistentCursor = agentType === 'cursor' && !cursorReviewer;
+    // Under the PR flow the publication step takes number 4 and the transition moves to 5.
+    const publishSteps = prFlowBaseBranch === undefined ? [] : [
+        '4. **Publish** the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):',
+        '   - Commit: stage the task\'s files by path, never AGENTS.md or .claude/ (the leader\'s overlay), then commit.',
+        '   - Push: `git push --no-follow-tags --no-recurse-submodules -u origin HEAD`',
+        `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
+        '   - Put the PR URL on its own line in the completion result as `PR: <url>`.',
+        '   - Never run `gh pr merge` and never push to the base branch; the leader merges.',
+        `   - If \`gh\` fails, send its stderr to leader-fixed with \`${sendHelpCommand}\` and transition the task to failed.`,
+    ];
+    const transitionStep = prFlowBaseBranch === undefined ? 4 : 5;
     const mandatoryWorkflow = cursorReviewer
         ? [
             'For an owner-adopted recovery task, follow Recovery Continuation in place of steps 1 and 2 only: do not claim the task again or send the startup ACK. Steps 3 onward still apply: resume the read-only review and write the structured verdict; leave the task transition to the leader.',
@@ -180,33 +254,31 @@ export function generateWorkerOverlay(params) {
             'If no task is assigned, wait for an assignment without inventing a task; skip all numbered steps until a task is assigned.',
             persistentCursor
                 ? 'Subject to the recovery and idle exceptions above, you MUST complete every applicable step. Transitioning the task does not end the session.'
-                : 'Subject to the recovery and idle exceptions above, you MUST complete every applicable step. For an assigned task, do NOT exit without step 4.',
+                : `Subject to the recovery and idle exceptions above, you MUST complete every applicable step. For an assigned task, do NOT exit without step ${transitionStep}.`,
             '',
             '1. **Claim** your task (run this command first):',
             `   \`${claimTaskCommand}\``,
-            '   Save the `claim_token` from the response — you need it for step 4.',
+            `   Save the \`claim_token\` from the response — you need it for step ${transitionStep}.`,
             '   For ordinary new tasks only: Only after a successful claim may you continue. If the claim fails, do not send the startup ACK or begin work; report the failure to leader-fixed and wait for instructions.',
             '2. **Send exactly one startup ACK** to the leader before work; do not repeat it for later tasks:',
             `   \`${sendAckCommand}\``,
             '3. **Do the work** described in your task assignment below.',
+            ...publishSteps,
             persistentCursor
-                ? '4. **Transition** the task status when that task is done:'
-                : '4. **Transition** the task status (REQUIRED before exit):',
+                ? `${transitionStep}. **Transition** the task status when that task is done:`
+                : `${transitionStep}. **Transition** the task status (REQUIRED before exit):`,
             `   - On success: \`${completeTaskCommand}\``,
             `   - On failure: \`${failTaskCommand}\``,
             persistentCursor
-                ? `5. **Stay in the session**: ${renderWorkerExitContract(agentType, false)}`
-                : '5. **Keep going after replies**: ACK/progress messages are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.',
+                ? `${transitionStep + 1}. **Stay in the session**: ${renderWorkerExitContract(agentType, false)}`
+                : `${transitionStep + 1}. **Keep going after replies**: ACK/progress messages are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
         ].join('\n');
     return `# Team Worker Protocol
 
 You are a **team worker**, not the team leader. Operate strictly within worker protocol.
 
 ## FIRST ACTION REQUIRED
-Before doing anything else, write your ready sentinel file:
-\`\`\`bash
-mkdir -p "$(dirname ${quotedSentinelPath})" && touch ${quotedSentinelPath}
-\`\`\`
+${firstAction}
 
 ## MANDATORY WORKFLOW — Follow These Steps In Order
 ${mandatoryWorkflow}
@@ -238,8 +310,7 @@ ${cursorReviewer
 - Release claim (rollback): \`${releaseClaimCommand}\`
 - Delegation compliance evidence (required for broad delegated tasks):
   - The completion command MUST include a \`result\` string with summary and verification evidence.
-  - Because worker protocol forbids nested sub-agents, use: \`Subagent skip reason: <why in-session execution was safer/sufficient>\`
-  - Only if the leader explicitly grants an exception to spawn nested help, use: \`Subagent spawn evidence: <count, child task names/thread ids, and integrated findings>\`
+  - Because worker protocol forbids nested sub-agents, include: \`Subagent skip reason: <why in-session execution was safer/sufficient>\`
   - Completion is rejected with \`missing_delegation_compliance_evidence\` when required evidence is absent.
 
 ## Canonical Team State Root
@@ -249,13 +320,13 @@ ${cursorReviewer
 
 ## Communication Protocol
 - **Inbox**: Read ${inboxPath} for new instructions
-- **Status**: Write to ${statusPath}:
+- **Status**: ${statusUpdate}:
   \`\`\`json
   {"state": "idle", "launch_attempt_id": "<exact OMC_WORKER_LAUNCH_ATTEMPT_ID>", "updated_at": "<ISO timestamp>"}
   \`\`\`
   States: "idle" | "working" | "blocked" | "done" | "failed"
   Every startup status MUST include the exact current \`launch_attempt_id\`; evidence without it belongs to another attempt and is ignored.
-- **Heartbeat**: Update ${heartbeatPath} every few minutes:
+- **Heartbeat**: ${heartbeatUpdate} every few minutes:
   \`\`\`json
   {"pid":<pid>,"last_turn_at":"<ISO timestamp>","turn_count":<n>,"alive":true}
   \`\`\`
@@ -272,7 +343,7 @@ Send messages via CLI API:
 When you see a shutdown request in your inbox:
 For forced shutdown, follow the inbox instructions instead of the normal decision flow below: a rejection does not veto termination; do not resume task work.
 For normal shutdown requests only:
-1. Write your decision to: ${shutdownAckPath}
+1. ${shutdownUpdate}
 2. Format:
    - Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}
    - Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}
@@ -286,7 +357,7 @@ For normal shutdown requests only:
 - Do NOT create tmux panes/sessions (\`tmux split-window\`, \`tmux new-session\`, etc.).
 - Do NOT run team spawning/orchestration commands (for example: \`${teamCommand} ...\`, \`omx team ...\`, \`$team\`, \`$autopilot\`, \`$ralph\`).
 - Worker-allowed control surface is only: \`${teamApiCommand} ... --json\` (and equivalent \`omx team api ... --json\` where configured).
-- If blocked, write {"state": "blocked", "reason": "..."} to your status file
+${blockedLine}
 
 ${agentTypeGuidance(agentType, reviewerRole)}
 
@@ -346,9 +417,36 @@ export async function ensureWorkerStateDir(teamName, workerName, cwd) {
  */
 export async function writeWorkerOverlay(params) {
     const { teamName, workerName, cwd } = params;
-    const overlay = generateWorkerOverlay(params);
-    const overlayPath = join(teamStateRoot(cwd, sanitizeName(teamName)), 'workers', sanitizeName(workerName), 'AGENTS.md');
+    const root = teamStateRoot(cwd, sanitizeName(teamName));
+    const overlayPath = join(root, 'workers', sanitizeName(workerName), 'AGENTS.md');
+    if (params.readOnlyRole)
+        await ensureReadOnlyWorkerFiles(teamName, workerName, cwd);
+    // A read role names the team state root by its absolute path: Edit does not expand $OMC_TEAM_STATE_ROOT.
+    const overlay = generateWorkerOverlay(params.readOnlyRole ? { ...params, instructionStateRoot: root } : params);
     await mkdir(dirname(overlayPath), { recursive: true });
     await writeFile(overlayPath, overlay, 'utf-8');
     return overlayPath;
+}
+/**
+ * Creates the protocol files of a read-role worker before its launch: the ready sentinel, and the files it changes with Edit
+ * (status, heartbeat, shutdown ack). An existing file keeps its content. Each placeholder reads as no state: the heartbeat {}
+ * has no last_turn_at, so teamReadWorkerHeartbeat and the nudge hook take it as a missing file; the status is the unknown state;
+ * an ack that is neither accept nor reject reads as no ack (readShutdownAck).
+ */
+export async function ensureReadOnlyWorkerFiles(teamName, workerName, cwd) {
+    const workerDir = join(teamStateRoot(cwd, sanitizeName(teamName)), 'workers', sanitizeName(workerName));
+    await mkdir(workerDir, { recursive: true });
+    await createIfAbsent(join(workerDir, '.ready'), '');
+    await createIfAbsent(join(workerDir, 'status.json'), '{"state":"unknown","updated_at":""}\n');
+    await createIfAbsent(join(workerDir, 'heartbeat.json'), '{}\n');
+    await createIfAbsent(join(workerDir, 'shutdown-ack.json'), '{"status":"pending","updated_at":""}\n');
+}
+async function createIfAbsent(path, content) {
+    try {
+        await writeFile(path, content, { encoding: 'utf-8', flag: 'wx' });
+    }
+    catch (error) {
+        if (error.code !== 'EEXIST')
+            throw error;
+    }
 }

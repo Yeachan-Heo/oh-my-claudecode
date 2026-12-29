@@ -6,7 +6,8 @@
  * package installs) when the host is saturated or too many sessions are active.
  *
  * Fails open: never deadlocks, never blocks when metrics are unavailable.
- * Disable-able via OMC_HOST_LOAD_GATE_DISABLED environment variable.
+ * Off unless OMC_HOST_LOAD_GATE=warn|enforce or an explicit threshold is set; see hostLoadGateMode.
+ * OMC_HOST_LOAD_GATE_DISABLED turns it off whatever the other switches say.
  */
 /**
  * Configuration for host load gating.
@@ -83,6 +84,21 @@ export declare function getHostMetrics(): {
  * Returns { allowed: false, reason, waitMs } if any threshold is exceeded.
  */
 export declare function checkHostLoadGate(config?: HostLoadGateConfig): HostLoadGateResult;
+/** How the gate reacts to a saturated host: not at all, one warning line on stderr, or a refused start. */
+export type HostLoadGateMode = 'off' | 'warn' | 'enforce';
+/**
+ * The gate mode the environment selects. The gate is off unless a switch names it: OMC_HOST_LOAD_GATE=warn or enforce, or an
+ * explicit threshold, which warns. OMC_HOST_LOAD_GATE=off or 0 turns it off whatever the thresholds say, as does
+ * OMC_HOST_LOAD_GATE_DISABLED.
+ */
+export declare function hostLoadGateMode(): HostLoadGateMode;
+/**
+ * Applies the gate to a team start. Call it before any state, lock, pane, or spend reservation is made.
+ * off: returns without measuring the host. warn: writes one line to stderr when the host is saturated.
+ * enforce: throws host_load_gate_refused with the reason.
+ * In every mode, a gate variable that is set but unreadable gets one stderr line naming it.
+ */
+export declare function admitHostLoadForStart(): void;
 /**
  * Wait for the gate to allow an operation, with timeout.
  * Polls the gate at regular intervals until allowed or timeout.

@@ -11,6 +11,7 @@
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, } from "fs";
 import { join, resolve, sep } from "path";
 import { directoryOperations, containedFsPlatformSupported, } from "./contained-fd.js";
+import { containedFsRepairCommand } from "./native-contained-fs.js";
 /** Accepted run ids: shared by run containment, `omc graph gc` and `omc graph status`. */
 export const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const DIRECTORY_FLAGS = fsConstants.O_RDONLY |
@@ -146,7 +147,7 @@ export function resolveRunDirHandle(runsRoot, runId) {
         throw new RangeError("invalid run_id");
     }
     if (!containedFsPlatformSupported(process.platform)) {
-        throw new Error(`contained directory-FD traversal is unavailable on ${process.platform}; refusing pathname fallback`);
+        throw new Error(`contained directory-FD traversal is unavailable on ${process.platform}; refusing pathname fallback${process.platform === "darwin" ? `. Repair the addon with ${containedFsRepairCommand()}` : ""}`);
     }
     const target = join(runsRoot, runId);
     const runsRootFd = openOrCreateRunsRoot(runsRoot);

@@ -12,6 +12,7 @@ export interface CliProbeResult {
     version?: string;
     error?: string;
 }
+export declare function isLiteralSafeBatchPath(resolvedPath: string): boolean;
 /** Resolve a provider CLI and perform a bounded, shell-free optional version probe. */
 export declare function probeCli(binary: string, platform?: NodeJS.Platform): CliProbeResult;
 /** Resolve the executable for a fresh team launch, before optional diagnostics. */

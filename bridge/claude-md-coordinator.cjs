@@ -461,6 +461,41 @@ function decodeClaudeMdUtf8(bytes, path) {
 }
 var OMC_START_MARKER = "<!-- OMC:START -->";
 var OMC_END_MARKER = "<!-- OMC:END -->";
+var OMC_DIGEST_RECORD = /^<!-- OMC:DIGEST:([0-9a-f]{64}) -->\n/m;
+var OMC_DIGEST_RECORDS = /^<!-- OMC:DIGEST:[0-9a-f]{64} -->\n/gm;
+function omcBlockDigestState(content) {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const body = normalized.replace(OMC_DIGEST_RECORDS, "");
+  return { recorded: normalized.match(OMC_DIGEST_RECORD)?.[1] ?? null, actual: (0, import_crypto.createHash)("sha256").update(body, "utf8").digest("hex"), body };
+}
+function omcBlockLineDiff(before, after) {
+  const a = before.split("\n");
+  const b = after.split("\n");
+  if (a.length * b.length > 1e6) return [`- ${a.length} lines`, `+ ${b.length} lines`];
+  const width = b.length + 1;
+  const common = new Uint32Array((a.length + 1) * width);
+  for (let i2 = a.length - 1; i2 >= 0; i2 -= 1) {
+    for (let j2 = b.length - 1; j2 >= 0; j2 -= 1) {
+      common[i2 * width + j2] = a[i2] === b[j2] ? common[(i2 + 1) * width + j2 + 1] + 1 : Math.max(common[(i2 + 1) * width + j2], common[i2 * width + j2 + 1]);
+    }
+  }
+  const changes = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      i += 1;
+      j += 1;
+    } else if (j === b.length || i < a.length && common[(i + 1) * width + j] >= common[i * width + j + 1]) {
+      changes.push(`- ${a[i]}`);
+      i += 1;
+    } else {
+      changes.push(`+ ${b[j]}`);
+      j += 1;
+    }
+  }
+  return changes;
+}
 function emptyCounters() {
   return { lineVisits: 0, parserSteps: 0, candidateWindows: 0, bytesHashed: 0 };
 }
@@ -686,11 +721,13 @@ function cleanCanonical(source) {
   return source.slice(range.contentStart, range.contentEnd).replace(/\r?\n$/, "");
 }
 function renderManaged(canonical, version) {
-  const body = cleanCanonical(canonical).replace(/<!-- OMC:VERSION:[^\s]*? -->\r?\n?/g, "");
-  return `${OMC_START_MARKER}
-${version ? `<!-- OMC:VERSION:${version} -->
+  const body = cleanCanonical(canonical).replace(/<!-- OMC:(?:VERSION|DIGEST):[^\s]*? -->\r?\n?/g, "");
+  const inner = `${version ? `<!-- OMC:VERSION:${version} -->
 ` : ""}${body}
-${OMC_END_MARKER}
+`;
+  return `${OMC_START_MARKER}
+<!-- OMC:DIGEST:${omcBlockDigestState(inner).actual} -->
+${inner}${OMC_END_MARKER}
 `;
 }
 function importRanges(content) {
@@ -799,6 +836,23 @@ function isClaudeMdEnabledInConfig(configRoot, fs = defaultFs) {
     return true;
   }
 }
+var HAND_EDIT_DIFF_LINES = 40;
+function handEditWarnings(path, text, rendered, backupPath) {
+  if (text === null || backupPath === void 0) return [];
+  const renderedRange = parseClaudeMdMarkers(rendered).managedRanges[0];
+  const next = omcBlockDigestState(rendered.slice(renderedRange.contentStart, renderedRange.contentEnd)).body;
+  const warnings = [];
+  for (const range of parseClaudeMdMarkers(text).managedRanges) {
+    const current = omcBlockDigestState(text.slice(range.contentStart, range.contentEnd));
+    if (current.recorded === null || current.recorded === current.actual) continue;
+    const changed = omcBlockLineDiff(current.body, next);
+    const removed = changed.filter((line) => line.startsWith("- "));
+    const added = changed.filter((line) => line.startsWith("+ "));
+    const note = (count) => count > HAND_EDIT_DIFF_LINES ? [`... ${count - HAND_EDIT_DIFF_LINES} more added lines`] : [];
+    warnings.push([`${(0, import_node_path.basename)(path)}: the OMC block was edited by hand after OMC last wrote it. The earlier file is kept at ${backupPath}. Block changes (- before, + after):`, ...removed, ...added.slice(0, HAND_EDIT_DIFF_LINES), ...note(added.length)].join("\n"));
+  }
+  return warnings;
+}
 function executeClaudeMdTransaction(request) {
   const fs = request.fs ?? defaultFs;
   let capturedRoot;
@@ -858,6 +912,10 @@ function executeClaudeMdTransaction(request) {
       result.failedPhase = "backup";
       return result;
     }
+    const rendered = renderManaged(canonical, request.version);
+    const companionText = companionBytes ? decodeClaudeMdUtf82(companionBytes, companion) : null;
+    result.warnings.push(...handEditWarnings(main2, mainText, rendered, states.get(main2)?.backupPath));
+    if (request.mode !== "local") result.warnings.push(...handEditWarnings(companion, companionText, rendered, states.get(companion)?.backupPath));
     try {
       for (const operation of effectiveOperations) {
         validateTransactionTarget(capturedRoot, operation.path, true, fs, true);
@@ -907,8 +965,8 @@ function executeClaudeMdTransaction(request) {
 // src/cli/claude-md-coordinator.ts
 hardenWindowsExeSearch();
 var CLAUDE_MD_COORDINATOR_SCHEMA_VERSION = 1;
-var COMPILED_ENGINE_VERSION = true ? "5.30.0" : "";
-var COMPILED_SOURCE_SHA256 = true ? "2ad64818cdefdb5fc3acbf8eb38868ebc5bac52a53638cb2fb0692bc94a17f3b" : "";
+var COMPILED_ENGINE_VERSION = true ? "5.31.0" : "";
+var COMPILED_SOURCE_SHA256 = true ? "9ea3a1a530f3f440a930092f73f4a8129f3efd35bcaed25cc822af20bd318011" : "";
 function runClaudeMdCoordinatorHandshake() {
   if (!COMPILED_ENGINE_VERSION || !COMPILED_SOURCE_SHA256) {
     return { exitCode: 2, response: coordinatorError(2, "Coordinator build handshake is unavailable") };

@@ -24,6 +24,7 @@
  * - https://api.slack.com/authentication/verifying-requests-from-slack
  * - https://api.slack.com/apis/socket-mode
  */
+import { type SlackFile } from './inbound-media.js';
 /** Connection states for Slack Socket Mode */
 export type SlackConnectionState = 'disconnected' | 'connecting' | 'authenticated' | 'reconnecting';
 /** Result of message validation */
@@ -149,10 +150,16 @@ export interface SlackMessageEvent {
     type: string;
     channel: string;
     user: string;
-    text: string;
+    text?: string;
     ts: string;
     thread_ts?: string;
+    /** Files of the message; read only when OMC_CHANNEL_MEDIA=1. */
+    files?: SlackFile[];
 }
+/** A message event whose text is always a string: a message with files and no text gets "". */
+export type SlackInboundMessage = SlackMessageEvent & {
+    text: string;
+};
 /** Socket Mode configuration */
 export interface SlackSocketConfig {
     appToken: string;
@@ -161,7 +168,7 @@ export interface SlackSocketConfig {
     /** Optional signing secret for additional message verification */
     signingSecret?: string;
 }
-type MessageHandler = (event: SlackMessageEvent) => void | Promise<void>;
+type MessageHandler = (event: SlackInboundMessage) => void | Promise<void>;
 type LogFn = (message: string) => void;
 /**
  * Minimal Slack Socket Mode client.
@@ -191,9 +198,12 @@ export declare class SlackSocketClient {
     getConnectionState(): SlackConnectionStateTracker;
     /**
      * Start the Socket Mode connection.
-     * Obtains a WebSocket URL from Slack and connects.
+     * Obtains a WebSocket URL from Slack and connects. With failOnRefusal, a token that Slack refuses on the
+     * first connection rejects instead of being retried in the background.
      */
-    start(): Promise<void>;
+    start(options?: {
+        failOnRefusal?: boolean;
+    }): Promise<void>;
     /**
      * Gracefully shut down the connection.
      */

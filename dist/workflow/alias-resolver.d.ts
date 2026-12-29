@@ -125,6 +125,6 @@ export declare function readTelemetryTail(limit?: number, worktreeRoot?: string)
 export declare function readUsageReceipts(worktreeRoot?: string): AliasReceipts;
 export declare function clearAliasTelemetryForTests(worktreeRoot?: string): void;
 export declare function clearAliasWarningsForTests(sessionId?: string, worktreeRoot?: string): void;
-export declare function resolveWorkflowInputWithWarning(rawInput: string, sessionId?: string, worktreeRoot?: string): AliasResolution & {
+export declare function resolveWorkflowInputWithWarning(rawInput: string, sessionId?: string, worktreeRoot?: string, lookup?: AliasRegistryLookup): AliasResolution & {
     warningToEmit: string | null;
 };

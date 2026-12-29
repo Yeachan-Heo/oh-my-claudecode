@@ -15,6 +15,16 @@ interface AgentResultReply {
     }>;
     isError?: boolean;
 }
+/**
+ * The saved report of one agent, as text, for another tool that takes a result as input (stored source). It is looked up as
+ * agent_result looks it up in the project of `projectRoot`, and returns the same error text when the report is not there or damaged. It also says whether the report was cut when it was saved.
+ */
+export declare function readStoredAgentReport(agentId: string, projectRoot: string): {
+    text: string;
+    truncated: boolean;
+} | {
+    error: string;
+};
 export declare const agentResultTool: {
     name: string;
     description: string;

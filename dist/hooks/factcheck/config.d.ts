@@ -21,4 +21,4 @@ export declare function loadGuardsConfig(workspace?: string): GuardsConfig;
  * Check if a project name matches any strict project patterns.
  * Uses simple glob-style matching (supports * wildcard).
  */
-export declare function shouldUseStrictMode(projectName: string, patterns: string[]): boolean;
+export declare function shouldUseStrictMode(projectName: string, patterns: unknown): boolean;

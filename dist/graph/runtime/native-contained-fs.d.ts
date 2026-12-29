@@ -21,5 +21,10 @@ export interface NativeContainedFs {
         microseconds: number;
     } | null;
 }
+/**
+ * Repair command for a missing addon, with the package's absolute path so it runs from any directory.
+ * `omc setup` runs the same script; a refused graph run prints this command.
+ */
+export declare function containedFsRepairCommand(): string;
 /** Resolve from this installed module, including the bridge CJS import.meta polyfill. */
 export declare function getNativeContainedFs(): NativeContainedFs;

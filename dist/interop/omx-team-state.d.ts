@@ -70,17 +70,6 @@ export interface OmxTeamEvent {
     message?: string;
     created_at: string;
 }
-export interface OmxTeamManifestV2 {
-    schema_version: 2;
-    name: string;
-    task: string;
-    tmux_session: string;
-    worker_count: number;
-    workers: OmxWorkerInfo[];
-    next_task_id: number;
-    created_at: string;
-    [key: string]: unknown;
-}
 /**
  * List active omx teams by scanning .omx/state/team/ subdirectories
  */
@@ -110,12 +99,6 @@ export declare function sendOmxDirectMessage(teamName: string, fromWorker: strin
  * @deprecated Interop active write path must go through broker -> OMX team_* MCP APIs.
  */
 export declare function broadcastOmxMessage(teamName: string, fromWorker: string, body: string, cwd: string): Promise<OmxTeamMailboxMessage[]>;
-/**
- * Mark a message as delivered in an omx worker's mailbox
- *
- * @deprecated Interop active write path must go through broker -> OMX team_* MCP APIs.
- */
-export declare function markOmxMessageDelivered(teamName: string, workerName: string, messageId: string, cwd: string): Promise<boolean>;
 /**
  * Read a single omx team task
  */

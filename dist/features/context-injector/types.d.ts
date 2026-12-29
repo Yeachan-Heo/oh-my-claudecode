@@ -10,15 +10,18 @@
 /**
  * Source identifier for context injection.
  * Each source registers context that will be merged and injected together.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export type ContextSourceType = 'keyword-detector' | 'rules-injector' | 'directory-agents' | 'directory-readme' | 'boulder-state' | 'session-context' | 'learner' | 'beads' | 'project-memory' | 'custom';
 /**
  * Priority levels for context ordering.
  * Higher priority contexts appear first in the merged output.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export type ContextPriority = 'critical' | 'high' | 'normal' | 'low';
 /**
  * A single context entry registered by a source.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export interface ContextEntry {
     /** Unique identifier for this entry within the source */
@@ -36,6 +39,7 @@ export interface ContextEntry {
 }
 /**
  * Options for registering context.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export interface RegisterContextOptions {
     /** Unique ID for this context entry (used for deduplication) */
@@ -51,6 +55,7 @@ export interface RegisterContextOptions {
 }
 /**
  * Result of getting pending context for a session.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export interface PendingContext {
     /** Merged context string, ready for injection */
@@ -63,6 +68,7 @@ export interface PendingContext {
 /**
  * Message context from the original user message.
  * Used when injecting to match the message format.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export interface MessageContext {
     sessionId?: string;
@@ -79,6 +85,7 @@ export interface MessageContext {
 }
 /**
  * Output parts from hook processing.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export interface OutputPart {
     type: string;
@@ -87,10 +94,12 @@ export interface OutputPart {
 }
 /**
  * Injection strategy for context.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export type InjectionStrategy = 'prepend' | 'append' | 'wrap';
 /**
  * Result of an injection operation.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export interface InjectionResult {
     /** Whether injection occurred */
