@@ -13,8 +13,7 @@ import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
 // @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
 import { disciplineOn as disciplineOnScript } from '../../../scripts/lib/discipline.mjs';
 import { homeassistantSwitchOn } from '../../notifications/channel-actions.js';
-import { presenceProfilesConfigured } from '../../lib/presence.js';
-import { notificationsFileEnabled, replyEnabledFromConfig } from '../../notifications/config.js';
+import { notificationsFileState, replyEnabledFromConfig } from '../../notifications/config.js';
 import type { ReaderName, Source } from './types.js';
 
 /** The discipline switch, typed here: the script has no declaration file (see the import above). */
@@ -38,10 +37,14 @@ export interface ReaderOutcome {
   on: boolean;
   /** Where the answer comes from. `default` when the answer is a rule of the code, not a file. */
   source: Source;
+  /** A sentence the view adds to the state when the reader decides it. */
+  note?: string;
 }
 
 /** `null` when the reader cannot tell: the panel then shows the feature's `whenUnset` state. */
 export type Reader = (context: ReaderContext) => ReaderOutcome | null;
+
+const NOTIFY_MIXED_NOTE = 'Not every section of the config file is on: the profile in use decides whether notices go out; check OMC_NOTIFY_PROFILE and the presence profiles.';
 
 function fileOutcome(on: boolean, source: Source): ReaderOutcome {
   return { on, source: on ? source : 'default' };
@@ -56,15 +59,13 @@ export const READERS: Partial<Record<ReaderName, Reader>> = {
   AUTO_CHECK: () => fileOutcome(hasAutoCheckEntries(), 'config-file'),
   AUTO_CHECKPOINT: ({ env, cwd }) => ({ on: autoCheckpointsOn(cwd, env), source: 'default' }),
   REPLY_ENABLED: ({ env }) => fileOutcome(replyEnabledFromConfig(env), 'config-file'),
-  // notifications.enabled of the profile that OMC_NOTIFY_PROFILE names, or of the notifications section, in the order of
-  // getNotificationConfig. With no profile named and presence profiles set, notify() picks the profile when it sends, so the file
-  // gives no answer. No section gives no answer either: whenUnset decides. OMC_NOTIFY is read by the switch itself, not here.
-  NOTIFY: ({ env, lookup }) => {
-    const named = lookup('OMC_NOTIFY_PROFILE')?.value;
-    const profile = typeof named === 'string' && named !== '' ? named : undefined;
-    if (profile === undefined && presenceProfilesConfigured(env)) return null;
-    const enabled = notificationsFileEnabled(profile);
-    return enabled === undefined ? null : { on: enabled, source: 'config-file' };
+  // The config file only: on when a section or profile of it is on, off when none is. With several sections that differ, the profile
+  // in use decides whether notices go out, so the view says so. No section gives no answer. OMC_NOTIFY is read by the switch itself.
+  NOTIFY: () => {
+    const state = notificationsFileState();
+    if (state === undefined) return null;
+    const note = state.on && state.mixed ? NOTIFY_MIXED_NOTE : undefined;
+    return { on: state.on, source: 'config-file', ...(note === undefined ? {} : { note }) };
   },
   // The channel is on through a list that names it. Each list is checked alone, by the function the channel uses, so the
   // source is the layer of the list that names it; the first list in order wins.

@@ -426,7 +426,8 @@ function withSecondSource(own: Resolved, reader: ReaderName | undefined, name: s
 function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source' | 'note'> {
   const answer = readerAnswer(reader, name, ctx);
   if (answer === undefined || answer === null) return { state: whenUnset.state, source: 'default' };
-  const note = answer.on && isAlsoOnReader(reader) ? ALSO_ON[reader] : undefined;
+  const alsoOn = answer.on && isAlsoOnReader(reader) ? ALSO_ON[reader] : undefined;
+  const note = [alsoOn, answer.note].filter((text): text is string => text !== undefined).join(' ') || undefined;
   return { state: answer.on ? 'on' : 'off', source: answer.source, note };
 }
 
@@ -480,7 +481,8 @@ function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: Reade
     const text = note === undefined ? DEFERRED_OFF_NOTE : `${note} ${DEFERRED_OFF_NOTE}`;
     return withSecondSourceOf({ ...own, state: 'off', source: deferred.source, note: text }, name, undefined, reader, ctx);
   }
-  return withSecondSourceOf(withSecondSource(own, reader, name, ctx), name, undefined, reader, ctx);
+  const withReaderNote = deferred?.note === undefined ? own : { ...own, note: own.note === undefined ? deferred.note : `${own.note} ${deferred.note}` };
+  return withSecondSourceOf(withSecondSource(withReaderNote, reader, name, ctx), name, undefined, reader, ctx);
 }
 
 function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {

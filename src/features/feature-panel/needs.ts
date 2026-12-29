@@ -12,7 +12,13 @@ import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync a
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { registeredBrowserProfile } from './adapters/browser.js';
 import { REGISTRY } from './registry.js';
-import { getNotificationConfig, getReplyListenerPlatformConfig, replyEnabledOf } from '../../notifications/config.js';
+import {
+  getNotificationConfig,
+  getReplyListenerPlatformConfig,
+  notificationsFileState,
+  replyEnabledOf,
+  type FileNotificationState,
+} from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
@@ -248,6 +254,12 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
   return need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
 }
 
+/** The sentence for a file with notifications off: the key of the section, and of each profile the file holds. */
+function notificationsOffSentence(state: FileNotificationState): string {
+  const keys = ['notifications.enabled', ...state.profiles.map((name) => `notificationProfiles.${name}.enabled`)];
+  return `Set ${keys.join(' or ')} to true in the config file.`;
+}
+
 /** Whether the condition of a need holds: its variable has the value, or, with `not`, any other value. */
 function whenHolds(when: NeedWhen, context: NeedContext): boolean {
   const holds = context.envValue(when.env) === when.value;
@@ -300,6 +312,9 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
     case 'listed':
       return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
     case 'config': {
+      // The file's sections and profiles, read as the notify reader reads them: on meets the need, off names the keys to turn on.
+      const state = need.path === 'notifications.enabled' ? notificationsFileState() : undefined;
+      if (state !== undefined) return state.on ? [] : [notificationsOffSentence(state)];
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
       if (need.path === 'notifications.enabled' && need.blockRequired !== true) {
