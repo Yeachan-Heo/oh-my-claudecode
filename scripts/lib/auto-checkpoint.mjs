@@ -247,7 +247,8 @@ function canEnter(directory) {
 function programDirectory(tool, input, cwd) {
   if (SHELL_TOOLS.has(tool)) return cwd;
   const project = canEnter(process.env.CLAUDE_PROJECT_DIR) ? process.env.CLAUDE_PROJECT_DIR : cwd;
-  const named = input?.[DIRECTORY_ARGUMENTS.get(tool)];
+  const argument = DIRECTORY_ARGUMENTS.get(tool);
+  const named = argument && input?.[argument];
   if (typeof named !== 'string') return project;
   const directory = resolve(project, named);
   return canEnter(directory) ? directory : project;
