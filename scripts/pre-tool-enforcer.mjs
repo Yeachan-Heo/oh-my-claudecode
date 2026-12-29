@@ -332,7 +332,7 @@ function readAgentDefinitionEffort(subagentType) {
 // The `effort:` declared in an agent definition file's frontmatter, or null when there is none or the file cannot be read.
 function readAgentFileEffort(agentFile) {
   // Only the frontmatter block counts: a body line that mentions `effort:` is not a declaration.
-  const effortMatch = readAgentFrontmatter(agentFile)?.match(/^effort:\s*(\S+)/m);
+  const effortMatch = readAgentFrontmatter(agentFile)?.match(/^effort:[ \t]*(\S+)/m);
   return effortMatch ? effortMatch[1].trim().replace(/^["']|["']$/g, '') : null;
 }
 
@@ -381,7 +381,7 @@ function readAgentFileModel(agentFile) {
   // false denies for agents whose prompt happens to contain that word.
   // Strip surrounding quotes so `model: "global.anthropic.claude-sonnet-4-6"` and
   // `model: global.anthropic.claude-sonnet-4-6` are treated identically.
-  const modelMatch = readAgentFrontmatter(agentFile)?.match(/^model:\s*(\S+)/m);
+  const modelMatch = readAgentFrontmatter(agentFile)?.match(/^model:[ \t]*(\S+)/m);
   return modelMatch ? modelMatch[1].trim().replace(/^["']|["']$/g, '') : null;
 }
 // ---------------------------------------------------------------------------

@@ -236,6 +236,16 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for every agent call", () => 
     expect(requests).toHaveLength(1);
   }, 15000);
 
+  it.each([
+    ["an empty model: on the last line of the frontmatter", "model:\n"],
+    ["an empty model: before description:", "model:\ndescription: Reviews the change.\n"],
+  ])("asks Jev once about a project definition with %s, as with no model field", async (_label, frontmatter) => {
+    writeAgent(join(cwd, ".claude", "agents"), "empty-model-agent", frontmatter);
+    const input = agentInput({ subagent_type: "empty-model-agent" });
+    expect(await routedInput(input, { OMC_JEV_MODEL_ROUTING_ALL_AGENTS: "1" })).toEqual({ ...input.tool_input, model: "sonnet", effort: "medium" });
+    expect(requests).toHaveLength(1);
+  }, 15000);
+
   it("asks about a user agent whose definition has no model or inherits", async () => {
     writeAgent(join(cwd, "claude", "agents"), "plain-agent", "");
     writeAgent(join(cwd, "claude", "agents"), "inheriting-agent", "model: inherit\n");
