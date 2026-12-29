@@ -317,6 +317,32 @@ describe('recordSessionMetrics - session state directory', () => {
     expect(metrics.modes_used).toEqual(['autopilot', 'ralph']);
   });
 
+  it('includes session-scoped ultrawork state in the duration lookup', () => {
+    writeSessionState('current-session', 'ultrawork-state.json', {
+      active: true,
+      session_id: 'current-session',
+      started_at: '2026-02-11T10:00:00.000Z',
+    });
+
+    const metrics = recordSessionMetrics(tmpDir, makeInput());
+
+    expect(metrics.started_at).toBe('2026-02-11T10:00:00.000Z');
+    expect(metrics.duration_ms).toBeDefined();
+  });
+
+  it('includes session-scoped ultragoal state in the duration lookup', () => {
+    writeSessionState('current-session', 'ultragoal-state.json', {
+      active: true,
+      session_id: 'current-session',
+      started_at: '2026-02-11T10:00:00.000Z',
+    });
+
+    const metrics = recordSessionMetrics(tmpDir, makeInput());
+
+    expect(metrics.started_at).toBe('2026-02-11T10:00:00.000Z');
+    expect(metrics.duration_ms).toBeDefined();
+  });
+
   it('skips state of another session, in its own directory and in the legacy files', () => {
     writeSessionState('other-session', 'autopilot-state.json', {
       active: true,

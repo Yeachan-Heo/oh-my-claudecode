@@ -201,6 +201,15 @@ function readSessionOwnedModeStates(
   return owned;
 }
 
+// Modes whose session-owned state can hold the session's start time. SESSION_END_MODE_STATE_FILES omits ultrawork and
+// ultragoal because they are not session-end cleanup files, but keyword-detector writes them under
+// state/sessions/<session>/ as well.
+const SESSION_START_MODE_NAMES: readonly string[] = [
+  ...SESSION_END_MODE_STATE_FILES.map(({ mode }) => mode),
+  'ultrawork',
+  'ultragoal',
+];
+
 /**
  * Detect which modes were used during the session. The session's own state decides when it has any; otherwise the legacy
  * state files count, except those that name another session.
@@ -272,7 +281,7 @@ function earliestStartedAt(values: readonly unknown[]): string | undefined {
 export function getSessionStartTime(directory: string, sessionId?: string): string | undefined {
   if (sessionId) {
     const sessionStart = earliestStartedAt(
-      readSessionOwnedModeStates(directory, sessionId, SESSION_END_MODE_STATE_FILES.map(({ mode }) => mode))
+      readSessionOwnedModeStates(directory, sessionId, SESSION_START_MODE_NAMES)
         .map(({ state }) => state.started_at),
     );
     if (sessionStart) return sessionStart;
