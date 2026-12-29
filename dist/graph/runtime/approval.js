@@ -69,7 +69,11 @@ export function createStdinApprovalGate(input) {
                 }
             });
         }
-        readlineInterface.resume();
+        // Node 24 throws ERR_USE_AFTER_CLOSE when resume() or pause() runs on a
+        // closed interface, so neither may be called after the close event.
+        if (!streamClosed) {
+            readlineInterface.resume();
+        }
         return readlineInterface;
     }
     /**
@@ -77,7 +81,9 @@ export function createStdinApprovalGate(input) {
      * rather than closed: closing it drops a last line that has no newline yet (`printf 'y\ny'`) before the next prompt.
      */
     function releaseInterface() {
-        readlineInterface?.pause();
+        if (!streamClosed) {
+            readlineInterface?.pause();
+        }
     }
     /** Resolves with the next line, or null when the stream hit EOF/closed. */
     function readLine() {

@@ -1,6 +1,10 @@
-# oh-my-claudecode v5.31.0: opt-in features, automatic checkpoints, and quieter hooks
+# oh-my-claudecode v5.31.1: opt-in features, automatic checkpoints, and quieter hooks
 
 ## Release Notes
+
+v5.31.0 was tagged but not published: its release tests failed on Node 24 before anything was published, so this release replaces it.
+
+The stdin approval prompt no longer calls pause or resume on a closed readline interface under Node 24, so a prompt whose input closed fails closed to `denied` instead of rejecting with `ERR_USE_AFTER_CLOSE`.
 
 #6267 stops `context-guard-stop` from blocking a stop to ask for `/compact`; it shows one notice per session and continues. #6296 stops `post-tool-verifier` from repeating the same success advisories on every tool call, so hook context stays bounded.
 
@@ -135,7 +139,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.31.0
+npm install -g oh-my-claude-sisyphus@5.31.1
 ```
 
 **Claude Code plugin:**
@@ -144,10 +148,10 @@ npm install -g oh-my-claude-sisyphus@5.31.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.30.1...v5.31.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.30.1...v5.31.1
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@Bensonluo @iyoda @maciejdrazkowski @seunggabi @xqnode @Yeachan-Heo
+@Bensonluo @iyoda @maciekod @seunggabi @xqnode @Yeachan-Heo

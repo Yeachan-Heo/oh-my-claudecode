@@ -371963,11 +371963,15 @@ function createStdinApprovalGate(input) {
         }
       });
     }
-    readlineInterface.resume();
+    if (!streamClosed) {
+      readlineInterface.resume();
+    }
     return readlineInterface;
   }
   function releaseInterface() {
-    readlineInterface?.pause();
+    if (!streamClosed) {
+      readlineInterface?.pause();
+    }
   }
   function readLine() {
     if (streamClosed) {

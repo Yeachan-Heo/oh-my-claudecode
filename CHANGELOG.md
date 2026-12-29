@@ -1,6 +1,10 @@
-# oh-my-claudecode v5.31.0: opt-in features, automatic checkpoints, and quieter hooks
+# oh-my-claudecode v5.31.1: opt-in features, automatic checkpoints, and quieter hooks
 
 ## Release Notes
+
+v5.31.0 was tagged but not published: its release tests failed on Node 24 before anything was published, so this release replaces it.
+
+The stdin approval prompt no longer calls pause or resume on a closed readline interface under Node 24, so a prompt whose input closed fails closed to `denied` instead of rejecting with `ERR_USE_AFTER_CLOSE`.
 
 #6267 stops `context-guard-stop` from blocking a stop to ask for `/compact`; it shows one notice per session and continues. #6296 stops `post-tool-verifier` from repeating the same success advisories on every tool call, so hook context stays bounded.
 
@@ -127,3 +131,9 @@ Removed:
 
 - **50 PRs merged** | **7 new features** | **29 bug fixes** | **0 security/hardening improvements** | **14 other changes**
 - **Counted separately:** **118 PRs contained in #6134** | **4 PRs contained in #6240**
+
+## Contributors
+
+Thank you to all contributors who made this release possible!
+
+@Bensonluo @iyoda @maciekod @seunggabi @xqnode @Yeachan-Heo
