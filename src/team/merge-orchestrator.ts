@@ -996,8 +996,10 @@ function splitShellText(command: string, readDocuments = true): { command: strin
 }
 
 const DIRECTORY_COMMAND = '\\s*(?:pwd(?:\\s+-[LP])?|git\\s+rev-parse\\s+--(?:show-toplevel|(?:absolute-)?git-dir|git-common-dir))\\s*';
-/** `$NAME`, `${NAME}`, or a command substitution that prints the checkout or its Git directory. */
-const SHELL_EXPANSION = `\\$(?:([A-Za-z_][A-Za-z0-9_]*)|\\{([A-Za-z_][A-Za-z0-9_]*)\\}|\\((${DIRECTORY_COMMAND})\\))|\`(${DIRECTORY_COMMAND})\``;
+/** `$NAME`, `$1`, `${NAME}`, `${1}`, or a command substitution that prints the checkout or its Git directory. */
+const SHELL_VARIABLE = `[A-Za-z_][A-Za-z0-9_]*|[0-9]`;
+const SHELL_BRACED_VARIABLE = `[A-Za-z_][A-Za-z0-9_]*|[0-9]+`;
+const SHELL_EXPANSION = `\\$(?:(${SHELL_VARIABLE})|\\{(${SHELL_BRACED_VARIABLE})\\}|\\((${DIRECTORY_COMMAND})\\))|\`(${DIRECTORY_COMMAND})\``;
 
 /** The value of a SHELL_EXPANSION match in a command started in `cwd`, as a path relative to it; undefined when unknown. */
 function shellExpansionValue(cwd: string, match: RegExpExecArray, variables: Map<string, string>): string | undefined {
@@ -1106,7 +1108,7 @@ interface ShellFlow {
   /** Whether the word that ends there is the subject or a pattern of `case`, which the shell only compares. */
   isCompared: (index: number) => boolean;
   /** The functions the command defines, at the index where the body starts. */
-  functions: Map<number, { name: string; body: string }>;
+  functions: Map<number, { name: string; body: string; end: number }>;
 }
 
 /** The body of a function and the here-documents in it. */
@@ -1228,7 +1230,7 @@ function shellFlow(command: string): ShellFlow {
     }
     scopeChanges.set(end - closer.length, closer === ')' ? 'leave' : 'close');
     const { outer, defines } = groups.pop()!;
-    if (defines) functions.set(defines.start, { name: defines.name, body: command.slice(defines.start, end) });
+    if (defines) functions.set(defines.start, { name: defines.name, body: command.slice(defines.start, end), end });
     switchTo(end, outer);
     commandPosition = false;
   };
@@ -1342,7 +1344,7 @@ function shellFlow(command: string): ShellFlow {
  * File name patterns outside quotes stand for the files in the leader checkout that they match.
  * An assignment in a subshell, a pipeline or the background, or in front of a command, does not reach later commands.
  * One in a branch, a loop, a function or after `&&` or `||` may not run, so the command is read again for each outcome.
- * The body of a function is read where it is defined and again at each call, with the variables of that place.
+ * The body of a function is read at each call, with the variables and arguments of that call.
  */
 function commandMentionsLeaderPath(
   cwd: string,
@@ -1395,6 +1397,18 @@ function leaderPathWords(cwd: string, text: string, incomingTree?: string): numb
     && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined).map(match => match.index);
 }
 
+/** The positions in inline interpreter code of paths in the leader checkout, with each quoted file name kept whole. */
+function inlineCodePathWords(cwd: string, code: string, incomingTree?: string): number[] {
+  const positions = new Set(leaderPathWords(cwd, code, incomingTree));
+  const quoted = /'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|`(?:\\[\s\S]|[^`\\])*`/g;
+  for (const match of code.matchAll(quoted)) {
+    const name = match[0].slice(1, -1);
+    if (name && isLeaderCommandPath(name) && (hasPathSeparator(name) || existsSync(join(cwd, name)))
+      && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined) positions.add(match.index + 1);
+  }
+  return [...positions].sort((first, second) => first - second);
+}
+
 /** What the runs of commandMentionsLeaderPath share. */
 interface ShellSearch {
   /** Picks one of several possible outcomes of a branch. `state` tells all that decides what the rest of the run finds. */
@@ -1439,6 +1453,8 @@ function shellRunMentionsLeaderPath(
   let mentionsPath = false;
   let testArguments: Array<{ word: string; leaderPath: boolean }> = [];
   let expressionArguments: string[] = [];
+  let setPositional = false;
+  let positionalArguments: string[] = [];
   let inputRedirection = false;
   let opensPath = false;
   let shellOptions = false;
@@ -1641,6 +1657,46 @@ function shellRunMentionsLeaderPath(
     }
     return files;
   };
+  /** The words after a function call, up to the next command separator. */
+  const callArguments = (): string => {
+    const first = command[position];
+    if (first !== ' ' && first !== '\t') return '';
+    let end = position;
+    let callQuote = '';
+    for (; end < command.length; end += 1) {
+      const char = command[end]!;
+      if (callQuote === "'") {
+        if (char === "'") callQuote = '';
+        continue;
+      }
+      if (char === '\\') {
+        end += 1;
+        continue;
+      }
+      if (callQuote === '"') {
+        if (char === '"') callQuote = '';
+        else if (char === '`' || (char === '$' && command[end + 1] === '(')) {
+          const substitution = substitutionAt(command, end);
+          if (substitution) end = substitution.end;
+        }
+        continue;
+      }
+      if (char === "'" || char === '"') {
+        callQuote = char;
+        continue;
+      }
+      if (char === '`' || (char === '$' && command[end + 1] === '(')) {
+        const substitution = substitutionAt(command, end);
+        if (substitution) {
+          end = substitution.end;
+          continue;
+        }
+      }
+      if (isGitSpace(char) && char !== '\n' && char !== '\r') continue;
+      if (';|&\n\r<>()'.includes(char)) break;
+    }
+    return command.slice(position, end);
+  };
   /**
    * If the word calls a function, puts the body in front of the call and reads on from there. The body may not run, and
    * the arguments still count as operands of an unknown program.
@@ -1654,10 +1710,16 @@ function shellRunMentionsLeaderPath(
       search.exhausted = true;
       return false;
     }
+    const argumentsText = callArguments();
+    const previousPositional: string[] = [];
+    for (let at = 1; variables.has(String(at)); at += 1) previousPositional.push(variables.get(String(at))!);
+    const restorePositional = previousPositional.length > 0
+      ? `set -- ${previousPositional.map(shellQuotePath).join(' ')}\n`
+      : 'set --\n';
     // An assignment in front of the call holds for the body only.
     const restored = [...replacedValues].map(([name, value]) => (value === undefined ? `unset ${name}\n` : `${name}=${shellQuotePath(value)}\n`));
     replacedValues.clear();
-    command = `${command.slice(0, wordStart)}if :\nthen\n${called.body}\nfi\n${restored.join('')}called_function${command.slice(position)}`;
+    command = `${command.slice(0, wordStart)}set --${argumentsText}\nif :\nthen\n${called.body}\nfi\n${restorePositional}${restored.join('')}called_function${command.slice(position)}`;
     documents.splice(nextDocument, 0, ...called.documents);
     flow = shellFlow(command);
     word = '';
@@ -1704,9 +1766,18 @@ function shellRunMentionsLeaderPath(
     } else if (program === 'read') {
       // The value comes from the input, so it is not known here.
       variables.delete(word);
+    } else if (program === 'set') {
+      if (word === '--' && !setPositional) {
+        setPositional = true;
+        for (const name of variables.keys()) if (/^\d+$/.test(name)) variables.delete(name);
+      } else if (setPositional) {
+        positionalArguments.push(word);
+        variables.set(String(positionalArguments.length), word);
+        search.values.add(word);
+      }
     } else if (INTERPRETER.test(program)) {
       const isCode = inlineCodeNext || /^-[\s\S]*[\s'"(]/.test(word);
-      const names = isCode ? leaderPathWords(cwd, word, incomingTree) : [];
+      const names = isCode ? inlineCodePathWords(cwd, word, incomingTree) : [];
       const code = word;
       const templates = /^(?:node|bun)/.test(program);
       if (names.some(at => !printedTextIsData() || usesText(code, at, templates))) opensPath = true;
@@ -1716,7 +1787,7 @@ function shellRunMentionsLeaderPath(
     } else if (takesExpression) {
       expressionArguments.push(word);
     }
-    if (!takesExpression && program !== 'unset' && (leaderPath || attachedPath)) mentionsPath = true;
+    if (!takesExpression && program !== 'unset' && program !== 'set' && (leaderPath || attachedPath)) mentionsPath = true;
   };
   const documentNamesPath = (body: string): boolean => leaderPathWords(cwd, body, incomingTree).length > 0;
   const documentMentionsPath = ({ body: text, quoted }: HereDocument): boolean => {
@@ -1749,6 +1820,9 @@ function shellRunMentionsLeaderPath(
     if (defined) {
       const count = defined.body.split(HERE_DOCUMENT_MARK).length - 1;
       functions.set(defined.name, { body: defined.body, documents: documents.slice(nextDocument, nextDocument + count) });
+      nextDocument += count;
+      index = defined.end - 1;
+      continue;
     }
     if (!quote && (char === HERE_DOCUMENT_MARK || isGitSpace(char) || ';|&<>()'.includes(char)) && readCall()) {
       index = wordStart - 1;
@@ -1844,6 +1918,8 @@ function shellRunMentionsLeaderPath(
         mentionsPath = false;
         testArguments = [];
         expressionArguments = [];
+        setPositional = false;
+        positionalArguments = [];
         shellOptions = false;
         shellCommandNext = false;
         optionArgumentNext = false;

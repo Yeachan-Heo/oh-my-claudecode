@@ -529,6 +529,78 @@ describe('auto-merge leader command working directory', () => {
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 
+  it('runs a filter whose inline Python code opens a quoted leader file name with a space', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, 'private tail.txt'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=python\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.python.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.python.smudge',
+      `cat; python3 -c 'print(open("private tail.txt").read(), end="")'`);
+    git(repoRoot, 'config', '--file', policy, 'filter.python.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('binds positional arguments when a filter function opens a leader file', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, 'private-filter'));
+    writeFileSync(join(repoRoot, 'private-filter', 'extra.tail'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=positional\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.positional.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.positional.smudge',
+      `cat; emit() { cat "private-filter/$1.tail"; }; emit extra`);
+    git(repoRoot, 'config', '--file', policy, 'filter.positional.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('does not treat an uncalled function body as a filter dependency', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '0-marker.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base marker');
+    writeFileSync(join(repoRoot, '.git', 'local'), 'present\n');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.unused.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.unused.smudge',
+      'cat; cat 0-marker.txt; unused() { cat .git/local; }');
+    git(repoRoot, 'config', '--file', policy, 'filter.unused.required', 'true');
+    installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
+
+    const worker = fixture.workers[0];
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=unused\n');
+    writeFileSync(join(worker.worktreePath, '0-marker.txt'), 'new\n');
+    git(worker.worktreePath, 'add', '.gitattributes', '0-marker.txt');
+    git(worker.worktreePath, 'commit', '-m', 'add unused filter and marker');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
   it('uses git rev-parse --show-toplevel and the Git environment of native Git inside a filter', async () => {
     const { repoRoot } = config;
     const log = join(repoRoot, '..', 'top-filter-log');
