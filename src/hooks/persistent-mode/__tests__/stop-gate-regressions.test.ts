@@ -635,6 +635,36 @@ describe('Stop gate regressions', () => {
       expect(run.blocks).toBe(true);
       expect(run.message).toContain('CODEX CRITIC REJECTED');
     });
+
+    it('keeps the findings of a multi-line Codex rejection in the persisted feedback and continuation prompt', async () => {
+      const sessionId = 'codex-run-reject-findings';
+      const run = await codexRun(sessionId, {
+        stdout: `**VERDICT: REJECT**\nCritical: the guard has no regression test.\nFix: add a test for the caller path.\n`,
+      });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('Critical: the guard has no regression test.');
+      expect(run.message).toContain('Fix: add a test for the caller path.');
+      const state = JSON.parse(
+        readFileSync(join(sessionDir(sessionId), 'ralph-verification-state.json'), 'utf8'),
+      ) as { architect_feedback?: string };
+      expect(state.architect_feedback).toContain('**VERDICT: REJECT**');
+      expect(state.architect_feedback).toContain('Critical: the guard has no regression test.');
+      expect(state.architect_feedback).toContain('Fix: add a test for the caller path.');
+    });
+
+    it('bounds long Codex rejection feedback', async () => {
+      const sessionId = 'codex-run-reject-long';
+      const run = await codexRun(sessionId, {
+        stdout: `**VERDICT: REJECT**\n${'a'.repeat(10_000)}END\n`,
+      });
+      expect(run.blocks).toBe(true);
+      const state = JSON.parse(
+        readFileSync(join(sessionDir(sessionId), 'ralph-verification-state.json'), 'utf8'),
+      ) as { architect_feedback?: string };
+      expect(state.architect_feedback).toContain('**VERDICT: REJECT**');
+      expect(state.architect_feedback).not.toContain('END');
+      expect(state.architect_feedback?.length).toBeLessThanOrEqual(2000);
+    });
   });
 
   describe('reviewer attribution through proxy tool names', () => {

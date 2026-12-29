@@ -1207,18 +1207,27 @@ function readCodexRunReplies(
 // REJECTED is the word the Ralph verification prompt asks for ("If APPROVED ... If REJECTED").
 const NON_APPROVAL_VERDICT = '(?:REJECTED|REJECT|ITERATE)';
 const CODEX_VERDICT_LINE = new RegExp(`^VERDICT:[*\\s]*${NON_APPROVAL_VERDICT}\\b|^${NON_APPROVAL_VERDICT}(?:$|[:.,;]| - )`, 'i');
+const MAX_CODEX_REJECTION_FEEDBACK_CHARS = 2000;
 
 /**
  * The verdict of a Codex reply, read line by line. A line rejects when it is `VERDICT:` followed by a non-approval verdict,
  * or starts with one and ends there or continues with `:`, `.`, `,`, `;` or ` - `. Markdown markers, `#`, `>`, `-`, backticks
  * and spaces are removed from the start and end of the line first. Other prose does not reject, so "No critical issues
- * found." or "Rejected inputs are handled correctly." do not.
+ * found." or "Rejected inputs are handled correctly." do not. The feedback keeps the verdict line and the findings after
+ * it, bounded so a long reply cannot bloat the verification state or continuation prompt.
  */
 function codexReplyVerdict(text: string): { rejected: boolean; feedback: string } {
-  for (const raw of text.split('\n')) {
-    const line = raw.replace(/^[\s*#>\-`]+|[\s*#>\-`]+$/g, '');
+  const lines = text.split('\n');
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].replace(/^[\s*#>\-`]+|[\s*#>\-`]+$/g, '');
     if (CODEX_VERDICT_LINE.test(line)) {
-      return { rejected: true, feedback: line };
+      const feedback = lines.slice(index).join('\n').trim();
+      return {
+        rejected: true,
+        feedback: feedback.length > MAX_CODEX_REJECTION_FEEDBACK_CHARS
+          ? `${feedback.slice(0, MAX_CODEX_REJECTION_FEEDBACK_CHARS - 1)}…`
+          : feedback,
+      };
     }
   }
   return { rejected: false, feedback: '' };
