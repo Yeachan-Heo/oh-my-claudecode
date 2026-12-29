@@ -401,6 +401,112 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(listCheckpoints(dir)).toHaveLength(1);
     });
 
+    it.each([
+      ['acp_run', 'cwd'],
+      ['debug', 'cwd'],
+      ['python_repl', 'projectDir'],
+    ])('saves the repository that %s names in %s, not the one of the session', async (tool, field) => {
+      const { dir, call } = dirtyRepo();
+      const other = gitRepo();
+      writeFileSync(join(other, 'a.txt'), 'work in the other repository\n');
+      const hook = (cwd: string) => runHook(
+        PRE_TOOL_ENFORCER,
+        { session_id: 's1', cwd, tool_name: `mcp__t__${tool}`, tool_input: { [field]: other } },
+        cwd,
+        hookEnv(tempDir('omc-auto-home-'), { OMC_PRESERVE_DIRTY: '1' }),
+      );
+      await hook(dir);
+      const saved = () => listCheckpoints(other).filter((entry) => entry.label.startsWith('work '));
+      expect(saved()).toHaveLength(1);
+      expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(0);
+
+      // The session itself needs no repository.
+      writeFileSync(join(other, 'a.txt'), 'more work in the other repository\n');
+      await hook(tempDir('omc-auto-plain-'));
+      expect(saved()).toHaveLength(2);
+
+      // A relative path starts at the project directory, where the tool server runs, also after a cd in the session.
+      vi.stubEnv('CLAUDE_PROJECT_DIR', dir);
+      mkdirSync(join(dir, 'sub'));
+      expect(await saveWork({ ...call, cwd: other, toolName: tool, input: { [field]: 'sub' } })).toBeUndefined();
+      expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(1);
+    });
+
+    it.each(['no-such-directory', 'a.txt', 'x'.repeat(300)])('saves the repository of the session when a call names %s as its directory', async (cwd) => {
+      const { dir, call } = dirtyRepo();
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: join(dir, cwd) } })).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('saves the repository of the session when a call names a directory that cannot be entered', async () => {
+      const { dir, call } = dirtyRepo();
+      const closed = join(tempDir('omc-auto-closed-'), 'closed');
+      mkdirSync(join(closed, '.git'), { recursive: true });
+      chmodSync(closed, 0o000);
+      try {
+        expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: closed } })).toBeUndefined();
+      } finally {
+        chmodSync(closed, 0o700);
+      }
+      expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it.skipIf(process.platform === 'win32')('makes the shadow repository again when the time limit cut its creation short', () => {
+      const dir = tempDir('omc-auto-plain-');
+      vi.stubEnv('OMC_STATE_DIR', '');
+      vi.stubEnv('HOME', tempDir('omc-auto-home-'));
+      mkdirSync(join(dir, 'node_modules'));
+      writeFileSync(join(dir, 'node_modules', 'm.js'), 'm\n');
+      writeFileSync(join(dir, 'a.txt'), 'a\n');
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" config core.bare false "*) sleep 20 >/dev/null 2>&1 ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+      const path = process.env.PATH ?? '';
+      vi.stubEnv('PATH', `${bin}:${path}`);
+      expect(() => recordWorkPoint(dir, 'work s1/main: before Bash', { shadowFallback: true, timeoutMs: 2000 })).toThrow(/timed out|time limit/);
+      vi.stubEnv('PATH', path);
+
+      const id = createCheckpoint(dir, 'after', { shadowFallback: true });
+      const [state] = readdirSync(process.env.HOME!, { recursive: true, encoding: 'utf8' }).filter((name) => /checkpoints[\\/][0-9a-f]{32}\.git$/.test(name));
+      expect(git(join(process.env.HOME!, state), ['ls-tree', '-r', '--name-only', id])).toBe('a.txt');
+    });
+
+    it('keeps the pause after a failure and the filter notice apart for each repository', async () => {
+      const { dir, call } = dirtyRepo();
+      const other = gitRepo();
+      const inOther = { ...call, toolName: 'mcp__t__acp_run', input: { cwd: other } };
+      expect(await saveWork({ ...inOther, timeoutMs: 0 })).toContain(WORK_POINT_FAILED_NOTICE);
+      expect(await saveWork(inOther)).toBeUndefined();
+      expect(listCheckpoints(other)).toHaveLength(0);
+      expect(await saveWork(call)).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(1);
+
+      for (const repo of [dir, gitRepo()]) {
+        git(repo, ['config', 'filter.x.clean', 'cat']);
+        const named = { ...call, toolName: 'mcp__t__acp_run', input: { cwd: repo } };
+        expect(await saveWork(named)).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+        expect(await saveWork(named)).toBeUndefined();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32').each([
+      ['the search for the repository', 'rev-parse --show-toplevel'],
+      ['the search for filters', 'config --includes'],
+    ])('counts %s in the time limit', async (_name, slowCall) => {
+      const { dir, call } = dirtyRepo();
+      await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir: call.stateDir });
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" ${slowCall} "*) sleep 20 >/dev/null 2>&1 ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+      const started = Date.now();
+      expect(await saveWork({ ...call, timeoutMs: 1000 })).toContain(WORK_POINT_FAILED_NOTICE);
+      expect(await onPreTool({ ...call, timeoutMs: 1000 })).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+      expect(Date.now() - started).toBeLessThan(12_000);
+      vi.unstubAllEnvs();
+      expect(listCheckpoints(dir)).toHaveLength(0);
+    });
+
     it('covers a program of the project that has the name of a read command', async () => {
       const { dir, call } = dirtyRepo();
       expect(await saveWork({ ...call, command: 'ls' })).toBeUndefined();
