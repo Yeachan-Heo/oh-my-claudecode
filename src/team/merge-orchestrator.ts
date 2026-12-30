@@ -840,6 +840,8 @@ function formatWorkerBaseRewrittenMessage(input: {
   leaderBranch: string;
   /** Newest former leader commit the worker branch still contains, if any. */
   staleBaseSha?: string;
+  /** The leader still has the known base, but nothing proves where the worker's newer commits come from. */
+  unproven: boolean;
 }): string {
   const steps = [
     ...(input.staleBaseSha
@@ -848,6 +850,16 @@ function formatWorkerBaseRewrittenMessage(input: {
     `Check \`git log ${input.leaderBranch}..${input.workerBranch}\`: it must not list commits dropped from \`${input.leaderBranch}\` on purpose.`,
     `In the leader's worktree, run \`git merge ${input.workerBranch}\`. Automatic merging of ${input.workerName} resumes after that; until then the worker should not commit.`,
   ];
+  if (input.unproven) {
+    return [
+      `## Auto-merge held: the commits of ${input.workerName} could not be checked`,
+      '',
+      `Git's records do not show whether commits on \`${input.workerBranch}\` come from a version of \`${input.leaderBranch}\` that was changed later.`,
+      'They are not merged automatically, because that could bring back work the leader dropped.',
+      '',
+      ...steps.map((step, index) => `${index + 1}. ${step}`),
+    ].join('\n');
+  }
   return [
     `## Auto-merge held: ${input.workerName} is based on a commit the leader no longer has`,
     '',
@@ -1110,15 +1122,14 @@ export async function startMergeOrchestrator(
     }
     if (baseSha && entry.rewrittenBaseReported === baseSha) return;
     let staleBaseSha: string | undefined;
+    let unproven: boolean;
     try {
       // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
       if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
       staleBaseSha = formerLeaderCommit(tips);
-      if (!staleBaseSha && (!baseSha || isAncestor(baseSha, tips.leaderSha))) {
-        // The reported base is still on the leader. A settled check shows the last check could not prove the worker's
-        // own commits, so the leader is told once; registration or an unsettled look may still resolve without it.
-        if (!settled) return;
-      }
+      unproven = !staleBaseSha && (!baseSha || isAncestor(baseSha, tips.leaderSha));
+      // Before a poll has checked the worker, its base may still be proven.
+      if (unproven && (!settled || entry.rewrittenBaseReported !== undefined)) return;
     } catch {
       // Git could not tell; the message is owed until a later check can.
       entry.noticeOwed = true;
@@ -1127,13 +1138,14 @@ export async function startMergeOrchestrator(
     }
     // The branch still ends at a former leader commit: there is no worker commit to hold yet.
     if (staleBaseSha === tips.workerSha) return;
-    const reported = baseSha ?? staleBaseSha;
+    const reported = baseSha ?? staleBaseSha ?? entry.heldTipSha;
     if (entry.rewrittenBaseReported === reported) return;
     const told = await tellLeader(entry, formatWorkerBaseRewrittenMessage({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
       leaderBranch: config.leaderBranch,
       staleBaseSha,
+      unproven,
     }));
     if (!told) return;
     entry.rewrittenBaseReported = reported;
@@ -1738,46 +1750,36 @@ export async function startMergeOrchestrator(
       && entries[entries.length - 1]!.newSha === leaderSha;
   }
 
-  /** Paths changed by a non-merge commit against its parent. */
-  function commitChangedPaths(sha: string): string[] {
-    return gitOutput(
-      config.repoRoot, 'diff-tree', '--root', '--no-commit-id', '-r', '--name-only', '--no-renames', sha,
-    ).split('\n').filter(Boolean);
+  /**
+   * Whether a rebase, merge or reset moved the worker after originalSha was its tip. Git then saves the tip from before in
+   * the worktree's ORIG_HEAD, also without reflogs. Commits alone leave it unchanged.
+   */
+  function workerMovedAfter(originalSha: string, worktreePath: string): boolean {
+    let before: string;
+    try {
+      before = gitOutput(worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD').trim();
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return false;
+      throw err;
+    }
+    return isMissingObject(before) || isAncestor(originalSha, before);
   }
 
   /**
-   * Whether a worker tip that lacks leaderTip may have taken a leader version that was later amended, rebased or reset.
-   * Without a complete leader reflog, the worker's commits since originalSha are only trusted when none of them is a
-   * merge, touches leader work added since originalSha, or copies a leader commit's change with another id.
+   * Whether a worker tip that still contains originalSha may have taken a leader version that was dropped since,
+   * without a reflog to show it. A complete leader reflog settles it instead: workerStatus() then finds a removed
+   * leader commit in the worker.
    */
-  function mayHaveTakenNewerLeader(leaderTip: string, originalSha: string, workerSha: string, leaderSha: string): boolean {
-    if (leaderReflogIsComplete(leaderSha)) return false;
-    // The leader no longer contains the saved worker tip: a rewrite or reset may have dropped work the worker holds.
-    if (!isAncestor(originalSha, leaderSha)) return true;
-    if (workerSha === originalSha) return false;
-    if (gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--merges', `${originalSha}..${workerSha}`) !== '') {
-      return true;
-    }
-    // The worker holds the saved leader tip and moved since: it may have taken a newer leader version.
-    if (isAncestor(leaderTip, workerSha)) return true;
-    const newCommits = gitOutput(config.repoRoot, 'rev-list', '--reverse', `${originalSha}..${workerSha}`)
-      .split('\n').filter(Boolean);
-    if (newCommits.length === 0) return false;
-    const leaderCommits = gitOutput(
-      config.repoRoot, 'rev-list', '--no-merges', `${originalSha}..${leaderSha}`,
-    ).split('\n').filter(Boolean);
-    if (leaderCommits.length === 0) return false;
-    const leaderPaths = new Set(leaderCommits.flatMap((sha) => commitChangedPaths(sha)));
-    if (leaderPaths.size > 0
-        && newCommits.some((sha) => commitChangedPaths(sha).some((path) => leaderPaths.has(path)))) {
-      return true;
-    }
-    const workerPatches = patchSetNotIn(workerSha, originalSha);
-    const leaderPatches = patchSetNotIn(leaderSha, originalSha);
-    return newCommits.some((sha) => {
-      const patchId = workerPatches.byCommit.get(sha);
-      return patchId !== undefined && leaderPatches.ids.has(patchId);
-    });
+  function mayHaveTakenNewerLeader(
+    leaderTip: string, originalSha: string, workerSha: string, leaderSha: string, worktreePath: string,
+  ): boolean {
+    if (workerSha === originalSha || leaderReflogIsComplete(leaderSha)) return false;
+    if (gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--merges', `${originalSha}..${workerSha}`) !== '') return true;
+    // A linear history keeps originalSha through a rebase only if that leader version contained it.
+    const originalInLeader = isAncestor(originalSha, leaderSha);
+    if (isAncestor(leaderTip, workerSha)) return originalInLeader || !isAncestor(leaderTip, originalSha);
+    // An amended, replaced or rebased leader commit does not contain leaderTip and looks like the worker's own commit.
+    return originalInLeader && workerMovedAfter(originalSha, worktreePath);
   }
 
   /**
@@ -1835,14 +1837,14 @@ export async function startMergeOrchestrator(
         // unknown, also when it moved forward first and back to the saved tip afterwards.
         return isAncestor(originalSha, workerSha) && isAncestor(evidence.leaderSha, leaderSha)
           && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
-          && !mayHaveTakenNewerLeader(evidence.leaderSha, originalSha, workerSha, leaderSha)
+          && !mayHaveTakenNewerLeader(evidence.leaderSha, originalSha, workerSha, leaderSha, worktreePath)
           ? { base: baseSha }
           : {};
       }
       const kept = unchanged || (target !== undefined && isAncestor(originalSha, workerSha)
         && (gitObjectMissing(config.repoRoot, target)
           || ((!isAncestor(target, workerSha) || isAncestor(target, originalSha))
-            && !mayHaveTakenNewerLeader(target, originalSha, workerSha, leaderSha))));
+            && !mayHaveTakenNewerLeader(target, originalSha, workerSha, leaderSha, worktreePath))));
       if (kept && baseSha && ontoSha) {
         return isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha) && isAncestor(ontoSha, leaderSha)
           ? { base: baseSha }
@@ -1863,7 +1865,7 @@ export async function startMergeOrchestrator(
       if (!savedLeaderSha || !baseSha) return { unproven: true };
       return isAncestor(originalSha, workerSha) && isAncestor(savedLeaderSha, leaderSha)
         && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
-        && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha)
+        && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha, worktreePath)
         ? { base: baseSha }
         : { unproven: true };
     }

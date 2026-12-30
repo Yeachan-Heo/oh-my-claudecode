@@ -496,12 +496,15 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(isAncestor(repoRoot, later, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
     expect(drained.unmerged).toEqual([{ workerName: 'worker-1', reason: 'worker-base-unknown' }]);
     expect(heldNoticeCount(inboxBeforeShutdown)).toBe(1);
-    expect(inboxBeforeShutdown).toContain('## Auto-merge held: worker-1');
+    expect(inboxBeforeShutdown).toContain('## Auto-merge held: the commits of worker-1 could not be checked');
     expect(inboxBeforeShutdown).toContain('git merge');
     expect(heldNoticeCount(leaderInbox(repoRoot, teamName))).toBe(1);
   }, 30_000);
 
-  it('holds a worker that took an amended ordinary leader commit which was undone', async () => {
+  it.each([
+    ['an amended ordinary leader commit', false],
+    ['a leader commit that replaced one in another file', true],
+  ])('holds a worker that took %s which was undone', async (_name, replaced) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -533,7 +536,7 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     await first.drainAndStop();
     active = undefined;
 
-    const dropped = commitWithFile(repoRoot, advance, [merged], { path: 'removed.txt', content: 'removed\n' }, 'amended ordinary');
+    const dropped = commitWithFile(repoRoot, replaced ? merged : advance, [merged], { path: 'removed.txt', content: 'removed\n' }, 'amended ordinary');
     git(repoRoot, 'update-ref', leaderRef, dropped);
     git(worker.worktreePath, 'rebase', '-q', dropped);
     git(repoRoot, 'update-ref', leaderRef, advance);

@@ -851,6 +851,11 @@ export function ensureWorkerWorktree(
         : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
     : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
   execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+  if (options.resumeBranch === undefined) {
+    // Creating a worktree saves its start commit as ORIG_HEAD. Without it, a later ORIG_HEAD shows that the worker was
+    // rebased, merged or reset. A resumed branch can have been moved before, so it keeps the entry.
+    execFileSync('git', ['update-ref', '-d', 'ORIG_HEAD'], { cwd: wtPath, stdio: 'pipe', windowsHide: true });
+  }
 
   const info: EnsureWorkerWorktreeResult = {
     path: wtPath,
