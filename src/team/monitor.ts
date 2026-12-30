@@ -35,6 +35,7 @@ import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { assertTeamInstanceUnderLock } from './team-instance.js';
 import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
+import { mergeWorkerInboxPreservingNotices, readExistingInbox } from './worker-bootstrap.js';
 
 // ---------------------------------------------------------------------------
 // State I/O helpers (self-contained, no external deps beyond fs)
@@ -937,7 +938,9 @@ export async function writeWorkerInbox(
   content: string,
   cwd: string,
 ): Promise<void> {
-  await writeAtomic(absPath(cwd, TeamPaths.inbox(teamName, workerName)), content);
+  const p = absPath(cwd, TeamPaths.inbox(teamName, workerName));
+  const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(p), content);
+  await writeAtomic(p, merged);
 }
 
 // ---------------------------------------------------------------------------

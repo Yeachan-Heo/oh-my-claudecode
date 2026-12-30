@@ -1,4 +1,4 @@
-import { mkdir, writeFile, appendFile } from 'fs/promises';
+import { mkdir, readFile, writeFile, appendFile } from 'fs/promises';
 import { join, dirname } from 'path';
 import { sanitizePromptContent } from '../agents/prompt-helpers.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
@@ -448,8 +448,62 @@ ${cursorReviewer
 ${bootstrapInstructions ? `## Role Context\n${bootstrapInstructions}\n` : ''}`;
 }
 
+export const INBOX_SECTION_DELIMITER = '\n\n---\n';
+
+const PRESERVED_INBOX_NOTICE_PREFIXES = [
+  '### Rebase conflict: ',
+  '## Auto-commit audit: ',
+  '### Runtime restart recovery — your branch is mid-rebase',
+] as const;
+
+function isPreservedInboxNotice(section: string): boolean {
+  const trimmed = section.trimStart();
+  return PRESERVED_INBOX_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
 /**
- * Write the initial inbox file for a worker.
+ * Read an existing worker inbox file, returning an empty string if missing.
+ */
+export async function readExistingInbox(inboxPath: string): Promise<string> {
+  try {
+    return await readFile(inboxPath, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw err;
+  }
+}
+
+/**
+ * Carry over merge-orchestrator notices appended via `appendToInbox` when a
+ * caller replaces a worker's `inbox.md`. Ordinary assignment sections are
+ * replaced, and notices already present in `nextContent` are not duplicated.
+ */
+export function mergeWorkerInboxPreservingNotices(
+  existing: string,
+  nextContent: string,
+): string {
+  if (!existing) return nextContent;
+  const preserved = existing
+    .split(INBOX_SECTION_DELIMITER)
+    .map((section) => section.trimStart())
+    .filter((section) => section.length > 0 && isPreservedInboxNotice(section));
+  if (preserved.length === 0) return nextContent;
+
+  const additions: string[] = [];
+  const seen = new Set<string>();
+  for (const notice of preserved) {
+    const trimmedNotice = notice.trimEnd();
+    if (seen.has(trimmedNotice) || nextContent.includes(trimmedNotice)) continue;
+    seen.add(trimmedNotice);
+    additions.push(trimmedNotice);
+  }
+  if (additions.length === 0) return nextContent;
+  return `${nextContent.trimEnd()}${INBOX_SECTION_DELIMITER}${additions.join(INBOX_SECTION_DELIMITER)}`;
+}
+
+/**
+ * Write the initial inbox file for a worker, preserving any unread
+ * merge-orchestrator notices if the inbox already exists (e.g. during recovery).
  */
 export async function composeInitialInbox(
   teamName: string,
@@ -463,7 +517,8 @@ export async function composeInitialInbox(
   const finalContent = cliOutputContract && !content.includes(cliOutputContract)
     ? `${content}\n${cliOutputContract}`
     : content;
-  await writeFile(inboxPath, finalContent, 'utf-8');
+  const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(inboxPath), finalContent);
+  await writeFile(inboxPath, merged, 'utf-8');
 }
 
 /**
@@ -484,7 +539,7 @@ export async function appendToInbox(
   const inboxPath = join(teamStateRoot(cwd, safeTeam), 'workers', safeWorker, 'inbox.md');
   validateResolvedPath(inboxPath, teamStateRoot(cwd, safeTeam));
   await mkdir(dirname(inboxPath), { recursive: true });
-  await appendFile(inboxPath, `\n\n---\n${message}`, 'utf-8');
+  await appendFile(inboxPath, `${INBOX_SECTION_DELIMITER}${message}`, 'utf-8');
 }
 
 // Re-export from model-contract (single source of truth)
