@@ -1792,6 +1792,201 @@ describe('M6: restart recovery', () => {
     expect(withdrawnNoticeCount()).toBe(1);
   });
 
+  it('keeps undone work out after a plain rebase past a neighbouring line change', async () => {
+    const worker = fixture.workers[0];
+    const lines = Array.from({ length: 8 }, (_, i) => `line ${i + 1}\n`).join('');
+    commit(config.repoRoot, 'lines.txt', lines);
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const merged = await fixture.commitFile(worker.name, 'lines.txt', lines.replace('line 4\n', 'worker line 4\n'));
+    await handle.pollOnce();
+    expect(ancestryStatus(merged)).toBe(0);
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    const leaderWork = commit(config.repoRoot, 'lines.txt', lines.replace('line 6\n', 'leader line 6\n'));
+    await handle.pollOnce();
+    expect(withdrawnNoticeCount()).toBe(1);
+
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderWork);
+    const leaderFile = git(config.repoRoot, 'show', `${config.leaderBranch}:lines.txt`);
+    expect(leaderFile).toContain('leader line 6');
+    expect(leaderFile).not.toContain('worker line 4');
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('tells the leader once when a rewritten leader leaves the worker on its old base', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    const amended = fixture.getBranchSha(config.leaderBranch);
+    expect(amended).not.toBe(reset);
+    const rebaseCommand = `git rebase --onto ${config.leaderBranch} ${reset} ${worker.branch}`;
+
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(amended);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    expect(events().filter((event) => event.type === 'worker_base_rewritten' && event.worker === worker.name))
+      .toHaveLength(1);
+
+    await handle.pollOnce();
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    expect(events().filter((event) => event.type === 'worker_base_rewritten' && event.worker === worker.name))
+      .toHaveLength(1);
+
+    git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
+    const moved = fixture.getBranchSha(worker.branch);
+    await handle.pollOnce();
+    expect(ancestryStatus(moved)).toBe(0);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(true);
+    expect(refHasFile(config.leaderBranch, 'leader-own.txt')).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('merges only the worker commit after a rewritten leader drops its own commit and the worker moves on', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+
+    git(config.repoRoot, 'reset', '--hard', base);
+    const leaderWork = commit(config.repoRoot, 'leader.txt', 'leader work after reset\n');
+    const rebaseCommand = `git rebase --onto ${config.leaderBranch} ${reset} ${worker.branch}`;
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderWork);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+
+    git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
+    const moved = fixture.getBranchSha(worker.branch);
+    await handle.pollOnce();
+    expect(ancestryStatus(moved)).toBe(0);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(true);
+    expect(refHasFile(config.leaderBranch, 'leader-own.txt')).toBe(false);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('does not copy a leader-dropped commit back when the worker plain-rebases onto the leader', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    commit(config.repoRoot, 'dropped.txt', 'dropped leader work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+
+    git(config.repoRoot, 'reset', '--hard', base);
+    const leaderWork = commit(config.repoRoot, 'leader.txt', 'leader work after reset\n');
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderWork);
+    expect(refHasFile(config.leaderBranch, 'dropped.txt')).toBe(false);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('does not restore a worker edit when the leader makes the same edit in another section', async () => {
+    const worker = fixture.workers[0];
+    const sections = (first: string, second: string) => [
+      '[first]',
+      `retries: ${first}`,
+      ...Array.from({ length: 8 }, (_, i) => `filler ${i + 1}`),
+      '[second]',
+      `retries: ${second}`,
+      '',
+    ].join('\n');
+    commit(config.repoRoot, 'sections.ini', sections('1', '1'));
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const merged = await fixture.commitFile(worker.name, 'sections.ini', sections('2', '1'));
+    await handle.pollOnce();
+    expect(ancestryStatus(merged)).toBe(0);
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    const leaderWork = commit(config.repoRoot, 'sections.ini', sections('1', '2'));
+    await handle.pollOnce();
+
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderWork);
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:sections.ini`)).toContain('[first]\nretries: 1\n');
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('tells the leader once when the leader amends its commit while the service is down', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    expect(fixture.getBranchSha(config.leaderBranch)).not.toBe(reset);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    const rebaseCommand = `git rebase --onto ${config.leaderBranch} ${reset} ${worker.branch}`;
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    await restarted.pollOnce();
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('merges the worker after it moves onto an amended leader while the service is down', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
+    const moved = fixture.getBranchSha(worker.branch);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(withdrawnNoticeCount()).toBe(0);
+    await restarted.pollOnce();
+    expect(ancestryStatus(moved)).toBe(0);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(true);
+    expect(refHasFile(config.leaderBranch, 'leader-own.txt')).toBe(true);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+  });
+
   it('holds a second worker that carries only the copied undone commit', async () => {
     const [first, second] = fixture.workers;
     const reset = fixture.getBranchSha(config.leaderBranch);

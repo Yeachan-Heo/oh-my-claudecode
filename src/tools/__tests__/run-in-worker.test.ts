@@ -86,11 +86,12 @@ describe('runInChildProcess', () => {
     const pidFile = join(dir, 'parent-exit.pid');
     const moduleUrl = pathToFileURL(join(REPO_ROOT, 'src', 'tools', 'run-in-worker.ts')).href;
     const script = `
-      import { existsSync } from 'node:fs';
+      import { existsSync, readFileSync } from 'node:fs';
       import { runInChildProcess } from ${JSON.stringify(moduleUrl)};
       void runInChildProcess('busy', { ms: 60_000, pidFile: ${JSON.stringify(pidFile)} }, 60_000);
       const timer = setInterval(() => {
-        if (existsSync(${JSON.stringify(pidFile)})) {
+        // An empty file is the child between creating and writing it: exiting then would kill it before its pid is saved.
+        if (existsSync(${JSON.stringify(pidFile)}) && readFileSync(${JSON.stringify(pidFile)}, 'utf8') !== '') {
           clearInterval(timer);
           process.exit(0);
         }
