@@ -1,0 +1,232 @@
+# Phone
+
+The phone lets you call a phone number and talk with a Claude Code session on your computer. The session answers
+in the middle of the call: it can read files, run commands and work on the project while you talk to it. Your speech
+goes to speech recognition, the session answers, and the answer is read aloud with a voice you chose.
+
+The phone is off by default. OMC does not need Python, Docker or any phone account to work without it. You switch it
+on only when you want it.
+
+## What it needs
+
+- **Accounts:** a paid Twilio account with a voice-capable phone number, an OpenAI API key (speech recognition), a Fish
+  Audio API key and the id of a voice, and a LiveKit Cloud project (its address, API key and API secret).
+- **Twilio geographic permissions:** the country of your phone must be on in the Geo permissions of your Twilio account.
+  A trial account may call only verified numbers.
+- **Python 3.12 to 3.14** on the `PATH`. Setup looks for `python3.14`, `python3.13`, `python3.12` and `python3`.
+- **Claude Code 2.1.345 or newer**, logged in with your account. Older versions are refused.
+- **Linux.** This is the platform the phone is checked on. macOS and WSL2 are not verified for this version. Windows
+  without WSL2 is refused.
+- **External models enabled in OMC.** Setup and start refuse when external models are disabled, because the phone
+  uses OpenAI and Fish Audio.
+
+## Setup, step by step
+
+Turn the phone on for the shell in which you run OMC:
+
+```sh
+export OMC_PHONE=1
+omc phone setup
+```
+
+Setup asks for what it cannot find. A value from the environment is used without asking:
+
+| Question | Environment variable that answers it |
+|---|---|
+| Twilio Account SID (starts with `AC`) | none |
+| Twilio Auth Token (typed hidden) | `OMC_TWILIO_AUTH_TOKEN` |
+| LiveKit server address (`wss://...`) | `LIVEKIT_URL` |
+| LiveKit API key and secret (typed hidden) | `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` |
+| OpenAI API key (typed hidden) | `OPENAI_API_KEY` |
+| Fish Audio API key (typed hidden) | `OMC_FISH_API_KEY` |
+| Twilio number to call from, when the account has several | none |
+| Your own phone number, in the international form (`+48...`) | none |
+| Language of the spoken answers (`pl-PL` or `en-US`) | none |
+| Fish Audio voice id | none |
+| Project folders the session may read and change, separated by commas, as absolute paths | none |
+| Save the text of calls, yes or no | none |
+
+Then setup does the following, in this order:
+
+1. **Trust.** It creates the session folder and checks that Claude Code trusts it. If the folder is not trusted, setup
+   prints the command `cd <folder> && claude`. Run it once, accept the trust question, quit Claude Code and press Enter
+   in setup.
+2. **Python packages.** It builds a private virtual environment with pinned versions of the packages the voice process
+   needs. This takes a few minutes the first time.
+3. **Keys and settings.** It writes the keys to a file that only you can read and the other settings to `calls.json`.
+4. **Twilio trunk.** It creates a SIP trunk named `omc-phone` that connects Twilio to LiveKit.
+5. **Summary.** It prints where the keys are stored, whether the account is a trial account, and the cost lines below.
+
+Setup changes nothing until every question is answered. A refusal in the middle rolls back what it already wrote. Running
+setup again does not create a second trunk or a second install: it keeps the stored values and asks only for what is
+missing. It refuses to run during a call.
+
+Start the voice process, then place a first call:
+
+```sh
+omc phone start
+omc phone call
+```
+
+`start` starts the voice process in the background and checks the session. If the session cannot answer, `start` prints
+the reason and exits with code 3 (see "Why a call does not start" below). The voice process keeps running until you stop
+it, so you do not start it again for each call.
+
+## Your first call
+
+1. Run `omc phone status`. It should show `Voice process: running` and a session state of `waiting`.
+2. Run `omc phone call`. Your phone rings from the Twilio number.
+3. Answer. The session greets you. Speak in the language you chose at setup.
+4. Hang up when you are done. The call ends and the session stays available for the next call.
+
+A call starts when you run `omc phone call`, or when you ask the session for a call (see "What the session may do"
+below). Every call goes to your own number, set at setup. The phone does not take calls that come in.
+
+If the phone does not ring, read the reason that `omc phone call` printed and check the table below.
+
+## Costs
+
+Prices are list prices from the providers' websites in USD, not checked against a bill. Your bill decides.
+
+| Item | Price |
+|---|---|
+| Twilio SIP, number from the EEA region | 0.0675 per minute |
+| Twilio SIP, other numbers | 0.2162 per minute |
+| OpenAI `gpt-live-transcribe` (speech recognition) | 0.017 per minute |
+| Fish Audio `s3-pro` (voice) | about 0.01 per minute, not checked |
+| LiveKit Cloud, Build plan | 0 up to 1000 minutes a month, then a hard limit |
+| Polish mobile number at Twilio | 4.00 a month |
+| Claude Code session | your subscription or tokens; the price per minute is unknown |
+
+## Limits
+
+- **One call at a time.** A second call is refused while one is in progress.
+- **Calls started by a session agent are limited to 10 an hour.** The count survives a restart. Calls you start yourself
+  with `omc phone call` are not counted against this limit.
+- **Only the Claude Code session answers.** Every answer, tool call and file change happens in that session.
+- **Language.** Polish is the checked language. English is not checked on a real call yet, so listen to the first call.
+- **Delay.** Silence is the time from the end of your speech to the first sound of the answer. The aim is a median of
+  4.0 seconds or less. `omc phone status --latency` shows the median, the 90th percentile and the maximum from the saved
+  turns.
+- **Stop waits.** `omc phone stop` waits for a call in progress to end. It can take up to about 90 minutes.
+- **Platform.** Linux only, as checked for this version.
+
+## Why a call does not start
+
+`omc phone call` and `omc phone start` check the session before they dial. When the session cannot answer, the call
+does not start, the reason is printed, and the exit code is 3.
+
+| Reason | What it means | What to do |
+|---|---|---|
+| `untrusted` | Claude Code does not trust the session folder. | Run `cd <folder> && claude`, accept the trust question, quit, and run the command again. |
+| `limit` | The Claude subscription limit is used up. | Wait until the limit resets, then try again. |
+| `blocked` | The session is blocked and does not answer, and no limit was recognized. | Open the session at the computer and check it. |
+| `busy` | The session is working and did not come back to the phone within 120 seconds. | Wait a moment and call again. |
+| `start_failed` | A new session did not answer within 60 seconds, or the start failed. | Try again. If it repeats, run `omc phone status` and check Claude Code. |
+| `claude_too_old` | Claude Code is older than 2.1.345. | Update Claude Code. |
+
+Other refusals exit with code 1 and print the reason:
+
+| Message | What to do |
+|---|---|
+| The phone is off. Set OMC_PHONE=1 to use it. | Set `OMC_PHONE=1` in the shell. |
+| External models are disabled for OMC. | Enable them. The phone needs OpenAI and Fish Audio. |
+| The voice process is not running. Run omc phone start. | Run `omc phone start`. |
+| A call is in progress. | Wait for it to end. |
+| Another call is being placed. | Try again in a moment. |
+| The limit of 10 calls an hour from the session agent is reached. | Wait. The limit counts the last hour. |
+| The call did not start, with a short hint from the dialer. | Read the hint. A Twilio refusal with HTTP 403 means the destination country is off in Geo permissions, or the trial account may not call that number. |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. |
+| 3 | The session cannot answer. The reason is printed. |
+| 1 | Any other refusal or failure. |
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `omc phone setup` | Installs the phone and asks for the settings. Needs `OMC_PHONE=1`. |
+| `omc phone start` | Starts the voice process and checks the session. Needs `OMC_PHONE=1`. |
+| `omc phone stop` | Stops the voice process. A call in progress ends first. |
+| `omc phone status` | Shows the switch, whether the phone is installed, the voice process, the call and the session. Shows no numbers and no keys. |
+| `omc phone status --latency` | Also shows the silence before the answers, from the saved turns. |
+| `omc phone call` | Calls your own number. Needs `OMC_PHONE=1`. |
+| `omc phone remove` | Ends the call and the session, deletes the trunks and the files. |
+
+## What is stored, and how to switch it off
+
+Everything the phone writes is in one folder for the phone under the OMC state directory, except the bridge inbox, which
+is in `XDG_RUNTIME_DIR` when that variable is set.
+
+| What | Where | Notes |
+|---|---|---|
+| Settings without keys | `runtime.json` in the phone folder, mode 0600 | Includes your numbers, the Twilio account id, the language and the voice id. |
+| Keys | `secrets.env` in the phone folder, mode 0600 | LiveKit, OpenAI, Fish Audio and the SIP password. The Twilio Auth Token is never stored. |
+| Phone settings | the `phone` object of `calls.json` | Other keys of `calls.json` belong to OMC and are not touched by the phone. |
+| Turns of calls | `calls/turns.jsonl` in the phone folder, mode 0600 | Timings of each turn. With `storeText` on, also the words of both sides. |
+| Session folder | `session/` in the phone folder | Holds `CLAUDE.md` and the trust Claude Code gave the folder. |
+| Installed code | `versions/` in the phone folder | A copy of the phone code and its virtual environment. |
+| Run files | `run/` in the phone folder | Lock files, the pid of the voice process and the hourly counter. |
+| Bridge inbox | `$XDG_RUNTIME_DIR/omc-phone/bridge`, or `run/bridge` when `XDG_RUNTIME_DIR` is not set | Short messages between the call and the session. The fallback folder is cleared when the voice process starts. |
+
+**Text of calls.** Setup asks whether to save the text of calls. To stop saving it, set `"storeText": false` in the
+`phone` object of `calls.json`. The timings are still saved. To remove the text already saved, delete
+`calls/turns.jsonl`, or run `omc phone remove`.
+
+**Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. To delete all
+of it, run `omc phone remove`.
+
+## What the session may do, and what it refuses
+
+The session runs in Claude Code's auto permission mode. Ordinary tools run without a question. It can read and change files in the
+project folders you gave at setup, and in no other folder. It runs with your Claude Code login. It does not receive the
+Twilio, Fish Audio, OpenAI, LiveKit or SIP keys.
+
+Some actions are irreversible. The session refuses them in this version, and says on the call that it did not do them and that
+the owner can approve them at the computer:
+
+- **Messages:** sending mail, `sendmail`, `gh pr comment`, `gh pr review`, `gh issue comment`.
+- **Payments:** tool names with `pay`, `purchase`, `checkout`, `refund` or `transfer` in them.
+- **Deletions:** `rm -r`, `git clean`, `git reset --hard`, a forced `git push`, deleting a remote branch, `find ... -delete`,
+  `DROP`, `TRUNCATE`, `gh repo delete`, and tool names with `delete` or `remove` in them.
+- **Production:** `systemctl` or `service` with `stop`, `restart` or `disable`; `docker` with `stop`, `restart`, `rm` or
+  `compose down`; `kubectl delete` and `kubectl rollout`; `terraform apply` and `terraform destroy`; `shutdown`; `reboot`.
+- **Publishing:** `npm publish`, `gh release create`.
+
+The check reads the whole text of a command, including commands after `&&` and inside `bash -c`. It does not recognize every
+way to do these things, for example a script of your own that does them. For those cases the auto mode classifier and the
+instructions of the session apply. Nothing here is a guarantee.
+
+Your own `ask` rules in Claude Code settings end in a refusal during a call, because nobody can answer a question
+on the phone. The session runs with OMC hooks off (`DISABLE_OMC=1`) so that they do not slow each turn.
+
+The session starts a call only when you ask for one in words such as "dzwoń" (call). Say "poczekaj" (wait) to keep it
+waiting.
+
+**Trust.** The session can do what your Claude Code account can do in the folders listed at setup. Treat a call as
+you would treat a session at the computer, and use the project folders list to keep the session away from what you do
+not want it to touch.
+
+## Removing the phone
+
+```sh
+omc phone remove
+```
+
+Remove does this, in order:
+
+1. Waits for a call in progress to end, and stops the voice process.
+2. Ends the session.
+3. Deletes the Twilio and LiveKit trunks named `omc-phone`. It asks for the Twilio Auth Token unless
+   `OMC_TWILIO_AUTH_TOKEN` is set, and does not store it.
+4. Deletes the phone folder, the bridge inbox and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
+
+If Twilio or LiveKit refuses, or a step fails, remove stops there and keeps the settings. The message says so. Run
+`omc phone remove` again to finish.
+
+Remove does not close your Twilio or LiveKit accounts, does not release your phone number, and does not delete the
+voice you chose at Fish Audio.

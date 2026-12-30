@@ -25,6 +25,8 @@ export interface WriteSettingsOptions {
   hooks?: Record<string, unknown>;
   model?: string;
   permissions?: Record<string, unknown>;
+  /** The classifier environment of the session (`autoMode.environment`); written last, absent when not given. */
+  autoMode?: { environment: string[] };
 }
 
 /** Writes a settings file (mode 0600, never overwrites) and returns its path. */
