@@ -58,7 +58,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -1589,254 +1589,41 @@ function computePatchSet(cwd: string, include: string, exclude: string, contextL
   return { byCommit, ids, counts, commitCount };
 }
 
-/** Git's own boolean parsing for the value the merge checkout actually uses. */
-function effectiveCoreSymlinks(worktreePath: string, settings: string[]): boolean {
-  const overrides = settings
-    .filter((setting) => {
-      const separator = setting.indexOf('=');
-      return canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator)) === 'core.symlinks';
-    })
-    .flatMap((setting) => ['-c', setting]);
-  return gitOutput(worktreePath, ...overrides, 'config', '--bool', '--default=true', '--get', 'core.symlinks') === 'true';
-}
-
 /**
- * Git resolves core.attributesFile lazily while converting a checkout. A tracked
- * attributes file rewritten to a worktree-relative path must exist before the
- * conversion pass starts, and any tracked symlinks on that path must already be
- * in place; otherwise Git caches the missing attributes and skips filters for
- * paths the later forced checkout leaves unchanged. Materialize the symlink
- * chain and target from the target tree; the conversion checkout records the
- * tracked files normally, so a later merge still uses the candidate tree's copy.
+ * Prepare a merge checkout whose core.attributesFile is one of its own files. Git reads that file while it converts
+ * the others, so a single checkout can convert files before their rules, or a filter program the rules need, exist.
+ * The first pass writes the tree without that file's rules. The second writes every file again with them: an empty
+ * index makes Git treat no file as up to date. Neither pass runs checkout hooks; the caller's checkout follows.
  */
 function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
-  const conversions = conversionArgs(worktreePath, settings);
-  let symlinksEnabled: boolean | undefined;
-  for (const setting of settings) {
+  const readsOwnFile = settings.some((setting) => {
     const separator = setting.indexOf('=');
-    if (separator < 0) continue;
-    if (canonicalConfigKey(setting.slice(0, separator)) !== 'core.attributesfile') continue;
-    const optional = setting.slice(separator + 1).startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
-    const path = setting.slice(separator + 1 + optional.length);
-    if (!path || isAbsolute(path) || gitExpandsConfigPath(path)) continue;
-    // Resolve the configured path against the tree itself: the empty merge checkout has no tracked symlinks yet,
-    // so normalizing on disk would collapse `link/..` before the link that redirects it exists.
-    const repoPath = unresolvedCheckoutPath(worktreePath, path);
-    if (!repoPath) continue;
-    symlinksEnabled ??= effectiveCoreSymlinks(worktreePath, settings);
-    const blob = resolveTrackedAttributesBlob(worktreePath, tree, repoPath, symlinksEnabled);
-    if (!blob) continue;
-    const checkoutPaths = symlinksEnabled ? [blob.path, ...blob.links.map((link) => link.path)] : [blob.path];
-    const auxDirectories = blob.directories.filter(
-      (directory) => !checkoutPaths.some((candidate) => candidate === directory || candidate.startsWith(`${directory}/`)),
-    );
-    if (!checkoutPaths.every((candidate) => trackedAttributesPathReplaceable(worktreePath, candidate))) continue;
-    if (!auxDirectories.every((directory) => trackedAttributesDirectoryReplaceable(worktreePath, directory))) continue;
-    let directoriesReady = true;
-    for (const directory of auxDirectories) {
-      if (!ensureTrackedAttributesDirectory(worktreePath, directory)) {
-        directoriesReady = false;
-        break;
-      }
-    }
-    if (!directoriesReady) continue;
-    // Let Git materialize the symlink chain and attributes source: its filters, line endings, modes and
-    // parent-directory replacements match the conversion pass that follows.
-    execFileSync('git', [
-      ...conversions,
-      '--literal-pathspecs',
-      'checkout',
-      tree,
-      '--',
-      ...new Set(checkoutPaths),
-    ], {
+    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'core.attributesfile') return false;
+    const value = setting.slice(separator + 1);
+    const path = value.startsWith(OPTIONAL_PATH_PREFIX) ? value.slice(OPTIONAL_PATH_PREFIX.length) : value;
+    return Boolean(path) && !isAbsolute(path) && !gitExpandsConfigPath(path)
+      && unresolvedCheckoutPath(worktreePath, path) !== undefined;
+  });
+  if (!readsOwnFile) return;
+  const conversions = conversionArgs(worktreePath, settings);
+  const run = (...args: string[]): void => {
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
       cwd: worktreePath,
       stdio: 'pipe',
       windowsHide: true,
       maxBuffer: GIT_OUTPUT_MAX_BUFFER,
-      // Read .gitattributes from the target tree. Git before 2.41 ignores the variable but rejects --attr-source.
-      env: { ...process.env, GIT_ATTR_SOURCE: tree },
     });
+  };
+  try {
+    run(...conversions, 'diff-index', '--quiet', tree, '--');
+    return; // The checkout already has this tree.
+  } catch {
+    // It differs or cannot be compared: write it again.
   }
-}
-
-function readTreeEntry(
-  worktreePath: string,
-  tree: string,
-  path: string,
-): { mode: string; type: string; oid: string } | undefined {
-  const listing = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', tree, '--', path], {
-    cwd: worktreePath,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: GIT_OUTPUT_MAX_BUFFER,
-  });
-  const record = listing.split('\0').find(Boolean);
-  if (!record) return undefined;
-  const tab = record.indexOf('\t');
-  if (tab < 0) throw new Error('invalid_ls_tree_output');
-  const parts = record.slice(0, tab).split(/\s+/);
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) throw new Error('invalid_ls_tree_output');
-  return { mode: parts[0], type: parts[1], oid: parts[2] };
-}
-
-/**
- * Resolve `tree:repoPath` through the tree's own symlinks to the regular blob
- * that a checkout exposes there. Returns undefined when the path is absent,
- * leaves the tree, or loops; Git read failures throw so the caller cannot skip
- * the attributes file silently.
- */
-function resolveTrackedAttributesBlob(
-  worktreePath: string,
-  tree: string,
-  repoPath: string,
-  symlinksEnabled: boolean,
-): { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }>; directories: string[] } | undefined {
-  const pending = repoPath.split('/');
-  const followed: string[] = [];
-  const links: Array<{ path: string; target: string }> = [];
-  const directories: string[] = [];
-  const seenStates = new Set<string>();
-  let linkCount = 0;
-  while (pending.length > 0) {
-    const state = `${followed.join('/')}\0${pending.join('/')}`;
-    if (seenStates.has(state)) return undefined;
-    seenStates.add(state);
-    const part = pending.shift()!;
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (followed.length === 0) return undefined;
-      followed.pop();
-      continue;
-    }
-    const candidate = [...followed, part].join('/');
-    const entry = readTreeEntry(worktreePath, tree, candidate);
-    if (!entry) return undefined;
-    if (entry.mode === '120000' && entry.type === 'blob') {
-      if (!symlinksEnabled) {
-        // Git writes a 120000 entry as a plain file holding the target text and does not follow it.
-        if (pending.length > 0) return undefined;
-        return { path: candidate, mode: entry.mode, oid: entry.oid, links, directories };
-      }
-      if (++linkCount > 40) return undefined;
-      const target = execFileSync('git', ['cat-file', 'blob', entry.oid], {
-        cwd: worktreePath,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        maxBuffer: GIT_OUTPUT_MAX_BUFFER,
-      });
-      if (!target || target.includes('\0')
-        || target.startsWith('/') || target.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(target)) return undefined;
-      links.push({ path: candidate, target });
-      pending.unshift(...target.split('/').filter((segment) => segment && segment !== '.'));
-      continue;
-    }
-    if (entry.type === 'tree') {
-      followed.push(part);
-      if (!directories.includes(candidate)) directories.push(candidate);
-      continue;
-    }
-    if ((entry.mode === '100644' || entry.mode === '100755') && entry.type === 'blob') {
-      if (pending.length > 0) return undefined;
-      return { path: [...followed, part].join('/'), mode: entry.mode, oid: entry.oid, links, directories };
-    }
-    return undefined;
-  }
-  return undefined;
-}
-
-/** A real directory holding only tracked entries can be replaced; any untracked entry keeps it. */
-function directoryHasOnlyTrackedEntries(worktreePath: string, repoPath: string, directory: string): boolean {
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    const child = join(directory, entry.name);
-    const childRepoPath = `${repoPath}/${entry.name}`;
-    if (entry.isDirectory()) {
-      if (!directoryHasOnlyTrackedEntries(worktreePath, childRepoPath, child)) return false;
-    } else if (!leaderTracksName(worktreePath, childRepoPath)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** Whether an auxiliary directory can be created without touching untracked entries or escaping symlinks. */
-function trackedAttributesDirectoryReplaceable(worktreePath: string, repoPath: string): boolean {
-  const parts = repoPath.split('/');
-  for (let index = 1; index <= parts.length; index += 1) {
-    const candidate = parts.slice(0, index).join('/');
-    let existing: ReturnType<typeof lstatSync>;
-    try {
-      existing = lstatSync(join(worktreePath, candidate));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
-      return false;
-    }
-    if (existing.isDirectory()) continue;
-    if (!leaderTracksName(worktreePath, candidate)) return false;
-    return true;
-  }
-  return true;
-}
-
-/** Create an auxiliary directory, replacing only tracked non-directory entries. */
-function ensureTrackedAttributesDirectory(worktreePath: string, repoPath: string): boolean {
-  const parts = repoPath.split('/');
-  for (let index = 1; index <= parts.length; index += 1) {
-    const candidate = parts.slice(0, index).join('/');
-    const destination = join(worktreePath, candidate);
-    let existing: ReturnType<typeof lstatSync>;
-    try {
-      existing = lstatSync(destination);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false;
-      try {
-        mkdirSync(destination);
-      } catch {
-        return false;
-      }
-      continue;
-    }
-    if (existing.isDirectory()) continue;
-    if (!leaderTracksName(worktreePath, candidate)) return false;
-    try {
-      rmSync(destination, { force: false });
-      mkdirSync(destination);
-    } catch {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * Whether Git may replace the existing entries above `repoPath` without deleting
- * untracked files or writing through a symlink outside the worktree.
- */
-function trackedAttributesPathReplaceable(worktreePath: string, repoPath: string): boolean {
-  const parts = repoPath.split('/');
-  for (let index = 1; index <= parts.length; index += 1) {
-    const candidate = parts.slice(0, index).join('/');
-    const destination = join(worktreePath, candidate);
-    let existing: ReturnType<typeof lstatSync>;
-    try {
-      existing = lstatSync(destination);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
-      return false;
-    }
-    if (existing.isDirectory()) {
-      if (index === parts.length && !directoryHasOnlyTrackedEntries(worktreePath, candidate, destination)) {
-        return false;
-      }
-      continue;
-    }
-    if (!leaderTracksName(worktreePath, candidate)) return false;
-    // A tracked non-directory parent is replaced by the target tree's directory.
-    return true;
-  }
-  return true;
+  const checkout = ['read-tree', '--reset', '-u', '--no-recurse-submodules', tree];
+  run(...conversions, '-c', 'core.attributesFile=', ...checkout);
+  run('read-tree', '--empty');
+  run(...conversions, ...checkout);
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {

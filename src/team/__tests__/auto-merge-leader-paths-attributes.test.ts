@@ -165,7 +165,7 @@ describe('auto-merge leader path settings', () => {
     git(worker.worktreePath, 'reset', '--hard', base);
     git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'attr-link'));
 
-    await withFailingGit(repoRoot, '--literal-pathspecs ls-tree', async () => {
+    await withFailingGit(repoRoot, '-c core.hooksPath=/dev/null read-tree --empty', async () => {
       await expect(start()).rejects.toThrow();
     });
   });
@@ -584,5 +584,63 @@ describe('auto-merge leader path settings', () => {
 
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('runs a tracked filter program on the attributes file in a new and an existing merger', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'expand'), "#!/bin/sh\nsed 's|TOKEN|0-data.txt filter=content|'\n");
+    chmodSync(join(repoRoot, '0-tools', 'expand'), 0o755);
+    writeFileSync(join(repoRoot, '.gitattributes'), 'zzz-attrs filter=attrs\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), 'TOKEN\n');
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    git(repoRoot, 'add', '--', '.gitattributes', '0-tools/expand', 'zzz-attrs', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'attributes file expanded by a tracked program');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.attrs.smudge', './0-tools/expand');
+    git(repoRoot, 'config', 'filter.attrs.clean', "sed 's|0-data.txt filter=content|TOKEN|'");
+    git(repoRoot, 'config', 'filter.attrs.required', 'true');
+    git(repoRoot, 'config', 'filter.content.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.content.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:$(git show HEAD:0-data.txt)" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'worker\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+
+    context.commit(repoRoot, '0-data.txt', 'leader\n');
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'worker\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('runs no extra checkout hook for a tracked attributes file', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=content\n');
+    git(repoRoot, 'add', '--', '0-data.txt', 'zzz-attrs');
+    git(repoRoot, 'commit', '-m', 'data and tracked attributes');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.content.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.content.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    const log = join(repoRoot, '.git', 'checkout-hook.log');
+    // A file checkout passes 0; the hook sees the converted file only after the whole checkout.
+    installGitHook('post-checkout', `echo "$3 $(cat 0-data.txt)" >> '${log}'; [ "$3" = 1 ]`);
+    const handle = await start();
+    expect(readFileSync(log, 'utf-8')).toBe('1 S:base\n');
+    await handle.registerWorker(worker.name, base);
+    context.commit(repoRoot, '0-data.txt', 'leader\n');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    const lines = readFileSync(log, 'utf-8').trim().split('\n');
+    expect(lines.filter((line) => !line.startsWith('1 S:'))).toEqual([]);
   });
 });
