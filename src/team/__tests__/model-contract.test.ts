@@ -1376,3 +1376,17 @@ describe('model-contract', () => {
   });
 
 });
+
+describe('worker environment: saving work before a program call', () => {
+  const SWITCHES = ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT'];
+
+  it.each(SWITCHES)('gives the worker the %s=0 of the leader, so that the worker does not save either', (name) => {
+    expect(getWorkerEnv('save-team', 'worker-1', 'claude', { [name]: '0' })[name]).toBe('0');
+  });
+
+  it.each(SWITCHES)('leaves %s unset in the worker for any other value of the leader', (name) => {
+    for (const env of [{}, { [name]: '' }, { [name]: '1' }]) {
+      expect(getWorkerEnv('save-team', 'worker-1', 'claude', env)).not.toHaveProperty(name);
+    }
+  });
+});

@@ -170,6 +170,42 @@ describe('auto-merge rebase target proof', () => {
     expect(persisted.verified?.retiredBases?.['worker-1']).toEqual(expect.objectContaining({ ontoSha: leaderL1 }));
   }, 30_000);
 
+  it.each([false, true])('resumes a worker with unproven rebase evidence once the leader accepts by hand (restart: %s)', async (restart) => {
+    const teamName = `rebase-accepted-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, config, leaderL1, rebasedSha } = await setupStaleRebase(teamName);
+    const worker = fixture.workers[0];
+    git(repoRoot, 'reset', '--hard', leaderL1);
+
+    let owner = await startMergeOrchestrator({ ...config, drainTimeoutMs: 20_000 });
+    handles.push(owner);
+    await owner.registerWorker(worker.name);
+    await owner.pollOnce();
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(leaderL1);
+
+    // The leader merges the held tip itself, and the worker commits again before the next look.
+    git(repoRoot, 'merge', '-q', '--no-edit', worker.branch);
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    if (restart) {
+      handles = handles.filter((handle) => handle !== owner);
+      await owner.drainAndStop({ handOff: true });
+      owner = await startMergeOrchestrator({ ...config, drainTimeoutMs: 20_000 });
+      handles.push(owner);
+      await owner.registerWorker(worker.name);
+    }
+    await owner.pollOnce();
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedSha)).toBe(true);
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, newer)).toBe(true);
+
+    // The old evidence is settled: later work merges too, and nothing of it is saved.
+    const last = await fixture.commitFile(worker.name, 'last.txt', 'last work\n');
+    await owner.pollOnce();
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, last)).toBe(true);
+    const persisted = JSON.parse(readFileSync(
+      join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json'), 'utf-8',
+    )) as { verified?: { retiredBases?: Record<string, unknown> } };
+    expect(persisted.verified?.retiredBases?.[worker.name]).toBeUndefined();
+  }, 60_000);
+
   it('merges the rebased worker when the leader stays at L2', async () => {
     const teamName = `rebase-stale-forward-${randomUUID().slice(0, 12)}`;
     const { repoRoot, config, leaderL2, rebasedSha } = await setupStaleRebase(teamName);

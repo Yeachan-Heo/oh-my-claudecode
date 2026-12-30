@@ -237,6 +237,11 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
       return { throwStatus: 1 };
     },
   );
+  // The branches forked at the starting commit, and the leader still has it.
+  on(
+    (args) => args[0] === 'merge-base' && args[1] === '--fork-point',
+    () => `${leaderHeadSha}\n`,
+  );
   // git merge-base
   on(
     (args) => args[0] === 'merge-base',

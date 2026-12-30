@@ -451,7 +451,8 @@ jobs:
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [lint-and-typecheck, test]
+    # Not `test`: its shards take over 30 minutes, and the shipping surface check below fails in seconds.
+    needs: lint-and-typecheck
     steps:
       - uses: actions/checkout@v4
         with:

@@ -22,9 +22,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
-import { autoCheckpointsOn, gitRoot } from './auto-checkpoint-switch.mjs';
+import { autoCheckpointsOn, gitRoot, workPointsOn } from './auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
-import { preserveMaxBytesFromEnv, preserveModeFromEnv } from './preserve-worktree.mjs';
+import { preserveMaxBytesFromEnv } from './preserve-worktree.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl', 'research_exec']);
@@ -340,13 +340,13 @@ async function takeFilterNotice(stateDir, sessionId) {
 }
 
 /**
- * PreToolUse with OMC_PRESERVE_DIRTY: before a tool runs a program, record the work tree, whatever the call says it does. A failed
- * snapshot never blocks the tool. Returns the notices for the user, one per line, if any. The directories are those of workDirectories; they
- * share one time limit, the program directory first. A failure in one of them does not stop the work point of the other, and each failure is
- * reported.
+ * PreToolUse with work points on (workPointsOn): before a tool runs a program, record the work tree, whatever the call says it does. A
+ * failed snapshot never blocks the tool. Returns the notices for the user, one per line, if any. The directories are those of
+ * workDirectories; they share one time limit, the program directory first. A failure in one of them does not stop the work point of the
+ * other, and each failure is reported.
  */
 export async function saveWork({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
-  if (preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' || !SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
+  if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
   const tool = bareToolName(toolName);
   if (!PROGRAM_TOOLS.has(tool)) return undefined;
   // A Monitor call without a command runs no program.
@@ -354,6 +354,7 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
   if ((tool === 'Bash' || tool === 'Monitor') && bashOnlyReads(command)) return undefined;
   const directories = workDirectories(tool, input, cwd).filter((directory) => autoCheckpointsOn(directory));
   if (directories.length === 0) return undefined;
+  if (!await workPointsOn({ sessionId, cwd, stateDir })) return undefined;
   // The resolver refuses an id that starts with "_" or "-", which SESSION_ID takes: such an id is hashed.
   const { writePath: path } = await resolveSessionStatePathsForHook(cwd, 'work-point', sessionId, {
     fileName: 'work-point.json',

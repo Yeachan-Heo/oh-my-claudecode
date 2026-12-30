@@ -8,9 +8,13 @@ import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { createHash } from 'node:crypto';
 
+const realSetTimeout = setTimeout;
+
 const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
   const atomicWriteControl = {
     failCanonicalPath: undefined as string | undefined,
+    workerStatusReads: 0,
+    workerStatusReadsPending: 0,
     afterWrite: undefined as ((path: string) => void) | undefined,
     triggerReadPath: undefined as string | undefined,
     corruptSiblingPath: undefined as string | undefined,
@@ -498,6 +502,16 @@ vi.mock('../monitor.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../monitor.js')>();
   return {
     ...actual,
+    // Lets the fake-timer tests wait for a status poll's real file read to finish before advancing the fake clock.
+    readWorkerStatus: async (...args: Parameters<typeof actual.readWorkerStatus>) => {
+      atomicWriteControl.workerStatusReadsPending += 1;
+      try {
+        return await actual.readWorkerStatus(...args);
+      } finally {
+        atomicWriteControl.workerStatusReadsPending -= 1;
+        atomicWriteControl.workerStatusReads += 1;
+      }
+    },
     saveTeamConfigAtRevision: (...args: Parameters<typeof actual.saveTeamConfigAtRevision>) => {
       const [config] = args;
       if (
@@ -4501,6 +4515,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       const deliveryGate = deferred<void>();
       const activityProbeGate = deferred<void>();
       const evidenceWriteGate = deferred<void>();
+      const evidenceTimerStarted = deferred<void>();
       startupDeliveryGate = deliveryGate;
       const startedAt = Date.now();
       let activityProbeCalls = 0;
@@ -4509,6 +4524,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       }) => {
         activityProbeCalls++;
         setTimeout(() => {
+          evidenceTimerStarted.resolve();
           void (async () => {
             const workerDir = absPath(cwd, TeamPaths.workerDir(
               context.attempt.team_name,
@@ -4530,6 +4546,38 @@ describe('runtime v2 startup inbox dispatch', () => {
         return 'busy';
       });
 
+      // The runtime polls worker status with real file reads between fake timer ticks. A single advance can return
+      // before a pending read schedules its next tick, leaving the loop stuck on an already-passed fake time. Pump the
+      // event loop and the fake clock together until the awaited stage settles, so a loaded runner cannot strand a tick.
+      const pumpUntil = async <T,>(target: Promise<T>, label: string, maxSteps = 400): Promise<T> => {
+        let settled = false;
+        let failed = false;
+        let value: T | undefined;
+        let failure: unknown;
+        target.then(
+          result => { settled = true; value = result; },
+          error => { settled = true; failed = true; failure = error; },
+        );
+        await Promise.resolve();
+        for (let step = 0; step < maxSteps && !settled; step += 1) {
+          const readsBefore = atomicWriteControl.workerStatusReads;
+          await vi.advanceTimersByTimeAsync(250);
+          await flushRealIo();
+          // Do not advance the fake clock past a status poll whose real file read is still in flight.
+          while (!settled && atomicWriteControl.workerStatusReadsPending > 0) {
+            await new Promise<void>(resolve => realSetTimeout(resolve, 1));
+          }
+          await flushRealIo();
+          // The runtime may still be doing real startup work before its first fake timer exists.
+          if (!settled && atomicWriteControl.workerStatusReads === readsBefore) {
+            await new Promise<void>(resolve => realSetTimeout(resolve, 1));
+          }
+        }
+        if (!settled) throw new Error(`fake timers did not reach ${label} within ${maxSteps * 250}ms`);
+        if (failed) throw failure;
+        return value as T;
+      };
+
       const { startTeamV2 } = await import('../runtime-v2.js');
       let startPromise: ReturnType<typeof startTeamV2> | undefined;
       try {
@@ -4543,15 +4591,13 @@ describe('runtime v2 startup inbox dispatch', () => {
 
         await awaitGateOrRecoveryFailure(deliveryGate.promise, startPromise, 'startup delivery');
         await flushRealIo();
-        await vi.advanceTimersByTimeAsync(30_000);
-        await flushRealIo();
-        await awaitGateOrRecoveryFailure(activityProbeGate.promise, startPromise, 'startup activity probe');
-        await vi.advanceTimersByTimeAsync(1_500);
+        await pumpUntil(
+          awaitGateOrRecoveryFailure(activityProbeGate.promise, startPromise, 'startup activity probe'),
+          'startup activity probe',
+        );
+        await pumpUntil(evidenceTimerStarted.promise, 'startup evidence timer', 100);
         await awaitGateOrRecoveryFailure(evidenceWriteGate.promise, startPromise, 'startup evidence');
-        await flushRealIo();
-        await vi.advanceTimersByTimeAsync(250);
-
-        const runtime = await startPromise;
+        const runtime = await pumpUntil(startPromise, 'startup confirmation');
         expect(runtime.config.workers[0]?.assigned_tasks).toEqual(['1']);
         expect(Date.now() - startedAt).toBeGreaterThanOrEqual(31_500);
         expect(activityProbeCalls).toBe(1);
@@ -4565,7 +4611,6 @@ describe('runtime v2 startup inbox dispatch', () => {
         if (startPromise) await startPromise;
       }
     },
-    60_000,
   );
 
   it('keeps a grok worker whose provider still runs alive for evidence at 31.5s without teardown', async () => {
