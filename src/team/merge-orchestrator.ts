@@ -251,7 +251,7 @@ interface WorkerEntry {
     baseSha?: string;
     /** For an adopted rebase: saved in place of `baseSha` while it runs, so another owner checks the rewrite first. */
     evidence?: RetiredBaseEvidence;
-    /** For an adopted rebase: the leader tip when it was first seen. */
+    /** The leader tip when the rebase started here, or when an adopted rebase was first seen. */
     leaderSha?: string;
     /** Git's files could not all be read, so the next look at the running rebase reads them again. */
     incomplete?: boolean;
@@ -1408,6 +1408,7 @@ export async function startMergeOrchestrator(
             const savedEvidence = other.retiredBase;
             other.rebase = {
               originalSha: tips.workerSha,
+              leaderSha: tips.leaderSha,
               ...(pendingBase ? { baseSha: pendingBase } : {}),
               ...(savedEvidence ? { evidence: savedEvidence } : {}),
             };

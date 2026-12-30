@@ -163,6 +163,32 @@ describe('a fan-out rebase conflict keeps a failed file read retryable', () => {
     30_000,
   );
 
+  it.each(['', 'onto', 'orig-head'])(
+    'keeps an aborted fan-out rebase unmerged after a leader rewind, failed read: "%s"',
+    async (file) => {
+      const { repoRoot, base, other, owner, startSuccessor, inLeader } = await startFanOutConflict();
+      const original = fixture.getBranchSha(other.branch);
+      fault.file = file;
+      fault.mode = file ? 'throw' : '';
+      await owner.pollOnce();
+      if (file) expect(fault.hits).toBeGreaterThan(0);
+      expect(git(other.worktreePath, 'status')).toContain('rebase in progress');
+
+      git(repoRoot, 'reset', '-q', '--hard', base);
+      fault.mode = '';
+      await owner.pollOnce();
+      git(other.worktreePath, 'rebase', '--abort');
+      for (let poll = 0; poll < 3; poll += 1) await owner.pollOnce();
+      expect(inLeader(original)).toBe(false);
+
+      await owner.drainAndStop({ handOff: true });
+      active = undefined;
+      await startSuccessor();
+      expect(inLeader(original)).toBe(false);
+    },
+    30_000,
+  );
+
   it('does not accept a target when orig-head stops matching the worker commit', async () => {
     const { base, owner, finish, startSuccessor, inLeader } = await startFanOutConflict();
     fault.file = 'onto';
