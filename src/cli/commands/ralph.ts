@@ -240,7 +240,9 @@ Examples:
   feedbackCommands are printed with their source before anything runs and need
   approval with --approve <code>; the refusal prints the exact approval
   command, including a shell-quoted --session <id> when the PRD came from that
-  session. The approval code is a digest of the exact ordered command list and
+  session, and the --write-baseline, --timeout, --fresh and --json of the
+  refused call. Run it as printed: without --write-baseline no baseline is
+  recorded. The approval code is a digest of the exact ordered command list and
   the resolved directory, so a changed list asks again and a wrong or outdated
   code is refused. OMC_SECURITY=strict refuses unapproved PRD commands.
   A missing baseline is not a failure:
@@ -354,33 +356,38 @@ Examples:
       let feedbackCommands: string[] = [];
       if (options.launch) {
         // Refuse unapproved repository-PRD commands before claiming any ticket.
+        // With --json, stdout carries one JSON document, also for a refusal.
+        const refuseLaunch = (reason: string, details: Record<string, unknown> = {}): void => {
+          const note = `launch refused — ${reason}`;
+          console.log(options.json ? JSON.stringify({ plan, outcomes: [], note, ...details }, null, 2) : note);
+          process.exitCode = 1;
+        };
         const resolution = resolveFeedbackCommands(directory, sessionId);
         if (resolution.prdError) {
-          console.log(`launch refused — ${resolution.prdError}`);
-          process.exitCode = 1;
+          refuseLaunch(resolution.prdError);
           return;
         }
         const declaredFeedback = resolution.commands;
         const rejectedFeedback = declaredFeedback.filter((command) => afkFeedbackCommands([command]).length === 0);
         if (rejectedFeedback.length > 0) {
-          console.log(`launch refused — feedback command(s) not accepted by the gate: ${rejectedFeedback.map(commandText).join('; ')}`);
-          process.exitCode = 1;
+          refuseLaunch(`feedback command(s) not accepted by the gate: ${rejectedFeedback.map(commandText).join('; ')}`);
           return;
         }
         if (declaredFeedback.length > MAX_VERIFY_COMMANDS) {
-          console.log(`launch refused — at most ${MAX_VERIFY_COMMANDS} feedback commands are allowed (got ${declaredFeedback.length})`);
-          process.exitCode = 1;
+          refuseLaunch(`at most ${MAX_VERIFY_COMMANDS} feedback commands are allowed (got ${declaredFeedback.length})`);
           return;
         }
         const approvalRefusal = displayAndCheckPrdFeedbackApproval(declaredFeedback, directory, resolution.source, {
           approve: options.approve,
           sessionId,
           label: 'ralph from-map',
-          stream: 'stdout',
+          stream: options.json ? 'stderr' : 'stdout',
         });
         if (approvalRefusal !== null) {
-          console.log(`launch refused — ${approvalRefusal}`);
-          process.exitCode = 1;
+          refuseLaunch(approvalRefusal, {
+            approvalCode: feedbackApprovalCode(declaredFeedback, directory),
+            refusedCommands: declaredFeedback.map(commandText),
+          });
           return;
         }
         feedbackCommands = afkFeedbackCommands(declaredFeedback);
@@ -614,8 +621,18 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function approvalCommand(approvalCode: string, sessionId?: string): string {
-  return `omc ralph verify --approve ${approvalCode}${sessionId ? ` --session ${shellQuote(sessionId)}` : ''}`;
+/** The options of a refused `ralph verify` call that its approval command must keep, so that it does what that call would have done. */
+interface KeptVerifyOptions { writeBaseline?: boolean; timeout?: string; fresh?: boolean; json?: boolean }
+
+function approvalCommand(approvalCode: string, sessionId?: string, kept: KeptVerifyOptions = {}): string {
+  return [
+    `omc ralph verify --approve ${approvalCode}`,
+    ...(sessionId ? [`--session ${shellQuote(sessionId)}`] : []),
+    ...(kept.writeBaseline ? ['--write-baseline'] : []),
+    ...(kept.timeout !== undefined ? [`--timeout ${Number(kept.timeout)}`] : []),
+    ...(kept.fresh ? ['--fresh'] : []),
+    ...(kept.json ? ['--json'] : []),
+  ].join(' ');
 }
 
 /**
@@ -917,7 +934,7 @@ export function ralphCloseout(
 }
 
 /** The verify action, extracted so tests can drive it directly. Exit code is the contract. */
-export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean; approve?: boolean | string; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
+export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeout?: string; timeoutMs?: number; fresh?: boolean; approve?: boolean | string; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
   const stateRoot = getOmcRoot(directory);
   let sessionId = options.session ?? process.env.OMC_SESSION_ID ?? '';
   if (sessionId) {
@@ -972,7 +989,8 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       }
       return 1;
     };
-    const outcome = checkPrdFeedbackApproval(commands, directory, resolution.source, options.approve, now, sessionId || undefined);
+    const outcome = checkPrdFeedbackApproval(commands, directory, resolution.source, options.approve, now, sessionId || undefined,
+      (code, session) => approvalCommand(code, session, options));
     if (!outcome.ok) return refuse(outcome.message);
   }
 

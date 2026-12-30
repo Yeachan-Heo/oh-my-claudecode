@@ -167,6 +167,34 @@ describe('ralph from-map --launch: the feedback commands reach the launched run'
     }
   });
 
+  it('keeps stdout one JSON document with --json, for a refusal and for an approved launch', async () => {
+    const previousCwd = process.cwd();
+    const dir = tempDir();
+    writeFeedbackPrd(dir, ['node --version']);
+    const code = feedbackApprovalCode(['node --version'], dir);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const stdout = (): Record<string, unknown> => JSON.parse(log.mock.calls.map((line) => line.join(' ')).join('\n')) as Record<string, unknown>;
+    process.chdir(dir);
+    try {
+      process.exitCode = undefined;
+      await runFromMapLaunch(['--json']);
+      expect(process.exitCode).toBe(1);
+      expect(stdout()).toMatchObject({ outcomes: [], approvalCode: code, refusedCommands: ['node --version'] });
+      expect(String(stdout().note)).toContain(`--approve ${code}`);
+      expect(error.mock.calls.join('\n')).toContain('node --version');
+      expect(mapMock.executePlanActions).not.toHaveBeenCalled();
+
+      log.mockClear();
+      process.exitCode = undefined;
+      await runFromMapLaunch(['--json', '--approve', code]);
+      expect(spawnMock.defaultSpawnFn).toHaveBeenCalledTimes(1);
+      expect(stdout()).toHaveProperty('plan');
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
   it('launches with package.json scripts without PRD approval', async () => {
     const previousCwd = process.cwd();
     const dir = tempDir();

@@ -412,6 +412,76 @@ describe('ralph verify approval code and safe command display', () => {
     expect(refused.output).toContain(command);
   });
 
+  /** The approval command a refusal prints, as the arguments after `omc`. */
+  function printedCommand(output: string): string[] {
+    const match = /(omc ralph verify --approve [^\n"]*)/.exec(output);
+    if (!match) throw new Error(`no approval command in output:\n${output}`);
+    return shellWords(match[1]!).slice(1);
+  }
+
+  async function runCli(dir: string, args: string[]): Promise<{ code: number; output: string }> {
+    const previousCwd = process.cwd();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    process.chdir(dir);
+    process.exitCode = undefined;
+    try {
+      const program = new Command();
+      program.exitOverride();
+      ralphCommand(program);
+      await program.parseAsync(args, { from: 'user' });
+      return { code: Number(process.exitCode ?? 0), output: [...log.mock.calls, ...error.mock.calls].map((line) => line.join(' ')).join('\n') };
+    } finally {
+      process.exitCode = undefined;
+      process.chdir(previousCwd);
+      log.mockRestore();
+      error.mockRestore();
+    }
+  }
+
+  it('records the baseline when the command printed by a refused --write-baseline is run, so a new failure is caught', async () => {
+    const dir = repo();
+    const session = 'poc-baseline-kept';
+    writePrd(dir, ['node check.cjs']);
+    writeFileSync(join(dir, 'check.cjs'), '');
+    const refused = await runCli(dir, ['ralph', 'verify', '--write-baseline', '--session', session]);
+    expect(refused.code).toBe(1);
+    const printed = printedCommand(refused.output);
+
+    expect((await runCli(dir, printed)).code).toBe(0);
+    expect(existsSync(join(dir, '.omc', 'state', 'sessions', session, 'feedback-baseline.json'))).toBe(true);
+    expect((await runCli(dir, ['ralph', 'verify', '--session', session])).code).toBe(0);
+
+    writeFileSync(join(dir, 'check.cjs'), "console.error('FAIL src/new.test.ts > new failure'); process.exit(1);");
+    expect((await runCli(dir, ['ralph', 'verify', '--session', session])).code).toBe(1);
+  });
+
+  it('keeps the options of the refused call in every refusal, and adds none', async () => {
+    const dir = repo();
+    writePrd(dir, ['echo first']);
+    const base = ['ralph', 'verify', '--session', 'poc-options'];
+    const options = ['--write-baseline', '--timeout', '90', '--fresh'];
+    const expectKept = async (extra: string[]): Promise<string> => {
+      const refused = await runCli(dir, [...base, ...options, ...extra]);
+      expect(refused.code).toBe(1);
+      const code = approvalCodeFrom(refused.output);
+      expect(printedCommand(refused.output)).toEqual(['ralph', 'verify', '--approve', code, '--session', 'poc-options', ...options]);
+      return code;
+    };
+    const code = await expectKept([]);
+    await expectKept(['--approve']);
+    await expectKept(['--approve', '000000000000']);
+    expect((await runCli(dir, [...base, ...options, '--approve', code])).code).toBe(0);
+    writePrd(dir, ['echo second']);
+    await expectKept([]);
+
+    const plain = await runCli(dir, base);
+    expect(plain.code).toBe(1);
+    expect(printedCommand(plain.output)).toEqual(['ralph', 'verify', '--approve', approvalCodeFrom(plain.output), '--session', 'poc-options']);
+    const json = await runCli(dir, [...base, '--json']);
+    expect(String(jsonFrom(json.output).error)).toContain(`--session 'poc-options' --json`);
+  });
+
   it('prints the resolved --session, shell-quoted, in the approval command for a session-scoped PRD', async () => {
     const dir = repo();
     const session = '11111111-2222-4333-8444-555555555555';
