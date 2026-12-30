@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createPostMergeSuppressedHookDir } from '../merge-config.js';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
@@ -12,9 +12,78 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function writeValidator(path: string, log: string, mode = 0o755): void {
+function writeValidator(path: string, log: string, mode = 0o755, exitCode = 1): void {
   mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(path, ['#!/bin/sh', 'echo validator-ran >&2', `echo validator >> ${JSON.stringify(log)}`, 'exit 1', ''].join('\n'), { mode });
+  writeFileSync(path, ['#!/bin/sh', 'echo validator-ran >&2', `echo validator >> ${JSON.stringify(log)}`, `exit ${exitCode}`, ''].join('\n'), { mode });
+}
+
+type HookSetup = { tracked(root: string): string[]; untracked(root: string, writeHook: (path: string) => void): void };
+
+/** Ways a hook can work in the leader while the merge checkout lacks a part of it. All use `.hooks` as hooks path. */
+const SETUPS: Array<[string, HookSetup]> = [
+  ['a tracked link to an untracked file', {
+    tracked: (root) => link(root, '../validator', '.hooks/pre-merge-commit'),
+    untracked: (root, writeHook) => writeHook(join(root, 'validator')),
+  }],
+  ['a tracked link to a chain of untracked links', {
+    tracked: (root) => link(root, '../validator', '.hooks/pre-merge-commit'),
+    untracked: (root, writeHook) => {
+      writeHook(join(root, 'private', 'validator'));
+      link(root, 'private/validator', 'second');
+      link(root, 'second', 'validator');
+    },
+  }],
+  ['a tracked link into an untracked linked folder', {
+    tracked: (root) => link(root, '../tools/validator', '.hooks/pre-merge-commit'),
+    untracked: (root, writeHook) => {
+      writeHook(join(root, 'private', 'validator'));
+      link(root, 'private', 'tools');
+    },
+  }],
+  ['a tracked folder link to an untracked linked folder', {
+    tracked: (root) => link(root, 'tools', '.hooks'),
+    untracked: (root, writeHook) => {
+      writeHook(join(root, 'private', 'pre-merge-commit'));
+      link(root, 'private', 'tools');
+    },
+  }],
+  ['an untracked folder', {
+    tracked: () => [],
+    untracked: (root, writeHook) => writeHook(join(root, '.hooks', 'pre-merge-commit')),
+  }],
+  ['an untracked file in a tracked folder', {
+    tracked: (root) => {
+      mkdirSync(join(root, '.hooks'));
+      writeFileSync(join(root, '.hooks', 'README'), 'hooks\n');
+      return ['.hooks/README'];
+    },
+    untracked: (root, writeHook) => writeHook(join(root, '.hooks', 'pre-merge-commit')),
+  }],
+  ['an untracked link to a folder in the repository', {
+    tracked: () => [],
+    untracked: (root, writeHook) => {
+      writeHook(join(root, 'private', 'pre-merge-commit'));
+      link(root, 'private', '.hooks');
+    },
+  }],
+  ['an untracked link to a folder outside the repository', {
+    tracked: () => [],
+    untracked: (root, writeHook) => {
+      const shared = mkdtempSync(join(tmpdir(), 'omc-shared-hooks-'));
+      tempDirs.push(shared);
+      writeHook(join(shared, 'pre-merge-commit'));
+      link(root, shared, '.hooks');
+    },
+  }],
+];
+const SETUP_CASES = SETUPS.flatMap(([name, setup]) => ([['passes', 0], ['rejects', 1]] as const).map(
+  ([result, exitCode]) => [name, result, setup, exitCode] as const,
+));
+
+function link(root: string, target: string, path: string): string[] {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  symlinkSync(target, join(root, path));
+  return [path];
 }
 
 function initLeader(): { root: string; leader: string; scratch: string; log: string } {
@@ -45,6 +114,46 @@ function runWrapper(leader: string, sha: string, scratch: string) {
 }
 
 describe.skipIf(process.platform === 'win32')('dangling hook links through the merge hook wrapper', () => {
+  it.each(SETUP_CASES)('runs %s whose validator %s', (_name, _result, setup, exitCode) => {
+    const { leader, scratch, log } = initLeader();
+    setup.tracked(leader);
+    const sha = commitLeader(leader, scratch);
+    setup.untracked(leader, (path) => writeValidator(path, log, 0o755, exitCode));
+
+    const result = runWrapper(leader, sha, scratch);
+
+    expect(result.stderr).toBe('validator-ran\n');
+    expect(result.status).toBe(exitCode);
+    expect(readFileSync(log, 'utf8')).toBe('validator\n');
+  });
+
+  it('runs an untracked hook when the merge deletes the tracked files of its folder', () => {
+    const { leader, scratch, log } = initLeader();
+    mkdirSync(join(leader, '.hooks'));
+    writeFileSync(join(leader, '.hooks', 'README'), 'hooks\n');
+    const sha = commitLeader(leader, scratch);
+    writeValidator(join(leader, '.hooks', 'pre-merge-commit'), log);
+    rmSync(join(scratch, '.hooks'), { recursive: true });
+
+    expect(runWrapper(leader, sha, scratch).status).toBe(1);
+    expect(readFileSync(log, 'utf8')).toBe('validator\n');
+  });
+
+  it('runs nothing when the merge replaces a hooks folder link with a folder without the hook', () => {
+    const { leader, scratch, log } = initLeader();
+    link(leader, 'private-hooks', '.hooks');
+    const sha = commitLeader(leader, scratch);
+    writeValidator(join(leader, 'private-hooks', 'pre-merge-commit'), log);
+    rmSync(join(scratch, '.hooks'));
+    mkdirSync(join(scratch, '.hooks'));
+
+    const result = runWrapper(leader, sha, scratch);
+
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    expect(existsSync(log)).toBe(false);
+  });
+
   it('runs a tracked hook link to an untracked validator file from the leader', () => {
     const { leader, scratch, log } = initLeader();
     mkdirSync(join(leader, '.hooks'));
@@ -244,6 +353,27 @@ describe.skipIf(process.platform === 'win32')('dangling hook links through the f
 
   beforeEach(() => {
     ({ fixture, config } = context);
+  });
+
+  it.each(SETUP_CASES)('runs %s whose validator %s the merge', async (_name, _result, setup, exitCode) => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'setup-validator.log');
+    const tracked = setup.tracked(repoRoot);
+    if (tracked.length > 0) {
+      git(repoRoot, 'add', '--', ...tracked);
+      git(repoRoot, 'commit', '-m', 'track hook files');
+    }
+    setup.untracked(repoRoot, (path) => writeValidator(path, log, 0o755, exitCode));
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.hooks');
+
+    const handle = await start();
+    await handle.registerWorker(worker.name, git(repoRoot, 'rev-parse', 'HEAD'));
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(exitCode);
+    expect(readFileSync(log, 'utf8')).toBe('validator\n');
   });
 
   it.each([
