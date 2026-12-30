@@ -30,7 +30,7 @@ All sessions of a Firefox profile share one Firefox and its logins. A session do
 
 The Firefox starts with the first tool call of a session and stops 60 s after the last session ends. Before it stops, the hub checks for user tabs: a tab that the user opened and that no agent owns keeps the Firefox running, and the check repeats every 5 s until that tab is closed. The hub itself stops with the Firefox. The state and log files are in `~/.omc/browser/.state`: `<name>.firefox-hub.log` holds the hub's output and is cleared when the hub starts.
 
-With `headless: true` the Firefox has no window. A Firefox that is already running with another `headless` value is used as it is, and the session gets a warning. Firefox is started with no extensions installed by OMC, and its download folder is not changed.
+With `headless: true` the Firefox has no window. A Firefox that is already running with another `headless` value is used as it is, and the session gets a warning. Firefox is started with no extensions installed by OMC, and its download folder is not changed. All sessions share that folder, so the `set_download_behavior` tool is refused; `list_downloads` works.
 
 When the hub stops unexpectedly, `firefox-mcp` reconnects by itself, with no restart of the session. When the Firefox itself stops, the next tool call starts it again, and the tabs it held are gone. In a window-based profile (`headless: false`), the tabs of an agent that a crashed hub left open stay open and become user tabs, which the user closes. Without a window (`headless: true`) those tabs are closed.
 

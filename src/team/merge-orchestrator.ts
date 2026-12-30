@@ -861,7 +861,7 @@ export async function startMergeOrchestrator(
     if (status !== 'unknown') {
       const changed = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined
         || entry.heldTipSha !== undefined;
-      if (entry.noticeOwed) entry.consecutiveFailures = 0;
+      if (entry.noticeOwed && status !== 'withdrawn') entry.consecutiveFailures = 0;
       entry.rewrittenBaseReported = undefined;
       entry.lookalikeReported = undefined;
       entry.heldTipSha = undefined;
@@ -886,12 +886,13 @@ export async function startMergeOrchestrator(
     }
     entry.withdrawnBaseSha = tips.leaderSha;
     if (entry.withdrawnReported) return;
-    entry.withdrawnReported = true;
-    await appendToLeaderInbox(config.teamName, formatWorkerWithdrawnMessage({
+    const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
       leaderBranch: config.leaderBranch,
-    }), config.cwd).catch(() => undefined);
+    }));
+    if (!told) return;
+    entry.withdrawnReported = true;
     await logEvent({ type: 'worker_withdrawn', worker: entry.workerName });
   }
 
