@@ -1103,12 +1103,13 @@ describe('M6: restart recovery', () => {
     const notes = 'first other line\nsecond other line\nthird other line\nfourth other line\n';
 
     /** The sender adds `line` to a.txt, the leader withdraws the commit, and the receiver has it and moves the line to c.txt. */
-    async function moveLine(line: string, options: { notes?: boolean; farLines?: boolean; dropNotes?: boolean; reverts?: boolean }) {
+    async function moveLine(line: string, options: { known?: string; notes?: boolean; farLines?: boolean; dropNotes?: boolean; reverts?: boolean }) {
       const [sender, receiver] = fixture.workers;
       const { repoRoot } = config;
       const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n';
       commit(repoRoot, 'a.txt', lines);
       commit(repoRoot, 'known.txt', 'function known() {\n  return null;\n}\n');
+      if (options.known) commit(repoRoot, 'settings.txt', `${options.known}\n`);
       const reset = commit(repoRoot, 'c.txt', lines);
       git(sender.worktreePath, 'reset', '--hard', reset);
       git(receiver.worktreePath, 'reset', '--hard', reset);
@@ -1154,10 +1155,59 @@ describe('M6: restart recovery', () => {
       expect(unmerged).toContain(receiver.name);
     });
 
+    it.each([
+      ['a longer line contains it', 'maxRetries: 1', 'maxRetries: 10'],
+      ['it has a NUL byte', 'maxRetries: 1\0', undefined],
+      ['it has a NUL byte and a longer line contains it', 'maxRetries: 1\0', 'maxRetries: 1\0' + '0'],
+    ])('stays out of the leader after the sender reverted it when %s', async (_name, line, known) => {
+      const { inLeader, unmerged, receiver } = await moveLine(line, { known, reverts: true });
+      expect(inLeader).toEqual([]);
+      expect(unmerged).toContain(receiver.name);
+      const events = readFileSync(
+        join(config.repoRoot, '.omc', 'state', 'team', config.teamName, 'orchestrator-events.jsonl'), 'utf-8',
+      );
+      expect(events).not.toContain('git_check_failed');
+    });
+
     it('does not hold the worker after the sender reverted it when the repository had the line before', async () => {
       const { inLeader, unmerged } = await moveLine('  return null;', { notes: true, dropNotes: true, reverts: true });
       expect(inLeader).toEqual(['c.txt']);
       expect(unmerged).toEqual([]);
+    });
+  });
+
+  describe('a worker that reverted the withdrawn commit itself', () => {
+    const withdrawn = 'function withdrawn() {\n  return null;\n}\n';
+
+    it.each([
+      ['merges its own work that shares no line with the commit', 'function own() {\n  return undefined;\n}\n', true, true],
+      ['merges its own work that shares one line with the commit', 'function own() {\n  return null;\n}\n', true, true],
+      ['holds the block of the commit in another file', withdrawn, true, false],
+      ['holds one line of the commit when the worker only moved it, without a revert', 'function own() {\n  return null;\n}\n', false, false],
+    ])('%s', async (_name, own, reverts, merged) => {
+      const [sender, receiver] = fixture.workers;
+      const { repoRoot } = config;
+      const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n';
+      const reset = commit(repoRoot, 'a.txt', lines);
+      for (const worker of [sender, receiver]) git(worker.worktreePath, 'reset', '--hard', reset);
+      const handle = await start();
+      await handle.registerWorker(sender.name, reset);
+      await handle.registerWorker(receiver.name, reset);
+      const work = commit(sender.worktreePath, 'a.txt', lines + withdrawn);
+      await handle.pollOnce();
+      git(receiver.worktreePath, 'reset', '--hard', work);
+      git(repoRoot, 'reset', '--hard', reset);
+      await handle.pollOnce();
+      if (reverts) git(receiver.worktreePath, 'revert', '--no-edit', work);
+      else writeFileSync(join(receiver.worktreePath, 'a.txt'), lines);
+      writeFileSync(join(receiver.worktreePath, 'own.txt'), own);
+      git(receiver.worktreePath, 'add', '-A');
+      git(receiver.worktreePath, 'commit', '-q', '-m', 'own work');
+      await handle.pollOnce();
+      await handle.pollOnce();
+      expect(refHasFile(config.leaderBranch, 'own.txt')).toBe(merged);
+      expect(git(repoRoot, 'show', `${config.leaderBranch}:a.txt`)).not.toContain('withdrawn');
+      expect((await drain(handle)).unmerged.some(({ workerName }) => workerName === receiver.name)).toBe(!merged);
     });
   });
 
