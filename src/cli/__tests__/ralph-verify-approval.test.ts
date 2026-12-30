@@ -387,6 +387,16 @@ describe('ralph verify approval code and safe command display', () => {
     expect(refused.output).not.toContain(hidden);
   });
 
+  it('shows a no-break space and other non-ASCII spaces in a command as escapes and leaves ordinary spaces unchanged', () => {
+    const dir = repo();
+    writePrd(dir, ['echo A\u00a0B\u3000C D']);
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-nbsp' }, dir));
+    expect(refused.code).toBe(1);
+    expect(refused.output).toContain('echo A\\u{a0}B\\u{3000}C D');
+    expect(refused.output).not.toContain('\u00a0');
+    expect(refused.output).not.toContain('\u3000');
+  });
+
   it('does not accept an approval supplied by a repository file', () => {
     const dir = repo();
     const command = 'echo REPO_APPROVAL > repo_marker.txt';
@@ -568,7 +578,6 @@ describe('ralph verify approval code and safe command display', () => {
 
 describe('ralph verify approval store failures', () => {
   it.each([
-    ['corrupted JSON', () => 'not valid json'],
     ['JSON null', () => 'null'],
     ['a record for another directory', (code: string, command: string) => JSON.stringify({ directory: '/elsewhere', code, commands: [command], source: 'prd.json', approvedAt: '2026-01-01T00:00:00.000Z' })],
     ['a record without an approval code', (_code: string, command: string, dir: string) => JSON.stringify({ directory: dir, commands: [command], source: 'prd.json', approvedAt: '2026-01-01T00:00:00.000Z' })],
@@ -596,6 +605,37 @@ describe('ralph verify approval store failures', () => {
     expect(existsSync(join(dir, 'malformed_marker.txt'))).toBe(true);
   });
 
+  it('names the file and says it could not be read when the saved approval is not valid JSON', () => {
+    const dir = repo();
+    const command = 'echo BROKEN_JSON > broken_json_marker.txt';
+    writePrd(dir, [command]);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-broken-json' }, dir));
+    const code = approvalCodeFrom(shown.output);
+    mkdirSync(join(configRoot, '.omc', 'ralph-feedback-approvals'), { recursive: true });
+    writeFileSync(approvalPathFor(dir), 'not valid json');
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-broken-json' }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'broken_json_marker.txt'))).toBe(false);
+    expect(refused.output).toContain(approvalPathFor(dir));
+    expect(refused.output).toContain('could not be read');
+    expect(refused.output).toContain('are not approved');
+
+    const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-broken-json', approve: code }, dir));
+    expect(accepted.code).toBe(0);
+    expect(existsSync(join(dir, 'broken_json_marker.txt'))).toBe(true);
+  });
+
+  it('keeps the plain refusal when no approval has been saved', () => {
+    const dir = repo();
+    writePrd(dir, ['echo NO_STORE > no_store_marker.txt']);
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-no-store' }, dir));
+    expect(refused.code).toBe(1);
+    expect(refused.output).toContain('are not approved');
+    expect(refused.output).not.toContain('could not be read');
+  });
+
   it('refuses approval and runs nothing when the approval store cannot be written', () => {
     const dir = repo();
     const command = 'echo STORE_FAIL > store_fail_marker.txt';
@@ -614,6 +654,7 @@ describe('ralph verify approval store failures', () => {
     expect(existsSync(join(dir, 'store_fail_marker.txt'))).toBe(false);
     expect(refused.output).toContain('could not record approval');
     expect(refused.output).toContain(storeDir);
+    expect(refused.output).toContain(`${approvalPathFor(dir)}: ENOTDIR)`);
     expect(refused.output).toContain(code);
 
     const jsonRefused = capture(() => ralphVerify({ json: true, writeBaseline: true, session: 'poc-store-fail', approve: code }, dir));
@@ -622,6 +663,7 @@ describe('ralph verify approval store failures', () => {
     const parsed = jsonFrom(jsonRefused.output);
     expect(String(parsed.error)).toContain('could not record approval');
     expect(String(parsed.error)).toContain(storeDir);
+    expect(String(parsed.error)).toContain(`${approvalPathFor(dir)}: ENOTDIR)`);
     expect(parsed.approvalCode).toBe(code);
     expect(parsed.refusedCommands).toEqual([command]);
     expect(parsed.commands).toEqual([]);

@@ -3,7 +3,7 @@ import { buildSync } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   claimSessionEndAction,
@@ -19,6 +19,7 @@ import {
   renewSessionEndLease,
   sealCoreManifest,
   sealWikiManifest,
+  sessionEndJobPath,
   sessionEndJobsDirectory,
   takeSessionEndDiscoveryPage,
   updateSessionEndActionPayload,
@@ -401,5 +402,62 @@ describe('durable SessionEnd cleanup manifest', () => {
     const keyB = prepareCoreManifest(directory, 'fresh-b', {})?.actions.callback.idempotencyKey;
     expect(keyA).toBeDefined();
     expect(keyB).not.toBe(keyA);
+  });
+});
+
+describe('OpenClaw environment in the manifest', () => {
+  it('records the switch and routing on the openclaw action only', () => {
+    const directory = project();
+    const sessionId = 'openclaw-routing';
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OPENCLAW_REPLY_CHANNEL', '#room');
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/transcript' })).not.toBeNull();
+    const job = readSessionEndJob(directory, sessionId);
+    expect(job?.actions.openclaw.payload.openClawEnvironment).toMatchObject({ OMC_OPENCLAW: '1', OPENCLAW_REPLY_CHANNEL: '#room' });
+    expect(job?.actions.callback.payload).not.toHaveProperty('openClawEnvironment');
+  });
+
+  it('stores the default config path under the Claude config dir as an absolute path', () => {
+    const directory = project();
+    const configDir = join(directory, 'claude-config');
+    const sessionId = 'openclaw-default-config';
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', undefined);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(readSessionEndJob(directory, sessionId)?.actions.openclaw.payload.openClawEnvironment).toMatchObject({
+      OMC_OPENCLAW_CONFIG: join(configDir, 'omc_config.openclaw.json'),
+    });
+  });
+
+  it('stores a relative config path resolved to an absolute one', () => {
+    const directory = project();
+    const sessionId = 'openclaw-relative-config';
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', 'relative-openclaw.json');
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(readSessionEndJob(directory, sessionId)?.actions.openclaw.payload.openClawEnvironment).toMatchObject({
+      OMC_OPENCLAW_CONFIG: resolve('relative-openclaw.json'),
+    });
+  });
+
+  it('records no config path when OpenClaw is off', () => {
+    const directory = project();
+    const sessionId = 'openclaw-off';
+    vi.stubEnv('OMC_OPENCLAW', undefined);
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', undefined);
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(readSessionEndJob(directory, sessionId)?.actions.openclaw.payload.openClawEnvironment).not.toHaveProperty('OMC_OPENCLAW_CONFIG');
+  });
+
+  it('does not read a signed job copied under another session id', () => {
+    const directory = project();
+    const original = 'job-copy-source';
+    const copied = 'job-copy-target';
+    preparedAndSealed(directory, original);
+    writeFileSync(sessionEndJobPath(directory, copied), readFileSync(sessionEndJobPath(directory, original)));
+    expect(readSessionEndJob(directory, copied)).toBeNull();
+    expect(readSessionEndJob(directory, original)?.sessionId).toBe(original);
   });
 });

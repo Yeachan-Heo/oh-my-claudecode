@@ -354,15 +354,18 @@ describe('SessionEnd durable worker', () => {
     const saved = process.env;
     const others = Object.fromEntries(Object.entries(saved).filter(([key]) => !OPENCLAW_KEYS.includes(key)));
     try {
-      process.env = { ...others, ...own };
+      process.env = { ...others, ...own, CLAUDE_CONFIG_DIR: join(directory, 'config-a') };
       expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
-      process.env = { ...others, OMC_OPENCLAW: '1', OMC_OPENCLAW_CONFIG: '/b.json', OPENCLAW_REPLY_CHANNEL: '#b', OPENCLAW_REPLY_TARGET: '@b', OPENCLAW_REPLY_THREAD: 'thread-b', TMUX: '/tmp/tmux-b', TMUX_PANE: '%2' };
+      process.env = { ...others, CLAUDE_CONFIG_DIR: join(directory, 'config-b'), OMC_OPENCLAW: '1', OMC_OPENCLAW_CONFIG: '/b.json', OPENCLAW_REPLY_CHANNEL: '#b', OPENCLAW_REPLY_TARGET: '@b', OPENCLAW_REPLY_THREAD: 'thread-b', TMUX: '/tmp/tmux-b', TMUX_PANE: '%2' };
       const job = readSessionEndJob(directory, sessionId)!;
       const context = { actionName: 'openclaw', action: job.actions.openclaw } as Parameters<typeof runnerEnvironment>[0];
+      // A wake without its own config path records the default of the ending session (config-a), not the worker's (config-b).
+      const ended: Record<string, string> = { ...own };
+      if (ended.OMC_OPENCLAW === '1' && !ended.OMC_OPENCLAW_CONFIG) ended.OMC_OPENCLAW_CONFIG = join(directory, 'config-a', 'omc_config.openclaw.json');
       for (const environment of [process.env, workerEnvironment()]) {
         process.env = environment;
         const runner = runnerEnvironment(context);
-        expect(Object.fromEntries(OPENCLAW_KEYS.flatMap((key) => key in runner ? [[key, runner[key]]] : []))).toEqual(own);
+        expect(Object.fromEntries(OPENCLAW_KEYS.flatMap((key) => key in runner ? [[key, runner[key]]] : []))).toEqual(ended);
       }
     } finally {
       process.env = saved;
