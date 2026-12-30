@@ -558,6 +558,54 @@ describe('scaleUp duplicate worker guard', () => {
     expect(config.active_scale_up).toBeUndefined();
   });
 
+  it.each<{ change: string; competing: (current: TeamConfig) => Partial<TeamConfig> }>([
+    { change: 'a shutdown', competing: () => ({ lifecycle_state: 'shutting_down' }) },
+    {
+      change: 'another scale-up operation',
+      competing: (current) => ({ active_scale_up: { ...current.active_scale_up!, operation_id: 'other-scale-up' } }),
+    },
+    {
+      change: 'a failed phase of its own fence',
+      competing: (current) => ({ active_scale_up: { ...current.active_scale_up!, phase: 'failed' } }),
+    },
+    { change: 'a removed fence', competing: () => ({ active_scale_up: undefined }) },
+    { change: 'another team instance', competing: () => ({ instance_id: '99999999-9999-4999-8999-999999999999' }) },
+  ])('does not commit a scale-up over $change that took the config revision', async ({ competing }) => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    let taken: TeamConfig | undefined;
+    monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
+      // The other change lands right before the scale-up saves its started worker.
+      if (!taken && nextConfig.workers.some((worker) => worker.name === 'worker-2' && worker.operational_state === 'active')) {
+        taken = { ...config, next_task_id: 7, state_revision: (config.state_revision ?? 0) + 1, ...competing(config) };
+        config = taken;
+      }
+      if ((config.state_revision ?? 0) !== expectedRevision) return false;
+      config = nextConfig;
+      return true;
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: false });
+    if (!result.ok) expect(result.error).toContain('config commit lost its revision');
+    expect(taken).toBeDefined();
+    expect(config.workers.some((worker) => worker.name === 'worker-2' && worker.operational_state === 'active')).toBe(false);
+    expect(config.next_task_id).toBe(7);
+    expect(config.lifecycle_state).toBe(taken!.lifecycle_state);
+    expect(config.instance_id).toBe(taken!.instance_id);
+    if (taken!.active_scale_up?.operation_id === 'other-scale-up') {
+      expect(config.active_scale_up).toEqual(taken!.active_scale_up);
+    }
+  });
+
   it('starts a scaled-up worker in the leader directory when scale-up runs from the repository root', async () => {
     execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
     // beforeEach seeded the instance while cwd was not a repository, under the non-git state root.
