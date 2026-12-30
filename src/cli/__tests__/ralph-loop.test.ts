@@ -138,7 +138,8 @@ function processRunning(pid: number): boolean {
   try {
     return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
   } catch {
-    return true;
+    // No /proc outside Linux. On Linux the process was reaped after the check above.
+    return process.platform !== 'linux';
   }
 }
 
