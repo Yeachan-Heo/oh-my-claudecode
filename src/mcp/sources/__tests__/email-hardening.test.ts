@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { holdsLease, LEASE_TTL_MS, type LeaseOwner } from '../../channel-lease.js';
 import type { ChannelEvent } from '../../channel-sources.js';
 import { cursorFile, leaseFile } from '../../../mail/cursor.js';
-import { replyMessage } from '../email-message.js';
+import { bodyText, replyMessage } from '../email-message.js';
 import {
   checkHimalaya,
   type EmailConfig,
@@ -483,6 +483,13 @@ describe('a steady flow of mail does not hold the poll back', () => {
     expect(listings()).toBe(3);
     expect(emitted.map((event) => event.eventId)).toEqual(['email-8', 'email-9', 'email-10']);
     expect(cursor()).toBe(10);
+  });
+});
+
+describe('a body is decoded with its charset', () => {
+  it('decodes a windows-1252 quoted-printable body, bytes 0x80-0x9f included', () => {
+    const raw = 'Content-Type: text/plain; charset=windows-1252\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=93a=94 =80\r\n';
+    expect(bodyText(raw)).toBe('\u201ca\u201d \u20ac');
   });
 });
 

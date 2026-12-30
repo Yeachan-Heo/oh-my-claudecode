@@ -63,10 +63,11 @@ describe('package dir resolution regression (#1322, #1324)', () => {
 
   it('bridge/runtime-cli.cjs keeps __dirname branch ahead of fileURLToPath(import_meta.url)', () => {
     const source = readFileSync(join(REPO_ROOT, 'bridge', 'runtime-cli.cjs'), 'utf-8');
-    // Several modules declare a getPackageDir, and esbuild numbers them in bundle order. Take the first one with a bridge branch.
-    const snippet = [...source.matchAll(/function getPackageDir\d*\(\) \{/g)]
-      .map(([marker]) => getSnippetByMarker(source, marker))
-      .find((candidate) => candidate.includes('currentDirName === "bridge"')) ?? '';
+    // Several modules declare a getPackageDir, and esbuild numbers them in bundle order. Take the one that follows its
+    // `// src/agents/utils.ts` comment, from that comment to the closing brace of the function.
+    const match = /\/\/ src\/agents\/utils\.ts\nfunction getPackageDir\d*\(\) \{/.exec(source);
+    const end = match ? source.indexOf('\n}\n', match.index) : -1;
+    const snippet = match ? source.slice(match.index, end === -1 ? source.length : end + 3) : '';
 
     expect(snippet).toContain('typeof __dirname !== "undefined"');
     expect(snippet).toContain('currentDirName === "bridge"');
