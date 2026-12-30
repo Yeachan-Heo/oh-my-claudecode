@@ -1625,7 +1625,8 @@ export async function startMergeOrchestrator(
    * HEAD reflog reaches back to originalSha, has no ambiguous entry after it, and a missing start
    * entry leaves originalSha in the worker tip (a rewrite without a matched start entry stays
    * unknown). `fromLeader` holds the targets that the current leader or a recorded former leader
-   * tip contains; one that was removed from the leader since then proves no base.
+   * tip contains; one that was removed from the leader since then proves no base. `ownRewrite` means that the worker
+   * replaced originalSha by rebasing its commits onto its own earlier ones.
    */
   function provenRebaseTargets(
     entries: HeadReflogEntry[],
@@ -1634,7 +1635,7 @@ export async function startMergeOrchestrator(
     leaderSha: string,
     workerBranch: string,
     formerLeaderShas: string[],
-  ): { fromLeader: string[]; allProven: boolean; amended?: true } | undefined {
+  ): { fromLeader: string[]; allProven: boolean; amended?: true; ownRewrite?: true } | undefined {
     if (entries.length === 0) return undefined;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
@@ -1701,6 +1702,8 @@ export async function startMergeOrchestrator(
       if (!provenAmendOnlyChain(entries, boundary, originalSha, workerSha)) return undefined;
       return { fromLeader, allProven, amended: true };
     }
+    if (counted > 0 && allProven && fromLeader.length === 0 && !isAncestor(originalSha, workerSha)
+      && provenAmendOnlyChain(entries, boundary, originalSha, workerSha, true)) return { fromLeader, allProven, ownRewrite: true };
     return { fromLeader, allProven };
   }
 
@@ -1713,14 +1716,16 @@ export async function startMergeOrchestrator(
 
   /**
    * Prove a worker tip reached only by commits and amendments on its branch from originalSha.
-   * The reflog must be contiguous to the current tip; any reset, checkout, merge, pull, rebase, cherry-pick or
-   * unknown entry breaks the proof. Amending a merge commit is never proof.
+   * The reflog must be contiguous to the current tip; any reset, checkout, merge, pull, cherry-pick or
+   * unknown entry breaks the proof, and so does a rebase unless the caller checked its targets. Amending a merge commit
+   * is never proof.
    */
   function provenAmendOnlyChain(
     entries: HeadReflogEntry[],
     boundary: number,
     originalSha: string,
     workerSha: string,
+    rebasesChecked = false,
   ): boolean {
     const first = entries[boundary]!;
     let index = boundary;
@@ -1734,7 +1739,8 @@ export async function startMergeOrchestrator(
     for (; index < entries.length; index += 1) {
       const entry = entries[index]!;
       if (entry.oldSha !== cursor) return false;
-      if (!/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
+      const rebased = rebasesChecked && !['none', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message));
+      if (!rebased && !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
       if (entry.message.startsWith('commit (amend):') && isMergeCommit(entry.oldSha)) return false;
       cursor = entry.newSha;
     }
@@ -1752,7 +1758,8 @@ export async function startMergeOrchestrator(
 
   /**
    * Whether a rebase, merge or reset moved the worker after originalSha was its tip. Git then saves the tip from before in
-   * the worktree's ORIG_HEAD, also without reflogs. Commits alone leave it unchanged.
+   * the worktree's ORIG_HEAD, also without reflogs. Commits alone leave it unchanged. `git stash` and
+   * `git reset --hard HEAD` set it too and look the same as a move, so they also hold the worker until a manual merge.
    */
   function workerMovedAfter(originalSha: string, worktreePath: string): boolean {
     let before: string;
@@ -1872,18 +1879,20 @@ export async function startMergeOrchestrator(
     const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
     if (!proof) return { unproven: true };
-    if (proof.amended) {
+    /** The saved base after the worker rewrote its own commits, while the leader neither has nor had them. */
+    const baseOfOwnRewrite = (): { base?: string; unproven?: true } => {
       const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
       if (!baseSha || !savedLeaderSha) return { unproven: true };
       if (!isAncestor(baseSha, workerSha) || !isAncestor(baseSha, leaderSha)) return { unproven: true };
-      // If the saved original is already in the leader, the amended branch cannot reuse the older base safely.
+      // If the saved original is already in the leader, the rewritten branch cannot reuse the older base safely.
       if (isAncestor(originalSha, leaderSha)) return { unproven: true };
       if (!options?.skipPublicationCheck
         && workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha }, leaderSha)) {
         return {};
       }
       return { base: baseSha };
-    }
+    };
+    if (proof.amended) return baseOfOwnRewrite();
     // The last leader commit a rebase targeted that is still in the worker's history is the base the rewrite landed on.
     let landed: string | undefined;
     for (const target of proof.fromLeader) {
@@ -1900,6 +1909,7 @@ export async function startMergeOrchestrator(
       };
     }
     if (!evidence.baseSha) return {};
+    if (proof.ownRewrite) return baseOfOwnRewrite();
     if (isAncestor(evidence.originalSha, workerSha)
         && isAncestor(evidence.baseSha, workerSha)
         && isAncestor(evidence.baseSha, leaderSha)) {

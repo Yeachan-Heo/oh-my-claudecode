@@ -272,6 +272,57 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(drained.unmerged.map(({ reason }) => reason)).toEqual(tookLeader ? ['worker-base-unknown'] : []);
   }, 30_000);
 
+  // Without a reflog, Git's traces of these commands are the same as those of a rebase onto a leader commit that is gone.
+  it.each([
+    ['git stash', ['stash']],
+    ['git reset --hard HEAD', ['reset', '-q', '--hard', 'HEAD']],
+  ])('holds a worker that ran %s between owners until its work is merged by hand', async (_name, command) => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-stash-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
+    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
+    git(repoRoot, 'checkout', '-q', fixture.leaderBranch);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const worker = fixture.workers[0]!;
+    const first = await startMergeOrchestrator(config);
+    active = first;
+    await first.registerWorker('worker-1', base);
+    await fixture.commitFile('worker-1', 'integrated.txt', 'integrated\n');
+    await first.pollOnce();
+    await first.drainAndStop();
+    active = undefined;
+    appendFileSync(join(worker.worktreePath, 'integrated.txt'), 'scratch\n');
+    git(worker.worktreePath, ...command);
+    const held = await fixture.commitFile('worker-1', 'later.txt', 'later\n');
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker('worker-1', base);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    expect(isAncestor(repoRoot, held, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(heldNoticeCount(leaderInbox(repoRoot, teamName))).toBe(1);
+
+    git(repoRoot, 'merge', '-q', '--no-edit', worker.branch);
+    await successor.pollOnce();
+    const next = await fixture.commitFile('worker-1', 'next.txt', 'next\n');
+    await successor.pollOnce();
+    expect(isAncestor(repoRoot, next, leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
+    const drained = await successor.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([]);
+  }, 30_000);
+
   it('restores a refused no-reflog rebase base and merges the worker edits committed before the next poll', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
