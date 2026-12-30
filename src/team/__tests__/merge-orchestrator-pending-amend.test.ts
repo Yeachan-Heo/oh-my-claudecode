@@ -175,6 +175,29 @@ describe('pending registration bases after worker amendments', () => {
     expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
   }, 30_000);
 
+  it('merges saved work that the worker force-rebased onto a newer worker commit', async () => {
+    const teamName = `pending-own-newer-rebase-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await fixture.commitFile(worker.name, 'worker.txt', 'saved\n');
+    await saveUnmergedTip(config, worker.name, base);
+    const earlier = await fixture.commitFile(worker.name, 'first.txt', 'first\n');
+    await fixture.commitFile(worker.name, 'second.txt', 'second\n');
+    git(worker.worktreePath, 'rebase', '-q', '--force-rebase', earlier);
+    const tip = fixture.getBranchSha(worker.branch);
+    expect(tip).not.toBe(earlier);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(true);
+    expect(pendingBases(repoRoot, teamName)[worker.name]).toBeUndefined();
+  }, 30_000);
+
   it('merges an amended saved tip after the worker rebased onto the leader', async () => {
     const teamName = `pending-amend-rebase-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);

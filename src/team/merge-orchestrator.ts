@@ -1652,6 +1652,7 @@ export async function startMergeOrchestrator(
       finishReturn?: string;
       leftForWorker?: boolean;
     }> = [];
+    let orphanedRebase = false;
     for (const [offset, entry] of entries.slice(boundary).entries()) {
       const latest = attempts[attempts.length - 1];
       const phase = parseRebaseReflogPhase(entry.message);
@@ -1659,13 +1660,21 @@ export async function startMergeOrchestrator(
       for (const attempt of attempts) for (const reset of attempt.resets) reset.headsSince.push(entry.newSha);
       if (phase === 'start') {
         attempts.push({ startIndex: boundary + offset, startedFrom: entry.oldSha, target: entry.newSha, aborted: false, resets: [] });
-      } else if (phase === 'abort' && latest && entry.newSha === latest.startedFrom) {
-        latest.aborted = true;
+      } else if (phase === 'abort') {
+        if (latest && entry.newSha === latest.startedFrom) latest.aborted = true;
+        else orphanedRebase = true;
       } else if (phase === 'reset') {
         for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
-      } else if (phase === 'finish' && latest) {
-        latest.finished = true;
-        latest.finishReturn = parseRebaseFinishReturn(entry.message);
+      } else if (phase === 'finish') {
+        if (latest && !latest.aborted && !latest.finished) {
+          latest.finished = true;
+          latest.finishReturn = parseRebaseFinishReturn(entry.message);
+        } else {
+          orphanedRebase = true;
+        }
+      } else if (phase === 'other') {
+        // A rebase pick or progress entry with no live start (or after its attempt finished) has a pruned start.
+        if (!latest || latest.finished || latest.aborted) orphanedRebase = true;
       } else if (/^checkout: moving from \S+ to (.+)$/.exec(entry.message)?.[1] === workerBranch) {
         // Git records no finish for a rebase of a detached HEAD: checking out the worker branch afterwards left its result.
         for (const attempt of attempts) if (!attempt.finished) attempt.leftForWorker = true;
@@ -1673,6 +1682,21 @@ export async function startMergeOrchestrator(
         for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
       }
     }
+    if (orphanedRebase) return undefined;
+    // Worker commits made after the saved tip are worker-owned targets even when newer than it. Follow only
+    // contiguous commit and amend entries from the saved tip, so a leader commit cannot qualify.
+    const workerMadeTarget = (target: string, startIndex: number): boolean => {
+      if (isAncestor(target, originalSha)) return true;
+      let cursor = originalSha;
+      for (let index = boundary; index < startIndex; index += 1) {
+        const entry = entries[index]!;
+        if (!/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) continue;
+        if (entry.oldSha !== cursor) continue;
+        cursor = entry.newSha;
+        if (cursor === target) return true;
+      }
+      return false;
+    };
     const workerRef = `refs/heads/${workerBranch}`;
     const fromLeader: string[] = [];
     let counted = 0;
@@ -1696,7 +1720,7 @@ export async function startMergeOrchestrator(
       const current = isAncestor(target, leaderSha);
       const removed = !current && formerLeaderShas.some((sha) => isAncestor(target, sha));
       if (current || removed) fromLeader.push(target);
-      if (!current && (removed || !originalWasFirst || !isAncestor(target, originalSha))) allProven = false;
+      if (!current && (removed || !originalWasFirst || !workerMadeTarget(target, startIndex))) allProven = false;
     }
     if (counted === 0 && !isAncestor(originalSha, workerSha)) {
       if (!provenAmendOnlyChain(entries, boundary, originalSha, workerSha)) return undefined;
