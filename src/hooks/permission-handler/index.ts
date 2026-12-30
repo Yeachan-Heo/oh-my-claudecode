@@ -34,10 +34,19 @@ export interface HookOutput {
 
 const SAFE_PATTERNS = [
   /^git status$/,
-  /^gh (issue|pr) (view|list|status)(?=$| )/,
   /^ls( |$)/,
   // REMOVED: cat, head, tail - they allow reading arbitrary files
 ];
+
+// gh read commands are only safe while they stay on the current repository and cannot evaluate an
+// environment reference. The arguments are checked separately in isSafeGhCommand().
+const GH_SAFE_COMMAND_PATTERN = /^gh (issue|pr) (view|list|status)(?=$| )/;
+const GH_SAFE_ACTIONS = new Set(['view', 'list', 'status']);
+const GH_OUTPUT_EXPRESSION_FLAGS = new Set(['--jq', '-q', '--template']);
+// jq's env/$ENV and Go template env helpers can read process environment values such as tokens.
+const GH_ENV_REFERENCE = /\benv\b/i;
+// A host/owner/repo path without a scheme, such as github.com/owner/repo/issues/1.
+const GH_HOST_PATH = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(?::\d+)?\//;
 
 // Shell metacharacters that enable command chaining and injection
 // See GitHub Issue #146 for full list of dangerous characters
@@ -548,6 +557,75 @@ export function isSafeAutoApprovedCommand(command: string, cwd: string): boolean
     || isSafeRepoInspectionCommand(command, cwd);
 }
 
+function ghAttachedExpression(arg: string): string | null {
+  if (arg.startsWith('--jq=')) return arg.slice(5);
+  if (arg.startsWith('-q=')) return arg.slice(3);
+  if (arg.startsWith('-q') && !arg.startsWith('--') && arg.length > 2) return arg.slice(2);
+  if (arg.startsWith('--template=')) return arg.slice('--template='.length);
+  return null;
+}
+
+function isSafeGhCommand(command: string): boolean {
+  if (!GH_SAFE_COMMAND_PATTERN.test(command)) {
+    return false;
+  }
+
+  const tokens = tokenizeShellCommand(command);
+  if (!tokens || tokens.length < 3) {
+    return false;
+  }
+
+  if (tokens[0] !== 'gh' || (tokens[1] !== 'issue' && tokens[1] !== 'pr') || !GH_SAFE_ACTIONS.has(tokens[2])) {
+    return false;
+  }
+
+  const args = tokens.slice(3);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '') {
+      return false;
+    }
+
+    // Never let the command choose another repository or host. A short flag bundle such as -wRfoo
+    // can still carry -R, so reject any single-dash token containing R before its value.
+    if (
+      arg === '-R' ||
+      arg === '--repo' ||
+      arg === '--hostname' ||
+      arg.startsWith('--repo=') ||
+      arg.startsWith('--hostname=') ||
+      /^-[^-]*R/.test(arg)
+    ) {
+      return false;
+    }
+
+    // Full URLs and scheme-less host paths can send the request to a host named in the command.
+    if (
+      arg.includes('://') ||
+      arg.startsWith('//') ||
+      GH_HOST_PATH.test(arg) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(arg)
+    ) {
+      return false;
+    }
+
+    if (GH_OUTPUT_EXPRESSION_FLAGS.has(arg)) {
+      const expression = args[i + 1] ?? '';
+      if (GH_ENV_REFERENCE.test(expression)) {
+        return false;
+      }
+      continue;
+    }
+
+    const attachedExpression = ghAttachedExpression(arg);
+    if (attachedExpression !== null && GH_ENV_REFERENCE.test(attachedExpression)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 /**
  * Check if a command matches safe patterns
  */
@@ -560,7 +638,7 @@ export function isSafeCommand(command: string): boolean {
     return false;
   }
 
-  return SAFE_PATTERNS.some(pattern => pattern.test(trimmed));
+  return isSafeGhCommand(trimmed) || SAFE_PATTERNS.some(pattern => pattern.test(trimmed));
 }
 
 /**
