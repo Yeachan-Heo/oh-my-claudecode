@@ -291345,18 +291345,18 @@ function remergeFile(repoRoot5, leader, base, changed) {
   }
 }
 function remergePaths(repoRoot5, base, commit, leaderSha) {
-  let result = "same";
+  const conflicts2 = [];
   const missing = changedPaths2(repoRoot5, leaderSha, commit);
   for (const [path30, change2] of changedPaths2(repoRoot5, base, commit)) {
     const leader = missing.get(path30)?.from;
     if (!leader) continue;
-    if (leader.mode === change2.from.mode && (leader.sha === change2.from.sha || change2.to.mode !== change2.from.mode && change2.to.mode !== "000000")) return "altered";
+    if (leader.mode === change2.from.mode && (leader.sha === change2.from.sha || change2.to.mode !== change2.from.mode && change2.to.mode !== "000000")) return { altered: true, conflicts: conflicts2 };
     const regular = [change2.from, change2.to, leader].every((side) => side.mode.startsWith("100"));
     const merged = regular ? remergeFile(repoRoot5, leader.sha, change2.from.sha, change2.to.sha) : "conflict";
-    if (merged === "altered") return merged;
-    if (merged === "conflict") result = merged;
+    if (merged === "altered") return { altered: true, conflicts: conflicts2 };
+    if (merged === "conflict") conflicts2.push(path30);
   }
-  return result;
+  return { altered: false, conflicts: conflicts2 };
 }
 function remergeTree(repoRoot5, base, commit, leaderSha) {
   const objects = (0, import_node_path237.resolve)(repoRoot5, git13(repoRoot5, "rev-parse", "--git-path", "objects").toString("utf-8").replace(/\r?\n$/, ""));
@@ -291366,6 +291366,7 @@ function remergeTree(repoRoot5, base, commit, leaderSha) {
     env2[`GIT_${role}_NAME`] = "omc";
     env2[`GIT_${role}_EMAIL`] = "omc@localhost";
   }
+  env2.GIT_DIR = dir;
   const run13 = (...args) => (0, import_node_child_process82.execFileSync)("git", args, {
     cwd: dir,
     env: env2,
@@ -291408,14 +291409,44 @@ function remergeTree(repoRoot5, base, commit, leaderSha) {
     const [tree, ...conflicts2] = merged.split("\0").filter(Boolean);
     const conflicted = new Set(conflicts2);
     const altered = run13("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", ours, tree).split("\0").some((path30) => path30 !== "" && !conflicted.has(path30));
-    if (altered) return "altered";
-    return conflicted.size > 0 ? "conflict" : "same";
+    return { altered, conflicts: [...conflicted] };
+  } finally {
+    (0, import_node_fs228.rmSync)(dir, { recursive: true, force: true });
+  }
+}
+function driverSettles(repoRoot5, paths, leaderSha) {
+  const dir = (0, import_node_fs228.mkdtempSync)((0, import_node_path237.join)((0, import_node_os49.tmpdir)(), "omc-undone-"));
+  const run13 = (args, input) => (0, import_node_child_process82.execFileSync)("git", ["-c", "core.splitIndex=false", ...args], {
+    cwd: repoRoot5,
+    env: { ...process.env, GIT_INDEX_FILE: (0, import_node_path237.join)(dir, "index") },
+    input,
+    stdio: "pipe",
+    windowsHide: true,
+    maxBuffer: MAX_BUFFER
+  }).toString("utf-8");
+  try {
+    run13(["read-tree", leaderSha]);
+    let fallback = "text";
+    try {
+      fallback = run13(["config", "--get", "merge.default"]).trim() || fallback;
+    } catch (err) {
+      if (err.status !== 1) throw err;
+    }
+    const fields = run13(["check-attr", "--cached", "-z", "--stdin", "merge"], paths.map((path30) => `${path30}\0`).join("")).split("\0");
+    for (let i = 2; i < fields.length; i += 3) {
+      const driver = fields[i] === "unspecified" ? fallback : fields[i];
+      if (!["set", "unset", "text", "binary"].includes(driver)) return true;
+    }
+    return false;
   } finally {
     (0, import_node_fs228.rmSync)(dir, { recursive: true, force: true });
   }
 }
 function remerge(repoRoot5, base, commit, ontoSha) {
-  return remergeTree(repoRoot5, base, commit, ontoSha) ?? remergePaths(repoRoot5, base, commit, ontoSha);
+  const { altered, conflicts: conflicts2 } = remergeTree(repoRoot5, base, commit, ontoSha) ?? remergePaths(repoRoot5, base, commit, ontoSha);
+  if (altered) return "altered";
+  if (conflicts2.length === 0) return "same";
+  return driverSettles(repoRoot5, conflicts2, ontoSha) ? "altered" : "conflict";
 }
 var import_node_child_process82, import_node_fs228, import_node_os49, import_node_path237, MAX_BUFFER;
 var init_undone_change = __esm({

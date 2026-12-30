@@ -25139,18 +25139,18 @@ function remergeFile(repoRoot, leader, base, changed) {
   }
 }
 function remergePaths(repoRoot, base, commit, leaderSha) {
-  let result = "same";
+  const conflicts = [];
   const missing = changedPaths(repoRoot, leaderSha, commit);
   for (const [path5, change] of changedPaths(repoRoot, base, commit)) {
     const leader = missing.get(path5)?.from;
     if (!leader) continue;
-    if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode && change.to.mode !== "000000")) return "altered";
+    if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode && change.to.mode !== "000000")) return { altered: true, conflicts };
     const regular = [change.from, change.to, leader].every((side) => side.mode.startsWith("100"));
     const merged = regular ? remergeFile(repoRoot, leader.sha, change.from.sha, change.to.sha) : "conflict";
-    if (merged === "altered") return merged;
-    if (merged === "conflict") result = merged;
+    if (merged === "altered") return { altered: true, conflicts };
+    if (merged === "conflict") conflicts.push(path5);
   }
-  return result;
+  return { altered: false, conflicts };
 }
 function remergeTree(repoRoot, base, commit, leaderSha) {
   const objects = (0, import_node_path18.resolve)(repoRoot, git2(repoRoot, "rev-parse", "--git-path", "objects").toString("utf-8").replace(/\r?\n$/, ""));
@@ -25160,6 +25160,7 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
     env[`GIT_${role}_NAME`] = "omc";
     env[`GIT_${role}_EMAIL`] = "omc@localhost";
   }
+  env.GIT_DIR = dir;
   const run = (...args) => (0, import_node_child_process12.execFileSync)("git", args, {
     cwd: dir,
     env,
@@ -25202,14 +25203,44 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
     const [tree, ...conflicts] = merged.split("\0").filter(Boolean);
     const conflicted = new Set(conflicts);
     const altered = run("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", ours, tree).split("\0").some((path5) => path5 !== "" && !conflicted.has(path5));
-    if (altered) return "altered";
-    return conflicted.size > 0 ? "conflict" : "same";
+    return { altered, conflicts: [...conflicted] };
+  } finally {
+    (0, import_node_fs16.rmSync)(dir, { recursive: true, force: true });
+  }
+}
+function driverSettles(repoRoot, paths, leaderSha) {
+  const dir = (0, import_node_fs16.mkdtempSync)((0, import_node_path18.join)((0, import_node_os4.tmpdir)(), "omc-undone-"));
+  const run = (args, input) => (0, import_node_child_process12.execFileSync)("git", ["-c", "core.splitIndex=false", ...args], {
+    cwd: repoRoot,
+    env: { ...process.env, GIT_INDEX_FILE: (0, import_node_path18.join)(dir, "index") },
+    input,
+    stdio: "pipe",
+    windowsHide: true,
+    maxBuffer: MAX_BUFFER
+  }).toString("utf-8");
+  try {
+    run(["read-tree", leaderSha]);
+    let fallback = "text";
+    try {
+      fallback = run(["config", "--get", "merge.default"]).trim() || fallback;
+    } catch (err) {
+      if (err.status !== 1) throw err;
+    }
+    const fields = run(["check-attr", "--cached", "-z", "--stdin", "merge"], paths.map((path5) => `${path5}\0`).join("")).split("\0");
+    for (let i = 2; i < fields.length; i += 3) {
+      const driver = fields[i] === "unspecified" ? fallback : fields[i];
+      if (!["set", "unset", "text", "binary"].includes(driver)) return true;
+    }
+    return false;
   } finally {
     (0, import_node_fs16.rmSync)(dir, { recursive: true, force: true });
   }
 }
 function remerge(repoRoot, base, commit, ontoSha) {
-  return remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+  const { altered, conflicts } = remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+  if (altered) return "altered";
+  if (conflicts.length === 0) return "same";
+  return driverSettles(repoRoot, conflicts, ontoSha) ? "altered" : "conflict";
 }
 var import_node_child_process12, import_node_fs16, import_node_os4, import_node_path18, MAX_BUFFER;
 var init_undone_change = __esm({

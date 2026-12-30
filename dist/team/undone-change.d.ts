@@ -2,6 +2,7 @@
 export type RemergeResult = 'same' | 'altered' | 'conflict';
 /**
  * Merges the change `base..commit` into `ontoSha` again. `altered` means that something would come back without a
- * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
+ * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed unless a
+ * merge driver settles it.
  */
 export declare function remerge(repoRoot: string, base: string, commit: string, ontoSha: string): RemergeResult;

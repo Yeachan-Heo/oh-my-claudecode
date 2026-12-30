@@ -41,7 +41,7 @@ function remergeFile(repoRoot, leader, base, changed) {
 }
 /** Merges files that have the same path on the leader. Used only when Git cannot merge without a checkout. */
 function remergePaths(repoRoot, base, commit, leaderSha) {
-    let result = 'same';
+    const conflicts = [];
     const missing = changedPaths(repoRoot, leaderSha, commit);
     for (const [path, change] of changedPaths(repoRoot, base, commit)) {
         const leader = missing.get(path)?.from;
@@ -49,15 +49,15 @@ function remergePaths(repoRoot, base, commit, leaderSha) {
             continue;
         if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode
             && change.to.mode !== '000000'))
-            return 'altered';
+            return { altered: true, conflicts };
         const regular = [change.from, change.to, leader].every((side) => side.mode.startsWith('100'));
         const merged = regular ? remergeFile(repoRoot, leader.sha, change.from.sha, change.to.sha) : 'conflict';
         if (merged === 'altered')
-            return merged;
+            return { altered: true, conflicts };
         if (merged === 'conflict')
-            result = merged;
+            conflicts.push(path);
     }
-    return result;
+    return { altered: false, conflicts };
 }
 /**
  * Git's own merge of the change into the leader, so files that either side renamed are followed. It runs in an empty repository that only borrows the objects: attributes, merge drivers and settings of the
@@ -71,6 +71,8 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
         env[`GIT_${role}_NAME`] = 'omc';
         env[`GIT_${role}_EMAIL`] = 'omc@localhost';
     }
+    // Named outright: with safe.bareRepository=explicit, Git refuses a bare repository it finds through the directory.
+    env.GIT_DIR = dir;
     const run = (...args) => execFileSync('git', args, {
         cwd: dir, env, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
     }).toString('utf-8');
@@ -100,9 +102,39 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
         const conflicted = new Set(conflicts);
         const altered = run('diff-tree', '-r', '-z', '--name-only', '--no-renames', '--ignore-submodules=none', ours, tree)
             .split('\0').some((path) => path !== '' && !conflicted.has(path));
-        if (altered)
-            return 'altered';
-        return conflicted.size > 0 ? 'conflict' : 'same';
+        return { altered, conflicts: [...conflicted] };
+    }
+    finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+/**
+ * Whether a merge driver can settle a conflict in one of these paths without anyone noticing. `union` keeps the lines of
+ * both sides, and nobody knows what a custom driver does, so both count. The attributes are those the real merge starts
+ * with: the ones in the leader's tree, read through a temporary index, and those of the repository and the user.
+ */
+function driverSettles(repoRoot, paths, leaderSha) {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
+    const run = (args, input) => execFileSync('git', ['-c', 'core.splitIndex=false', ...args], {
+        cwd: repoRoot, env: { ...process.env, GIT_INDEX_FILE: join(dir, 'index') }, input, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
+    }).toString('utf-8');
+    try {
+        run(['read-tree', leaderSha]);
+        let fallback = 'text';
+        try {
+            fallback = run(['config', '--get', 'merge.default']).trim() || fallback;
+        }
+        catch (err) {
+            if (err.status !== 1)
+                throw err; // 1 means that it is not set.
+        }
+        const fields = run(['check-attr', '--cached', '-z', '--stdin', 'merge'], paths.map((path) => `${path}\0`).join('')).split('\0');
+        for (let i = 2; i < fields.length; i += 3) {
+            const driver = fields[i] === 'unspecified' ? fallback : fields[i];
+            if (!['set', 'unset', 'text', 'binary'].includes(driver))
+                return true;
+        }
+        return false;
     }
     finally {
         rmSync(dir, { recursive: true, force: true });
@@ -110,8 +142,14 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
 }
 /**
  * Merges the change `base..commit` into `ontoSha` again. `altered` means that something would come back without a
- * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
+ * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed unless a
+ * merge driver settles it.
  */
 export function remerge(repoRoot, base, commit, ontoSha) {
-    return remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+    const { altered, conflicts } = remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+    if (altered)
+        return 'altered';
+    if (conflicts.length === 0)
+        return 'same';
+    return driverSettles(repoRoot, conflicts, ontoSha) ? 'altered' : 'conflict';
 }
