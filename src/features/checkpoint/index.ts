@@ -22,7 +22,7 @@
 
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { homedir, hostname, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -1470,7 +1470,13 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
   const intentToAdd = new Map<string, Buffer[]>();
   for (const record of dropped) {
     if (!flags.intentToAdd.has(nameOf(record))) continue;
-    const stats = lstatSync(join(repo.cwd, nameOf(record)), { throwIfNoEntry: false });
+    // A file that cannot be stat'ed (EACCES, ENOTDIR, ...) is treated like a missing one, so the other entries still restore.
+    let stats: Stats | undefined;
+    try {
+      stats = lstatSync(join(repo.cwd, nameOf(record)), { throwIfNoEntry: false });
+    } catch {
+      continue;
+    }
     if (stats === undefined || !(stats.isFile() || stats.isSymbolicLink())) continue;
     const mode = record.toString("latin1", 0, 6);
     const chmod = !stats.isFile() ? "" : mode === "100755" ? "--chmod=+x" : mode === "100644" ? "--chmod=-x" : "";

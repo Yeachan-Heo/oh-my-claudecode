@@ -247,7 +247,8 @@ function processGone(pid: number): boolean {
   try {
     return /^\d+ \(.*\) Z /s.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
   } catch {
-    return false;
+    // Reaped after the check above.
+    return true;
   }
 }
 
