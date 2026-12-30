@@ -3,6 +3,7 @@
  * the session are fakes; the state lives in a temporary directory. Numbers are made up, and no test reaches the network
  * or a real claude.
  */
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -131,6 +132,12 @@ function installPhone(): void {
   installVenv(versionDir());
 }
 
+/** The pid file of a supervisor the start command recorded; the start identity is unknown, so the pid alone counts. */
+function writePidRecord(pid: number): void {
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  writeFileSync(phonePaths().pidFile, JSON.stringify({ pid, start: null, dir: versionDir() }));
+}
+
 /** A finished install: the venv's Python and the mark setup writes last. */
 function installVenv(dir: string): void {
   mkdirSync(join(dir, 'venv', 'bin'), { recursive: true });
@@ -240,7 +247,8 @@ describe('omc phone call', () => {
     vi.mocked(placeCall).mockResolvedValueOnce({ ok: true });
     expect(await run('call')).toBe(0);
     expect(placeCall).toHaveBeenCalledWith(driver, { source: 'cli' });
-    expect(logs.join('\n')).toContain('The call is placed.');
+    expect(logs.join('\n')).toContain('The call is requested.');
+    expect(logs.join('\n')).toContain(join(phonePaths().runDir, 'voice.log'));
   });
 
   it('passes the agent source when the shell runs under Claude Code', async () => {
@@ -281,6 +289,24 @@ describe('omc phone supervise', () => {
   it('runs the voice supervisor with the session driver', async () => {
     expect(await run('supervise')).toBe(0);
     expect(runVoiceSupervisor).toHaveBeenCalledWith({ driver });
+  });
+
+  it('runs when the pid file names this process, as the supervisor that start runs', async () => {
+    writePidRecord(process.pid);
+    expect(await run('supervise')).toBe(0);
+    expect(runVoiceSupervisor).toHaveBeenCalledWith({ driver });
+  });
+
+  it('refuses to run beside another voice supervisor, exits 1 and runs none', async () => {
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      writePidRecord(other.pid as number);
+      expect(await run('supervise')).toBe(1);
+      expect(errors.join('\n')).toContain('Another voice supervisor already runs');
+      expect(runVoiceSupervisor).not.toHaveBeenCalled();
+    } finally {
+      other.kill('SIGKILL');
+    }
   });
 
   it('refuses without OMC_PHONE=1 and runs no supervisor', async () => {

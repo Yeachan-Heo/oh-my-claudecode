@@ -3,7 +3,7 @@
  * voice process is restarted after RESTART_DELAY_MS, also after exit code 0 (the worker exits 0 when it gives up on
  * LiveKit). A stop passes SIGTERM to the voice process, which finishes the call in progress; after stopWaitMs it is
  * killed. During a call the session is asked every STATUS_POLL_MS: a blocked session marks the bridge, so the next turn
- * says why it cannot answer; any other state removes that mark.
+ * says why it cannot answer; any other state the session reports removes that mark. A failed check leaves it as it is.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
@@ -92,7 +92,9 @@ async function pollStatus(options: SupervisorOptions, ended: AbortSignal): Promi
       return;
     }
     if (!options.callActive()) continue;
-    const status = await options.statusOf().catch((): SessionStatus => 'absent');
+    const status = await options.statusOf().catch((): SessionStatus | null => null);
+    // A failed check says nothing about the session, so the mark stays as it is.
+    if (status === null) continue;
     if (status === 'blocked') options.markBlocked();
     else options.clearBlocked();
   }
@@ -119,7 +121,8 @@ export async function runVoiceSupervisor(options: { driver: SessionDriver }): Pr
   const env = voiceEnvironment(config, readSecrets(), paths, process.env);
   const context = callDriverContext(config);
   const stop = new AbortController();
-  process.once('SIGTERM', () => stop.abort());
+  // Every SIGTERM asks for the stop; abort() does nothing once asked, so a repeated signal changes nothing.
+  process.on('SIGTERM', () => stop.abort());
   await superviseVoice(
     {
       spawnVoice: () => spawn(venvPythonOf(dir), ['agent.py', 'start'], {

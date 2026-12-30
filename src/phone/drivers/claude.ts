@@ -4,10 +4,15 @@
  * starter) and reads the host list (`claude agents --json`); it knows nothing of which bridge access it runs with,
  * that comes in through deps.access.
  */
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteBatchSync, atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { getRuntimePackageVersion } from '../../lib/version.js';
 import { readHostAgents, type HostAgent } from '../../coordinator/agents.js';
+import { getClaudeJsonPathForConfigDir } from '../../installer/mcp-registry.js';
+import { collectEvidence, settingValues } from '../../policy/evidence.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import {
   checkTrust,
   resumeBackgroundSession,
@@ -25,6 +30,7 @@ import {
   renderInstructions,
   SESSION_PERMISSION_MODE,
   type BridgeAccess,
+  type SessionSettings,
 } from '../session-settings.js';
 
 /** The text `claude --bg` prints when the session folder is not trusted; it exits with 1. */
@@ -37,6 +43,12 @@ const FRESH_MS = 3_000;
 const POLL_MS = 2_000;
 const WAITING = 'agent-waiting';
 const INCOMING = 'incoming';
+/** The bridge file bridge.py writes during a call: the pid of the voice process. */
+const CALL = 'call';
+/** The label evidence.ts gives the managed settings sources. */
+const MANAGED_LABEL = 'settings.managed';
+/** Managed settings that switch the hooks off, so the gate would not run. */
+const MANAGED_SWITCHES = ['disableAllHooks', 'allowManagedHooksOnly'] as const;
 const VERSION = /(\d+)\.(\d+)\.(\d+)/;
 
 export interface ClaudeDriverDeps {
@@ -44,12 +56,15 @@ export interface ClaudeDriverDeps {
   starter: string;
   /** How the session reaches the bridge, for a context; the variant is chosen by the caller, not here. */
   access: (ctx: DriverContext) => BridgeAccess;
+  /** Directory of the managed settings; the platform location when not given. */
+  managedRoot?: string;
 }
 
-/** The state of the phone's session in run/: the short id of its newest copy and the settings file it starts with. */
+/** The state of the phone's session in run/: the short id of its newest copy, the settings file it started with, and the key of its context. */
 interface SessionState {
   id?: string;
   settingsFile?: string;
+  contextKey?: string;
 }
 
 /** Why a start did not give a waiting session: the trust refusal is exit 1 with its text; any other failure is start_failed. */
@@ -60,6 +75,64 @@ export function classifyStartFailure(output: string, status: number | null): Not
 /** Why a blocked session is blocked, from the text of its log: a usage limit or anything else. */
 export function classifyBlocked(log: string): 'limit' | 'blocked' {
   return LIMIT_TEXT.test(log) ? 'limit' : 'blocked';
+}
+
+/** What a session is started with: the instruction, the access files and the settings. */
+interface SessionContext {
+  instructions: string;
+  files: Record<string, string>;
+  settings: SessionSettings;
+}
+
+function contextOf(ctx: DriverContext, access: BridgeAccess): SessionContext {
+  return { instructions: renderInstructions(ctx, access), files: access.files, settings: buildSessionSettings(ctx, access) };
+}
+
+/**
+ * A SHA-256 of what a session is started with: the instruction, the access files by name, the settings (they hold the
+ * absolute gate and node paths) and the package version. The settings file's path is left out: a new name is made on every
+ * prepare. Nothing else in the context changes between two calls.
+ */
+export function sessionContextKey(ctx: DriverContext, access: BridgeAccess): string {
+  return keyOf(contextOf(ctx, access));
+}
+
+function keyOf({ instructions, files, settings }: SessionContext): string {
+  const sorted = Object.keys(files).sort().map((name) => [name, files[name]]);
+  return createHash('sha256').update(JSON.stringify({ version: getRuntimePackageVersion(), instructions, files: sorted, settings })).digest('hex');
+}
+
+/** The managed setting that switches the phone's gate off, with the file that sets it: the highest managed source deciding. */
+function managedSwitchOf(ctx: DriverContext, managedRoot: string | undefined): { key: string; file: string } | null {
+  const configDir = ctx.env.CLAUDE_CONFIG_DIR || getClaudeConfigDir();
+  const evidence = collectEvidence({
+    cwd: ctx.sessionDir,
+    claudeConfigDir: configDir,
+    claudeJsonPath: getClaudeJsonPathForConfigDir(configDir),
+    managedRoot,
+  });
+  for (const key of MANAGED_SWITCHES) {
+    const managed = settingValues(evidence, [key]).find(({ source }) => source.label === MANAGED_LABEL);
+    if (managed?.value === true) return { key, file: managed.source.file };
+  }
+  return null;
+}
+
+/** True while the bridge's `call` file names a live process: a call is running on the session (as process.ts callActive does). */
+function callRunning(ctx: DriverContext): boolean {
+  let pid: number;
+  try {
+    pid = Number(readFileSync(join(ctx.bridgeDir, CALL), 'utf8').trim());
+  } catch {
+    return false;
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const READY: Readiness = { ok: true };
@@ -142,19 +215,36 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
     return id === undefined ? undefined : rows.find((row) => row.id === id && row.name === ctx.sessionName);
   }
 
-  /** Writes the instruction, the access files and the settings file of the session; the settings file is saved in run/. */
-  async function prepare(ctx: DriverContext): Promise<void> {
-    const access = deps.access(ctx);
+  /** Writes the instruction, the access files and a new settings file; returns the settings file. Saves no state: a running session keeps the one it started with. */
+  function writeContext(ctx: DriverContext, context: SessionContext): string {
     mkdirSync(ctx.sessionDir, { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(join(ctx.sessionDir, 'CLAUDE.md'), renderInstructions(ctx, access));
+    atomicWriteFileSync(join(ctx.sessionDir, 'CLAUDE.md'), context.instructions);
     atomicWriteBatchSync(
-      Object.entries(access.files).map(([name, content]) => ({ path: join(ctx.sessionDir, name), content })),
+      Object.entries(context.files).map(([name, content]) => ({ path: join(ctx.sessionDir, name), content })),
     );
-    const settingsFile = writeSettings(
-      settingsPathFor({ dir: runDirOf(ctx), name: ctx.sessionName }),
-      buildSessionSettings(ctx, access),
-    );
-    saveState(ctx, { settingsFile });
+    return writeSettings(settingsPathFor({ dir: runDirOf(ctx), name: ctx.sessionName }), context.settings);
+  }
+
+  async function prepare(ctx: DriverContext): Promise<void> {
+    writeContext(ctx, contextOf(ctx, deps.access(ctx)));
+  }
+
+  /** Whether the saved session was started with other settings than the context gives now, or its settings file is gone. */
+  function outdated(ctx: DriverContext): boolean {
+    const state = readState(ctx);
+    return state.contextKey !== sessionContextKey(ctx, deps.access(ctx)) || state.settingsFile === undefined || !existsSync(state.settingsFile);
+  }
+
+  /** Stops the sessions named after the phone only; the copies included. Other sessions on the host are not touched. */
+  function stopOwn(ctx: DriverContext): void {
+    for (const row of hostRows(ctx)) {
+      if (row.name !== ctx.sessionName || typeof row.id !== 'string') continue;
+      const stopped = run(ctx, ['stop', row.id]);
+      if (stopped.error || stopped.status !== 0) {
+        throw new Error(`claude stop ${row.id} failed (${stopped.error ? stopped.error.message : `exit ${stopped.status}`})`);
+      }
+    }
+    saveState(ctx, { id: undefined });
   }
 
   /** Waits up to `ms` for the session to be in wait. A blocked session ends the wait at once, with the reason in its log. */
@@ -175,55 +265,72 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
     return fail(ctx, classifyBlocked(log));
   }
 
-  /** A new session under the phone's name, with the settings as they are now. Its id is saved; it must wait within startMs. */
+  /** A new session under the phone's name, with the settings as they are now. Its id, settings file and context key are saved; it must wait within startMs. */
   async function startNew(ctx: DriverContext, waits: { liveMs: number; startMs: number }): Promise<Readiness> {
-    await prepare(ctx);
+    const context = contextOf(ctx, deps.access(ctx));
+    const settingsFile = writeContext(ctx, context);
     const started = startBackgroundSession({
       starter,
       cwd: ctx.sessionDir,
       env: ctx.env,
       name: ctx.sessionName,
       prompt: waitPrompt(ctx),
-      settingsFile: readState(ctx).settingsFile,
+      settingsFile,
       permissionMode: SESSION_PERMISSION_MODE,
       effort: ctx.config.session.effort,
     });
     if (started.error || started.status !== 0 || started.id === null) {
       return fail(ctx, classifyStartFailure(started.output, started.status));
     }
-    saveState(ctx, { id: started.id });
+    saveState(ctx, { id: started.id, settingsFile, contextKey: keyOf(context) });
     return awaitWaiting(ctx, waits.startMs, 'start_failed');
   }
 
-  /** A finished session gets a new turn through its full id; the id of the copy it answers with is saved. */
+  /** A finished session gets a new turn through its full id, with the settings file it started with; the id of the copy it answers with is saved. */
   async function wake(ctx: DriverContext, row: HostAgent, waits: { liveMs: number; startMs: number }): Promise<Readiness> {
-    // The woken session keeps the settings it started with; only a session without a settings file gets new ones.
-    if (readState(ctx).settingsFile === undefined) await prepare(ctx);
     const state = readState(ctx);
-    if (typeof row.sessionId !== 'string') return fail(ctx, 'start_failed');
-    const sent = resumeBackgroundSession({
-      starter,
-      cwd: ctx.sessionDir,
-      env: ctx.env,
-      sessionId: row.sessionId,
-      prompt: waitPrompt(ctx),
-      settingsFile: state.settingsFile,
-    });
-    if (sent.error || sent.status !== 0) return fail(ctx, 'start_failed');
+    const sent = typeof row.sessionId === 'string'
+      ? resumeBackgroundSession({
+          starter,
+          cwd: ctx.sessionDir,
+          env: ctx.env,
+          sessionId: row.sessionId,
+          prompt: waitPrompt(ctx),
+          settingsFile: state.settingsFile,
+        })
+      : null;
+    // A failed resume starts one new session, but never while a call runs on the session.
+    if (sent === null || sent.error || sent.status !== 0) {
+      return callRunning(ctx) ? fail(ctx, 'start_failed') : startNew(ctx, waits);
+    }
     saveState(ctx, { id: sent.id ?? state.id });
     return awaitWaiting(ctx, waits.startMs, 'start_failed');
   }
 
-  /** The readiness steps in order: version, trust, a fresh marker, then the state of the session. */
+  /** The readiness steps in order: version, trust, the managed switch, settings out of date, a fresh marker, then the state of the session. */
   async function ready(ctx: DriverContext, waits: { liveMs: number; startMs: number }): Promise<Readiness> {
     const version = run(ctx, ['--version']);
     const found = VERSION.exec(version.output);
     if (version.error || version.status !== 0 || found === null) return fail(ctx, 'start_failed');
     if (compareVersions(found.slice(1, 4).map(Number), CLAUDE_MINIMUM) < 0) return fail(ctx, 'claude_too_old');
     if (checkTrust(ctx.sessionDir, ctx.env).verdict === 'untrusted') return fail(ctx, 'untrusted');
-    if (isFresh(ctx)) return READY;
+    const switched = managedSwitchOf(ctx, deps.managedRoot);
+    if (switched !== null) {
+      return {
+        ok: false,
+        reason: 'start_failed',
+        hint: `Managed settings in ${switched.file} set ${switched.key}, which switches the phone's gate off. Remove ${switched.key} from that file, or ask whoever manages it, then try again.`,
+      };
+    }
+    // A session started with other settings is replaced, unless a call runs on it or it works now: replacing it would drop that turn.
+    const stale = outdated(ctx) && !callRunning(ctx);
+    if (!stale && isFresh(ctx)) return READY;
 
     const row = phoneRow(ctx, hostRows(ctx));
+    if (stale && row?.state !== 'working') {
+      stopOwn(ctx);
+      return startNew(ctx, waits);
+    }
     if (row?.state === 'blocked') return blockedReadiness(ctx);
     if (row?.state === 'working') {
       mkdirSync(ctx.bridgeDir, { recursive: true, mode: 0o700 });
@@ -252,14 +359,7 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
     },
     /** Stops the sessions named after the phone only; the copies included. Other sessions on the host are not touched. */
     async stop(ctx) {
-      for (const row of hostRows(ctx)) {
-        if (row.name !== ctx.sessionName || typeof row.id !== 'string') continue;
-        const stopped = run(ctx, ['stop', row.id]);
-        if (stopped.error || stopped.status !== 0) {
-          throw new Error(`claude stop ${row.id} failed (${stopped.error ? stopped.error.message : `exit ${stopped.status}`})`);
-        }
-      }
-      saveState(ctx, { id: undefined });
+      stopOwn(ctx);
     },
   };
 }

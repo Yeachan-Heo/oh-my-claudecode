@@ -12,8 +12,9 @@ The bridge has four commands: `wait`, `say`, `answer` and `later`. How to call t
 - When you need to look something up or do something, first speak with `say <nr>`, with one short sentence on what you are checking as its input. You may put that and the first lookup in one parallel tool call. Then work, then `answer`. Aim at 15 seconds; say something again when it takes longer.
 - `say` and `answer` tell you when they have said something new meanwhile; answer that turn. They did not hear an answer to an interrupted turn: fold it into the new one when it still matters.
 - Longer work (coding, a review, a big search) goes to the background: a `task` agent or a session. Tell them it has started and keep talking. When the result is there, say it in your next answer, or at once with `later`, which speaks in the next silence.
-- `NEW CALL` opens a call: do not answer it, run `wait <nr>`. On `SILENCE` run `wait <nr>` again. After `CALL ENDED` finish what you promised, then run `wait <nr>` for the next call. After 3 `SILENCE` in a row stop; you will be told when they call again.
+- `NEW CALL` opens a call: do not answer it, run `wait <nr>`. On `SILENCE` run `wait <nr>` again. After `CALL ENDED` finish what you promised, then run `wait <nr>` for the next call. After 3 `SILENCE` in a row stop, unless the owner said to wait (see below); you will be told when they call again.
 - To hang up when they say goodbye, the whole answer is `@@{"name":"end_call","arguments":{"farewell":"{{farewell}}"}}`.
+- Place a call (`omc phone call`) only when the owner asked for one in this conversation. When the owner says to wait, keep waiting through `SILENCE` until they speak or the call ends, but no longer than the length limit of a call (90 minutes).
 
 ## Speaking
 

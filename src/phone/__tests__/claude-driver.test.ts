@@ -4,8 +4,26 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PhoneConfig } from '../config.js';
 import { bridgeAccess } from '../drivers/bridge-access.js';
-import { classifyBlocked, classifyStartFailure, createClaudeDriver } from '../drivers/claude.js';
+import { settingsPathFor, writeSettings } from '../../../scripts/lib/bg-session.mjs';
+import { classifyBlocked, classifyStartFailure, createClaudeDriver, sessionContextKey } from '../drivers/claude.js';
 import type { DriverContext } from '../session-driver.js';
+import { buildSessionSettings, type BridgeAccess } from '../session-settings.js';
+
+// The gate path is the package's own; a test moves it to see that the saved key follows the settings file.
+const gatePath = vi.hoisted(() => ({ moved: undefined as string | undefined }));
+vi.mock('../session-settings.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../session-settings.js')>();
+  return {
+    ...real,
+    buildSessionSettings: (ctx: DriverContext, access: BridgeAccess) => {
+      const settings = real.buildSessionSettings(ctx, access);
+      if (gatePath.moved !== undefined) {
+        for (const group of Object.values(settings.hooks).flat()) for (const hook of group.hooks) hook.args[0] = gatePath.moved;
+      }
+      return settings;
+    },
+  };
+});
 
 // A stand-in for the claude command. Its replies come from state.json in FAKE_DIR; every call is recorded there.
 // `agents --json` prints the rows, `logs <id>` prints the log, and a start or a resume prints `backgrounded · <id>`
@@ -149,6 +167,53 @@ function readRecord(f: Fixture, name = 'omc-phone'): Record<string, unknown> {
   return JSON.parse(readFileSync(recordPath(f, name), 'utf8')) as Record<string, unknown>;
 }
 
+/** A record of the phone's session as a start saves it: its settings file exists and its key is the one of ctx. */
+function currentRecord(f: Fixture, ctx: DriverContext, id: string): void {
+  const access = bridgeAccess(ctx);
+  const settingsFile = writeSettings(settingsPathFor({ dir: join(f.root, 'phone', 'run'), name: 'omc-phone' }), buildSessionSettings(ctx, access));
+  writeRecord(f, { id, settingsFile, contextKey: sessionContextKey(ctx, access) });
+}
+
+type WrittenSettings = {
+  model?: string;
+  hooks: Record<string, Array<{ hooks: Array<{ args: string[] }> }>>;
+  disableAllHooks?: boolean;
+  permissions: { allow: string[] };
+  env: Record<string, string>;
+};
+
+function settingsOf(file: unknown): WrittenSettings {
+  return JSON.parse(readFileSync(file as string, 'utf8')) as WrittenSettings;
+}
+
+/** The argv of the starts (not the resumes) the fake claude got. */
+function startsOf(f: Fixture): string[][] {
+  return calls(f).filter((argv) => argv.includes('--bg') && !argv.includes('--resume'));
+}
+
+/** The context of the same phone on opus instead of sonnet. */
+function opusOf(ctx: DriverContext): DriverContext {
+  return { ...ctx, config: { ...CONFIG, session: { ...CONFIG.session, model: 'opus' } } };
+}
+
+/** The session of the phone has finished its turn (row done, no fresh marker); the next call asks for `next`. */
+function finishedThen(f: Fixture, next: DriverContext) {
+  rmSync(join(f.bridgeDir, 'agent-waiting'), { force: true });
+  setFake(f, {
+    rows: [row('aaaaaaaa', 'omc-phone', 'done')],
+    calls: calls(f),
+    start: { status: 0, id: 'dddddddd', rowState: 'done', wait: true },
+  });
+  return driverOf(f).ensureWaiting(next, WAITS);
+}
+
+/** A session replaced once: one stop of the phone's session, one new start, and no resume. */
+function expectReplaced(f: Fixture): void {
+  expect(calls(f).filter((argv) => argv[0] === 'stop')).toEqual([['stop', 'aaaaaaaa']]);
+  expect(startsOf(f)).toHaveLength(2);
+  expect(calls(f).some((argv) => argv.includes('--resume'))).toBe(false);
+}
+
 const CONFIG: PhoneConfig = {
   accountId: '',
   from: '',
@@ -179,7 +244,7 @@ function ctxOf(f: Fixture, sessionName = 'omc-phone'): DriverContext {
 }
 
 function driverOf(f: Fixture) {
-  return createClaudeDriver({ starter: f.starter, access: bridgeAccess });
+  return createClaudeDriver({ starter: f.starter, access: bridgeAccess, managedRoot: join(f.root, 'managed') });
 }
 
 /** Short waits: the driver's logic is the same, only the time it waits is smaller. */
@@ -190,7 +255,7 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'done')] });
-    writeRecord(f, { id: 'aaaaaaaa' });
+    currentRecord(f, ctx, 'aaaaaaaa');
     writeFileSync(join(f.bridgeDir, 'agent-waiting'), '');
     expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
     expect(calls(f).some((argv) => argv.includes('--bg'))).toBe(false);
@@ -200,7 +265,7 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'done'), row('bbbbbbbb', 'omc-phone', 'done')] });
-    writeRecord(f, { id: 'bbbbbbbb' });
+    currentRecord(f, ctx, 'bbbbbbbb');
     expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
     const resume = calls(f).find((argv) => argv.includes('--resume')) ?? [];
     expect(resume[resume.indexOf('--resume') + 1]).toBe('bbbbbbbb-full');
@@ -211,7 +276,7 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'working')] });
-    writeRecord(f, { id: 'aaaaaaaa' });
+    currentRecord(f, ctx, 'aaaaaaaa');
     const began = Date.now();
     expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'busy' });
     expect(existsSync(join(f.bridgeDir, 'incoming'))).toBe(true);
@@ -222,7 +287,7 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'blocked')], logs: 'Error: usage limit reached' });
-    writeRecord(f, { id: 'aaaaaaaa' });
+    currentRecord(f, ctx, 'aaaaaaaa');
     expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'limit' });
     expect(calls(f)).toContainEqual(['logs', 'aaaaaaaa']);
   });
@@ -231,7 +296,7 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'blocked')], logs: 'waiting for a permission answer' });
-    writeRecord(f, { id: 'aaaaaaaa' });
+    currentRecord(f, ctx, 'aaaaaaaa');
     expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'blocked' });
   });
 
@@ -300,47 +365,133 @@ describe('stop', () => {
 });
 
 describe('settings of a start and of a wake', () => {
-  it('gives a new start the settings as they are now, and a woken session the settings it started with', async () => {
+  it('gives a start its settings file, with the gate hooks and disableAllHooks false', async () => {
     const f = fixture();
-    const sonnet = ctxOf(f);
-    const opus = { ...sonnet, config: { ...CONFIG, session: { ...CONFIG.session, model: 'opus' } } };
-    const modelOf = (file: unknown) => (JSON.parse(readFileSync(file as string, 'utf8')) as { model?: string }).model;
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    const file = readRecord(f).settingsFile;
+    const start = startsOf(f)[0] ?? [];
+    expect(start[start.indexOf('--settings') + 1]).toBe(file);
+    const written = settingsOf(file);
+    expect(written.hooks.PreToolUse).toBeDefined();
+    expect(written.hooks.PostToolUse).toBeDefined();
+    expect(written.disableAllHooks).toBe(false);
+  });
 
-    await driverOf(f).prepare(sonnet);
-    expect(modelOf(readRecord(f).settingsFile)).toBe('sonnet');
+  it('wakes a session whose settings are the same, through the same settings file, and starts nothing new', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    const file = readRecord(f).settingsFile;
+    expect(await finishedThen(f, ctx)).toEqual({ ok: true });
+    const resume = calls(f).find((argv) => argv.includes('--resume')) ?? [];
+    expect(resume[resume.indexOf('--settings') + 1]).toBe(file);
+    expect(startsOf(f)).toHaveLength(1);
+  });
 
-    // No session of the phone lives: the start is new, and takes the settings as they are now.
-    setFake(f, { rows: [] });
-    expect(await driverOf(f).ensureWaiting(opus, WAITS)).toMatchObject({ ok: true });
-    const started = readRecord(f).settingsFile;
-    expect(modelOf(started)).toBe('opus');
+  it('replaces the session once when the model changed: one stop and one new start, with the new model', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    expect(await finishedThen(f, opusOf(ctx))).toEqual({ ok: true });
+    expectReplaced(f);
+    expect(settingsOf(readRecord(f).settingsFile).model).toBe('opus');
+  });
 
-    // The session is finished: the wake resumes it with the settings it started with, not the ones now.
-    rmSync(join(f.bridgeDir, 'agent-waiting'), { force: true });
-    setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'done')] });
-    writeRecord(f, { id: 'aaaaaaaa', settingsFile: started });
-    expect(await driverOf(f).ensureWaiting(sonnet, WAITS)).toMatchObject({ ok: true });
+  it('replaces the session once when the gate moved: one stop and one new start, with the new gate path', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    const moved = join(f.root, 'moved', 'phone-gate.mjs');
+    gatePath.moved = moved;
+    try {
+      expect(await finishedThen(f, ctx)).toEqual({ ok: true });
+    } finally {
+      gatePath.moved = undefined;
+    }
+    expectReplaced(f);
+    expect(settingsOf(readRecord(f).settingsFile).hooks.PreToolUse?.[0]?.hooks[0]?.args[0]).toBe(moved);
+  });
+
+  it('replaces the session once when its settings file is gone: one stop and one new start', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    rmSync(readRecord(f).settingsFile as string);
+    expect(await finishedThen(f, ctx)).toEqual({ ok: true });
+    expectReplaced(f);
+  });
+
+  it('leaves the session alone while a call runs, even when its settings are out of date', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    writeFileSync(join(f.bridgeDir, 'call'), String(process.pid));
+    expect(await finishedThen(f, opusOf(ctx))).toEqual({ ok: true });
+    expect(calls(f).some((argv) => argv[0] === 'stop')).toBe(false);
+    expect(startsOf(f)).toHaveLength(1);
     expect(calls(f).some((argv) => argv.includes('--resume'))).toBe(true);
-    expect(readRecord(f).settingsFile).toBe(started);
-    expect(modelOf(started)).toBe('opus');
+    expect(readRecord(f).id).toBe('cccccccc');
+  });
+
+  it('starts one new session when the resume of the saved session fails', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    rmSync(join(f.bridgeDir, 'agent-waiting'), { force: true });
+    setFake(f, {
+      rows: [row('aaaaaaaa', 'omc-phone', 'done')],
+      calls: calls(f),
+      resume: { status: 1, output: 'no such session' },
+      start: { status: 0, id: 'dddddddd', rowState: 'done', wait: true },
+    });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    expect(calls(f).filter((argv) => argv.includes('--resume'))).toHaveLength(1);
+    expect(startsOf(f)).toHaveLength(2);
+    expect(readRecord(f).id).toBe('dddddddd');
+  });
+});
+
+describe('managed settings and the user settings', () => {
+  it.each(['disableAllHooks', 'allowManagedHooksOnly'])(
+    'refuses to start while managed settings set %s, and names that setting and its file',
+    async (key) => {
+      const f = fixture();
+      const ctx = ctxOf(f);
+      const managed = join(f.root, 'managed', 'managed-settings.json');
+      mkdirSync(join(f.root, 'managed'));
+      writeFileSync(managed, JSON.stringify({ [key]: true }));
+      const result = await driverOf(f).ensureWaiting(ctx, WAITS);
+      expect(result).toMatchObject({ ok: false, reason: 'start_failed' });
+      expect(result.ok ? '' : result.hint).toContain(key);
+      expect(result.ok ? '' : result.hint).toContain(managed);
+      expect(startsOf(f)).toHaveLength(0);
+    },
+  );
+
+  it('writes disableAllHooks false, so a user setting of true does not switch the gate off', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    writeFileSync(join(f.root, 'claude-config', 'settings.json'), JSON.stringify({ disableAllHooks: true }));
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    expect(settingsOf(readRecord(f).settingsFile).disableAllHooks).toBe(false);
   });
 });
 
 describe('prepare', () => {
-  it('writes the instruction and the settings of the session, and no launcher', async () => {
+  it('writes the instruction and saves no state; a start then gets the settings, and no launcher', async () => {
     const f = fixture();
     const ctx = ctxOf(f);
     const access = bridgeAccess(ctx);
     await driverOf(f).prepare(ctx);
     expect(readFileSync(join(f.sessionDir, 'CLAUDE.md'), 'utf8')).toContain(access.howTo);
-    const settings = JSON.parse(readFileSync(readRecord(f).settingsFile as string, 'utf8')) as {
-      permissions: { allow: string[] };
-      env: Record<string, string>;
-    };
+    expect(existsSync(recordPath(f))).toBe(false);
+    expect(existsSync(ctx.bridgeCommand)).toBe(false);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    const settings = settingsOf(readRecord(f).settingsFile);
     expect(settings.permissions.allow).toEqual(access.allow);
     expect(settings.env.DISABLE_OMC).toBe('1');
     expect(settings.env.OPENAI_API_KEY).toBe('');
-    expect(existsSync(ctx.bridgeCommand)).toBe(false);
   });
 });
 

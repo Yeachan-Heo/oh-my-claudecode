@@ -2,7 +2,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -10,8 +10,11 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import type { RunCommand } from '../python-env.js';
 import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../process.js';
 import { phonePaths } from '../paths.js';
-import { type SessionStatus, superviseVoice, type SupervisorOptions } from '../supervisor.js';
+import { runVoiceSupervisor, type SessionStatus, superviseVoice, type SupervisorOptions } from '../supervisor.js';
 import { writeSecrets } from '../secrets.js';
+import { writePhoneConfig } from '../config.js';
+import type { SessionDriver } from '../session-driver.js';
+import { callsConfigPath } from '../../voice/calls/config.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -152,6 +155,31 @@ describe('startVoice', () => {
 
     await expect(startVoice()).rejects.toThrow('The voice process did not start.');
     expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('writes the pid file as soon as the supervisor is spawned, so a stop finds it inside the start window', async () => {
+    installFixture();
+    nextSpawnRuns(SLEEPER);
+
+    const starting = startVoice();
+    try {
+      await waitFor(() => vi.mocked(spawn).mock.calls.length > 0);
+      expect(existsSync(phonePaths().pidFile)).toBe(true);
+      expect(voiceRunning()).toBe(true);
+    } finally {
+      await starting;
+    }
+  });
+
+  it('writes the launcher before a start, also when this version is installed already', async () => {
+    installFixture();
+    mkdirSync(dirname(phonePaths().bridgeLauncher), { recursive: true });
+    writeFileSync(phonePaths().bridgeLauncher, '#!/bin/sh\nexec /old/version/python\n');
+    nextSpawnRuns(SLEEPER);
+
+    await startVoice();
+
+    expect(readFileSync(phonePaths().bridgeLauncher, 'utf8')).toContain(join(ownDir(), 'bridge.py'));
   });
 
   it('refuses when external models are disabled, and spawns nothing', async () => {
@@ -504,9 +532,10 @@ describe('superviseVoice', () => {
     expect(markBlocked.mock.invocationCallOrder[0]).toBeLessThan(clearBlocked.mock.invocationCallOrder[0]);
   });
 
-  it('counts a failed session check as absent, so the bridge is not marked', async () => {
+  it('a failed session check neither marks nor clears the bridge', async () => {
     let inCall = true;
     const markBlocked = vi.fn();
+    const clearBlocked = vi.fn();
     const child = new FakeChild();
     const stop = new AbortController();
     const run = superviseVoice(
@@ -517,6 +546,7 @@ describe('superviseVoice', () => {
           throw new Error('session query failed');
         },
         markBlocked,
+        clearBlocked,
       }),
       stop.signal,
     );
@@ -527,5 +557,81 @@ describe('superviseVoice', () => {
     await run;
 
     expect(markBlocked).not.toHaveBeenCalled();
+    expect(clearBlocked).not.toHaveBeenCalled();
+  });
+
+  it('keeps the blocked mark when a later session check fails', async () => {
+    let checks = 0;
+    const statusOf = vi.fn(async (): Promise<SessionStatus> => {
+      checks += 1;
+      if (checks === 1) return 'blocked';
+      throw new Error('session query failed');
+    });
+    const markBlocked = vi.fn();
+    const clearBlocked = vi.fn();
+    const stop = new AbortController();
+    const run = superviseVoice(
+      supervisorOptions({
+        spawnVoice: () => asChild(new FakeChild()),
+        callActive: () => true,
+        statusOf,
+        markBlocked,
+        clearBlocked,
+      }),
+      stop.signal,
+    );
+
+    await waitFor(() => statusOf.mock.calls.length >= 3);
+    stop.abort();
+    await run;
+
+    expect(markBlocked).toHaveBeenCalledTimes(1);
+    expect(clearBlocked).not.toHaveBeenCalled();
   });
 });
+
+describe('runVoiceSupervisor', () => {
+  it('passes every SIGTERM on as one stop, and returns only after the voice process has exited', async () => {
+    installFixture();
+    installPhoneConfig();
+    const ready = join(root, 'voice-ready');
+    const stopped = join(root, 'voice-stopped');
+    nextSpawnRuns(
+      `const fs = require('node:fs');` +
+        `process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(stopped)}, 'stop'); setTimeout(() => process.exit(0), 100); });` +
+        `fs.writeFileSync(${JSON.stringify(ready)}, 'ready'); setInterval(() => {}, 1000);`,
+    );
+    const driver: SessionDriver = {
+      prepare: vi.fn(async () => {}),
+      ensureWaiting: vi.fn(async () => ({ ok: true as const })),
+      status: vi.fn(async () => 'waiting' as const),
+      stop: vi.fn(async () => {}),
+    };
+
+    const run = runVoiceSupervisor({ driver });
+    await waitFor(() => existsSync(ready));
+    // The first SIGTERM asks for the stop; the second, while the call ends, must not kill this process.
+    process.kill(process.pid, 'SIGTERM');
+    await waitFor(() => existsSync(stopped));
+    process.kill(process.pid, 'SIGTERM');
+    await run;
+
+    expect(existsSync(stopped)).toBe(true);
+    expect(started.at(-1)?.exitCode).toBe(0);
+  });
+});
+
+/** A phone with its settings, as setup leaves it; the numbers are made up. */
+function installPhoneConfig(): void {
+  mkdirSync(dirname(callsConfigPath()), { recursive: true });
+  writeFileSync(callsConfigPath(), JSON.stringify({ defaultMode: 'classic', port: 8080 }));
+  writePhoneConfig({
+    accountId: `AC${'a'.repeat(32)}`,
+    from: '+48600300400',
+    ownerNumber: '+48500100200',
+    language: 'pl-PL',
+    fishVoiceId: 'voice-test-0001',
+    livekitUrl: 'wss://lk.test.invalid',
+    trunkId: 'ST_testtrunk1',
+  });
+}

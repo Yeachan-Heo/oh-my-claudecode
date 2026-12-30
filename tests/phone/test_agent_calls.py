@@ -79,7 +79,7 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
     def _assistant(self):
         return self.session.start.call_args.kwargs["agent"]
 
-    async def test_model_przed_numerem_a_wejscie_wylaczone_do_odebrania(self):
+    async def test_model_starts_before_dialing_and_input_is_off_until_answered(self):
         order: list = []
         self.warm_up.side_effect = lambda *_, **__: order.append("model")
         self.session.input.set_audio_enabled = mock.Mock(side_effect=lambda on: order.append(("audio", on)))
@@ -87,7 +87,7 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         await self._start()
         self.assertEqual(order, ["model", ("audio", False), "dial", ("audio", True)])
 
-    async def test_zadzwonienie_do_wlasciciela_przez_trunk_z_ustawien(self):
+    async def test_owner_is_dialed_through_the_trunk_from_settings(self):
         await self._start()
         request = self.ctx.api.sip.create_sip_participant.call_args.args[0]
         self.assertEqual(request.room_name, "omc-phone-test")
@@ -97,7 +97,7 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.ringing_timeout.seconds, 40)
         self.assertEqual(request.max_call_duration.seconds, agent.CALL_LIMIT_S + 60)
 
-    async def test_powitanie_z_pakietu_i_z_ustawien(self):
+    async def test_outgoing_call_says_greeting_from_pack_or_settings(self):
         await self._start()
         self.session.say.assert_any_call(PACK.text("greeting"), allow_interruptions=False)
         session = FakeAgentSession()
@@ -105,11 +105,11 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
             await self._start(make_config(greeting="Halo, tu OMC."))
         session.say.assert_any_call("Halo, tu OMC.", allow_interruptions=False)
 
-    async def test_nagrywanie_livekit_wylaczone(self):
+    async def test_livekit_recording_is_off(self):
         await self._start()
         self.assertIs(self.session.start.call_args.kwargs["record"], False)
 
-    async def test_nieodebrane_jeden_wpis_z_kodem_i_rozlaczenie(self):
+    async def test_unanswered_call_logs_one_entry_with_the_code_and_hangs_up(self):
         self.ctx.api.sip.create_sip_participant.side_effect = _sip_error("486", "Busy Here")
         with self.assertLogs("omc.phone", level="ERROR") as logs:
             await self._start()
@@ -121,14 +121,14 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         self.session.aclose.assert_awaited_once()
         self.session.say.assert_not_called()
 
-    async def test_403_podaje_przyczyne(self):
+    async def test_403_names_the_cause(self):
         self.ctx.api.sip.create_sip_participant.side_effect = _sip_error("403", "Forbidden")
         with self.assertLogs("omc.phone", level="ERROR") as logs:
             await self._start()
         self.assertEqual(len(logs.records), 1)
         self.assertIn("destination country", logs.output[0])
 
-    async def test_wyjatek_sieci_rozlacza_z_typem_bledu(self):
+    async def test_network_error_hangs_up_and_names_the_error_type(self):
         self.ctx.api.sip.create_sip_participant.side_effect = asyncio.TimeoutError()
         with self.assertLogs("omc.phone", level="ERROR") as logs:
             await self._start()
@@ -137,13 +137,13 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         self.ctx.api.room.delete_room.assert_awaited_once()
         self.session.aclose.assert_awaited_once()
 
-    async def test_bez_slowa_po_powitaniu_to_poczta_i_rozlaczenie(self):
+    async def test_no_word_after_greeting_is_voicemail_and_hangs_up(self):
         await self._start()
         await asyncio.sleep(0.1)
         self.ctx.api.room.delete_room.assert_awaited()
         self.session.aclose.assert_awaited()
 
-    async def test_slowo_wlasciciela_po_powitaniu_nie_rozlacza(self):
+    async def test_owner_word_after_greeting_does_not_hang_up(self):
         # Long enough that the owner's word, not the timer, decides.
         patch = mock.patch.object(agent, "SILENCE_AFTER_GREETING_S", 5.0)
         patch.start()
@@ -154,7 +154,7 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.1)
         self.ctx.api.room.delete_room.assert_not_awaited()
 
-    async def test_poczta_w_pierwszej_turze_rozlacza_bez_mowy(self):
+    async def test_voicemail_in_first_turn_of_outgoing_call_hangs_up_after_greeting(self):
         await self._start()
         assistant = self._assistant()
         with mock.patch.object(agent.Assistant, "session", new_callable=mock.PropertyMock, return_value=self.session):
@@ -166,7 +166,7 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         self.ctx.api.room.delete_room.assert_awaited()
         self.assertEqual(self.session.said, [PACK.text("greeting")])
 
-    async def test_limit_rozmowy_zegna_sie_i_rozlacza(self):
+    async def test_call_time_limit_says_goodbye_and_hangs_up(self):
         patch = mock.patch.object(agent, "CALL_LIMIT_S", 0.01)
         patch.start()
         self.addCleanup(patch.stop)
@@ -176,13 +176,13 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         self.ctx.api.room.delete_room.assert_awaited()
         self.session.aclose.assert_awaited()
 
-    async def test_zamkniecie_sesji_usuwa_pokoj(self):
+    async def test_closing_the_session_deletes_the_room(self):
         await self._start()
         self.session.emit("close")
         await asyncio.sleep(0.01)
         self.ctx.api.room.delete_room.assert_awaited_once()
 
-    async def test_przychodzace_nie_wchodza_do_wychodzacych(self):
+    async def test_incoming_calls_do_not_enter_the_outgoing_flow(self):
         ctx = make_context({"dzwon": True})
         with mock.patch.object(agent, "_outgoing", side_effect=AssertionError("outgoing")):
             await agent._incoming(ctx)
@@ -201,7 +201,7 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    async def test_powod_mowi_zdanie_bez_modelu_i_rozlacza(self):
+    async def test_reason_is_said_without_the_model_and_hangs_up(self):
         ctx = make_context({"call": True, "notice": "limit"})
         await agent._notice(ctx, make_config(), "limit")
         self.session.say.assert_called_once_with(PACK.text("not_ready_limit"), allow_interruptions=False)
@@ -214,7 +214,7 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
         self.session.aclose.assert_awaited_once()
         self.assertIs(self.session.start.call_args.kwargs["record"], False)
 
-    async def test_nieznany_powod_nikogo_nie_dzwoni(self):
+    async def test_unknown_reason_calls_nobody(self):
         ctx = make_context({"call": True, "notice": "nieznany"})
         with self.assertLogs("omc.phone", level="ERROR") as logs:
             await agent._notice(ctx, make_config(), "nieznany")
@@ -222,7 +222,7 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
         ctx.api.room.delete_room.assert_awaited_once()
         self.assertEqual(logs.output, ["ERROR:omc.phone:outgoing call failed: KeyError"])
 
-    async def test_brak_odebrania_przy_powodzie_rozlacza_bez_mowy(self):
+    async def test_no_answer_with_a_reason_hangs_up_silently(self):
         ctx = make_context({"call": True, "notice": "busy"})
         ctx.api.sip.create_sip_participant.side_effect = _sip_error("486", "Busy Here")
         with self.assertLogs("omc.phone", level="ERROR"):
@@ -241,23 +241,23 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
         load.start()
         self.addCleanup(load.stop)
 
-    async def test_bez_call_true_przychodzace(self):
+    async def test_without_call_true_is_incoming(self):
         await agent._entry(make_context({"dzwon": True}))
         self._incoming.assert_awaited_once()
         self._outgoing.assert_not_awaited()
 
-    async def test_call_true_wychodzace(self):
+    async def test_call_true_is_outgoing(self):
         await agent._entry(make_context({"call": True}))
         self._outgoing.assert_awaited_once()
         self._incoming.assert_not_awaited()
 
-    async def test_call_z_powodem_idzie_do_zdania(self):
+    async def test_call_with_a_reason_goes_to_notice(self):
         await agent._entry(make_context({"call": True, "notice": "blocked"}))
         self._notice.assert_awaited_once()
         self.assertEqual(self._notice.call_args.args[2], "blocked")
         self._outgoing.assert_not_awaited()
 
-    async def test_call_jako_tekst_nie_jest_wychodzacym(self):
+    async def test_call_as_text_is_not_outgoing(self):
         await agent._entry(make_context('{"call": "true"}'))
         self._incoming.assert_awaited_once()
 
@@ -284,7 +284,7 @@ class ConversationTest(unittest.IsolatedAsyncioTestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    async def test_powitanie_wynik_z_mostu_i_pozegnanie(self):
+    async def test_greeting_result_from_the_bridge_and_farewell(self):
         ctx = make_context({"call": True})
         await agent._outgoing(ctx, make_config())
         self.assertEqual(self.session.said, [PACK.text("greeting")])

@@ -214,9 +214,11 @@ function spawnSupervisor(dir: string, program: string): ChildProcess {
 async function installOwnVersion(run: RunCommand): Promise<string> {
   const version = getRuntimePackageVersion();
   const own = phonePaths(version).versionDir as string;
-  if (installedAt(own) !== null) return own;
-  if (newestFinishedInstall() === null) throw new Error(NOT_INSTALLED);
-  await ensurePythonEnv(version, run);
+  if (installedAt(own) === null) {
+    if (newestFinishedInstall() === null) throw new Error(NOT_INSTALLED);
+    await ensurePythonEnv(version, run);
+  }
+  // Every start writes the launcher: it must name this version, whichever version wrote it last.
   writeBridgeLauncher();
   return own;
 }
@@ -263,13 +265,15 @@ export async function startVoice(
     clearBridgeInbox(paths.bridgeDir);
     writeRuntimeFile(readPhoneConfig());
     const child = spawnSupervisor(dir, program);
+    // Recorded at once, so a stop finds the supervisor even while the start window is open.
+    if (child.pid !== undefined) recordPid(child.pid, dir);
     if (child.pid === undefined || !(await survivesStart(child))) {
+      rmSync(paths.pidFile, { force: true });
       throw new Error('The voice process did not start.');
     }
     // A failed child is not an error the parent can act on any more; keep it from crashing the command.
     child.on('error', () => {});
     child.unref();
-    recordPid(child.pid, dir);
     return { pid: child.pid, alreadyRunning: false };
   } finally {
     releaseFileLockSync(lock);
@@ -302,6 +306,12 @@ export async function stopVoice(): Promise<void> {
 /** True while a supervisor the pid file names is running. */
 export function voiceRunning(): boolean {
   return runningRecord() !== null;
+}
+
+/** True while a supervisor other than this process is recorded as running. */
+export function otherSupervisorRunning(): boolean {
+  const record = runningRecord();
+  return record !== null && record.pid !== process.pid;
 }
 
 /**

@@ -4,6 +4,7 @@
  * status and remove work without the switch, so a phone that is switched off can still be stopped, inspected and removed.
  * Exit codes: 0 done, 3 the session cannot answer, 1 any other refusal.
  */
+import { join } from 'node:path';
 import { Command } from 'commander';
 import { placeCall, SESSION_WAITS, type CallSource } from '../../phone/call.js';
 import { phoneEnabled, readPhoneConfig } from '../../phone/config.js';
@@ -12,6 +13,7 @@ import {
   callActive,
   callDriverContext,
   childBaseEnvironment,
+  otherSupervisorRunning,
   startVoice,
   stopVoice,
   venvPythonOf,
@@ -163,6 +165,10 @@ async function stopCommand(): Promise<number> {
 
 /** The supervisor that start runs detached. It returns when SIGTERM ends it. */
 async function superviseCommand(driver: SessionDriver): Promise<number> {
+  if (otherSupervisorRunning()) {
+    console.error('Another voice supervisor already runs; stop it with omc phone stop first.');
+    return EXIT_OTHER;
+  }
   await runVoiceSupervisor({ driver });
   return EXIT_DONE;
 }
@@ -175,7 +181,11 @@ function callSource(env: NodeJS.ProcessEnv): CallSource {
 async function callCommand(driver: SessionDriver): Promise<number> {
   const result = await placeCall(driver, { source: callSource(process.env) });
   if (result.ok) {
-    console.log('The call is placed.');
+    // The phone network decides after the dial; a refusal of it is logged by the voice process.
+    const voiceLog = join(phonePaths().runDir, 'voice.log');
+    console.log(
+      `The call is requested. The phone network decides later; if the phone does not ring, look for its refusal in ${voiceLog}.`,
+    );
     return EXIT_DONE;
   }
   console.error(result.hint);

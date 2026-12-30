@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { classifyIrreversible, runPhoneGate } from '../../../scripts/phone-gate.mjs';
@@ -63,6 +63,7 @@ describe('session settings of a phone call', () => {
     const settings = buildSessionSettings(ctx, access);
     expect(settings.name).toBe('omc-phone');
     expect(settings.model).toBe('sonnet');
+    expect(settings.disableAllHooks).toBe(false);
     expect(settings.extraEnv).toMatchObject({
       BASH_DEFAULT_TIMEOUT_MS: '300000',
       BASH_MAX_OUTPUT_LENGTH: '60000',
@@ -96,6 +97,21 @@ describe('session settings of a phone call', () => {
     expect(settings.permissions.deny).toEqual([`Read(/${secretsFile})`]);
   });
 
+  it('names the secrets file by its absolute path, so the deny rule and the gate match it even with a relative state folder', () => {
+    const saved = process.env.OMC_HOME;
+    process.env.OMC_HOME = 'relative-phone-state';
+    try {
+      const secretsFile = resolve(phonePaths().secretsFile);
+      expect(isAbsolute(secretsFile)).toBe(true);
+      const settings = buildSessionSettings(ctx, access);
+      expect(settings.extraEnv.OMC_PHONE_SECRETS_FILE).toBe(secretsFile);
+      expect(settings.permissions.deny).toEqual([`Read(/${secretsFile})`]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = saved;
+    }
+  });
+
   it('starts the irreversible hook in its only mode', () => {
     const settings = buildSessionSettings(ctx, access);
     expect(settings.hooks.PreToolUse[0].hooks[0].args.slice(-1)).toEqual(['irreversible']);
@@ -107,7 +123,8 @@ describe('session settings of a phone call', () => {
       const path = join(dir, 'settings.json');
       writeSettings(path, buildSessionSettings(ctx, access));
       const written = JSON.parse(readFileSync(path, 'utf8'));
-      expect(Object.keys(written)).toEqual(['env', 'model', 'hooks', 'permissions', 'autoMode']);
+      expect(Object.keys(written)).toEqual(['env', 'model', 'hooks', 'disableAllHooks', 'permissions', 'autoMode']);
+      expect(written.disableAllHooks).toBe(false);
       expect(written.env.OMC_SESSION_NAME).toBe('omc-phone');
       expect(written.env.OPENAI_API_KEY).toBe('');
     } finally {
@@ -230,7 +247,7 @@ describe('irreversible actions of a phone session', () => {
     ['production', 'docker compose down'],
     ['production', 'docker compose -f X down'],
     ['production', 'docker compose -p app restart web'],
-    ['production', 'docker compose --project-directory /srv/app stop'],
+    ['production', 'docker compose --project-directory /work/app stop'],
     ['production', 'docker -H tcp://host:2375 stop web'],
     ['production', 'docker --context prod rm web'],
     ['production', 'docker compose --env-file .env.prod --profile ops down'],

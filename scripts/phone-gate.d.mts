@@ -1,10 +1,13 @@
 /** Types of the phone session hook (scripts/phone-gate.mjs), used by src/phone. */
 
-/** The kinds of an irreversible action. */
-export type IrreversibleKind = 'message' | 'payment' | 'delete' | 'production' | 'publish';
+/** The kinds of a refused action: an irreversible one, or opening the phone's key file. */
+export type IrreversibleKind = 'message' | 'payment' | 'delete' | 'production' | 'publish' | 'secrets';
 
-/** The kind of an irreversible action of a tool call, or null when the call is not one. */
-export function classifyIrreversible(call?: { toolName?: string; toolInput?: unknown }): IrreversibleKind | null;
+/** The kind of a refused action of a tool call, or null when the call may run. `secretsFile` is the path of the key file. */
+export function classifyIrreversible(
+  call?: { toolName?: string; toolInput?: unknown },
+  secretsFile?: string | null,
+): IrreversibleKind | null;
 
 /** Runs one gate with its arguments (`irreversible` or `incoming`). Returns the hook output, or null for no decision. */
 export function runPhoneGate(

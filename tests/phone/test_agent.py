@@ -43,46 +43,46 @@ async def _collect(pieces: list[str], pronunciation: dict[str, str] | None = Non
 
 
 class PronunciationTest(unittest.IsolatedAsyncioTestCase):
-    async def test_skroty_w_calych_slowach(self):
+    async def test_abbreviations_are_spelled_out_as_whole_words(self):
         self.assertEqual(await _collect(["Sprawdzam OMC i gjc."]), "Sprawdzam o em ce i gie jot ce.")
 
-    async def test_gjc_w_kazdej_wielkosci_liter(self):
+    async def test_gjc_is_spelled_out_in_any_letter_case(self):
         self.assertEqual(await _collect(["GJC, Gjc, gJc"]), "gie jot ce, gie jot ce, gie jot ce")
 
-    async def test_formy_pr(self):
+    async def test_pr_inflected_forms_are_expanded(self):
         self.assertEqual(
             await _collect(["PR, PR-y, PR-ów, PR-a."]),
             "pull request, pull requesty, pull requestów, pull requesta.",
         )
 
-    async def test_odmiany_z_koncowka(self):
+    async def test_key_endings_are_inflected(self):
         self.assertEqual(
             await _collect(["OMC-u, OMC-owi, PR-ach, PR-om."]),
             "o em ce, o em ce, pull requestach, pull requestom.",
         )
 
-    async def test_slowa_z_skrotem_w_srodku_zostaja(self):
+    async def test_words_with_a_key_inside_stay_unchanged(self):
         text = "PRZETARG, omc, pr, GitHub, PRzy"
         self.assertEqual(await _collect([text]), text)
 
-    async def test_slowo_podzielone_miedzy_kawalki(self):
+    async def test_word_split_across_chunks_is_expanded(self):
         self.assertEqual(await _collect(["Sprawdzam O", "MC teraz"]), "Sprawdzam o em ce teraz")
         self.assertEqual(await _collect(["Testy P", "R", "-ów."]), "Testy pull requestów.")
         self.assertEqual(await _collect(["gj", "c."]), "gie jot ce.")
 
-    async def test_slowo_na_koncu_strumienia_dochodzi(self):
+    async def test_word_at_end_of_stream_is_still_expanded(self):
         self.assertEqual(await _collect(["koniec OMC"]), "koniec o em ce")
 
-    async def test_pusty_strumien(self):
+    async def test_empty_stream_gives_empty_text(self):
         self.assertEqual(await _collect([]), "")
 
-    async def test_slownik_z_ustawien_dziala_obok_pakietu(self):
+    async def test_settings_dictionary_works_next_to_the_pack(self):
         self.assertEqual(
             await _collect(["eFlorbik i OMC"], {**PACK.pronunciation, "eFlorbik": "e florbik"}),
             "e florbik i o em ce",
         )
 
-    async def test_pusty_slownik_nie_zmienia_tekstu(self):
+    async def test_empty_dictionary_leaves_text_unchanged(self):
         self.assertEqual(await _collect(["OMC gjc"], {}), "OMC gjc")
 
     async def test_multiword_key_is_the_same_at_every_split(self):
@@ -136,20 +136,20 @@ class PronunciationTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PhraseTest(unittest.TestCase):
-    def test_poczta_tylko_cale_frazy(self):
+    def test_voicemail_phrases_match_whole_phrases_only(self):
         self.assertTrue(agent._has_phrase("Poczta głosowa, zostaw wiadomość po sygnale.", PACK.voicemail_phrases))
         self.assertTrue(agent._has_phrase("Abonent jest niedostępny.", PACK.voicemail_phrases))
         self.assertFalse(agent._has_phrase("abonent", PACK.voicemail_phrases))
         self.assertFalse(agent._has_phrase("skrzynka", PACK.voicemail_phrases))
 
-    def test_slowa_stop(self):
+    def test_stop_words_match_whole_phrases_only(self):
         self.assertTrue(agent._has_phrase("nie, stop", PACK.stop_words))
         self.assertTrue(agent._has_phrase("Nie teraz.", PACK.stop_words))
         self.assertFalse(agent._has_phrase("stopa", PACK.stop_words))
 
 
 class ValuesTest(unittest.TestCase):
-    def test_wartosci_przerywania_i_limitu(self):
+    def test_interruption_and_limit_values_are_fixed(self):
         # Written out in the code, so the environment cannot change them.
         self.assertEqual(agent.INTERRUPT_MIN_S, 0.5)
         self.assertEqual(agent.INTERRUPT_MIN_WORDS, 0)
@@ -163,7 +163,7 @@ class ValuesTest(unittest.TestCase):
         self.assertEqual(agent.MAX_TOOL_STEPS, 2)
         self.assertEqual(agent.HOST, "127.0.0.1")
 
-    def test_glos_fish_wartosci(self):
+    def test_fish_voice_values_are_fixed(self):
         self.assertEqual(
             (agent.FISH_MODEL, agent.FISH_LATENCY, agent.FISH_TEMPERATURE, agent.FISH_TOP_P),
             ("s3-pro", "low", 0.7, 0.7),
@@ -171,7 +171,7 @@ class ValuesTest(unittest.TestCase):
 
 
 class SessionTest(unittest.TestCase):
-    def test_sesja_flagi_i_model(self):
+    def test_session_flags_and_model_are_wired(self):
         cfg = make_config()
         with (
             mock.patch.object(agent.models, "choose", return_value="llm") as choose,
@@ -216,44 +216,44 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(transforms[:-1], list(agent.DEFAULT_TTS_TEXT_TRANSFORMS))
         self.assertTrue(callable(transforms[-1]))
 
-    def test_vad_ladowany_raz_w_prewarm(self):
+    def test_vad_is_loaded_once_in_prewarm(self):
         proc = SimpleNamespace(userdata={})
         with mock.patch.object(agent.silero.VAD, "load", return_value="vad") as load:
             agent._prewarm(proc)
         load.assert_called_once_with(min_silence_duration=0.35)
         self.assertEqual(proc.userdata["vad"], "vad")
 
-    def test_plik_tur_obok_pliku_ustawien(self):
+    def test_turns_file_sits_next_to_the_runtime_file(self):
         with mock.patch.dict(os.environ, {config.RUNTIME_ENV: "/stan/phone/runtime.json"}):
             self.assertEqual(agent._turns_path(), os.path.join("/stan/phone", "calls", "turns.jsonl"))
 
-    def test_powitanie_z_pakietu_albo_z_ustawien(self):
+    def test_greeting_comes_from_the_pack_or_the_settings(self):
         self.assertEqual(agent._greeting(make_config(), PACK), PACK.text("greeting"))
         self.assertEqual(agent._greeting(make_config(greeting="Halo, to OMC."), PACK), "Halo, to OMC.")
 
 
 class StartCheckTest(unittest.TestCase):
-    def test_brak_trunku_zatrzymuje_start_z_nazwa(self):
+    def test_missing_trunk_stops_the_start_and_is_named(self):
         with self.assertRaises(SystemExit) as cm:
             agent._check_start(make_config(trunk_id=None))
         self.assertIn("trunkId", str(cm.exception))
 
-    def test_zly_numer_zatrzymuje_start_bez_wartosci(self):
+    def test_bad_owner_number_stops_the_start_without_the_value(self):
         with self.assertRaises(SystemExit) as cm:
             agent._check_start(make_config(owner_number="12345"))
         self.assertIn("ownerNumber", str(cm.exception))
         self.assertNotIn("12345", str(cm.exception))
 
-    def test_model_spoza_listy_zatrzymuje_start(self):
+    def test_model_outside_the_list_stops_the_start(self):
         with self.assertRaises(SystemExit):
             agent._check_start(make_config(model="openai"))
 
-    def test_poprawna_konfiguracja_przechodzi(self):
+    def test_valid_config_passes_the_start_check(self):
         agent._check_start(make_config())
 
 
 class PrewarmAndServerTest(unittest.TestCase):
-    def test_serwer_tylko_na_127_0_0_1_na_porcie_z_ustawien(self):
+    def test_server_binds_only_to_127_0_0_1_on_the_configured_port(self):
         with mock.patch.object(agent, "AgentServer") as server_cls:
             agent.build_server(make_config(port=8123))
         kwargs = server_cls.call_args.kwargs
@@ -262,7 +262,7 @@ class PrewarmAndServerTest(unittest.TestCase):
         self.assertEqual(kwargs["load_threshold"], float("inf"))
         self.assertEqual(kwargs["drain_timeout"], agent.CALL_LIMIT_S)
 
-    def test_agent_nazwany_jak_w_dial(self):
+    def test_agent_name_matches_dial(self):
         from dial import AGENT_NAME
 
         server = mock.MagicMock()
@@ -272,7 +272,7 @@ class PrewarmAndServerTest(unittest.TestCase):
 
 
 class MetadataTest(unittest.TestCase):
-    def test_metadane_tylko_slownik_json(self):
+    def test_metadata_is_only_a_json_object(self):
         self.assertEqual(agent._metadata(make_context('{"call": true}')), {"call": True})
         self.assertEqual(agent._metadata(make_context("nie-json")), {})
         self.assertEqual(agent._metadata(make_context("[1]")), {})
@@ -286,13 +286,13 @@ class ResultSpeechTest(unittest.IsolatedAsyncioTestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    async def test_wynik_mowi_gdy_nikt_nie_mowi(self):
+    async def test_result_is_spoken_when_nobody_speaks(self):
         session = FakeAgentSession()
         await agent._say_result(session, asyncio.Event(), "Wynik.", PACK.stop_words)
         self.assertEqual(session.said, ["Wynik."])
         self.assertIs(session.say.call_args.kwargs["allow_interruptions"], True)
 
-    async def test_wynik_czeka_gdy_wlasciciel_mowi_albo_agent_mysli(self):
+    async def test_result_waits_while_owner_speaks_or_agent_thinks(self):
         for field, value in (("user_state", "speaking"), ("agent_state", "thinking")):
             with self.subTest(field=field):
                 session = FakeAgentSession()
@@ -304,23 +304,23 @@ class ResultSpeechTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(task, 1)
                 self.assertEqual(session.said, ["Wynik."])
 
-    async def test_przerwany_raz_powtarza_i_zabrzmi(self):
+    async def test_result_interrupted_once_is_repeated_and_spoken(self):
         session = FakeAgentSession()
-        przerwania = [True, False]
+        interruptions = [True, False]
         session.say = mock.Mock(
-            side_effect=lambda text, **_: FakeHandle(session.said, text, interrupted=przerwania.pop(0))
+            side_effect=lambda text, **_: FakeHandle(session.said, text, interrupted=interruptions.pop(0))
         )
         await agent._say_result(session, asyncio.Event(), "Wynik.", PACK.stop_words)
         self.assertEqual(session.said, ["Wynik.", "Wynik."])
 
-    async def test_wynik_przerywany_trzy_proby_i_blad(self):
+    async def test_result_interrupted_on_every_try_raises(self):
         session = FakeAgentSession()
         session.say = mock.Mock(side_effect=lambda text, **_: FakeHandle(session.said, text, interrupted=True))
         with self.assertRaises(RuntimeError):
             await agent._say_result(session, asyncio.Event(), "Wynik.", PACK.stop_words)
         self.assertEqual(session.say.call_count, agent.RESULT_TRIES)
 
-    async def test_prosba_o_stop_po_przerwaniu_konczy_bez_powtorki(self):
+    async def test_stop_request_after_interruption_ends_without_repeat(self):
         session = FakeAgentSession()
 
         def interrupted(text, **_):
@@ -332,26 +332,26 @@ class ResultSpeechTest(unittest.IsolatedAsyncioTestCase):
             await agent._say_result(session, asyncio.Event(), "Wynik.", PACK.stop_words)
         self.assertEqual(session.say.call_count, 1)
 
-    async def test_bez_glosu_nie_jest_podany(self):
+    async def test_silent_result_is_not_retried(self):
         session = FakeAgentSession()
         session.say = mock.Mock(side_effect=lambda text, **_: FakeHandle(session.said, text, silent=True))
         with self.assertRaises(RuntimeError):
             await agent._say_result(session, asyncio.Event(), "Wynik.", PACK.stop_words)
         self.assertEqual(session.say.call_count, 1)
 
-    async def test_zamkniecie_w_trakcie_przerywa_czekanie(self):
+    async def test_closing_during_the_wait_stops_it(self):
         session = FakeAgentSession()
 
-        async def wisi() -> None:
+        async def hang() -> None:
             await asyncio.Event().wait()
 
-        session.say = lambda text, **_: SimpleNamespace(wait_for_playout=wisi, interrupted=False, chat_items=[])
+        session.say = lambda text, **_: SimpleNamespace(wait_for_playout=hang, interrupted=False, chat_items=[])
         closed = asyncio.Event()
         asyncio.get_running_loop().call_later(0.05, closed.set)
         with self.assertRaises(RuntimeError):
             await asyncio.wait_for(agent._say_result(session, closed, "Wynik.", PACK.stop_words), 1)
 
-    async def test_zamkniete_przed_wynikiem_nic_nie_mowi(self):
+    async def test_closed_before_the_result_says_nothing(self):
         session = FakeAgentSession()
         closed = asyncio.Event()
         closed.set()
@@ -372,7 +372,7 @@ class OutsideTurnTest(unittest.IsolatedAsyncioTestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    async def test_zdania_poza_tura_brzmia_w_kolejnosci_i_znikaja(self):
+    async def test_sentences_outside_a_turn_play_in_order_and_disappear(self):
         for number, text in ((1, "Wynik gotowy."), (2, "Drugi wynik.")):
             with open(os.path.join(self.tmp.name, f"later-{number}"), "w", encoding="utf-8") as f:
                 f.write(text)
@@ -388,16 +388,16 @@ class OutsideTurnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.said, ["Wynik gotowy.", "Drugi wynik."])
         self.assertEqual(os.listdir(self.tmp.name), [])
 
-    async def test_zdanie_niewypowiedziane_zostaje_dla_sesji(self):
+    async def test_unspoken_sentence_stays_for_the_session(self):
         path = os.path.join(self.tmp.name, "later-1")
         with open(path, "w", encoding="utf-8") as f:
             f.write("Wynik.")
         session = FakeAgentSession()
 
-        async def wisi() -> None:
+        async def hang() -> None:
             await asyncio.Event().wait()
 
-        session.say = lambda text, **_: SimpleNamespace(wait_for_playout=wisi, interrupted=False, chat_items=[])
+        session.say = lambda text, **_: SimpleNamespace(wait_for_playout=hang, interrupted=False, chat_items=[])
         closed = asyncio.Event()
         asyncio.get_running_loop().call_later(0.05, closed.set)
         await asyncio.wait_for(agent._speak_outside_turn(session, closed, PACK), 1)
@@ -409,10 +409,10 @@ class EndCallTest(unittest.IsolatedAsyncioTestCase):
         self.ctx = make_context()
         self.assistant = agent.Assistant(self.ctx, PACK)
 
-    async def test_jedyne_narzedzie_to_end_call(self):
+    async def test_end_call_is_the_only_tool(self):
         self.assertEqual([tool.id for tool in self.assistant.tools], ["end_call"])
 
-    async def test_pozegnanie_zanim_rozlaczenie(self):
+    async def test_farewell_is_spoken_before_hang_up(self):
         order: list[str] = []
         run = SimpleNamespace(session=FakeAgentSession(), wait_for_playout=mock.AsyncMock())
         run.session.say = mock.Mock(side_effect=lambda text, **_: order.append(text) or FakeHandle([], text))
@@ -423,13 +423,13 @@ class EndCallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, PACK.text("hangup_done"))
         run.session.say.assert_called_once_with("Do usłyszenia.", allow_interruptions=False)
 
-    async def test_puste_pozegnanie_nie_jest_mowione(self):
+    async def test_empty_farewell_is_not_spoken(self):
         run = SimpleNamespace(session=FakeAgentSession(), wait_for_playout=mock.AsyncMock())
         await self.assistant.end_call(run, "   ")
         run.session.say.assert_not_called()
         self.ctx.api.room.delete_room.assert_awaited_once()
 
-    async def test_nieudane_rozlaczenie_mowi_to_modelowi(self):
+    async def test_failed_hang_up_returns_the_model_message_and_logs_the_error(self):
         run = SimpleNamespace(session=FakeAgentSession(), wait_for_playout=mock.AsyncMock())
         run.wait_for_playout.side_effect = RuntimeError("tts")
         with self.assertLogs("omc.phone", level="ERROR") as logs:
@@ -440,7 +440,7 @@ class EndCallTest(unittest.IsolatedAsyncioTestCase):
 
 
 class FirstTurnTest(unittest.IsolatedAsyncioTestCase):
-    async def test_poczta_w_pierwszej_turze_rozlacza_bez_mowy(self):
+    async def test_voicemail_in_first_turn_hangs_up_without_speaking(self):
         ctx = make_context()
         assistant = agent.Assistant(ctx, PACK)
         session = FakeAgentSession()
@@ -455,7 +455,7 @@ class FirstTurnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.said, [])
         self.assertTrue(assistant.first_turn.is_set())
 
-    async def test_pojedyncze_slowa_nie_sa_poczta(self):
+    async def test_single_words_are_not_voicemail(self):
         for words in ("abonent", "skrzynka", "poczta"):
             with self.subTest(words=words):
                 ctx = make_context()
@@ -471,7 +471,7 @@ class FirstTurnTest(unittest.IsolatedAsyncioTestCase):
 
 
 class IncomingTest(unittest.IsolatedAsyncioTestCase):
-    async def test_przychodzace_odrzucone_bez_modelu(self):
+    async def test_incoming_call_is_rejected_without_the_model(self):
         ctx = make_context({"dzwon": True})
         with mock.patch.object(agent, "_session", side_effect=AssertionError("model started")):
             with self.assertLogs("omc.phone", level="WARNING"):
@@ -480,7 +480,7 @@ class IncomingTest(unittest.IsolatedAsyncioTestCase):
 
 
 class HangUpTest(unittest.IsolatedAsyncioTestCase):
-    async def test_blad_usuniecia_pokoju_nie_zatrzymuje_zamkniecia_sesji(self):
+    async def test_room_delete_error_does_not_stop_session_close(self):
         ctx = make_context()
         ctx.api.room.delete_room.side_effect = RuntimeError("room gone")
         session = FakeAgentSession()

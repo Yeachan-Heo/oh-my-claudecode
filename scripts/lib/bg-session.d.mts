@@ -23,6 +23,8 @@ export interface WriteSettingsOptions {
   noAdvisor?: boolean;
   extraEnv?: Record<string, string>;
   hooks?: Record<string, unknown>;
+  /** Written only when given: false keeps the hooks on even when the user's settings switch them off. */
+  disableAllHooks?: boolean;
   model?: string;
   permissions?: Record<string, unknown>;
   /** The classifier environment of the session (`autoMode.environment`); written last, absent when not given. */

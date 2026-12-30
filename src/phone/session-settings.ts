@@ -54,6 +54,8 @@ export interface SessionSettings {
   extraEnv: Record<string, string>;
   model: string;
   hooks: Record<string, Array<{ matcher: string; hooks: PhoneHook[] }>>;
+  /** Always false: a user setting of true would switch the gate off, and this file is above the user settings. */
+  disableAllHooks: false;
   permissions: { allow: string[]; deny: string[]; additionalDirectories: string[]; denyInsteadOfPrompting: true };
   autoMode: { environment: string[] };
 }
@@ -79,7 +81,8 @@ function phoneHook(gate: string, args: string[]): PhoneHook {
 export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): SessionSettings {
   const gate = packageFile('scripts', 'phone-gate.mjs');
   const { config } = ctx;
-  const { secretsFile } = phonePaths();
+  // Absolute: the gate and the `//` deny rule compare the file by its full path, whatever the state folder is.
+  const secretsFile = resolve(phonePaths().secretsFile);
   return {
     name: ctx.sessionName,
     extraEnv: {
@@ -98,6 +101,7 @@ export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): 
       PreToolUse: [{ matcher: '*', hooks: [phoneHook(gate, ['irreversible'])] }],
       PostToolUse: [{ matcher: '*', hooks: [phoneHook(gate, ['incoming'])] }],
     },
+    disableAllHooks: false,
     permissions: {
       allow: access.allow,
       // A `//` rule names an absolute path; the secrets file's path starts with `/`.
