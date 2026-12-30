@@ -86,9 +86,20 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}${body}}`)).toBe('コłR\ufffdR');
   });
 
+  it('joins the bytes of a font whose charset defers to the code page of the file', () => {
+    // Charset 1 is the default charset: the font inherits the code page of the file, so its bytes are joined.
+    const fonts = '{\\fonttbl{\\f0\\fcharset1 Mincho;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${fonts}\\f0 \\'83R}`)).toBe('コ');
+  });
+
   it('keeps the letter after a byte of a Western font in a Japanese file', () => {
     const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${fonts}\\f0 caf\\'e9s {\\f1\\'83R}\\'e9s}`)).toBe('caf\ufffds コ\ufffds');
+  });
+
+  it('keeps the letter after a byte of the default Western font named by \\deff', () => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932\\deff0${fonts}caf\\'e9s {\\f1\\'83R}}`)).toBe('caf\ufffds コ');
   });
 
   it('keeps the letter after a byte of a Western theme font of Word', () => {

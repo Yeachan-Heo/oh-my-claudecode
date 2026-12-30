@@ -61,6 +61,7 @@ export function readRtf(bytes: Buffer): Document {
   // \uc and the font are scoped to their group, as in the RTF specification: each open group saves them.
   const saved: Array<{ fallbackUnits: number; fontCodepage: number | null | undefined }> = [];
   let fontCodepage: number | null | undefined;
+  let defaultFont: number | undefined;
   const fontCodepages = new Map<number, number | null>();
 
   const flush = (): void => {
@@ -94,7 +95,11 @@ export function readRtf(bytes: Buffer): Document {
       if (SKIPPED_GROUP.test(src)) {
         flush();
         const end = endOfGroup(src, i);
-        if (src.startsWith('{\\fonttbl', i)) fontCodepagesOf(src.slice(i, end), fontCodepages);
+        if (src.startsWith('{\\fonttbl', i)) {
+          fontCodepagesOf(src.slice(i, end), fontCodepages);
+          // \deff names the default font before the font table that holds it is read.
+          if (defaultFont !== undefined) fontCodepage = fontCodepages.get(defaultFont);
+        }
         i = end;
       } else {
         flush();
@@ -153,6 +158,10 @@ export function readRtf(bytes: Buffer): Document {
       const value = match[2] === undefined ? undefined : Number(match[2]);
       if (name === 'ansicpg' && value !== undefined) {
         codepage = value;
+      } else if (name === 'deff' && value !== undefined) {
+        flush();
+        defaultFont = value;
+        fontCodepage = fontCodepages.get(value);
       } else if (name === 'f' && value !== undefined) {
         flush();
         fontCodepage = fontCodepages.get(value);
