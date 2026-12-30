@@ -424,6 +424,32 @@ describe('auto-merge leader path settings', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
+  it.skipIf(process.platform === 'win32')('materializes a tracked core.attributesFile through link/.. before the link exists in the merge checkout', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    mkdirSync(join(repoRoot, 'old', 'deep'), { recursive: true });
+    writeFileSync(join(repoRoot, 'old', 'attrs'), 'data.txt filter=omcsmudge\n');
+    writeFileSync(join(repoRoot, 'old', 'deep', 'keep.txt'), 'keep\n');
+    symlinkSync('old/deep', join(repoRoot, 'link'));
+    git(repoRoot, 'add', '--', 'data.txt', 'old/attrs', 'old/deep/keep.txt', 'link');
+    git(repoRoot, 'commit', '-m', 'add data and tracked attributes behind link parent');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', `${repoRoot}/link/../attrs`);
+    installGitHook('pre-merge-commit', '[ "$(cat data.txt)" = "S:base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it('reads a tracked relative core.attributesFile from the candidate tree', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];

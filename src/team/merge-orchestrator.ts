@@ -1562,12 +1562,17 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
     const optional = setting.slice(separator + 1).startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
     const path = setting.slice(separator + 1 + optional.length);
     if (!path || isAbsolute(path) || gitExpandsConfigPath(path)) continue;
-    const resolved = cleanCheckoutPath(worktreePath, path);
-    if (resolved.tracked.length === 0) continue;
-    const repoPath = unresolvedCheckoutPath(worktreePath, resolved.absolute);
+    // Resolve the configured path against the tree itself: the empty merge checkout has no tracked symlinks yet,
+    // so normalizing on disk would collapse `link/..` before the link that redirects it exists.
+    const repoPath = unresolvedCheckoutPath(worktreePath, path);
     if (!repoPath) continue;
     const blob = resolveTrackedAttributesBlob(worktreePath, tree, repoPath);
     if (!blob) continue;
+    for (const directory of blob.directories) {
+      const entry = inspectTrackedAttributesEntry(worktreePath, directory);
+      if (!entry || entry.existing) continue;
+      mkdirSync(entry.destination, { recursive: true });
+    }
     for (const link of blob.links) writeTrackedAttributesSymlink(worktreePath, link.path, link.target);
     const content = execFileSync('git', ['cat-file', 'blob', blob.oid], {
       cwd: worktreePath,
@@ -1610,10 +1615,11 @@ function resolveTrackedAttributesBlob(
   worktreePath: string,
   tree: string,
   repoPath: string,
-) : { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }> } | undefined {
+) : { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }>; directories: string[] } | undefined {
   const pending = repoPath.split('/');
   const followed: string[] = [];
   const links: Array<{ path: string; target: string }> = [];
+  const directories: string[] = [];
   const visitedLinks = new Set<string>();
   let linkCount = 0;
   while (pending.length > 0) {
@@ -1645,11 +1651,12 @@ function resolveTrackedAttributesBlob(
     }
     if (entry.type === 'tree') {
       followed.push(part);
+      if (!directories.includes(candidate)) directories.push(candidate);
       continue;
     }
     if ((entry.mode === '100644' || entry.mode === '100755') && entry.type === 'blob') {
       if (pending.length > 0) return undefined;
-      return { path: [...followed, part].join('/'), mode: entry.mode, oid: entry.oid, links };
+      return { path: [...followed, part].join('/'), mode: entry.mode, oid: entry.oid, links, directories };
     }
     return undefined;
   }
