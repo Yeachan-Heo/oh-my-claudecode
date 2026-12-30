@@ -17,8 +17,8 @@ function changedPaths(repoRoot, from, to) {
     }
     return changes;
 }
-/** Whether a text merge of the change into the leader's file succeeds and alters it. A conflict or binary content does not. */
-function mergeAlters(repoRoot, leader, base, changed) {
+/** Merges the change into one text file of the leader. Binary content conflicts. */
+function remergeFile(repoRoot, leader, base, changed) {
     const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
     try {
         const ours = git(repoRoot, 'cat-file', 'blob', leader);
@@ -26,12 +26,12 @@ function mergeAlters(repoRoot, leader, base, changed) {
         writeFileSync(join(dir, 'base'), git(repoRoot, 'cat-file', 'blob', base));
         writeFileSync(join(dir, 'theirs'), git(repoRoot, 'cat-file', 'blob', changed));
         try {
-            return !git(dir, 'merge-file', '-p', 'ours', 'base', 'theirs').equals(ours);
+            return git(dir, 'merge-file', '-p', 'ours', 'base', 'theirs').equals(ours) ? 'same' : 'altered';
         }
         catch (err) {
             // The status is the number of conflicts, or 255 for content it cannot merge.
             if (typeof err.status === 'number')
-                return false;
+                return 'conflict';
             throw err;
         }
     }
@@ -39,8 +39,9 @@ function mergeAlters(repoRoot, leader, base, changed) {
         rmSync(dir, { recursive: true, force: true });
     }
 }
-/** Whether merging alters a file that has the same path on the leader. Used only when Git cannot merge without a checkout. */
-function pathMergeAlters(repoRoot, base, commit, leaderSha) {
+/** Merges files that have the same path on the leader. Used only when Git cannot merge without a checkout. */
+function remergePaths(repoRoot, base, commit, leaderSha) {
+    let result = 'same';
     const missing = changedPaths(repoRoot, leaderSha, commit);
     for (const [path, change] of changedPaths(repoRoot, base, commit)) {
         const leader = missing.get(path)?.from;
@@ -48,19 +49,21 @@ function pathMergeAlters(repoRoot, base, commit, leaderSha) {
             continue;
         if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode
             && change.to.mode !== '000000'))
-            return true;
+            return 'altered';
         const regular = [change.from, change.to, leader].every((side) => side.mode.startsWith('100'));
-        if (regular && mergeAlters(repoRoot, leader.sha, change.from.sha, change.to.sha))
-            return true;
+        const merged = regular ? remergeFile(repoRoot, leader.sha, change.from.sha, change.to.sha) : 'conflict';
+        if (merged === 'altered')
+            return merged;
+        if (merged === 'conflict')
+            result = merged;
     }
-    return false;
+    return result;
 }
 /**
- * Whether Git's own merge of the change alters the leader outside of conflicts, so files that either side renamed are
- * followed. It runs in an empty repository that only borrows the objects: attributes, merge drivers and settings of the
+ * Git's own merge of the change into the leader, so files that either side renamed are followed. It runs in an empty repository that only borrows the objects: attributes, merge drivers and settings of the
  * checkout do not count, and nothing is written to the team's repository. Undefined when Git is older than 2.38.
  */
-function mergeTreeAlters(repoRoot, base, commit, leaderSha) {
+function remergeTree(repoRoot, base, commit, leaderSha) {
     const objects = resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'objects').toString('utf-8').replace(/\r?\n$/, ''));
     const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
@@ -95,17 +98,20 @@ function mergeTreeAlters(repoRoot, base, commit, leaderSha) {
         }
         const [tree, ...conflicts] = merged.split('\0').filter(Boolean);
         const conflicted = new Set(conflicts);
-        return run('diff-tree', '-r', '-z', '--name-only', '--no-renames', '--ignore-submodules=none', ours, tree)
+        const altered = run('diff-tree', '-r', '-z', '--name-only', '--no-renames', '--ignore-submodules=none', ours, tree)
             .split('\0').some((path) => path !== '' && !conflicted.has(path));
+        if (altered)
+            return 'altered';
+        return conflicted.size > 0 ? 'conflict' : 'same';
     }
     finally {
         rmSync(dir, { recursive: true, force: true });
     }
 }
 /**
- * True when merging the change `base..commit` again would put something back into the leader without a conflict.
- * A file the leader edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
+ * Merges the change `base..commit` into `ontoSha` again. `altered` means that something would come back without a
+ * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
  */
-export function leaderUndid(repoRoot, base, commit, leaderSha) {
-    return mergeTreeAlters(repoRoot, base, commit, leaderSha) ?? pathMergeAlters(repoRoot, base, commit, leaderSha);
+export function remerge(repoRoot, base, commit, ontoSha) {
+    return remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
 }

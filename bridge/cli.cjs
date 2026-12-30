@@ -291327,7 +291327,7 @@ function changedPaths2(repoRoot5, from, to) {
   }
   return changes;
 }
-function mergeAlters(repoRoot5, leader, base, changed) {
+function remergeFile(repoRoot5, leader, base, changed) {
   const dir = (0, import_node_fs228.mkdtempSync)((0, import_node_path237.join)((0, import_node_os49.tmpdir)(), "omc-undone-"));
   try {
     const ours = git13(repoRoot5, "cat-file", "blob", leader);
@@ -291335,27 +291335,30 @@ function mergeAlters(repoRoot5, leader, base, changed) {
     (0, import_node_fs228.writeFileSync)((0, import_node_path237.join)(dir, "base"), git13(repoRoot5, "cat-file", "blob", base));
     (0, import_node_fs228.writeFileSync)((0, import_node_path237.join)(dir, "theirs"), git13(repoRoot5, "cat-file", "blob", changed));
     try {
-      return !git13(dir, "merge-file", "-p", "ours", "base", "theirs").equals(ours);
+      return git13(dir, "merge-file", "-p", "ours", "base", "theirs").equals(ours) ? "same" : "altered";
     } catch (err) {
-      if (typeof err.status === "number") return false;
+      if (typeof err.status === "number") return "conflict";
       throw err;
     }
   } finally {
     (0, import_node_fs228.rmSync)(dir, { recursive: true, force: true });
   }
 }
-function pathMergeAlters(repoRoot5, base, commit, leaderSha) {
+function remergePaths(repoRoot5, base, commit, leaderSha) {
+  let result = "same";
   const missing = changedPaths2(repoRoot5, leaderSha, commit);
   for (const [path30, change2] of changedPaths2(repoRoot5, base, commit)) {
     const leader = missing.get(path30)?.from;
     if (!leader) continue;
-    if (leader.mode === change2.from.mode && (leader.sha === change2.from.sha || change2.to.mode !== change2.from.mode && change2.to.mode !== "000000")) return true;
+    if (leader.mode === change2.from.mode && (leader.sha === change2.from.sha || change2.to.mode !== change2.from.mode && change2.to.mode !== "000000")) return "altered";
     const regular = [change2.from, change2.to, leader].every((side) => side.mode.startsWith("100"));
-    if (regular && mergeAlters(repoRoot5, leader.sha, change2.from.sha, change2.to.sha)) return true;
+    const merged = regular ? remergeFile(repoRoot5, leader.sha, change2.from.sha, change2.to.sha) : "conflict";
+    if (merged === "altered") return merged;
+    if (merged === "conflict") result = merged;
   }
-  return false;
+  return result;
 }
-function mergeTreeAlters(repoRoot5, base, commit, leaderSha) {
+function remergeTree(repoRoot5, base, commit, leaderSha) {
   const objects = (0, import_node_path237.resolve)(repoRoot5, git13(repoRoot5, "rev-parse", "--git-path", "objects").toString("utf-8").replace(/\r?\n$/, ""));
   const dir = (0, import_node_fs228.mkdtempSync)((0, import_node_path237.join)((0, import_node_os49.tmpdir)(), "omc-undone-"));
   const env2 = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
@@ -291404,13 +291407,15 @@ function mergeTreeAlters(repoRoot5, base, commit, leaderSha) {
     }
     const [tree, ...conflicts2] = merged.split("\0").filter(Boolean);
     const conflicted = new Set(conflicts2);
-    return run13("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", ours, tree).split("\0").some((path30) => path30 !== "" && !conflicted.has(path30));
+    const altered = run13("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", ours, tree).split("\0").some((path30) => path30 !== "" && !conflicted.has(path30));
+    if (altered) return "altered";
+    return conflicted.size > 0 ? "conflict" : "same";
   } finally {
     (0, import_node_fs228.rmSync)(dir, { recursive: true, force: true });
   }
 }
-function leaderUndid(repoRoot5, base, commit, leaderSha) {
-  return mergeTreeAlters(repoRoot5, base, commit, leaderSha) ?? pathMergeAlters(repoRoot5, base, commit, leaderSha);
+function remerge(repoRoot5, base, commit, ontoSha) {
+  return remergeTree(repoRoot5, base, commit, ontoSha) ?? remergePaths(repoRoot5, base, commit, ontoSha);
 }
 var import_node_child_process82, import_node_fs228, import_node_os49, import_node_path237, MAX_BUFFER;
 var init_undone_change = __esm({
@@ -291492,6 +291497,9 @@ function gitOutput3(cwd, ...args) {
     stdio: "pipe",
     windowsHide: true
   }).trim();
+}
+function commitsWithPatch(patches, patchId) {
+  return Array.from(patches.byCommit).filter(([, id]) => id === patchId).map(([sha]) => sha);
 }
 function computePatchSet(cwd, include, exclude, contextLines) {
   const diff = (0, import_node_child_process83.execFileSync)("git", [
@@ -291983,9 +291991,11 @@ async function startMergeOrchestrator(config5) {
     patchSets.set(key, computed);
     return computed;
   }
-  function copyWasUndone(recorded, patchId, mergedSha, leaderSha) {
-    const undone = Array.from(recorded.byCommit).some(([sha, id]) => id === patchId && leaderUndid(config5.repoRoot, `${sha}^`, sha, leaderSha));
-    return undone && mergeBases(mergedSha, leaderSha).some((base) => leaderUndid(config5.repoRoot, base, mergedSha, leaderSha));
+  function copyWasUndone(commits, mergedSha, leaderSha) {
+    return commits.some((sha) => remerge(config5.repoRoot, `${sha}^`, sha, leaderSha) === "altered") && mergeBases(mergedSha, leaderSha).some((base) => remerge(config5.repoRoot, base, mergedSha, leaderSha) !== "same");
+  }
+  function stillInWorker(commits, workerSha) {
+    return commits.some((sha) => remerge(config5.repoRoot, sha, `${sha}^`, workerSha) !== "same");
   }
   function carriesWithdrawnWork(outsideLeader, workerSha, leaderSha) {
     let workerPatches;
@@ -291998,7 +292008,7 @@ async function startMergeOrchestrator(config5) {
           if (!workerPatches.ids.has(patchId)) continue;
           leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
           if (!leaderPatches.ids.has(patchId)) return true;
-          if (copyWasUndone(recordedPatches, patchId, mergedSha, leaderSha)) return true;
+          if (copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha) && stillInWorker(commitsWithPatch(workerPatches, patchId), workerSha)) return true;
         }
       }
       for (const base of sharedBases) {
@@ -292053,14 +292063,13 @@ async function startMergeOrchestrator(config5) {
     for (const undoneTip of undoneTips) {
       const undone = patchSetNotIn(undoneTip, leaderSha, 0);
       if (undone.byCommit.size === 0) continue;
-      const workerCommits = new Map(
-        Array.from(patchSetNotIn(workerSha, leaderSha, 0).byCommit, ([commit, patchId]) => [patchId, commit])
-      );
+      const workerPatches = patchSetNotIn(workerSha, leaderSha, 0);
       for (const [undoneCommit, patchId] of undone.byCommit) {
-        const workerCommit = workerCommits.get(patchId);
+        const copies = commitsWithPatch(workerPatches, patchId);
+        const workerCommit = copies[0];
         if (!workerCommit) continue;
         const exactId = patchSetNotIn(undoneTip, leaderSha).byCommit.get(undoneCommit);
-        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId)) continue;
+        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId) && !(copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha) && stillInWorker(copies, workerSha))) continue;
         return { workerCommit, undoneCommit };
       }
     }

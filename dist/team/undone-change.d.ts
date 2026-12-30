@@ -1,5 +1,7 @@
+/** What merging a change again does: nothing, alter something without a conflict, or only conflict. */
+export type RemergeResult = 'same' | 'altered' | 'conflict';
 /**
- * True when merging the change `base..commit` again would put something back into the leader without a conflict.
- * A file the leader edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
+ * Merges the change `base..commit` into `ontoSha` again. `altered` means that something would come back without a
+ * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
  */
-export declare function leaderUndid(repoRoot: string, base: string, commit: string, leaderSha: string): boolean;
+export declare function remerge(repoRoot: string, base: string, commit: string, ontoSha: string): RemergeResult;
