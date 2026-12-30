@@ -1624,38 +1624,43 @@ function collectShadowGarbage(repo: Repo): void {
   if (gitDir === undefined) return;
   // A gc that cannot start, because the time limit of the snapshot has passed, writes nothing: it has nothing to clean up after.
   gitTimeout(repo);
-  const started = Date.now();
+  const before = temporaryPacks(gitDir);
   try {
     // LC_ALL=C: the message that names a running gc is matched in English.
     git({ ...repo, env: { ...repo.env, LC_ALL: "C" } }, ["gc", "--prune=1.hour.ago", "--quiet"]);
   } catch (error) {
     const message = String(error instanceof Error ? error.message : error);
     if (/gc is already running/.test(message)) return;
-    // A gc that ran out of its time limit was stopped by a signal, and git removes its lock on that signal. This gc held the lock, so
-    // the packs it wrote since it started are its own.
-    removeGcLeftovers(gitDir, { since: /timed out after/.test(message) ? started : undefined, ended: Date.now() });
+    // A gc that ran out of its time limit was stopped by a signal, and git removes its lock on that signal. The packs it wrote are the
+    // ones that were not in the repository when it started; file times cannot tell them apart when the clock or the filesystem lags.
+    removeGcLeftovers(gitDir, { before, timedOut: /timed out after/.test(message) });
     throw error;
   }
 }
 
+/** The temporary packs in the pack directory now, by name. */
+function temporaryPacks(gitDir: string): Set<string> {
+  const pack = join(gitDir, "objects", "pack");
+  return new Set(existsSync(pack) ? readdirSync(pack).filter((name) => name.startsWith("tmp_pack_")) : []);
+}
+
 /**
- * Removes what a gc left behind: its lock, and the temporary packs it wrote in the window (from `since` when given, up to `ended`). A lock
- * that names a live process belongs to a gc that runs now: nothing is removed. Without `since` (the gc failed for another reason) a
- * repository without a lock was never taken by a gc: then nothing is removed either.
+ * Removes what a gc left behind: its lock, and the temporary packs it wrote. A lock that names a live process belongs to a gc that runs
+ * now: nothing is removed. Without `timedOut` (the gc failed for another reason) a repository without a lock was never taken by a gc:
+ * then nothing is removed either. A timed-out gc may have removed its own lock on the signal, so when it timed out only the packs that
+ * were not there before it started are removed; a dead gc that left its lock owns every temporary pack in the repository.
  */
-function removeGcLeftovers(gitDir: string, window: { since?: number; ended: number }): void {
+function removeGcLeftovers(gitDir: string, window: { before: ReadonlySet<string>; timedOut: boolean }): void {
   const lock = join(gitDir, "gc.pid");
   if (existsSync(lock) && gcLockHeld(lock)) return;
-  if (!existsSync(lock) && window.since === undefined) return;
+  if (!existsSync(lock) && !window.timedOut) return;
   rmSync(lock, { force: true });
   const pack = join(gitDir, "objects", "pack");
   if (!existsSync(pack)) return;
   for (const name of readdirSync(pack)) {
     if (!name.startsWith("tmp_pack_")) continue;
-    const file = join(pack, name);
-    const written = lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? Number.NaN;
-    // The file times come from the kernel's coarse clock, which can read up to a second before `since` for a pack written at its start.
-    if (written <= window.ended && (window.since === undefined || written >= window.since - 1000)) rmSync(file, { force: true });
+    if (window.timedOut && window.before.has(name)) continue;
+    rmSync(join(pack, name), { force: true });
   }
 }
 
