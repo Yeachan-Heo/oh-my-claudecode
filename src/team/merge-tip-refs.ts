@@ -14,6 +14,8 @@
 //
 // <team>/withdrawn/<sha> records a commit that the leader had withdrawn and that a merge brought back into its history
 // without its change, because the merged worker had reverted it.
+//
+// <team>/held/<worker> records that a worker is held for withdrawn work. Its history can stop showing that after a rebase.
 
 import { execFileSync } from 'node:child_process';
 
@@ -144,6 +146,36 @@ export function pinWithdrawnCommits(cwd: string, teamName: string, shas: string[
     stdio: 'pipe',
     windowsHide: true,
   });
+}
+
+function heldWorkerRefPrefix(cwd: string, teamName: string): string {
+  return `${mergedTipRefPrefix(cwd, teamName)}held/`;
+}
+
+/** Sanitized names of the workers recorded as held for withdrawn work. Throws when Git cannot list them. */
+export function loadHeldWorkers(cwd: string, teamName: string): string[] {
+  const prefix = heldWorkerRefPrefix(cwd, teamName);
+  return gitOutput(cwd, 'for-each-ref', '--format=%(refname)', prefix).split('\n')
+    .map((ref) => ref.trim().slice(prefix.length)).filter(Boolean);
+}
+
+/** Records that a worker is held. Returns false when Git refuses the ref, so the caller can try again. */
+export function pinHeldWorker(cwd: string, teamName: string, workerName: string, workerSha: string): boolean {
+  try {
+    gitOutput(cwd, 'update-ref', `${heldWorkerRefPrefix(cwd, teamName)}${sanitizeName(workerName)}`, workerSha);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Best effort: a record that stays can only hold a worker that adds withdrawn lines again. */
+export function unpinHeldWorker(cwd: string, teamName: string, workerName: string): void {
+  try {
+    gitOutput(cwd, 'update-ref', '-d', `${heldWorkerRefPrefix(cwd, teamName)}${sanitizeName(workerName)}`);
+  } catch {
+    // Left in place.
+  }
 }
 
 function missingObjects(cwd: string, shas: string[]): Set<string> {

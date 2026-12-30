@@ -81,7 +81,8 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import {
-  loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinMergedTip,
+  loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinHeldWorker, pinMergedTip, pinPendingMergedTip,
+  pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
 import { addsLinesOf, remerge } from './undone-change.js';
 
@@ -747,6 +748,8 @@ export async function startMergeOrchestrator(
   const mergedTips = new Set<string>(loadMergedTips(config.repoRoot, config.teamName, leaderBranchName));
   // Their tip is in the leader again, so mergedTips no longer shows that the leader withdrew them.
   const withdrawnCommits = new Set<string>(loadWithdrawnCommits(config.repoRoot, config.teamName));
+  // Workers held for withdrawn work until they are released, by sanitized name, and whether that is saved as a ref.
+  const heldWorkers = new Map<string, boolean>(loadHeldWorkers(config.repoRoot, config.teamName).map((name) => [name, true]));
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
@@ -881,6 +884,9 @@ export async function startMergeOrchestrator(
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       entry.withdrawnBaseSha = undefined;
+      if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
+        unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
+      }
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
@@ -895,6 +901,12 @@ export async function startMergeOrchestrator(
       return;
     }
     entry.withdrawnBaseSha = tips.leaderSha;
+    const heldName = sanitizeName(entry.workerName);
+    if (!heldWorkers.get(heldName)) {
+      const saved = pinHeldWorker(config.repoRoot, config.teamName, entry.workerName, tips.workerSha);
+      heldWorkers.set(heldName, saved);
+      if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
+    }
     if (entry.withdrawnReported) return;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
@@ -1108,7 +1120,7 @@ export async function startMergeOrchestrator(
       if (!isAncestor(sha, leaderSha) || remerge(config.repoRoot, `${sha}^`, sha, leaderSha) === 'same') continue;
       bases ??= mergeBases(workerSha, leaderSha);
       const carried = bases.some((base) => (
-        (entry.withdrawnBaseSha !== undefined
+        (heldWorkers.has(sanitizeName(entry.workerName))
           || (isAncestor(sha, base) && remerge(config.repoRoot, `${sha}^`, sha, base) === 'same'))
         && addsLinesOf(config.repoRoot, [sha], base, workerSha)
       ));
