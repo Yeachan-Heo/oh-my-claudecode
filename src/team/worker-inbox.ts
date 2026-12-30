@@ -221,7 +221,7 @@ export function mergeWorkerInboxPreservingNotices(
 
   const additions: string[] = [];
   // Only a delimited section is still a notice for the next rewrite, so other copies in the new content do not count.
-  const seen = nextContent.split(INBOX_SECTION_DELIMITER).slice(1).map((section) => withoutCarriedMark(section.trim()));
+  const seen = nextContent.split(INBOX_SECTION_DELIMITER).slice(1).map((section) => section.trim());
   for (const notice of preserved) {
     const trimmedNotice = notice.trimEnd();
     const bare = withoutCarriedMark(trimmedNotice);
