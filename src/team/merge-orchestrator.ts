@@ -85,6 +85,7 @@ import {
   loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinHeldWorker, pinMergedTip, pinPendingMergedTip,
   pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
+import { leaderHasChangesOf } from './restored-changes.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -1266,9 +1267,11 @@ export async function startMergeOrchestrator(
       const baseSha = baseCandidates[i];
       if (!baseSha) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
-        // The worker may have picked up a later leader commit that the leader dropped since. Only a worker released
-        // by a restored change still contains such commits rightly.
-        if ((i === 0 || baseSha === entry.heldTipSha) && formerLeaderCommit(tips)) continue;
+        // The worker may have picked up a later leader commit that the leader dropped since. A worker released by a
+        // restored change still contains such commits rightly, but only if the leader has all of their changes again.
+        const droppedSha = formerLeaderCommit(tips);
+        if (droppedSha && (i === 0 || baseSha === entry.heldTipSha
+          || !leaderHasChangesOf(config.repoRoot, droppedSha, mergeBases(droppedSha, leaderSha), leaderSha))) continue;
         entry.baseSha = baseSha;
         entry.withdrawnBaseSha = undefined;
         return 'eligible';
