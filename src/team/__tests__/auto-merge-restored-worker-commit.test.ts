@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
-import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
+import { createGitFixture, orchestratorEventLogPath, readEventLog, type GitFixture } from './helpers/git-fixture.js';
 
 describe('a leader commit that was dropped together with restored worker work', () => {
   let fixture: GitFixture;
@@ -44,8 +44,11 @@ describe('a leader commit that was dropped together with restored worker work', 
     return active;
   }
 
+  /** A file with edits at its two ends, far enough apart for Git to merge them separately. */
+  const lines = (first: string, last: string): string => [first, 'b', 'c', 'd', 'e', 'f', 'g', 'h', last, ''].join('\n');
+
   /** The worker has its merged work, a later leader commit and new work; the leader then drops the first two. */
-  async function dropBoth(): Promise<{ handle: OrchestratorHandle; merged: string; dropped: string; base: string }> {
+  async function dropBoth(path = 'leader-own.txt', content = 'leader own work\n'): Promise<{ handle: OrchestratorHandle; merged: string; dropped: string; base: string }> {
     const worker = fixture.workers[0];
     const base = fixture.getBranchSha(config.leaderBranch);
     const handle = await start();
@@ -53,7 +56,7 @@ describe('a leader commit that was dropped together with restored worker work', 
     const merged = commit(worker.worktreePath, 'worker.txt', 'worker work\n');
     await handle.pollOnce();
     expect(leaderHasFile('worker.txt')).toBe(true);
-    const dropped = commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    const dropped = commit(config.repoRoot, path, content);
     git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
     await handle.pollOnce();
     commit(worker.worktreePath, 'newer.txt', 'newer work\n');
@@ -88,5 +91,27 @@ describe('a leader commit that was dropped together with restored worker work', 
 
     expect(leaderHasFile('newer.txt')).toBe(true);
     expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
+
+  it.each([
+    ['merges the worker when the leader has the change and an edit of its own', lines('changed', 'leader edit'), undefined],
+    ['holds the worker when the leader has only an edit of its own', lines('first', 'leader edit'), 'worker-base-unknown'],
+    ['holds the worker when the leader edited the same line differently', lines('other', 'last'), 'merge-conflict'],
+  ])('for a dropped change of an existing file, %s', async (_name, leaderText, heldFor) => {
+    commit(config.repoRoot, 'data.txt', lines('first', 'last'));
+    git(fixture.workers[0].worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const { handle, merged } = await dropBoth('data.txt', lines('changed', 'last'));
+    const work = fixture.getBranchSha(fixture.workers[0].branch);
+    const events = () => readEventLog(orchestratorEventLogPath(fixture.repoRoot, fixture.teamName));
+
+    git(config.repoRoot, 'cherry-pick', merged);
+    commit(config.repoRoot, 'data.txt', leaderText);
+    await handle.pollOnce();
+    await handle.pollOnce();
+
+    expect(leaderHasFile('newer.txt')).toBe(heldFor === undefined);
+    expect(readFileSync(join(config.repoRoot, 'data.txt'), 'utf-8')).toBe(leaderText);
+    expect(events().some((event) => event.type === 'merge_attempted' && event.data?.targetSha === work)).toBe(heldFor === undefined);
+    expect((await handle.drainAndStop()).unmerged).toEqual(heldFor ? [{ workerName: fixture.workers[0].name, reason: heldFor }] : []);
   });
 });
