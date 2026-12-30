@@ -138,6 +138,81 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it.each([
+    ['untracked, with no worktree on the leader', true, false, true],
+    ['untracked, with a relative path and no worktree on the leader', true, false, false],
+    ['staged but not committed', false, true, true],
+    ['staged but not committed, with no worktree on the leader', true, true, true],
+  ])('runs pre-merge-commit from the source checkout: %s', async (_name, detached, staged, absolute) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'source-hook.log');
+    mkdirSync(join(repoRoot, '.hooks'));
+    writeFileSync(join(repoRoot, '.hooks', '.gitkeep'), '');
+    git(repoRoot, 'add', '--', '.hooks/.gitkeep');
+    git(repoRoot, 'commit', '-m', 'add hooks directory');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    writeFileSync(join(repoRoot, '.hooks', 'pre-merge-commit'),
+      `#!/bin/sh\necho call >> ${JSON.stringify(log)}\nexit 1\n`, { mode: 0o755 });
+    if (staged) git(repoRoot, 'add', '--', '.hooks/pre-merge-commit');
+    git(repoRoot, 'config', 'core.hooksPath', absolute ? `${repoRoot.replace(/\\/g, '/')}/.hooks` : '.hooks');
+    if (detached) git(repoRoot, 'checkout', '--detach');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(worker.worktreePath, 'result.txt'), 'worker\n');
+    git(worker.worktreePath, 'add', '--', 'result.txt');
+    git(worker.worktreePath, '-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'worker result');
+
+    await handle.pollOnce();
+
+    expect(existsSync(log) && readFileSync(log, 'utf8')).toBe('call\n');
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs an uncommitted post-merge hook from the source checkout when no worktree holds the leader', async () => {
+    const { repoRoot } = config;
+    const log = join(repoRoot, '..', 'source-post-merge.log');
+    mkdirSync(join(repoRoot, '.hooks'));
+    writeFileSync(join(repoRoot, '.hooks', '.gitkeep'), '');
+    git(repoRoot, 'add', '--', '.hooks/.gitkeep');
+    git(repoRoot, 'commit', '-m', 'add hooks directory');
+    writeFileSync(join(repoRoot, '.hooks', 'post-merge'), `#!/bin/sh\necho call >> ${JSON.stringify(log)}\n`, { mode: 0o755 });
+    git(repoRoot, 'config', 'core.hooksPath', `${repoRoot.replace(/\\/g, '/')}/.hooks`);
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(existsSync(log) && readFileSync(log, 'utf8')).toBe('call\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('follows a tracked hooks symlink whose target ends in a space', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'space-hook.log');
+    const directory = join(repoRoot, '..', 'space hooks ');
+    mkdirSync(directory);
+    writeFileSync(join(directory, 'pre-merge-commit'), `#!/bin/sh\necho call >> ${JSON.stringify(log)}\nexit 1\n`, { mode: 0o755 });
+    symlinkSync(directory, join(repoRoot, '.hooks'));
+    git(repoRoot, 'add', '--', '.hooks');
+    git(repoRoot, 'commit', '-m', 'add hooks symlink');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.hooks');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(existsSync(log) && readFileSync(log, 'utf8')).toBe('call\n');
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+  });
+
   it('runs a tracked pre-merge-commit hook added by the worker under an untracked leader hooksPath directory', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

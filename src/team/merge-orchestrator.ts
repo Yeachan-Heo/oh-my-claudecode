@@ -68,7 +68,7 @@ import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
-import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
+import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides, type HookSource } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -536,7 +536,7 @@ function treePathLocation(cwd: string, tree: string | undefined, path: string | 
     const name = followed.join('/');
     try {
       if (!gitOutput(cwd, '--literal-pathspecs', 'ls-tree', '--full-tree', tree, '--', name).startsWith('120000 ')) continue;
-      const target = gitOutput(cwd, 'cat-file', 'blob', `${tree}:${name}`);
+      const target = gitOutputRaw(cwd, 'cat-file', 'blob', `${tree}:${name}`);
       links += 1;
       if (links > 40) return undefined;
       if (isAbsolute(target)) {
@@ -1427,6 +1427,12 @@ function leaderConfigContext(repoRoot: string, leaderBranch: string, detachedFal
   return detachedFallback ?? repoRoot;
 }
 
+/** Checkout with the uncommitted hooks of the leader's configuration; none when that is the merger itself. */
+function leaderHookSource(repoRoot: string, leaderBranch: string, mergerRoot: string, leaderSha: string): HookSource | undefined {
+  const checkout = leaderConfigContext(repoRoot, leaderBranch, mergerRoot);
+  return checkout === mergerRoot ? undefined : { checkout, leaderSha };
+}
+
 function leaderMergeConfig(repoRoot: string, leaderBranch: string, mergerRoot: string, detachedFallback = mergerRoot, incomingTree?: string): string[] {
   return readMergeConfig(leaderConfigContext(repoRoot, leaderBranch, detachedFallback), mergerRoot, incomingTree);
 }
@@ -1485,7 +1491,6 @@ function createMergerWorktree(
   mergerPath: string,
   leaderBranch: string,
   detachedFallback?: string,
-  leaderCheckout?: string,
 ): void {
   // --detach: the leader branch may already be checked out in the leader's worktree.
   // Register the worktree without a checkout so the conversions are filtered
@@ -1503,7 +1508,9 @@ function createMergerWorktree(
     windowsHide: true,
   });
   const headSha = gitOutput(mergerPath, 'rev-parse', 'HEAD');
-  runHook(mergerPath, 'post-checkout', ['0'.repeat(headSha.length), headSha, '1'], settings, { leaderCheckout });
+  runHook(mergerPath, 'post-checkout', ['0'.repeat(headSha.length), headSha, '1'], settings, {
+    source: leaderHookSource(repoRoot, leaderBranch, mergerPath, headSha),
+  });
 }
 
 // The merger never holds the leader branch. A branch checked out in two worktrees
@@ -1522,7 +1529,7 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
   if (!registered && !leaderContext && !isDetachedHead(repoRoot)) {
     // No worktree holds the leader and repoRoot is on another branch. Create the
     // detached merger first so its configuration is not read from repoRoot's branch.
-    createMergerWorktree(repoRoot, mergerPath, leaderBranch, mergerPath, leaderContext);
+    createMergerWorktree(repoRoot, mergerPath, leaderBranch, mergerPath);
     return;
   }
   if (registered) {
@@ -1549,7 +1556,7 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     }
     return; // reuse
   }
-  createMergerWorktree(repoRoot, mergerPath, leaderBranch, undefined, leaderContext);
+  createMergerWorktree(repoRoot, mergerPath, leaderBranch);
 }
 
 function leaderBlocker(cwd: string): string | undefined {
@@ -1755,15 +1762,14 @@ function runHook(
   hookName: string,
   hookArgs: string[],
   settings: string[],
-  options: { leaderCheckout?: string } = {},
+  options: { source?: HookSource } = {},
 ): void {
   const configArgs = mergeConfigArgs(cwd, settings);
   let candidateHooks: string | undefined;
-  if (options.leaderCheckout) {
-    // Route through the same wrapper directory as the candidate merge so a
-    // hook present only as an untracked or ignored file in the leader's hooks
-    // folder still runs from its leader path.
-    candidateHooks = createPostMergeSuppressedHookDir({ leaderCheckout: options.leaderCheckout });
+  if (options.source) {
+    // Route through the same wrapper as the candidate merge so a hook that is
+    // not committed still runs from the source checkout's hooks folder.
+    candidateHooks = createPostMergeSuppressedHookDir({ source: options.source, hookNames: [hookName] });
     configArgs.push('-c', `core.hooksPath=${candidateHooks}`);
   }
   try {
@@ -1827,9 +1833,9 @@ function runHook(
   }
 }
 
-function runPostMergeHook(cwd: string, settings: string[]): void {
+function runPostMergeHook(cwd: string, settings: string[], source?: HookSource): void {
   try {
-    runHook(cwd, 'post-merge', ['0'], settings);
+    runHook(cwd, 'post-merge', ['0'], settings, { source });
   } catch (err) {
     if (err instanceof MissingHookShellError) throw err;
     // A post-merge hook cannot change the result of the candidate merge.
@@ -1979,7 +1985,7 @@ function advanceLeader(
   const beforeHook = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
   if (beforeHook) return beforeHook;
   try {
-    runPostMergeHook(publishedTree, hookConfig);
+    runPostMergeHook(publishedTree, hookConfig, leaderHookSource(repoRoot, leaderBranch, publishedTree, leaderSha));
   } catch (err) {
     // The hook never ran, so publishing would skip it without telling anyone.
     return { status: 'blocked', detail: gitErrorText(err) };
@@ -3341,7 +3347,7 @@ export async function startMergeOrchestrator(
           ...tips,
           mergeOptions,
           mergeConfig,
-          leaderCheckout: leaderWtBefore,
+          hookSource: leaderHookSource(config.repoRoot, leaderBranchName, mergerPath, tips.leaderSha),
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
             && !gitOutput(mergerPath, 'branch', '--show-current')
             && canProcess(entry, deadline),

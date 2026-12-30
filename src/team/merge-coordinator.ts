@@ -16,7 +16,7 @@ import { isAbsolute, join } from 'node:path';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
-import { createPostMergeSuppressedHookDir, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
+import { createPostMergeSuppressedHookDir, mergeConfigArgs, postMergeHookConfigOverrides, type HookSource } from './merge-config.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
 
@@ -372,7 +372,7 @@ interface PinnedMergeTarget {
   leaderSha: string;
   mergeOptions?: string;
   mergeConfig?: string[];
-  leaderCheckout?: string;
+  hookSource?: HookSource;
   canMerge: () => boolean;
 }
 
@@ -460,7 +460,7 @@ export function mergeWorkerBranch(
       // core.hooksPath; publication runs it once. Repositories with no hooks
       // pay for the temporary directory, one executable wrapper per candidate
       // hook name, and a wrapper `git rev-parse` lookup for each hook Git consults.
-      candidateHooks = createPostMergeSuppressedHookDir({ leaderCheckout: target.leaderCheckout });
+      candidateHooks = createPostMergeSuppressedHookDir({ source: target.hookSource });
     }
     mergeStarted = true;
     const mergeConfig = mergeConfigArgs(repoRoot, [

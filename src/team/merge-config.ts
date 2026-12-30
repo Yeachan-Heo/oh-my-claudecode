@@ -31,6 +31,12 @@ const CANDIDATE_HOOK_NAMES = [
   'p4-post-changelist', 'p4-pre-submit', 'post-index-change',
 ] as const;
 
+/** Checkout whose files supply uncommitted hooks, and the leader commit the merge starts from. */
+export interface HookSource {
+  checkout: string;
+  leaderSha: string;
+}
+
 /**
  * Canonicalize a Git config key for comparison: section and variable names
  * are case-insensitive, while the subsection between the first and last dot
@@ -218,14 +224,17 @@ export function gitConfigParameterWord(text: string): string {
  * `postMergeHookConfigOverrides` (which remove only the post-merge event from
  * config-defined hooks on Git 2.54+) and remove the directory when done.
  *
- * With `leaderCheckout`, a hook missing from the checkout Git runs in (for
- * example the merger worktree, which has only tracked files) also falls back
- * to an untracked or ignored hook file in the leader checkout's hooks folder
- * when both resolve to the same hooks folder path inside their checkouts.
+ * With `source`, a hook missing from the checkout Git runs in (for example
+ * the merger worktree, which has only tracked files) also falls back to a hook
+ * file in the source checkout's hooks folder when both resolve to the same
+ * hooks folder path inside their checkouts. A hook that `leaderSha` has is not
+ * used: the merge deleted it. `hookNames` selects other hooks to forward.
  */
-export function createPostMergeSuppressedHookDir(options: { leaderCheckout?: string } = {}): string {
+export function createPostMergeSuppressedHookDir(
+  options: { source?: HookSource; hookNames?: readonly string[] } = {},
+): string {
   const hooksDir = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
-  const leaderRoot = options.leaderCheckout;
+  const leaderRoot = options.source?.checkout;
   try {
     const executableCheck = process.platform === 'win32'
       ? '[ -f "$hook" ] || exit 0'
@@ -241,7 +250,7 @@ export function createPostMergeSuppressedHookDir(options: { leaderCheckout?: str
     const overrideOld = gitConfigParameterWord(`core.hooksPath=${hooksDir}`);
     const hooksDirLiteral = shellQuote(hooksDir);
     const hooksDirPosixLiteral = shellQuote(hooksDir.replace(/\\/g, '/'));
-    for (const name of CANDIDATE_HOOK_NAMES) {
+    for (const name of options.hookNames ?? CANDIDATE_HOOK_NAMES) {
       const wrapper = join(hooksDir, name);
       const lines = [
         '#!/bin/sh',
@@ -266,6 +275,7 @@ export function createPostMergeSuppressedHookDir(options: { leaderCheckout?: str
       if (leaderRoot) {
         lines.push(
           `omc_leader_root=${shellQuote(leaderRoot)}`,
+          `omc_leader_sha=${shellQuote(options.source!.leaderSha)}`,
           'if [ -e "$hook" ] || [ -L "$hook" ]; then',
           `  ${executableCheck}`,
           '  exec "$hook" "$@"',
@@ -314,7 +324,7 @@ export function createPostMergeSuppressedHookDir(options: { leaderCheckout?: str
           leaderExecutableCheck,
           `case "$omc_leader_rel_dir" in .) omc_tracked=${shellQuote(name)} ;; *) omc_tracked="$omc_leader_rel_dir/${name}" ;; esac`,
           'for omc_path in "$omc_tracked" "$omc_rel"; do',
-          '  if (cd "$omc_leader_root" 2>/dev/null && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_CONFIG_PARAMETERS && git --literal-pathspecs ls-files --error-unmatch -- "$omc_path" >/dev/null 2>&1); then',
+          '  if (cd "$omc_leader_root" 2>/dev/null && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_CONFIG_PARAMETERS && git cat-file -e "$omc_leader_sha:$omc_path" >/dev/null 2>&1); then',
           '    exit 0',
           '  fi',
           'done',
