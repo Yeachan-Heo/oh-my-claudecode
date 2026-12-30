@@ -358,11 +358,12 @@ The hook passes a call when the pause file has no `account`, the account of the 
 the file cannot be read or is not valid JSON. It asks again at every poll, so a switch of account while a call waits releases
 that call.
 
-Three cases in which a session of the exhausted account is not held:
+A session of the exhausted account is not held when:
 
 - the reading was written by a session on `CLAUDE_CODE_OAUTH_TOKEN`: only sessions with that token wait, not the ones logged in to the same
   account in another way;
 - the reading was written by a session logged in another way: a session on `CLAUDE_CODE_OAUTH_TOKEN` does not wait, even on the same account;
+- the reading was written by a session with `ANTHROPIC_BASE_URL` set: a session without that variable does not wait;
 - OMC took the account of the reading from another `.claude.json`. It looks in the configuration directory first and then in its parent, so an
   old `~/.claude/.claude.json` with another account can name the reading when the stored login has no account of its own. Remove the old file.
 
