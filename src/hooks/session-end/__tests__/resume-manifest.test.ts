@@ -10,6 +10,7 @@ import {
   sealCoreManifest,
   sealWikiManifest,
   sessionEndJobPath,
+  sessionStartedAfterJob,
 } from '../cleanup-manifest.js';
 
 const roots: string[] = [];
@@ -194,5 +195,54 @@ describe('session-end manifest: resumed session', () => {
     })).not.toBeNull();
 
     expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId: second.jobId, phase: 'complete' });
+  });
+
+  it('an unfinished job plus a later start gives the next core manifest a new job', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'resumed-unfinished-s5970';
+    const first = prepareCoreManifest(directory, sessionId, {})!;
+    // The job never completed, yet a start after its creation is a resume: its end is over.
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+
+    const second = prepareCoreManifest(directory, sessionId, {});
+    expect(second).not.toBeNull();
+    expect(second!.jobId).not.toBe(first.jobId);
+    expect(second!.phase).not.toBe('complete');
+    expect(second!.producers.core.state).toBe('prepared');
+  });
+
+  it('a wiki intent sealed after a resume and the core manifest after it share one new job', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'resumed-unfinished-wiki-s5970';
+    const first = prepareCoreManifest(directory, sessionId, {})!;
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+
+    // The production order: the wiki intent is sealed first; it starts the new job, and the core manifest merges into it.
+    const wiki = sealWikiManifest(directory, sessionId, { captured: true })!;
+    expect(wiki.jobId).not.toBe(first.jobId);
+    const core = prepareCoreManifest(directory, sessionId, {})!;
+    expect(core.jobId).toBe(wiki.jobId);
+    expect(core.producers).toMatchObject({ core: { state: 'prepared' }, wiki: { state: 'sealed' } });
+  });
+
+  it('a start written ahead of the clock does not make the job of the next end count as resumed again', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'resumed-future-s5970';
+    const { jobId } = completeEnd(directory, sessionId);
+    markSessionStarted(directory, sessionId, new Date(Date.now() + 60_000));
+
+    const next = prepareCoreManifest(directory, sessionId, {})!;
+    expect(next.jobId).not.toBe(jobId);
+    expect(sessionStartedAfterJob(directory, sessionId, next)).toBe(false);
+    expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId: next.jobId });
+  });
+
+  it('without a start in between, the next end reuses the unfinished job', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'unfinished-reused-s5970';
+    const first = prepareCoreManifest(directory, sessionId, {})!;
+
+    expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId: first.jobId });
+    expect(sealWikiManifest(directory, sessionId)).toMatchObject({ jobId: first.jobId });
   });
 });

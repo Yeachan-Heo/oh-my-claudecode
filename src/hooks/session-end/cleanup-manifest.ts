@@ -265,15 +265,32 @@ export function setSessionEndOffRecord(directory: string, sessionId: string, off
 const LAST_START_FILE = 'last-start.json';
 /**
  * True when SessionStart ran after the job was created, i.e. the session was resumed and this end is a new end.
- * A missing record means no start after the job: the repeated end gets the completed manifest back.
+ * A missing record means no start after the job: a repeated end reuses the job, completed or not.
  */
-function sessionStartedAfterJob(directory: string, sessionId: string, job: SessionEndJobV1): boolean {
+export function sessionStartedAfterJob(directory: string, sessionId: string, job: SessionEndJobV1): boolean {
+  const started = lastStartedAt(directory, sessionId);
+  return started !== undefined && started > Date.parse(job.createdAt);
+}
+
+/** The started_at of last-start.json in epoch milliseconds; undefined when the record is missing, unreadable or has no valid time. */
+function lastStartedAt(directory: string, sessionId: string): number | undefined {
   try {
     const record = JSON.parse(fs.readFileSync(path.join(getOmcRoot(directory), 'state', 'sessions', sessionId, LAST_START_FILE), 'utf8')) as { started_at?: unknown };
-    return typeof record.started_at === 'string' && Date.parse(record.started_at) > Date.parse(job.createdAt);
+    const started = typeof record.started_at === 'string' ? Date.parse(record.started_at) : NaN;
+    return Number.isNaN(started) ? undefined : started;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/**
+ * createdAt of a new job: the later of now and the last start. A start written ahead of the clock (a clock stepped back, or a test)
+ * would otherwise give the new job a createdAt before that start, so the job would count as resumed again and be replaced on every end.
+ */
+function newJobCreatedAt(directory: string, sessionId: string): string {
+  const now = Date.now();
+  const started = lastStartedAt(directory, sessionId);
+  return new Date(started !== undefined && started > now ? started : now).toISOString();
 }
 
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
@@ -281,8 +298,9 @@ function mutateLatest(directory: string, sessionId: string, mutate: (job: Sessio
 
 /**
  * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
- * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of an unfinished round gets that round's job
- * back, and a completed job is replaced only for a resumed session, so the flag of this end is written to the egress actions when it differs.
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of the same round gets that round's job
+ * back, completed or not. A session that started again after the job was created (a resume) gets a new job instead, so the flag of
+ * this end is written to the egress actions when it differs.
  */
 export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
   const offRecord = isOffRecordEgress({ sessionId });
@@ -300,10 +318,11 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
     let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // A completed manifest is final for the end that finished it: a repeated end returns it and sends nothing twice.
-      // Only a session that started again after the job was created (a resume) gets a new job.
-      if (existing?.phase === 'complete' && !sessionStartedAfterJob(directory, sessionId, existing)) return existing;
-      if (existing && existing.phase !== 'complete') {
+      // A repeated end of the same round reuses its job, completed or not: a completed one sends nothing twice, an unfinished one keeps its actions.
+      // A session that started again after the job was created (a resume) is a new end, so it gets a new job, completed or not.
+      const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
+      if (existing?.phase === 'complete' && !resumed) return existing;
+      if (existing && existing.phase !== 'complete' && !resumed) {
         // Coexistence: a manifest created by an older OMC build (e.g. a plugin
         // install predating this version) carries a stale action list. Seed any
         // actions this build knows that the manifest lacks — otherwise new
@@ -323,7 +342,7 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];
-      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
+      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: newJobCreatedAt(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
       writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
@@ -366,14 +385,16 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
     let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // A completed manifest is final for its end; a session that started again after it (a resume) seals its wiki intent into a new manifest.
-      if (existing?.phase === 'complete' && !sessionStartedAfterJob(directory, sessionId, existing)) return existing;
-      if (!existing || existing.phase === 'complete') {
+      // Same rule as prepareCoreManifest: a repeated end reuses its job, completed or not; a session that started again after the job
+      // was created (a resume) seals its wiki intent into a new job.
+      const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
+      if (existing?.phase === 'complete' && !resumed) return existing;
+      if (!existing || resumed || existing.phase === 'complete') {
         const now = nowIso();
         const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId, jobId)])) as SessionEndJobV1['actions'];
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
         if (payload) actions['wiki-capture'].payload = payload; else { actions['wiki-capture'].status = 'completed'; actions['wiki-capture'].completedAt = now; }
-        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
+        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: newJobCreatedAt(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
         writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
       }
       if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;
