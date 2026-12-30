@@ -61,7 +61,7 @@ import { writeWorkerInbox } from '../monitor.js';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { teamWriteWorkerInbox } from '../team-ops.js';
 import { appendToInbox, composeInitialInbox } from '../worker-bootstrap.js';
-import { REBASE_RESOLVED_NOTICE } from '../worker-inbox.js';
+import { CARRIED_AUDIT_MARK, REBASE_RESOLVED_NOTICE } from '../worker-inbox.js';
 
 describe('worker inbox preserves merge-orchestrator notices across overwrites', () => {
   let cwd: string;
@@ -191,7 +191,7 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     await appendToInbox(teamName, workerName, auditNotice, cwd);
 
     await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
-    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}`);
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}\n\n${CARRIED_AUDIT_MARK}`);
 
     await teamWriteWorkerInbox(teamName, workerName, '# Later assignment', cwd);
     expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Later assignment');
@@ -342,6 +342,37 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     }
   });
 
+  it('retires an audit after one rewrite while a newer rebase conflict stays pending', async () => {
+    createWorkerWorktree(true);
+    for (const write of [composeInitialInbox, teamWriteWorkerInbox, writeWorkerInbox]) {
+      for (const rewrittenBetween of [false, true]) {
+        rmSync(inboxPath(), { force: true });
+        await appendToInbox(teamName, workerName, restartNotice, cwd);
+        await appendToInbox(teamName, workerName, REBASE_RESOLVED_NOTICE, cwd);
+        await appendToInbox(teamName, workerName, auditNotice, cwd);
+        if (rewrittenBetween) await write(teamName, workerName, '# Assignment before the conflict', cwd);
+        await appendToInbox(teamName, workerName, conflictNotice, cwd);
+        const audits: boolean[] = [];
+        for (let rewrite = 0; rewrite < 3; rewrite += 1) {
+          await write(teamName, workerName, `# Assignment ${rewrite}`, cwd);
+          const inbox = readFileSync(inboxPath(), 'utf-8');
+          expect(inbox.split('### Rebase conflict: ')).toHaveLength(2);
+          audits.push(inbox.includes('## Auto-commit audit: '));
+        }
+        expect(audits).toEqual([!rewrittenBetween, false, false]);
+      }
+    }
+  });
+
+  it('follows a worktree whose .git is a directory: keeps the notice during a rebase and drops it afterwards', async () => {
+    const gitDir = join(getWorktreePath(cwd, teamName, workerName), '.git');
+    mkdirSync(join(gitDir, 'rebase-merge'), { recursive: true });
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+
+    rmSync(join(gitDir, 'rebase-merge'), { recursive: true });
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
   it('replaces ordinary inbox content verbatim when no orchestrator notices are present', async () => {
     await composeInitialInbox(
       teamName,
@@ -363,7 +394,7 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     await appendToInbox(teamName, workerName, auditNotice, cwd);
 
     await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
-    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}`);
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}\n\n${CARRIED_AUDIT_MARK}`);
 
     await teamWriteWorkerInbox(teamName, workerName, '# Later assignment', cwd);
     expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Later assignment');

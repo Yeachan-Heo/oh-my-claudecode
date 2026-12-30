@@ -23,6 +23,9 @@ const ONCE_AFTER_RESOLVED_NOTICE_PREFIXES = [
 /** Appended once a rebase is over. Notices before it are not carried over when the inbox is rewritten. */
 export const REBASE_RESOLVED_NOTICE = '### Rebase resolved\n\nThe rebase notices above no longer apply.';
 
+/** Ends an audit that a rewrite carried over, so the next rewrite drops it whatever other notices the inbox has by then. */
+export const CARRIED_AUDIT_MARK = '<!-- omc: carried over once -->';
+
 function isPersistentInboxNotice(section: string): boolean {
   const trimmed = section.trimStart();
   return PERSISTENT_INBOX_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
@@ -192,7 +195,7 @@ export function mergeWorkerInboxPreservingNotices(
       return !legacyInbox || legacyRebaseActive !== false;
     }
     if (isOnceAfterResolvedInboxNotice(section)) {
-      return !legacyInbox || hasLegacyRebaseNotice;
+      return !section.endsWith(CARRIED_AUDIT_MARK) && (!legacyInbox || hasLegacyRebaseNotice);
     }
     return false;
   });
@@ -205,7 +208,7 @@ export function mergeWorkerInboxPreservingNotices(
     const trimmedNotice = notice.trimEnd();
     if (seen.has(trimmedNotice)) continue;
     seen.add(trimmedNotice);
-    additions.push(trimmedNotice);
+    additions.push(isOnceAfterResolvedInboxNotice(trimmedNotice) ? `${trimmedNotice}\n\n${CARRIED_AUDIT_MARK}` : trimmedNotice);
   }
   if (additions.length === 0) return nextContent;
   return `${nextContent.trimEnd()}${INBOX_SECTION_DELIMITER}${additions.join(INBOX_SECTION_DELIMITER)}`;
