@@ -55,6 +55,11 @@ const GH_BOOLEAN_FLAGS = new Set([
 const GH_OUTPUT_EXPRESSION_FLAGS = new Set(['--jq', '-q', '--template', '-t']);
 // jq's env/$ENV and Go template env helpers can read process environment values such as tokens.
 const GH_ENV_REFERENCE = /\benv\b/i;
+// The value of these flags is a search. A qualifier in it that names another repository, owner or user makes gh read
+// that scope, so it is never auto-approved.
+const GH_SEARCH_FLAGS = new Set(['--search', '-S']);
+// A qualifier starts the search or follows whitespace, a quote or an opening parenthesis; it may have a leading `-`.
+const GH_SCOPE_QUALIFIER = /(?:^|[\s"'(])-?(?:repo|org|user):/i;
 // A host/owner/repo path without a scheme, such as github.com/owner/repo/issues/1.
 const GH_HOST_PATH = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(?::\d+)?\//;
 
@@ -637,10 +642,15 @@ function isSafeGhCommand(command: string): boolean {
   }
 
   // Full URLs and scheme-less host paths can send the request to a host named in the command. Only positional
-  // arguments name what to view; a search such as `is:open` is the value of a flag.
+  // arguments name what to view. A search such as `is:open` is the value of a flag and must not name another
+  // repository, owner or user through a qualifier.
   if (parsed.positionals.some((arg) => (
     arg.includes('://') || arg.startsWith('//') || GH_HOST_PATH.test(arg) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(arg)
   ))) {
+    return false;
+  }
+
+  if (parsed.values.some(({ flag, value }) => GH_SEARCH_FLAGS.has(flag) && GH_SCOPE_QUALIFIER.test(value))) {
     return false;
   }
 
