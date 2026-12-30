@@ -128,7 +128,7 @@ export interface OrchestratorHandle {
 
 /**
  * What the leader was already told about a held worker: the base that was rewritten and the commit that looks undone.
- * `tipSha` is the last worker tip seen while it was held.
+ * `tipSha` is the held worker tip, or the base in use after the leader accepted it.
  */
 interface HeldNotice {
   baseSha?: string;
@@ -175,7 +175,10 @@ interface WorkerEntry {
   lookalike?: Lookalike;
   /** Worker commit of the last lookalike reported to the leader. */
   lookalikeReported?: string;
-  /** Last worker tip without a usable base. Once the leader contains it, the leader accepted it by hand. */
+  /**
+   * Worker tip at the time the leader was told about the hold. Once the leader contains it, the leader accepted it by
+   * hand. From then on it follows the base in use, so a restart does not fall back to the creation base.
+   */
   heldTipSha?: string;
   /** The last message about this held worker could not be written and is still owed to the leader. */
   noticeOwed?: boolean;
@@ -791,7 +794,7 @@ export async function startMergeOrchestrator(
   async function tellLeader(entry: WorkerEntry, message: string): Promise<boolean> {
     try {
       await appendToLeaderInbox(config.teamName, message, config.cwd);
-      entry.noticeOwed = false;
+      entry.consecutiveFailures = 0;
       return true;
     } catch {
       entry.noticeOwed = true;
@@ -802,10 +805,8 @@ export async function startMergeOrchestrator(
 
   /** Tells the leader once why a worker without a usable base is not merged. */
   async function reportUnknownBase(entry: WorkerEntry, tips: WorkerTips): Promise<void> {
-    if (entry.noticeOwed) {
-      entry.noticeOwed = false;
-      entry.consecutiveFailures = 0;
-    }
+    const owed = entry.noticeOwed;
+    entry.noticeOwed = false;
     const { lookalike } = entry;
     const baseSha = entry.baseSha ?? entry.reportBaseSha;
     if (lookalike) {
@@ -833,6 +834,7 @@ export async function startMergeOrchestrator(
       staleBaseSha = formerLeaderCommit(tips);
     } catch {
       // Git could not tell; the next check of this worker tries again.
+      entry.noticeOwed = owed;
       return;
     }
     // The branch still ends at a former leader commit: there is no worker commit to hold yet.
@@ -855,21 +857,26 @@ export async function startMergeOrchestrator(
     tips: WorkerTips,
   ): Promise<void> {
     if (status !== 'unknown') {
-      const hadReport = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined
-        || entry.heldTipSha !== undefined;
+      const heldTipSha = entry.heldTipSha && status !== 'withdrawn' ? entry.baseSha : undefined;
+      const changed = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined
+        || entry.heldTipSha !== heldTipSha;
       entry.rewrittenBaseReported = undefined;
       entry.lookalikeReported = undefined;
-      entry.heldTipSha = undefined;
+      entry.heldTipSha = heldTipSha;
       entry.noticeOwed = false;
-      if (hadReport) persistState();
+      if (changed) persistState();
     }
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       entry.withdrawnBaseSha = undefined;
       if (status === 'unknown') {
-        if (entry.heldTipSha !== tips.workerSha) {
+        // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
+        // unless the worker rewrote its branch.
+        const told = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined;
+        if (!told || !entry.heldTipSha || !isAncestor(entry.heldTipSha, tips.workerSha)) {
+          const changed = entry.heldTipSha !== tips.workerSha;
           entry.heldTipSha = tips.workerSha;
-          persistState();
+          if (changed) persistState();
         }
         await reportUnknownBase(entry, tips);
       }
@@ -1162,7 +1169,12 @@ export async function startMergeOrchestrator(
     entry.lookalike = findLookalike(outsideLeader.map(({ sha }) => sha), workerSha, leaderSha);
     if (entry.lookalike) return 'unknown';
     if (entry.heldTipSha && isMissingObject(entry.heldTipSha)) entry.heldTipSha = undefined;
-    const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha, entry.heldTipSha];
+    const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha];
+    if (entry.heldTipSha) {
+      // The worker may have picked up a later leader commit that the leader dropped since.
+      const dropped = formerLeaderCommit(tips);
+      if (!dropped || isAncestor(dropped, entry.heldTipSha)) baseCandidates.push(entry.heldTipSha);
+    }
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
     if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));

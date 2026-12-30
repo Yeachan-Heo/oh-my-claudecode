@@ -2078,13 +2078,34 @@ describe('M6: restart recovery', () => {
     await handle.pollOnce();
     expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
 
+    if (restart) await drain(handle);
     git(config.repoRoot, 'merge', '--no-edit', worker.branch);
     const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
     if (restart) {
-      await drain(handle);
       handle = await start();
       await handle.registerWorker(worker.name, reset);
     }
+    await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('resumes merging when the worker commits while the leader is still merging by hand', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
+    await handle.pollOnce();
+
+    git(config.repoRoot, 'merge', '--no-ff', '--no-commit', worker.branch);
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
+    await handle.pollOnce();
+    git(config.repoRoot, 'commit', '--no-edit');
     await handle.pollOnce();
     expect(ancestryStatus(next)).toBe(0);
     expect(await drain(handle)).toEqual({ unmerged: [] });
