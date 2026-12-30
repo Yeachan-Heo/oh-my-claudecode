@@ -82,6 +82,7 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
+import { leaderHasChangesOf } from './restored-changes.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -3421,17 +3422,10 @@ export async function startMergeOrchestrator(
   /**
    * True when merging a dropped leader commit again would change nothing in the leader, so a worker that contains it
    * cannot bring removed work back. Patch ids do not show this: a copy may have been reverted since, and a dropped merge
-   * may have had changes of its own. False on a conflict, and with a Git older than 2.38, which cannot tell.
+   * may have had changes of its own.
    */
   function formerLeaderCommitRestored(staleBaseSha: string, leaderSha: string): boolean {
-    try {
-      const merged = gitOutput(config.repoRoot, 'merge-tree', '--write-tree', '--no-messages', leaderSha, staleBaseSha);
-      return merged === gitOutput(config.repoRoot, 'rev-parse', '--verify', `${leaderSha}^{tree}`);
-    } catch (err) {
-      const { status, stderr } = err as { status?: number; stderr?: Buffer | string };
-      if (status === 1 || /--write-tree|^usage:/m.test(String(stderr ?? ''))) return false;
-      throw err;
-    }
+    return leaderHasChangesOf(config.repoRoot, staleBaseSha, mergeBases(staleBaseSha, leaderSha), leaderSha);
   }
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
