@@ -79,6 +79,8 @@ it, so you do not start it again for each call.
 3. Answer. The session greets you. Speak in the language you chose at setup.
 4. Hang up when you are done. The call ends and the session stays available for the next call.
 
+Make the first call a short test: hang up once the greeting has played, so you know the phone works before a longer call.
+
 A call starts when you run `omc phone call`, or when you ask the session for a call (see "What the session may do"
 below). Every call goes to your own number, set at setup. The phone does not take calls that come in.
 

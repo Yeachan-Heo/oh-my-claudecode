@@ -32,9 +32,8 @@ const HOURLY_LIMIT = 10;
 const HOUR_MS = 3_600_000;
 /** Calls from a missed-call receiver join this set once the receiver counts its calls here. */
 const COUNTED_SOURCES: ReadonlySet<CallSource> = new Set<CallSource>(['agent']);
-/** A live session may take this long to come back to the phone; a new one this long to start. */
-const LIVE_WAIT_MS = 120_000;
-const NEW_SESSION_WAIT_MS = 60_000;
+/** The waits of a call: a live session has 120 s to come back to the phone, a new one 60 s to start. */
+export const SESSION_WAITS = { liveMs: 120_000, startMs: 60_000 } as const;
 const DIAL_TIMEOUT_MS = 120_000;
 const HINT_LIMIT = 300;
 
@@ -75,10 +74,7 @@ async function placeLocked(driver: SessionDriver, source: CallSource): Promise<C
   if (!config.livekitUrl || !keys.LIVEKIT_API_KEY || !keys.LIVEKIT_API_SECRET) {
     return refuse('dial_failed', 'LiveKit is not set up. Run omc phone setup.');
   }
-  const readiness = await driver.ensureWaiting(callDriverContext(config), {
-    liveMs: LIVE_WAIT_MS,
-    startMs: NEW_SESSION_WAIT_MS,
-  });
+  const readiness = await driver.ensureWaiting(callDriverContext(config), SESSION_WAITS);
   if (!readiness.ok) {
     if (source === 'missed-call') await dial(config, keys, readiness.reason);
     return refuse(readiness.reason, readiness.hint);

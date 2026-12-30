@@ -26,7 +26,10 @@ vi.mock('../../../phone/process.js', async (importOriginal) => ({
   startVoice: vi.fn(async () => ({ pid: 4242, alreadyRunning: false })),
   stopVoice: vi.fn(async () => undefined),
 }));
-vi.mock('../../../phone/call.js', () => ({ placeCall: vi.fn() }));
+vi.mock('../../../phone/call.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../phone/call.js')>()),
+  placeCall: vi.fn(),
+}));
 vi.mock('../../../lib/security-config.js', () => ({ isExternalLLMDisabled: vi.fn(() => false) }));
 
 // Made-up numbers and values: none of them may appear in any output.

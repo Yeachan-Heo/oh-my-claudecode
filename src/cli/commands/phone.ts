@@ -5,7 +5,7 @@
  * Exit codes: 0 done, 3 the session cannot answer, 1 any other refusal.
  */
 import { Command } from 'commander';
-import { placeCall } from '../../phone/call.js';
+import { placeCall, SESSION_WAITS } from '../../phone/call.js';
 import { phoneEnabled, readPhoneConfig } from '../../phone/config.js';
 import { phonePaths } from '../../phone/paths.js';
 import {
@@ -27,8 +27,6 @@ const EXIT_OTHER = 1;
 const EXIT_SESSION = 3;
 /** The refusals that mean the session cannot answer. Every other refusal exits 1. */
 const SESSION_REASONS: readonly string[] = ['untrusted', 'limit', 'blocked', 'busy', 'start_failed', 'claude_too_old'];
-/** The waits of a call: a live session has 120 s to come back to the phone, a new one 60 s to start. */
-const SESSION_WAITS = { liveMs: 120_000, startMs: 60_000 } as const;
 const SWITCH_OFF = 'The phone is off. Set OMC_PHONE=1 to use it.';
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
 
