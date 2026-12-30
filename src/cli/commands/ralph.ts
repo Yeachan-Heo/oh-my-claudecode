@@ -239,7 +239,7 @@ Examples:
   the launcher's declared --verify commands run. Repository-supplied PRD
   feedbackCommands are printed with their source before anything runs and need
   approval with --approve <code>; the refusal prints the exact approval
-  command, including a shell-quoted --session <id> when the PRD came from that
+  command, including --session <id> (quoted if needed) when the PRD came from that
   session, and the --write-baseline, --timeout, --fresh and --json of the
   refused call. Run it as printed: without --write-baseline no baseline is
   recorded. The approval code is a digest of the exact ordered command list and
@@ -381,6 +381,7 @@ Examples:
           approve: options.approve,
           sessionId,
           label: 'ralph from-map',
+          retryWith: (code) => `the same omc ralph from-map command again with --approve ${code}`,
           stream: options.json ? 'stderr' : 'stdout',
         });
         if (approvalRefusal !== null) {
@@ -617,7 +618,9 @@ function describeFeedbackSource(source: FeedbackCommandSource | undefined): stri
   return 'ralph loop gate commands (pinned before the first worker session)';
 }
 
+/** A plain word is printed as it is: cmd.exe would pass single quotes on as part of the value. */
 function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) return value;
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -629,7 +632,7 @@ function approvalCommand(approvalCode: string, sessionId?: string, kept: KeptVer
     `omc ralph verify --approve ${approvalCode}`,
     ...(sessionId ? [`--session ${shellQuote(sessionId)}`] : []),
     ...(kept.writeBaseline ? ['--write-baseline'] : []),
-    ...(kept.timeout !== undefined ? [`--timeout ${Number(kept.timeout)}`] : []),
+    ...(kept.timeout?.trim() ? [`--timeout ${Number(kept.timeout)}`] : []),
     ...(kept.fresh ? ['--fresh'] : []),
     ...(kept.json ? ['--json'] : []),
   ].join(' ');
@@ -639,7 +642,7 @@ function approvalCommand(approvalCode: string, sessionId?: string, kept: KeptVer
  * The approval check shared by `omc ralph verify`, `omc ralph loop` and
  * `omc ralph from-map --launch`. `approve` records the exact command list for
  * the resolved directory when its code matches; every refusal names the exact
- * command to run, including the resolved `--session` (shell-quoted) when the
+ * command to run, including the resolved `--session` (quoted if needed) when the
  * commands came from a session-selected PRD.
  */
 function checkPrdFeedbackApproval(

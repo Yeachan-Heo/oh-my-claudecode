@@ -479,10 +479,14 @@ describe('ralph verify approval code and safe command display', () => {
     expect(plain.code).toBe(1);
     expect(printedCommand(plain.output)).toEqual(['ralph', 'verify', '--approve', approvalCodeFrom(plain.output), '--session', 'poc-options']);
     const json = await runCli(dir, [...base, '--json']);
-    expect(String(jsonFrom(json.output).error)).toContain(`--session 'poc-options' --json`);
+    expect(String(jsonFrom(json.output).error)).toContain('--session poc-options --json');
+
+    // A blank --timeout means the default, so the printed command leaves it out.
+    const blank = await runCli(dir, [...base, '--timeout', '']);
+    expect(printedCommand(blank.output)).toEqual(['ralph', 'verify', '--approve', approvalCodeFrom(blank.output), '--session', 'poc-options']);
   });
 
-  it('prints the resolved --session, shell-quoted, in the approval command for a session-scoped PRD', async () => {
+  it('prints the resolved --session in the approval command for a session-scoped PRD', async () => {
     const dir = repo();
     const session = '11111111-2222-4333-8444-555555555555';
     const command = 'echo SESSION_APPROVED > session_marker.txt';
@@ -506,7 +510,7 @@ describe('ralph verify approval code and safe command display', () => {
       expect(refused.output).toContain(command);
       expect(refused.output).toContain(sessionPrdPath);
       const code = approvalCodeFrom(refused.output);
-      const printed = `omc ralph verify --approve ${code} --session '${session}'`;
+      const printed = `omc ralph verify --approve ${code} --session ${session}`;
       expect(refused.output).toContain(printed);
 
       const wrongCode = code.endsWith('0') ? `${code.slice(0, -1)}1` : `${code.slice(0, -1)}0`;
