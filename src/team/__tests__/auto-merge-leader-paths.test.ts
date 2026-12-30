@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 
@@ -358,6 +358,70 @@ describe('auto-merge leader path settings', () => {
     await withFailingGit(repoRoot, '--literal-pathspecs ls-tree', async () => {
       await expect(start()).rejects.toThrow();
     });
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    'retargeted link', 'link to regular file', 'regular file to link', 'parent-directory link',
+  ])('refreshes a tracked core.attributesFile before converting an existing merger (%s)', async (kind) => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const oldAttrs = '0-data.txt filter=oldfilter\n';
+    const newAttrs = '0-data.txt filter=newfilter\n';
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'old-attrs'), oldAttrs);
+    writeFileSync(join(repoRoot, 'new-attrs'), newAttrs);
+    let attributesPath: string;
+    if (kind === 'parent-directory link') {
+      mkdirSync(join(repoRoot, 'olddir'));
+      mkdirSync(join(repoRoot, 'newdir'));
+      writeFileSync(join(repoRoot, 'olddir', 'real.attrs'), oldAttrs);
+      writeFileSync(join(repoRoot, 'newdir', 'real.attrs'), newAttrs);
+      symlinkSync('olddir', join(repoRoot, 'aaa-link'));
+      attributesPath = join(repoRoot, 'aaa-link', 'real.attrs');
+    } else if (kind === 'regular file to link') {
+      writeFileSync(join(repoRoot, 'attr-link'), oldAttrs);
+      attributesPath = join(repoRoot, 'attr-link');
+    } else {
+      symlinkSync('old-attrs', join(repoRoot, 'attr-link'));
+      attributesPath = join(repoRoot, 'attr-link');
+    }
+    git(repoRoot, 'add', '--', '0-data.txt', 'old-attrs', 'new-attrs');
+    if (kind === 'parent-directory link') git(repoRoot, 'add', '--', 'olddir', 'newdir', 'aaa-link');
+    else git(repoRoot, 'add', '--', 'attr-link');
+    git(repoRoot, 'commit', '-m', 'base data and tracked attributes');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.oldfilter.clean', "sed 's/^OLD://'");
+    git(repoRoot, 'config', 'filter.oldfilter.smudge', "sed 's/^/OLD:/'");
+    git(repoRoot, 'config', 'filter.newfilter.clean', "sed 's/^NEW://'");
+    git(repoRoot, 'config', 'filter.newfilter.smudge', "sed 's/^/NEW:/'");
+    git(repoRoot, 'config', 'core.attributesFile', attributesPath);
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "NEW:leader" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    if (kind === 'parent-directory link') {
+      unlinkSync(join(repoRoot, 'aaa-link'));
+      symlinkSync('newdir', join(repoRoot, 'aaa-link'));
+      git(repoRoot, 'add', '--', 'aaa-link');
+    } else if (kind === 'link to regular file') {
+      unlinkSync(join(repoRoot, 'attr-link'));
+      writeFileSync(join(repoRoot, 'attr-link'), newAttrs);
+      git(repoRoot, 'add', '--', 'attr-link');
+    } else {
+      unlinkSync(join(repoRoot, 'attr-link'));
+      symlinkSync('new-attrs', join(repoRoot, 'attr-link'));
+      git(repoRoot, 'add', '--', 'attr-link');
+    }
+    writeFileSync(join(repoRoot, '0-data.txt'), 'leader\n');
+    git(repoRoot, 'add', '--', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'retarget tracked attributes');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it('reads a tracked relative core.attributesFile from the candidate tree', async () => {

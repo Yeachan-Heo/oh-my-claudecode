@@ -58,7 +58,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -132,6 +132,8 @@ interface WithdrawnRecord {
   tip: string;
   /** Leader tip when the publication was withdrawn; without it only a worker holding the leader tip recovers. */
   base?: string;
+  /** A publication undone while landing keeps the publishing worker's own fence lifecycle. */
+  ownerExempt?: boolean;
 }
 
 /** Published tips that hold a worker back, and the leader commit a worker that drops them can start again from. */
@@ -1654,25 +1656,83 @@ function resolveTrackedAttributesBlob(
   return undefined;
 }
 
-/** Write a materialized attributes symlink only inside the worktree. */
-function writeTrackedAttributesSymlink(worktreePath: string, repoPath: string, target: string): void {
+/** A materialization path whose parent resolves inside the merger worktree, plus its current entry. */
+function inspectTrackedAttributesEntry(
+  worktreePath: string,
+  repoPath: string,
+): { destination: string; existing?: Stats } | undefined {
   const root = safeRealpath(worktreePath);
   const destination = join(worktreePath, ...repoPath.split('/'));
-  let resolvedDestination: string;
+  let resolvedParent: string;
   try {
-    resolvedDestination = safeRealpath(destination, { strict: true });
+    resolvedParent = safeRealpath(dirname(destination), { strict: true });
   } catch {
-    return;
+    return undefined;
   }
-  if (!isInsidePath(root, resolvedDestination)) return;
+  if (!isInsidePath(root, resolvedParent)) return undefined;
   try {
-    lstatSync(destination);
-    return;
+    return { destination, existing: lstatSync(destination) };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { destination };
+    return undefined;
+  }
+}
+
+/** A real directory holding only tracked entries can be replaced; any untracked entry keeps it. */
+function directoryHasOnlyTrackedEntries(worktreePath: string, repoPath: string, directory: string): boolean {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const child = join(directory, entry.name);
+    const childRepoPath = `${repoPath}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (!directoryHasOnlyTrackedEntries(worktreePath, childRepoPath, child)) return false;
+    } else if (!leaderTracksName(worktreePath, childRepoPath)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Refuse to replace an entry that Git does not track or a real directory holding untracked files. */
+function trackedAttributesEntryReplaceable(
+  worktreePath: string,
+  repoPath: string,
+  destination: string,
+  existing: Stats,
+): boolean {
+  if (existing.isDirectory()) {
+    return directoryHasOnlyTrackedEntries(worktreePath, repoPath, destination);
+  }
+  return leaderTracksName(worktreePath, repoPath);
+}
+
+function removeTrackedAttributesEntry(destination: string, existing: Stats): boolean {
+  try {
+    if (existing.isDirectory()) rmSync(destination, { recursive: true, force: false });
+    else unlinkSync(destination);
+    return true;
   } catch {
-    // The link is absent in the new --no-checkout worktree.
+    return false;
   }
-  mkdirSync(dirname(destination), { recursive: true });
+}
+
+/** Write a materialized attributes symlink only inside the worktree. */
+function writeTrackedAttributesSymlink(worktreePath: string, repoPath: string, target: string): void {
+  const entry = inspectTrackedAttributesEntry(worktreePath, repoPath);
+  if (!entry) return;
+  const { destination, existing } = entry;
+  if (existing?.isSymbolicLink()) {
+    try {
+      if (readlinkSync(destination) === target) return;
+    } catch {
+      // Replace a link that cannot be read if Git tracks it.
+    }
+  }
+  if (existing) {
+    if (!trackedAttributesEntryReplaceable(worktreePath, repoPath, destination, existing)) return;
+    if (!removeTrackedAttributesEntry(destination, existing)) return;
+  }
   try {
+    mkdirSync(dirname(destination), { recursive: true });
     symlinkSync(target, destination);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -1682,22 +1742,13 @@ function writeTrackedAttributesSymlink(worktreePath: string, repoPath: string, t
 
 /** Write a materialized attributes file only inside the worktree, never through an escaping symlink. */
 function writeTrackedAttributesBlob(worktreePath: string, repoPath: string, content: Buffer, executable: boolean): void {
-  const root = safeRealpath(worktreePath);
-  const destination = join(worktreePath, ...repoPath.split('/'));
-  let resolvedDestination: string;
-  try {
-    resolvedDestination = safeRealpath(destination, { strict: true });
-  } catch {
-    return;
+  const entry = inspectTrackedAttributesEntry(worktreePath, repoPath);
+  if (!entry) return;
+  const { destination, existing } = entry;
+  if (existing) {
+    if (!trackedAttributesEntryReplaceable(worktreePath, repoPath, destination, existing)) return;
+    if (!existing.isFile() && !removeTrackedAttributesEntry(destination, existing)) return;
   }
-  if (!isInsidePath(root, resolvedDestination)) return;
-  let existing: ReturnType<typeof lstatSync> | undefined;
-  try {
-    existing = lstatSync(destination);
-  } catch {
-    // The file is absent in the new --no-checkout worktree.
-  }
-  if (existing && !existing.isFile()) return;
   mkdirSync(dirname(destination), { recursive: true });
   writeFileSync(destination, content, executable ? { mode: 0o755 } : undefined);
 }
@@ -2458,6 +2509,8 @@ export async function startMergeOrchestrator(
   const workerBaseShas = new Map<string, string>();
   // Withdrawn worker tips stay ineligible on their old history until a reset or rebase onto the leader.
   const withdrawnTips = new Map<string, WithdrawnRecord>();
+  // A withdrawn publication still holds other workers back, while the publishing worker keeps its own fence lifecycle.
+  const withdrawnTipOwners = new Map<string, string>();
   // Published tips in a worker's history that its base may not cover: the sides of a delivery the leader lost, and what a
   // rewritten branch kept of its own publication. One base cannot cover two unrelated tips.
   const lostDeliveries = new Map<string, LostDeliveries>();
@@ -2492,21 +2545,27 @@ export async function startMergeOrchestrator(
       const withdrawn = saved.withdrawnShas;
       if (withdrawn
         && withdrawn.leaderBranch === leaderBranchName
-        && withdrawn.instanceId === config.instanceId
         && withdrawn.workers
         && typeof withdrawn.workers === 'object'
         && !Array.isArray(withdrawn.workers)) {
         const shaPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
         for (const [name, record] of Object.entries(withdrawn.workers)) {
+          const tip = typeof record === 'string'
+            ? record
+            : record && typeof record === 'object' && !Array.isArray(record) && typeof record.tip === 'string'
+              ? record.tip : undefined;
+          if (!tip || !shaPattern.test(tip)) continue;
+          const ownerExempt = typeof record === 'object' && record !== null && record.ownerExempt === true;
+          if (ownerExempt) withdrawnTipOwners.set(tip, name);
+          if (withdrawn.instanceId !== config.instanceId) continue;
           if (typeof record === 'string') {
-            if (shaPattern.test(record)) withdrawnTips.set(name, { tip: record });
+            withdrawnTips.set(name, { tip: record });
             continue;
           }
-          if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
-          if (!shaPattern.test(record.tip)) continue;
           withdrawnTips.set(name, {
             tip: record.tip,
             ...(typeof record.base === 'string' && shaPattern.test(record.base) ? { base: record.base } : {}),
+            ...(ownerExempt ? { ownerExempt: true } : {}),
           });
         }
       }
@@ -2540,7 +2599,7 @@ export async function startMergeOrchestrator(
     const run = (batch: string[]): void => {
       execFileSync('git', ['update-ref', '--stdin'], {
         cwd: config.repoRoot,
-        input: batch.map((sha) => `${change} ${keptCommitRefs(config.teamName)}${sha}${change === 'update' ? ` ${sha}` : ''}\n`).join(''),
+        input: batch.map((sha) => `${change} ${keptCommitRefs(config.repoRoot, config.teamName)}${sha}${change === 'update' ? ` ${sha}` : ''}\n`).join(''),
         stdio: 'pipe',
         windowsHide: true,
       });
@@ -2993,7 +3052,7 @@ export async function startMergeOrchestrator(
 
   // A publication the leader lost invalidates every saved base for this worker so an older pending
   // fan-out or a later registration cannot make the withdrawn commits eligible again.
-  function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string): void {
+  function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string, ownerExempt = false): void {
     const pending = pendingFanOut.get(entry.workerName);
     let changed = pendingFanOut.delete(entry.workerName);
     // The fence below ends once the leader has what the worker kept of this tip. The worker may also hold the leader side
@@ -3026,9 +3085,17 @@ export async function startMergeOrchestrator(
     // A repeated check of the receivers keeps the fence it started with.
     const repeated = pending?.workerSha === workerSha && withdrawn?.tip === workerSha;
     if (!repeated && (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published)) {
-      withdrawnTips.set(entry.workerName, { tip: workerSha, base: published });
+      withdrawnTips.set(entry.workerName, {
+        tip: workerSha,
+        base: published,
+        ...(ownerExempt ? { ownerExempt: true } : {}),
+      });
+      changed = true;
+    } else if (ownerExempt && withdrawn && !withdrawn.ownerExempt) {
+      withdrawnTips.set(entry.workerName, { ...withdrawn, ownerExempt: true });
       changed = true;
     }
+    if (ownerExempt) withdrawnTipOwners.set(workerSha, entry.workerName);
     entry.baseSha = undefined;
     if (changed) persistState();
   }
@@ -3166,6 +3233,7 @@ export async function startMergeOrchestrator(
 
   function dropMergedTip(sha: string): void {
     mergedTips.delete(sha);
+    withdrawnTipOwners.delete(sha);
     unpinMergedTip(config.repoRoot, config.teamName, sha);
   }
 
@@ -3182,6 +3250,7 @@ export async function startMergeOrchestrator(
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
       const hadWithdrawn = withdrawnTips.delete(entry.workerName);
+      withdrawnTipOwners.delete(workerSha);
       if (lostDeliveries.delete(entry.workerName) || hadWithdrawn) persistState();
       setWorkerBase(entry, workerSha);
       entry.consecutiveFailures = 0;
@@ -3192,6 +3261,7 @@ export async function startMergeOrchestrator(
     const outsideLeader: Array<{ sha: string; sharedBases: string[] }> = [];
     try {
       for (const mergedSha of Array.from(mergedTips)) {
+        if (withdrawnTipOwners.get(mergedSha) === entry.workerName) continue;
         let mergedInLeader: boolean;
         try {
           mergedInLeader = isAncestor(mergedSha, leaderSha);
@@ -3202,7 +3272,10 @@ export async function startMergeOrchestrator(
           dropMergedTip(mergedSha);
           continue;
         }
-        if (mergedInLeader) continue;
+        if (mergedInLeader) {
+          withdrawnTipOwners.delete(mergedSha);
+          continue;
+        }
         let bases: string[];
         try {
           bases = mergeBases(mergedSha, workerSha);
@@ -3599,20 +3672,24 @@ export async function startMergeOrchestrator(
     candidate: string,
     deadline?: number,
     cycle: LeaderFetchCycle = { leaderFetched: false },
-    publication?: { recordSettled: boolean; recordExisted: boolean; dropPending: () => void },
+    publication?: { recordSettled: boolean; recordExisted: boolean },
   ): Promise<PendingReason | undefined> {
     // A hook may amend the merge, replacing its SHA while retaining both histories.
     const published = gitRevParseHead(config.repoRoot, leaderBranchName);
     const integrated = (published === candidate && !pendingFanOut.has(entry.workerName))
       || (isAncestor(tips.leaderSha, published) && isAncestor(tips.workerSha, published));
+    const record = (): void => {
+      recordMergedTip(tips.workerSha, publication?.recordSettled ?? false, publication?.recordExisted ?? false);
+    };
     if (!integrated) {
-      publication?.dropPending();
-      withdrawPublication(entry, tips.workerSha, published);
+      // The merge landed and a hook or reset undid it. Record the tip before the pending
+      // state is retired so other workers carrying the same change stay withdrawn.
+      record();
+      withdrawPublication(entry, tips.workerSha, published, publication !== undefined);
       return 'worker-base-unknown';
     }
-    if (publication) {
-      recordMergedTip(tips.workerSha, publication.recordSettled, publication.recordExisted);
-    }
+    record();
+    withdrawnTipOwners.delete(tips.workerSha);
     const pending = pendingFanOut.get(entry.workerName);
     const retrying = tips === pending;
     if (!retrying) {
@@ -4029,7 +4106,6 @@ export async function startMergeOrchestrator(
         return await finishPublication(entry, tips, candidate, deadline, cycle, {
           recordSettled: landed.recordSettled ?? false,
           recordExisted: pendingRecord === 'settled',
-          dropPending,
         });
       } catch (err) {
         entry.consecutiveFailures += 1;

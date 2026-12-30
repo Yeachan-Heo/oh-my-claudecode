@@ -743,6 +743,90 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(events().filter((event) => event.type === 'merge_succeeded' && event.worker === receiver.name)).toHaveLength(0);
   });
 
+  it('records a publication confirmed on a later poll so copied withdrawn work is not republished', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const workerSha = await fixture.commitFile(worker.name, 'old.txt', 'old worker\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(workerSha)).toBe(0);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    rmSync(hook, { force: true });
+    git(repoRoot, 'checkout', leaderBranch);
+    await handle.pollOnce();
+    expect(events().filter((event) => event.type === 'merge_succeeded' && event.worker === worker.name)).toHaveLength(1);
+
+    git(repoRoot, 'reset', '--hard', base);
+    git(worker.worktreePath, 'reset', '--hard', base);
+    await handle.pollOnce();
+    writeFileSync(join(worker.worktreePath, 'old.txt'), 'old worker\n');
+    git(worker.worktreePath, 'add', '--', 'old.txt');
+    git(worker.worktreePath, 'commit', '-m', 'copy the old worker change');
+    const copied = fixture.getBranchSha(worker.branch);
+    expect(copied).not.toBe(workerSha);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(existsSync(join(repoRoot, 'old.txt'))).toBe(false);
+  });
+
+  async function leaveLeaderResetByHook() {
+    const { repoRoot, leaderBranch } = config;
+    const [first, second] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(first.name, base);
+    await handle.registerWorker(second.name, base);
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${base}`);
+    const firstSha = await fixture.commitFile(first.name, 'withdrawn.txt', 'work\n');
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events().filter((event) => event.type === 'merge_succeeded')).toHaveLength(0);
+    rmSync(hook, { force: true });
+    return { repoRoot, leaderBranch, base, handle, first, second, firstSha };
+  }
+
+  it('holds a second worker carrying a publication the post-merge hook reset', async () => {
+    const { repoRoot, leaderBranch, base, handle, second, firstSha } = await leaveLeaderResetByHook();
+
+    git(second.worktreePath, 'reset', '--hard', firstSha);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
+  });
+
+  it('holds a second worker carrying the reset publication after a restart', async () => {
+    const { repoRoot, leaderBranch, base, handle, second, firstSha } = await leaveLeaderResetByHook();
+    await drain(handle);
+
+    git(second.worktreePath, 'reset', '--hard', firstSha);
+    const restarted = await start();
+    await restarted.registerWorker(second.name, base);
+    await restarted.registerWorker(fixture.workers[0].name, base);
+    await restarted.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
+  });
+
+  it('holds a second worker with a copy of a publication the post-merge hook reset', async () => {
+    const { repoRoot, leaderBranch, base, handle, second, firstSha } = await leaveLeaderResetByHook();
+
+    writeFileSync(join(second.worktreePath, 'withdrawn.txt'), 'work\n');
+    git(second.worktreePath, 'add', '--', 'withdrawn.txt');
+    git(second.worktreePath, 'commit', '-m', 'copy the reset worker change');
+    expect(fixture.getBranchSha(second.branch)).not.toBe(firstSha);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
+  });
+
   it('keeps the fence when the recorded withdrawal base is unreadable', async () => {
     const { repoRoot, leaderBranch } = config;
     const { handle, receiver, receiverSha, leader, base } = await withdrawReceiverPublication();

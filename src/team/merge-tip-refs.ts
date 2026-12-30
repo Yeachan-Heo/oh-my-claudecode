@@ -40,8 +40,13 @@ function isMissingWorkspace(error: unknown): boolean {
   return /not a git repository/i.test(gitFailureDetail(error));
 }
 
+/** Private ref prefix scoped by the canonical team workspace so linked worktrees keep separate records. */
+export function workspaceTeamRefPrefix(cwd: string, teamName: string, namespace: string): string {
+  return `${namespace}${teamWorkspaceHash(cwd, teamName)}/${sanitizeName(teamName)}/`;
+}
+
 function mergedTipRefPrefix(cwd: string, teamName: string): string {
-  return `${MERGED_TIP_REF_PREFIX}${teamWorkspaceHash(cwd, teamName)}/${sanitizeName(teamName)}/`;
+  return workspaceTeamRefPrefix(cwd, teamName, MERGED_TIP_REF_PREFIX);
 }
 
 export function mergedTipRef(cwd: string, teamName: string, sha: string): string {
