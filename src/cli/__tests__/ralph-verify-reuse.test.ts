@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { ralphCloseout, ralphVerify } from '../commands/ralph.js';
+import { ralphCloseout } from '../commands/ralph.js';
+import { approvedRalphVerify as ralphVerify } from '../../__tests__/helpers/ralph-approval.js';
 import { getStoryGoverningCriteriaRevision } from '../../hooks/ralph/prd.js';
 
 const tempRoots: string[] = [];

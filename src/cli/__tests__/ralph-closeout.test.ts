@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { ralphCloseout, ralphVerify, evaluateCloseoutGate } from '../commands/ralph.js';
+import { ralphCloseout, evaluateCloseoutGate } from '../commands/ralph.js';
+import { approvedRalphVerify as ralphVerify } from '../../__tests__/helpers/ralph-approval.js';
 import { getStoryGoverningCriteriaRevision } from '../../hooks/ralph/prd.js';
 import { closeoutPath } from '../../hooks/ralph/closeout.js';
 
