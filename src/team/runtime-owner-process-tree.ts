@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -427,10 +427,34 @@ async function runWindowsOwnerTreeTermination(
 }
 
 /**
+ * Whether an unreadable /proc/<pid>/stat entry belongs to this user. A foreign entry cannot be a hook this owner
+ * left in its session, and a denied status read (hidepid) also identifies another user's entry. A missing entry
+ * means the process exited; any other read error stays inconclusive.
+ */
+function linuxProcEntryOwner(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (uid === undefined) return 'unknown';
+  try {
+    const uids = /^Uid:\s+(.+)$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1];
+    if (uids === undefined) return 'unknown';
+    return uids.trim().split(/\s+/).includes(String(uid)) ? 'current' : 'other';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return 'gone';
+    if (code === 'EACCES' || code === 'EPERM') return 'other';
+    return 'unknown';
+  }
+}
+
+/**
  * One scan of the owner's process group and session; null when a process that may have left a member behind exited during it.
  * A Git hook can leave the original group with setpgrp() while remaining in the detached owner's session, so both scopes count.
  */
-function scanLinuxOwnerGroup(groupId: number, settled: Set<string>): OwnerGroupInspection | null {
+function scanLinuxOwnerGroup(
+  groupId: number,
+  settled: Set<string>,
+  scanState: { ownUnreadable: boolean },
+): OwnerGroupInspection | null {
   let entries: string[];
   try {
     entries = readdirSync('/proc');
@@ -438,7 +462,8 @@ function scanLinuxOwnerGroup(groupId: number, settled: Set<string>): OwnerGroupI
     return { status: 'unknown' };
   }
   const members: OwnerGroupMember[] = [];
-  let skippedUnreadable = false;
+  let skippedForeign = false;
+  let skippedOwn = false;
   let exited = false;
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
@@ -446,10 +471,18 @@ function scanLinuxOwnerGroup(groupId: number, settled: Set<string>): OwnerGroupI
     try {
       stat = readLinuxProcStat(Number(entry));
     } catch {
-      // The entry may be a live member of our group (EACCES/EIO/malformed).
-      // Only ENOENT/ESRCH below proves the process exited, so an incomplete
-      // scan may not call the group stopped without an empty-group probe.
-      skippedUnreadable = true;
+      // A live member of our own user may have left the original group while staying in the session, so an
+      // unreadable stat cannot prove the session stopped. Only ENOENT/ESRCH proves the process exited.
+      const owner = linuxProcEntryOwner(Number(entry));
+      if (owner === 'gone') {
+        exited = true;
+      } else if (owner === 'other') {
+        // Hidepid entries of other users are ruled out by the empty-group probe below.
+        skippedForeign = true;
+      } else {
+        skippedOwn = true;
+        scanState.ownUnreadable = true;
+      }
       continue;
     }
     const inGroup = stat?.pgid === groupId;
@@ -463,10 +496,12 @@ function scanLinuxOwnerGroup(groupId: number, settled: Set<string>): OwnerGroupI
     if (stat) settled.add(entry);
   }
   if (members.length > 0) return { status: 'alive', members };
-  if (!skippedUnreadable && !exited) return { status: 'stopped' };
+  // An entry of our own user might still be in the session, so an empty group is not proof of a stopped session.
+  if (skippedOwn && !exited) return { status: 'unknown' };
+  if (!skippedForeign && !skippedOwn && !exited) return { status: 'stopped' };
   // An exit during this scan needs a fresh pass to catch a child it may have left in the session.
   if (exited) return null;
-  // Unrelated hidepid entries must not block cleanup when the group itself is empty.
+  // Unrelated hidepid entries of other users must not block cleanup when the group itself is empty.
   if (isProcessGroupConfirmedEmpty(groupId)) return { status: 'stopped' };
   return { status: 'unknown' };
 }
@@ -477,13 +512,15 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
     // A member can fork after the PID list is read and exit before its stat is read, so the child is in no list.
     // A scan that meets such an exit is repeated, unless an earlier scan settled the process.
     const settled = new Set<string>();
+    const scanState = { ownUnreadable: false };
     for (let pass = 0; pass < PROC_SCAN_PASSES; pass += 1) {
-      const state = scanLinuxOwnerGroup(groupId, settled);
+      const state = scanLinuxOwnerGroup(groupId, settled, scanState);
       if (state !== null) return state;
     }
     // On a busy host an unrelated process exits during every scan. A member missed by one scan is listed by the next
-    // unless it also forked and exited in between, so scans that never saw a member show an empty session.
-    return isProcessGroupConfirmedEmpty(groupId) ? { status: 'stopped' } : { status: 'unknown' };
+    // unless it also forked and exited in between, so scans that never saw a member show an empty session. An
+    // unreadable entry of our own user stays inconclusive even when unrelated exits interrupted every scan.
+    return !scanState.ownUnreadable && isProcessGroupConfirmedEmpty(groupId) ? { status: 'stopped' } : { status: 'unknown' };
   }
   if (process.platform === 'darwin') {
     try {

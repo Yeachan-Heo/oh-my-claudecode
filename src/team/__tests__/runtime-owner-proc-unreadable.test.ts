@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fault = vi.hoisted(() => ({
   path: '', code: 'EACCES', procStatPath: '', procStatContent: '', procEntries: null as string[] | null,
+  extraPath: '', extraCode: '', extraContent: '', extraProcEntries: null as string[] | null,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -19,9 +20,18 @@ vi.mock('node:fs', async (importOriginal) => {
         fault.procEntries = null;
         return stale;
       }
+      if (fault.extraProcEntries && String(args[0]) === '/proc') {
+        return [...(realReaddirSync(...args) as string[]), ...fault.extraProcEntries];
+      }
       return realReaddirSync(...args);
     }) as typeof realReaddirSync,
     readFileSync: ((...args: Parameters<typeof realReadFileSync>) => {
+      if (fault.extraPath && String(args[0]) === fault.extraPath) {
+        if (fault.extraContent) return fault.extraContent;
+        if (fault.extraCode) {
+          throw Object.assign(new Error(`${fault.extraCode}: simulated /proc read failure`), { code: fault.extraCode });
+        }
+      }
       if (fault.procStatPath && String(args[0]) === fault.procStatPath) {
         const content = fault.procStatContent;
         fault.procStatPath = '';
@@ -36,6 +46,7 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped } from '../runtime-owner-process-tree.js';
+import { readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
 const startedPids: number[] = [];
@@ -46,6 +57,10 @@ afterEach(() => {
   fault.procStatPath = '';
   fault.procStatContent = '';
   fault.procEntries = null;
+  fault.extraPath = '';
+  fault.extraCode = '';
+  fault.extraContent = '';
+  fault.extraProcEntries = null;
   for (const pid of startedPids.splice(0)) {
     try {
       process.kill(pid, 'SIGKILL');
@@ -71,10 +86,12 @@ interface LeaderChildFixture {
   leaderStrict: string;
 }
 
-async function spawnLeaderWithLiveChild(): Promise<LeaderChildFixture> {
+async function spawnLeaderWithLiveChild(
+  childScript = "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+): Promise<LeaderChildFixture> {
   const script = `
     const { spawn } = require('node:child_process');
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    ${childScript}
     process.stdout.write(String(child.pid) + '\\n');
     setInterval(() => {}, 1000);
   `;
@@ -134,6 +151,27 @@ async function spawnDeadLeaderWithLiveChild(): Promise<{
   return { leaderPid, childPid, leaderStart, leaderStrict };
 }
 
+async function spawnDeadLeaderWithLiveSessionChild(): Promise<{
+  leaderPid: number;
+  childPid: number;
+  leaderStart: string;
+  leaderStrict: string;
+}> {
+  const childScript = "const child = spawn('python3', ['-c', 'import os, time; os.setpgid(0, 0); time.sleep(60)'], { stdio: 'ignore' });";
+  const fixture = await spawnLeaderWithLiveChild(childScript);
+  await waitFor(() => {
+    try {
+      const stat = readLinuxProcStat(fixture.childPid);
+      return stat?.pgid === fixture.childPid && stat.session === fixture.leaderPid;
+    } catch {
+      return false;
+    }
+  });
+  await killAndReapLeader(fixture.leader, fixture.leaderPid);
+  const { leaderPid, childPid, leaderStart, leaderStrict } = fixture;
+  return { leaderPid, childPid, leaderStart, leaderStrict };
+}
+
 describe('service owner group inspection tolerates unreadable /proc entries', () => {
   it.skipIf(process.platform !== 'linux')(
     'keeps an empty group confirmed stopped when one unrelated /proc entry is unreadable',
@@ -167,6 +205,43 @@ describe('service owner group inspection tolerates unreadable /proc entries', ()
       expect(() => process.kill(childPid, 0)).not.toThrow();
     },
     20_000,
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'keeps a live session child unreadable with EIO inconclusive when the original group is empty',
+    async () => {
+      const { leaderPid, childPid, leaderStart, leaderStrict } = await spawnDeadLeaderWithLiveSessionChild();
+      fault.path = `/proc/${childPid}/stat`;
+      fault.code = 'EIO';
+      expect(inspectServiceOwnerGroup(leaderPid, leaderStart, leaderStrict)).toEqual({ status: 'unknown' });
+      expect(isServiceOwnerGroupConfirmedStopped(leaderPid, leaderStart, leaderStrict)).toBe(false);
+      expect(() => process.kill(childPid, 0)).not.toThrow();
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'confirms an empty group when an unrelated process exits during every scan',
+    () => {
+      const start = currentProcessStartIdentity();
+      if (!start) throw new Error('fixture process identity unavailable');
+      // This PID is absent from /proc, so every scan sees an exit while it runs.
+      fault.extraProcEntries = ['2147483647'];
+      expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, start)).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'uses the group probe for a foreign /proc entry whose stat and status cannot be read',
+    () => {
+      const start = currentProcessStartIdentity();
+      if (!start) throw new Error('fixture process identity unavailable');
+      fault.path = '/proc/1/stat';
+      fault.code = 'EACCES';
+      fault.extraPath = '/proc/1/status';
+      fault.extraCode = 'EACCES';
+      expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, start)).toBe(true);
+    },
   );
 
   it.skipIf(process.platform !== 'linux')(
