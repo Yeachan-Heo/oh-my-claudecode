@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # PreToolUse hook for the five-hour limit guard (five-hour-guard.py). While the guard's pause file says "paused", every tool
-# call of every session that loads this hook WAITS here (no signal is sent to the session; it stays alive and keeps its id
+# call of every session on the account that the pause document names (`account`) WAITS here (no signal is sent to the session; it stays alive and keeps its id
 # and its connections). When the guard removes the pause file the hook returns at once and the tool call proceeds. The hook
 # never denies a call and never prints anything, so the model gets no reason to retry and makes no extra API request while
 # it waits.
@@ -8,14 +8,14 @@
 # Fail-open on purpose: unreadable or invalid pause file, no heartbeat from the guard (`valid_until` in the pause file is
 # rewritten by the guard every tick and has passed), a deadline passed by DEADLINE_GRACE_S, or a deadline further ahead than
 # the guard ever writes it (`valid_until` more than MAX_VALID_AHEAD_S, `resume_at` more than MAX_RESUME_AHEAD_S from now) all
-# mean "not paused". A dead guard, or a pause file written with absurd times, can therefore never wedge sessions.
+# mean "not paused". A dead guard, or a pause file written with absurd times, can therefore never wedge sessions. So do a document without `account`, a session whose account is not known (see session_accounts), and a session of another account: the hook holds a call only when it knows the session is on the account of the pause, and it asks again at every poll, so a change of account releases the wait.
 #
 #   five-hour-guard-hook.py --pause-file <file> [--log <file>] [--poll <seconds>]
 # Both paths come from the hook command that five-hour-guard-settings.py writes into settings.json; the hook reads no
 # configuration file (it runs on every tool call). Without --pause-file there is nothing to wait for: exit 0. --poll is the
 # time between two readings of the pause file while a call waits (2 s unless given); it is kept between MIN_POLL_S and MAX_POLL_S,
 # so that a hand-written value can neither spin a processor nor keep a call long after the pause has ended.
-import json, math, os, re, stat, sys, time
+import hashlib, json, math, os, re, stat, sys, time
 from urllib.parse import urlparse
 
 DEADLINE_GRACE_S = 900       # never hold longer than this past the stored resume time
@@ -198,6 +198,58 @@ def foreign_provider():
     return not (host == 'anthropic.com' or host.endswith('.anthropic.com'))
 
 
+ACCOUNT_ENV = 'CLAUDE_CODE_ACCOUNT_UUID'   # the account UUID of the session, when Claude Code is given it
+AUTH_ENV_KEYS = ('CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')   # a session with one of these has no OAuth account in .claude.json to go by
+
+
+def js_json(value):
+    """JSON.stringify of JavaScript for a list of strings and null: no blanks, and non-ASCII text is written as it is."""
+    return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
+
+
+def credential_identity(uuid, base_url):
+    """The identity that OMC writes into the usage cache for an OAuth account (hashCredentialIdentity in src/hud/usage-api.ts): the SHA-256 of
+    the provider, the base URL (null when there is none) and the SHA-256 of the account UUID in lower case. The text is hashed as UTF-8."""
+    inner = hashlib.sha256(js_json(['oauth-account-uuid', uuid.lower()]).encode('utf-8')).hexdigest()
+    return hashlib.sha256(js_json(['anthropic', base_url, inner]).encode('utf-8')).hexdigest()
+
+
+def config_account_uuid():
+    """oauthAccount.accountUuid of the .claude.json in CLAUDE_CONFIG_DIR (the home directory when that is not set): '' when it cannot be
+    read or is not that text. Only this file is read; the credentials file is never opened."""
+    directory = os.environ.get('CLAUDE_CONFIG_DIR', '').strip() or '~'
+    try:
+        with open(os.path.join(os.path.expanduser(directory), '.claude.json'), encoding='utf-8') as f:
+            account = json.load(f).get('oauthAccount')
+        uuid = account.get('accountUuid') if isinstance(account, dict) else None
+        return uuid.strip() if isinstance(uuid, str) else ''
+    except Exception:
+        return ''
+
+
+def session_accounts():
+    """The identities under which the usage cache would name this session's account: one for each base URL the session may run with (null,
+    and ANTHROPIC_BASE_URL as it is set). Empty when the account is not known: a session with its own API key or token, or with neither
+    CLAUDE_CODE_ACCOUNT_UUID nor an OAuth account in .claude.json (no guess is made)."""
+    env = os.environ
+    uuid = env.get(ACCOUNT_ENV, '').strip()
+    if not uuid:
+        if any(env.get(k, '').strip() for k in AUTH_ENV_KEYS):
+            return set()
+        uuid = config_account_uuid()
+    if not uuid:
+        return set()
+    bases = [None] + ([env['ANTHROPIC_BASE_URL']] if 'ANTHROPIC_BASE_URL' in env else [])
+    return {credential_identity(uuid, base) for base in bases}
+
+
+def account_holds(p):
+    """True when the pause document names the account of this session. A document without `account` (the usage cache had no identity when
+    the pause began) names no account and holds nobody; neither does a session whose account is not known. The identity itself is never printed."""
+    account = p.get('account')
+    return isinstance(account, str) and bool(account) and account in session_accounts()
+
+
 def spared(p, sid):
     """True when this pause document does not hold the session: an excluded prefix, or `only` naming other sessions."""
     if any(sid.startswith(x) for x in p.get('exclude', []) if x):
@@ -266,11 +318,13 @@ def session_model(transcript_path):
 
 
 def holds(p, sid, model):
-    """True when this pause document holds the session: any version 2 document (the five-hour pause holds every session),
-    or, in version 3, a five_hour or weekly entry (which hold every session), or a model_weekly entry of a bucket the
-    session's current model belongs to: the bucket id or family contained in the model id. A model that is not
-    determined (no transcript, none readable, `<synthetic>`) is held by nothing: the hook errs open."""
+    """True when this pause document holds the session: it names the session's account (account_holds), and then any version 2 document
+    (the five-hour pause holds every session of that account), or, in version 3, a five_hour or weekly entry (which hold every session), or a
+    model_weekly entry of a bucket the session's current model belongs to: the bucket id or family contained in the model id. A model that is
+    not determined (no transcript, none readable, `<synthetic>`) is held by nothing: the hook errs open."""
     if spared(p, sid):
+        return False
+    if not account_holds(p):
         return False
     if p.get('v') != 3:
         return True

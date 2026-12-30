@@ -2,8 +2,8 @@
 """Five-hour limit guard: a pause file plus a PreToolUse hook, no signals to any session.
 
 Mechanism: at the threshold the guard writes a pause file; the PreToolUse hook (five-hour-guard-hook.py, registered once
-in settings.json by five-hour-guard-settings.py) makes every tool call of every session wait while that file says
-"paused". Sessions stay alive and keep their id and their connections; a session that calls a tool stops spending at that call,
+in settings.json by five-hour-guard-settings.py) makes every tool call of the sessions on the account of the pause wait while that file says
+"paused" (the file names the account; see "Which account a session is on" in the README). Sessions stay alive and keep their id and their connections; a session that calls a tool stops spending at that call,
 after at most one more model response (an answer without a tool call is not held: no PreToolUse event fires for it). At the reset time plus a margin the guard deletes the pause file and every waiting session continues
 exactly where it stopped.
 
@@ -2063,6 +2063,9 @@ def load_state():
                     kept[str(bid)] = {'since': ok[0], 'resume_at': ok[1], 'family': family if isinstance(family, str) and family else str(bid), 'percent': b.get('percent') if type(b.get('percent')) in (int, float) and not isinstance(b.get('percent'), bool) and math.isfinite(b.get('percent')) else None}
             if kept:
                 out['model_weekly'] = kept
+        account = st.get('account')
+        if isinstance(account, str) and account:
+            out['account'] = account   # the account the stored pause stands on, kept across a restart
         if st.get('unlink_pending') is True:
             out['unlink_pending'] = True   # a removal that failed: the next tick (and a restart) tries it again
         pending = st.get('threshold_pending')
@@ -2155,7 +2158,8 @@ def read_usage():
     Returns a dict: age, problem (the five-hour cache problems, as read_cache gave them; None when the cache is fresh and
     ours), five (percent, reset_epoch), weekly (percent, reset_epoch), sonnet and opus (percent, reset_epoch each),
     buckets ([{id, family, percent, reset}] of the weekly model buckets: Sonnet and Opus when the cache shows them, and
-    every scopedWeeklyBuckets entry), credits (whether the cache shows extra usage or enterprise credits), raw (the
+    every scopedWeeklyBuckets entry), credits (whether the cache shows extra usage or enterprise credits), account (the
+    credentialIdentity of the cache, a hash that is never logged; None when the cache has none), raw (the
     document itself, for the usage snapshot) and fresh (whether the weekly modules may act on this reading: the cache
     is ours and its age is neither in the future nor too old, whatever the five-hour percentage says). Never raises."""
     try:
@@ -2167,14 +2171,16 @@ def read_usage():
         five_pct_raw = x.get('fiveHourPercent')
         five_pct = float(five_pct_raw) if type(five_pct_raw) in (int, float) and not isinstance(five_pct_raw, bool) else (float('nan') if five_pct_raw is not None else None)   # "99" and true are not percentages: invalid, not coerced
         five_reset = reset_epoch_of(x.get('fiveHourResetsAt'))
+        account = d.get('credentialIdentity')   # the account this window belongs to (written by OMC at the top of the entry)
+        account = account if isinstance(account, str) and account else None
     except FileNotFoundError:
-        return {'age': 1e9, 'problem': ('cache-missing', f'the usage cache {CACHE} does not exist: {NEEDS}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': None, 'fresh': False}
+        return {'age': 1e9, 'problem': ('cache-missing', f'the usage cache {CACHE} does not exist: {NEEDS}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'account': None, 'raw': None, 'fresh': False}
     except Exception as e:
-        return {'age': 1e9, 'problem': ('cache-unreadable', f'cannot read the usage cache {CACHE}: {e!r}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': None, 'fresh': False}
+        return {'age': 1e9, 'problem': ('cache-unreadable', f'cannot read the usage cache {CACHE}: {e!r}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'account': None, 'raw': None, 'fresh': False}
     problem = None
     source = d.get('source')
     if source is not None and source != 'anthropic':   # OMC writes the provider next to the data: another provider's cache is not this account's window
-        return {'age': age, 'problem': ('cache-source', f'the usage cache {CACHE} has the source {source!r}, not "anthropic" (a cache of another provider?): it is not acted on, check "usage_cache"'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': d, 'fresh': False}
+        return {'age': age, 'problem': ('cache-source', f'the usage cache {CACHE} has the source {source!r}, not "anthropic" (a cache of another provider?): it is not acted on, check "usage_cache"'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'account': None, 'raw': d, 'fresh': False}
     five_problem = None
     if five_pct is None:
         five_problem = ('cache-no-percent', f'the usage cache {CACHE} has no fiveHourPercent (no five-hour window on this account?): {NEEDS}')
@@ -2212,7 +2218,7 @@ def read_usage():
     # OMC writes it, and the five-hour problem of a timestamp in the future is judged by the age itself
     fresh = (five_problem is None or five_problem[0] != 'cache-invalid-percent') and not age < -FUTURE_SKEW_S and age <= A.max_age
     return {'age': age, 'problem': five_problem, 'five': (five_pct, five_reset), 'weekly': (weekly_pct, weekly_reset),
-            'sonnet': (sonnet_pct, sonnet_reset), 'opus': (opus_pct, opus_reset), 'buckets': buckets, 'credits': bool(credits), 'raw': d, 'fresh': fresh}
+            'sonnet': (sonnet_pct, sonnet_reset), 'opus': (opus_pct, opus_reset), 'buckets': buckets, 'credits': bool(credits), 'account': account, 'raw': d, 'fresh': fresh}
 
 
 LAST_WIRING_CHECK = [None]   # time.monotonic() of the last hook_check
@@ -2344,6 +2350,8 @@ def publish(state, pct=None, only=None):
                'valid_until': now + A.heartbeat, 'exclude': EXCLUDE, 'percent': pct, 'pid': os.getpid()}
         if only:
             doc['only'] = only
+    if isinstance(state.get('account'), str) and state['account']:
+        doc['account'] = state['account']   # the account the pause stands on: the hook holds only the sessions of it (the value is never logged)
     seen = check_pause_path()
     write_json(PAUSE_FILE, doc, no_clobber=seen is None, replaces=seen)
 
@@ -3019,6 +3027,12 @@ def tick(state):
     if any_active(state) and (LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every):
         hook_check('pause')
     usage = read_usage()
+    if any_active(state):
+        if foreign_account(state, usage):
+            warn_data('account-other', 'the usage cache shows another account than the one the pause in force stands on: its reading neither extends nor ends the pause')
+            usage = not_acted_on(usage)
+    else:
+        state['account'] = usage['account']   # a pause that begins at this reading stands on its account; the state keeps it with the pause, across a restart
     pct, reset_ts, age = usage['five'][0], usage['five'][1], usage['age']
     problem = usage['problem']
     if problem:
@@ -3071,6 +3085,19 @@ def tick(state):
 def any_active(state):
     """Whether any pause (five-hour, weekly or a model bucket) is in force: the pause file is published while one is."""
     return bool(state.get('paused')) or bool(state.get('weekly')) or bool(state.get('model_weekly'))
+
+
+def foreign_account(state, usage):
+    """True when the reading is of another account than the one the pause in force stands on: both identities are known and they differ.
+    A reading without an identity, or a pause stored without one (it began on a reading that had none), is not judged by this: the
+    pauses act on such readings as they always did, and a pause without an account holds no session (see publish)."""
+    return usage['account'] is not None and state.get('account') is not None and usage['account'] != state['account']
+
+
+def not_acted_on(usage):
+    """The reading with nothing the pauses may act on: the values of another account neither extend nor end a pause in force, and the
+    time-based end of each pause stays (it is the stored resume time, not a reading)."""
+    return {**usage, 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'fresh': False}
 
 
 def safe_tick(state):
@@ -3226,10 +3253,12 @@ def test_pause():
     if os.path.lexists(PAUSE_FILE):
         fail(f'--test-pause refused: {PAUSE_FILE} exists (a pause is in force or a test is running); the test would overwrite it and remove it at the end')
     now = time.time()
-    st = {'since': now, 'resume_at': now + A.test_pause}
+    # the account of the usage cache, however old the reading is: the hook holds only the sessions of a named account
+    st = {'since': now, 'resume_at': now + A.test_pause, 'account': read_usage()['account']}
     A.heartbeat = A.test_pause + 5
     publish(st, only=ONLY)
-    log(f'test pause: pause file written for {A.test_pause:.0f} s (exclude {EXCLUDE}, only {ONLY or "all sessions"})')
+    log(f'test pause: pause file written for {A.test_pause:.0f} s (exclude {EXCLUDE}, only {ONLY or "all sessions"})'
+        + ('' if st['account'] else '; the usage cache names no account, so no session is held'))
     end = now + A.test_pause
     status = 0
     try:

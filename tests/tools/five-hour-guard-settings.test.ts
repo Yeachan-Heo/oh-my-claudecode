@@ -72,6 +72,8 @@ const SHORT_RELEASE_DRIVER = [
 
 /** shlex.quote of Python: what `add` writes around a path. */
 const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
+/** The statusMessage of the entry that `add` writes: Claude Code shows it while the hook holds a call. */
+const STATUS_MESSAGE = 'five-hour-guard: this tool call may wait until the usage limit pause ends';
 
 describe.skipIf(process.platform === 'win32').concurrent('the program runner of the five-hour guard tests', () => {
   it('gives the status and the output of a program that ends', async () => {
@@ -131,7 +133,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     expect(readJson(f.settings).hooks.PreToolUse, 'add appends its own entry and the handlers of the other tools stay')
-      .toEqual([...foreign, { matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] }]);
+      .toEqual([...foreign, { matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] }]);
   };
 
   it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', async () => {
@@ -151,7 +153,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     expect(statSync(f.settings).mode & 0o777, 'file mode kept').toBe(0o600);
     expect(readdirSync(f.dir).some((n) => n.endsWith('.tmp')), 'no temporary file left').toBe(false);
     const expected = base();
-    expected.hooks.PreToolUse.push({ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] } as never);
+    expected.hooks.PreToolUse.push({ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] } as never);
     expect(readJson(f.settings), 'only the hook entry is added, the rest is unchanged').toEqual(expected);
     expect((await tool(f, 'check')).status).toBe(0);
 
@@ -168,6 +170,23 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     expect(backups(f)).toHaveLength(2);
     expect((await tool(f, 'remove')).stdout).toMatch(/nothing to do/);
     expect(backups(f), 'remove with no entry makes no backup').toHaveLength(2);
+  });
+
+  it('the entry that add writes carries a statusMessage; check, add and remove recognise an entry with it and one written before it', async () => {
+    const f = fixture('settings-status-message');
+    const before = { matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] };
+    write(f, { hooks: { PreToolUse: [before] } });
+    expect((await tool(f, 'check')).status, 'an entry without statusMessage is still the entry of the guard').toBe(0);
+    expect((await tool(f, 'add')).status).toBe(0);
+    expect(readJson(f.settings).hooks.PreToolUse, 'add replaces it in place, with the message, and adds no second entry')
+      .toEqual([{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] }]);
+    expect((await tool(f, 'check')).status, 'check recognises the entry with its statusMessage').toBe(0);
+    expect((await tool(f, 'add')).stdout, 'add again is a no-op').toMatch(/already registered, nothing to do/);
+    expect((await tool(f, 'remove')).status, 'remove takes the entry with its statusMessage').toBe(0);
+    expect(readJson(f.settings).hooks ?? {}).toEqual({});
+    write(f, { hooks: { PreToolUse: [before] } });
+    expect((await tool(f, 'remove')).status, 'remove takes the entry without statusMessage too').toBe(0);
+    expect(readJson(f.settings).hooks ?? {}).toEqual({});
   });
 
   it('an entry with another hook path is replaced in place, in one write, between the entries around it', async () => {
