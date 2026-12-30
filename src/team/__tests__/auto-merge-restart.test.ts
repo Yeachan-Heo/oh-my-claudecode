@@ -1624,6 +1624,82 @@ describe('M6: restart recovery', () => {
     },
   );
 
+  it.each([['on its old base', false], ['after a rebase', true]])(
+    'merges a worker that reverted work the leader reset away, %s',
+    async (_name, rebased) => {
+      const worker = fixture.workers[0];
+      const text = (edits: Record<number, string> = {}) => (
+        Array.from({ length: 30 }, (_, index) => edits[index + 1] ?? `line ${index + 1}`).join('\n') + '\n'
+      );
+      const reset = commit(config.repoRoot, 'shared.txt', text());
+      git(worker.worktreePath, 'reset', '--hard', reset);
+      const handle = await start();
+      await handle.registerWorker(worker.name, reset);
+      const undone = commit(worker.worktreePath, 'shared.txt', text({ 14: 'WORKER' }));
+      await handle.pollOnce();
+      expect(ancestryStatus(undone)).toBe(0);
+      git(config.repoRoot, 'reset', '--hard', reset);
+      await handle.pollOnce();
+      if (rebased) {
+        commit(config.repoRoot, 'shared.txt', text({ 1: 'LEADER' }));
+        git(worker.worktreePath, 'rebase', config.leaderBranch);
+      } else {
+        commit(config.repoRoot, 'leader.txt', 'leader work\n');
+      }
+      const held = await fixture.commitFile(worker.name, 'held.txt', 'held work\n');
+      await handle.pollOnce();
+      expect(ancestryStatus(held)).toBe(1);
+
+      git(worker.worktreePath, 'revert', '--no-edit', 'HEAD~1');
+      const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+      await handle.pollOnce();
+      expect(ancestryStatus(newer)).toBe(0);
+      expect(git(config.repoRoot, 'show', `${config.leaderBranch}:shared.txt`)).not.toContain('WORKER');
+      expect(await drain(handle)).toEqual({ unmerged: [] });
+    },
+  );
+
+  it.each([
+    ['an existing file', 'other.txt', true],
+    ['a new file', 'new.txt', true],
+    ['an existing file after the leader reset it away', 'other.txt', false],
+  ])('keeps holding a worker that moved undone work to %s', async (_name, target, copied) => {
+    const worker = fixture.workers[0];
+    const code = 'export function withdrawn() {\n  return 1;\n}\n';
+    commit(config.repoRoot, 'other.txt', 'other\n');
+    const reset = commit(config.repoRoot, 'shared.txt', 'first\n');
+    git(worker.worktreePath, 'reset', '--hard', reset);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const undone = commit(worker.worktreePath, 'shared.txt', `first\n${code}`);
+    await handle.pollOnce();
+    expect(ancestryStatus(undone)).toBe(0);
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await handle.pollOnce();
+    commit(config.repoRoot, 'leader.txt', 'leader work\n');
+    if (copied) {
+      git(config.repoRoot, 'cherry-pick', undone);
+      git(config.repoRoot, 'revert', '--no-edit', 'HEAD');
+    }
+    const leaderTip = fixture.getBranchSha(config.leaderBranch);
+    writeFileSync(join(worker.worktreePath, 'shared.txt'), 'first\n');
+    writeFileSync(join(worker.worktreePath, target), target === 'other.txt' ? `other\n${code}` : code);
+    git(worker.worktreePath, 'add', '-A');
+    git(worker.worktreePath, 'commit', '-qm', 'move the code');
+    const moved = fixture.getBranchSha(worker.branch);
+    await handle.pollOnce();
+    expect(ancestryStatus(moved)).toBe(1);
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderTip);
+
+    writeFileSync(join(worker.worktreePath, target), 'other\n');
+    git(worker.worktreePath, 'add', '-A');
+    git(worker.worktreePath, 'commit', '-qm', 'remove the moved code');
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(newer)).toBe(0);
+    expect(() => git(config.repoRoot, 'grep', 'withdrawn', config.leaderBranch)).toThrow();
+  });
+
   it('keeps holding a worker that reverted only a part of the undone work', async () => {
     const { worker, handle } = await revertedCopy();
     const partly = git(worker.worktreePath, 'show', 'HEAD:shared.txt').replace('WORKER', 'WORKER 2') + '\n';
