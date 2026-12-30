@@ -11,6 +11,9 @@
 // the ref name still names the worker tip while its target is the merge commit.
 // After the leader contains the merge it is settled to point at the worker tip.
 // A pending ref whose merge never reached the leader is removed on settlement.
+//
+// <team>/withdrawn/<sha> records a commit that the leader had withdrawn and that a merge brought back into its history
+// without its change, because the merged worker had reverted it.
 
 import { execFileSync } from 'node:child_process';
 
@@ -116,6 +119,31 @@ function listTipRefs(cwd: string, teamName: string): TipRef[] {
     refs.push({ ref, tip, target });
   }
   return refs;
+}
+
+function withdrawnRefPrefix(cwd: string, teamName: string): string {
+  return `${mergedTipRefPrefix(cwd, teamName)}withdrawn/`;
+}
+
+/** Withdrawn commits that a merge brought back into the leader's history without their change. Throws when Git cannot list them. */
+export function loadWithdrawnCommits(cwd: string, teamName: string): string[] {
+  const prefix = withdrawnRefPrefix(cwd, teamName);
+  const shas = gitOutput(cwd, 'for-each-ref', '--format=%(refname)', prefix).split('\n')
+    .map((ref) => ref.trim().slice(prefix.length)).filter((sha) => MERGED_TIP_SHA.test(sha));
+  const missing = missingObjects(cwd, shas);
+  return shas.filter((sha) => !missing.has(sha));
+}
+
+/** Records withdrawn commits before the merge that contains them can land. Throws when Git refuses, so the merge must not land. */
+export function pinWithdrawnCommits(cwd: string, teamName: string, shas: string[]): void {
+  const prefix = withdrawnRefPrefix(cwd, teamName);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd,
+    input: shas.map((sha) => `update ${prefix}${sha} ${sha}\n`).join(''),
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
 }
 
 function missingObjects(cwd: string, shas: string[]): Set<string> {

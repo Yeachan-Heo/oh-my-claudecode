@@ -80,7 +80,9 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
-import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
+import {
+  loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinMergedTip,
+} from './merge-tip-refs.js';
 import { addsLinesOf, remerge } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -743,6 +745,8 @@ export async function startMergeOrchestrator(
 
   // Merged tips are recorded only as private refs; settle and load them before taking service ownership.
   const mergedTips = new Set<string>(loadMergedTips(config.repoRoot, config.teamName, leaderBranchName));
+  // Their tip is in the leader again, so mergedTips no longer shows that the leader withdrew them.
+  const withdrawnCommits = new Set<string>(loadWithdrawnCommits(config.repoRoot, config.teamName));
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
@@ -1079,6 +1083,42 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * Withdrawn commits that this merge brings back into the leader's history while the result lacks their change: the
+   * worker reverted them. Another worker that still starts from them would then look like it only adds new lines.
+   */
+  function withdrawnCommitsMergedWithoutChange(workerSha: string, leaderSha: string, mergeCommit: string): string[] {
+    const commits = new Set<string>();
+    for (const mergedSha of mergedTips) {
+      if (isAncestor(mergedSha, leaderSha)) continue;
+      const workerPatches = patchSetNotIn(workerSha, leaderSha);
+      for (const patchId of patchSetNotIn(mergedSha, leaderSha).ids) {
+        for (const sha of commitsWithPatch(workerPatches, patchId)) commits.add(sha);
+      }
+    }
+    return Array.from(commits).filter((sha) => remerge(config.repoRoot, `${sha}^`, sha, mergeCommit) !== 'same');
+  }
+
+  /**
+   * True when merging the worker would add lines of a withdrawn commit that is in the leader's history without its change.
+   * Only a worker that starts from the change, or that is held already, can carry it. Any other worker writes such a line anew.
+   */
+  function movesWithdrawnLines(entry: WorkerEntry, { workerSha, leaderSha }: WorkerTips): boolean {
+    let bases: string[] | undefined;
+    for (const sha of withdrawnCommits) {
+      if (!isAncestor(sha, leaderSha) || remerge(config.repoRoot, `${sha}^`, sha, leaderSha) === 'same') continue;
+      bases ??= mergeBases(workerSha, leaderSha);
+      const carried = bases.some((base) => (
+        (entry.withdrawnBaseSha !== undefined
+          || (isAncestor(sha, base) && remerge(config.repoRoot, `${sha}^`, sha, base) === 'same'))
+        && addsLinesOf(config.repoRoot, [sha], base, workerSha)
+      ));
+      // The leader can have restored the lines in an edited form, or in the file where the worker has them.
+      if (carried && addsLinesOf(config.repoRoot, [sha], leaderSha, workerSha)) return true;
+    }
+    return false;
+  }
+
+  /**
    * Settle a tip that reached the leader. The private ref written before the merge landed is
    * the durable record; the in-memory set stays an ancestry antichain: an existing tip is
    * dropped when the new tip contains it, and a missing object drops only its record.
@@ -1194,7 +1234,7 @@ export async function startMergeOrchestrator(
       const sharedBases = bases.filter((base) => !isAncestor(base, leaderSha));
       outsideLeader.push({ sha: mergedSha, sharedBases });
     }
-    if (outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) {
+    if ((outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) || movesWithdrawnLines(entry, tips)) {
       return 'withdrawn';
     }
     if (isInheritedTip(entry, workerSha)) {
@@ -1485,6 +1525,13 @@ export async function startMergeOrchestrator(
         }
 
         if (!result.mergeCommit) return 'worker-base-unknown';
+        // Recorded before the leader can move. If the merge does not land, the commits stay out of the leader and do not count.
+        const withdrawn = withdrawnCommitsMergedWithoutChange(workerSha, tips.leaderSha, result.mergeCommit)
+          .filter((sha) => !withdrawnCommits.has(sha));
+        if (withdrawn.length > 0) {
+          pinWithdrawnCommits(config.repoRoot, config.teamName, withdrawn);
+          for (const sha of withdrawn) withdrawnCommits.add(sha);
+        }
         // Make the record durable before the leader can move. If Git refuses it,
         // report a Git failure like any other and retry on the next poll.
         const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, result.mergeCommit, leaderBranchName);
