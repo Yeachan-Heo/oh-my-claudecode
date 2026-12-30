@@ -141,7 +141,7 @@ export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
 }
 
 // States whose work has ended. Only strings count, so a field of another type never throws.
-const ENDED_PHASES = new Set(['complete', 'completed', 'done', 'all-done', 'all_done', 'failed', 'cancelled', 'canceled', 'aborted']);
+const ENDED_PHASES = new Set(['complete', 'completed', 'done', 'all-done', 'all_done', 'failed', 'cancelled', 'canceled', 'aborted', 'terminated', 'cancel']);
 
 /**
  * Whether a mode state has ended: its first non-empty phase or status is a final one, or it names none and has a completion time.

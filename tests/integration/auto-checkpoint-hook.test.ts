@@ -318,6 +318,8 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
       ['a run that names neither a session nor a time', 'team-state.json', { active: true }],
       ['a run of this session that completed', 'sessions/s1/ralph-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), completed_at: hoursAgo(0) }],
       ['a run of this session in the complete phase', 'sessions/s1/autopilot-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), current_phase: 'complete' }],
+      ['a team run in the terminated phase', 'sessions/s1/team-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), current_phase: 'terminated' }],
+      ['a team run whose phase is cancel', 'sessions/s1/team-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), phase: 'cancel' }],
       ['a run without a session that completed', 'ralph-state.json', { active: true, started_at: hoursAgo(1), completed_at: hoursAgo(0) }],
     ])('is not saved for %s', async (_name, file, state) => {
       const dir = dirtyRepo();
