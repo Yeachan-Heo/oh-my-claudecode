@@ -41,6 +41,7 @@ type Agent = {
 type BootOptions = {
   idleMs?: number;
   adopt?: FakeFirefox | null;
+  adoptError?: Error;
   launchDelayMs?: number;
   holdQuit?: boolean;
   launchError?: Error;
@@ -256,7 +257,10 @@ function bootHub(options: BootOptions = {}): Promise<Hub> {
     idleMs: options.idleMs ?? 60000,
     userTabPollMs: 50,
     sessionLimitMs: options.sessionLimitMs,
-    adopt: async () => options.adopt ?? null,
+    adopt: async () => {
+      if (options.adoptError) throw options.adoptError;
+      return options.adopt ?? null;
+    },
     launch: async ({ headless, firefoxPath }) => {
       hub.launchArgs.push({ headless, firefoxPath });
       if (options.launchError) throw options.launchError;
@@ -713,6 +717,35 @@ describe('takeover and failures', () => {
     const { reply, socket } = await request(hub.port, registerLine(hub, { headless: true }));
     socket.destroy();
     expect(reply.ok).toBe(true);
+  });
+
+  // macOS holds the profile lock where Node cannot read it, so the hub never sees that a Firefox runs.
+  it('takes over a Firefox that runs without the hub on macOS instead of starting another one', async () => {
+    const platform = process.platform;
+    const options: BootOptions = {};
+    const hub = await bootHub(options);
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    try {
+      options.adopt = new FakeFirefox(false);
+      await newSession(await registerAgent(hub));
+      expect(hub.launches.length).toBe(0);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform });
+    }
+  });
+
+  it('starts Firefox on macOS when the takeover fails', async () => {
+    const platform = process.platform;
+    const options: BootOptions = {};
+    const hub = await bootHub(options);
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    try {
+      options.adoptError = new Error('omc-browser: another user listens on the port');
+      await newSession(await registerAgent(hub));
+      expect(hub.launches.length).toBe(1);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform });
+    }
   });
 
   it('ends a takeover that Firefox does not answer within the limit, and serves agents', async () => {

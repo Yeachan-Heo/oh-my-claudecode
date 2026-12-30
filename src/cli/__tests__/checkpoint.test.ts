@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -369,9 +369,15 @@ describe('omc checkpoint rollback', () => {
     mkdirSync(join(dir, 'sub'));
     writeFileSync(join(dir, 'sub', 'a.txt'), '0123456789');
     writeFileSync(join(dir, 'root.txt'), '0123456789');
+    writeFileSync(join(dir, 'sub', 'run.sh'), '#!/bin/sh\necho run\n');
+    chmodSync(join(dir, 'sub', 'run.sh'), 0o755);
+    writeFileSync(join(dir, 'sub', 'link'), '0123456789');
     recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
     const [entry] = listCheckpoints(dir);
-    git(dir, ['add', '-N', 'sub/a.txt', 'root.txt']);
+    // The point left the file out for its size, so the rollback keeps the link that took its place.
+    rmSync(join(dir, 'sub', 'link'));
+    symlinkSync('a.txt', join(dir, 'sub', 'link'));
+    git(dir, ['add', '-N', 'sub/a.txt', 'root.txt', 'sub/run.sh', 'sub/link']);
     // The smudge filter runs while `git restore` writes base.txt, after the plan has read the disk: it takes the directory's permissions away and fails.
     writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
     git(dir, ['config', 'filter.failing.clean', 'cat']);
@@ -389,7 +395,9 @@ describe('omc checkpoint rollback', () => {
     expect(process.exitCode).toBe(1);
     expect(output(error)).toContain('git restore failed');
     expect(git(dir, ['ls-files', '--stage', '--', 'sub/a.txt'])).toMatch(/^100644 e69de29/);
-    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A']).split('\n').sort()).toEqual(['root.txt', 'sub/a.txt']);
+    expect(git(dir, ['ls-files', '--stage', '--', 'sub/run.sh'])).toMatch(/^100755 e69de29/);
+    expect(git(dir, ['ls-files', '--stage', '--', 'sub/link'])).toMatch(/^120000 e69de29/);
+    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A']).split('\n').sort()).toEqual(['root.txt', 'sub/a.txt', 'sub/link', 'sub/run.sh']);
     expect(readFileSync(join(dir, 'sub', 'a.txt'), 'utf8')).toBe('0123456789');
   });
 });

@@ -34,10 +34,29 @@ export interface HookOutput {
 
 const SAFE_PATTERNS = [
   /^git status$/,
-  /^gh (issue|pr) (view|list|status)(?=$| )/,
   /^ls( |$)/,
   // REMOVED: cat, head, tail - they allow reading arbitrary files
 ];
+
+// gh read commands are only safe while they stay on the current repository and cannot evaluate an
+// environment reference. The arguments are checked separately in isSafeGhCommand().
+const GH_SAFE_COMMAND_PATTERN = /^gh (issue|pr) (view|list|status)(?=$| )/;
+const GH_SAFE_ACTIONS = new Set(['view', 'list', 'status']);
+// The flags of these commands, by whether they take a value. Any other flag needs approval, including --repo and
+// --hostname, which choose another repository or host.
+const GH_VALUE_FLAGS = new Set([
+  '--app', '--assignee', '--author', '--base', '--head', '--jq', '--json', '--label', '--limit', '--mention',
+  '--milestone', '--search', '--state', '--template', '--type',
+  '-a', '-A', '-B', '-H', '-q', '-l', '-L', '-m', '-S', '-s', '-t',
+]);
+const GH_BOOLEAN_FLAGS = new Set([
+  '--comments', '--conflict-status', '--draft', '--help', '--web', '-c', '-d', '-h', '-w',
+]);
+const GH_OUTPUT_EXPRESSION_FLAGS = new Set(['--jq', '-q', '--template', '-t']);
+// jq's env/$ENV and Go template env helpers can read process environment values such as tokens.
+const GH_ENV_REFERENCE = /\benv\b/i;
+// A host/owner/repo path without a scheme, such as github.com/owner/repo/issues/1.
+const GH_HOST_PATH = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(?::\d+)?\//;
 
 // Shell metacharacters that enable command chaining and injection
 // See GitHub Issue #146 for full list of dangerous characters
@@ -549,6 +568,86 @@ export function isSafeAutoApprovedCommand(command: string, cwd: string): boolean
 }
 
 /**
+ * Splits gh arguments as gh does: `--flag value`, `--flag=value`, and bundled short flags, where the first flag that
+ * takes a value gets the rest of the token (`-cqenv`, `-cq=env`) or the next one (`-cq env`). Null for an unknown flag
+ * or a missing value.
+ */
+function parseGhArguments(args: string[]): { positionals: string[]; values: Array<{ flag: string; value: string }> } | null {
+  const positionals: string[] = [];
+  const values: Array<{ flag: string; value: string }> = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg.startsWith('-') || arg === '-') {
+      positionals.push(arg);
+      continue;
+    }
+
+    let flag: string | undefined;
+    let attached: string | undefined;
+    if (arg.startsWith('--')) {
+      const equals = arg.indexOf('=');
+      const name = equals === -1 ? arg : arg.slice(0, equals);
+      if (GH_BOOLEAN_FLAGS.has(name)) continue;
+      flag = name;
+      attached = equals === -1 ? undefined : arg.slice(equals + 1);
+    } else {
+      for (let j = 1; j < arg.length; j += 1) {
+        const name = `-${arg[j]}`;
+        if (GH_BOOLEAN_FLAGS.has(name)) {
+          // `-w=false` gives the rest of the token to the boolean flag.
+          if (arg[j + 1] === '=') break;
+          continue;
+        }
+        flag = name;
+        const rest = arg.slice(j + 1);
+        attached = rest === '' ? undefined : rest.replace(/^=/, '');
+        break;
+      }
+      if (flag === undefined) continue;
+    }
+
+    if (!GH_VALUE_FLAGS.has(flag)) return null;
+    if (attached === undefined) {
+      i += 1;
+      if (i >= args.length) return null;
+      attached = args[i];
+    }
+    values.push({ flag, value: attached });
+  }
+  return { positionals, values };
+}
+
+function isSafeGhCommand(command: string): boolean {
+  if (!GH_SAFE_COMMAND_PATTERN.test(command)) {
+    return false;
+  }
+
+  const tokens = tokenizeShellCommand(command);
+  if (!tokens || tokens.length < 3) {
+    return false;
+  }
+
+  if (tokens[0] !== 'gh' || (tokens[1] !== 'issue' && tokens[1] !== 'pr') || !GH_SAFE_ACTIONS.has(tokens[2])) {
+    return false;
+  }
+
+  const parsed = parseGhArguments(tokens.slice(3));
+  if (!parsed) {
+    return false;
+  }
+
+  // Full URLs and scheme-less host paths can send the request to a host named in the command. Only positional
+  // arguments name what to view; a search such as `is:open` is the value of a flag.
+  if (parsed.positionals.some((arg) => (
+    arg.includes('://') || arg.startsWith('//') || GH_HOST_PATH.test(arg) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(arg)
+  ))) {
+    return false;
+  }
+
+  return !parsed.values.some(({ flag, value }) => GH_OUTPUT_EXPRESSION_FLAGS.has(flag) && GH_ENV_REFERENCE.test(value));
+}
+
+/**
  * Check if a command matches safe patterns
  */
 export function isSafeCommand(command: string): boolean {
@@ -560,7 +659,7 @@ export function isSafeCommand(command: string): boolean {
     return false;
   }
 
-  return SAFE_PATTERNS.some(pattern => pattern.test(trimmed));
+  return isSafeGhCommand(trimmed) || SAFE_PATTERNS.some(pattern => pattern.test(trimmed));
 }
 
 /**
