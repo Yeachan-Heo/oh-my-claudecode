@@ -153,6 +153,16 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${japanese}\\f31505 \\'83R}`)).toBe('コ');
   });
 
+  it('reads the fonts of a table that has no group around each font', () => {
+    const fonts = '{\\fonttbl\\f0\\fnil\\fcharset0 Arial;\\f1\\fnil Plain;\\f2\\fnil\\fcharset128 Mincho;}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${fonts}\\f0 caf\\'e9s}`)).toBe('caf\ufffds');
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}\\f1 caf\\'e9s \\f2\\'83R}`)).toBe('cafés コ');
+  });
+
+  it.each(['fd', 'fe'])('joins a Shift-JIS character after the byte %s, which starts none', (byte) => {
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932\\'${byte}\\'83R}`)).toBe('\ufffdコ');
+  });
+
   it('keeps Western text as it is', () => {
     expect(rtfText("{\\rtf1\\ansi\\ansicpg1252 caf\\'e9s \\'83R}")).toBe('cafés ƒR');
   });

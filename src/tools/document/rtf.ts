@@ -250,10 +250,10 @@ const CHARSET_CODEPAGES: ReadonlyMap<number, number> = new Map([
 ]);
 
 /**
- * One entry of a font table: a font number, then its charset number in the same entry. The theme fonts of Word have a
- * word such as \flominor before the number.
+ * One entry of a font table: a font number, then its charset number in the same entry. An entry may be in its own group
+ * or directly in the table, where a semicolon ends it. A word may come before the number, such as \flominor in Word.
  */
-const FONT_ENTRY = /\{(?:\\f(?:lo|hi|db|bi)(?:major|minor))?\\f(\d+)[^{}]*?\\fcharset(\d+)/g;
+const FONT_ENTRY = /\\f(\d+)[^{};]*?\\fcharset(\d+)/g;
 
 /** The charset number that names no charset: the font uses the code page of the file. */
 const DEFAULT_CHARSET = 1;
