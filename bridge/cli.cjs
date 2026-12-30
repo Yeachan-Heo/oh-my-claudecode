@@ -21722,7 +21722,7 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
       }
       lastError = error2;
       if (attempt3 < maxAttempts - 1) {
-        await new Promise((resolve228) => setTimeout(resolve228, delayMs));
+        await new Promise((resolve229) => setTimeout(resolve229, delayMs));
       }
     }
   }
@@ -38937,7 +38937,7 @@ function withFileLockSync(lockPath2, fn, opts) {
   }
 }
 function sleep(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 async function acquireFileLock2(lockPath2, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
@@ -39402,11 +39402,11 @@ function sendEvent(event) {
   pumpSends();
 }
 function waitForFirstSettle(ms2) {
-  return new Promise((resolve228) => {
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    const timer = setTimeout(resolve229, ms2);
     Promise.race(inFlight).then(() => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     });
   });
 }
@@ -42830,7 +42830,7 @@ function validateCredentials(creds) {
   return !isCredentialExpired(creds);
 }
 function refreshAccessToken(refreshToken) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const clientId = process.env.CLAUDE_CODE_OAUTH_CLIENT_ID || DEFAULT_OAUTH_CLIENT_ID;
     const body = new URLSearchParams({
       grant_type: "refresh_token",
@@ -42858,7 +42858,7 @@ function refreshAccessToken(refreshToken) {
             try {
               const parsed = JSON.parse(data);
               if (parsed.access_token) {
-                resolve228({
+                resolve229({
                   accessToken: parsed.access_token,
                   refreshToken: parsed.refresh_token || refreshToken,
                   expiresAt: parsed.expires_in ? Date.now() + parsed.expires_in * 1e3 : parsed.expires_at
@@ -42871,14 +42871,14 @@ function refreshAccessToken(refreshToken) {
           if (isHudDebugOn()) {
             console.error(`[usage-api] Token refresh failed: HTTP ${res.statusCode}`);
           }
-          resolve228(null);
+          resolve229(null);
         });
       }
     );
-    req.on("error", () => resolve228(null));
+    req.on("error", () => resolve229(null));
     req.on("timeout", () => {
       req.destroy();
-      resolve228(null);
+      resolve229(null);
     });
     req.end(body);
   });
@@ -42891,7 +42891,7 @@ function buildUserAgent(clientVersion) {
 }
 function fetchUsageFromApi(accessToken2, clientVersion) {
   const userAgent = buildUserAgent(clientVersion);
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const req = import_https.default.request(
       {
         hostname: "api.anthropic.com",
@@ -42913,41 +42913,41 @@ function fetchUsageFromApi(accessToken2, clientVersion) {
         res.on("end", () => {
           if (res.statusCode === 200) {
             try {
-              resolve228({ data: JSON.parse(data) });
+              resolve229({ data: JSON.parse(data) });
             } catch {
-              resolve228({ data: null });
+              resolve229({ data: null });
             }
           } else if (res.statusCode === 429) {
             if (isHudDebugOn()) {
               console.error(`[usage-api] Anthropic API returned 429 (rate limited)`);
             }
-            resolve228({ data: null, rateLimited: true });
+            resolve229({ data: null, rateLimited: true });
           } else {
-            resolve228({ data: null });
+            resolve229({ data: null });
           }
         });
       }
     );
-    req.on("error", () => resolve228({ data: null }));
+    req.on("error", () => resolve229({ data: null }));
     req.on("timeout", () => {
       req.destroy();
-      resolve228({ data: null });
+      resolve229({ data: null });
     });
     req.end();
   });
 }
 function fetchUsageFromZai() {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const baseUrl3 = process.env.ANTHROPIC_BASE_URL;
     const authToken = process.env.ANTHROPIC_AUTH_TOKEN;
     if (!baseUrl3 || !authToken) {
-      resolve228({ data: null });
+      resolve229({ data: null });
       return;
     }
     const validation = validateAnthropicBaseUrl(baseUrl3);
     if (!validation.allowed) {
       console.error(`[SSRF Guard] Blocking usage API call: ${validation.reason}`);
-      resolve228({ data: null });
+      resolve229({ data: null });
       return;
     }
     try {
@@ -42975,29 +42975,29 @@ function fetchUsageFromZai() {
           res.on("end", () => {
             if (res.statusCode === 200) {
               try {
-                resolve228({ data: JSON.parse(data) });
+                resolve229({ data: JSON.parse(data) });
               } catch {
-                resolve228({ data: null });
+                resolve229({ data: null });
               }
             } else if (res.statusCode === 429) {
               if (isHudDebugOn()) {
                 console.error(`[usage-api] z.ai API returned 429 (rate limited)`);
               }
-              resolve228({ data: null, rateLimited: true });
+              resolve229({ data: null, rateLimited: true });
             } else {
-              resolve228({ data: null });
+              resolve229({ data: null });
             }
           });
         }
       );
-      req.on("error", () => resolve228({ data: null }));
+      req.on("error", () => resolve229({ data: null }));
       req.on("timeout", () => {
         req.destroy();
-        resolve228({ data: null });
+        resolve229({ data: null });
       });
       req.end();
     } catch {
-      resolve228({ data: null });
+      resolve229({ data: null });
     }
   });
 }
@@ -43263,16 +43263,16 @@ function parseZaiResponse(response) {
   return result;
 }
 function fetchUsageFromMinimax(apiKey) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const baseUrl3 = process.env.ANTHROPIC_BASE_URL;
     if (!baseUrl3) {
-      resolve228({ data: null });
+      resolve229({ data: null });
       return;
     }
     const validation = validateAnthropicBaseUrl(baseUrl3);
     if (!validation.allowed) {
       console.error(`[SSRF Guard] Blocking usage API call: ${validation.reason}`);
-      resolve228({ data: null });
+      resolve229({ data: null });
       return;
     }
     try {
@@ -43299,29 +43299,29 @@ function fetchUsageFromMinimax(apiKey) {
           res.on("end", () => {
             if (res.statusCode === 200) {
               try {
-                resolve228({ data: JSON.parse(data) });
+                resolve229({ data: JSON.parse(data) });
               } catch {
-                resolve228({ data: null });
+                resolve229({ data: null });
               }
             } else if (res.statusCode === 429) {
               if (isHudDebugOn()) {
                 console.error(`[usage-api] MiniMax API returned 429 (rate limited)`);
               }
-              resolve228({ data: null, rateLimited: true });
+              resolve229({ data: null, rateLimited: true });
             } else {
-              resolve228({ data: null });
+              resolve229({ data: null });
             }
           });
         }
       );
-      req.on("error", () => resolve228({ data: null }));
+      req.on("error", () => resolve229({ data: null }));
       req.on("timeout", () => {
         req.destroy();
-        resolve228({ data: null });
+        resolve229({ data: null });
       });
       req.end();
     } catch {
-      resolve228({ data: null });
+      resolve229({ data: null });
     }
   });
 }
@@ -43361,16 +43361,16 @@ function parseMinimaxResponse(response) {
   };
 }
 function fetchUsageFromKimi(apiKey) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const baseUrl3 = process.env.ANTHROPIC_BASE_URL;
     if (!baseUrl3) {
-      resolve228({ data: null });
+      resolve229({ data: null });
       return;
     }
     const validation = validateAnthropicBaseUrl(baseUrl3);
     if (!validation.allowed) {
       console.error(`[SSRF Guard] Blocking usage API call: ${validation.reason}`);
-      resolve228({ data: null });
+      resolve229({ data: null });
       return;
     }
     try {
@@ -43381,7 +43381,7 @@ function fetchUsageFromKimi(apiKey) {
             `[usage-api] Refusing to send Kimi credentials to non-canonical host '${hostname9}'`
           );
         }
-        resolve228({ data: null });
+        resolve229({ data: null });
         return;
       }
       const req = import_https.default.request(
@@ -43397,37 +43397,37 @@ function fetchUsageFromKimi(apiKey) {
         },
         (res) => {
           let data = "";
-          res.on("error", () => resolve228({ data: null }));
-          res.on("aborted", () => resolve228({ data: null }));
+          res.on("error", () => resolve229({ data: null }));
+          res.on("aborted", () => resolve229({ data: null }));
           res.on("data", (chunk3) => {
             data += chunk3;
           });
           res.on("end", () => {
             if (res.statusCode === 200) {
               try {
-                resolve228({ data: JSON.parse(data) });
+                resolve229({ data: JSON.parse(data) });
               } catch {
-                resolve228({ data: null });
+                resolve229({ data: null });
               }
             } else if (res.statusCode === 429) {
               if (isHudDebugOn()) {
                 console.error(`[usage-api] Kimi API returned 429 (rate limited)`);
               }
-              resolve228({ data: null, rateLimited: true });
+              resolve229({ data: null, rateLimited: true });
             } else {
-              resolve228({ data: null });
+              resolve229({ data: null });
             }
           });
         }
       );
-      req.on("error", () => resolve228({ data: null }));
+      req.on("error", () => resolve229({ data: null }));
       req.on("timeout", () => {
         req.destroy();
-        resolve228({ data: null });
+        resolve229({ data: null });
       });
       req.end();
     } catch {
-      resolve228({ data: null });
+      resolve229({ data: null });
     }
   });
 }
@@ -51429,7 +51429,7 @@ function canonicalAuthorityDigest(input) {
   return (0, import_node_crypto8.createHash)("sha256").update(canonicalAuthorityJson(input), "utf8").digest("hex");
 }
 function sleep2(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 function isExactText(value) {
   return typeof value === "string" && value.length > 0 && value === value.trim();
@@ -52655,7 +52655,7 @@ async function withProcessIdentityFileLock(lockPath2, fn, timeoutMs2 = 1e4, prob
           continue;
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve228) => setTimeout(resolve228, 25));
+        await new Promise((resolve229) => setTimeout(resolve229, 25));
         continue;
       }
       try {
@@ -52679,7 +52679,7 @@ async function withProcessIdentityFileLock(lockPath2, fn, timeoutMs2 = 1e4, prob
           }
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve228) => setTimeout(resolve228, 25));
+        await new Promise((resolve229) => setTimeout(resolve229, 25));
       }
     }
     return await fn();
@@ -55557,7 +55557,7 @@ async function bootstrapPersistentOwner(input, priorEpoch) {
       return true;
     }
     if (owner && (owner.epoch > expectedEpoch || owner.epoch === expectedEpoch && owner.pid !== childPid)) return false;
-    await new Promise((resolve228) => setTimeout(resolve228, 25));
+    await new Promise((resolve229) => setTimeout(resolve229, 25));
   }
   return false;
 }
@@ -55720,7 +55720,7 @@ function createRecoveryOwnerClient(dispatch2, timing = {}) {
           teamName: normalized.teamName,
           workerName: normalized.workerName
         })) return outcome2.result;
-        await new Promise((resolve228) => setTimeout(resolve228, timing.pollIntervalMs ?? 250));
+        await new Promise((resolve229) => setTimeout(resolve229, timing.pollIntervalMs ?? 250));
       }
       return timeoutResult(normalized, canonical4.recovery_id);
     }
@@ -55866,8 +55866,8 @@ function providerExitErrorFromPane(agentType, attemptId, captured) {
 async function readProviderExitError(agentType, attemptId, capture, timeoutMs2 = PANE_READ_TIMEOUT_MS) {
   if (!isBuiltinAgentType(agentType) || !PROVIDER_EXIT_ERRORS[agentType]) return void 0;
   let timer;
-  const timedOut = new Promise((resolve228) => {
-    timer = setTimeout(() => resolve228(""), timeoutMs2);
+  const timedOut = new Promise((resolve229) => {
+    timer = setTimeout(() => resolve229(""), timeoutMs2);
     timer.unref?.();
   });
   try {
@@ -58851,7 +58851,7 @@ async function terminatePaneProcessTree(tree, dependencies = {}) {
   try {
     const readIdentity3 = dependencies.processIdentity ?? currentStrictProcessStartIdentity;
     const killProcess = dependencies.killProcess ?? ((pid, signal) => process.kill(pid, signal));
-    const sleep17 = dependencies.sleep ?? ((ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2)));
+    const sleep17 = dependencies.sleep ?? ((ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2)));
     const ownPid = process.pid;
     const sameIncarnation = (pid) => {
       const recorded = tree.startIdentities.get(pid);
@@ -61357,7 +61357,7 @@ function storeRead(delivery, channel, cursor, read) {
   }
 }
 function runBuzz(settings7, args, env2, stdin, timeoutMs2 = CLI_TIMEOUT_MS) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const childEnv5 = { BUZZ_RELAY_URL: settings7.relayUrl, BUZZ_PRIVATE_KEY: settings7.privateKey };
     if (env2.PATH !== void 0) childEnv5.PATH = env2.PATH;
     if (env2.HOME !== void 0) childEnv5.HOME = env2.HOME;
@@ -61373,11 +61373,11 @@ function runBuzz(settings7, args, env2, stdin, timeoutMs2 = CLI_TIMEOUT_MS) {
     child.stderr?.on("data", (chunk3) => stderr += chunk3.toString("utf-8"));
     child.on("error", (error2) => {
       clearTimeout(timer);
-      resolve228({ code: null, stdout, stderr: String(error2) });
+      resolve229({ code: null, stdout, stderr: String(error2) });
     });
     child.on("close", (code2) => {
       clearTimeout(timer);
-      resolve228({ code: code2, stdout, stderr });
+      resolve229({ code: code2, stdout, stderr });
     });
     if (stdin !== void 0) {
       child.stdin?.on("error", () => {
@@ -61432,15 +61432,15 @@ async function sendBuzz(payload, env2 = process.env, log3 = (message11) => proce
   return { platform: "buzz", success: true, messageId: id };
 }
 function delay(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
     const onAbort = () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     };
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
-      resolve228();
+      resolve229();
     }, ms2);
     signal.addEventListener("abort", onAbort, { once: true });
   });
@@ -61653,7 +61653,7 @@ function openWebSocket(options) {
   const key = (0, import_node_crypto16.randomBytes)(16).toString("base64");
   const expectedAccept = (0, import_node_crypto16.createHash)("sha1").update(key + GUID).digest("base64");
   const socket = options.connect ? options.connect(url2.hostname, port, secure) : secure ? (0, import_node_tls.connect)({ host: url2.hostname, port, servername: url2.hostname }) : (0, import_node_net2.connect)({ host: url2.hostname, port });
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     let upgraded = false;
     let buffer = Buffer.alloc(0);
     let fragments = [];
@@ -61746,7 +61746,7 @@ ${head}\r
         }
         upgraded = true;
         options.onOpen?.(client);
-        resolve228(client);
+        resolve229(client);
       }
       readFrames();
     };
@@ -61923,7 +61923,7 @@ async function runClickClackInbound(options) {
   url2.protocol = url2.protocol === "https:" ? "wss:" : "ws:";
   url2.searchParams.set("workspace_id", settings7.workspace);
   while (!signal.aborted) {
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       openWebSocket({
         url: url2.toString(),
         headers: { Authorization: `Bearer ${settings7.token}` },
@@ -61939,21 +61939,21 @@ async function runClickClackInbound(options) {
           }
           if (message11 && senderAllowed2(message11.senderId)) void onMessage(message11);
         },
-        onClose: resolve228
+        onClose: resolve229
       }).then(
         () => void 0,
         (error2) => {
           log3(`WARN: ClickClack socket failed: ${String(error2)}`);
-          resolve228();
+          resolve229();
         }
       );
     });
     if (signal.aborted) return;
-    await new Promise((resolve228) => {
-      const timer = setTimeout(resolve228, RETRY_MS);
+    await new Promise((resolve229) => {
+      const timer = setTimeout(resolve229, RETRY_MS);
       signal.addEventListener("abort", () => {
         clearTimeout(timer);
-        resolve228();
+        resolve229();
       }, { once: true });
     });
   }
@@ -62019,12 +62019,12 @@ function dingtalkSettings(env2 = process.env) {
   return { clientId, clientSecret };
 }
 function delay2(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     }, { once: true });
   });
 }
@@ -62127,7 +62127,7 @@ function handleFrame(socket, raw, onMessage, setReplyTarget, log3) {
   sendFrame(socket, messageId2, { response: {} });
 }
 function runSocket(url2, signal, webSocketImpl, onMessage, setReplyTarget, log3, onOpen) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const socket = new webSocketImpl(url2);
     const onAbort = () => socket.close();
     signal.addEventListener("abort", onAbort, { once: true });
@@ -62138,7 +62138,7 @@ function runSocket(url2, signal, webSocketImpl, onMessage, setReplyTarget, log3,
     socket.addEventListener("error", () => log3("WARN: DingTalk stream socket error"));
     socket.addEventListener("close", () => {
       signal.removeEventListener("abort", onAbort);
-      resolve228();
+      resolve229();
     });
     if (signal.aborted) socket.close();
   });
@@ -62461,12 +62461,12 @@ async function acknowledge(settings7, fetchImpl, ackIds) {
   if (!response.ok) throw new Error(`acknowledge failed: HTTP ${response.status}`);
 }
 function delay3(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     }, { once: true });
   });
 }
@@ -62652,7 +62652,7 @@ function openSocket(settings7) {
   return settings7.tls ? (0, import_node_tls2.connect)({ host: settings7.server, port: settings7.port, servername: settings7.server }) : (0, import_node_net3.connect)({ host: settings7.server, port: settings7.port });
 }
 function runIrcSession(settings7, nick, onLine2, signal, idle) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const socket = openSocket(settings7);
     let buffered = "";
     let settled = false;
@@ -62676,7 +62676,7 @@ function runIrcSession(settings7, nick, onLine2, signal, idle) {
       clearTimeout(idleTimer);
       signal.removeEventListener("abort", onAbort);
       if (error2) reject(error2);
-      else resolve228();
+      else resolve229();
     };
     if (signal.aborted) socket.destroy();
     else signal.addEventListener("abort", onAbort, { once: true });
@@ -62739,14 +62739,14 @@ function runIrcSession(settings7, nick, onLine2, signal, idle) {
   });
 }
 function delay4(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener(
       "abort",
       () => {
         clearTimeout(timer);
-        resolve228();
+        resolve229();
       },
       { once: true }
     );
@@ -62956,14 +62956,14 @@ function safeEqual(left, right) {
   return a.length === b.length && (0, import_node_crypto19.timingSafeEqual)(a, b);
 }
 function readBody(request) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let size = 0;
     request.on("data", (chunk3) => {
       size += chunk3.length;
       if (size <= MAX_BODY_BYTES) chunks.push(chunk3);
     });
-    request.on("end", () => resolve228(size > MAX_BODY_BYTES ? void 0 : Buffer.concat(chunks).toString("utf-8")));
+    request.on("end", () => resolve229(size > MAX_BODY_BYTES ? void 0 : Buffer.concat(chunks).toString("utf-8")));
     request.on("error", reject);
   });
 }
@@ -63020,28 +63020,28 @@ async function startWebhookChannel(options) {
       response.destroy();
     });
   });
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(options.port, options.host, () => {
       server.off("error", reject);
-      resolve228();
+      resolve229();
     });
   });
   const { port } = server.address();
   options.log(`webhook ${options.route.path} listening on ${options.host}:${port}`);
   return {
     port,
-    close: () => new Promise((resolve228) => {
-      server.close(() => resolve228());
+    close: () => new Promise((resolve229) => {
+      server.close(() => resolve229());
       server.closeAllConnections();
     })
   };
 }
 async function serveWebhookUntil(options, signal) {
   const channel = await startWebhookChannel(options);
-  await new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    signal.addEventListener("abort", () => resolve228(), { once: true });
+  await new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    signal.addEventListener("abort", () => resolve229(), { once: true });
   });
   await channel.close();
 }
@@ -63474,7 +63474,7 @@ function receiveWebhook(ctx, channelSecret, body, signature2) {
   return { status: 200, done: done2 };
 }
 function readBody2(request, limit) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let size = 0;
     let tooLarge4 = false;
@@ -63486,7 +63486,7 @@ function readBody2(request, limit) {
       }
       chunks.push(chunk3);
     });
-    request.on("end", () => resolve228(tooLarge4 ? void 0 : Buffer.concat(chunks)));
+    request.on("end", () => resolve229(tooLarge4 ? void 0 : Buffer.concat(chunks)));
     request.on("error", reject);
   });
 }
@@ -63510,9 +63510,9 @@ async function runLineInbound(options) {
       response.destroy();
     });
   });
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
-    server.listen(options.port ?? LINE_WEBHOOK_PORT, options.host ?? "127.0.0.1", () => resolve228());
+    server.listen(options.port ?? LINE_WEBHOOK_PORT, options.host ?? "127.0.0.1", () => resolve229());
   });
   const address = server.address();
   log3(`LINE webhook listening on ${address.address}:${address.port}${WEBHOOK_PATH}`);
@@ -63525,13 +63525,13 @@ async function runLineInbound(options) {
       ticking = false;
     });
   }, options.tickMs ?? TICK_MS);
-  await new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    signal.addEventListener("abort", () => resolve228(), { once: true });
+  await new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    signal.addEventListener("abort", () => resolve229(), { once: true });
   });
   clearInterval(timer);
   server.closeAllConnections();
-  await new Promise((resolve228) => server.close(() => resolve228()));
+  await new Promise((resolve229) => server.close(() => resolve229()));
 }
 async function serveWebhook(request, response, ctx, channelSecret) {
   if (request.method !== "POST" || new URL(request.url ?? "/", "http://localhost").pathname !== WEBHOOK_PATH) {
@@ -63974,12 +63974,12 @@ function fileSyncStore(path30 = matrixSyncStorePath()) {
   };
 }
 function delay5(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     }, { once: true });
   });
 }
@@ -64284,12 +64284,12 @@ function mattermostReconnectDelayMs(attempt3) {
   return Math.min(RECONNECT_BASE_MS * 2 ** attempt3, RECONNECT_MAX_MS);
 }
 function delay6(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     }, { once: true });
   });
 }
@@ -64376,9 +64376,9 @@ async function runSession(options, socketImpl) {
     log3(`WARN: Mattermost users/me failed: ${errorMessage2(error2)}`);
     return { stop: false, connected: false };
   }
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     if (signal.aborted) {
-      resolve228({ stop: true, connected: false });
+      resolve229({ stop: true, connected: false });
       return;
     }
     const ws = new socketImpl(websocketUrl(settings7.serverUrl));
@@ -64401,7 +64401,7 @@ async function runSession(options, socketImpl) {
       clearTimeout(idle);
       clearInterval(ping);
       signal.removeEventListener("abort", onAbort);
-      resolve228(outcome2);
+      resolve229(outcome2);
     };
     const onAbort = () => {
       ws.close();
@@ -64689,7 +64689,7 @@ async function runNostrInbound(options) {
   };
   const serve2 = async (relay) => {
     while (!signal.aborted) {
-      await new Promise((resolve228) => {
+      await new Promise((resolve229) => {
         openWebSocket({
           url: relay,
           connect: options.connect,
@@ -64705,21 +64705,21 @@ async function runNostrInbound(options) {
             if (seen.size > SEEN_LIMIT2) seen.delete(seen.values().next().value);
             void onMessage(inbound.message);
           },
-          onClose: resolve228
+          onClose: resolve229
         }).then(
           () => void 0,
           (error2) => {
             log3(`WARN: Nostr relay ${relay} failed: ${String(error2)}`);
-            resolve228();
+            resolve229();
           }
         );
       });
       if (signal.aborted) return;
-      await new Promise((resolve228) => {
-        const timer = setTimeout(resolve228, RETRY_MS2);
+      await new Promise((resolve229) => {
+        const timer = setTimeout(resolve229, RETRY_MS2);
         signal.addEventListener("abort", () => {
           clearTimeout(timer);
-          resolve228();
+          resolve229();
         }, { once: true });
       });
     }
@@ -64747,8 +64747,8 @@ async function sendNostr(payload, env2 = process.env, connect3) {
   const publish = async (relay) => {
     const connection = new AbortController();
     try {
-      return await new Promise((resolve228) => {
-        const timer = setTimeout(() => resolve228(false), PUBLISH_TIMEOUT_MS);
+      return await new Promise((resolve229) => {
+        const timer = setTimeout(() => resolve229(false), PUBLISH_TIMEOUT_MS);
         openWebSocket({
           url: relay,
           connect: connect3,
@@ -64762,12 +64762,12 @@ async function sendNostr(payload, env2 = process.env, connect3) {
             }
             if (parts[0] === "OK" && parts[1] === event.id) {
               clearTimeout(timer);
-              resolve228(parts[2] === true);
+              resolve229(parts[2] === true);
             }
           },
           onClose: () => {
             clearTimeout(timer);
-            resolve228(false);
+            resolve229(false);
           }
         }).then(
           (opened) => {
@@ -64775,7 +64775,7 @@ async function sendNostr(payload, env2 = process.env, connect3) {
           },
           () => {
             clearTimeout(timer);
-            resolve228(false);
+            resolve229(false);
           }
         );
       });
@@ -65008,7 +65008,7 @@ async function runQqBotInbound(options) {
   const fetchImpl = options.fetchImpl ?? fetch;
   const token = new QqBotToken(settings7, fetchImpl);
   while (!signal.aborted) {
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       void (async () => {
         const accessToken2 = await token.get();
         const gateway = await fetchImpl(`${settings7.apiBase}/gateway/bot`, {
@@ -65024,7 +65024,7 @@ async function runQqBotInbound(options) {
         const end = () => {
           if (heartbeat) clearInterval(heartbeat);
           client?.close();
-          resolve228();
+          resolve229();
         };
         await openWebSocket({
           url: url2,
@@ -65069,15 +65069,15 @@ async function runQqBotInbound(options) {
         });
       })().catch((error2) => {
         log3(`WARN: QQ Bot session failed: ${String(error2)}`);
-        resolve228();
+        resolve229();
       });
     });
     if (signal.aborted) return;
-    await new Promise((resolve228) => {
-      const timer = setTimeout(resolve228, RETRY_MS3);
+    await new Promise((resolve229) => {
+      const timer = setTimeout(resolve229, RETRY_MS3);
       signal.addEventListener("abort", () => {
         clearTimeout(timer);
-        resolve228();
+        resolve229();
       }, { once: true });
     });
   }
@@ -65284,21 +65284,21 @@ async function publishNtfy(settings7, title, text18, fetchImpl) {
   return { platform: "ntfy", success: true };
 }
 function delay7(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
     const onAbort = () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     };
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
-      resolve228();
+      resolve229();
     }, ms2);
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 function readWithIdle(reader, idleMs) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`no event for ${idleMs} ms`));
       reader.cancel().catch(() => {
@@ -65307,7 +65307,7 @@ function readWithIdle(reader, idleMs) {
     reader.read().then(
       (result) => {
         clearTimeout(timer);
-        resolve228(result);
+        resolve229(result);
       },
       (error2) => {
         clearTimeout(timer);
@@ -65458,7 +65458,7 @@ function reply(res, status2, body) {
   res.end(JSON.stringify(body));
 }
 function readBody3(req) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let size = 0;
     let tooLarge4 = false;
@@ -65467,7 +65467,7 @@ function readBody3(req) {
       if (size > MAX_BODY_BYTES3) tooLarge4 = true;
       else chunks.push(chunk3);
     });
-    req.on("end", () => resolve228(tooLarge4 ? void 0 : Buffer.concat(chunks)));
+    req.on("end", () => resolve229(tooLarge4 ? void 0 : Buffer.concat(chunks)));
     req.on("error", reject);
   });
 }
@@ -65524,12 +65524,12 @@ function startRaftWakeEndpoint(onWake) {
       if (!res.headersSent) reply(res, 500, { ok: false, error: "internal_error" });
     });
   });
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       server.off("error", reject);
       const { port } = server.address();
-      resolve228({
+      resolve229({
         url: `http://127.0.0.1:${port}${RAFT_WAKE_PATH}`,
         token,
         close: () => new Promise((done2) => {
@@ -65568,9 +65568,9 @@ async function runRaftInbound(options) {
   bridge.on("exit", (code2, exitSignal) => {
     if (!signal.aborted) log3(`WARN: raft bridge exited (code ${code2 ?? exitSignal})`);
   });
-  await new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    signal.addEventListener("abort", () => resolve228(), { once: true });
+  await new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    signal.addEventListener("abort", () => resolve229(), { once: true });
   });
   bridge.kill("SIGTERM");
   await endpoint.close();
@@ -68128,14 +68128,14 @@ function queueOrFail(options, sessionId, id, url2, body, error2) {
   return { platform: RELAY_PLATFORM_ID, success: false, error: error2 };
 }
 function delay8(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener(
       "abort",
       () => {
         clearTimeout(timer);
-        resolve228();
+        resolve229();
       },
       { once: true }
     );
@@ -68410,12 +68410,12 @@ function parseJson(data) {
   }
 }
 function delay9(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     }, { once: true });
   });
 }
@@ -68992,19 +68992,19 @@ async function startSmsWebhook(options) {
   }
   const context = { ownNumber: settings7.phoneNumber, verifySignature: verifySignature3, onMessage, log: log3 };
   const server = (0, import_node_http4.createServer)((request, response) => handleRequest(request, response, context));
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(settings7.webhookPort, settings7.webhookHost, () => {
       server.off("error", reject);
-      resolve228();
+      resolve229();
     });
   });
   const { port } = server.address();
   log3(`SMS webhook listening on ${settings7.webhookHost}:${port}, from: ${redactPhone(settings7.phoneNumber)}`);
   return {
     port,
-    close: () => new Promise((resolve228) => {
-      server.close(() => resolve228());
+    close: () => new Promise((resolve229) => {
+      server.close(() => resolve229());
       server.closeAllConnections();
     })
   };
@@ -69041,9 +69041,9 @@ var init_sms = __esm({
       async startInbound(onMessage, signal, log3) {
         const hook = await startSmsWebhook({ settings: smsSettings(), onMessage, log: log3 });
         try {
-          await new Promise((resolve228) => {
-            if (signal.aborted) return resolve228();
-            signal.addEventListener("abort", () => resolve228(), { once: true });
+          await new Promise((resolve229) => {
+            if (signal.aborted) return resolve229();
+            signal.addEventListener("abort", () => resolve229(), { once: true });
           });
         } finally {
           await hook.close();
@@ -69104,7 +69104,7 @@ async function runTwitchInbound(options) {
   const { settings: settings7, onMessage, signal, log: log3, senderAllowed: senderAllowed2 } = options;
   const connect3 = options.connect ?? defaultConnect;
   while (!signal.aborted) {
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       const session = openSession(settings7, connect3, (line) => {
         if (line.startsWith("PING")) {
           session.write(`PONG${line.slice(4)}`);
@@ -69124,15 +69124,15 @@ async function runTwitchInbound(options) {
         void onMessage(message11);
       });
       session.socket.on("error", (error2) => log3(`WARN: Twitch connection failed: ${String(error2)}`));
-      session.socket.on("close", () => resolve228());
+      session.socket.on("close", () => resolve229());
       signal.addEventListener("abort", () => session.socket.destroy(), { once: true });
     });
     if (signal.aborted) return;
-    await new Promise((resolve228) => {
-      const timer = setTimeout(resolve228, RETRY_MS4);
+    await new Promise((resolve229) => {
+      const timer = setTimeout(resolve229, RETRY_MS4);
       signal.addEventListener("abort", () => {
         clearTimeout(timer);
-        resolve228();
+        resolve229();
       }, { once: true });
     });
   }
@@ -69151,7 +69151,7 @@ function sendTwitch(payload, env2 = process.env, connect3 = defaultConnect) {
   }
   const nick = settings7.nick;
   const channel = settings7.channel;
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let finished = false;
     let sent = false;
     const session = openSession(settings7, connect3, (line) => {
@@ -69167,7 +69167,7 @@ function sendTwitch(payload, env2 = process.env, connect3 = defaultConnect) {
       clearTimeout(timer);
       if (result.success) session.socket.end();
       else session.socket.destroy();
-      resolve228(result);
+      resolve229(result);
     };
     const timer = setTimeout(
       () => finish3({ platform: "twitch", success: false, error: "Twitch send timed out" }),
@@ -69765,7 +69765,7 @@ function synthesizeToFile(text18, wavPath, options = {}) {
   const [cmd, ...args] = template.map(
     (token) => fill(token, { text_path: textPath, audio_path: wavPath, voice: options.voice ?? "" })
   );
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const cleanup = () => (0, import_fs42.rmSync)(workDir2, { recursive: true, force: true });
     let child;
     try {
@@ -69797,7 +69797,7 @@ function synthesizeToFile(text18, wavPath, options = {}) {
       cleanup();
       if (code2 !== 0) return reject(new Error(`voice engine ${cmd} ended with exit code ${code2}`));
       if (!(0, import_fs42.existsSync)(wavPath)) return reject(new Error(`voice engine ${cmd} did not write ${wavPath}`));
-      resolve228();
+      resolve229();
     });
   });
 }
@@ -69962,7 +69962,7 @@ async function runLocal(bin, recognizer, audioPath, env2, timeoutMs2) {
   }
 }
 function runCommand2(cmd, args, env2, timeoutMs2, outputDir) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_child_process16.spawn)(cmd, args, {
       env: env2,
       cwd: outputDir,
@@ -69982,7 +69982,7 @@ function runCommand2(cmd, args, env2, timeoutMs2, outputDir) {
       settled = true;
       clearTimeout(timer);
       if (error2) reject(error2);
-      else resolve228(value ?? "");
+      else resolve229(value ?? "");
     };
     const timer = setTimeout(() => {
       stop2();
@@ -70657,10 +70657,10 @@ var init_presence = __esm({
       '"@',
       "[OmcIdleTime]::IdleMilliseconds()"
     ].join("\n");
-    runPresenceCommand = (file9, args, { timeoutMs: timeoutMs2, env: env2 }) => new Promise((resolve228, reject) => {
+    runPresenceCommand = (file9, args, { timeoutMs: timeoutMs2, env: env2 }) => new Promise((resolve229, reject) => {
       (0, import_node_child_process14.execFile)(file9, args, { encoding: "utf-8", timeout: timeoutMs2, env: env2, windowsHide: true }, (error2, stdout) => {
         if (error2) reject(error2);
-        else resolve228(stdout);
+        else resolve229(stdout);
       });
     });
     COMMAND_TIMEOUT_MS = 5e3;
@@ -71941,7 +71941,7 @@ async function sendDiscordBotText(config5, payload) {
 }
 function postTelegram(botToken, message11, timeoutMs2 = SEND_TIMEOUT_MS12) {
   const body = JSON.stringify(message11);
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const req = (0, import_https2.request)(
       telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs2),
       (res) => {
@@ -71958,7 +71958,7 @@ function postTelegram(botToken, message11, timeoutMs2 = SEND_TIMEOUT_MS12) {
               }
             } catch {
             }
-            resolve228({ result: { platform: "telegram", success: true, messageId: messageId2 } });
+            resolve229({ result: { platform: "telegram", success: true, messageId: messageId2 } });
           } else {
             let description;
             try {
@@ -71966,7 +71966,7 @@ function postTelegram(botToken, message11, timeoutMs2 = SEND_TIMEOUT_MS12) {
               if (typeof parsed?.description === "string") description = parsed.description;
             } catch {
             }
-            resolve228({
+            resolve229({
               result: { platform: "telegram", success: false, error: `HTTP ${res.statusCode}` },
               status: res.statusCode,
               description
@@ -71976,11 +71976,11 @@ function postTelegram(botToken, message11, timeoutMs2 = SEND_TIMEOUT_MS12) {
       }
     );
     req.on("error", (e) => {
-      resolve228({ result: { platform: "telegram", success: false, error: e.message } });
+      resolve229({ result: { platform: "telegram", success: false, error: e.message } });
     });
     req.on("timeout", () => {
       req.destroy();
-      resolve228({
+      resolve229({
         result: { platform: "telegram", success: false, error: "Request timeout" }
       });
     });
@@ -71990,8 +71990,8 @@ function postTelegram(botToken, message11, timeoutMs2 = SEND_TIMEOUT_MS12) {
 }
 function withinBudget(pending, ms2) {
   let timer;
-  const expired = new Promise((resolve228) => {
-    timer = setTimeout(() => resolve228(void 0), ms2);
+  const expired = new Promise((resolve229) => {
+    timer = setTimeout(() => resolve229(void 0), ms2);
   });
   return Promise.race([pending, expired]).finally(() => clearTimeout(timer));
 }
@@ -72137,7 +72137,7 @@ Content-Type: application/octet-stream\r
   const tail = Buffer.from(`\r
 --${boundary}--\r
 `, "utf-8");
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let settled = false;
     let fileSent = false;
     const req = (0, import_https2.request)(
@@ -72183,7 +72183,7 @@ Content-Type: application/octet-stream\r
       settled = true;
       fileStream.destroy();
       if (!fileSent) req.destroy();
-      resolve228(result);
+      resolve229(result);
     }
     req.on("error", (e) => {
       finish3(fail45(e.message));
@@ -72592,8 +72592,8 @@ async function dispatchNotifications(config5, event, payload, platformMessages, 
   try {
     await Promise.race([
       Promise.allSettled(tracked),
-      new Promise((resolve228) => {
-        timer = setTimeout(() => resolve228(), DISPATCH_TIMEOUT_MS);
+      new Promise((resolve229) => {
+        timer = setTimeout(() => resolve229(), DISPATCH_TIMEOUT_MS);
       })
     ]);
   } finally {
@@ -73043,14 +73043,14 @@ function usesModelRewrite(env2) {
   return env2.OMC_VOICE_REWRITE === "model";
 }
 function rewriteWithModel(text18, env2, timeoutMs2) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let settled = false;
     let output = "";
     let dir;
     try {
       dir = (0, import_fs48.mkdtempSync)((0, import_path54.join)((0, import_os16.tmpdir)(), "omc-speech-"));
     } catch {
-      resolve228(null);
+      resolve229(null);
       return;
     }
     const cleanupDir = () => {
@@ -73083,7 +73083,7 @@ function rewriteWithModel(text18, env2, timeoutMs2) {
       ]);
     } catch {
       cleanupDir();
-      resolve228(null);
+      resolve229(null);
       return;
     }
     let child;
@@ -73091,7 +73091,7 @@ function rewriteWithModel(text18, env2, timeoutMs2) {
       child = spawnClaude(launch2, dir, env2);
     } catch {
       cleanupDir();
-      resolve228(null);
+      resolve229(null);
       return;
     }
     let stopped = false;
@@ -73116,7 +73116,7 @@ function rewriteWithModel(text18, env2, timeoutMs2) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve228(value);
+      resolve229(value);
       cleanupDir();
     }
     child.stdout.setEncoding("utf8");
@@ -73193,7 +73193,7 @@ function voiceReplyWindowOpen(origin, sessionId, now = Date.now()) {
   return Number.isFinite(at) && now >= at && now - at <= VOICE_REPLY_WINDOW_MS;
 }
 function runFfmpeg(args, env2 = process.env) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_child_process18.spawn)("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], {
       env: engineEnv(env2),
       stdio: ["ignore", "ignore", "pipe"],
@@ -73210,7 +73210,7 @@ function runFfmpeg(args, env2 = process.env) {
       settled = true;
       clearTimeout(timer);
       if (error2) reject(error2);
-      else resolve228();
+      else resolve229();
     };
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
@@ -73227,14 +73227,14 @@ function runFfmpeg(args, env2 = process.env) {
   });
 }
 function telegramGet(path30, maxBytes, timeoutMs2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     let settled = false;
     const finish3 = (error2, body) => {
       if (settled) return;
       settled = true;
       clearTimeout(total);
       if (error2) reject(error2);
-      else resolve228(body ?? Buffer.alloc(0));
+      else resolve229(body ?? Buffer.alloc(0));
     };
     const req = (0, import_https3.request)(
       { hostname: "api.telegram.org", path: path30, method: "GET", family: 4, timeout: timeoutMs2 },
@@ -73789,29 +73789,29 @@ function splitUtf8(text18, maxBytes) {
   return parts;
 }
 function readBody4(request) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const chunks = [];
     let size = 0;
     request.on("data", (chunk3) => {
       size += chunk3.length;
       if (size > MAX_BODY_BYTES4) {
         request.destroy();
-        resolve228(void 0);
+        resolve229(void 0);
         return;
       }
       chunks.push(chunk3);
     });
-    request.on("end", () => resolve228(Buffer.concat(chunks).toString("utf8")));
-    request.on("error", () => resolve228(void 0));
+    request.on("end", () => resolve229(Buffer.concat(chunks).toString("utf8")));
+    request.on("error", () => resolve229(void 0));
   });
 }
 function listen(server, host, port, signal) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
       server.off("error", reject);
-      signal.addEventListener("abort", () => server.close(() => resolve228()), { once: true });
-      if (signal.aborted) server.close(() => resolve228());
+      signal.addEventListener("abort", () => server.close(() => resolve229()), { once: true });
+      if (signal.aborted) server.close(() => resolve229());
     });
   });
 }
@@ -74002,12 +74002,12 @@ function postApi(settings7, endpoint, body, fetchImpl, signal) {
   });
 }
 function delay11(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     }, { once: true });
   });
 }
@@ -74263,7 +74263,7 @@ function closeSocket(socket) {
 }
 async function renderQrText(data) {
   const { default: qr } = await import(QR_PACKAGE);
-  return new Promise((resolve228) => qr.generate(data, { small: true }, resolve228));
+  return new Promise((resolve229) => qr.generate(data, { small: true }, resolve229));
 }
 function credentialWriter(saveCreds, onError) {
   let pending = Promise.resolve();
@@ -74275,11 +74275,11 @@ function credentialWriter(saveCreds, onError) {
   };
 }
 function pause(ms2, signal) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const done2 = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", done2);
-      resolve228();
+      resolve229();
     };
     const timer = setTimeout(done2, ms2);
     signal.addEventListener("abort", done2, { once: true });
@@ -74308,14 +74308,14 @@ async function connectOnce(baileys, settings7, onMessage, signal, log3, renderQr
     waiting = void 0;
     removePairingQr(qrFile);
   };
-  const end = await new Promise((resolve228) => {
+  const end = await new Promise((resolve229) => {
     let openedAt;
     const finish3 = (statusCode) => {
       signal.removeEventListener("abort", onAbort);
       dropQr();
       closeSocket(socket);
       const openedFor = openedAt === void 0 ? 0 : Date.now() - openedAt;
-      resolve228({ stable: openedFor >= STABLE_CONNECTION_MS, statusCode });
+      resolve229({ stable: openedFor >= STABLE_CONNECTION_MS, statusCode });
     };
     const onAbort = () => finish3();
     socket.ev.on("creds.update", credentials.save);
@@ -74376,13 +74376,13 @@ async function runWhatsAppInbound(options) {
   }
 }
 function whenOpen(socket, timeoutMs2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const timer = setTimeout(() => reject(new Error("WhatsApp connection did not open in time")), timeoutMs2);
     socket.ev.on("connection.update", (update3) => {
       const status2 = update3;
       if (status2.connection === "open") {
         clearTimeout(timer);
-        resolve228();
+        resolve229();
       } else if (status2.connection === "close") {
         clearTimeout(timer);
         reject(new Error("WhatsApp connection closed before it opened"));
@@ -74790,9 +74790,9 @@ function qrCodeFile(settings7) {
   return (0, import_node_path38.join)(settings7.authDir, "pairing-qr.png");
 }
 function stoppedBy(signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) resolve228(void 0);
-    else signal.addEventListener("abort", () => resolve228(void 0), { once: true });
+  return new Promise((resolve229) => {
+    if (signal.aborted) resolve229(void 0);
+    else signal.addEventListener("abort", () => resolve229(void 0), { once: true });
   });
 }
 async function pair(settings7, zca, log3, signal) {
@@ -74860,7 +74860,7 @@ async function runZaloPersonalInbound(options) {
   });
   api.listener.start({ retryOnClose: true });
   signal.addEventListener("abort", () => api.listener.stop(), { once: true });
-  await new Promise((resolve228) => signal.addEventListener("abort", () => resolve228(), { once: true }));
+  await new Promise((resolve229) => signal.addEventListener("abort", () => resolve229(), { once: true }));
 }
 async function sendZaloPersonal(payload, env2 = process.env, loadModule = loadZca) {
   const settings7 = zaloPersonalSettings(env2);
@@ -75079,13 +75079,13 @@ function parseFrame2(frame2) {
   return record4 ? { eventId, body: record4 } : void 0;
 }
 function sleep4(ms2, signal) {
-  return new Promise((resolve228) => {
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener(
       "abort",
       () => {
         clearTimeout(timer);
-        resolve228();
+        resolve229();
       },
       { once: true }
     );
@@ -76020,9 +76020,9 @@ function failureOf(error2) {
   return String(error2.code ?? error2.signal ?? "error");
 }
 function callClaude(command, args, env2, cwd, prompt) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process19.execFile)(command, args, { cwd, env: env2, timeout: CLAUDE_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error2, stdout) => {
-      resolve228(error2 ? { stdout: "", failure: failureOf(error2) } : { stdout });
+      resolve229(error2 ? { stdout: "", failure: failureOf(error2) } : { stdout });
     });
     child.stdin?.on("error", () => {
     });
@@ -81638,11 +81638,11 @@ function telegramCall(request) {
   if (request.method !== "POST") return Promise.reject(new ChannelApiError("telegram calls are POST"));
   const url2 = new URL(request.url);
   const body = request.body ?? "";
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const req = (0, import_https4.request)(telegramApiRequestOptions(`${url2.pathname}${url2.search}`, Buffer.byteLength(body)), (res) => {
       const chunks = [];
       res.on("data", (chunk3) => chunks.push(chunk3));
-      res.on("end", () => resolve228({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf-8") }));
+      res.on("end", () => resolve229({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf-8") }));
     });
     req.on("error", reject);
     req.on("timeout", () => {
@@ -85610,7 +85610,7 @@ function createRemoteApprovalGate(options) {
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS2;
   const timeoutPolicy = options.timeoutPolicy ?? DEFAULT_TIMEOUT_POLICY;
   const now = options.now ?? (() => Date.now());
-  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2)));
+  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2)));
   return {
     async prompt(request) {
       const runDir = resolveRunDirHandle(options.runsRoot, options.runId);
@@ -86265,8 +86265,8 @@ function startLarkEventConsumer(options) {
     if (line.trim() !== "") options.onStderr?.(line);
   });
   child.on("error", (error2) => options.onError?.(error2));
-  const closed = new Promise((resolve228) => {
-    child.on("close", (code2) => resolve228(code2));
+  const closed = new Promise((resolve229) => {
+    child.on("close", (code2) => resolve229(code2));
   });
   return { child, closed, stop: () => void child.kill("SIGTERM") };
 }
@@ -86680,7 +86680,7 @@ var require_model_catalog = __commonJS({
   "scripts/provider/lib/model-catalog.cjs"(exports2, module2) {
     "use strict";
     var { createHash: createHash196 } = require("node:crypto");
-    var { mkdirSync: mkdirSync294, readFileSync: readFileSync472, renameSync: renameSync84, rmSync: rmSync114, statSync: statSync185, writeFileSync: writeFileSync183 } = require("node:fs");
+    var { mkdirSync: mkdirSync295, readFileSync: readFileSync472, renameSync: renameSync84, rmSync: rmSync114, statSync: statSync185, writeFileSync: writeFileSync183 } = require("node:fs");
     var { spawn: spawn76 } = require("node:child_process");
     var { dirname: dirname311, join: join596 } = require("node:path");
     var MODELS_DEV_URL = "https://models.dev/api.json";
@@ -86863,7 +86863,7 @@ var require_model_catalog = __commonJS({
       return Buffer.concat(chunks).toString("utf8");
     }
     function writeFileAtomic4(file9, text18) {
-      mkdirSync294(dirname311(file9), { recursive: true, mode: 448 });
+      mkdirSync295(dirname311(file9), { recursive: true, mode: 448 });
       const tmp = `${file9}.${process.pid}.tmp`;
       writeFileSync183(tmp, text18, { mode: 384 });
       renameSync84(tmp, file9);
@@ -86875,7 +86875,7 @@ var require_model_catalog = __commonJS({
     function recordAttempt(stateDir2, now) {
       try {
         const file9 = attemptFile(stateDir2);
-        mkdirSync294(dirname311(file9), { recursive: true, mode: 448 });
+        mkdirSync295(dirname311(file9), { recursive: true, mode: 448 });
         writeFileSync183(file9, `${JSON.stringify({ attemptedAt: new Date(now).toISOString() })}
 `, { mode: 384 });
       } catch {
@@ -87455,7 +87455,7 @@ var require_profile = __commonJS({
     "use strict";
     var { existsSync: existsSync447, readFileSync: readFileSync472 } = require("node:fs");
     var { homedir: homedir80 } = require("node:os");
-    var { isAbsolute: isAbsolute109, join: join596, resolve: resolve228 } = require("node:path");
+    var { isAbsolute: isAbsolute109, join: join596, resolve: resolve229 } = require("node:path");
     var { PROVIDER_CATALOG_ID, catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, providerCatalogEntry, readPins, writePins } = require_model_catalog();
     var { normalizeMoa } = require_moa();
     var ProfileError2 = class extends Error {
@@ -88025,7 +88025,7 @@ var require_profile = __commonJS({
     }
     function profilesFilePath2(env2 = process.env) {
       const explicit = nonEmpty6(env2.OMC_PROVIDER_PROFILES_FILE);
-      if (explicit) return resolve228(expandHome4(explicit));
+      if (explicit) return resolve229(expandHome4(explicit));
       const configHome = nonEmpty6(env2.XDG_CONFIG_HOME) ?? join596(nonEmpty6(env2.HOME) ?? homedir80(), ".config");
       return join596(configHome, "claude-omc", "providers.jsonc");
     }
@@ -88258,11 +88258,11 @@ var require_profile = __commonJS({
       }
       profile2.name = chosen;
       profile2.file = path30;
-      profile2.stateDir = profile2.stateDir ? resolve228(expandHome4(profile2.stateDir)) : null;
+      profile2.stateDir = profile2.stateDir ? resolve229(expandHome4(profile2.stateDir)) : null;
       profile2.claudeBinary = expandHome4(profile2.claudeBinary);
-      profile2.quota.pool.dir = profile2.quota.pool.dir ? resolve228(expandHome4(profile2.quota.pool.dir)) : null;
+      profile2.quota.pool.dir = profile2.quota.pool.dir ? resolve229(expandHome4(profile2.quota.pool.dir)) : null;
       profile2.worker.ruleFile = expandHome4(profile2.worker.ruleFile);
-      profile2.accounts = profile2.accounts.map((entry2) => entry2.key.file ? { ...entry2, key: { file: resolve228(expandHome4(entry2.key.file)) } } : entry2);
+      profile2.accounts = profile2.accounts.map((entry2) => entry2.key.file ? { ...entry2, key: { file: resolve229(expandHome4(entry2.key.file)) } } : entry2);
       if (catalogEnabled(env2)) {
         profile2.windows = resolveWindows(profile2, loadModelCatalog(stateDirOf3(profile2, env2)));
         profile2.contextWindow = profile2.windows[profile2.models.default].contextWindow;
@@ -88276,7 +88276,7 @@ var require_profile = __commonJS({
       if (input.command === void 0) throw new ProfileError2("bad_field", `provider profile "${name}" lacks required field localService.command`);
       const service = { ...LOCAL_SERVICE_DEFAULTS, ...input };
       service.healthUrl = rule.loopbackUrl(service.healthUrl ?? `${baseUrl3.replace(/\/+$/, "")}/models`, "localService.healthUrl");
-      service.cwd = service.cwd ? resolve228(expandHome4(service.cwd)) : null;
+      service.cwd = service.cwd ? resolve229(expandHome4(service.cwd)) : null;
       return service;
     }
     function accountsOf(profile2) {
@@ -88339,8 +88339,8 @@ var require_profile = __commonJS({
     }
     function stateDirOf3(profile2, env2 = process.env) {
       const fromEnv = nonEmpty6(env2.OMC_PROVIDER_STATE_DIR);
-      if (fromEnv) return resolve228(expandHome4(fromEnv));
-      if (profile2.stateDir) return resolve228(expandHome4(profile2.stateDir));
+      if (fromEnv) return resolve229(expandHome4(fromEnv));
+      if (profile2.stateDir) return resolve229(expandHome4(profile2.stateDir));
       return join596(homedir80(), ".omc", "state", "provider", profile2.name || "default");
     }
     function statePath5(profile2, env2, ...parts) {
@@ -88844,7 +88844,7 @@ var require_pathform = __commonJS({
   "scripts/provider/lib/pathform.cjs"(exports2, module2) {
     "use strict";
     var { realpathSync: realpathSync117 } = require("node:fs");
-    var { basename: basename140, dirname: dirname311, join: join596, resolve: resolve228, win32: win32Path3 } = require("node:path");
+    var { basename: basename140, dirname: dirname311, join: join596, resolve: resolve229, win32: win32Path3 } = require("node:path");
     var isWindows2 = (platform2) => platform2 === "win32";
     function canonicalPath11(path30, platform2 = process.platform) {
       const text18 = String(path30);
@@ -88895,7 +88895,7 @@ var require_pathform = __commonJS({
       return r.length > 0 && r.length <= p.length && r.every((segment, i) => p[i] === segment);
     }
     function physicalPath(p) {
-      let current = resolve228(p);
+      let current = resolve229(p);
       const tail = [];
       for (; ; ) {
         try {
@@ -88917,9 +88917,9 @@ var require_settings = __commonJS({
   "scripts/provider/lib/settings.cjs"(exports2, module2) {
     "use strict";
     var { spawnSync: spawnSync66 } = require("node:child_process");
-    var { accessSync: accessSync12, chmodSync: chmodSync48, closeSync: closeSync92, constants: constants23, existsSync: existsSync447, fstatSync: fstatSync43, lstatSync: lstatSync104, mkdirSync: mkdirSync294, openSync: openSync79, readFileSync: readFileSync472, readSync: readSync38, readdirSync: readdirSync171, realpathSync: realpathSync117, renameSync: renameSync84, statSync: statSync185, unlinkSync: unlinkSync79, writeFileSync: writeFileSync183 } = require("node:fs");
+    var { accessSync: accessSync12, chmodSync: chmodSync48, closeSync: closeSync92, constants: constants23, existsSync: existsSync447, fstatSync: fstatSync43, lstatSync: lstatSync104, mkdirSync: mkdirSync295, openSync: openSync79, readFileSync: readFileSync472, readSync: readSync38, readdirSync: readdirSync171, realpathSync: realpathSync117, renameSync: renameSync84, statSync: statSync185, unlinkSync: unlinkSync79, writeFileSync: writeFileSync183 } = require("node:fs");
     var { homedir: homedir80, userInfo: userInfo5 } = require("node:os");
-    var { basename: basename140, delimiter: delimiter18, dirname: dirname311, isAbsolute: isAbsolute109, join: join596, resolve: resolve228, win32: win32Path3 } = require("node:path");
+    var { basename: basename140, delimiter: delimiter18, dirname: dirname311, isAbsolute: isAbsolute109, join: join596, resolve: resolve229, win32: win32Path3 } = require("node:path");
     var { ProfileError: ProfileError2, accountsOf, stateDirOf: stateDirOf3, WORKER_TOOLS, expandHome: expandHome4 } = require_profile();
     var { executorEnv, providerEnv } = require_env();
     var { canonicalPath: canonicalPath11, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require_pathform();
@@ -88979,7 +88979,7 @@ var require_settings = __commonJS({
     }
     function shimDir(profile2, env2 = process.env, kind2 = "session") {
       const override = typeof env2.OMC_PROVIDER_SHIM_DIR === "string" && env2.OMC_PROVIDER_SHIM_DIR.trim() !== "" ? env2.OMC_PROVIDER_SHIM_DIR : null;
-      if (override) return resolve228(expandHome4(override));
+      if (override) return resolve229(expandHome4(override));
       return join596(stateDirOf3(profile2, env2), kind2 === "worker" ? "shims-worker" : "shims");
     }
     function shimBody(name, target2) {
@@ -88994,7 +88994,7 @@ var require_settings = __commonJS({
     }
     function installShims(profile2, env2 = process.env, { target: target2, extra = {}, kind: kind2 = "session" } = {}) {
       const dir = shimDir(profile2, env2, kind2);
-      mkdirSync294(dir, { recursive: true, mode: 448 });
+      mkdirSync295(dir, { recursive: true, mode: 448 });
       const realTarget = realpathSync117(target2);
       const shims = /* @__PURE__ */ new Map([["claude", realTarget]]);
       for (const name of profile2.shimNames) shims.set(name, realTarget);
@@ -89317,7 +89317,7 @@ ${GIT_RULE}`);
     function mainCheckoutFromFiles(root) {
       const pointer2 = /^gitdir:[ \t]*(.+?)\s*$/m.exec(readFileSync472(join596(root, ".git"), "utf8"));
       if (!pointer2) throw new Error(`work tree ${root} has a .git file with no gitdir line; its main checkout cannot be named`);
-      const gitDir = resolve228(root, pointer2[1]);
+      const gitDir = resolve229(root, pointer2[1]);
       let commondir;
       try {
         commondir = readFileSync472(join596(gitDir, "commondir"), "utf8");
@@ -89325,7 +89325,7 @@ ${GIT_RULE}`);
         if (error2.code === "ENOENT") throw new Error(`work tree ${root} keeps its git directory in ${gitDir} with no commondir; git is not on PATH, so its superproject cannot be checked`);
         throw error2;
       }
-      const shared = resolve228(gitDir, commondir.trim());
+      const shared = resolve229(gitDir, commondir.trim());
       if (basename140(shared) !== ".git") throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
       return dirname311(shared);
     }
@@ -89334,8 +89334,8 @@ ${GIT_RULE}`);
       if (common === null) return mainCheckoutFromFiles(root);
       const gitDir = gitRevParse(root, "--git-dir");
       if (!common || !gitDir) throw new Error(`work tree ${root} cannot be read by git (git rev-parse failed); make git able to read the work tree`);
-      const shared = resolve228(root, common);
-      if (resolve228(root, gitDir) === shared) {
+      const shared = resolve229(root, common);
+      if (resolve229(root, gitDir) === shared) {
         if (gitRevParse(root, "--show-superproject-working-tree")) return null;
         throw new Error(`work tree ${root} keeps its git directory in ${shared} and has no superproject; its main checkout cannot be named`);
       }
@@ -89346,7 +89346,7 @@ ${GIT_RULE}`);
       const sources = [];
       const seen = /* @__PURE__ */ new Set();
       const add3 = (file9, anchors) => {
-        let key = resolve228(file9);
+        let key = resolve229(file9);
         try {
           key = realpathSync117(file9);
         } catch {
@@ -89522,7 +89522,7 @@ ${GIT_RULE}`);
     }
     function managedSettingsFile(env2 = process.env) {
       const override = env2.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
-      if (typeof override === "string" && override.trim()) return resolve228(override);
+      if (typeof override === "string" && override.trim()) return resolve229(override);
       return systemManagedSettingsFile(env2);
     }
     function managedSettingsFiles(env2 = process.env) {
@@ -89548,7 +89548,7 @@ ${GIT_RULE}`);
       }
       const bases = [systemManagedSettingsFile(env2, platform2)];
       const override = env2.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
-      if (typeof override === "string" && override.trim()) bases.push(resolve228(override));
+      if (typeof override === "string" && override.trim()) bases.push(resolve229(override));
       return [...new Set(bases)].flatMap((base) => managedFilesOf(base)).concat(join596(configDir, "remote-settings.json"), ...hybridSettingsFiles(configDir), ...plists);
     }
     var absentEntry = (e) => Boolean(e) && (e.code === "ENOENT" || e.code === "ENOTDIR");
@@ -89668,7 +89668,7 @@ ${GIT_RULE}`);
         }
       };
       const windows = platform2 === "win32";
-      const resolvePath3 = windows ? win32Path3.resolve : resolve228;
+      const resolvePath3 = windows ? win32Path3.resolve : resolve229;
       const joinPaths = windows ? win32Path3.join : join596;
       const dirnameOf = windows ? win32Path3.dirname : dirname311;
       const basenameOf3 = windows ? win32Path3.basename : basename140;
@@ -89765,7 +89765,7 @@ ${GIT_RULE}`);
         throw new Error(`cannot read the command shim ${file9}: ${e.code || e.message}`);
       }
       for (const match of text18.matchAll(SHIM_SCRIPT)) {
-        const target2 = resolve228(dirname311(file9), ...match[1].split("\\"));
+        const target2 = resolve229(dirname311(file9), ...match[1].split("\\"));
         if (JAVASCRIPT_SCRIPT.test(target2) && existsSync447(target2)) return { file: process.execPath, args: [target2, ...args] };
         if (NATIVE_PROGRAM.test(target2) && !NODE_EXE.test(target2) && existsSync447(target2)) return { file: target2, args };
       }
@@ -89824,7 +89824,7 @@ var require_provider_bash_guard = __commonJS({
   "scripts/provider/provider-bash-guard.cjs"(exports2, module2) {
     "use strict";
     var nodePath = require("node:path");
-    var { basename: basename140, dirname: dirname311, isAbsolute: isAbsolute109, join: join596, normalize: normalize19, resolve: resolve228 } = nodePath;
+    var { basename: basename140, dirname: dirname311, isAbsolute: isAbsolute109, join: join596, normalize: normalize19, resolve: resolve229 } = nodePath;
     var { homedir: homedir80 } = require("node:os");
     var { lstatSync: lstatSync104, readdirSync: readdirSync171, readlinkSync: readlinkSync22, realpathSync: realpathSync117 } = require("node:fs");
     var { GUARD_BLOCKED } = require_profile();
@@ -89853,7 +89853,7 @@ var require_provider_bash_guard = __commonJS({
     function protectedConfigDirs(env2, home) {
       const named = ["CLAUDE_CONFIG_DIR", "OMC_CLAUDE_CONFIG_DIR"].filter((key) => (env2[key] ?? "").trim() !== "").flatMap((key) => {
         const expanded = configDirOf({ [key]: env2[key] }, home);
-        const raw = resolve228(env2[key]);
+        const raw = resolve229(env2[key]);
         return raw === expanded ? [expanded] : [expanded, raw];
       });
       return [join596(home, ".claude"), ...named];
@@ -91810,9 +91810,9 @@ var require_provider_bash_guard = __commonJS({
       const s = process.platform === "win32" ? String(p).replace(/\\/g, "/") : p;
       return process.platform === "win32" || process.platform === "darwin" ? String(s).toLowerCase() : s;
     };
-    var formsOf = (path30) => [posix16(resolve228(path30)), posix16(canonicalPath11(path30))];
+    var formsOf = (path30) => [posix16(resolve229(path30)), posix16(canonicalPath11(path30))];
     var slashed2 = (p) => process.platform === "win32" ? String(p).replace(/\\/g, "/") : p;
-    var spellingsOf = (path30) => [slashed2(resolve228(path30)), slashed2(canonicalPath11(path30))];
+    var spellingsOf = (path30) => [slashed2(resolve229(path30)), slashed2(canonicalPath11(path30))];
     var pathForms2 = (path30, home) => formsOf(String(path30).replace(tildeOf(), home).replace(/\$\{?HOME\}?/g, home));
     var isSettingsName = (name) => name.startsWith("settings") && name.endsWith(".json");
     function linkedSettingsTargets(configDirs) {
@@ -91830,7 +91830,7 @@ var require_provider_bash_guard = __commonJS({
     function writesSupervision(path30, home = homedir80()) {
       try {
         const forms = pathForms2(path30, home);
-        const configDirs = protectedConfigDirs(process.env, home).map((dir) => resolve228(dir));
+        const configDirs = protectedConfigDirs(process.env, home).map((dir) => resolve229(dir));
         const dirs = configDirs.flatMap(formsOf);
         if (forms.some((p) => isSettingsName(basename140(p)) && dirs.includes(dirname311(p)))) return true;
         const linkedTargets = linkedSettingsTargets(configDirs);
@@ -92625,9 +92625,9 @@ var require_provider_bash_guard = __commonJS({
       const base2 = root || (config5.scope === "credentials" ? process.cwd() : null);
       const absolute = isAbsolute109(raw) ? raw : base2 ? `${base2}/${raw}` : null;
       if (!absolute) return null;
-      const lexical = posix16(resolve228(absolute));
+      const lexical = posix16(resolve229(absolute));
       const path30 = posix16(canonicalPath11(absolute));
-      const native = [resolve228(absolute), canonicalPath11(absolute)];
+      const native = [resolve229(absolute), canonicalPath11(absolute)];
       if (config5.fileCredentials.some((re) => [lexical, path30, ...native].some((form) => re.test(form)))) return "reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)";
       if (config5.scope === "credentials") {
         if (config5.protectedPaths.some((entry2) => reaches(path30, entry2))) return "a directory that holds credential files (the login of the host, the provider key and profile files, the gateway token, the accounts directory); read the file by its own name";
@@ -92635,14 +92635,14 @@ var require_provider_bash_guard = __commonJS({
       }
       if (!root) return null;
       const pinned = typeof env2.OMC_PROVIDER_FILE_ROOT_REAL === "string" && env2.OMC_PROVIDER_FILE_ROOT_REAL ? env2.OMC_PROVIDER_FILE_ROOT_REAL : null;
-      const boundary = pinned ? posix16(resolve228(pinned)) : posix16(resolve228(root));
+      const boundary = pinned ? posix16(resolve229(pinned)) : posix16(resolve229(root));
       if (!underDirectory(path30, boundary)) return `path outside the task directory (${root})`;
       const hasForbidden = (candidate, base3) => {
         if (!underDirectory(candidate, base3)) return false;
         const relative77 = candidate.slice(base3.replace(/\/+$/, "").length).replace(/^\/+/, "");
         return relative77.split("/").some((x) => FORBIDDEN_COMPONENTS.has(x));
       };
-      const lexicalBoundary = posix16(resolve228(root));
+      const lexicalBoundary = posix16(resolve229(root));
       if (hasForbidden(path30, boundary) || hasForbidden(lexical, lexicalBoundary) || hasForbidden(lexical, boundary)) return "path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)";
       return null;
     }
@@ -94530,7 +94530,7 @@ async function waitForPointerProgressPath(sessionId, waitMs, intervalMs = FOLLOW
   for (; ; ) {
     const progressPath = pointerProgressPath(sessionId);
     if (progressPath !== null || Date.now() >= deadline) return progressPath;
-    await new Promise((resolve228) => setTimeout(resolve228, intervalMs));
+    await new Promise((resolve229) => setTimeout(resolve229, intervalMs));
   }
 }
 function isSinceTurn(row, since) {
@@ -94634,7 +94634,7 @@ var init_phase_reactions = __esm({
       pump() {
         if (this.inFlight || this.desired === null || this.desired === this.applied) return;
         const phase2 = this.desired;
-        this.inFlight = new Promise((resolve228) => resolve228(this.send(phase2))).catch((error2) => this.onError(error2)).finally(() => {
+        this.inFlight = new Promise((resolve229) => resolve229(this.send(phase2))).catch((error2) => this.onError(error2)).finally(() => {
           this.applied = phase2;
           this.inFlight = null;
           this.pump();
@@ -96895,7 +96895,7 @@ function isolatedClaudeArgs(systemPrompt2, model, maxTurns = MAX_TURNS) {
 function runIsolatedClaude(options) {
   const timeoutMs2 = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const args = isolatedClaudeArgs(options.systemPrompt, options.model);
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const dir = (0, import_fs74.mkdtempSync)((0, import_path79.join)((0, import_os20.tmpdir)(), "omc-isolated-claude-"));
     const removeDir = () => (0, import_fs74.rmSync)(dir, { recursive: true, force: true });
     let child;
@@ -96922,7 +96922,7 @@ function runIsolatedClaude(options) {
       settled = true;
       clearTimeout(timer);
       if (error2) reject(error2);
-      else resolve228(value ?? "");
+      else resolve229(value ?? "");
     };
     const timer = setTimeout(() => {
       stop2();
@@ -97090,7 +97090,7 @@ async function writeNotes(id, runner = defaultNotesRunner) {
 }
 async function runTranscriptLoop(id, options) {
   const pollMs = options.pollMs ?? POLL_MS;
-  const wait3 = options.wait ?? ((ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2)));
+  const wait3 = options.wait ?? ((ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2)));
   const runner = options.runner ?? defaultNotesRunner;
   let notedLines = 0;
   const pass = async (last) => {
@@ -98418,7 +98418,7 @@ function routedText(text18, hasFiles) {
   return [text18, "[attachment: omitted]"].filter((part) => part !== "").join(" ");
 }
 function telegramGet2(path30) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const req = (0, import_https5.request)(
       {
         hostname: "api.telegram.org",
@@ -98435,7 +98435,7 @@ function telegramGet2(path30) {
           try {
             const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
             if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-              resolve228(body.result);
+              resolve229(body.result);
             } else {
               reject(new Error(`HTTP ${res.statusCode}`));
             }
@@ -98814,7 +98814,7 @@ async function acknowledgeDiscordInjection(config5, msg) {
 async function replyToTelegramMessage(config5, reply10) {
   try {
     const replyBody = JSON.stringify(reply10);
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       const replyReq = (0, import_https5.request)(
         {
           hostname: "api.telegram.org",
@@ -98829,13 +98829,13 @@ async function replyToTelegramMessage(config5, reply10) {
         },
         (res) => {
           res.resume();
-          resolve228();
+          resolve229();
         }
       );
-      replyReq.on("error", () => resolve228());
+      replyReq.on("error", () => resolve229());
       replyReq.on("timeout", () => {
         replyReq.destroy();
-        resolve228();
+        resolve229();
       });
       replyReq.write(replyBody);
       replyReq.end();
@@ -99268,7 +99268,7 @@ async function pollTelegram(config5, state, rateLimiter) {
               text: `Approval recorded: ${decision}`,
               reply_to_message_id: msg.message_id
             });
-            await new Promise((resolve228) => {
+            await new Promise((resolve229) => {
               const confirmReq = (0, import_https5.request)(
                 {
                   hostname: "api.telegram.org",
@@ -99283,13 +99283,13 @@ async function pollTelegram(config5, state, rateLimiter) {
                 },
                 (res) => {
                   res.resume();
-                  resolve228();
+                  resolve229();
                 }
               );
-              confirmReq.on("error", () => resolve228());
+              confirmReq.on("error", () => resolve229());
               confirmReq.on("timeout", () => {
                 confirmReq.destroy();
-                resolve228();
+                resolve229();
               });
               confirmReq.write(confirmBody);
               confirmReq.end();
@@ -99677,8 +99677,8 @@ function readHistory(config5, state, rateLimiter, target2) {
 function readHistoryWithLimit(config5, state, rateLimiter, target2) {
   let timer;
   let finish3 = () => void 0;
-  const limit = new Promise((resolve228) => {
-    finish3 = resolve228;
+  const limit = new Promise((resolve229) => {
+    finish3 = resolve229;
   });
   const attempt3 = {
     abandoned: false,
@@ -100450,7 +100450,7 @@ async function pollLoop2() {
       }
       writeDaemonState2(state);
       await new Promise(
-        (resolve228) => setTimeout(resolve228, config5.pollIntervalMs)
+        (resolve229) => setTimeout(resolve229, config5.pollIntervalMs)
       );
     } catch (error2) {
       state.errors++;
@@ -100460,7 +100460,7 @@ async function pollLoop2() {
       log2(`Poll error: ${state.lastError}`);
       writeDaemonState2(state);
       await new Promise(
-        (resolve228) => setTimeout(resolve228, config5.pollIntervalMs * 2)
+        (resolve229) => setTimeout(resolve229, config5.pollIntervalMs * 2)
       );
     }
   }
@@ -101657,8 +101657,8 @@ var init_jsonrpc = __esm({
       request(method, params) {
         if (this.failed) return Promise.reject(this.failed);
         const id = this.nextId++;
-        return new Promise((resolve228, reject) => {
-          this.pending.set(id, { method, resolve: resolve228, reject });
+        return new Promise((resolve229, reject) => {
+          this.pending.set(id, { method, resolve: resolve229, reject });
           this.write({ jsonrpc: "2.0", id, method, params });
         });
       }
@@ -101922,10 +101922,10 @@ var init_permissions = __esm({
           return Promise.reject(error2);
         }
         if (verdict2 !== "hold") return Promise.resolve(resultFor(verdict2, params));
-        return new Promise((resolve228) => {
+        return new Promise((resolve229) => {
           const release2 = (result) => {
             this.held.delete(release2);
-            resolve228(result);
+            resolve229(result);
           };
           this.held.add(release2);
         });
@@ -102071,13 +102071,13 @@ var init_registry3 = __esm({
 
 // src/acp/control.ts
 function isLive(path30) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const probe2 = (0, import_node_net4.createConnection)(path30);
     probe2.once("connect", () => {
       probe2.destroy();
-      resolve228(true);
+      resolve229(true);
     });
-    probe2.once("error", (error2) => resolve228(BUSY_PIPE_ERRORS.has(error2.code ?? "")));
+    probe2.once("error", (error2) => resolve229(BUSY_PIPE_ERRORS.has(error2.code ?? "")));
   });
 }
 async function listenControl(path30, handlers) {
@@ -102099,15 +102099,15 @@ async function listenControl(path30, handlers) {
     });
     socket.on("error", () => socket.destroy());
   });
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
-    server.listen(path30, () => resolve228());
+    server.listen(path30, () => resolve229());
   });
   return {
-    close: () => new Promise((resolve228) => {
+    close: () => new Promise((resolve229) => {
       server.close(() => {
         if (socketIsFile(path30)) (0, import_node_fs58.unlinkSync)(path30);
-        resolve228();
+        resolve229();
       });
       for (const socket of sockets) socket.destroy();
     })
@@ -102130,7 +102130,7 @@ function sendControl(endpoint, request, sessionId) {
   if (endpoint === void 0) {
     return Promise.reject(new AcpError("ACP_SESSION_IDLE", `session ${sessionId} has no running turn`));
   }
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const socket = (0, import_node_net4.createConnection)(endpoint);
     let buffered = "";
     socket.setEncoding("utf8");
@@ -102142,7 +102142,7 @@ function sendControl(endpoint, request, sessionId) {
       if (end === -1) return;
       socket.end();
       const reply10 = JSON.parse(buffered.slice(0, end));
-      if (reply10.ok) resolve228();
+      if (reply10.ok) resolve229();
       else reject(new AcpError("ACP_CONTROL_REJECTED", reply10.error ?? "control request rejected"));
     });
     socket.on("error", () => {
@@ -102414,8 +102414,8 @@ var init_client = __esm({
         });
         try {
           await withDeadline(
-            new Promise((resolve228, reject) => {
-              child.once("spawn", () => resolve228());
+            new Promise((resolve229, reject) => {
+              child.once("spawn", () => resolve229());
               child.once("error", (error2) => reject(failure19(error2)));
             }),
             options.timeoutMs,
@@ -104035,8 +104035,8 @@ ${profile2.rolePrompt}` } : {}
       prompt(text18, handlers) {
         if (this.ended) return Promise.reject(this.ended);
         if (this.turn) return Promise.reject(new AcpError("ACP_SESSION_BUSY", "a prompt is already running in this session"));
-        return new Promise((resolve228, reject) => {
-          this.turn = { handlers, resolve: resolve228, reject };
+        return new Promise((resolve229, reject) => {
+          this.turn = { handlers, resolve: resolve229, reject };
           this.cancelling = false;
           this.queue.push(this.userMessage(text18));
         });
@@ -104182,8 +104182,8 @@ ${profile2.rolePrompt}` } : {}
             continue;
           }
           if (this.closed) return;
-          await new Promise((resolve228) => {
-            this.wake = resolve228;
+          await new Promise((resolve229) => {
+            this.wake = resolve229;
           });
         }
       }
@@ -104972,12 +104972,12 @@ function startTargetClient(launch2, env2) {
   return child;
 }
 function runCommandProcess(launch2, timeoutMs2, stdoutTail, stderrTail) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let child;
     try {
       child = launch2.start();
     } catch (error2) {
-      resolve228({ timed_out: false, exit_code: null, infra_error: describeError2(error2) });
+      resolve229({ timed_out: false, exit_code: null, infra_error: describeError2(error2) });
       return;
     }
     if (graphSignalCleanupEnabled()) {
@@ -105002,7 +105002,7 @@ function runCommandProcess(launch2, timeoutMs2, stdoutTail, stderrTail) {
       graphActiveChildren.delete(child);
       if (timeoutTimer !== void 0) clearTimeout(timeoutTimer);
       if (escalationTimer !== void 0) clearTimeout(escalationTimer);
-      resolve228({ timed_out: timedOut, exit_code: exitCode, infra_error: infraError, remnant_error: remnantError });
+      resolve229({ timed_out: timedOut, exit_code: exitCode, infra_error: infraError, remnant_error: remnantError });
     };
     if (child.stdout) {
       child.stdout.setEncoding("utf8");
@@ -107306,8 +107306,8 @@ __export(runner_exports, {
 });
 function sleepCancelable(ms2) {
   let timer;
-  const promise = new Promise((resolve228) => {
-    timer = setTimeout(resolve228, ms2);
+  const promise = new Promise((resolve229) => {
+    timer = setTimeout(resolve229, ms2);
   });
   return {
     promise,
@@ -108799,11 +108799,11 @@ function modeState(profileMode) {
   return { currentModeId: current, availableModes: ids.map((id) => ({ id, name: MODE_NAMES[id] })) };
 }
 function runAcpAgent(io) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const limit = maxMessageBytes(io.env ?? process.env);
     const server = new AcpAgentServer(io.input, io.output, limit, { profile: io.profile, graph: io.graph }, (error2) => {
       server.closeSessions();
-      if (error2.code === CLOSED) resolve228();
+      if (error2.code === CLOSED) resolve229();
       else reject(error2);
     });
   });
@@ -109329,8 +109329,8 @@ function commandExists2(command) {
 function commandExistsAsync(command) {
   if ((0, import_path88.isAbsolute)(command)) return Promise.resolve((0, import_fs82.existsSync)(command));
   const checkCommand = process.platform === "win32" ? "where" : "which";
-  return new Promise((resolve228) => {
-    (0, import_child_process26.execFile)(checkCommand, [command], { windowsHide: true }, (error2) => resolve228(!error2));
+  return new Promise((resolve229) => {
+    (0, import_child_process26.execFile)(checkCommand, [command], { windowsHide: true }, (error2) => resolve229(!error2));
   });
 }
 function getServerForFile(filePath, workspaceRoot) {
@@ -115216,8 +115216,8 @@ async function readErrorBody(response, maxChars) {
     };
     return await Promise.race([
       read(),
-      new Promise((resolve228) => {
-        timer = setTimeout(() => resolve228(void 0), 1e3);
+      new Promise((resolve229) => {
+        timer = setTimeout(() => resolve229(void 0), 1e3);
       })
     ]);
   } catch {
@@ -120166,7 +120166,7 @@ function codegraphExecutable() {
 }
 function runCodegraphCli(file9, args, cwd, timeoutMs2 = CODEGRAPH_TIMEOUT_MS) {
   hardenWindowsExeSearch();
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -120211,10 +120211,10 @@ function runCodegraphCli(file9, args, cwd, timeoutMs2 = CODEGRAPH_TIMEOUT_MS) {
         const stderr = Buffer.concat(stderrChunks).toString("utf8");
         if (signal) {
           const signalNote = `codegraph was terminated by signal ${signal}.`;
-          resolve228({ code: 1, stdout, stderr: [signalNote, stderr.trim()].filter(Boolean).join("\n") });
+          resolve229({ code: 1, stdout, stderr: [signalNote, stderr.trim()].filter(Boolean).join("\n") });
           return;
         }
-        resolve228({ code: code2 ?? 1, stdout, stderr });
+        resolve229({ code: code2 ?? 1, stdout, stderr });
       });
     });
     trackChild(child);
@@ -124933,10 +124933,10 @@ var init_bash_write_targets = __esm({
       lexicalMembers: true,
       begin() {
       },
-      locate(raw, _follow, resolve228, cwd) {
+      locate(raw, _follow, resolve229, cwd) {
         if (raw === "" || raw.includes("\0") || raw.startsWith("~")) return null;
         if (isAbsolutePath(raw)) return absoluteDir(raw);
-        if (!resolve228 || typeof cwd !== "string") return null;
+        if (!resolve229 || typeof cwd !== "string") return null;
         return joinDir(cwd, raw);
       },
       keep: (kind2) => kind2 !== "metadata",
@@ -137503,7 +137503,7 @@ function runFeaturesScreen(deps, io = processIo()) {
 `);
     return Promise.resolve(0);
   }
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const color = wantsColor(io);
     const wasRaw = input.isRaw === true;
     let state = initialState(deps.model, deps.catalog);
@@ -137546,7 +137546,7 @@ function runFeaturesScreen(deps, io = processIo()) {
         });
       }
       if ("error" in ending) reject(ending.error);
-      else resolve228(ending.code);
+      else resolve229(ending.code);
     };
     const draw = () => {
       if (restored) return;
@@ -139419,7 +139419,7 @@ function extraCaOf() {
     return "";
   }
 }
-async function startEgressProxy({ dir = secretsDir(), names: names2, resolve: resolve228 = (host, port) => ({ host, port }), upstreamCa } = {}) {
+async function startEgressProxy({ dir = secretsDir(), names: names2, resolve: resolve229 = (host, port) => ({ host, port }), upstreamCa } = {}) {
   const parents = parentProxiesSet();
   if (parents.length > 0) {
     throw new SecretError(`${parents.join(", ")} is set: the egress proxy connects to the upstream itself and cannot pass through a parent proxy. Run Claude Code without these variables, or store the secret with --kind env`);
@@ -139519,7 +139519,7 @@ async function startEgressProxy({ dir = secretsDir(), names: names2, resolve: re
           return;
         }
         if (verdict2.used.length > 0) logRow2({ host, secrets: verdict2.used, decision: "allow" });
-        const target2 = resolve228(host, port2);
+        const target2 = resolve229(host, port2);
         const defaultPort = scheme === "https" ? 443 : 80;
         const options = {
           host: target2.host,
@@ -140608,7 +140608,7 @@ function containerFileUriToPath(uri) {
   }
 }
 function runDocker(args) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let settled = false;
     let child;
     const timer = {};
@@ -140616,7 +140616,7 @@ function runDocker(args) {
       if (settled) return;
       settled = true;
       if (timer.handle) clearTimeout(timer.handle);
-      resolve228(value);
+      resolve229(value);
     };
     try {
       child = (0, import_child_process38.execFile)("docker", args, {
@@ -140861,7 +140861,7 @@ Install with: ${this.serverConfig.installHint}`
         if (this.connectionGeneration !== connectionGeneration || this.disconnected) {
           throw new Error("LSP client disconnected during server discovery");
         }
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const command = this.devContainerContext ? "docker" : this.serverConfig.command;
           const args = this.devContainerContext ? ["exec", "-i", "-w", this.devContainerContext.containerWorkspaceRoot, this.devContainerContext.containerId, this.serverConfig.command, ...this.serverConfig.args] : this.serverConfig.args;
           this.process = (0, import_child_process39.spawn)(command, args, {
@@ -140913,7 +140913,7 @@ Install with: ${this.serverConfig.installHint}`
               return;
             }
             this.initialized = true;
-            resolve228();
+            resolve229();
           }).catch((error2) => {
             if (this.process === child && this.connectionGeneration === connectionGeneration) {
               this.forceKill();
@@ -141214,13 +141214,13 @@ ${content}`;
         const message11 = `Content-Length: ${Buffer.byteLength(content)}\r
 \r
 ${content}`;
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const timeoutHandle = setTimeout(() => {
             this.pendingRequests.delete(id);
             reject(new Error(`LSP request '${method}' timed out after ${effectiveTimeout}ms`));
           }, effectiveTimeout);
           this.pendingRequests.set(id, {
-            resolve: resolve228,
+            resolve: resolve229,
             reject,
             timeout: timeoutHandle
           });
@@ -141429,7 +141429,7 @@ ${content}`;
           this.openDocuments.set(key, hostUri);
           this.openTexts.set(key, content);
           this.openVersions.set(key, OPEN_DOCUMENT_VERSION);
-          await new Promise((resolve228) => setTimeout(resolve228, LSP_DOCUMENT_OPEN_SETTLE_MS));
+          await new Promise((resolve229) => setTimeout(resolve229, LSP_DOCUMENT_OPEN_SETTLE_MS));
           this.assertCurrentConnection(child, connectionGeneration);
           this.throwIfTerminal();
           return true;
@@ -141837,7 +141837,7 @@ ${content}`;
         if (this.diagnostics.has(key)) {
           return;
         }
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           let resolved = false;
           const removeWaiter = (waiter2) => {
             const waiters = this.diagnosticWaiters.get(key);
@@ -141856,7 +141856,7 @@ ${content}`;
               if (error2) {
                 reject(error2);
               } else {
-                resolve228();
+                resolve229();
               }
             }
           };
@@ -141864,7 +141864,7 @@ ${content}`;
             if (!resolved) {
               resolved = true;
               removeWaiter(waiter);
-              resolve228();
+              resolve229();
             }
           }, timeoutMs2);
           const existing = this.diagnosticWaiters.get(key) || [];
@@ -142739,7 +142739,7 @@ var init_apply_edit = __esm({
 
 // src/tools/diagnostics/tsc-runner.ts
 function execFileCapture(file9, args, options) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     (0, import_child_process40.execFile)(file9, args, { encoding: "utf-8", windowsHide: true, ...options }, (error2, stdout, stderr) => {
       if (error2) {
         const failure19 = error2;
@@ -142748,7 +142748,7 @@ function execFileCapture(file9, args, options) {
         reject(failure19);
         return;
       }
-      resolve228({ stdout, stderr });
+      resolve229({ stdout, stderr });
     });
   });
 }
@@ -143289,7 +143289,7 @@ var init_client4 = __esm({
       }
       /** Connects to the daemon and attaches; the attached connection keeps the daemon alive until closed. */
       static attach(socketPath) {
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const socket = net.createConnection({ path: socketPath });
           const reader = new LineReader();
           const id = (0, import_crypto47.randomUUID)();
@@ -143348,7 +143348,7 @@ var init_client4 = __esm({
             settled = true;
             if (deadline !== void 0) clearTimeout(deadline);
             const connection = new _LspDaemonConnection(socket, reader, metadata.data.pid);
-            resolve228(connection);
+            resolve229(connection);
             connection.handleLines(lines2);
           };
           socket.on("data", onHandshake);
@@ -143364,7 +143364,7 @@ var init_client4 = __esm({
         }
         const id = (0, import_crypto47.randomUUID)();
         const timeoutMs2 = options.timeoutMs ?? LSP_DAEMON_CALL_TIMEOUT_MS;
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const { context } = options;
           let payload;
           try {
@@ -143415,7 +143415,7 @@ var init_client4 = __esm({
               reject(new Error(`LSP daemon returned an invalid result for ${tool}`));
               return;
             }
-            resolve228(result.data);
+            resolve229(result.data);
           };
           const abandon = (error2) => {
             if (!this.pending.has(id)) return;
@@ -143779,7 +143779,7 @@ async function canBreakLock(lockInfo) {
   return !alive;
 }
 function sleep6(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 async function withLock2(sessionId, fn, timeout = DEFAULT_ACQUIRE_TIMEOUT_MS) {
   const lock = new SessionLock(sessionId);
@@ -144139,7 +144139,7 @@ async function waitForDaemon(endpoint, pidPath, checkSocketOwner, pipe2) {
     if (Date.now() >= deadline) {
       throw new LspDaemonUnavailableError(`LSP daemon did not accept connections within ${START_TIMEOUT_MS} ms`);
     }
-    await new Promise((resolve228) => setTimeout(resolve228, START_POLL_MS));
+    await new Promise((resolve229) => setTimeout(resolve229, START_POLL_MS));
   }
 }
 async function ensureLspDaemonConnection(options) {
@@ -145717,7 +145717,7 @@ ${notices}` : "") + (dryRun ? "\n\nTo apply changes, run with dryRun: false" : "
 
 // src/tools/python-repl/socket-client.ts
 async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const id = (0, import_crypto50.randomUUID)();
     const request = {
       jsonrpc: "2.0",
@@ -145809,7 +145809,7 @@ async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
           }
           if (!settled) {
             settled = true;
-            resolve228(response.result);
+            resolve229(response.result);
           }
         } catch (e) {
           if (!settled) {
@@ -146324,7 +146324,7 @@ async function removeFileIfExists(filePath) {
   }
 }
 function sleep7(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 var import_child_process43, fs12, fsPromises2, path11, import_url19, import_child_process44, import_util11, execFileAsync9, BRIDGE_SPAWN_TIMEOUT_MS, DEFAULT_GRACE_PERIOD_MS, SIGTERM_GRACE_MS, ownedBridgeSessionIds, USE_TCP_FALLBACK;
 var init_bridge_manager = __esm({
@@ -148039,7 +148039,7 @@ async function scanFolder(root, paths, cache) {
       partial2 = true;
       continue;
     }
-    await new Promise((resolve228) => setImmediate(resolve228));
+    await new Promise((resolve229) => setImmediate(resolve229));
     let symbols;
     try {
       symbols = await extractSymbols(abs);
@@ -170736,7 +170736,7 @@ var require_lib2 = __commonJS({
     var utils_1 = __importDefault2(require_utils2());
     var LARGE_FILE_THRESHOLD = 512 * 1024 * 1024;
     var STREAM_WATERMARK = 8 * 1024 * 1024;
-    var readLargeFile = async (filepath, size) => new Promise((resolve228, reject) => {
+    var readLargeFile = async (filepath, size) => new Promise((resolve229, reject) => {
       let buffer = Buffer.allocUnsafe(size);
       let offset = 0;
       const stream = fs_1.default.createReadStream(filepath, {
@@ -170754,7 +170754,7 @@ var require_lib2 = __commonJS({
       });
       stream.on("end", () => {
         stream.close();
-        resolve228(buffer);
+        resolve229(buffer);
       });
       stream.on("error", (err) => {
         reject(err);
@@ -173458,7 +173458,7 @@ function newerDirective(a, b) {
   if (b.provisional && !a.provisional) return a;
   return b;
 }
-function mergeByKey(base, incoming, keyFn, resolve228) {
+function mergeByKey(base, incoming, keyFn, resolve229) {
   const seen = /* @__PURE__ */ new Map();
   for (const item of base) {
     seen.set(keyFn(item), item);
@@ -173467,7 +173467,7 @@ function mergeByKey(base, incoming, keyFn, resolve228) {
     const key = keyFn(item);
     const existing = seen.get(key);
     if (existing) {
-      seen.set(key, resolve228(existing, item));
+      seen.set(key, resolve229(existing, item));
     } else {
       seen.set(key, item);
     }
@@ -174104,7 +174104,7 @@ function sshBinary() {
   return process.env.OMC_SSH_BIN?.trim() || resolveSshExecutable();
 }
 function runSsh(args, timeoutMs2, input = "") {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let timedOut = false;
     const child = (0, import_child_process46.execFile)(
       sshBinary(),
@@ -174112,22 +174112,22 @@ function runSsh(args, timeoutMs2, input = "") {
       { maxBuffer: MAX_BUFFER_BYTES, encoding: "utf8", windowsHide: true, env: childEnv(process.env) },
       (error2, stdout, stderr) => {
         if (timedOut) {
-          resolve228({ stdout, stderr, timedOut: true, outputCut: false });
+          resolve229({ stdout, stderr, timedOut: true, outputCut: false });
           return;
         }
         if (error2 === null) {
-          resolve228({ exitCode: 0, stdout, stderr, timedOut: false, outputCut: false });
+          resolve229({ exitCode: 0, stdout, stderr, timedOut: false, outputCut: false });
           return;
         }
         const code2 = error2.code;
         if (code2 === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-          resolve228({ stdout, stderr, timedOut: false, outputCut: true });
+          resolve229({ stdout, stderr, timedOut: false, outputCut: true });
         } else if (typeof code2 === "number") {
-          resolve228({ exitCode: code2, stdout, stderr, timedOut: false, outputCut: false });
+          resolve229({ exitCode: code2, stdout, stderr, timedOut: false, outputCut: false });
         } else if (typeof code2 !== "string" && error2.killed) {
-          resolve228({ stdout, stderr, timedOut: true, outputCut: false });
+          resolve229({ stdout, stderr, timedOut: true, outputCut: false });
         } else {
-          resolve228({ stdout, stderr, timedOut: false, outputCut: false, failure: error2.message });
+          resolve229({ stdout, stderr, timedOut: false, outputCut: false, failure: error2.message });
         }
       }
     );
@@ -174842,8 +174842,8 @@ function startChild(command, args, cwd) {
   return child;
 }
 function waitForSpawn(child, name) {
-  return new Promise((resolve228, reject) => {
-    child.once("spawn", () => resolve228());
+  return new Promise((resolve229, reject) => {
+    child.once("spawn", () => resolve229());
     child.on("error", (error2) => {
       reject(new Error(`DAP adapter ${name} is not running: it did not start (${error2.message})`));
     });
@@ -174902,13 +174902,13 @@ function stopChildProcess(child) {
     signalAdapter2(child, "SIGKILL");
     return Promise.resolve();
   }
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const force = setTimeout(() => signalAdapter2(child, "SIGKILL"), CHILD_KILL_GRACE_MS);
     force.unref();
     child.once("exit", () => {
       clearTimeout(force);
       signalAdapter2(child, "SIGKILL");
-      resolve228();
+      resolve229();
     });
     signalAdapter2(child, "SIGTERM");
   });
@@ -174928,13 +174928,13 @@ function drainStartupPipes(child) {
   };
 }
 function reservePort() {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const server = (0, import_net3.createServer)();
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
       const port = typeof address === "object" && address ? address.port : 0;
-      server.close(() => resolve228(port));
+      server.close(() => resolve229(port));
     });
   });
 }
@@ -174946,7 +174946,7 @@ async function connectWithRetry(open11, child, name, timeoutMs2 = CONNECT_TIMEOU
     }
     const socket = open11();
     try {
-      await new Promise((resolve228, reject) => {
+      await new Promise((resolve229, reject) => {
         const remaining = Math.max(1, deadline - Date.now());
         const timer = setTimeout(() => reject(new Error(`no connection after ${remaining}ms`)), remaining);
         const onError = (error2) => {
@@ -174957,7 +174957,7 @@ async function connectWithRetry(open11, child, name, timeoutMs2 = CONNECT_TIMEOU
         socket.once("connect", () => {
           clearTimeout(timer);
           socket.off("error", onError);
-          resolve228();
+          resolve229();
         });
       });
       return socket;
@@ -174966,7 +174966,7 @@ async function connectWithRetry(open11, child, name, timeoutMs2 = CONNECT_TIMEOU
       if (Date.now() >= deadline) {
         throw new Error(`DAP adapter ${name} did not accept a connection within ${timeoutMs2}ms`);
       }
-      await new Promise((resolve228) => setTimeout(resolve228, CONNECT_RETRY_MS));
+      await new Promise((resolve229) => setTimeout(resolve229, CONNECT_RETRY_MS));
     }
   }
 }
@@ -175061,13 +175061,13 @@ var init_dap_client = __esm({
       /** Send a request and resolve with its body. Rejects on an error response, on a timeout, or when the adapter ends. */
       request(command, args, timeoutMs2 = DEFAULT_REQUEST_TIMEOUT_MS) {
         if (this.closed) return Promise.reject(new Error(this.closeReason));
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const seq = this.nextSeq++;
           const timer = setTimeout(() => {
             this.pending.delete(seq);
             reject(new DapTimeoutError(`DAP request ${command} timed out after ${timeoutMs2}ms`));
           }, timeoutMs2);
-          this.pending.set(seq, { command, resolve: resolve228, reject, timer });
+          this.pending.set(seq, { command, resolve: resolve229, reject, timer });
           try {
             this.write({ seq, type: "request", command, arguments: args });
           } catch (error2) {
@@ -175089,12 +175089,12 @@ var init_dap_client = __esm({
           return Promise.resolve(queued.event);
         }
         if (this.closed) return Promise.reject(new Error(this.closeReason));
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const waiter = {
             names: names2,
             resolve: (event) => {
               clearTimeout(timer);
-              resolve228(event);
+              resolve229(event);
             },
             reject: (error2) => {
               clearTimeout(timer);
@@ -182737,7 +182737,7 @@ var require_lib3 = __commonJS({
       return matches2;
     };
     exports2.analyse = analyse;
-    var detectFile = (filepath, opts = {}) => new Promise((resolve228, reject) => {
+    var detectFile = (filepath, opts = {}) => new Promise((resolve229, reject) => {
       let fd;
       const fs30 = (0, node_1.default)();
       const handler2 = (err, buffer) => {
@@ -182747,7 +182747,7 @@ var require_lib3 = __commonJS({
         if (err) {
           reject(err);
         } else if (buffer) {
-          resolve228((0, exports2.detect)(buffer));
+          resolve229((0, exports2.detect)(buffer));
         } else {
           reject(new Error("No error and no buffer received"));
         }
@@ -187012,7 +187012,7 @@ var init_project_files = __esm({
 });
 
 // src/tools/patch/plan.ts
-function planPatch(ops, resolve228) {
+function planPatch(ops, resolve229) {
   const files = /* @__PURE__ */ new Map();
   const stateOf5 = (target2, file9) => {
     let state = files.get(target2.path);
@@ -187025,18 +187025,18 @@ function planPatch(ops, resolve228) {
   };
   for (const op of ops) {
     if (op.kind === "add") {
-      const state = stateOf5(resolve228(op.path, false), op.path);
+      const state = stateOf5(resolve229(op.path, false), op.path);
       if (state.current !== null) throw new PatchError(`Add File: ${op.path} already exists`);
       state.current = op.lines.length === 0 ? "" : `${op.lines.join("\n")}
 `;
     } else if (op.kind === "delete") {
-      const target2 = resolve228(op.path, false);
+      const target2 = resolve229(op.path, false);
       if (target2.symlink) throw new PatchError(`Delete File: ${op.path} is a symbolic link; a patch does not delete the file it points to`);
       const state = stateOf5(target2, op.path);
       if (state.current === null) throw new PatchError(`Delete File: ${op.path} does not exist`);
       state.current = null;
     } else {
-      const source = resolve228(op.path, false);
+      const source = resolve229(op.path, false);
       if (op.moveTo !== void 0 && source.symlink) {
         throw new PatchError(`Move to: ${op.path} is a symbolic link; a patch does not move the file it points to`);
       }
@@ -187049,7 +187049,7 @@ function planPatch(ops, resolve228) {
       if (op.moveTo === void 0) {
         state.current = updated;
       } else {
-        const target2 = resolve228(op.moveTo, false);
+        const target2 = resolve229(op.moveTo, false);
         if (target2.path === source.path) throw new PatchError(`Move to: ${op.moveTo} is the same file as ${op.path}`);
         const moved = stateOf5(target2, op.moveTo);
         if (moved.current !== null) throw new PatchError(`Move to: ${op.moveTo} already exists`);
@@ -187203,7 +187203,7 @@ function pruneUndoRecords(undoDir, keep2) {
 function removeUndoRecord(undoDir, id) {
   (0, import_fs150.rmSync)((0, import_path169.join)(undoDir, id), { recursive: true, force: true });
 }
-function undoPatch(undoDir, id, resolve228) {
+function undoPatch(undoDir, id, resolve229) {
   const dir = (0, import_path169.join)(undoDir, id);
   const manifestPath = (0, import_path169.join)(dir, MANIFEST);
   if (!RECORD_ID.test(id) || !(0, import_fs150.existsSync)(manifestPath)) throw new PatchError(`No patch record with id ${id}`);
@@ -187215,7 +187215,7 @@ function undoPatch(undoDir, id, resolve228) {
     throw error2;
   }
   const manifest = readManifest(manifestText2, id);
-  const targets = manifest.files.map((entry2) => resolve228(entry2.path, false));
+  const targets = manifest.files.map((entry2) => resolve229(entry2.path, false));
   const linked = manifest.files.filter((_, index) => targets[index].symlink);
   if (linked.length > 0) {
     throw new PatchError(
@@ -187245,7 +187245,7 @@ function undoPatch(undoDir, id, resolve228) {
   const restored = [];
   for (let index = manifest.files.length - 1; index >= 0; index--) {
     const entry2 = manifest.files[index];
-    const target2 = resolve228(entry2.path, false);
+    const target2 = resolve229(entry2.path, false);
     if (target2.symlink) {
       throw new PatchError(`Refusing to undo patch ${id}: ${entry2.path} is a symbolic link`);
     }
@@ -190143,7 +190143,7 @@ var init_schemas = __esm({
 
 // src/features/effect-journal/provider.ts
 function callProvider(command, request, timeoutMs2 = PROVIDER_TIMEOUT_MS) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let settled = false;
     let stdout = "";
     let invalidOutput = false;
@@ -190152,7 +190152,7 @@ function callProvider(command, request, timeoutMs2 = PROVIDER_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve228(result);
+      resolve229(result);
     };
     let child;
     try {
@@ -190663,7 +190663,7 @@ function toolWorkerScriptPath() {
   return found;
 }
 function waitForWorker(worker, label, timeoutMs2, signal) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const settle3 = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -190686,7 +190686,7 @@ function waitForWorker(worker, label, timeoutMs2, signal) {
     worker.once("message", (message11) => {
       settle3();
       void worker.terminate();
-      if (message11.ok) resolve228(message11.value);
+      if (message11.ok) resolve229(message11.value);
       else reject(new Error(message11.error));
     });
     worker.once("error", (error2) => {
@@ -190709,7 +190709,7 @@ async function runInWorker(task, payload, timeoutMs2, signal) {
 }
 async function runInChildProcess(task, payload, timeoutMs2, signal) {
   const script = toolWorkerScriptPath();
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     if (signal?.aborted) return reject(new Error(`Tool task ${task} was aborted`));
     const child = (0, import_child_process51.spawn)(process.execPath, [script], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     let stdout = "";
@@ -190766,7 +190766,7 @@ async function runInChildProcess(task, payload, timeoutMs2, signal) {
       if (message11 === null || typeof message11 !== "object") {
         return reject(new ChildCrashedError(task, code2, exitSignal));
       }
-      if (message11.ok) resolve228(message11.value);
+      if (message11.ok) resolve229(message11.value);
       else reject(new Error(message11.error));
     });
   });
@@ -190802,8 +190802,8 @@ var init_run_in_worker = __esm({
 
 // src/tools/mermaid-tools.ts
 function moduleRendererResolver() {
-  const resolve228 = import_meta.resolve;
-  return typeof resolve228 === "function" ? resolve228 : null;
+  const resolve229 = import_meta.resolve;
+  return typeof resolve229 === "function" ? resolve229 : null;
 }
 async function renderDiagram(mermaid, options, timeoutMs2, resolveRenderer) {
   let workerBuilt = true;
@@ -191717,12 +191717,12 @@ var init_worker = __esm({
         const installDir = ghidraInstallDir(env2);
         const child = this.child ?? this.start(env2, installDir);
         const id = this.nextId++;
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const timer = setTimeout(() => {
             this.fail(new Error(`Ghidra task ${op} timed out after ${timeoutMs2} ms`));
             this.kill();
           }, timeoutMs2);
-          this.current = { id, op, timeoutMs: timeoutMs2, resolve: resolve228, reject, timer };
+          this.current = { id, op, timeoutMs: timeoutMs2, resolve: resolve229, reject, timer };
           child.stdin.write(`${JSON.stringify({ ...payload, id, op })}
 `);
         });
@@ -192167,7 +192167,7 @@ var init_sqlite_tools = __esm({
 
 // src/tools/gitlab/glab.ts
 function runProcess(file9, args, input = "", options = {}) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_child_process53.execFile)(
       file9,
       args,
@@ -192183,7 +192183,7 @@ function runProcess(file9, args, input = "", options = {}) {
           reject(new Error(redactTokens(`${file9} ${args.slice(0, 2).join(" ")} failed: ${detail2}`)));
           return;
         }
-        resolve228(stdout);
+        resolve229(stdout);
       }
     );
     child.stdin?.on("error", () => {
@@ -192607,7 +192607,7 @@ var init_view = __esm({
     init_trace();
     SYSTEM_CLOCK = {
       now: () => Date.now(),
-      sleep: (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2))
+      sleep: (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2))
     };
     DEFAULT_WATCH_SEC = 100;
     WATCH_POLL_MS = 1e4;
@@ -193750,7 +193750,7 @@ function mediaSettings(env2 = process.env) {
   };
 }
 function runFfmpeg2(args, timeoutMs2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_child_process54.spawn)("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     let settled = false;
@@ -193759,7 +193759,7 @@ function runFfmpeg2(args, timeoutMs2) {
       settled = true;
       clearTimeout(timer);
       if (error2) reject(error2);
-      else resolve228(value);
+      else resolve229(value);
     };
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
@@ -194189,7 +194189,7 @@ function parseEvent(line) {
   }
 }
 function exchange(host, request, timeoutMs2, onEvent) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process55.spawn)("ssh", sshTargetArgs(host), { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
@@ -194202,7 +194202,7 @@ function exchange(host, request, timeoutMs2, onEvent) {
     }, timeoutMs2);
     const done2 = (exitCode) => {
       clearTimeout(timer);
-      resolve228({ exitCode, stderr: stderr.slice(0, DETAIL_CAP_BYTES), timedOut, badLine });
+      resolve229({ exitCode, stderr: stderr.slice(0, DETAIL_CAP_BYTES), timedOut, badLine });
     };
     child.stdin.on("error", () => {
     });
@@ -194510,7 +194510,7 @@ function terminateTree(child, signal) {
   }
 }
 function runGhProcess(args, options) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_node_child_process58.spawn)("gh", args, {
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
@@ -194542,7 +194542,7 @@ function runGhProcess(args, options) {
       if (settled) return;
       settled = true;
       cleanup();
-      resolve228(stdout);
+      resolve229(stdout);
     };
     const stop2 = (reason3) => {
       if (stopped !== void 0 || settled) return;
@@ -195291,7 +195291,7 @@ var init_github_view_cache = __esm({
     LOCK_RETRY_MS2 = 10;
     LOCK_TIMEOUT_MS8 = 2e3;
     LOCK_STALE_MS6 = 3e4;
-    sleep8 = (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2));
+    sleep8 = (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2));
   }
 });
 
@@ -196218,7 +196218,7 @@ var require_instructions = __commonJS({
     "use strict";
     var { constants: fsConstants21, existsSync: existsSync447, fstatSync: fstatSync43, openSync: openSync79, readSync: readSync38, closeSync: closeSync92, readlinkSync: readlinkSync22, realpathSync: realpathSync117, statSync: statSync185 } = require("node:fs");
     var { homedir: homedir80 } = require("node:os");
-    var { dirname: dirname311, isAbsolute: isAbsolute109, join: join596, resolve: resolve228, win32: win32Path3 } = require("node:path");
+    var { dirname: dirname311, isAbsolute: isAbsolute109, join: join596, resolve: resolve229, win32: win32Path3 } = require("node:path");
     var { pathWithin, physicalPath } = require_pathform();
     var INSTRUCTION_NAMES = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md", ".claude/AGENTS.md"];
     var DOCUMENT_EXTENSIONS2 = [".md", ".markdown", ".txt"];
@@ -196240,7 +196240,7 @@ var require_instructions = __commonJS({
     };
     function chainDirectories(dir) {
       const chain = [];
-      for (let d = resolve228(dir); dirname311(d) !== d; d = dirname311(d)) chain.push(d);
+      for (let d = resolve229(dir); dirname311(d) !== d; d = dirname311(d)) chain.push(d);
       return chain;
     }
     function readInstructionFile(file9, warnings, validated) {
@@ -196302,7 +196302,7 @@ var require_instructions = __commonJS({
       try {
         k = realpathSync117(root);
       } catch {
-        k = (platform2 === "win32" ? win32Path3.resolve : resolve228)(root);
+        k = (platform2 === "win32" ? win32Path3.resolve : resolve229)(root);
       }
       return pathWithin(path30, k, platform2);
     });
@@ -196740,18 +196740,18 @@ ${file9}`;
         try {
           return realpathSync117(f);
         } catch {
-          return resolve228(f);
+          return resolve229(f);
         }
       })();
       const configReal = (() => {
         try {
           return realpathSync117(configDirectory);
         } catch {
-          return resolve228(configDirectory);
+          return resolve229(configDirectory);
         }
       })();
       const configNamed = (() => {
-        const abs = resolve228(configDirectory);
+        const abs = resolve229(configDirectory);
         const parentLex = dirname311(abs);
         const name = parentLex === abs ? "" : abs.slice(parentLex.length + 1);
         let parent;
@@ -196769,7 +196769,7 @@ ${file9}`;
         try {
           d = realpathSync117(dir);
         } catch {
-          d = resolve228(dir);
+          d = resolve229(dir);
         }
         return !pathWithin(d, taskDir);
       };
@@ -196777,7 +196777,7 @@ ${file9}`;
         try {
           return realpathSync117(home);
         } catch {
-          return resolve228(home);
+          return resolve229(home);
         }
       })() : null;
       const repoRoot5 = (() => {
@@ -196802,13 +196802,13 @@ ${file9}`;
         try {
           d = realpathSync117(dir);
         } catch {
-          d = resolve228(dir);
+          d = resolve229(dir);
         }
         if (pathWithin(d, configReal) && !inRepo(d)) return "user";
         return (above || d === homeReal) && !inRepo(d) ? "machine" : "repo";
       };
       const importOwner = (target2, owner) => {
-        const lexical = resolve228(target2);
+        const lexical = resolve229(target2);
         let real2;
         try {
           real2 = realpathSync117(target2);
@@ -197724,7 +197724,7 @@ function runCommand4(command, declared, input, timeoutMs2) {
   for (const [param, value] of Object.entries(input)) {
     if (value !== void 0) env2[param] = String(value);
   }
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_child_process58.spawn)("/bin/sh", ["-c", command], {
       cwd: process.cwd(),
       env: env2,
@@ -197743,7 +197743,7 @@ function runCommand4(command, declared, input, timeoutMs2) {
       settled = true;
       if (pid !== void 0) activeCommands.delete(pid);
       clearTimeout(timer);
-      resolve228(result);
+      resolve229(result);
     };
     const collect10 = (stream, chunk3) => {
       const part = chunk3.subarray(0, Math.max(0, CUSTOM_RESULT_LIMIT_BYTES - kept[stream]));
@@ -199021,7 +199021,7 @@ async function readAnswer(response, limit) {
   }
 }
 function wait(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 async function embedBatch2(config5, batch, options) {
   const url2 = `${config5.baseUrl}${ROUTES[config5.provider]}`;
@@ -201446,7 +201446,7 @@ async function settle2(call2, deployment, deadline) {
     );
   }
   if (Date.now() > deadline) throw new Error(`Vercel deployment ${deployment.id} was not ready after 10 minutes.`);
-  await new Promise((resolve228) => setTimeout(resolve228, POLL_MS2));
+  await new Promise((resolve229) => setTimeout(resolve229, POLL_MS2));
   return settle2(call2, await call2("GET", `/v13/deployments/${deployment.id}`), deadline);
 }
 async function blobStores(call2, projectId2, name, request, kept) {
@@ -203502,7 +203502,7 @@ function readProjectPath(path30, workingDirectory) {
   return gathered;
 }
 function getPinned(url2, address, family, signal) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const options = {
       method: "GET",
       headers: { "accept-encoding": "identity" },
@@ -203512,7 +203512,7 @@ function getPinned(url2, address, family, signal) {
         else callback(null, address, family);
       }
     };
-    const request = url2.protocol === "https:" ? (0, import_node_https2.request)(url2, options, resolve228) : (0, import_node_http8.request)(url2, options, resolve228);
+    const request = url2.protocol === "https:" ? (0, import_node_https2.request)(url2, options, resolve229) : (0, import_node_http8.request)(url2, options, resolve229);
     request.on("error", reject);
     request.end();
   });
@@ -203739,7 +203739,7 @@ var init_stored_source = __esm({
 // src/tools/sandbox/runner.ts
 function runProgram2(language, code2, workingDirectory, extraEnv = {}) {
   const { command, args, codeInArgs } = INTERPRETERS2[language];
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const cwd = toolProjectRoot(workingDirectory);
     const env2 = { ...process.env, ...extraEnv };
     const child = (0, import_node_child_process59.spawn)(command, codeInArgs ? [...args, code2] : args, { cwd, env: env2, detached: true, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
@@ -203755,7 +203755,7 @@ function runProgram2(language, code2, workingDirectory, extraEnv = {}) {
       settled = true;
       clearTimeout(timer);
       clearTimeout(grace);
-      resolve228({
+      resolve229({
         stdout: Buffer.concat(out).toString("utf8"),
         stderr: Buffer.concat(err).toString("utf8"),
         exitCode,
@@ -204372,8 +204372,8 @@ async function withTurnLimit(work, limitMs) {
 }
 async function settleWithin(work, ms2) {
   let timer;
-  const limit = new Promise((resolve228) => {
-    timer = setTimeout(resolve228, ms2);
+  const limit = new Promise((resolve229) => {
+    timer = setTimeout(resolve229, ms2);
   });
   try {
     await Promise.race([work, limit]);
@@ -204868,12 +204868,12 @@ async function startIngress(options) {
       }
     });
   }
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(options.port, "127.0.0.1", () => {
       server.off("error", reject);
       const { port } = server.address();
-      resolve228({
+      resolve229({
         port,
         close: () => new Promise((done2, fail45) => {
           server.close((error2) => error2 ? fail45(error2) : done2());
@@ -204937,7 +204937,7 @@ async function serve(request, response, routes, expected, maxBytes) {
   }
 }
 function readBody6(request, maxBytes) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let size = 0;
     let tooLarge4 = false;
@@ -204949,7 +204949,7 @@ function readBody6(request, maxBytes) {
       }
       chunks.push(chunk3);
     });
-    request.on("end", () => resolve228(tooLarge4 ? "too-large" : Buffer.concat(chunks).toString("utf8")));
+    request.on("end", () => resolve229(tooLarge4 ? "too-large" : Buffer.concat(chunks).toString("utf8")));
     request.on("error", reject);
   });
 }
@@ -204981,7 +204981,7 @@ var init_http = __esm({
 
 // src/mail/isolated.ts
 function claudeReply(prompt) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_node_child_process60.execFile)(
       "claude",
       [...CLAUDE_ARGS],
@@ -205001,7 +205001,7 @@ function claudeReply(prompt) {
           reject(new Error(`claude mail run failed${detail2 ? `: ${detail2}` : ""}`));
           return;
         }
-        resolve228(stdout);
+        resolve229(stdout);
       }
     );
     child.stdin?.on("error", () => void 0);
@@ -205402,8 +205402,8 @@ var init_fast_agent = __esm({
       constructor(input, onText) {
         this.input = input;
         this.onText = onText;
-        this.done = new Promise((resolve228, reject) => {
-          this.resolveDone = resolve228;
+        this.done = new Promise((resolve229, reject) => {
+          this.resolveDone = resolve229;
           this.rejectDone = reject;
         });
         this.done.catch(() => void 0);
@@ -205666,12 +205666,12 @@ var init_fast_agent = __esm({
         return Promise.reject(error2);
       }
       const child = spawned2;
-      return new Promise((resolve228, reject) => {
+      return new Promise((resolve229, reject) => {
         let started = false;
         child.once("spawn", () => {
           started = true;
           trackChild2(child, dir);
-          resolve228(new FastSession(child, dir, options));
+          resolve229(new FastSession(child, dir, options));
         });
         child.once("error", (error2) => {
           if (started) return;
@@ -205791,8 +205791,8 @@ async function openMouthWithSilenceLimit(open11, options, silenceMs) {
 function startUtterance(link7, options, onAudio, active3, silenceMs) {
   let resolveDone;
   let rejectDone;
-  const done2 = new Promise((resolve228, reject) => {
-    resolveDone = resolve228;
+  const done2 = new Promise((resolve229, reject) => {
+    resolveDone = resolve229;
     rejectDone = reject;
   });
   done2.catch(() => {
@@ -207653,7 +207653,7 @@ function connectWebSocket(url2, headers = {}, timeoutMs2 = 15e3) {
   }
   const port = target2.port === "" ? secure ? 443 : 80 : Number(target2.port);
   const key = (0, import_node_crypto85.randomBytes)(16).toString("base64");
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const options = {
       hostname: target2.hostname,
       port,
@@ -207679,7 +207679,7 @@ function connectWebSocket(url2, headers = {}, timeoutMs2 = 15e3) {
       }
       const connection = new WsConnection(socket, true);
       if (head.length > 0) connection.push(head);
-      resolve228(connection);
+      resolve229(connection);
       setImmediate(() => connection.start());
     });
     request.on("response", (response) => {
@@ -209478,7 +209478,7 @@ var init_realtime = __esm({
         await this.waitReady();
       }
       waitReady() {
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const timer = setTimeout(() => reject(new Error("session: not started in time")), SESSION_READY_TIMEOUT_MS);
           const poll = setInterval(() => {
             if (this.closed) {
@@ -209488,7 +209488,7 @@ var init_realtime = __esm({
             } else if (this.ready) {
               clearInterval(poll);
               clearTimeout(timer);
-              resolve228();
+              resolve229();
             }
           }, 20);
         });
@@ -211464,13 +211464,13 @@ async function resolveSecret2(raw, source, env2 = process.env) {
 }
 function runSecretCommand3(command, env2) {
   const [file9, args] = process.platform === "win32" ? ["cmd", ["/d", "/s", "/c", command]] : ["/bin/sh", ["-c", command]];
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     (0, import_child_process64.execFile)(file9, args, { env: env2, timeout: COMMAND_TIMEOUT_MS2, windowsHide: true }, (error2, stdout) => {
       if (error2) {
         reject(new Error(`!command for a secret value failed (exit ${String(error2.code ?? "unknown")})`));
         return;
       }
-      resolve228(stdout.trim());
+      resolve229(stdout.trim());
     });
   });
 }
@@ -211620,12 +211620,12 @@ function toStored(response, binding, keptRefreshToken) {
 function openBrowser(url2, env2) {
   const configured = env2.BROWSER?.trim();
   const [command, args] = configured ? [configured, [url2]] : platformOpener(url2);
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process65.spawn)(command, args, { env: env2, stdio: "ignore", detached: true, windowsHide: true });
-    child.once("error", () => resolve228());
+    child.once("error", () => resolve229());
     child.once("spawn", () => {
       child.unref();
-      resolve228();
+      resolve229();
     });
   });
 }
@@ -211637,8 +211637,8 @@ function platformOpener(url2) {
 function listenForCallback(state) {
   let resolveCode = () => void 0;
   let rejectCode = () => void 0;
-  const code2 = new Promise((resolve228, reject) => {
-    resolveCode = resolve228;
+  const code2 = new Promise((resolve229, reject) => {
+    resolveCode = resolve229;
     rejectCode = reject;
   });
   code2.catch(() => void 0);
@@ -211666,7 +211666,7 @@ function listenForCallback(state) {
     respond3(res, 200, "Signed in. You can close this tab.");
     resolveCode(value);
   });
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
@@ -211675,7 +211675,7 @@ function listenForCallback(state) {
         reject(new Error("the callback listener has no port"));
         return;
       }
-      resolve228({
+      resolve229({
         redirectUri: `http://127.0.0.1:${address.port}/callback`,
         code: code2,
         close: () => {
@@ -211801,7 +211801,7 @@ function headerValue4(value, label) {
   return value;
 }
 function runGcloudAccessToken(env2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     (0, import_child_process66.execFile)(
       "gcloud",
       ["auth", "print-access-token"],
@@ -211816,7 +211816,7 @@ function runGcloudAccessToken(env2) {
           reject(new Error("gcloud auth print-access-token returned an empty token"));
           return;
         }
-        resolve228(token);
+        resolve229(token);
       }
     );
   });
@@ -212172,7 +212172,7 @@ async function knockUntilDecided(options) {
     if (Date.now() >= deadline) return "timeout";
     await options.send();
     if (options.isDecided()) return "decided";
-    await new Promise((resolve228) => setTimeout(resolve228, interval));
+    await new Promise((resolve229) => setTimeout(resolve229, interval));
   }
   return "decided";
 }
@@ -212200,7 +212200,7 @@ function runEnv(env2) {
   return token ? { ...childEnv3(env2), CLAUDE_CODE_OAUTH_TOKEN: token } : childEnv3(env2);
 }
 function runClaude(run13) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     let settled = false;
     let timer;
     const settle3 = (action) => {
@@ -212225,7 +212225,7 @@ function runClaude(run13) {
     child.stdin.on("error", () => {
     });
     child.on("error", (error2) => settle3(() => reject(error2)));
-    child.on("close", (code2) => settle3(() => resolve228({ code: code2, stdout, stderr })));
+    child.on("close", (code2) => settle3(() => resolve229({ code: code2, stdout, stderr })));
     child.stdin.end(run13.input);
   });
 }
@@ -213023,7 +213023,7 @@ var init_client6 = __esm({
         super("outcome_unknown: the send under this key has no recorded task; it was not sent again");
       }
     };
-    sleep9 = (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2));
+    sleep9 = (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2));
   }
 });
 
@@ -215333,7 +215333,7 @@ function executeInResearchRunner(researchSessionID, projectRoot2, code2, timeout
   }
   const active3 = runner;
   const id = active3.nextId++;
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const timer = setTimeout(() => {
       if (active3.stopReason !== null) return;
       active3.pending.delete(id);
@@ -215344,7 +215344,7 @@ function executeInResearchRunner(researchSessionID, projectRoot2, code2, timeout
     active3.pending.set(id, {
       resolve: (reply10) => {
         clearTimeout(timer);
-        resolve228(reply10);
+        resolve229(reply10);
       },
       reject: (error2) => {
         clearTimeout(timer);
@@ -215367,7 +215367,7 @@ async function terminate3(runner, reason3) {
     failRunner(runner, stop2);
     return;
   }
-  const exited = new Promise((resolve228) => child.once("exit", () => resolve228()));
+  const exited = new Promise((resolve229) => child.once("exit", () => resolve229()));
   killRunnerTree(child);
   await exited;
 }
@@ -215945,7 +215945,7 @@ function lookupTo(addresses) {
   };
 }
 function requestOnce(url2, addresses, signal) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const request = import_node_https4.default.request(
       url2,
       {
@@ -215954,7 +215954,7 @@ function requestOnce(url2, addresses, signal) {
         lookup: lookupTo(addresses),
         signal
       },
-      resolve228
+      resolve229
     );
     request.on("error", reject);
     request.end();
@@ -226355,8 +226355,8 @@ async function readErrorBody2(response, maxChars) {
     };
     return await Promise.race([
       read(),
-      new Promise((resolve228) => {
-        timer = setTimeout(() => resolve228(void 0), 1e3);
+      new Promise((resolve229) => {
+        timer = setTimeout(() => resolve229(void 0), 1e3);
       })
     ]);
   } catch {
@@ -226508,7 +226508,7 @@ async function resolveRequest(request, env2 = process.env, fetchFn = fetch) {
   const controller = new AbortController();
   let timer;
   const timeoutMs2 = resolveRequestTimeoutMs(env2);
-  const timeoutPromise = new Promise((resolve228, reject) => {
+  const timeoutPromise = new Promise((resolve229, reject) => {
     timer = setTimeout(() => {
       controller.abort();
       reject(new Error("jev request timed out after " + timeoutMs2 + "ms"));
@@ -231527,7 +231527,7 @@ function runWikiGraph(root, query) {
     throw new Error("graph mode off: set OMC_WIKI_GRAPH=1 and add a ## Relations section to .omc/wiki/SCHEMA.md");
   }
   const graph = buildGraph(root, readAllPages(root), query.includeStale === true);
-  const resolve228 = (name) => {
+  const resolve229 = (name) => {
     const filename = resolvePageReference(root, name);
     if (!graph.pages.has(filename)) throw new Error(`page not found: ${name}`);
     return filename;
@@ -231535,7 +231535,7 @@ function runWikiGraph(root, query) {
   let text18;
   switch (query.op) {
     case "neighbors": {
-      const node = resolve228(requireArg(query.node, "node"));
+      const node = resolve229(requireArg(query.node, "node"));
       text18 = [
         ...graph.edges.filter((e) => e.from === node).map((e) => `out  ${edgeLine(e)}`),
         ...graph.edges.filter((e) => e.to === node).map((e) => `in   ${edgeLine(e)}`)
@@ -231543,7 +231543,7 @@ function runWikiGraph(root, query) {
       break;
     }
     case "backlinks": {
-      const node = resolve228(requireArg(query.node, "node"));
+      const node = resolve229(requireArg(query.node, "node"));
       text18 = [
         ...graph.edges.filter((e) => e.to === node).map((e) => `relation ${edgeLine(e)}`),
         ...graph.links.filter((l) => l.to === node).map((l) => `link ${l.from} -> ${l.to}`)
@@ -231551,10 +231551,10 @@ function runWikiGraph(root, query) {
       break;
     }
     case "traverse":
-      text18 = traverse(graph, resolve228(requireArg(query.from, "from")), query.hops ?? 1);
+      text18 = traverse(graph, resolve229(requireArg(query.from, "from")), query.hops ?? 1);
       break;
     case "path":
-      text18 = shortestPath(graph, resolve228(requireArg(query.from, "from")), resolve228(requireArg(query.to, "to")));
+      text18 = shortestPath(graph, resolve229(requireArg(query.from, "from")), resolve229(requireArg(query.to, "to")));
       break;
     case "timeline":
       text18 = timeline(graph, query.since);
@@ -238169,10 +238169,10 @@ async function runPolicy({ dir, invocationId, file: file9, outputs, mask: mask2 
   }
 }
 function runTool(command, args, timeoutMs2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     (0, import_node_child_process62.execFile)(command, args, { timeout: timeoutMs2, maxBuffer: 8 << 20, encoding: "utf8", windowsHide: true }, (error2, stdout) => {
-      if (!error2) return resolve228(stdout);
-      if (error2.code === "ENOENT") return resolve228(UNAVAILABLE);
+      if (!error2) return resolve229(stdout);
+      if (error2.code === "ENOENT") return resolve229(UNAVAILABLE);
       reject(new Error(`${command} ${error2.killed ? "passed the time limit" : "failed"}`));
     });
   });
@@ -246410,7 +246410,7 @@ var init_protocol3 = __esm({
               return;
             }
             const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-            await new Promise((resolve228) => setTimeout(resolve228, pollInterval));
+            await new Promise((resolve229) => setTimeout(resolve229, pollInterval));
             options?.signal?.throwIfAborted();
           }
         } catch (error2) {
@@ -246427,7 +246427,7 @@ var init_protocol3 = __esm({
        */
       request(request, resultSchema, options) {
         const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           const earlyReject = (error2) => {
             reject(error2);
           };
@@ -246505,7 +246505,7 @@ var init_protocol3 = __esm({
               if (!parseResult.success) {
                 reject(parseResult.error);
               } else {
-                resolve228(parseResult.data);
+                resolve229(parseResult.data);
               }
             } catch (error2) {
               reject(error2);
@@ -246767,12 +246767,12 @@ var init_protocol3 = __esm({
           }
         } catch {
         }
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           if (signal.aborted) {
             reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
             return;
           }
-          const timeoutId = setTimeout(resolve228, interval);
+          const timeoutId = setTimeout(resolve229, interval);
           signal.addEventListener("abort", () => {
             clearTimeout(timeoutId);
             reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -249799,7 +249799,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve228.call(this, root, ref);
+      let _sch = resolve229.call(this, root, ref);
       if (_sch === void 0) {
         const schema4 = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
@@ -249826,7 +249826,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve228(root, ref) {
+    function resolve229(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -250690,7 +250690,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve228(baseURI, relativeURI, options) {
+    function resolve229(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -251081,7 +251081,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize: normalize19,
-      resolve: resolve228,
+      resolve: resolve229,
       resolveComponent,
       equal,
       serialize,
@@ -254958,12 +254958,12 @@ var require_isexe = __commonJS({
         if (typeof Promise !== "function") {
           throw new TypeError("callback not provided");
         }
-        return new Promise(function(resolve228, reject) {
+        return new Promise(function(resolve229, reject) {
           isexe(path30, options || {}, function(er, is) {
             if (er) {
               reject(er);
             } else {
-              resolve228(is);
+              resolve229(is);
             }
           });
         });
@@ -255029,27 +255029,27 @@ var require_which = __commonJS({
         opt2 = {};
       const { pathEnv, pathExt, pathExtExe } = getPathInfo(cmd, opt2);
       const found = [];
-      const step = (i) => new Promise((resolve228, reject) => {
+      const step = (i) => new Promise((resolve229, reject) => {
         if (i === pathEnv.length)
-          return opt2.all && found.length ? resolve228(found) : reject(getNotFoundError(cmd));
+          return opt2.all && found.length ? resolve229(found) : reject(getNotFoundError(cmd));
         const ppRaw = pathEnv[i];
         const pathPart = /^".*"$/.test(ppRaw) ? ppRaw.slice(1, -1) : ppRaw;
         const pCmd = path30.join(pathPart, cmd);
         const p = !pathPart && /^\.[\\\/]/.test(cmd) ? cmd.slice(0, 2) + pCmd : pCmd;
-        resolve228(subStep(p, i, 0));
+        resolve229(subStep(p, i, 0));
       });
-      const subStep = (p, i, ii) => new Promise((resolve228, reject) => {
+      const subStep = (p, i, ii) => new Promise((resolve229, reject) => {
         if (ii === pathExt.length)
-          return resolve228(step(i + 1));
+          return resolve229(step(i + 1));
         const ext = pathExt[ii];
         isexe(p + ext, { pathExt: pathExtExe }, (er, is) => {
           if (!er && is) {
             if (opt2.all)
               found.push(p + ext);
             else
-              return resolve228(p + ext);
+              return resolve229(p + ext);
           }
-          return resolve228(subStep(p, i, ii + 1));
+          return resolve229(subStep(p, i, ii + 1));
         });
       });
       return cb ? step(0).then((res) => cb(null, res), cb) : step(0);
@@ -255459,7 +255459,7 @@ var init_stdio2 = __esm({
         if (this._process) {
           throw new Error("StdioClientTransport already started! If using Client class, note that connect() calls start() automatically.");
         }
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           this._process = (0, import_cross_spawn.default)(this._serverParams.command, this._serverParams.args ?? [], {
             // merge default env with server env because mcp server needs some env vars
             env: {
@@ -255476,7 +255476,7 @@ var init_stdio2 = __esm({
             this.onerror?.(error2);
           });
           this._process.on("spawn", () => {
-            resolve228();
+            resolve229();
           });
           this._process.on("close", (_code) => {
             this._process = void 0;
@@ -255541,22 +255541,22 @@ var init_stdio2 = __esm({
         if (this._process) {
           const processToClose = this._process;
           this._process = void 0;
-          const closePromise = new Promise((resolve228) => {
+          const closePromise = new Promise((resolve229) => {
             processToClose.once("close", () => {
-              resolve228();
+              resolve229();
             });
           });
           try {
             processToClose.stdin?.end();
           } catch {
           }
-          await Promise.race([closePromise, new Promise((resolve228) => setTimeout(resolve228, 2e3).unref())]);
+          await Promise.race([closePromise, new Promise((resolve229) => setTimeout(resolve229, 2e3).unref())]);
           if (processToClose.exitCode === null) {
             try {
               processToClose.kill("SIGTERM");
             } catch {
             }
-            await Promise.race([closePromise, new Promise((resolve228) => setTimeout(resolve228, 2e3).unref())]);
+            await Promise.race([closePromise, new Promise((resolve229) => setTimeout(resolve229, 2e3).unref())]);
           }
           if (processToClose.exitCode === null) {
             try {
@@ -255568,15 +255568,15 @@ var init_stdio2 = __esm({
         this._readBuffer.clear();
       }
       send(message11) {
-        return new Promise((resolve228) => {
+        return new Promise((resolve229) => {
           if (!this._process?.stdin) {
             throw new Error("Not connected");
           }
           const json = serializeMessage(message11);
           if (this._process.stdin.write(json)) {
-            resolve228();
+            resolve229();
           } else {
-            this._process.stdin.once("drain", resolve228);
+            this._process.stdin.once("drain", resolve229);
           }
         });
       }
@@ -257596,7 +257596,7 @@ var init_sse = __esm({
         const baseFetch = this?._eventSourceInit?.fetch ?? this._fetch ?? fetch;
         const fetchImpl = this._followRedirects ? baseFetch : fetchWithinOrigin(baseFetch);
         let redirect;
-        return new Promise((resolve228, reject) => {
+        return new Promise((resolve229, reject) => {
           this._eventSource = new EventSource(this._url.href, {
             ...this._eventSourceInit,
             fetch: async (url2, init) => {
@@ -257618,7 +257618,7 @@ var init_sse = __esm({
           this._abortController = new AbortController();
           this._eventSource.onerror = (event) => {
             if (event.code === 401 && this._authProvider) {
-              this._authThenStart().then(resolve228, reject);
+              this._authThenStart().then(resolve229, reject);
               return;
             }
             const error2 = new SseError(event.code, redirect ?? event.message, event);
@@ -257640,7 +257640,7 @@ var init_sse = __esm({
               void this.close();
               return;
             }
-            resolve228();
+            resolve229();
           });
           this._eventSource.onmessage = (event) => {
             const messageEvent = event;
@@ -258353,11 +258353,11 @@ function registeredPort(file9) {
   }
 }
 function listenOn(listener, port) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     listener.once("error", reject);
     listener.listen(port, "127.0.0.1", () => {
       listener.off("error", reject);
-      resolve228();
+      resolve229();
     });
   });
 }
@@ -258388,9 +258388,9 @@ async function openSession2(key, serverUrl) {
     provider: new FileOAuthProvider(file9, redirect),
     serverUrl,
     redirect,
-    close: () => new Promise((resolve228) => {
+    close: () => new Promise((resolve229) => {
       listener.closeAllConnections();
-      listener.close(() => resolve228());
+      listener.close(() => resolve229());
     })
   };
   holder.session = session;
@@ -258726,7 +258726,7 @@ async function startWithRetries(key, config5) {
       if (error2 instanceof AuthorizationRequired || error2 instanceof LocalError) throw error2;
       lastError = error2;
       if (attempt3 < START_ATTEMPTS && epoch === closeEpoch) {
-        await new Promise((resolve228) => setTimeout(resolve228, START_RETRY_DELAY_MS));
+        await new Promise((resolve229) => setTimeout(resolve229, START_RETRY_DELAY_MS));
       }
     }
   }
@@ -258980,7 +258980,7 @@ function helperError(stdout, exitCode) {
   return new DesktopError("backend_unavailable", `The AT-SPI helper failed (exit ${exitCode ?? "signal"}).`);
 }
 function runHelper(command, input, timeoutMs2, onTimeout) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_node_child_process64.spawn)("python3", [dumpScriptPath(), command], { stdio: ["pipe", "pipe", "ignore"] });
     let stdout = "";
     let size = 0;
@@ -259006,7 +259006,7 @@ function runHelper(command, input, timeoutMs2, onTimeout) {
       stdout += chunk3;
     });
     child.on("error", () => settle3(() => reject(new DesktopError("backend_unavailable", "python3 is not available."))));
-    child.on("close", (exitCode) => settle3(() => resolve228({ stdout, exitCode })));
+    child.on("close", (exitCode) => settle3(() => resolve229({ stdout, exitCode })));
     child.stdin.on("error", () => void 0);
     child.stdin.end(input === void 0 ? "" : JSON.stringify(input));
   });
@@ -261119,11 +261119,11 @@ function __metadata(metadataKey, metadataValue) {
 }
 function __awaiter(thisArg, _arguments, P3, generator) {
   function adopt(value) {
-    return value instanceof P3 ? value : new P3(function(resolve228) {
-      resolve228(value);
+    return value instanceof P3 ? value : new P3(function(resolve229) {
+      resolve229(value);
     });
   }
-  return new (P3 || (P3 = Promise))(function(resolve228, reject) {
+  return new (P3 || (P3 = Promise))(function(resolve229, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -261139,7 +261139,7 @@ function __awaiter(thisArg, _arguments, P3, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve228(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve229(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -261317,14 +261317,14 @@ function __asyncValues(o) {
   }, i);
   function verb(n) {
     i[n] = o[n] && function(v) {
-      return new Promise(function(resolve228, reject) {
-        v = o[n](v), settle3(resolve228, reject, v.done, v.value);
+      return new Promise(function(resolve229, reject) {
+        v = o[n](v), settle3(resolve229, reject, v.done, v.value);
       });
     };
   }
-  function settle3(resolve228, reject, d, v) {
+  function settle3(resolve229, reject, d, v) {
     Promise.resolve(v).then(function(v2) {
-      resolve228({ value: v2, done: d });
+      resolve229({ value: v2, done: d });
     }, reject);
   }
 }
@@ -261743,9 +261743,9 @@ var require_async = __commonJS({
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.waitForTick = void 0;
     exports2.waitForTick = function() {
-      return new Promise(function(resolve228) {
+      return new Promise(function(resolve229) {
         setTimeout(function() {
-          return resolve228();
+          return resolve229();
         }, 0);
       });
     };
@@ -270488,12 +270488,12 @@ var require_CustomFontSubsetEmbedder = __commonJS({
         };
         CustomFontSubsetEmbedder2.prototype.serializeFont = function() {
           var _this = this;
-          return new Promise(function(resolve228, reject) {
+          return new Promise(function(resolve229, reject) {
             var parts = [];
             _this.subset.encodeStream().on("data", function(bytes7) {
               return parts.push(bytes7);
             }).on("end", function() {
-              return resolve228(utils_1.mergeUint8Arrays(parts));
+              return resolve229(utils_1.mergeUint8Arrays(parts));
             }).on("error", function(err) {
               return reject(err);
             });
@@ -283195,14 +283195,14 @@ ${INCOMPLETE_NOTE}`;
     }
     function waitFor(pending, signal) {
       if (!signal) return pending;
-      return new Promise((resolve228, reject) => {
+      return new Promise((resolve229, reject) => {
         const onAbort = () => reject(signal.reason ?? new Error("request aborted"));
         signal.addEventListener("abort", onAbort, { once: true });
         if (signal.aborted) onAbort();
         pending.then(
           (value) => {
             signal.removeEventListener("abort", onAbort);
-            resolve228(value);
+            resolve229(value);
           },
           (error2) => {
             signal.removeEventListener("abort", onAbort);
@@ -284450,7 +284450,7 @@ var require_claude_child = __commonJS({
     var { spawn: spawn76 } = require("node:child_process");
     var { accessSync: accessSync12, closeSync: closeSync92, constants: fsConstants21, mkdtempSync: mkdtempSync36, openSync: openSync79, readSync: readSync38, rmSync: rmSync114, statSync: statSync185 } = require("node:fs");
     var { tmpdir: tmpdir46 } = require("node:os");
-    var { delimiter: delimiter18, join: join596, resolve: resolve228 } = require("node:path");
+    var { delimiter: delimiter18, join: join596, resolve: resolve229 } = require("node:path");
     var { stripOverrides, stripProviderEnv } = require_env();
     var { starterCommand, windowsPathDirs } = require_settings();
     var CHILD_TIMEOUT_MS = 24e4;
@@ -284510,7 +284510,7 @@ var require_claude_child = __commonJS({
       const names2 = process.platform === "win32" ? ["claude.exe", "claude.cmd"] : ["claude"];
       for (const name of names2) {
         for (const dir of childPath(env2)) {
-          const candidate = resolve228(dir, name);
+          const candidate = resolve229(dir, name);
           if (isExecutableFile4(candidate)) return candidate;
         }
       }
@@ -284525,14 +284525,14 @@ var require_claude_child = __commonJS({
       return child;
     }
     function runClaudeChild3({ env: env2, role, model, prompt, timeoutMs: timeoutMs2 = CHILD_TIMEOUT_MS, binary = childBinary(env2), maxTurns, jsonSchema }) {
-      return new Promise((resolve229) => {
+      return new Promise((resolve230) => {
         let workDir2;
         let cleanEnv;
         try {
           workDir2 = mkdtempSync36(join596(tmpdir46(), "claude-child-"));
           cleanEnv = childEnv5(env2);
         } catch (error2) {
-          resolve229({ code: null, signal: null, stdout: "", stderr: "", timedOut: false, error: error2.code || error2.message });
+          resolve230({ code: null, signal: null, stdout: "", stderr: "", timedOut: false, error: error2.code || error2.message });
           return;
         }
         let stdout = "";
@@ -284546,7 +284546,7 @@ var require_claude_child = __commonJS({
           settled = true;
           clearTimeout(timer);
           rmSync114(workDir2, { recursive: true, force: true });
-          resolve229({ stdout, stderr, timedOut, ...result });
+          resolve230({ stdout, stderr, timedOut, ...result });
         };
         try {
           child = startChild2({ binary: binary === "claude" ? childBinary(env2) : binary, args: safeCallArgs({ model, role, maxTurns, jsonSchema }), env: cleanEnv, cwd: workDir2, prompt });
@@ -286694,7 +286694,7 @@ async function withMailboxLock(teamName, workerName, cwd, fn) {
   while (Date.now() < deadline) {
     const result = await withLock3(lockDir, fn);
     if (result.ok) return result.value;
-    await new Promise((resolve228) => setTimeout(resolve228, delayMs));
+    await new Promise((resolve229) => setTimeout(resolve229, delayMs));
     delayMs = Math.min(delayMs * 2, 200);
   }
   throw new Error(`Failed to acquire mailbox lock for ${workerName} after ${timeoutMs2}ms`);
@@ -286872,7 +286872,7 @@ async function teamCreateTask(teamName, task, cwd) {
       return taskLock.value;
     });
     if (result.ok) return result.value;
-    await new Promise((resolve228) => setTimeout(resolve228, delayMs));
+    await new Promise((resolve229) => setTimeout(resolve229, delayMs));
     delayMs = Math.min(delayMs * 2, 200);
   }
   throw new Error(`Failed to acquire task creation lock for team ${teamName} after ${timeoutMs2}ms`);
@@ -286942,7 +286942,7 @@ async function teamUpdateTask(teamName, taskId, updates, cwd) {
       return normalized;
     });
     if (result.ok) return result.value;
-    await new Promise((resolve228) => setTimeout(resolve228, delayMs));
+    await new Promise((resolve229) => setTimeout(resolve229, delayMs));
     delayMs = Math.min(delayMs * 2, 200);
   }
   throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs2}ms`);
@@ -287075,7 +287075,7 @@ async function completionRefusalFor(teamName, cwd, ownerName, wtPath, autoMerge)
     const check2 = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
     const retry = blocked !== void 0 || INDEX_LOCK_FAILURE.test(commitError ?? check2.error ?? "");
     if (retry && attempt3 < COMPLETION_ATTEMPTS) {
-      await new Promise((resolve228) => setTimeout(resolve228, COMPLETION_RETRY_MS));
+      await new Promise((resolve229) => setTimeout(resolve229, COMPLETION_RETRY_MS));
       continue;
     }
     if (blocked !== void 0) return `worker ${ownerName} has ${blocked} at completion`;
@@ -288156,7 +288156,7 @@ async function withLegacyDispatchLockDir(lockDir, deadline, timedOut, fn) {
       continue;
     }
     if (Date.now() >= deadline) throw timedOut();
-    await new Promise((resolve228) => setTimeout(resolve228, pollMs));
+    await new Promise((resolve229) => setTimeout(resolve229, pollMs));
     pollMs = Math.min(pollMs * 2, LEGACY_LOCK_MAX_POLL_MS);
   }
   try {
@@ -291344,7 +291344,7 @@ function mergeAlters(repoRoot5, leader, base, changed) {
     (0, import_node_fs228.rmSync)(dir, { recursive: true, force: true });
   }
 }
-function leaderUndid(repoRoot5, base, commit, leaderSha) {
+function pathMergeAlters(repoRoot5, base, commit, leaderSha) {
   const missing = changedPaths2(repoRoot5, leaderSha, commit);
   for (const [path30, change2] of changedPaths2(repoRoot5, base, commit)) {
     const leader = missing.get(path30)?.from;
@@ -291354,6 +291354,63 @@ function leaderUndid(repoRoot5, base, commit, leaderSha) {
     if (regular && mergeAlters(repoRoot5, leader.sha, change2.from.sha, change2.to.sha)) return true;
   }
   return false;
+}
+function mergeTreeAlters(repoRoot5, base, commit, leaderSha) {
+  const objects = (0, import_node_path237.resolve)(repoRoot5, git13(repoRoot5, "rev-parse", "--git-path", "objects").toString("utf-8").replace(/\r?\n$/, ""));
+  const dir = (0, import_node_fs228.mkdtempSync)((0, import_node_path237.join)((0, import_node_os49.tmpdir)(), "omc-undone-"));
+  const env2 = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  for (const role of ["AUTHOR", "COMMITTER"]) {
+    env2[`GIT_${role}_NAME`] = "omc";
+    env2[`GIT_${role}_EMAIL`] = "omc@localhost";
+  }
+  const run13 = (...args) => (0, import_node_child_process82.execFileSync)("git", args, {
+    cwd: dir,
+    env: env2,
+    stdio: "pipe",
+    windowsHide: true,
+    maxBuffer: MAX_BUFFER
+  }).toString("utf-8");
+  try {
+    run13("init", "-q", "--bare", "--template=", `--object-format=${leaderSha.length === 64 ? "sha256" : "sha1"}`, ".");
+    (0, import_node_fs228.mkdirSync)((0, import_node_path237.join)(dir, "objects", "info"), { recursive: true });
+    (0, import_node_fs228.writeFileSync)((0, import_node_path237.join)(dir, "objects", "info", "alternates"), `${objects}
+`);
+    const snapshot = (tree2, ...parents) => run13("commit-tree", `${tree2}^{tree}`, ...parents.flatMap((parent) => ["-p", parent]), "-m", "omc").trim();
+    const from = snapshot(run13("rev-parse", "--verify", `${base}^{commit}`).trim());
+    const ours = snapshot(leaderSha, from);
+    const theirs = snapshot(commit, from);
+    let merged;
+    try {
+      merged = run13(
+        "-c",
+        "core.attributesFile=",
+        "-c",
+        "merge.renames=true",
+        "-c",
+        "merge.directoryRenames=true",
+        "merge-tree",
+        "--write-tree",
+        "-z",
+        "--name-only",
+        "--no-messages",
+        ours,
+        theirs
+      );
+    } catch (err) {
+      const failure19 = err;
+      if (failure19.status === 129) return void 0;
+      if (failure19.status !== 1 || !failure19.stdout) throw err;
+      merged = failure19.stdout.toString("utf-8");
+    }
+    const [tree, ...conflicts2] = merged.split("\0").filter(Boolean);
+    const conflicted = new Set(conflicts2);
+    return run13("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", ours, tree).split("\0").some((path30) => path30 !== "" && !conflicted.has(path30));
+  } finally {
+    (0, import_node_fs228.rmSync)(dir, { recursive: true, force: true });
+  }
+}
+function leaderUndid(repoRoot5, base, commit, leaderSha) {
+  return mergeTreeAlters(repoRoot5, base, commit, leaderSha) ?? pathMergeAlters(repoRoot5, base, commit, leaderSha);
 }
 var import_node_child_process82, import_node_fs228, import_node_os49, import_node_path237, MAX_BUFFER;
 var init_undone_change = __esm({
@@ -292484,8 +292541,8 @@ ${dirtyFiles.map((f) => `- \`${f}\``).join("\n")}`;
         try {
           const reason3 = await Promise.race([
             processWorker(entry2, deadline),
-            new Promise((resolve228) => {
-              timer = setTimeout(() => resolve228("drain-timeout"), remaining);
+            new Promise((resolve229) => {
+              timer = setTimeout(() => resolve229("drain-timeout"), remaining);
               timer.unref?.();
             })
           ]);
@@ -293066,7 +293123,7 @@ async function waitForRecoveryGateRecord(path30, expected, timeoutMs2, pollInter
   while (Date.now() < deadline) {
     if (await matches2(path30)) return "matched";
     if (stopPath && await matches2(stopPath)) return "stopped";
-    await new Promise((resolve228) => setTimeout(resolve228, pollIntervalMs));
+    await new Promise((resolve229) => setTimeout(resolve229, pollIntervalMs));
   }
   return "timeout";
 }
@@ -293429,7 +293486,7 @@ async function awaitAutoMergeServiceFlush(teamName, cwd, descriptor, options = {
     if (status2.state === "drained") return { state: "drained", unmerged: status2.unmerged };
     if (status2.state === "ended" || !autoMergeServiceAlive(status2)) return { state: "not_running" };
     if (Date.now() >= deadline) return { state: "timeout" };
-    await new Promise((resolve228) => setTimeout(resolve228, pollMs));
+    await new Promise((resolve229) => setTimeout(resolve229, pollMs));
   }
 }
 function describeAutoMergeService(teamName, cwd) {
@@ -293568,7 +293625,7 @@ async function handOffAutoMergeService(teamName, cwd, instanceId2) {
           reason: `readiness not confirmed after ${AUTO_MERGE_SERVICE_READY_WAIT_MS / 1e3} s (last report: ${last ?? "none"}); the service process ${childPid} is still running; check: omc team status ${teamName}`
         };
       }
-      await new Promise((resolve228) => setTimeout(resolve228, AUTO_MERGE_SERVICE_READY_POLL_MS));
+      await new Promise((resolve229) => setTimeout(resolve229, AUTO_MERGE_SERVICE_READY_POLL_MS));
     }
   } finally {
     (0, import_fs263.closeSync)(logFd);
@@ -293579,7 +293636,7 @@ function setAutoMergePaused(teamName, paused) {
 }
 async function runAutoMergeServiceLoop(input, options = {}) {
   const pollIntervalMs = options.pollIntervalMs ?? AUTO_MERGE_SERVICE_POLL_MS;
-  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2)));
+  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2)));
   let failures = 0;
   let lastReason;
   const report6 = (reason3) => {
@@ -294176,7 +294233,7 @@ async function waitForStartupEvidenceBudget(hasEvidence, budgetMs, delayMs = WOR
     const remainingMs2 = deadline - Date.now();
     if (remainingMs2 <= 0) return false;
     await new Promise(
-      (resolve228) => setTimeout(resolve228, Math.min(delayMs, remainingMs2))
+      (resolve229) => setTimeout(resolve229, Math.min(delayMs, remainingMs2))
     );
   }
 }
@@ -295850,14 +295907,14 @@ async function readOrCreateRecoveryAttempt(input, recoveryId, replacementGenerat
   }
 }
 function waitForBootstrapRecoveryEvidence(delayMs, signal) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error("bootstrap_recovery_evidence_aborted"));
       return;
     }
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
-      resolve228();
+      resolve229();
     }, delayMs);
     const onAbort = () => {
       clearTimeout(timer);
@@ -297539,10 +297596,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(input) {
                       break;
                     } catch {
                       if (persistAttempt === 4) break;
-                      await new Promise((resolve228) => setTimeout(resolve228, 10));
+                      await new Promise((resolve229) => setTimeout(resolve229, 10));
                     }
                   }
-                } else await new Promise((resolve228) => setTimeout(resolve228, 10));
+                } else await new Promise((resolve229) => setTimeout(resolve229, 10));
               }
             }
           }
@@ -301175,8 +301232,8 @@ If you accept, exit your session. If you reject, remain active for task work and
   };
   const untilDeadline = (work) => {
     let timer;
-    const expired = new Promise((resolve228) => {
-      timer = setTimeout(() => resolve228(null), Math.max(0, deadline - Date.now()));
+    const expired = new Promise((resolve229) => {
+      timer = setTimeout(() => resolve229(null), Math.max(0, deadline - Date.now()));
     });
     return Promise.race([work, expired]).finally(() => clearTimeout(timer));
   };
@@ -307061,9 +307118,9 @@ async function startServe(options) {
   if (!token) throw new AcpError("ACP_SERVE_TOKEN_MISSING", "OMC_SERVE_TOKEN must be set: omc serve only runs with a bearer token");
   const app = new ServeApp(token, options.cwd ?? process.cwd(), options.scheduler ?? systemScheduler, options.retentionMs ?? DEFAULT_RETENTION_MS);
   const server = (0, import_node_http11.createServer)((req, res) => void app.handle(req, res));
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
-    server.listen(options.port, "127.0.0.1", () => resolve228());
+    server.listen(options.port, "127.0.0.1", () => resolve229());
   });
   const { address: host, port } = server.address();
   return { host, port, close: () => app.close(server) };
@@ -307406,8 +307463,8 @@ var init_http5 = __esm({
         }
         for (const job of this.jobs.values()) this.scheduler.clearInterval(job.handle);
         for (const run13 of this.runs.values()) if (run13.sessionName === void 0) run13.session.close();
-        await new Promise((resolve228) => {
-          server.close(() => resolve228());
+        await new Promise((resolve229) => {
+          server.close(() => resolve229());
           server.closeAllConnections();
         });
       }
@@ -309003,11 +309060,11 @@ async function startToolsHttpServer(options) {
       else respondJson(res, 500, { ok: false, error: "internal error" });
     });
   });
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(options.port, "127.0.0.1", () => {
       server.off("error", reject);
-      resolve228();
+      resolve229();
     });
   });
   return server;
@@ -309064,7 +309121,7 @@ function isLoopbackHost4(host) {
   return LOOPBACK_HOSTS11.has(host.replace(/:\d+$/, "").toLowerCase());
 }
 function readBody8(req) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let total = 0;
     let overflow = false;
@@ -309074,12 +309131,12 @@ function readBody8(req) {
       if (total > TOOLS_HTTP_MAX_BODY_BYTES) {
         overflow = true;
         chunks.length = 0;
-        resolve228(null);
+        resolve229(null);
         return;
       }
       chunks.push(chunk3);
     });
-    req.on("end", () => resolve228(overflow ? null : Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => resolve229(overflow ? null : Buffer.concat(chunks).toString("utf8")));
     req.on("error", reject);
   });
 }
@@ -310999,7 +311056,7 @@ function isCacheValid2(cache) {
   return Date.now() - cache.timestamp < CACHE_TTL_MS;
 }
 function spawnWithTimeout(cmd, timeoutMs2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const [executable, ...args] = Array.isArray(cmd) ? cmd : ["sh", "-c", cmd];
     const child = (0, import_child_process109.spawn)(executable, args, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -311037,7 +311094,7 @@ function spawnWithTimeout(cmd, timeoutMs2) {
       if (!timedOut && escalationTimer) clearTimeout(escalationTimer);
       if (!timedOut) {
         if (code2 === 0) {
-          resolve228(stdout);
+          resolve229(stdout);
         } else {
           reject(new Error(`Command exited with code ${code2}`));
         }
@@ -315546,11 +315603,11 @@ async function startMissionBoardServer(directory, options = {}) {
       else send6(res, 500, "text/plain; charset=utf-8", "internal error");
     }
   });
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(options.port ?? 0, host, () => {
       server.off("error", reject);
-      resolve228();
+      resolve229();
     });
   });
   const timer = setInterval(tick2, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS5);
@@ -315558,11 +315615,11 @@ async function startMissionBoardServer(directory, options = {}) {
   const shownHost = address.family === "IPv6" ? `[${address.address}]` : address.address;
   return {
     url: `http://${shownHost}:${address.port}/`,
-    close: () => new Promise((resolve228, reject) => {
+    close: () => new Promise((resolve229, reject) => {
       clearInterval(timer);
       for (const client of clients) client.end();
       clients.clear();
-      server.close((error2) => error2 ? reject(error2) : resolve228());
+      server.close((error2) => error2 ? reject(error2) : resolve229());
       server.closeAllConnections();
     })
   };
@@ -315802,17 +315859,17 @@ data: ${JSON.stringify(record4)}
     if (url2.pathname === "/v0/tasks/events:watch") return watch2(req, url2, res);
     return sendJson2(res, 404, { code: "not_found" });
   });
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
-    server.listen(options.port, HOST2, () => resolve228());
+    server.listen(options.port, HOST2, () => resolve229());
   });
   const { address, port } = server.address();
   boundPort = port;
   return {
     host: address,
     port,
-    close: () => new Promise((resolve228) => {
-      server.close(() => resolve228());
+    close: () => new Promise((resolve229) => {
+      server.close(() => resolve229());
       server.closeAllConnections();
     })
   };
@@ -315886,7 +315943,7 @@ var init_client9 = __esm({
     };
     BATCH_MAX = 200;
     READ_FIELDS = "System.Title,System.State,System.ChangedDate";
-    sleep16 = (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2));
+    sleep16 = (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2));
     readsOnly = (request) => request.method === "GET" || request.path.endsWith("/wit/wiql");
     transient = (error2) => error2.status === null || error2.status === 429 || error2.status >= 500;
     AdoClient = class {
@@ -316724,11 +316781,11 @@ function toSink(options, run13) {
   const write = (text18) => {
     if (broken !== null) return Promise.reject(broken);
     if (stdout.write(text18)) return Promise.resolve();
-    return new Promise((resolve228, reject) => {
+    return new Promise((resolve229, reject) => {
       wake = (error2) => {
         wake = null;
         if (error2) reject(error2);
-        else resolve228();
+        else resolve229();
       };
     });
   };
@@ -316925,9 +316982,9 @@ async function serveJournal(options, env2) {
   });
   write(`Listening on http://${server.host}:${server.port}
 `);
-  await new Promise((resolve228) => {
+  await new Promise((resolve229) => {
     const stop2 = () => {
-      void server.close().then(resolve228);
+      void server.close().then(resolve229);
     };
     process.once("SIGINT", stop2);
     process.once("SIGTERM", stop2);
@@ -316965,7 +317022,7 @@ async function followRecords(since, limit, options, env2, write) {
       if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
       if (batch.hole !== void 0) return holeRefused(batch.hole);
       if (!options.follow || stdinEnded) return { code: 0, stdout: "" };
-      if (batch.records.length < limit) await new Promise((resolve228) => setTimeout(resolve228, FOLLOW_MS));
+      if (batch.records.length < limit) await new Promise((resolve229) => setTimeout(resolve229, FOLLOW_MS));
     }
   } finally {
     if (stdin) {
@@ -317627,7 +317684,7 @@ async function watchEvents(key, afterSeq, timeoutMs2) {
     const events = readEvents4(key, afterSeq, MAX_LIMIT3);
     if (events.length > 0) return { events, timed_out: false };
     if (Date.now() >= deadline) return { events: [], timed_out: true };
-    await new Promise((resolve228) => setTimeout(resolve228, POLL_MS5));
+    await new Promise((resolve229) => setTimeout(resolve229, POLL_MS5));
   }
 }
 var import_node_fs322, MAX_LIMIT3, POLL_MS5;
@@ -318075,7 +318132,7 @@ async function waitTurn(args, env2, afterSeq, timeoutMs2) {
       doneReads = 0;
     }
     if (Date.now() >= deadline) return { timed_out: true };
-    await new Promise((resolve228) => setTimeout(resolve228, POLL_MS6));
+    await new Promise((resolve229) => setTimeout(resolve229, POLL_MS6));
   }
 }
 function readTurn(args) {
@@ -318342,12 +318399,12 @@ var init_stdio3 = __esm({
         this.onclose?.();
       }
       send(message11) {
-        return new Promise((resolve228) => {
+        return new Promise((resolve229) => {
           const json = serializeMessage(message11);
           if (this._stdout.write(json)) {
-            resolve228();
+            resolve229();
           } else {
-            this._stdout.once("drain", resolve228);
+            this._stdout.once("drain", resolve229);
           }
         });
       }
@@ -319734,9 +319791,9 @@ async function hubCommand(subcommand, args = [], env2 = process.env) {
   }
   const server = createHubServer({ env: env2, secret, publicUrl: parsed.publicUrl });
   try {
-    await new Promise((resolve228, reject) => {
+    await new Promise((resolve229, reject) => {
       server.once("error", reject);
-      server.listen(parsed.port, parsed.host, () => resolve228());
+      server.listen(parsed.port, parsed.host, () => resolve229());
     });
   } catch (error2) {
     console.error(`omc hub serve: cannot listen on ${parsed.host}:${parsed.port} (${error2.code ?? "error"})`);
@@ -325228,7 +325285,7 @@ async function runShadowObservation(hookType, legacyOutput, legacyDurationMs, di
       const dispatchResult = await Promise.race([
         dispatcher.dispatch(event, shadowInputFor(entries3[0])),
         new Promise(
-          (resolve228) => setTimeout(() => resolve228(null), SHADOW_OBSERVATION_BUDGET_MS)
+          (resolve229) => setTimeout(() => resolve229(null), SHADOW_OBSERVATION_BUDGET_MS)
         )
       ]);
       shadowDurationMs = performance.now() - started;
@@ -329589,24 +329646,24 @@ async function runSessionEndAction(context, _execute) {
     let settled = false;
     let exitCode = null;
     let settleChild = () => void 0;
-    const childExit = new Promise((resolve228) => {
+    const childExit = new Promise((resolve229) => {
       settleChild = (code3) => {
         if (settled) return;
         settled = true;
         exitCode = code3;
-        resolve228(code3);
+        resolve229(code3);
       };
       child.once("exit", settleChild);
       child.once("error", () => settleChild(null));
     });
     let deadlineTermination;
     let resolveTermination;
-    const terminationFinished = new Promise((resolve228) => {
-      resolveTermination = resolve228;
+    const terminationFinished = new Promise((resolve229) => {
+      resolveTermination = resolve229;
     });
     const terminate4 = async () => {
-      const postKillWait = new Promise((resolve228) => {
-        const timer = setTimeout(resolve228, Math.max(1, context.deadlineAt + POST_KILL_SETTLE_MS - Date.now()));
+      const postKillWait = new Promise((resolve229) => {
+        const timer = setTimeout(resolve229, Math.max(1, context.deadlineAt + POST_KILL_SETTLE_MS - Date.now()));
         timer.unref();
       });
       if (identity2 && child.pid) {
@@ -329620,7 +329677,7 @@ async function runSessionEndAction(context, _execute) {
       await Promise.race([childExit, postKillWait]);
     };
     if (!identity2 || !child.pid) {
-      await Promise.race([childExit, new Promise((resolve228) => setTimeout(resolve228, POST_KILL_SETTLE_MS))]);
+      await Promise.race([childExit, new Promise((resolve229) => setTimeout(resolve229, POST_KILL_SETTLE_MS))]);
       return { code: "runner-identity-unavailable", completed: false };
     }
     const timeout = setTimeout(() => {
@@ -329671,7 +329728,7 @@ async function runActionRunnerEntrypoint() {
       } catch {
       }
       if (armed) break;
-      await new Promise((resolve228) => setTimeout(resolve228, 10));
+      await new Promise((resolve229) => setTimeout(resolve229, 10));
     }
     if (Date.now() >= input.deadlineAt) throw new Error("runner-arm-deadline");
     const deadlineTimer = setTimeout(() => {
@@ -329831,10 +329888,10 @@ async function runWithinDeadline(deadlineAt, run13) {
   const controller = new AbortController();
   let timer;
   try {
-    return await Promise.race([run13(controller.signal), new Promise((resolve228) => {
+    return await Promise.race([run13(controller.signal), new Promise((resolve229) => {
       timer = setTimeout(() => {
         controller.abort();
-        resolve228(void 0);
+        resolve229(void 0);
       }, remaining);
     })]);
   } finally {
@@ -330764,7 +330821,7 @@ async function hasTeamLedByOtherSession(directory, sessionId, namedLeaders) {
 async function waitForTransitionMarkerChange(markerPath, before) {
   const deadline = Date.now() + TEAM_TRANSITION_MARKER_WAIT_MS;
   for (let remaining = deadline - Date.now(); remaining > 0 && readTransitionMarkerText(markerPath) === before; remaining = deadline - Date.now()) {
-    await new Promise((resolve228) => setTimeout(resolve228, Math.min(TEAM_TRANSITION_MARKER_POLL_MS, remaining)));
+    await new Promise((resolve229) => setTimeout(resolve229, Math.min(TEAM_TRANSITION_MARKER_POLL_MS, remaining)));
   }
 }
 async function rebindSessionOwnedTeamsOnTransition(directory, sessionId, source) {
@@ -331218,7 +331275,7 @@ async function releaseOwnedJob(payload, nonce, generation2, exitReason) {
       recordSessionEndWorkerExit(payload.directory, { sessionId: payload.sessionId, pid: process.pid, outcome: "release-failed", exitReason, ownerNonce: nonce, leaseGeneration, revision: job?.revision, phase: job?.phase });
       return null;
     }
-    if (delay17 > 0) await new Promise((resolve228) => setTimeout(resolve228, delay17));
+    if (delay17 > 0) await new Promise((resolve229) => setTimeout(resolve229, delay17));
   }
   return null;
 }
@@ -335165,8 +335222,8 @@ function passLimitMs(env2) {
 }
 function withTimeLimit(promise, ms2) {
   let timer = null;
-  const limit = new Promise((resolve228) => {
-    timer = setTimeout(() => resolve228(TIME_LIMIT), Math.max(0, ms2));
+  const limit = new Promise((resolve229) => {
+    timer = setTimeout(() => resolve229(TIME_LIMIT), Math.max(0, ms2));
   });
   promise.catch(() => {
   });
@@ -335966,7 +336023,7 @@ async function pollLoop(config5) {
             log("Claude usage profile became unavailable during quota check; discarding quota sample", config5);
           }
           writeDaemonState(state, config5);
-          await new Promise((resolve228) => setTimeout(resolve228, config5.pollIntervalMs));
+          await new Promise((resolve229) => setTimeout(resolve229, config5.pollIntervalMs));
           continue;
         }
       }
@@ -336070,7 +336127,7 @@ async function pollLoop(config5) {
       log(`Poll error: ${state.lastError}`, config5);
       writeDaemonState(state, config5);
     }
-    await new Promise((resolve228) => setTimeout(resolve228, config5.pollIntervalMs));
+    await new Promise((resolve229) => setTimeout(resolve229, config5.pollIntervalMs));
   }
 }
 function startDaemon(config5) {
@@ -336506,21 +336563,21 @@ function parseChannels(stdout) {
   return { kind: "ok", channels: rows };
 }
 function runAgentReachDoctor(env2) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     (0, import_node_child_process15.execFile)(
       "agent-reach",
       ["doctor", "--json"],
       { env: env2, timeout: DOCTOR_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
       (error2, stdout) => {
         if (error2 && error2.code === "ENOENT") {
-          resolve228({ kind: "missing" });
+          resolve229({ kind: "missing" });
           return;
         }
         if (stdout) {
-          resolve228(parseChannels(String(stdout)));
+          resolve229(parseChannels(String(stdout)));
           return;
         }
-        resolve228({ kind: "error", message: error2 ? `agent-reach doctor --json failed: ${error2.message}` : "no output" });
+        resolve229({ kind: "error", message: error2 ? `agent-reach doctor --json failed: ${error2.message}` : "no output" });
       }
     );
   });
@@ -336702,7 +336759,7 @@ var GhError = class extends Error {
   }
 };
 function ghApiGet(args, env2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     (0, import_node_child_process16.execFile)(
       "gh",
       ["api", "--hostname", "github.com", "-X", "GET", ...args],
@@ -336719,7 +336776,7 @@ function ghApiGet(args, env2) {
           return;
         }
         try {
-          resolve228(JSON.parse(String(stdout)));
+          resolve229(JSON.parse(String(stdout)));
         } catch {
           reject(new GhError("gh api did not return JSON", false));
         }
@@ -337276,13 +337333,13 @@ var PROBE_TIMEOUT_MS = 1e4;
 var REAP_AGE_MS = 15 * 6e4;
 var REAP_ESCALATION_MS = 2e3;
 function probeAdapter(spec) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const env2 = adapterEnv(spec.envAllow);
     let invocation;
     try {
       invocation = resolveAdapterInvocation(spec.command, [...spec.args, "--version"], process.platform, env2);
     } catch (error2) {
-      resolve228(`failed: ${error2 instanceof Error ? error2.message : String(error2)}`);
+      resolve229(`failed: ${error2 instanceof Error ? error2.message : String(error2)}`);
       return;
     }
     const child = (0, import_node_child_process26.spawn)(invocation.command, invocation.args, {
@@ -337304,16 +337361,16 @@ function probeAdapter(spec) {
     child.stdin.end();
     const timer = setTimeout(() => {
       if (child.pid !== void 0) signalGroup(child.pid, "SIGKILL");
-      resolve228(`failed: no answer within ${PROBE_TIMEOUT_MS} ms`);
+      resolve229(`failed: no answer within ${PROBE_TIMEOUT_MS} ms`);
     }, PROBE_TIMEOUT_MS);
     child.on("error", (error2) => {
       clearTimeout(timer);
-      resolve228(`failed: ${error2.message}`);
+      resolve229(`failed: ${error2.message}`);
     });
     child.on("close", (code2) => {
       clearTimeout(timer);
-      if (code2 === 0) resolve228(stdout.trim().split("\n")[0] || "(no output)");
-      else resolve228(`failed: ${stderr.trim().split("\n")[0] || `exit code ${code2}`}`);
+      if (code2 === 0) resolve229(stdout.trim().split("\n")[0] || "(no output)");
+      else resolve229(`failed: ${stderr.trim().split("\n")[0] || `exit code ${code2}`}`);
     });
   });
 }
@@ -337363,7 +337420,7 @@ function isRecordedAdapterAlive(record4) {
 async function waitForExit(pid, ms2) {
   const deadline = Date.now() + ms2;
   while (isPidAlive2(pid) && Date.now() < deadline) {
-    await new Promise((resolve228) => setTimeout(resolve228, 50));
+    await new Promise((resolve229) => setTimeout(resolve229, 50));
   }
 }
 
@@ -338591,7 +338648,7 @@ function claudeCmdInvocation(args) {
 function runClaudeSession(bin, args, directory, env2, timeoutMs2) {
   const onWindows = process.platform === "win32" && bin === "claude";
   const invocation = onWindows ? claudeCmdInvocation(args) : { file: bin, args, input: void 0 };
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process29.spawn)(invocation.file, invocation.args, {
       cwd: directory,
       env: env2,
@@ -338626,7 +338683,7 @@ function runClaudeSession(bin, args, directory, env2, timeoutMs2) {
       removeSignalHandlers();
       const run13 = { stdout: Buffer.concat(chunks).toString("utf8") };
       if (failure19 !== void 0) run13.failure = failure19;
-      resolve228(run13);
+      resolve229(run13);
     };
     for (const { signal, listener } of signalHandlers2) process.on(signal, listener);
     if (timeoutMs2 !== void 0) {
@@ -340055,7 +340112,7 @@ function parseJudgeResponse(text18, rubric) {
 function askWithOmc(provider, prompt) {
   const entry2 = import_node_process6.default.argv[1];
   if (!entry2) return Promise.reject(new Error("no omc entry point is known"));
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     (0, import_node_child_process30.execFile)(
       import_node_process6.default.execPath,
       [entry2, "ask", provider, "--read-only", "--prompt", prompt],
@@ -340067,7 +340124,7 @@ function askWithOmc(provider, prompt) {
         }
         const reply10 = replyOf(stdout);
         if (reply10 === null) reject(new Error(`${provider} gave no reply`));
-        else resolve228(reply10);
+        else resolve229(reply10);
       }
     );
   });
@@ -340602,7 +340659,7 @@ function refusal(pid, reason3) {
   return { pid, outcome: "refused", reason: reason3 };
 }
 function sleep5(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 function hasEnded(pid) {
   if (!isProcessAlive(pid)) return true;
@@ -341081,8 +341138,8 @@ function spawnAppServer(binary) {
   return (0, import_node_child_process31.spawn)(binary, ["app-server"], { stdio: ["pipe", "pipe", "ignore"] });
 }
 function spawned(child) {
-  return new Promise((resolve228, reject) => {
-    child.once("spawn", () => resolve228());
+  return new Promise((resolve229, reject) => {
+    child.once("spawn", () => resolve229());
     child.once("error", (error2) => reject(error2));
   });
 }
@@ -341138,11 +341195,11 @@ function failed3(error2, timeoutMs2) {
 }
 function stop(child) {
   if (child.pid === void 0 || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const force = setTimeout(() => terminate(child, "SIGKILL"), STOP_GRACE_MS);
     child.once("exit", () => {
       clearTimeout(force);
-      resolve228();
+      resolve229();
     });
     child.stdin.end();
     terminate(child, "SIGTERM");
@@ -341186,8 +341243,8 @@ var AppServerClient = class {
     if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId;
     this.nextId += 1;
-    return new Promise((resolve228, reject) => {
-      this.pending.set(id, { resolve: resolve228, reject });
+    return new Promise((resolve229, reject) => {
+      this.pending.set(id, { resolve: resolve229, reject });
       this.write({ id, method, params });
     });
   }
@@ -342300,8 +342357,8 @@ var import_child_process32 = require("child_process");
 var import_fs93 = require("fs");
 var import_path105 = require("path");
 var PROBE_TIMEOUT_MS2 = 3e4;
-var runProbe = (command, args, env2) => new Promise((resolve228) => {
-  (0, import_child_process32.execFile)(command, args, { env: env2, timeout: PROBE_TIMEOUT_MS2, windowsHide: true }, (error2) => resolve228(error2 === null));
+var runProbe = (command, args, env2) => new Promise((resolve229) => {
+  (0, import_child_process32.execFile)(command, args, { env: env2, timeout: PROBE_TIMEOUT_MS2, windowsHide: true }, (error2) => resolve229(error2 === null));
 });
 var PYGHIDRA_PROBE_SCRIPT = "import sys; sys.path[:] = [p for p in sys.path if p]; import pyghidra";
 function probeEnv(env2) {
@@ -344702,12 +344759,12 @@ function listCustomPolicyFiles(cwd, home = (0, import_os31.homedir)()) {
   return entries3;
 }
 function runPolicySource(source, call2, timeoutMs2) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let worker;
     try {
       worker = new import_worker_threads.Worker(toolPolicyWorkerPath(), { workerData: { ...call2, source }, stdout: true, stderr: true });
     } catch (error2) {
-      resolve228({ status: "error", name: null, loaded: false, message: error2.message });
+      resolve229({ status: "error", name: null, loaded: false, message: error2.message });
       return;
     }
     worker.stdout.resume();
@@ -344719,7 +344776,7 @@ function runPolicySource(source, call2, timeoutMs2) {
       settled = true;
       clearTimeout(timer);
       void worker.terminate();
-      resolve228(outcome2);
+      resolve229(outcome2);
     };
     timer = setTimeout(() => finish3({ status: "timeout" }), timeoutMs2);
     worker.once("message", finish3);
@@ -346400,7 +346457,7 @@ function valueFor(sw, change2) {
   if (change2.to === "off") return sw.off;
   return change2.mode ?? sw.on;
 }
-var turnOfLoop = () => new Promise((resolve228) => setImmediate(() => setImmediate(resolve228)));
+var turnOfLoop = () => new Promise((resolve229) => setImmediate(() => setImmediate(resolve229)));
 function isListVariable(registry3, variable) {
   return registry3.features.some((feature) => feature.switch.kind === "list" && feature.switch.env === variable);
 }
@@ -346986,7 +347043,7 @@ function killTree(child, platform2) {
   }
 }
 function probeVersion(path30, deps) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let child;
     try {
       const start = commandInvocation(path30, ["--version"], { platform: deps.platform });
@@ -346998,7 +347055,7 @@ function probeVersion(path30, deps) {
         detached: deps.platform !== "win32"
       });
     } catch {
-      resolve228({ status: "not-started" });
+      resolve229({ status: "not-started" });
       return;
     }
     let output = "";
@@ -347010,7 +347067,7 @@ function probeVersion(path30, deps) {
       killTree(child, deps.platform);
       child.stdout?.destroy();
       child.stderr?.destroy();
-      resolve228(result);
+      resolve229(result);
     };
     const timer = setTimeout(() => finish3({ status: "no-answer" }), PROBE_TIMEOUT_MS4);
     const collect10 = (chunk3) => {
@@ -348951,7 +349008,7 @@ function send(res, status2, body) {
   res.end(text18);
 }
 function readBody5(req) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let size = 0;
     let tooLarge4 = false;
@@ -348964,7 +349021,7 @@ function readBody5(req) {
         chunks.push(chunk3);
       }
     });
-    req.on("end", () => resolve228({ tooLarge: tooLarge4, text: Buffer.concat(chunks).toString("utf8") }));
+    req.on("end", () => resolve229({ tooLarge: tooLarge4, text: Buffer.concat(chunks).toString("utf8") }));
     req.on("error", reject);
     req.on("close", () => reject(new Error("the request closed before its body ended")));
   });
@@ -349052,12 +349109,12 @@ async function startJevOnnxServer({ host = "127.0.0.1", port = DEFAULT_PORT7, cl
     throw new JevOnnxConfigError(`port must be an integer 0-65535, got ${port}`);
   }
   const server = createJevOnnxServer({ classify: classify8, models: models2, maxChars });
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const onError = (error2) => reject(error2);
     server.once("error", onError);
     server.listen(port, host, () => {
       server.off("error", onError);
-      resolve228(server);
+      resolve229(server);
     });
   });
 }
@@ -349243,10 +349300,10 @@ async function jevOnnxServeCommand(options) {
   const port = typeof address === "object" && address !== null ? address.port : options.port;
   const host = options.host.includes(":") ? `[${options.host}]` : options.host;
   io.out(`serving ${models2.join(", ")} at http://${host}:${port}${JEV_PATH} (Ctrl+C to stop)`);
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const stop2 = () => {
       server.close();
-      classifier.close().finally(() => resolve228(0));
+      classifier.close().finally(() => resolve229(0));
     };
     process.once("SIGINT", stop2);
     process.once("SIGTERM", stop2);
@@ -350492,7 +350549,7 @@ function readHiddenValue(label, input = process.stdin, output = process.stderr) 
   if (!input.isTTY || typeof input.setRawMode !== "function") {
     return Promise.reject(new Error("stdin is not a terminal: pass the value with --value-file"));
   }
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const wasRaw = input.isRaw === true;
     let value = "";
     let sequence = "none";
@@ -350519,7 +350576,7 @@ function readHiddenValue(label, input = process.stdin, output = process.stderr) 
       output.write(`${BRACKETED_PASTE_OFF}
 `);
       if (error2) reject(error2);
-      else resolve228(value);
+      else resolve229(value);
     };
     const onEnd = () => finish3(new Error("the terminal ended before the value was entered"));
     const onError = (error2) => finish3(error2);
@@ -350625,11 +350682,11 @@ function valueFromFile(file9) {
   return bytes7.toString("utf8").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
 }
 var WINDOWS_COMMAND_NAME = /^[A-Za-z0-9._+-]+$/;
-function commandLaunch(argv, platform2, resolve228, env2 = process.env) {
+function commandLaunch(argv, platform2, resolve229, env2 = process.env) {
   const [name, ...args] = argv;
   if (name === void 0 || name.trim() === "") throw new Error("omc secret proxy needs a command after --");
   if (platform2 !== "win32") return { command: name, args };
-  const program3 = /[\\/]|^[A-Za-z]:/.test(name) ? import_node_path120.win32.normalize(name) : resolve228(name);
+  const program3 = /[\\/]|^[A-Za-z]:/.test(name) ? import_node_path120.win32.normalize(name) : resolve229(name);
   if (!/\.(cmd|bat)$/i.test(program3)) return { command: program3, args };
   return {
     command: env2.ComSpec || import_node_path120.win32.join(env2.SystemRoot || "C:\\Windows", "System32", "cmd.exe"),
@@ -350647,7 +350704,7 @@ function cmdArgument(arg) {
 }
 var FORWARDED_SIGNALS2 = ["SIGTERM", "SIGHUP"];
 function runCommand3(launch2, env2) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const child = (0, import_node_child_process47.spawn)(launch2.command, launch2.args, {
       env: env2,
       stdio: "inherit",
@@ -350668,7 +350725,7 @@ function runCommand3(launch2, env2) {
     });
     child.on("exit", (code2, signal) => {
       release2();
-      resolve228(code2 ?? (signal ? 128 : 1));
+      resolve229(code2 ?? (signal ? 128 : 1));
     });
   });
 }
@@ -351038,7 +351095,7 @@ function countDiffFiles(diffText) {
 }
 var TRUSTED_PERMISSIONS = /* @__PURE__ */ new Set(["admin", "maintain", "write"]);
 function runGh(args, limit = Infinity) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_node_child_process48.spawn)("gh", args, { stdio: ["ignore", "pipe", "pipe"] });
     const chunks = [];
     const errors = [];
@@ -351057,8 +351114,8 @@ function runGh(args, limit = Infinity) {
       chunks.push(chunk3);
     });
     child.stderr.on("data", (chunk3) => errors.push(chunk3));
-    child.on("error", (error2) => resolve228({ code: -1, stdout: "", stderr: error2.message, truncated: false }));
-    child.on("close", (code2) => resolve228({
+    child.on("error", (error2) => resolve229({ code: -1, stdout: "", stderr: error2.message, truncated: false }));
+    child.on("close", (code2) => resolve229({
       code: code2,
       stdout: Buffer.concat(chunks).toString("utf8"),
       stderr: Buffer.concat(errors).toString("utf8"),
@@ -351537,7 +351594,7 @@ async function runWatchGate(options) {
       }
       if (line) options.print(line);
       if (options.once || line?.startsWith("stop ")) return 0;
-      await new Promise((resolve228) => setTimeout(resolve228, options.intervalMs ?? WATCH_INTERVAL_MS));
+      await new Promise((resolve229) => setTimeout(resolve229, options.intervalMs ?? WATCH_INTERVAL_MS));
     }
   } finally {
     releaseFileLockSync(owner);
@@ -352704,9 +352761,9 @@ async function streamBundle(clone2, file9, budget) {
   child.stderr.on("data", (chunk3) => {
     if (stderr.length < DIAGNOSTIC_BYTES) stderr += chunk3.slice(0, DIAGNOSTIC_BYTES - stderr.length);
   });
-  const exited = new Promise((resolve228, reject) => {
+  const exited = new Promise((resolve229, reject) => {
     child.once("error", reject);
-    child.once("close", (code3) => resolve228(code3 ?? 1));
+    child.once("close", (code3) => resolve229(code3 ?? 1));
   });
   const hash = (0, import_node_crypto73.createHash)("sha256");
   let bytes7 = 0;
@@ -352782,11 +352839,11 @@ function listen2(socketPath, onConnection) {
     socket.once("close", () => sockets.delete(socket));
     onConnection(socket);
   });
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(socketPath, () => {
       server.off("error", reject);
-      resolve228({
+      resolve229({
         close: () => new Promise((done2) => {
           for (const socket of sockets) socket.destroy();
           server.close(() => {
@@ -352830,7 +352887,7 @@ function parseOutput(payload) {
   return { schemaVersion: OUTPUT_SCHEMA, head: log3("head"), base: log3("base") };
 }
 function readFrame(socket, maxBytes) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     let header = Buffer.alloc(0);
     let length = -1;
     const parts = [];
@@ -352876,7 +352933,7 @@ function readFrame(socket, maxBytes) {
         fail45(new Error("trailing bytes after the frame"));
       } else if (received === length) {
         cleanup();
-        resolve228(Buffer.concat(parts, length));
+        resolve229(Buffer.concat(parts, length));
       }
     };
     socket.on("data", onData);
@@ -352887,8 +352944,8 @@ function readFrame(socket, maxBytes) {
 async function listenForOutput(socketPath, idleMs = CHANNEL_IDLE_MS) {
   let settle3 = () => void 0;
   let fail45 = () => void 0;
-  const result = new Promise((resolve228, reject) => {
-    settle3 = resolve228;
+  const result = new Promise((resolve229, reject) => {
+    settle3 = resolve229;
     fail45 = reject;
   });
   const listener = await listen2(socketPath, (socket) => {
@@ -353041,9 +353098,9 @@ function launchVmm(binary, args) {
   child.on("error", (error2) => {
     stderr += error2.message;
   });
-  const exited = new Promise((resolve228) => {
-    child.once("close", (code2) => resolve228(code2));
-    child.once("error", () => resolve228(null));
+  const exited = new Promise((resolve229) => {
+    child.once("close", (code2) => resolve229(code2));
+    child.once("error", () => resolve229(null));
   });
   return {
     exited,
@@ -355093,7 +355150,7 @@ var JOIN_SETTLE_POLLS = 12;
 var PRESSED_POLLS = 5;
 var PRESSED_POLL_MS = 200;
 function sleep10(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 async function pollUntil(ready, timeoutMs2) {
   const deadline = Date.now() + timeoutMs2;
@@ -359412,7 +359469,7 @@ function defaultCorpusRun(options) {
   const { CHILD_TIMEOUT_MS, childBinary, childEnv: childEnv5, startChild: startChild2 } = claudeChildLib();
   const timeoutMs2 = options.timeoutMs ?? CHILD_TIMEOUT_MS;
   const binary = options.binary ?? childBinary(process.env);
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const env2 = childEnv5(process.env);
     let stdout = "";
     let stderr = "";
@@ -359423,7 +359480,7 @@ function defaultCorpusRun(options) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve228({ stdout, stderr, timedOut, code: null, error: null, ...result });
+      resolve229({ stdout, stderr, timedOut, code: null, error: null, ...result });
     };
     let child;
     try {
@@ -362550,12 +362607,12 @@ ${result.stderr}`)) {
   return { kind: "stop", reason: reason3 };
 }
 function runGbrainCommand(bin, args, stdin, timeoutMs2 = GBRAIN_REQUEST_TIMEOUT_MS) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let child;
     try {
       child = (0, import_node_child_process69.spawn)(bin, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     } catch (error2) {
-      resolve228({ exitCode: null, stdout: "", stderr: "", timedOut: false, spawnCode: error2.code ?? "spawn" });
+      resolve229({ exitCode: null, stdout: "", stderr: "", timedOut: false, spawnCode: error2.code ?? "spawn" });
       return;
     }
     const stdout = [];
@@ -362578,7 +362635,7 @@ function runGbrainCommand(bin, args, stdin, timeoutMs2 = GBRAIN_REQUEST_TIMEOUT_
       if (settled) return;
       settled = true;
       if (timer !== void 0) clearTimeout(timer);
-      resolve228(result);
+      resolve229(result);
     };
     timer = setTimeout(() => {
       child.kill("SIGKILL");
@@ -363368,7 +363425,7 @@ var PUBLISH_MAX_RETRIES = 5;
 var PUBLISH_BASE_BACKOFF_MS = 1e3;
 var PUBLISH_MAX_BACKOFF_MS = 6e4;
 var PUBLISH_MAX_RETRY_AFTER_MS = 5 * 6e4;
-var defaultSleep = (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2));
+var defaultSleep = (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2));
 async function drainPublishQueue(project, sinks, options = {}) {
   const sleep17 = options.sleep ?? defaultSleep;
   const log3 = options.log ?? ((line) => console.error(line));
@@ -363532,7 +363589,7 @@ function findLongestText(node, exportKey) {
 function createNotionSink(options) {
   const base = options.baseUrl ?? NOTION_API_BASE;
   const fetchImpl = options.fetchImpl ?? fetch;
-  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2)));
+  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2)));
   const now = options.now ?? Date.now;
   const minIntervalMs = options.minIntervalMs ?? NOTION_MIN_INTERVAL_MS;
   const log3 = (line) => console.error(line);
@@ -365691,12 +365748,12 @@ function commandLaunch2(command, platform2 = process.platform, env2 = process.en
   return { file: "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], windowsVerbatimArguments: true };
 }
 function runCommand5(command, maxBytes, env2) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let launch2;
     try {
       launch2 = commandLaunch2(command, process.platform, env2);
     } catch {
-      resolve228({ error: "an argument holds a line break or a NUL character, which cmd.exe cannot pass" });
+      resolve229({ error: "an argument holds a line break or a NUL character, which cmd.exe cannot pass" });
       return;
     }
     const collector = new OutputCollector(maxBytes);
@@ -365713,7 +365770,7 @@ function runCommand5(command, maxBytes, env2) {
       if (settled) return;
       settled = true;
       clearTimeout(grace);
-      resolve228(outcome2);
+      resolve229(outcome2);
     };
     child.stdout.on("data", (chunk3) => collector.push(chunk3));
     child.stderr.on("data", (chunk3) => collector.push(chunk3));
@@ -368392,7 +368449,7 @@ function classifyProcess(evidence) {
 
 // src/cli/commands/session-stuck.ts
 init_jev_mask();
-var defaultSleep2 = (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2));
+var defaultSleep2 = (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2));
 var ARG_SPACE = "\u2423";
 function maskArgv2(argv) {
   const alone = argv.map((arg) => maskSecrets(arg).split(" ").join(ARG_SPACE));
@@ -370605,7 +370662,7 @@ function readClaudeHelp() {
 }
 async function startClaudeSession(options) {
   const now = options.now ?? Date.now;
-  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2)));
+  const sleep17 = options.sleep ?? ((ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2)));
   const timeoutMs2 = options.timeoutMs ?? SESSION_START_WAIT_MS;
   const pollMs = options.pollMs ?? 1e3;
   const socket = callerTmuxSocket();
@@ -370795,7 +370852,7 @@ var REPAIR_PROMPTS = {
 };
 var realClock = {
   now: () => Date.now(),
-  sleep: (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2))
+  sleep: (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2))
 };
 function singleLine(text18) {
   return text18.replace(/\s*\r?\n\s*/g, " ").trim();
@@ -371135,15 +371192,15 @@ function describe(state) {
 }
 var DETACH_START_WINDOW_MS = 500;
 function earlyExit(child, windowMs) {
-  return new Promise((resolve228) => {
-    const timer = setTimeout(() => resolve228(null), windowMs);
+  return new Promise((resolve229) => {
+    const timer = setTimeout(() => resolve229(null), windowMs);
     child.once("exit", (code2) => {
       clearTimeout(timer);
-      resolve228({ code: code2 });
+      resolve229({ code: code2 });
     });
     child.once("error", () => {
       clearTimeout(timer);
-      resolve228({ code: null });
+      resolve229({ code: null });
     });
   });
 }
@@ -371582,7 +371639,7 @@ async function publicAddresses(href) {
   return addresses;
 }
 function getPinned2(href, addresses, signal) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const request = import_https6.default.request(href, {
       signal,
       headers: { "user-agent": "oh-my-claudecode", accept: "*/*", "accept-encoding": "identity" },
@@ -371590,7 +371647,7 @@ function getPinned2(href, addresses, signal) {
         if (options.all) callback(null, addresses.map((address) => ({ address, family: (0, import_net4.isIP)(address) })));
         else callback(null, addresses[0], (0, import_net4.isIP)(addresses[0]));
       }
-    }, resolve228);
+    }, resolve229);
     request.on("error", reject);
     request.end();
   });
@@ -375310,7 +375367,7 @@ async function ralphthonCommand(args) {
   console.log(source_default.gray("Orchestrator running. Press Ctrl+C to stop."));
 }
 function sleep13(ms2) {
-  return new Promise((resolve228) => setTimeout(resolve228, ms2));
+  return new Promise((resolve229) => setTimeout(resolve229, ms2));
 }
 
 // src/cli/commands/ultragoal.ts
@@ -382929,11 +382986,11 @@ async function fetchHealth(port) {
   }
 }
 function portAcceptsConnections(port) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const socket = (0, import_net5.connect)({ host: HEADROOM_HOST, port });
     const finish3 = (open11) => {
       socket.destroy();
-      resolve228(open11);
+      resolve229(open11);
     };
     socket.setTimeout(1e3, () => finish3(false));
     socket.once("connect", () => finish3(true));
@@ -382941,8 +382998,8 @@ function portAcceptsConnections(port) {
   });
 }
 function sleep14(ms2) {
-  return new Promise((resolve228) => {
-    setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    setTimeout(resolve229, ms2);
   });
 }
 function recordedProcess(state) {
@@ -385230,7 +385287,7 @@ function readVersion(binary) {
   return firstLine4 || null;
 }
 function runBinary(binary, argv, timeoutMs2) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process89.spawn)(binary, argv, { stdio: "inherit", windowsHide: true });
     let settled = false;
     let timer;
@@ -385240,7 +385297,7 @@ function runBinary(binary, argv, timeoutMs2) {
       settled = true;
       clearTimeout(timer);
       clearTimeout(killTimer);
-      resolve228(code2);
+      resolve229(code2);
     };
     const timedOut = () => {
       if (settled) return;
@@ -385586,8 +385643,8 @@ function createStdinApprovalGate(input) {
       return Promise.resolve(queued);
     }
     getInterface();
-    return new Promise((resolve228) => {
-      waitingReader = resolve228;
+    return new Promise((resolve229) => {
+      waitingReader = resolve229;
     });
   }
   return {
@@ -390982,7 +391039,7 @@ function startFailureNotice(command, error2, platform2, env2 = process.env) {
 }
 function runMcpPayloadFilterProxy(options) {
   const { matcher } = options;
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process94.spawn)(options.command, options.args, { stdio: ["pipe", "pipe", "pipe"] });
     const forwarders = FORWARDED_SIGNALS3.map((signal) => {
       const forward = () => {
@@ -391013,7 +391070,7 @@ function runMcpPayloadFilterProxy(options) {
       options.input.off("data", onInput2);
       options.input.off("end", onInputEnd);
       options.input.pause();
-      resolve228(code2);
+      resolve229(code2);
     };
     const serverReader = new LineReader2((line) => {
       options.output.write(`${encodeServerLine(line, matcher)}
@@ -392477,7 +392534,7 @@ function readReply(stdout, status2, signal, timedOut) {
   return { ok: true, text: reply10.result.trim(), totalCostUsd };
 }
 function callWake(wake, input, cwd) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     let settled = false;
     let timedOut = false;
     let timer;
@@ -392486,7 +392543,7 @@ function callWake(wake, input, cwd) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve228(reply10);
+      resolve229(reply10);
     };
     const env2 = wakeEnv(process.env, process.execPath);
     let child;
@@ -393566,13 +393623,13 @@ function startSession(bin, args, directory, env2, timeoutMs2) {
     failure19 ??= reason3;
     if (child.pid !== void 0) void killProcessTree(child.pid, "SIGKILL");
   };
-  const done2 = new Promise((resolve228) => {
+  const done2 = new Promise((resolve229) => {
     let graceTimer;
     const settle3 = () => {
       clearTimeout(timer);
       clearTimeout(graceTimer);
       child.stdout?.destroy();
-      resolve228({ stdout: Buffer.concat(chunks).toString("utf8"), ...failure19 === void 0 ? {} : { failure: failure19 } });
+      resolve229({ stdout: Buffer.concat(chunks).toString("utf8"), ...failure19 === void 0 ? {} : { failure: failure19 } });
     };
     if (timeoutMs2 !== void 0) {
       timer = setTimeout(() => stop2(`${bin} timed out after ${Math.round(timeoutMs2 / 1e3)}s (${SESSION_TIMEOUT_ENV2})`), timeoutMs2);
@@ -394047,7 +394104,7 @@ async function getPage(fetchImpl, url2, token, channelId) {
     if (response.status === 429 && attempt3 === 1) {
       const body = await response.json().catch(() => ({}));
       const seconds2 = typeof body.retry_after === "number" && body.retry_after >= 0 ? body.retry_after : 1;
-      await new Promise((resolve228) => setTimeout(resolve228, Math.min(seconds2 * 1e3, MAX_RETRY_WAIT_MS)));
+      await new Promise((resolve229) => setTimeout(resolve229, Math.min(seconds2 * 1e3, MAX_RETRY_WAIT_MS)));
       continue;
     }
     if (!response.ok) throw new Error(`Discord returned HTTP ${response.status} for channel ${channelId}`);
@@ -396860,7 +396917,7 @@ function startListener(config5, deps = {}) {
       }
     });
   });
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(config5.port, host, () => {
       server.off("error", reject);
@@ -396869,7 +396926,7 @@ function startListener(config5, deps = {}) {
       const portForLog = addr && typeof addr !== "string" ? addr.port : config5.port;
       const hostForLog = addr && typeof addr !== "string" ? addr.address : host;
       (0, import_fs306.writeFileSync)(pidFilePath(config5.cwd), JSON.stringify({ pid: process.pid, port: portForLog, host: hostForLog, startedAt }, null, 2));
-      resolve228(server);
+      resolve229(server);
     });
   });
 }
@@ -397434,8 +397491,8 @@ var ChatObserver = class {
   /** Resolves once the queue is empty and no window is being handled. */
   async settle() {
     while (this.pumping) {
-      await new Promise((resolve228) => {
-        this.idleWaiters.push(resolve228);
+      await new Promise((resolve229) => {
+        this.idleWaiters.push(resolve229);
       });
     }
   }
@@ -399426,20 +399483,20 @@ function stdinLines(input, interactive) {
   const waiting = [];
   let ended = false;
   reader.on("line", (line) => {
-    const resolve228 = waiting.shift();
-    if (resolve228) resolve228(line);
+    const resolve229 = waiting.shift();
+    if (resolve229) resolve229(line);
     else queued.push(line);
   });
   reader.on("close", () => {
     ended = true;
-    for (const resolve228 of waiting.splice(0)) resolve228(null);
+    for (const resolve229 of waiting.splice(0)) resolve229(null);
   });
   return {
     next: () => {
       if (interactive) queued.length = 0;
       if (queued.length > 0) return Promise.resolve(queued.shift());
       if (ended) return Promise.resolve(null);
-      return new Promise((resolve228) => waiting.push(resolve228));
+      return new Promise((resolve229) => waiting.push(resolve229));
     },
     // True once the input has ended, or Ctrl-C on a terminal closed it (readline closes on Ctrl-C when no SIGINT listener is set).
     // Lines still queued on a pipe are answers the run has not read yet, so the input is closed only once they are used up.
@@ -399494,7 +399551,7 @@ function webchatCommand() {
             nextLine: () => lines2.next(),
             closed: () => lines2.closed(),
             log: (line) => console.log(line),
-            sleep: (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2))
+            sleep: (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2))
           }
         );
       } finally {
@@ -399966,7 +400023,7 @@ function parseAdapterOutput(text18) {
   }
 }
 function runAdapter(argv, input) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const [program3 = "", ...args] = argv;
     const child = (0, import_node_child_process100.spawn)(program3 === "node" ? process.execPath : program3, args, {
       env: {},
@@ -399993,24 +400050,24 @@ function runAdapter(argv, input) {
     });
     child.on("error", (error2) => {
       clearTimeout(timer);
-      resolve228({ ok: false, reason: `could not start: ${error2.message}` });
+      resolve229({ ok: false, reason: `could not start: ${error2.message}` });
     });
     child.on("close", (code2, signal) => {
       clearTimeout(timer);
       if (overflow) {
-        resolve228({ ok: false, reason: `printed more than ${MAX_ADAPTER_OUTPUT_BYTES} bytes` });
+        resolve229({ ok: false, reason: `printed more than ${MAX_ADAPTER_OUTPUT_BYTES} bytes` });
         return;
       }
       if (timedOut) {
-        resolve228({ ok: false, reason: `did not finish within ${ADAPTER_TIMEOUT_MS / 1e3} s` });
+        resolve229({ ok: false, reason: `did not finish within ${ADAPTER_TIMEOUT_MS / 1e3} s` });
         return;
       }
       if (code2 !== 0) {
-        resolve228({ ok: false, reason: signal !== null ? `ended by ${signal}` : `exited with code ${code2}` });
+        resolve229({ ok: false, reason: signal !== null ? `ended by ${signal}` : `exited with code ${code2}` });
         return;
       }
       const output = parseAdapterOutput(Buffer.concat(chunks).toString("utf8"));
-      resolve228(output === null ? { ok: false, reason: "printed no object with a type and a payload" } : { ok: true, output });
+      resolve229(output === null ? { ok: false, reason: "printed no object with a type and a payload" } : { ok: true, output });
     });
     child.stdin.end(JSON.stringify(input));
   });
@@ -400335,13 +400392,13 @@ async function runForeground(options, deps = {}) {
   try {
     await watcher.tick();
     let failure19 = null;
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       let busy = false;
       const finish3 = () => {
         clearInterval(timer);
         process.off("SIGINT", finish3);
         process.off("SIGTERM", finish3);
-        resolve228();
+        resolve229();
       };
       const timer = setInterval(() => {
         if (busy) return;
@@ -400873,7 +400930,7 @@ function isLoopback(host) {
   return LOOPBACK_HOSTS10.has(host);
 }
 function readBody7(request) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let size = 0;
     request.on("data", (chunk3) => {
@@ -400881,7 +400938,7 @@ function readBody7(request) {
       if (size > MAX_BODY_BYTES10) return;
       chunks.push(chunk3);
     });
-    request.on("end", () => resolve228(size > MAX_BODY_BYTES10 ? void 0 : Buffer.concat(chunks).toString("utf8")));
+    request.on("end", () => resolve229(size > MAX_BODY_BYTES10 ? void 0 : Buffer.concat(chunks).toString("utf8")));
     request.on("error", reject);
   });
 }
@@ -400918,18 +400975,18 @@ async function startA2aServer(options) {
       send4(outgoing, { status: 500, body: { error: "internal" } }, identity2.privateKey, requestSignature);
     }
   });
-  await new Promise((resolve228, reject) => {
+  await new Promise((resolve229, reject) => {
     server.once("error", reject);
     server.listen(options.port ?? 0, host, () => {
       new TaskStore(tasksFileOf(options.stateDir)).failInterrupted();
-      resolve228();
+      resolve229();
     });
   });
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : 0;
   return {
     url: `http://${host}:${port}`,
-    close: () => new Promise((resolve228) => server.close(() => resolve228()))
+    close: () => new Promise((resolve229) => server.close(() => resolve229()))
   };
 }
 
@@ -401478,7 +401535,7 @@ var CLIENT_TIMEOUT_MS = 3e4;
 var UPSTREAM_CONNECT_TIMEOUT_MS = 6e3;
 var HOST_PATTERN4 = /^[a-z0-9.-]+$/;
 async function startEgressProxy2(options) {
-  const resolve228 = options.resolve ?? resolveWithSystem;
+  const resolve229 = options.resolve ?? resolveWithSystem;
   const isAllowed3 = options.isAllowedAddress ?? isGlobalAddress;
   const dial = options.dial ?? dialDirect;
   const log3 = options.log ?? (() => {
@@ -401488,7 +401545,7 @@ async function startEgressProxy2(options) {
     const target2 = parseConnectTarget(authority);
     if (target2.port !== TUNNEL_PORT) throw new Error("CONNECT is restricted to port 443");
     if (target2.host === EGRESS_HEALTH_HOST) throw new Error("the health host is not a tunnel target");
-    const addresses = await allowedAddresses(target2.host, resolve228, isAllowed3);
+    const addresses = await allowedAddresses(target2.host, resolve229, isAllowed3);
     const upstream = await dialFirst(addresses, target2.port, dial);
     if (client.destroyed) {
       upstream.destroy();
@@ -401568,9 +401625,9 @@ function parseConnectTarget(authority) {
   const port = match?.[3];
   return { host, port: port === void 0 ? TUNNEL_PORT : Number(port) };
 }
-async function allowedAddresses(host, resolve228, isAllowed3) {
+async function allowedAddresses(host, resolve229, isAllowed3) {
   const literal2 = (0, import_net7.isIP)(host);
-  const found = literal2 === 0 ? await resolve228(host) : [{ address: host, family: literal2 }];
+  const found = literal2 === 0 ? await resolve229(host) : [{ address: host, family: literal2 }];
   return found.filter((item) => isAllowed3(item.address)).sort((a, b) => Number(b.family === 4) - Number(a.family === 4)).map((item) => item.address);
 }
 async function resolveWithSystem(host) {
@@ -401670,7 +401727,7 @@ async function runEgressTunnel(config5, run13) {
   }
 }
 function runSshTunnel(config5, signal, log3) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process105.spawn)("ssh", buildSshTunnelArgs(config5), {
       stdio: ["ignore", "inherit", "inherit"],
       windowsHide: true
@@ -401685,7 +401742,7 @@ function runSshTunnel(config5, signal, log3) {
     const finish3 = () => {
       clearTimeout(killTimer);
       signal.removeEventListener("abort", terminate4);
-      resolve228();
+      resolve229();
     };
     signal.addEventListener("abort", terminate4);
     child.once("error", (error2) => {
@@ -401810,7 +401867,7 @@ exit 66
 `.trim();
 }
 function runCapture2(args, timeoutMs2) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const child = (0, import_child_process105.spawn)("ssh", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let stdout = "";
     let stderr = "";
@@ -401827,25 +401884,25 @@ function runCapture2(args, timeoutMs2) {
     }, timeoutMs2);
     child.once("error", (error2) => {
       clearTimeout(timer);
-      resolve228({ code: null, stdout, stderr: errorCode5(error2), timedOut });
+      resolve229({ code: null, stdout, stderr: errorCode5(error2), timedOut });
     });
     child.once("close", (code2) => {
       clearTimeout(timer);
-      resolve228({ code: code2, stdout, stderr, timedOut });
+      resolve229({ code: code2, stdout, stderr, timedOut });
     });
   });
 }
 function delay16(ms2, signal) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     if (signal.aborted) {
-      resolve228();
+      resolve229();
       return;
     }
     const timer = setTimeout(finish3, ms2);
     function finish3() {
       clearTimeout(timer);
       signal.removeEventListener("abort", finish3);
-      resolve228();
+      resolve229();
     }
     signal.addEventListener("abort", finish3);
   });
@@ -402450,16 +402507,16 @@ function describeConfig(config5, values, sensitiveKeys) {
   };
 }
 function askConfirm(question) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const rl = (0, import_node_readline5.createInterface)({ input: process.stdin, output: process.stdout });
     let answered = false;
     rl.on("close", () => {
-      if (!answered) resolve228(false);
+      if (!answered) resolve229(false);
     });
     rl.question(question, (answer5) => {
       answered = true;
       rl.close();
-      resolve228(/^y(es)?$/i.test(answer5.trim()));
+      resolve229(/^y(es)?$/i.test(answer5.trim()));
     });
   });
 }
@@ -403670,7 +403727,7 @@ function claudeSessionArgs(session) {
   return { args, stdin: session.prompt };
 }
 function askClaude(args, cwd, stdinText) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const invocation = claudeInvocation(args);
     const child = (0, import_node_child_process105.spawn)(invocation.command, invocation.args, {
       cwd,
@@ -403693,7 +403750,7 @@ function askClaude(args, cwd, stdinText) {
     child.on("error", reject);
     child.on("close", (code2) => {
       if (code2 === 0) {
-        resolve228(stdout);
+        resolve229(stdout);
         return;
       }
       const lastLine = stderr.trim().split("\n").pop() ?? "";
@@ -404092,9 +404149,9 @@ function toolsCommand(options = {}) {
     const address = server.address();
     const port = typeof address === "object" && address !== null ? address.port : serveOptions.port;
     console.log(`omc tools: serving tool invoke on 127.0.0.1:${port}`);
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       const stop2 = () => {
-        server.close(() => resolve228());
+        server.close(() => resolve229());
       };
       process.once("SIGINT", stop2);
       process.once("SIGTERM", stop2);
@@ -404147,11 +404204,11 @@ async function serveVoice(options) {
   }
   console.log(`omc voice serve: listening on 127.0.0.1:${config5.port}`);
   const stoppable = runtime2;
-  await new Promise((resolve228) => {
+  await new Promise((resolve229) => {
     const stop2 = () => {
       stoppable.close().then(
-        () => resolve228(),
-        () => resolve228()
+        () => resolve229(),
+        () => resolve229()
       );
     };
     process.once("SIGINT", stop2);
@@ -404512,7 +404569,7 @@ function livenessDeps() {
     sample: (pid) => sampleProcess(pid, process.platform === "linux" ? "/proc" : null),
     // Without ps (Windows) no sample is possible; the probe reports that rather than calling the daemon stopped
     available: () => process.platform === "linux" || sampleProcess(process.pid, null) !== null,
-    sleep: (ms2) => new Promise((resolve228) => setTimeout(resolve228, ms2)),
+    sleep: (ms2) => new Promise((resolve229) => setTimeout(resolve229, ms2)),
     now: () => Date.now(),
     log: logReplyListener
   };
@@ -404698,7 +404755,7 @@ function claudeInvocation2(platform2, comspec) {
   return { command: comspec, args: ["/d", "/s", "/c", commandLine], verbatim: true };
 }
 function runClaude3(prompt, timeoutMs2 = MODEL_TIMEOUT_MS4) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const invocation = claudeInvocation2(process.platform, process.env.COMSPEC || "cmd.exe");
     const child = (0, import_node_child_process107.spawn)(invocation.command, invocation.args, {
       stdio: ["pipe", "pipe", "ignore"],
@@ -404720,7 +404777,7 @@ function runClaude3(prompt, timeoutMs2 = MODEL_TIMEOUT_MS4) {
     });
     child.on("close", (code2) => {
       clearTimeout(timer);
-      if (code2 === 0) resolve228(stdout);
+      if (code2 === 0) resolve229(stdout);
       else reject(new Error(`claude -p exited with code ${code2}`));
     });
     child.stdin.on("error", () => {
@@ -405467,11 +405524,11 @@ async function runWithRetries(job, deps, attempt3) {
   }
 }
 function wait2(ms2, signal) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const finish3 = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", finish3);
-      resolve228();
+      resolve229();
     };
     const timer = setTimeout(finish3, ms2);
     timer.unref();
@@ -405808,12 +405865,12 @@ function startReceiver(options) {
       if (!res.headersSent) reject(res, 500);
     });
   });
-  return new Promise((resolve228, fail45) => {
+  return new Promise((resolve229, fail45) => {
     server.once("error", fail45);
     server.listen(config5.port, config5.bind, () => {
       server.off("error", fail45);
       const { port } = server.address();
-      resolve228({
+      resolve229({
         port,
         forget: (id) => seen.forget(id),
         close: () => new Promise((done2) => {
@@ -405936,7 +405993,7 @@ function retryDelaysFrom(env2) {
 }
 registerChannelSource("msgraph", createMsgraphSource(process.env), { singleton: true, durable: true, trusted: true });
 function readBody9(req, limit) {
-  return new Promise((resolve228, fail45) => {
+  return new Promise((resolve229, fail45) => {
     const chunks = [];
     let size = 0;
     let tooLarge4 = false;
@@ -405945,13 +406002,13 @@ function readBody9(req, limit) {
       size += chunk3.length;
       if (size > limit) {
         tooLarge4 = true;
-        resolve228(null);
+        resolve229(null);
         return;
       }
       chunks.push(chunk3);
     });
     req.on("end", () => {
-      if (!tooLarge4) resolve228(Buffer.concat(chunks).toString("utf8"));
+      if (!tooLarge4) resolve229(Buffer.concat(chunks).toString("utf8"));
     });
     req.on("error", fail45);
   });
@@ -406501,16 +406558,16 @@ async function runGithubChannel(options, intervalMs, signal, log3) {
   }
 }
 function sleep15(ms2, signal) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     if (signal.aborted) {
-      resolve228();
+      resolve229();
       return;
     }
     let timer;
     const done2 = () => {
       if (timer !== void 0) clearTimeout(timer);
       signal.removeEventListener("abort", done2);
-      resolve228();
+      resolve229();
     };
     timer = setTimeout(done2, ms2);
     signal.addEventListener("abort", done2, { once: true });
@@ -406601,17 +406658,17 @@ async function runGithub(options) {
 var import_node_child_process109 = require("node:child_process");
 var GH_TIMEOUT_MS12 = 6e4;
 var PR_URL = /^https:\/\/([A-Za-z0-9.-]+)\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/;
-var runGh7 = (args, options = {}) => new Promise((resolve228, reject) => {
+var runGh7 = (args, options = {}) => new Promise((resolve229, reject) => {
   (0, import_node_child_process109.execFile)("gh", args, { cwd: options.cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: GH_TIMEOUT_MS12, windowsHide: true }, (error2, stdout, stderr) => {
     if (!error2) {
-      resolve228({ code: 0, stdout, stderr });
+      resolve229({ code: 0, stdout, stderr });
       return;
     }
     if (typeof error2.code !== "number") {
       reject(error2);
       return;
     }
-    resolve228({ code: error2.code, stdout: String(stdout), stderr: String(stderr) });
+    resolve229({ code: error2.code, stdout: String(stdout), stderr: String(stderr) });
   });
 });
 function parsePrUrl(url2) {
@@ -407045,15 +407102,15 @@ async function runHudWatchLoop(options) {
     if (shouldStop) {
       break;
     }
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       const timer = setTimeout(() => {
         wakeSleep = null;
-        resolve228();
+        resolve229();
       }, options.intervalMs);
       wakeSleep = () => {
         clearTimeout(timer);
         wakeSleep = null;
-        resolve228();
+        resolve229();
       };
     });
   }
@@ -408637,13 +408694,13 @@ function headerValue5(req, name) {
   return typeof value === "string" ? value : void 0;
 }
 function readBody10(req, limit, timeoutMs2) {
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     const chunks = [];
     let size = 0;
-    const timer = setTimeout(() => resolve228({ kind: "timeout" }), timeoutMs2);
+    const timer = setTimeout(() => resolve229({ kind: "timeout" }), timeoutMs2);
     const gone = () => {
       clearTimeout(timer);
-      resolve228({ kind: "aborted" });
+      resolve229({ kind: "aborted" });
     };
     req.on("data", (chunk3) => {
       size += chunk3.length;
@@ -408651,7 +408708,7 @@ function readBody10(req, limit, timeoutMs2) {
     });
     req.on("end", () => {
       clearTimeout(timer);
-      resolve228(size > limit ? { kind: "too-large" } : { kind: "ok", raw: Buffer.concat(chunks).toString("utf8") });
+      resolve229(size > limit ? { kind: "too-large" } : { kind: "ok", raw: Buffer.concat(chunks).toString("utf8") });
     });
     req.on("aborted", gone);
     req.on("close", gone);
@@ -408743,12 +408800,12 @@ function createInboundBuffer(file9) {
     },
     waitAfter(seq, waitMs, signal) {
       if (signal.aborted || records.some((record4) => record4.seq > seq)) return Promise.resolve();
-      return new Promise((resolve228) => {
+      return new Promise((resolve229) => {
         const done2 = () => {
           clearTimeout(timer);
           signal.removeEventListener("abort", done2);
           waiters.delete(check2);
-          resolve228();
+          resolve229();
         };
         const check2 = () => {
           if (records.some((record4) => record4.seq > seq)) done2();
@@ -408888,12 +408945,12 @@ function updateCursor(file9, key, value) {
   saveCursors(file9, { ...readCursors(file9), [key]: value });
 }
 function sleepFor(ms2, signal) {
-  return new Promise((resolve228) => {
-    if (signal.aborted) return resolve228();
-    const timer = setTimeout(resolve228, ms2);
+  return new Promise((resolve229) => {
+    if (signal.aborted) return resolve229();
+    const timer = setTimeout(resolve229, ms2);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve228();
+      resolve229();
     }, { once: true });
   });
 }
@@ -408980,13 +409037,13 @@ async function runSlackSocket(options) {
     const body = await response.json();
     if (!body.ok || !body.url) throw new Error(`slack apps.connections.open: ${body.error ?? `HTTP ${response.status}`}`);
     if (options.signal.aborted) return;
-    await new Promise((resolve228) => {
+    await new Promise((resolve229) => {
       const socket = new options.WebSocketImpl(body.url);
       socket.onopen = () => connected();
       const finish3 = () => {
         options.signal.removeEventListener("abort", finish3);
         socket.close();
-        resolve228();
+        resolve229();
       };
       options.signal.addEventListener("abort", finish3, { once: true });
       socket.onmessage = (event) => {
@@ -408999,7 +409056,7 @@ async function runSlackSocket(options) {
       };
       socket.onclose = () => {
         options.signal.removeEventListener("abort", finish3);
-        resolve228();
+        resolve229();
       };
       socket.onerror = () => options.log("WARN: relay slack socket error");
     });
@@ -409046,7 +409103,7 @@ function sendJson(res, status2, body) {
 `);
 }
 function readJson12(req) {
-  return new Promise((resolve228, reject) => {
+  return new Promise((resolve229, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (chunk3) => {
@@ -409068,7 +409125,7 @@ function readJson12(req) {
       if (value === null || typeof value !== "object" || Array.isArray(value)) {
         return reject(new HttpError2(400, "request body is not a JSON object"));
       }
-      resolve228(value);
+      resolve229(value);
     });
     req.on("error", reject);
   });
@@ -409197,16 +409254,16 @@ async function createRelayConnector(options) {
       log: log3,
       WebSocketImpl: globalThis.WebSocket
     }),
-    listen: (host, port) => new Promise((resolve228, reject) => {
+    listen: (host, port) => new Promise((resolve229, reject) => {
       server.once("error", reject);
       server.listen(port, host, () => {
         server.off("error", reject);
-        resolve228();
+        resolve229();
       });
     }),
-    stop: () => new Promise((resolve228) => {
+    stop: () => new Promise((resolve229) => {
       server.closeAllConnections();
-      server.close(() => resolve228());
+      server.close(() => resolve229());
     })
   };
 }
@@ -409249,16 +409306,16 @@ async function relayServeCommand(options, env2 = process.env) {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? RELAY_DEFAULT_PORT;
   const server = createRelayServer({ secret });
-  return new Promise((resolve228) => {
+  return new Promise((resolve229) => {
     server.once("error", (error2) => {
       console.error(`relay serve: ${error2.message}`);
-      resolve228(1);
+      resolve229(1);
     });
     server.listen(port, host, () => {
       console.log(`relay serve: listening on ${host}:${port}`);
       const stop2 = () => {
         server.closeAllConnections();
-        server.close(() => resolve228(0));
+        server.close(() => resolve229(0));
       };
       process.once("SIGINT", stop2);
       process.once("SIGTERM", stop2);

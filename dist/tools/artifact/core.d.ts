@@ -86,16 +86,16 @@ export declare const artifactReceiptSchema: z.ZodObject<{
     status: "published" | "local";
     id: string;
     target: string;
-    updated: string;
     objects: string[];
+    updated: string;
     state?: unknown;
 }, {
     provider: string;
     url: string;
     id: string;
     target: string;
-    updated: string;
     objects: string[];
+    updated: string;
     state?: unknown;
     status?: "published" | "local" | undefined;
 }>;

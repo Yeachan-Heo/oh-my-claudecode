@@ -3609,7 +3609,7 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
       }
       lastError = error;
       if (attempt < maxAttempts - 1) {
-        await new Promise((resolve29) => setTimeout(resolve29, delayMs));
+        await new Promise((resolve30) => setTimeout(resolve30, delayMs));
       }
     }
   }
@@ -4582,7 +4582,7 @@ function withFileLockSync(lockPath, fn, opts) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve29) => setTimeout(resolve29, ms));
+  return new Promise((resolve30) => setTimeout(resolve30, ms));
 }
 async function acquireFileLock(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
@@ -8101,7 +8101,7 @@ function canonicalAuthorityDigest(input) {
   return (0, import_node_crypto3.createHash)("sha256").update(canonicalAuthorityJson(input), "utf8").digest("hex");
 }
 function sleep2(ms) {
-  return new Promise((resolve29) => setTimeout(resolve29, ms));
+  return new Promise((resolve30) => setTimeout(resolve30, ms));
 }
 function isExactText(value) {
   return typeof value === "string" && value.length > 0 && value === value.trim();
@@ -9663,11 +9663,11 @@ async function runWorkerLaunchBootstrap(value) {
       let resolveCompletion;
       let resolveWindowsReady;
       let resolveWindowsTerminal;
-      const windowsReady = new Promise((resolve29) => {
-        resolveWindowsReady = resolve29;
+      const windowsReady = new Promise((resolve30) => {
+        resolveWindowsReady = resolve30;
       });
-      const windowsTerminal = new Promise((resolve29) => {
-        resolveWindowsTerminal = resolve29;
+      const windowsTerminal = new Promise((resolve30) => {
+        resolveWindowsTerminal = resolve30;
       });
       if (process.platform === "win32") {
         child.stdin?.on("error", () => {
@@ -9740,8 +9740,8 @@ async function runWorkerLaunchBootstrap(value) {
           }
         });
       }
-      const completion = new Promise((resolve29) => {
-        resolveCompletion = resolve29;
+      const completion = new Promise((resolve30) => {
+        resolveCompletion = resolve30;
         child.once(process.platform === "win32" ? "close" : "exit", async (exitCode, signal) => {
           if (settled && process.platform === "win32" || childExitObserved) return;
           childExitObserved = true;
@@ -9798,7 +9798,7 @@ async function runWorkerLaunchBootstrap(value) {
             written_at: (/* @__PURE__ */ new Date()).toISOString()
           }).catch(() => void 0);
           await invocation.cleanup().catch(() => void 0);
-          resolve29(gateCleanupRequired ? cleanupVerified ? { outcome: "provider_spawn_failed" } : { outcome: "provider_cleanup_unverified" } : cleanupVerified ? { outcome: "ran", exitCode: effectiveExitCode, signal: effectiveSignal } : { outcome: "provider_cleanup_unverified" });
+          resolve30(gateCleanupRequired ? cleanupVerified ? { outcome: "provider_spawn_failed" } : { outcome: "provider_cleanup_unverified" } : cleanupVerified ? { outcome: "ran", exitCode: effectiveExitCode, signal: effectiveSignal } : { outcome: "provider_cleanup_unverified" });
         });
         child.once("error", async () => {
           if (settled) return;
@@ -9816,7 +9816,7 @@ async function runWorkerLaunchBootstrap(value) {
             written_at: (/* @__PURE__ */ new Date()).toISOString()
           }).catch(() => void 0);
           await invocation.cleanup().catch(() => void 0);
-          resolve29({ outcome: "provider_spawn_failed" });
+          resolve30({ outcome: "provider_spawn_failed" });
         });
       });
       const terminateProvider = async () => {
@@ -9848,7 +9848,7 @@ async function runWorkerLaunchBootstrap(value) {
 `);
           return await Promise.race([
             windowsTerminal,
-            new Promise((resolve29) => setTimeout(() => resolve29(false), 5e3))
+            new Promise((resolve30) => setTimeout(() => resolve30(false), 5e3))
           ]);
         }
         if (child.pid && providerStartIdentity && launchGroup) {
@@ -9860,11 +9860,11 @@ async function runWorkerLaunchBootstrap(value) {
             force: true
           });
           await terminationResult;
-          const completed = await new Promise((resolve29) => {
-            const timer = setTimeout(() => resolve29(false), 2e3);
+          const completed = await new Promise((resolve30) => {
+            const timer = setTimeout(() => resolve30(false), 2e3);
             void completion.then((result) => {
               clearTimeout(timer);
-              resolve29(result.outcome !== "provider_cleanup_unverified");
+              resolve30(result.outcome !== "provider_cleanup_unverified");
             });
           });
           return completed;
@@ -9883,20 +9883,20 @@ async function runWorkerLaunchBootstrap(value) {
           if (!providerGate || providerGate.destroyed) return false;
           let callbackCalled = false;
           let callbackError = false;
-          const closeResultPromise = new Promise((resolve29) => {
-            providerGateOperationResolve = resolve29;
+          const closeResultPromise = new Promise((resolve30) => {
+            providerGateOperationResolve = resolve30;
             const finish = (error) => {
               providerGateError ??= error ?? null;
               providerGateOperationResolve = null;
               callbackCalled = true;
               callbackError = providerGateError !== null;
-              resolve29(!callbackError);
+              resolve30(!callbackError);
             };
             try {
               providerGate.end(finish);
             } catch {
               providerGateOperationResolve = null;
-              resolve29(false);
+              resolve30(false);
             }
           });
           providerGateOperationPromise = closeResultPromise;
@@ -9920,8 +9920,8 @@ async function runWorkerLaunchBootstrap(value) {
         if (providerGateReleased) return providerGateError === null;
         if (providerGateReleaseAttempted || providerGateClosed || !providerGate || providerGate.destroyed) return false;
         providerGateReleaseAttempted = true;
-        const releasePromise = new Promise((resolve29) => {
-          providerGateOperationResolve = resolve29;
+        const releasePromise = new Promise((resolve30) => {
+          providerGateOperationResolve = resolve30;
           try {
             providerGate.end("release\n", (error) => {
               providerGateError ??= error ?? null;
@@ -9931,11 +9931,11 @@ async function runWorkerLaunchBootstrap(value) {
                 providerGateReleased = true;
                 terminateProviderOnGateError = null;
               }
-              resolve29(released);
+              resolve30(released);
             });
           } catch {
             providerGateOperationResolve = null;
-            resolve29(false);
+            resolve30(false);
           }
         });
         providerGateOperationPromise = releasePromise;
@@ -9964,9 +9964,9 @@ async function runWorkerLaunchBootstrap(value) {
           for (const signal of cleanupSignals) process.removeListener(signal, onBootstrapSignal);
         });
       }
-      const spawned = await new Promise((resolve29) => {
-        child.once("spawn", () => resolve29(true));
-        child.once("error", () => resolve29(false));
+      const spawned = await new Promise((resolve30) => {
+        child.once("spawn", () => resolve30(true));
+        child.once("error", () => resolve30(false));
       });
       if (!spawned) {
         await completion;
@@ -9975,7 +9975,7 @@ async function runWorkerLaunchBootstrap(value) {
       if (process.platform === "win32") {
         const ready = await Promise.race([
           windowsReady,
-          new Promise((resolve29) => setTimeout(() => resolve29(false), 1e4))
+          new Promise((resolve30) => setTimeout(() => resolve30(false), 1e4))
         ]);
         if (!ready || !providerPid || !providerStartIdentity || settled) {
           return cleanupProvider("provider_spawn_failed");
@@ -10034,7 +10034,7 @@ async function runWorkerLaunchBootstrap(value) {
         if (!await releaseProviderGate() || providerGateError !== null) {
           return cleanupProvider("provider_spawn_failed");
         }
-        if (!spec.release_after_spawn) await new Promise((resolve29) => setTimeout(resolve29, 75));
+        if (!spec.release_after_spawn) await new Promise((resolve30) => setTimeout(resolve30, 75));
         if (settled) return { completion };
       }
       if (invocation.completionPath && (0, import_node_fs7.existsSync)(invocation.completionPath)) {
@@ -10242,7 +10242,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4, probeT
           continue;
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve29) => setTimeout(resolve29, 25));
+        await new Promise((resolve30) => setTimeout(resolve30, 25));
         continue;
       }
       try {
@@ -10266,7 +10266,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4, probeT
           }
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve29) => setTimeout(resolve29, 25));
+        await new Promise((resolve30) => setTimeout(resolve30, 25));
       }
     }
     return await fn();
@@ -12811,8 +12811,8 @@ function providerExitErrorFromPane(agentType, attemptId, captured) {
 async function readProviderExitError(agentType, attemptId, capture, timeoutMs = PANE_READ_TIMEOUT_MS) {
   if (!isBuiltinAgentType(agentType) || !PROVIDER_EXIT_ERRORS[agentType]) return void 0;
   let timer;
-  const timedOut = new Promise((resolve29) => {
-    timer = setTimeout(() => resolve29(""), timeoutMs);
+  const timedOut = new Promise((resolve30) => {
+    timer = setTimeout(() => resolve30(""), timeoutMs);
     timer.unref?.();
   });
   try {
@@ -15796,7 +15796,7 @@ async function terminatePaneProcessTree(tree, dependencies = {}) {
   try {
     const readIdentity = dependencies.processIdentity ?? currentStrictProcessStartIdentity;
     const killProcess = dependencies.killProcess ?? ((pid, signal) => process.kill(pid, signal));
-    const sleep4 = dependencies.sleep ?? ((ms) => new Promise((resolve29) => setTimeout(resolve29, ms)));
+    const sleep4 = dependencies.sleep ?? ((ms) => new Promise((resolve30) => setTimeout(resolve30, ms)));
     const ownPid = process.pid;
     const sameIncarnation = (pid) => {
       const recorded = tree.startIdentities.get(pid);
@@ -22962,7 +22962,7 @@ async function withLegacyDispatchLockDir(lockDir, deadline, timedOut, fn) {
       continue;
     }
     if (Date.now() >= deadline) throw timedOut();
-    await new Promise((resolve29) => setTimeout(resolve29, pollMs));
+    await new Promise((resolve30) => setTimeout(resolve30, pollMs));
     pollMs = Math.min(pollMs * 2, LEGACY_LOCK_MAX_POLL_MS);
   }
   try {
@@ -24252,7 +24252,7 @@ async function completionRefusalFor(teamName, cwd, ownerName, wtPath, autoMerge)
     const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
     const retry = blocked !== void 0 || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? "");
     if (retry && attempt < COMPLETION_ATTEMPTS) {
-      await new Promise((resolve29) => setTimeout(resolve29, COMPLETION_RETRY_MS));
+      await new Promise((resolve30) => setTimeout(resolve30, COMPLETION_RETRY_MS));
       continue;
     }
     if (blocked !== void 0) return `worker ${ownerName} has ${blocked} at completion`;
@@ -25138,7 +25138,7 @@ function mergeAlters(repoRoot, leader, base, changed) {
     (0, import_node_fs16.rmSync)(dir, { recursive: true, force: true });
   }
 }
-function leaderUndid(repoRoot, base, commit, leaderSha) {
+function pathMergeAlters(repoRoot, base, commit, leaderSha) {
   const missing = changedPaths(repoRoot, leaderSha, commit);
   for (const [path5, change] of changedPaths(repoRoot, base, commit)) {
     const leader = missing.get(path5)?.from;
@@ -25148,6 +25148,63 @@ function leaderUndid(repoRoot, base, commit, leaderSha) {
     if (regular && mergeAlters(repoRoot, leader.sha, change.from.sha, change.to.sha)) return true;
   }
   return false;
+}
+function mergeTreeAlters(repoRoot, base, commit, leaderSha) {
+  const objects = (0, import_node_path18.resolve)(repoRoot, git2(repoRoot, "rev-parse", "--git-path", "objects").toString("utf-8").replace(/\r?\n$/, ""));
+  const dir = (0, import_node_fs16.mkdtempSync)((0, import_node_path18.join)((0, import_node_os4.tmpdir)(), "omc-undone-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  for (const role of ["AUTHOR", "COMMITTER"]) {
+    env[`GIT_${role}_NAME`] = "omc";
+    env[`GIT_${role}_EMAIL`] = "omc@localhost";
+  }
+  const run = (...args) => (0, import_node_child_process12.execFileSync)("git", args, {
+    cwd: dir,
+    env,
+    stdio: "pipe",
+    windowsHide: true,
+    maxBuffer: MAX_BUFFER
+  }).toString("utf-8");
+  try {
+    run("init", "-q", "--bare", "--template=", `--object-format=${leaderSha.length === 64 ? "sha256" : "sha1"}`, ".");
+    (0, import_node_fs16.mkdirSync)((0, import_node_path18.join)(dir, "objects", "info"), { recursive: true });
+    (0, import_node_fs16.writeFileSync)((0, import_node_path18.join)(dir, "objects", "info", "alternates"), `${objects}
+`);
+    const snapshot = (tree2, ...parents) => run("commit-tree", `${tree2}^{tree}`, ...parents.flatMap((parent) => ["-p", parent]), "-m", "omc").trim();
+    const from = snapshot(run("rev-parse", "--verify", `${base}^{commit}`).trim());
+    const ours = snapshot(leaderSha, from);
+    const theirs = snapshot(commit, from);
+    let merged;
+    try {
+      merged = run(
+        "-c",
+        "core.attributesFile=",
+        "-c",
+        "merge.renames=true",
+        "-c",
+        "merge.directoryRenames=true",
+        "merge-tree",
+        "--write-tree",
+        "-z",
+        "--name-only",
+        "--no-messages",
+        ours,
+        theirs
+      );
+    } catch (err) {
+      const failure2 = err;
+      if (failure2.status === 129) return void 0;
+      if (failure2.status !== 1 || !failure2.stdout) throw err;
+      merged = failure2.stdout.toString("utf-8");
+    }
+    const [tree, ...conflicts] = merged.split("\0").filter(Boolean);
+    const conflicted = new Set(conflicts);
+    return run("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", ours, tree).split("\0").some((path5) => path5 !== "" && !conflicted.has(path5));
+  } finally {
+    (0, import_node_fs16.rmSync)(dir, { recursive: true, force: true });
+  }
+}
+function leaderUndid(repoRoot, base, commit, leaderSha) {
+  return mergeTreeAlters(repoRoot, base, commit, leaderSha) ?? pathMergeAlters(repoRoot, base, commit, leaderSha);
 }
 var import_node_child_process12, import_node_fs16, import_node_os4, import_node_path18, MAX_BUFFER;
 var init_undone_change = __esm({
@@ -26278,8 +26335,8 @@ ${dirtyFiles.map((f) => `- \`${f}\``).join("\n")}`;
         try {
           const reason = await Promise.race([
             processWorker(entry, deadline),
-            new Promise((resolve29) => {
-              timer = setTimeout(() => resolve29("drain-timeout"), remaining);
+            new Promise((resolve30) => {
+              timer = setTimeout(() => resolve30("drain-timeout"), remaining);
               timer.unref?.();
             })
           ]);
@@ -26866,7 +26923,7 @@ async function waitForRecoveryGateRecord(path5, expected, timeoutMs, pollInterva
   while (Date.now() < deadline) {
     if (await matches(path5)) return "matched";
     if (stopPath && await matches(stopPath)) return "stopped";
-    await new Promise((resolve29) => setTimeout(resolve29, pollIntervalMs));
+    await new Promise((resolve30) => setTimeout(resolve30, pollIntervalMs));
   }
   return "timeout";
 }
@@ -26929,7 +26986,7 @@ async function runWorkerActivationGate(gate) {
             await writeAtomic3(`${gate.runPath}.terminal`, refusalTerminal);
             break;
           } catch {
-            if (attempt < 4) await new Promise((resolve29) => setTimeout(resolve29, 10 * (attempt + 1)));
+            if (attempt < 4) await new Promise((resolve30) => setTimeout(resolve30, 10 * (attempt + 1)));
           }
         }
         return { outcome: "binary_attestation_failed", error: message };
@@ -26954,7 +27011,7 @@ async function runWorkerActivationGate(gate) {
     let supervisorTimer;
     let terminationResult = null;
     let finishCompletion;
-    const completion = new Promise((resolve29) => {
+    const completion = new Promise((resolve30) => {
       const finish = async (result, terminal) => {
         if (settled) return;
         settled = true;
@@ -26970,7 +27027,7 @@ async function runWorkerActivationGate(gate) {
         } catch {
         }
         await invocation.cleanup().catch(() => void 0);
-        resolve29(result);
+        resolve30(result);
       };
       finishCompletion = finish;
       child.once("exit", async (exitCode, signal) => {
@@ -27002,11 +27059,11 @@ async function runWorkerActivationGate(gate) {
           force: true
         });
         const terminated = await terminationResult === "terminated";
-        const completed2 = await new Promise((resolve29) => {
-          const timer = setTimeout(() => resolve29(false), 2e3);
+        const completed2 = await new Promise((resolve30) => {
+          const timer = setTimeout(() => resolve30(false), 2e3);
           void completion.then((result) => {
             clearTimeout(timer);
-            resolve29(result.outcome !== "provider_cleanup_unverified");
+            resolve30(result.outcome !== "provider_cleanup_unverified");
           });
         });
         return terminated && completed2;
@@ -27023,15 +27080,15 @@ async function runWorkerActivationGate(gate) {
         }
       } catch {
       }
-      const completed = await new Promise((resolve29) => {
-        const timer = setTimeout(() => resolve29(false), 2e3);
+      const completed = await new Promise((resolve30) => {
+        const timer = setTimeout(() => resolve30(false), 2e3);
         void completion.then(() => {
           clearTimeout(timer);
-          resolve29(true);
+          resolve30(true);
         });
         if (settled) {
           clearTimeout(timer);
-          resolve29(true);
+          resolve30(true);
         }
       });
       return completed;
@@ -27047,9 +27104,9 @@ async function runWorkerActivationGate(gate) {
         for (const signal of cleanupSignals) process.removeListener(signal, onGateSignal);
       });
     }
-    const spawned = await new Promise((resolve29) => {
-      child.once("spawn", () => resolve29(true));
-      child.once("error", () => resolve29(false));
+    const spawned = await new Promise((resolve30) => {
+      child.once("spawn", () => resolve30(true));
+      child.once("error", () => resolve30(false));
     });
     if (!spawned) {
       const failed = await completion;
@@ -27075,7 +27132,7 @@ async function runWorkerActivationGate(gate) {
           return { outcome: "provider_cleanup_unverified" };
         }
       }
-      await new Promise((resolve29) => setTimeout(resolve29, 150));
+      await new Promise((resolve30) => setTimeout(resolve30, 150));
       if (settled) return await completion;
       const reboundIdentity = getProcessStartIdentitySync(providerPid);
       if (!reboundIdentity || reboundIdentity !== providerStartIdentity || !isProcessAlive(providerPid)) {
@@ -27397,7 +27454,7 @@ async function awaitAutoMergeServiceFlush(teamName, cwd, descriptor, options = {
     if (status.state === "drained") return { state: "drained", unmerged: status.unmerged };
     if (status.state === "ended" || !autoMergeServiceAlive(status)) return { state: "not_running" };
     if (Date.now() >= deadline) return { state: "timeout" };
-    await new Promise((resolve29) => setTimeout(resolve29, pollMs));
+    await new Promise((resolve30) => setTimeout(resolve30, pollMs));
   }
 }
 function unmergedWorkerBranches(config, reason) {
@@ -27469,7 +27526,7 @@ function setAutoMergePaused(teamName, paused) {
 }
 async function runAutoMergeServiceLoop(input, options = {}) {
   const pollIntervalMs = options.pollIntervalMs ?? AUTO_MERGE_SERVICE_POLL_MS;
-  const sleep4 = options.sleep ?? ((ms) => new Promise((resolve29) => setTimeout(resolve29, ms)));
+  const sleep4 = options.sleep ?? ((ms) => new Promise((resolve30) => setTimeout(resolve30, ms)));
   let failures = 0;
   let lastReason;
   const report = (reason) => {
@@ -28066,7 +28123,7 @@ async function waitForStartupEvidenceBudget(hasEvidence, budgetMs, delayMs = WOR
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) return false;
     await new Promise(
-      (resolve29) => setTimeout(resolve29, Math.min(delayMs, remainingMs))
+      (resolve30) => setTimeout(resolve30, Math.min(delayMs, remainingMs))
     );
   }
 }
@@ -29740,14 +29797,14 @@ async function readOrCreateRecoveryAttempt(input, recoveryId, replacementGenerat
   }
 }
 function waitForBootstrapRecoveryEvidence(delayMs, signal) {
-  return new Promise((resolve29, reject) => {
+  return new Promise((resolve30, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error("bootstrap_recovery_evidence_aborted"));
       return;
     }
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
-      resolve29();
+      resolve30();
     }, delayMs);
     const onAbort = () => {
       clearTimeout(timer);
@@ -31429,10 +31486,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(input) {
                       break;
                     } catch {
                       if (persistAttempt === 4) break;
-                      await new Promise((resolve29) => setTimeout(resolve29, 10));
+                      await new Promise((resolve30) => setTimeout(resolve30, 10));
                     }
                   }
-                } else await new Promise((resolve29) => setTimeout(resolve29, 10));
+                } else await new Promise((resolve30) => setTimeout(resolve30, 10));
               }
             }
           }
@@ -35065,8 +35122,8 @@ If you accept, exit your session. If you reject, remain active for task work and
   };
   const untilDeadline = (work) => {
     let timer;
-    const expired = new Promise((resolve29) => {
-      timer = setTimeout(() => resolve29(null), Math.max(0, deadline - Date.now()));
+    const expired = new Promise((resolve30) => {
+      timer = setTimeout(() => resolve30(null), Math.max(0, deadline - Date.now()));
     });
     return Promise.race([work, expired]).finally(() => clearTimeout(timer));
   };
@@ -36474,7 +36531,7 @@ async function waitForSentinelReadiness(options = {}) {
   }
   const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
-    await new Promise((resolve29) => setTimeout(resolve29, pollIntervalMs));
+    await new Promise((resolve30) => setTimeout(resolve30, pollIntervalMs));
     attempts += 1;
     latest = checkSentinelReadiness(options);
     if (latest.ready) {
@@ -36844,7 +36901,7 @@ async function runPersistentRecoveryOwnerLoop(input, options = {}) {
   const reconcileServices = options.reconcileServices ?? reconcileCommittedTeamServices;
   const monitor = options.monitor ?? monitorTeamV2;
   const sleep4 = options.sleep ?? (async (ms) => {
-    await new Promise((resolve29) => setTimeout(resolve29, ms));
+    await new Promise((resolve30) => setTimeout(resolve30, ms));
   });
   const shutdown = options.shutdown ?? shutdownTeamV2;
   let iteration = 0;
@@ -37161,8 +37218,8 @@ function createRuntimeStartupShutdownBarrier() {
   let settled = false;
   let requested = false;
   let resolveCompletion;
-  const completion = new Promise((resolve29) => {
-    resolveCompletion = resolve29;
+  const completion = new Promise((resolve30) => {
+    resolveCompletion = resolve30;
   });
   return {
     requestShutdown: () => {
