@@ -359,7 +359,8 @@ describe('index contents', () => {
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-q', '-m', 'files']);
 
-    const { Database: OldDatabase } = loadSqliteEngine();
+    const { Database: OldDatabase, reason } = loadSqliteEngine();
+    if (!OldDatabase) throw new Error(reason ?? 'no SQLite engine is available');
     mkdirSync(dirname(codeIndexDbPath(repo)), { recursive: true });
     const old = new OldDatabase(codeIndexDbPath(repo));
     try {
