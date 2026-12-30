@@ -222,4 +222,26 @@ describe('omc checkpoint rollback', () => {
     expect(output(error)).toContain('give either <id> or --turn, not both');
     expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('v2\n');
   });
+
+  it('keeps the intent-to-add flag of a kept file when the restore fails after its index entry was dropped', async () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, 'big.bin'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    const [entry] = listCheckpoints(dir);
+    git(dir, ['add', '-N', 'big.bin']);
+    // A smudge filter that fails makes `git restore` stop after the rollback has dropped the index entries. big.bin is kept, not removed.
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A'])).toBe('big.bin');
+    expect(existsSync(join(dir, 'big.bin'))).toBe(true);
+  });
 });
