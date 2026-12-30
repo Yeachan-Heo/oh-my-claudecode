@@ -128,6 +128,8 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
+  /** Base sha of the rewrite notice already sent to the leader, by worker name. */
+  rewrittenBaseReported?: Record<string, string>;
   service?: { generation: number; attemptId: string };
 }
 
@@ -736,16 +738,34 @@ export async function startMergeOrchestrator(
   let paused = false;
 
   function persistState(): void {
+    const rewrittenBaseReported: Record<string, string> = {};
+    for (const worker of workers.values()) {
+      if (worker.rewrittenBaseReported) rewrittenBaseReported[worker.workerName] = worker.rewrittenBaseReported;
+    }
     const payload: PersistedState = {
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
+      ...(Object.keys(rewrittenBaseReported).length > 0 ? { rewrittenBaseReported } : {}),
       ...(service ? { service } : {}),
     };
     try {
       atomicWriteJson(persistedPath, payload);
     } catch {
       // Observations on disk are diagnostic. A write failure cannot change eligibility.
+    }
+  }
+
+  function loadRewrittenBaseReported(workerName: string): string | undefined {
+    try {
+      if (!existsSync(persistedPath)) return undefined;
+      const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as Partial<PersistedState> | null;
+      const reported = persisted?.rewrittenBaseReported;
+      if (!reported || typeof reported !== 'object' || Array.isArray(reported)) return undefined;
+      const value = reported[workerName];
+      return typeof value === 'string' ? value : undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -762,6 +782,7 @@ export async function startMergeOrchestrator(
       entry.lookalikeReported = lookalike.workerCommit;
       // Both messages end in the same manual merge, so removing the copy must not send the other one.
       entry.rewrittenBaseReported = baseSha;
+      persistState();
       await appendToLeaderInbox(config.teamName, formatWorkerLookalikeMessage({
         workerName: entry.workerName,
         workerBranch: entry.workerBranch,
@@ -785,6 +806,7 @@ export async function startMergeOrchestrator(
     // The branch still ends at a former leader commit: there is no worker commit to hold yet.
     if (staleBaseSha === tips.workerSha) return;
     entry.rewrittenBaseReported = baseSha;
+    persistState();
     await appendToLeaderInbox(config.teamName, formatWorkerBaseRewrittenMessage({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
@@ -800,8 +822,10 @@ export async function startMergeOrchestrator(
     tips: WorkerTips,
   ): Promise<void> {
     if (status !== 'unknown') {
+      const hadReport = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined;
       entry.rewrittenBaseReported = undefined;
       entry.lookalikeReported = undefined;
+      if (hadReport) persistState();
     }
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
@@ -1536,6 +1560,7 @@ export async function startMergeOrchestrator(
         workerBranch,
         workerWorktreePath,
         lastObservedSha: '',
+        rewrittenBaseReported: loadRewrittenBaseReported(workerName),
         consecutiveFailures: 0,
       };
       try {

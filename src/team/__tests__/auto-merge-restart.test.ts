@@ -2014,6 +2014,39 @@ describe('M6: restart recovery', () => {
     });
   });
 
+  it('does not repeat the rewrite notice after a restart while the worker is still held', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    const rebaseCommand = `git rebase --onto ${config.leaderBranch} ${reset} ${worker.branch}`;
+    const rewrittenEvents = () => events()
+      .filter((event) => event.type === 'worker_base_rewritten' && event.worker === worker.name);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    expect(rewrittenEvents()).toHaveLength(1);
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+
+    const restartedAgain = await start();
+    await restartedAgain.registerWorker(worker.name, reset);
+    await restartedAgain.pollOnce();
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    expect(rewrittenEvents()).toHaveLength(1);
+    expect(await drain(restartedAgain)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
   it('tells the leader about a worker that was idle at registration once it commits', async () => {
     const worker = fixture.workers[0];
     commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
