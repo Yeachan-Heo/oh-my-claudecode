@@ -14,7 +14,7 @@ import { sweepStaleCheckpoints, sweepStaleSessionState } from './stale-state.js'
 import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { presenceProfileForState, presenceProfilesConfigured, type PresenceReading } from '../../lib/presence.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, sessionEndKeyAvailable, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
@@ -1284,6 +1284,8 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const payload = buildDurableSessionEndPayload(directory, input, metrics);
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
     const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
+    // Another process holds the job and does the cleanup. It can still need the state that the cleanup removes.
+    if (!manifest && sessionEndKeyAvailable(directory)) return { continue: true };
     exportSessionSummary(directory, metrics);
     // The manifest already carries the enqueued chain, so the worker must be
     // launched even when inline cleanup or core sealing fails — the worker's
@@ -1291,7 +1293,7 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     // a spawn the enqueued chain stalls with no executor at all.
     let foregroundOutcome: Record<string, unknown> | undefined;
     try { foregroundOutcome = await runForegroundSessionEndCleanup(directory, input.session_id, false); } catch { /* worker post-grace path recovers */ }
-    // Without a signed job only job-dependent work is skipped; local cleanup and the summary do not need the key.
+    // Without the key only the work of the job is skipped; the local cleanup and the summary do not need it.
     if (!manifest) return { continue: true };
     if (foregroundOutcome !== undefined) {
       try { completeForegroundCleanupAndSealCore(directory, input.session_id, foregroundOutcome); } catch { /* another writer holds the lease; it continues */ }

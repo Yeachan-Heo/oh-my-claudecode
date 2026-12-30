@@ -163,6 +163,14 @@ function sessionEndProvenanceKey(jobsDirectory: string): string {
   }
 }
 
+/** Whether this machine can sign cleanup jobs. Without the key no process runs them, so the caller does the local cleanup itself. */
+export function sessionEndKeyAvailable(directory: string): boolean {
+  try {
+    sessionEndProvenanceKey(sessionEndJobsDirectory(directory));
+    return true;
+  } catch { return false; }
+}
+
 function jobProvenanceDigest(jobPath: string, job: object): string {
   return createHmac('sha256', sessionEndProvenanceKey(path.dirname(jobPath))).update(JSON.stringify(job)).digest('hex');
 }

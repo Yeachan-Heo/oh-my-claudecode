@@ -1,4 +1,4 @@
-import { prepareSessionEndManifest } from './cleanup-manifest.js';
+import { prepareSessionEndManifest, sessionEndKeyAvailable } from './cleanup-manifest.js';
 import { planChainEnqueue, recordChainDecision } from './chain-enqueuer.js';
 import { resolveToWorktreeRoot, validateSessionId } from '../../lib/worktree-paths.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
@@ -40,8 +40,9 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
         intentId: chain.intentId,
       });
     }
-    // The job is signed with the machine-local key; local cleanup and the summary do not need it.
-    try {
+    // Without the key no process runs the job, but the local cleanup and the summary do not need it. With the key,
+    // another process holds the job and does them; it can still need the state that the cleanup removes.
+    if (!sessionEndKeyAvailable(directory)) try {
       const { recordSessionMetrics, exportSessionSummary, runForegroundSessionEndCleanup } = await import('./index.js');
       const metrics = recordSessionMetrics(directory, input);
       await runForegroundSessionEndCleanup(directory, input.session_id, false);
