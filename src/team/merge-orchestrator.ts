@@ -834,7 +834,11 @@ export async function startMergeOrchestrator(
     try {
       const currentLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       leaderSha ??= currentLeaderSha;
-      if (read('head-name') === `refs/heads/${entry.workerBranch}`) originalSha = read('orig-head');
+      if (read('head-name') === `refs/heads/${entry.workerBranch}`) {
+        const origHead = read('orig-head');
+        if (origHead !== originalSha) throw new Error('rebase_orig_head_mismatch');
+        originalSha = origHead;
+      }
       const candidate = read('onto');
       if (OBJECT_SHA.test(candidate)) target = candidate;
       if (isAncestor(candidate, currentLeaderSha)) onto = candidate;
@@ -1401,11 +1405,18 @@ export async function startMergeOrchestrator(
           let onto: string | undefined;
           if (stateDir) {
             const pendingBase = baseBeforeRebase ?? other.retiredBase?.baseSha;
-            other.rebase = { originalSha: tips.workerSha, ...(pendingBase ? { baseSha: pendingBase } : {}) };
+            const savedEvidence = other.retiredBase;
+            other.rebase = {
+              originalSha: tips.workerSha,
+              ...(pendingBase ? { baseSha: pendingBase } : {}),
+              ...(savedEvidence ? { evidence: savedEvidence } : {}),
+            };
+            let observed = false;
             try {
               const candidateOnto = readFileSync(join(stateDir, 'onto'), 'utf-8').trim();
               const originalSha = readFileSync(join(stateDir, 'orig-head'), 'utf-8').trim();
               if (OBJECT_SHA.test(candidateOnto) && originalSha === tips.workerSha) {
+                observed = true;
                 onto = candidateOnto;
                 other.rebase.onto = candidateOnto;
                 const saved = other.retiredBase ?? other.rebase.evidence;
@@ -1413,19 +1424,21 @@ export async function startMergeOrchestrator(
                   ? { originalSha: saved.originalSha, ontoSha: saved.ontoSha }
                   : saved?.mergeRetired;
                 if (pendingBase) {
-                  const observed: RetiredBaseEvidence = {
+                  const next: RetiredBaseEvidence = {
                     baseSha: pendingBase, originalSha: tips.workerSha, ontoSha: candidateOnto, kind: 'rebase',
                     observed: true, target: candidateOnto,
                     ...(fence ? { mergeRetired: fence } : {}),
                   };
-                  other.retiredBase = observed;
-                  other.rebase.evidence = observed;
+                  other.retiredBase = next;
+                  other.rebase.evidence = next;
                   if (config.instanceId) persistState();
                 }
               }
             } catch {
               // A failed or incomplete rebase may not have written both files.
             }
+            // The files are read again while the rebase runs until both are readable and match.
+            if (!observed) other.rebase.incomplete = true;
           }
           let conflictingFiles: string[];
           try {
