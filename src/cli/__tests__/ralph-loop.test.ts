@@ -9,7 +9,7 @@ import { AFK_INCLUDE_USER_SETTINGS_ENV } from '../../hooks/session-end/spawn-nex
 import { getSessionStateDir } from '../../lib/worktree-paths.js';
 import { getPrdPath, type PRD } from '../../hooks/ralph/prd.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
-import { loopGateCommands, prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
+import { feedbackApprovalCode, loopGateCommands, prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
 import { carryLoopState, claudeCmdInvocation, parseReviewVerdict, parseSessionTimeoutMs, ralphLoopCommand, type RalphLoopDeps } from '../commands/ralph-loop.js';
 
 type SessionCall = {
@@ -181,12 +181,33 @@ async function runLoop(args: string[], loopDeps: RalphLoopDeps = deps()): Promis
 }
 
 let previousCwd: string;
+let previousConfigDir: string | undefined;
 let bin: string;
 let project: string;
 let logPath: string;
 
+function approvalCodeFrom(output: string): string {
+  const match = /approval code:\s*([0-9a-f]{12})\b/i.exec(output);
+  if (!match) throw new Error(`no approval code in output:\n${output}`);
+  return match[1];
+}
+
+async function captureRun(run: () => Promise<void>): Promise<string> {
+  const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await run();
+    return [...logSpy.mock.calls, ...errorSpy.mock.calls].map((args) => args.join(' ')).join('\n');
+  } finally {
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+  }
+}
+
 beforeEach(() => {
   previousCwd = process.cwd();
+  previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = tempDir();
   bin = tempDir();
   project = tempDir();
   // A non-git directory keeps its OMC state in a shared fallback root; a repository keeps it in <project>/.omc, where the fake claude looks.
@@ -201,6 +222,8 @@ beforeEach(() => {
 
 afterEach(() => {
   process.chdir(previousCwd);
+  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
   for (const dir of tempRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
   delete process.env.FAKE_CLAUDE_LOG;
   delete process.env.OMC_RALPH_LOOP;
@@ -389,7 +412,7 @@ describe('omc ralph loop', () => {
     program.exitOverride();
     process.env.OMC_RALPH_LOOP = '1';
     ralphCommand(program);
-    await program.parseAsync(['ralph', 'loop', 'add tests', '--yes', '--max-iterations', '1', '--claude', join(bin, 'fake-claude')], { from: 'user' });
+    await program.parseAsync(['ralph', 'loop', 'add tests', '--yes', '--max-iterations', '1', '--approve', feedbackApprovalCode([`touch ${trustedMarker}`], project), '--claude', join(bin, 'fake-claude')], { from: 'user' });
 
     expect(process.exitCode).toBe(0);
     expect(existsSync(trustedMarker)).toBe(true);
@@ -527,7 +550,7 @@ describe('omc ralph loop', () => {
   it('refuses a SHIP when a PRD gate command exits non-zero, with no session baseline', async () => {
     writeFileSync(getPrdPath(project), prdWithFeedback(['exit 1']));
     writeFakeClaude(bin, ALWAYS_SHIP);
-    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']);
+    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1', '--approve', feedbackApprovalCode(['exit 1'], project)]);
 
     expect(process.exitCode).toBe(1);
     expect(readFileSync(join(onlyLoopDir(), 'review-feedback.txt'), 'utf8')).toContain('SHIP refused: omc ralph verify exited 1');
@@ -536,7 +559,7 @@ describe('omc ralph loop', () => {
   it('ships a PRD whose stories all pass, without a closeout record the worker cannot write', async () => {
     writeFileSync(getPrdPath(project), completePrd(['exit 0']));
     writeFakeClaude(bin, ALWAYS_SHIP);
-    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']);
+    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1', '--approve', feedbackApprovalCode(['exit 0'], project)]);
 
     expect(process.exitCode).toBe(0);
   }, 20_000);
@@ -549,12 +572,58 @@ describe('omc ralph loop', () => {
   fs.writeFileSync(prdPath, ${JSON.stringify(weakened)});
 }
 ` + ALWAYS_SHIP);
-    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']);
+    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1', '--approve', feedbackApprovalCode(['exit 0'], project)]);
 
     const { reviewers } = splitCalls(logPath);
     expect(reviewers[0].prompt).toContain('tests exist');
     expect(reviewers[0].prompt).not.toContain('anything passes');
   }, 20_000);
+
+  it.each([
+    ['with --yes', ['--yes']],
+    ['without --yes', []],
+  ])('refuses unapproved PRD feedbackCommands %s, prints them and how to approve, and starts no session', async (_label, confirmArgs) => {
+    writeFileSync(getPrdPath(project), prdWithFeedback(['node --version']));
+    writeFakeClaude(bin, ALWAYS_SHIP);
+    process.exitCode = undefined;
+
+    const output = await captureRun(() => runLoopWithRealGate(['add tests', '--max-iterations', '1', ...confirmArgs]));
+
+    expect(process.exitCode).toBe(1);
+    expect(readCalls(logPath)).toEqual([]);
+    expect(output).toContain('node --version');
+    expect(output).toContain(getPrdPath(project));
+    expect(approvalCodeFrom(output)).toMatch(/^[0-9a-f]{12}$/i);
+    expect(output).toMatch(/omc ralph verify --approve [0-9a-f]{12}/i);
+  }, 20_000);
+
+  it('runs the loop once the PRD feedbackCommands are approved, and refuses them again when the list changes', async () => {
+    writeFileSync(getPrdPath(project), prdWithFeedback(['exit 0']));
+    writeFakeClaude(bin, ALWAYS_SHIP);
+    process.exitCode = undefined;
+
+    const refused = await captureRun(() => runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']));
+    expect(process.exitCode).toBe(1);
+    expect(readCalls(logPath)).toEqual([]);
+    const code = approvalCodeFrom(refused);
+
+    process.exitCode = undefined;
+    await captureRun(() => runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1', '--approve', code]));
+    expect(process.exitCode).toBe(0);
+    expect(splitCalls(logPath).workers).toHaveLength(1);
+    expect(splitCalls(logPath).reviewers).toHaveLength(1);
+
+    rmSync(logPath, { force: true });
+    writeFileSync(getPrdPath(project), prdWithFeedback(['exit 0', 'node --version']));
+    process.exitCode = undefined;
+    const changed = await captureRun(() => runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']));
+    expect(process.exitCode).toBe(1);
+    expect(readCalls(logPath)).toEqual([]);
+    expect(changed).toContain('exit 0');
+    expect(changed).toContain('node --version');
+    expect(changed).toContain('changed since they were approved');
+    expect(approvalCodeFrom(changed)).not.toBe(code);
+  }, 30_000);
 
   it('refuses a PRD whose feedbackCommands the gate would not run, instead of dropping them', () => {
     writeFileSync(getPrdPath(project), prdWithFeedback(['npm test', 'npm run build && npm run lint']));

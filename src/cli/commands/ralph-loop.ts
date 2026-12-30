@@ -81,7 +81,7 @@ export interface RalphLoopDeps {
   /** Materializes the ralph skill into the project before the first session. */
   prepareSkill: (directory: string) => { status: string; path: string } | null;
   /** The SHIP gate's inputs, read once before the first session: a worker can rewrite the PRD later. */
-  gateCommands: (directory: string) => LoopGate;
+  gateCommands: (directory: string, approve?: boolean | string) => LoopGate;
   /** `omc ralph verify` for one session, run with the gate commands. Its console output is captured as the gate report. */
   verify: (sessionId: string, directory: string, commands: string[]) => number;
   /** Env var that pins a session's own `omc ralph verify` to no commands (ralph's AFK feedback env). */
@@ -94,6 +94,7 @@ interface LoopOptions {
   reviewerModel?: string;
   claude: string;
   yes?: boolean;
+  approve?: boolean | string;
 }
 
 interface LoopState {
@@ -119,6 +120,7 @@ export function ralphLoopCommand(cmd: Command, deps: RalphLoopDeps): Command {
     .option('--reviewer-model <model>', 'model for reviewer sessions')
     .option('--claude <bin>', 'Claude Code CLI binary to spawn for each session', 'claude')
     .option('--yes', 'confirm the session count when there is no TTY')
+    .option('--approve [code]', 'Approve the repository PRD feedbackCommands for this directory using the printed code')
     .action(async (task: string, options: LoopOptions) => {
       process.exitCode = await runRalphLoop(task, options, deps, process.cwd());
     });
@@ -143,7 +145,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
   }
   let gateSetup: LoopGate;
   try {
-    gateSetup = deps.gateCommands(directory);
+    gateSetup = deps.gateCommands(directory, options.approve);
   } catch (error) {
     console.error(`omc ralph loop refused: could not read the PRD gate commands (${error instanceof Error ? error.message : String(error)})`);
     return 1;

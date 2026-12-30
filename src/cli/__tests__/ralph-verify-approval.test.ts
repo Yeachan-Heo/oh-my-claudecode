@@ -3,10 +3,11 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { Command } from 'commander';
 
 import { RALPH_AFK_FEEDBACK_ENV, ralphCommand, ralphVerify } from '../commands/ralph.js';
+import { getSessionPrdPath } from '../../hooks/ralph/prd.js';
 
 const tempRoots: string[] = [];
 let previousConfigDir: string | undefined;
@@ -71,6 +72,29 @@ function jsonFrom(output: string): Record<string, unknown> {
 function approvalPathFor(directory: string): string {
   const key = createHash('sha256').update(directory).digest('hex');
   return join(configRoot, '.omc', 'ralph-feedback-approvals', `${key}.json`);
+}
+
+function shellWords(command: string): string[] {
+  const words: string[] = [];
+  let current = '';
+  let inSingleQuote = false;
+  for (const character of command) {
+    if (inSingleQuote) {
+      if (character === "'") inSingleQuote = false;
+      else current += character;
+    } else if (character === "'") {
+      inSingleQuote = true;
+    } else if (/\s/.test(character)) {
+      if (current !== '') {
+        words.push(current);
+        current = '';
+      }
+    } else {
+      current += character;
+    }
+  }
+  if (current !== '') words.push(current);
+  return words;
 }
 
 beforeEach(() => {
@@ -386,6 +410,68 @@ describe('ralph verify approval code and safe command display', () => {
     expect(refused.code).toBe(1);
     expect(existsSync(join(dir, 'repo_marker.txt'))).toBe(false);
     expect(refused.output).toContain(command);
+  });
+
+  it('prints the resolved --session, shell-quoted, in the approval command for a session-scoped PRD', async () => {
+    const dir = repo();
+    const session = '11111111-2222-4333-8444-555555555555';
+    const command = 'echo SESSION_APPROVED > session_marker.txt';
+    const sessionPrdPath = getSessionPrdPath(dir, session);
+    mkdirSync(dirname(sessionPrdPath), { recursive: true });
+    writeFileSync(sessionPrdPath, JSON.stringify({
+      project: 'demo',
+      branchName: 'main',
+      description: 'demo',
+      feedbackCommands: [command],
+      userStories: [],
+    }));
+    const baselineFile = join(dir, '.omc', 'state', 'sessions', session, 'feedback-baseline.json');
+    expect(existsSync(baselineFile)).toBe(false);
+    const previousSession = process.env.OMC_SESSION_ID;
+    delete process.env.OMC_SESSION_ID;
+    try {
+      const refused = capture(() => ralphVerify({ session, writeBaseline: true }, dir));
+      expect(refused.code).toBe(1);
+      expect(existsSync(join(dir, 'session_marker.txt'))).toBe(false);
+      expect(refused.output).toContain(command);
+      expect(refused.output).toContain(sessionPrdPath);
+      const code = approvalCodeFrom(refused.output);
+      const printed = `omc ralph verify --approve ${code} --session '${session}'`;
+      expect(refused.output).toContain(printed);
+
+      const wrongCode = code.endsWith('0') ? `${code.slice(0, -1)}1` : `${code.slice(0, -1)}0`;
+      const wrong = capture(() => ralphVerify({ session, writeBaseline: true, approve: wrongCode }, dir));
+      expect(wrong.code).toBe(1);
+      expect(wrong.output).toContain(printed);
+
+      const previousCwd = process.cwd();
+      process.chdir(dir);
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const words = shellWords(printed);
+        expect(words.slice(0, 3)).toEqual(['omc', 'ralph', 'verify']);
+        const program = new Command();
+        program.exitOverride();
+        ralphCommand(program);
+        process.exitCode = undefined;
+        await program.parseAsync(words.slice(1), { from: 'user' });
+        expect(process.exitCode ?? 0).toBe(0);
+        expect(existsSync(join(dir, 'session_marker.txt'))).toBe(true);
+      } finally {
+        process.chdir(previousCwd);
+        logSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+
+      rmSync(join(dir, 'session_marker.txt'), { force: true });
+      const original = capture(() => ralphVerify({ session, writeBaseline: true }, dir));
+      expect(original.code).toBe(0);
+      expect(existsSync(join(dir, 'session_marker.txt'))).toBe(true);
+    } finally {
+      if (previousSession === undefined) delete process.env.OMC_SESSION_ID;
+      else process.env.OMC_SESSION_ID = previousSession;
+    }
   });
 
   it('keeps AFK-pinned and loop-pinned commands running without PRD approval', () => {
