@@ -457,7 +457,7 @@ describe('service owner group classification and recovery', () => {
   );
 
   it.skipIf(process.platform !== 'linux')(
-    'does not treat a Linux owner as retired while a session member left its process group',
+    'finds and kills a member of a Linux owner session that left its process group',
     async () => {
       const cwd = mkdtempSync(join(tmpdir(), 'omc-session-member-'));
       dirs.push(cwd);
@@ -471,9 +471,12 @@ describe('service owner group classification and recovery', () => {
         session.leaderPid, session.leaderStart, session.leaderStrict,
       )).toBe(false);
       await expect(terminateServiceOwnerProcessGroup(
-        session.leaderPid, session.leaderStart, session.leaderStrict, 250,
-      )).resolves.toBe('deadline-exceeded');
-      expect(() => process.kill(session.memberPid, 0)).not.toThrow();
+        session.leaderPid, session.leaderStart, session.leaderStrict, 5_000,
+      )).resolves.toBe('terminated');
+      expect(['Z', 'X', undefined]).toContain(readLinuxProcStat(session.memberPid)?.state);
+      expect(isServiceOwnerGroupConfirmedStopped(
+        session.leaderPid, session.leaderStart, session.leaderStrict,
+      )).toBe(true);
     },
     20_000,
   );

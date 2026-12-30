@@ -481,7 +481,9 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
       const state = scanLinuxOwnerGroup(groupId, settled);
       if (state !== null) return state;
     }
-    return { status: 'unknown' };
+    // On a busy host an unrelated process exits during every scan. A member missed by one scan is listed by the next
+    // unless it also forked and exited in between, so scans that never saw a member show an empty session.
+    return isProcessGroupConfirmedEmpty(groupId) ? { status: 'stopped' } : { status: 'unknown' };
   }
   if (process.platform === 'darwin') {
     try {
@@ -699,7 +701,25 @@ function inspectDarwinLeader(
 
 export type ServiceOwnerGroupTermination = 'terminated' | 'already-dead' | 'identity-mismatch' | 'unknown' | 'deadline-exceeded';
 
-/** Signal the detached owner's process group (Git and hooks inherit it) and wait until it is gone. */
+/** Kill members of the owner's session that left its process group, which the group signal does not reach. */
+function killOwnerSessionMembers(sessionId: number, pids: readonly number[]): boolean {
+  let killed = false;
+  for (const member of pids) {
+    if (member <= 1 || member === process.pid) continue;
+    try {
+      // The PID can have been reused since the scan, so check the session again right before the signal.
+      const stat = readLinuxProcStat(member);
+      if (!stat || stat.session !== sessionId || stat.pgid === sessionId) continue;
+      process.kill(member, 'SIGKILL');
+      killed = true;
+    } catch {
+      // It exited or cannot be read; the next inspection decides.
+    }
+  }
+  return killed;
+}
+
+/** Signal the detached owner's process group and session (Git and hooks inherit them) and wait until both are gone. */
 export async function terminateServiceOwnerProcessGroup(
   pid: number,
   processStartedAt: string,
@@ -769,11 +789,12 @@ export async function terminateServiceOwnerProcessGroup(
     if (current.status === 'stopped') return result;
     if (current.status === 'unknown') return 'unknown';
     if (Date.now() >= deadline) return 'deadline-exceeded';
+    if (process.platform === 'linux' && killOwnerSessionMembers(pid, current.pids)) result = 'terminated';
     await new Promise(resolve => setTimeout(resolve, 50));
   }
 }
 
-/** True only when the detached owner is gone and no work remains in its process group. */
+/** True only when the detached owner is gone and no work remains in its process group or, on Linux, its session. */
 export function isServiceOwnerGroupConfirmedStopped(
   pid: number, processStartedAt: string, serviceOwnerStartedAt?: string, teamPaths: readonly string[] = [],
 ): boolean {
