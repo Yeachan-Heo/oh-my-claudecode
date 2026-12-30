@@ -243,6 +243,11 @@ interface WorkerEntry {
    * across transient failures and restarts until the original tip and ancestry confirm the outcome.
    */
   retiredBase?: RetiredBaseEvidence;
+  /**
+   * A verified base held back because the worktree's rebase state could not be probed during registration.
+   * It becomes usable only after a later successful probe or rewrite check.
+   */
+  pendingBase?: { baseSha: string; originalSha?: string };
   /** Upstream seen during our own rebase, which the worker did not contribute. */
   rebaseBaseSha?: string;
   rebase?: {
@@ -1145,6 +1150,50 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * Resolve a base fenced while registration could not read the worktree's rebase state.
+   * An active rebase adopts it for the normal rewrite check; otherwise the HEAD reflog must
+   * prove the base still reaches the current tips without a rewrite that dropped leader work.
+   */
+  function resolvePendingRegistrationBase(
+    entry: WorkerEntry,
+    tips: WorkerTips,
+    rebaseDir: string | undefined,
+  ): void {
+    const pending = entry.pendingBase;
+    if (!pending) return;
+    if (rebaseDir) {
+      entry.baseSha = pending.baseSha;
+      entry.pendingBase = undefined;
+      return;
+    }
+    if (!pending.originalSha) {
+      // Without the tip seen at registration, a finished rewrite cannot be ruled out.
+      entry.pendingBase = undefined;
+      if (config.instanceId) persistState();
+      return;
+    }
+    try {
+      const resolved = resolveRewrittenBase(
+        { baseSha: pending.baseSha, originalSha: pending.originalSha },
+        tips.workerSha,
+        tips.leaderSha,
+        entry.workerWorktreePath,
+        entry.workerBranch,
+      );
+      // A malformed reflog cannot prove the rewrite yet; keep the base fenced for the next poll.
+      if (resolved.malformedReflog) return;
+      if (resolved.base) {
+        entry.baseSha = resolved.base;
+        if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
+      }
+      entry.pendingBase = undefined;
+      if (config.instanceId) persistState();
+    } catch {
+      // Transient Git read failure: keep the fenced base for the next poll or drain.
+    }
+  }
+
+  /**
    * Retry a base retired before a rewrite. It stays out of `baseSha` (never merges on
    * inherited evidence) and is restored only once the original tip and ancestry confirm it.
    */
@@ -1650,6 +1699,7 @@ export async function startMergeOrchestrator(
 
         if (entry.retiredBase) reconcileRetiredBase(entry, wtPath);
         const rebaseDir = rebaseStateDir(wtPath);
+        if (entry.pendingBase) resolvePendingRegistrationBase(entry, tips, rebaseDir);
         if (rebaseDir) {
           adoptRebase(entry, rebaseDir);
           if (isAncestor(workerSha, tips.leaderSha) || isInheritedTip(entry, workerSha)) return;
@@ -1996,9 +2046,11 @@ export async function startMergeOrchestrator(
       const savedBaseSha = bases.get(workerName);
       const known = savedBaseSha !== undefined || savedShas.has(workerName);
       const initialBaseSha = persistedRetired ? undefined : known ? savedBaseSha : freshWorktreeBaseSha;
+      let rebaseStateProbed = false;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         const rebaseDir = rebaseStateDir(workerWorktreePath);
+        rebaseStateProbed = true;
         if (rebaseDir) {
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
           // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
@@ -2015,8 +2067,15 @@ export async function startMergeOrchestrator(
           if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
         }
       } catch {
-        // A live tip can be reconciled on a later poll or drain when Git is readable.
-        if (!entry.retiredBase) entry.baseSha = initialBaseSha;
+        if (entry.lastObservedSha && !rebaseStateProbed) {
+          // A rebase may be paused; keep the base fenced until the state probe succeeds on a later poll.
+          if (initialBaseSha) {
+            entry.pendingBase = { baseSha: initialBaseSha, originalSha: entry.lastObservedSha };
+          }
+        } else if (!entry.retiredBase) {
+          // A live tip can be reconciled on a later poll or drain when Git is readable.
+          entry.baseSha = initialBaseSha;
+        }
       }
       workers.set(workerName, entry);
       savedShas.delete(workerName);
