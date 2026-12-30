@@ -17,7 +17,7 @@ import logging
 import math
 import os
 import re
-from collections.abc import AsyncIterable, Callable, Mapping
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping
 from pathlib import Path
 
 from livekit import agents, api
@@ -159,38 +159,82 @@ def _greeting(cfg: config.PhoneConfig, pack: lang.Language) -> str:
 
 
 # Pronunciation: the spelling in the text is replaced by the spoken form before it reaches the TTS.
-# Only whole words count. A key in lower case matches in any letter case; other keys match exactly.
-_WORD_TAIL = re.compile(r"[\w-]*\Z")  # end of a buffer that may be the start of a word
+# A key is one or more words; any run of whitespace between them counts as one space, and only whole
+# words match. A key in lower case matches in any letter case; other keys match exactly.
 
 
-def _pronunciation_rule(pronunciation: Mapping[str, str]) -> re.Pattern[str]:
-    alternatives = []
-    for key in sorted(pronunciation, key=len, reverse=True):
-        escaped = re.escape(key)
-        alternatives.append(f"(?i:{escaped})" if key == key.lower() else escaped)
-    if not alternatives:
-        return re.compile(r"(?!)")
-    return re.compile(r"(?<![\w-])(?:" + "|".join(alternatives) + r")(?![\w-])")
+def _key_pattern(text: str, ignore_case: bool) -> str:
+    """Regex of a key or of its start: a space is any run of whitespace."""
+    body = "".join(r"\s+" if char == " " else re.escape(char) for char in text)
+    return f"(?i:{body})" if ignore_case else body
+
+
+def _pronunciation_rules(keys: Iterable[str]) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Two rules: the whole words that are keys, and the end of a text that may still become a key."""
+    ordered = sorted(keys, key=len, reverse=True)
+    if not ordered:
+        never = re.compile(r"(?!)")
+        return never, never
+    whole = "|".join(_key_pattern(key, key == key.lower()) for key in ordered)
+    starts = "|".join(_key_pattern(key[:n], key == key.lower()) for key in ordered for n in range(1, len(key) + 1))
+    return (
+        re.compile(r"(?<![\w-])(?:" + whole + r")(?![\w-])"),
+        re.compile(r"(?<![\w-])(?:" + starts + r")\Z"),
+    )
+
+
+def _settled_end(text: str, start: int, whole: re.Pattern[str], starts: re.Pattern[str]) -> int:
+    """Where the text may be cut. Before the cut every key match is settled; from it on a key may still come."""
+    end = start
+    while True:
+        future = starts.search(text, end)
+        limit = future.start() if future else len(text)
+        last = None
+        for match in whole.finditer(text, end):
+            if match.start() >= limit:
+                break
+            last = match
+        # A match that starts before the limit and runs past it is settled now; the cut moves behind it.
+        if last is None or last.end() <= limit:
+            return limit
+        end = last.end()
+
+
+def _replace(text: str, start: int, end: int, whole: re.Pattern[str], spoken: Callable[[str], str]) -> str:
+    """The text from start to end with its keys replaced. No match runs past end."""
+    out = []
+    pos = start
+    for match in whole.finditer(text, start):
+        if match.end() > end:
+            break
+        out.append(text[pos : match.start()])
+        out.append(spoken(match.group()))
+        pos = match.end()
+    out.append(text[pos:end])
+    return "".join(out)
 
 
 def _pronounce(pronunciation: Mapping[str, str]) -> Callable[[AsyncIterable[str]], AsyncIterable[str]]:
-    """A text transform for the TTS. A word split between two pieces of the stream waits in the buffer."""
-    rule = _pronunciation_rule(pronunciation)
+    """A text transform for the TTS. Text that may still become a key waits in the stream until it is decided."""
+    table = {" ".join(key.split()): value for key, value in pronunciation.items() if key.split()}
+    whole, starts = _pronunciation_rules(table)
 
-    def spoken(text: str) -> str:
-        return rule.sub(lambda m: pronunciation.get(m.group(0)) or pronunciation[m.group(0).lower()], text)
+    def spoken(matched: str) -> str:
+        key = " ".join(matched.split())
+        return table.get(key) or table.get(key.lower(), matched)
 
     async def transform(stream: AsyncIterable[str]) -> AsyncIterable[str]:
-        buffer = ""
+        held = ""  # text not sent yet
+        sent = ""  # the last character sent: a key cannot start right after a word character
         async for piece in stream:
-            buffer += piece
-            tail = _WORD_TAIL.search(buffer).group()
-            head = buffer[: len(buffer) - len(tail)]
-            if head:
-                yield spoken(head)
-            buffer = tail
-        if buffer:
-            yield spoken(buffer)
+            text = sent + held + piece
+            end = _settled_end(text, len(sent), whole, starts)
+            if end > len(sent):
+                yield _replace(text, len(sent), end, whole, spoken)
+            sent, held = text[end - 1 : end], text[end:]
+        if held:
+            text = sent + held
+            yield _replace(text, len(sent), len(text), whole, spoken)
 
     return transform
 
@@ -433,6 +477,8 @@ async def _dial(ctx: agents.JobContext, cfg: config.PhoneConfig) -> None:
         wait_until_answered=True,
     )
     request.ringing_timeout.seconds = RINGING_S
+    # LiveKit ends the call by itself when this process is gone; one minute more leaves time for the farewell.
+    request.max_call_duration.seconds = CALL_LIMIT_S + 60
     await ctx.api.sip.create_sip_participant(request)
 
 

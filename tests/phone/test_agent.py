@@ -29,6 +29,8 @@ from livekit.agents import StopResponse  # noqa: E402
 from livekit.agents import llm as lk_llm  # noqa: E402
 
 PACK = lang.load("pl-PL")
+# Keys of several words, a key that begins another one, and a key in upper case.
+MULTIWORD = {"pull request": "pull requestu", "pull": "pulla", "OMC": "o em ce", "gjc": "gie jot ce"}
 
 
 async def _collect(pieces: list[str], pronunciation: dict[str, str] | None = None) -> str:
@@ -82,6 +84,55 @@ class PronunciationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_pusty_slownik_nie_zmienia_tekstu(self):
         self.assertEqual(await _collect(["OMC gjc"], {}), "OMC gjc")
+
+    async def test_multiword_key_is_the_same_at_every_split(self):
+        text = "Testy pull request, OMC i gjc."
+        expected = "Testy pull requestu, o em ce i gie jot ce."
+        self.assertEqual(await _collect([text], MULTIWORD), expected)
+        for cut in range(1, len(text)):
+            with self.subTest(cut=cut):
+                self.assertEqual(await _collect([text[:cut], text[cut:]], MULTIWORD), expected)
+
+    async def test_one_character_per_chunk(self):
+        text = "Testy pull request, OMC i gjc."
+        self.assertEqual(await _collect(list(text), MULTIWORD), "Testy pull requestu, o em ce i gie jot ce.")
+
+    async def test_prefix_that_is_not_a_key_comes_out(self):
+        self.assertEqual(await _collect(["pull ", "the"], {"pull request": "pull requestu"}), "pull the")
+        self.assertEqual(await _collect(["pull", " the"], MULTIWORD), "pulla the")
+
+    async def test_keys_next_to_each_other(self):
+        self.assertEqual(
+            await _collect(["OMC ", "gjc ", "pull", " request"], MULTIWORD),
+            "o em ce gie jot ce pull requestu",
+        )
+
+    async def test_multiword_key_at_end_of_stream(self):
+        self.assertEqual(await _collect(["Testy pull", " request"], MULTIWORD), "Testy pull requestu")
+        self.assertEqual(await _collect(["Testy pull", " re"], MULTIWORD), "Testy pulla re")
+
+    async def test_longest_key_wins(self):
+        self.assertEqual(await _collect(["pull", " request"], MULTIWORD), "pull requestu")
+        self.assertEqual(await _collect(["pull", " requests"], MULTIWORD), "pulla requests")
+
+    async def test_whole_words_and_whitespace_inside_a_key(self):
+        self.assertEqual(await _collect(["pullover, pull\n  Request"], MULTIWORD), "pullover, pull requestu")
+
+    async def test_empty_map_with_split_key(self):
+        self.assertEqual(await _collect(["pull", " request"], {}), "pull request")
+
+    async def test_text_without_key_start_is_not_held(self):
+        released = []
+
+        async def source():
+            yield "Ala ma kota"
+            released.append("next piece asked")
+            yield " i psa."
+
+        stream = agent._pronounce(MULTIWORD)(source())
+        self.assertEqual(await stream.__anext__(), "Ala ma kota")
+        self.assertEqual(released, [])
+        self.assertEqual("".join([piece async for piece in stream]), " i psa.")
 
 
 class PhraseTest(unittest.TestCase):
