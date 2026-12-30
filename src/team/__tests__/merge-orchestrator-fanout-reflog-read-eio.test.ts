@@ -10,6 +10,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const fault = vi.hoisted(() => ({
   armed: false,
   hits: 0,
+  failWorkerTipFor: '',
+  workerTipHits: 0,
   beforeRebase: undefined as (() => void) | undefined,
 }));
 
@@ -41,6 +43,12 @@ vi.mock('node:child_process', async (importOriginal) => {
         fault.beforeRebase = undefined;
         run();
       }
+      if (fault.failWorkerTipFor && args[0] === 'git' && Array.isArray(gitArgs)
+          && gitArgs[0] === 'rev-parse' && gitArgs[1] === `refs/heads/${fault.failWorkerTipFor}`) {
+        fault.failWorkerTipFor = '';
+        fault.workerTipHits += 1;
+        throw new Error('git rev-parse worker tip failed transiently');
+      }
       return actual.execFileSync(...args);
     }) as typeof actual.execFileSync,
   };
@@ -56,6 +64,8 @@ describe('a clean fan-out rebase keeps its base retryable after a HEAD reflog re
   afterEach(async () => {
     fault.armed = false;
     fault.hits = 0;
+    fault.failWorkerTipFor = '';
+    fault.workerTipHits = 0;
     fault.beforeRebase = undefined;
     try {
       await active?.drainAndStop();
@@ -237,5 +247,51 @@ describe('a clean fan-out rebase keeps its base retryable after a HEAD reflog re
     active = undefined;
     expect(isAncestor(repoRoot, extra, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
     expect(drained.unmerged).toContainEqual({ workerName: worker2.name, reason: 'worker-base-unknown' });
+  }, 30_000);
+
+  it('retains the completed rebase when the worker-tip read fails right after Git finishes', async () => {
+    const teamName = `fanout-reflog-eio-worker-tip-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, handle, worker2Sha, worker2 } = await startFanOut(teamName);
+    fault.beforeRebase = () => {
+      fault.failWorkerTipFor = worker2.branch;
+    };
+    await handle.pollOnce();
+    expect(fault.workerTipHits).toBe(1);
+    const rebasedSha = fixture.getBranchSha(worker2.branch);
+    expect(rebasedSha).not.toBe(worker2Sha);
+
+    for (let poll = 0; poll < 5 && !isAncestor(repoRoot, rebasedSha, leaderSha(repoRoot, fixture.leaderBranch)); poll += 1) {
+      await handle.pollOnce();
+    }
+    expect(isAncestor(repoRoot, rebasedSha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([]);
+  }, 30_000);
+
+  it('retains the completed rebase across an owner handoff after the worker-tip read fails', async () => {
+    const teamName = `fanout-reflog-eio-worker-tip-handoff-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, config, handle, worker2Sha, worker2 } = await startFanOut(teamName);
+    fault.beforeRebase = () => {
+      fault.failWorkerTipFor = worker2.branch;
+    };
+    await handle.pollOnce();
+    expect(fault.workerTipHits).toBe(1);
+    const rebasedSha = fixture.getBranchSha(worker2.branch);
+    expect(rebasedSha).not.toBe(worker2Sha);
+
+    await handle.drainAndStop({ handOff: true });
+    active = undefined;
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker('worker-1');
+    await successor.registerWorker('worker-2');
+    for (let poll = 0; poll < 4 && !isAncestor(repoRoot, rebasedSha, leaderSha(repoRoot, fixture.leaderBranch)); poll += 1) {
+      await successor.pollOnce();
+    }
+    expect(isAncestor(repoRoot, rebasedSha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
+    const drained = await successor.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([]);
   }, 30_000);
 });

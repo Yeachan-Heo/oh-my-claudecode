@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -251,6 +251,77 @@ setsid sh -c 'echo $$ > hook.pid; sleep 6; echo ran > hook-ran.txt' >/dev/null 2
 
       expect(result).toEqual({ outcome: 'cleaned' });
       expect(aliveAtCleanup).toBe(false);
+      expect(existsSync(hookWrote)).toBe(false);
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'stops a hook left in the registered leader checkout before it advances the leader',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-leader-checkout-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      git(cwd, 'init', '-q', '-b', 'base');
+      git(cwd, 'config', 'user.name', 'test');
+      git(cwd, 'config', 'user.email', 'test@example.invalid');
+      git(cwd, 'config', 'commit.gpgsign', 'false');
+      writeFileSync(join(cwd, '.gitignore'), '.omc/\n');
+      writeFileSync(join(cwd, 'base.txt'), 'base\n');
+      git(cwd, 'add', '-A');
+      git(cwd, 'commit', '-qm', 'base');
+      git(cwd, 'branch', 'feature');
+      const checkoutRoot = createTempDir(join(tmpdir(), 'omc-owner-leader-wt-'));
+      dirs.push(checkoutRoot);
+      const checkout = join(checkoutRoot, 'leader-checkout');
+      git(cwd, 'worktree', 'add', checkout, 'feature');
+      expect(git(checkout, 'symbolic-ref', '--quiet', 'HEAD')).toBe('refs/heads/feature');
+
+      const hookPid = join(checkout, 'hook.pid');
+      const hookWrote = join(checkout, 'hook-ran.txt');
+      const hook = join(cwd, '.git', 'hooks', 'post-commit');
+      writeFileSync(hook, [
+        '#!/bin/sh',
+        `setsid sh -c 'echo $$ > "${hookPid}"; sleep 1.5; git -C "${checkout}" -c core.hooksPath=/dev/null`
+          + ` -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m hook-advanced; echo ran > "${hookWrote}"' >/dev/null 2>&1 &`,
+        '',
+      ].join('\n'), { mode: 0o755 });
+      chmodSync(hook, 0o755);
+
+      const ownerScript = join(cwd, 'hooked-owner.cjs');
+      writeFileSync(ownerScript, `
+        process.once('message', input => {
+          process.send(input.attemptId);
+          require('node:child_process').spawn('git', ['commit', '-q', '--allow-empty', '-m', 'hooked'], {
+            cwd: ${JSON.stringify(checkout)}, stdio: 'ignore',
+          }).once('exit', () => setTimeout(() => process.exit(0), 250));
+        });
+      `);
+      vi.stubEnv('OMC_RUNTIME_CLI_PATH', ownerScript);
+      vi.stubEnv('OMC_TEAM_RUNTIME_INSTANCE_ID', undefined);
+
+      const { config } = (await readRevisionedTeamConfig(TEAM, cwd))!;
+      await startServiceOwner(config, cwd, {});
+      const owner = config.runtime_owner_epoch!;
+      owners.push(owner.pid);
+      await waitFor(() => existsSync(hookPid) && readFileSync(hookPid, 'utf8').trim() !== '');
+      const pid = Number(readFileSync(hookPid, 'utf8'));
+      const hookProcess = { pid, process_started_at: currentProcessStartIdentity(pid)! };
+      owners.push(pid);
+      await waitFor(() => isProcessIdentityDead(owner));
+      expect(readlinkSync(`/proc/${pid}/cwd`)).toBe(realpathSync(checkout));
+      expect(isProcessIdentityDead(hookProcess)).toBe(false);
+      const triggerSha = git(cwd, 'rev-parse', 'refs/heads/feature');
+
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+      const result = await requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)();
+
+      expect(result).toEqual({ outcome: 'cleaned' });
+      expect(retryLocally).toHaveBeenCalledTimes(1);
+      await waitFor(() => isProcessIdentityDead(hookProcess));
+      await new Promise(resolve => setTimeout(resolve, 1_800));
+      expect(git(cwd, 'rev-parse', 'refs/heads/feature')).toBe(triggerSha);
       expect(existsSync(hookWrote)).toBe(false);
     },
     20_000,

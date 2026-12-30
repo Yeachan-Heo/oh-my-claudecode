@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -21,12 +22,67 @@ export type WindowsOwnerTree =
   | { status: 'unknown'; pids?: number[] }
   | { status: 'ours-running'; leaderAlive: boolean; members: WindowsOwnerTreeMember[] };
 
+interface RegisteredCheckout {
+  path: string;
+  branch?: string;
+}
+
+function registeredCheckouts(repoRoot: string): RegisteredCheckout[] {
+  let output: string;
+  try {
+    output = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+  } catch {
+    return [];
+  }
+  const checkouts: RegisteredCheckout[] = [];
+  for (const line of output.split('\n')) {
+    if (line.startsWith('worktree ')) {
+      checkouts.push({ path: line.slice('worktree '.length).trim() });
+    } else if (line.startsWith('branch ') && checkouts.length > 0) {
+      checkouts[checkouts.length - 1].branch = line.slice('branch '.length).trim();
+    }
+  }
+  return checkouts.filter((checkout) => existsSync(checkout.path));
+}
+
+/** The checkout advanceLeader() selects to publish the leader branch, mirroring its worktree choice. */
+function selectedLeaderCheckout(repoRoot: string, leaderBranch: string): string | undefined {
+  const branchRef = `refs/heads/${leaderBranch.replace(/^refs\/heads\//, '')}`;
+  const holders = registeredCheckouts(repoRoot).filter((checkout) => checkout.branch === branchRef);
+  if (holders.length === 0) return undefined;
+  let ownRoot: string;
+  try {
+    ownRoot = realpathSync(repoRoot);
+  } catch {
+    ownRoot = repoRoot;
+  }
+  const own = holders.find((checkout) => {
+    try {
+      return realpathSync(checkout.path) === ownRoot;
+    } catch {
+      return checkout.path === repoRoot;
+    }
+  });
+  if (own) return own.path;
+  return holders.length === 1 ? holders[0]!.path : undefined;
+}
+
 /** Paths that identify a team's repository and worktrees in Windows process command lines. */
 export function ownerTeamTreePaths(
   cwd: string,
   config?: {
     name?: string;
+    leader_cwd?: string;
     team_state_root?: string;
+    service_descriptor?: {
+      leader_branch?: string;
+      workspace_root?: string;
+    };
     workers?: ReadonlyArray<{
       working_dir?: string;
       worktree_path?: string;
@@ -40,7 +96,9 @@ export function ownerTeamTreePaths(
     if (trimmed) paths.add(trimmed);
   };
   add(cwd);
+  add(config?.leader_cwd);
   add(config?.team_state_root);
+  add(config?.service_descriptor?.workspace_root);
   if (config?.name) {
     const teamRoot = join(teamOmcRoot(cwd), 'team', sanitizeName(config.name));
     add(teamRoot);
@@ -50,6 +108,11 @@ export function ownerTeamTreePaths(
     add(worker.working_dir);
     add(worker.worktree_path);
     add(worker.worktree_repo_root);
+  }
+  const leaderBranch = config?.service_descriptor?.leader_branch?.trim();
+  if (leaderBranch) {
+    const repoRoot = config?.service_descriptor?.workspace_root?.trim() || config?.leader_cwd?.trim() || cwd;
+    add(selectedLeaderCheckout(repoRoot, leaderBranch));
   }
   return [...paths];
 }

@@ -296,11 +296,13 @@ function persistTerminalResult(input: RecoverDeadWorkerOwnerInput, recoveryId: s
 
 type OwnerAvailability = 'missing' | 'dead' | 'live' | 'unknown';
 
-function ownerAvailability(cwd: string, teamName: string, instanceId: string): OwnerAvailability {
+async function ownerAvailability(cwd: string, teamName: string, instanceId: string): Promise<OwnerAvailability> {
   let owner;
   try { owner = readLatestOwnerEpoch(cwd, teamName); } catch { return 'unknown'; }
   if (!owner) return 'missing';
-  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at, ownerTeamTreePaths(cwd, { name: teamName }), instanceId);
+  let config: TeamConfig | undefined;
+  try { config = (await readRevisionedTeamConfig(teamName, cwd))?.config; } catch { config = undefined; }
+  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at, ownerTeamTreePaths(cwd, config ?? { name: teamName }), instanceId);
   if (group.status === 'stopped') return 'dead';
   if (group.status === 'ours-running') return group.leaderAlive ? 'live' : 'unknown';
   if (isProcessIdentityDead(owner)) return 'unknown';
@@ -461,8 +463,10 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       let predecessor;
       try { predecessor = readLatestOwnerEpoch(input.cwd, input.teamName); } catch { return null; }
       const reservation = readRecoveryRequestReservation(input.cwd, input.requestId);
+      let teamConfig: TeamConfig | undefined;
+      try { teamConfig = (await readRevisionedTeamConfig(input.teamName, input.cwd))?.config; } catch { teamConfig = undefined; }
       if (priorEpoch !== (predecessor?.epoch ?? null)
-        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at, ownerTeamTreePaths(input.cwd, { name: input.teamName }), input.instanceId).status !== 'stopped')
+        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at, ownerTeamTreePaths(input.cwd, teamConfig ?? { name: input.teamName }), input.instanceId).status !== 'stopped')
         || !reservation || reservation.kind !== 'reservation' || reservation.recovery_id.length === 0
         || reservation.team_name !== input.teamName || reservation.worker_name !== input.workerName
         || reservation.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)) return null;
@@ -473,7 +477,7 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       }
       const predecessorEpoch = predecessor?.epoch ?? 0;
       const expectedEpoch = predecessorEpoch + 1;
-      if (hasLiveOrUnknownBootstrapCandidate(input, reservation.recovery_id, expectedEpoch, predecessor)) return null;
+      if (hasLiveOrUnknownBootstrapCandidate(input, reservation.recovery_id, expectedEpoch, predecessor, teamConfig)) return null;
       const bootstrapNonce = randomUUID();
       let child: ChildProcess;
       try {
@@ -665,7 +669,7 @@ export function createRecoveryOwnerClient(
         const state = await teamRecoveryState(normalized.cwd, normalized.teamName);
         let ownerReady: boolean | null = false;
         if (state === 'v2') {
-          const availability = ownerAvailability(normalized.cwd, normalized.teamName, normalized.instanceId);
+          const availability = await ownerAvailability(normalized.cwd, normalized.teamName, normalized.instanceId);
           if (availability === 'unknown') ownerReady = null;
           else if (availability === 'live') ownerReady = true;
           else {

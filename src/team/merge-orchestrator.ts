@@ -143,6 +143,8 @@ interface RetiredBaseEvidence {
   kind?: 'rebase' | 'merge';
   /** True when Git's own state showed the rebase running onto `ontoSha`, or this owner ran it cleanly while the leader stayed there. */
   observed?: boolean;
+  /** True when this owner ran the rebase cleanly onto `ontoSha` while the leader stayed there; proof still requires both tips. */
+  completed?: boolean;
   /** The commit the rebase targeted, also when it is not in the leader. Absent when it could not be read. */
   target?: string;
   /** Scratch merge retired before this rebase: its publication must be checked before any base is restored. */
@@ -255,6 +257,7 @@ function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
     && typeof candidate.ontoSha === 'string' && OBJECT_SHA.test(candidate.ontoSha)
     && (candidate.kind === undefined || candidate.kind === 'rebase' || candidate.kind === 'merge')
     && (candidate.observed === undefined || typeof candidate.observed === 'boolean')
+    && (candidate.completed === undefined || typeof candidate.completed === 'boolean')
     && (candidate.target === undefined || (typeof candidate.target === 'string' && OBJECT_SHA.test(candidate.target)))
     && fenceOk;
 }
@@ -1859,7 +1862,7 @@ export async function startMergeOrchestrator(
    * inherited evidence) and is restored only once the original tip and ancestry confirm it.
    */
   function reconcileRetiredBase(entry: WorkerEntry, wtPath: string): boolean {
-    const pending = entry.retiredBase;
+    let pending = entry.retiredBase;
     if (!pending || !isCurrentWorker(entry)) return false;
     let rebaseDir: string | undefined;
     try {
@@ -1875,6 +1878,16 @@ export async function startMergeOrchestrator(
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+      if (pending.completed && pending.kind !== 'merge') {
+        // This owner ran the rebase cleanly while the leader stayed on `ontoSha`. Once the worker and leader
+        // still contain that target, the completed attempt proves the rewrite without a HEAD reflog.
+        const landed = isAncestor(pending.ontoSha, workerSha) && isAncestor(pending.ontoSha, leaderSha);
+        pending = landed
+          ? { ...pending, observed: true, completed: undefined }
+          : { ...pending, completed: undefined };
+        entry.retiredBase = pending;
+        if (config.instanceId) persistState();
+      }
       if (pending.kind === 'merge') {
         const resolved = resolveMergeRetiredBase(pending, workerSha, leaderSha, wtPath, entry.workerBranch);
         if (resolved.unproven) return false;
@@ -2265,13 +2278,34 @@ export async function startMergeOrchestrator(
           continue;
         }
 
-        const rebased = readTips(other);
-        if (baseBeforeRebase && other.retiredBase && rebased.leaderSha === tips.leaderSha
-            && isAncestor(tips.leaderSha, rebased.workerSha)) {
-          // The leader did not move, so this clean rebase landed on the recorded target. Save that before the
-          // reflog is read: without HEAD reflogs, a later poll or a successor has no other proof.
-          other.retiredBase = { ...other.retiredBase, observed: true };
+        if (baseBeforeRebase && other.retiredBase) {
+          // Git completed this clean rebase. Retain the completed attempt before any later read so missing proof
+          // can retry verification: without HEAD reflogs this owner is the only proof it landed on the target.
+          other.retiredBase = { ...other.retiredBase, completed: true };
           if (config.instanceId) persistState();
+          try {
+            if (gitRevParseHead(config.repoRoot, leaderBranchName) !== tips.leaderSha) {
+              // The leader moved during the rebase, so this clean attempt did not land on the recorded target.
+              other.retiredBase = { ...other.retiredBase, completed: undefined };
+              if (config.instanceId) persistState();
+            }
+          } catch {
+            // A missing leader read keeps the completed attempt for the next verification.
+          }
+        }
+        const rebased = readTips(other);
+        if (baseBeforeRebase && other.retiredBase) {
+          const landed = rebased.leaderSha === tips.leaderSha
+            && isAncestor(tips.leaderSha, rebased.workerSha);
+          if (landed || other.retiredBase.completed) {
+            // The leader did not move, so this clean rebase landed on the recorded target. Save that before the
+            // reflog is read: without HEAD reflogs, a later poll or a successor has no other proof. A completed
+            // attempt that no longer matches the live tips is dropped instead of being trusted later.
+            other.retiredBase = landed
+              ? { ...other.retiredBase, observed: true, completed: undefined }
+              : { ...other.retiredBase, completed: undefined };
+            if (config.instanceId) persistState();
+          }
         }
         const rebaseEvidence = other.retiredBase ?? {
           originalSha: tips.workerSha,
