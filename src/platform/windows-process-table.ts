@@ -40,9 +40,12 @@ export const WINDOWS_PROCESS_TABLE_TIMEOUT_MS = 5000;
 export const WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 // One line per process: "<pid>|<parent pid>|<start ticks>|<name>|<command line>". The ticks are empty when the process
-// cannot be opened. The separator cannot occur in a file name, so the name is the field before the command line, which
-// keeps its own pipes.
-const PROCESS_TABLE_SCRIPT = "Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { $t = ''; try { $t = [string][System.Diagnostics.Process]::GetProcessById([int]$_.ProcessId).StartTime.ToUniversalTime().Ticks } catch {}; $c = [string]$_.CommandLine -replace '[\\r\\n]+', ' '; '{0}|{1}|{2}|{3}|{4}' -f $_.ProcessId, $_.ParentProcessId, $t, $_.Name, $c }";
+// cannot be opened or when the PID no longer names the process the CIM row described (it exited and its PID was reused
+// before the lookup): taking a later process's start time would pair the stale ParentProcessId with a replacement
+// process. Win32_Process.CreationDate has microsecond precision and StartTime has 100 ns ticks (1 microsecond = 10
+// ticks), so the two match only when they differ by less than 10 ticks. The separator cannot occur in a file name, so
+// the name is the field before the command line, which keeps its own pipes.
+const PROCESS_TABLE_SCRIPT = "Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { $t = ''; try { $p = [System.Diagnostics.Process]::GetProcessById([int]$_.ProcessId); if (-not $p.HasExited -and $_.CreationDate) { $start = [long]$p.StartTime.ToUniversalTime().Ticks; $created = ([DateTime]$_.CreationDate).ToUniversalTime().Ticks; if ([Math]::Abs($start - $created) -lt 10) { $t = [string]$start } } } catch {}; $c = [string]$_.CommandLine -replace '[\\r\\n]+', ' '; '{0}|{1}|{2}|{3}|{4}' -f $_.ProcessId, $_.ParentProcessId, $t, $_.Name, $c }";
 
 const PROCESS_TABLE_ARGS = ['-NoProfile', '-NonInteractive', '-Command', PROCESS_TABLE_SCRIPT];
 
