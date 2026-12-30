@@ -866,6 +866,15 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
+  /** Whether the worker has a commit that the leader dropped. A failed read counts as one. */
+  function hasFormerLeaderCommit(tips: WorkerTips): boolean {
+    try {
+      return formerLeaderCommit(tips) !== undefined;
+    } catch {
+      return true;
+    }
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
@@ -883,7 +892,8 @@ export async function startMergeOrchestrator(
     }
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
-      entry.withdrawnBaseSha = undefined;
+      // The leader can restore the worker's work first and its own dropped commit in a later poll.
+      if (status !== 'unknown' || !hasFormerLeaderCommit(tips)) entry.withdrawnBaseSha = undefined;
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
