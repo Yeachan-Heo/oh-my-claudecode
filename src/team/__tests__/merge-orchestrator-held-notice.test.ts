@@ -1,12 +1,12 @@
 // The leader is told once about a worker that is held because no reflog shows what it took.
 
-import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
+import { commitWithFile, git, heldNoticeCount, isAncestor, leaderInbox, leaderSha } from './helpers/reflog-off-helpers.js';
 import { leaderInboxPath } from '../leader-inbox.js';
 import { startMergeOrchestrator, type OrchestratorHandle } from '../merge-orchestrator.js';
 
@@ -24,25 +24,6 @@ describe('notice about a held worker without reflogs', () => {
     }
   });
 
-  function git(cwd: string, ...args: string[]): string {
-    return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
-  }
-
-  function leaderSha(repoRoot: string, branch: string): string {
-    return git(repoRoot, 'rev-parse', `refs/heads/${branch}`);
-  }
-
-  function isAncestor(repoRoot: string, ancestor: string, descendant: string): boolean {
-    try {
-      execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
-        cwd: repoRoot, stdio: 'pipe',
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   function disableHeadReflogs(repoRoot: string): void {
     git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
     git(repoRoot, 'reflog', 'expire', '--expire=now', '--all');
@@ -50,33 +31,6 @@ describe('notice about a held worker without reflogs', () => {
       const reported = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
       rmSync(isAbsolute(reported) ? reported : join(cwd, reported), { force: true });
     }
-  }
-
-  function leaderInbox(repoRoot: string, teamName: string): string {
-    const path = leaderInboxPath(teamName, repoRoot);
-    return existsSync(path) && statSync(path).isFile() ? readFileSync(path, 'utf-8') : '';
-  }
-
-  function heldNoticeCount(inbox: string): number {
-    return inbox.split('## Auto-merge held:').length - 1;
-  }
-
-  function commitWithFile(
-    repoRoot: string,
-    treeOf: string,
-    parents: string[],
-    file: { path: string; content: string },
-    message: string,
-  ): string {
-    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
-      cwd: repoRoot, encoding: 'utf-8', input: file.content,
-    }).trim();
-    const tree = execFileSync('git', ['mktree'], {
-      cwd: repoRoot,
-      encoding: 'utf-8',
-      input: `${git(repoRoot, 'ls-tree', treeOf)}\n100644 blob ${blob}\t${file.path}\n`,
-    }).trim();
-    return git(repoRoot, 'commit-tree', tree, ...parents.flatMap((parent) => ['-p', parent]), '-m', message);
   }
 
   it('retries the held notice after a failed inbox write and sends it only once', async () => {

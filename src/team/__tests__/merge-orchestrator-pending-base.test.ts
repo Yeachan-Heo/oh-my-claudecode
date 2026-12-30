@@ -4,7 +4,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -146,6 +146,48 @@ describe('pending registration bases across reflog expiry and active rebases', (
 
     expect(isAncestorOfLeader(leaderWork)).toBe(false);
     expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
+  it('holds a saved integration base when expiry prunes the rebase start but leaves pick and finish entries', async () => {
+    const teamName = `pending-integration-expired-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, worker, config } = await setup(teamName);
+    const integrated = await fixture.commitFile(worker.name, 'worker.txt', 'integrated\n');
+    git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'merge integrated worker', worker.branch);
+    const merged = fixture.getBranchSha(fixture.leaderBranch);
+    // The worker commits more while no owner watches, then rebases onto leader work that is removed again.
+    await fixture.commitFile(worker.name, 'more.txt', 'more\n');
+    writeFileSync(join(repoRoot, 'removed.txt'), 'removed leader work\n');
+    git(repoRoot, 'add', 'removed.txt');
+    git(repoRoot, 'commit', '-qm', 'removed leader work');
+    git(worker.worktreePath, 'rebase', '-q', fixture.leaderBranch);
+    const rebased = fixture.getBranchSha(worker.branch);
+    git(repoRoot, 'reset', '--hard', merged);
+    git(worker.worktreePath, 'reflog', 'expire', '--expire-unreachable=now', '--all');
+
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: integrated },
+      verified: {
+        instanceId: config.instanceId,
+        leaderBranch: fixture.leaderBranch,
+        bases: { [worker.name]: integrated },
+        leaderShas: { [worker.name]: merged },
+      },
+    }));
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(merged);
+    expect(isAncestorOfLeader(rebased)).toBe(false);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(pendingBases(repoRoot, teamName)[worker.name]?.baseSha).toBe(integrated);
   }, 30_000);
 
   it('keeps the pending base through an active conflicting rebase so an abort still merges', async () => {

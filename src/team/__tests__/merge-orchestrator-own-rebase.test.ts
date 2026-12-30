@@ -41,12 +41,12 @@ describe('worker rebases between two owners', () => {
     }
   }
 
-  async function setup(teamName: string) {
+  async function setup(teamName: string, workerCount = 1) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
     vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
-    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    fixture = await createGitFixture({ workerCount, teamName, keepLeaderBranchCheckedOut: true });
     const repoRoot = realpathSync(fixture.repoRoot);
     appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
     const base = fixture.getBranchSha(fixture.leaderBranch);
@@ -157,5 +157,42 @@ describe('worker rebases between two owners', () => {
     expect(unmerged).toEqual([]);
     expect(isAncestorOfLeader(fixture.getBranchSha(worker.branch))).toBe(true);
     expect(readFileSync(join(repoRoot, 'third.txt'), 'utf-8')).toBe('third\n');
+  }, 30_000);
+
+  it('merges a plain commit made after a rebase that was complete when the tip was saved', async () => {
+    const { repoRoot, worker, config } = await setup(`rebase-complete-${randomUUID().slice(0, 12)}`);
+    await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader work\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    git(worker.worktreePath, 'rebase', '-q', base);
+    const saved = await saveUnmergedTip(config, worker.name, base);
+    expect(readFileSync(headReflogPath(worker.worktreePath), 'utf-8')).toMatch(new RegExp(`${saved} .*rebase.*\\(pick\\)`));
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    const { unmerged } = await runSuccessor(config, worker.name, base);
+    expect(unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(true);
+  }, 30_000);
+
+  it('merges a plain commit made after the previous owner rebased the worker onto another worker', async () => {
+    const { base, worker, config } = await setup(`rebase-fan-out-${randomUUID().slice(0, 12)}`, 2);
+    const peer = fixture.workers[1]!;
+    const first = await startMergeOrchestrator(config);
+    active = first;
+    await first.registerWorker(worker.name, base);
+    await first.registerWorker(peer.name, base);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    await fixture.commitFile(peer.name, 'peer.txt', 'peer\n');
+    await first.pollOnce();
+    await first.drainAndStop();
+    active = undefined;
+    const rebased = [worker, peer].filter(({ worktreePath }) => /rebase.*\(pick\)/.test(readFileSync(headReflogPath(worktreePath), 'utf-8')));
+    expect(rebased).toHaveLength(1);
+    const { name } = rebased[0]!;
+    const tip = await fixture.commitFile(name, 'later.txt', 'later\n');
+    const { unmerged } = await runSuccessor(config, name, base);
+    expect(unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(true);
   }, 30_000);
 });
