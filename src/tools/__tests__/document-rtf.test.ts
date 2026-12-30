@@ -106,6 +106,26 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg932\\deff0${fonts}caf\\'e9s {\\f1\\'83R}}`)).toBe('caf\ufffds コ');
   });
 
+  it('joins bytes after \\plain in a Japanese file that names no default font', () => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${fonts}\\f0 cafe\\plain \\'83R}`)).toBe('cafeコ');
+  });
+
+  it.each([
+    ['before the font table', '\\deff1', '', ''],
+    ['after the font table', '', '\\deff1', ''],
+    ['and \\plain returns to it', '\\deff1', '', '\\f0 caf\\\'e9s\\plain '],
+  ])('reads the bytes of a Japanese default font in a Western file: \\deff %s', (_name, before, after, body) => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
+    const expected = body === '' ? 'コ' : 'cafésコ';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${before}${fonts}${after}${body}\\'83R}`)).toBe(expected);
+  });
+
+  it('returns to the default font after a group that changed the font', () => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252\\deff1${fonts}{\\f0 caf\\'e9s}\\'83R}`)).toBe('cafésコ');
+  });
+
   it('returns to the default font at \\plain', () => {
     const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg932\\deff0${fonts}\\f1\\'83R\\plain  caf\\'e9s}`)).toBe('コ caf\ufffds');
@@ -126,8 +146,10 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${western}\\f31506 caf\\'e9s}`)).toBe('caf\ufffds');
   });
 
-  it('reads a Japanese theme font of Word in a Western file', () => {
-    const japanese = '{\\fonttbl{\\fdbminor\\f31505\\fbidi \\froman\\fcharset128\\fprq1 Mincho;}}';
+  it.each([
+    'flomajor', 'fhimajor', 'fdbmajor', 'fbimajor', 'flominor', 'fhiminor', 'fdbminor', 'fbiminor',
+  ])('reads a Japanese theme font of Word in a Western file (\\%s)', (theme) => {
+    const japanese = `{\\fonttbl{\\${theme}\\f31505\\fbidi \\froman\\fcharset128\\fprq1 Mincho;}}`;
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${japanese}\\f31505 \\'83R}`)).toBe('コ');
   });
 
