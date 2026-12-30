@@ -1979,8 +1979,9 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Whether every entry after originalSha in the worker HEAD reflog is a commit or amendment made on this branch.
-   * Undefined when the reflog cannot reach originalSha, so the normal rewrite proof decides.
+   * Whether every entry after originalSha in the worker HEAD reflog is a commit or amendment made on this branch. A rebase
+   * that was aborted changed nothing. Undefined when the reflog cannot reach originalSha or shows another rebase, so the
+   * normal rewrite proof decides.
    */
   function workerOnlyPlainCommits(originalSha: string, wtPath: string): boolean | undefined {
     const entries = readHeadReflog(wtPath);
@@ -1988,7 +1989,24 @@ export async function startMergeOrchestrator(
     if (entries.length === 0) return true;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
-    return entries.slice(boundary + 1).every((entry) => /^commit(?::| \((?:initial|amend)\):)/.test(entry.message));
+    const rest: HeadReflogEntry[] = [];
+    let start: number | undefined;
+    for (const entry of entries.slice(boundary + 1)) {
+      const phase = parseRebaseReflogPhase(entry.message);
+      if (phase === 'abort' && start !== undefined && entry.newSha === rest[start]!.oldSha) {
+        rest.length = start;
+        start = undefined;
+        continue;
+      }
+      if (phase === 'start') start = rest.length;
+      else if (phase === 'finish') start = undefined;
+      rest.push(entry);
+    }
+    const others = rest.filter((entry) => !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message));
+    if (others.length === 0) return true;
+    return others.every((entry) => !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))
+      ? undefined
+      : false;
   }
 
   /** True when a merge on the worker branch brought in commits the leader no longer contains. */

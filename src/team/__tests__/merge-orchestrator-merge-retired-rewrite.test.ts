@@ -323,6 +323,74 @@ describe('retired merge base rewritten by the worker', () => {
     expect(persistedState(repoRoot, teamName).verified?.retiredBases?.[worker.name]).toEqual(evidence);
   }, 30_000);
 
+  /** Retired evidence, a leader that moved on, and what the worker did between the owners. */
+  async function runAfterHandoff(name: string, between: (paths: { repoRoot: string; worktreePath: string }) => void) {
+    const teamName = `merge-retired-${name}-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, worker } = await startRestartFixture(teamName);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const ontoSha = fixture.getBranchSha(fixture.leaderBranch);
+    between({ repoRoot, worktreePath: worker.worktreePath });
+    const newerSha = await fixture.commitFile(worker.name, 'newer.txt', 'newer\n');
+    expect(isAncestor(originalSha, newerSha)).toBe(true);
+    const instanceId = randomUUID();
+    writeRetiredState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch, workerName: worker.name,
+      evidence: { baseSha: base, originalSha, ontoSha, kind: 'merge' },
+    });
+    const handle = await startHandle(repoRoot, teamName, instanceId);
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    return { drained, newerSha, merged: isAncestor(newerSha, fixture.getBranchSha(fixture.leaderBranch)) };
+  }
+
+  /** A rebase onto `target` that stops at its first step. */
+  function stopRebase(cwd: string, target: string): void {
+    expect(() => git(cwd, 'rebase', '--exec', 'false', target)).toThrow();
+  }
+
+  it('merges new work on a retired base after the worker aborted a rebase between owners', async () => {
+    const result = await runAfterHandoff('aborted', ({ worktreePath }) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        stopRebase(worktreePath, fixture.leaderBranch);
+        writeFileSync(join(worktreePath, 'during.txt'), `attempt ${attempt}\n`);
+        git(worktreePath, 'add', 'during.txt');
+        git(worktreePath, 'commit', '-qm', 'commit made during the rebase');
+        git(worktreePath, 'rebase', '--abort');
+      }
+    });
+    expect(result.drained.unmerged).toEqual([]);
+    expect(result.merged).toBe(true);
+    expect(existsSync(join(fixture.repoRoot, 'during.txt'))).toBe(false);
+  }, 30_000);
+
+  it('merges new work on a retired base after a rebase that left the commits in place', async () => {
+    const result = await runAfterHandoff('kept', ({ worktreePath }) => {
+      git(worktreePath, 'rebase', '--exec', 'true', 'HEAD~1');
+    });
+    expect(result.drained.unmerged).toEqual([]);
+    expect(result.merged).toBe(true);
+  }, 30_000);
+
+  it('holds a worker that took a removed leader commit after an aborted rebase', async () => {
+    const result = await runAfterHandoff('aborted-removed', ({ repoRoot, worktreePath }) => {
+      const kept = fixture.getBranchSha(fixture.leaderBranch);
+      const removedSha = removedLeaderCommit(repoRoot);
+      stopRebase(worktreePath, fixture.leaderBranch);
+      git(worktreePath, 'rebase', '--abort');
+      git(worktreePath, 'cherry-pick', removedSha);
+      git(repoRoot, 'reset', '--hard', kept);
+      expireUnreachableLeaderReflog(repoRoot, fixture.leaderBranch);
+    });
+    expect(result.drained.unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
+    expect(result.merged).toBe(false);
+  }, 30_000);
+
   it('does not re-merge a removed leader commit the worker merged into its branch', async () => {
     const teamName = `merge-retired-merged-${randomUUID().slice(0, 12)}`;
     const { repoRoot, worker } = await startRestartFixture(teamName);
