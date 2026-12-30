@@ -54,6 +54,15 @@ function testStartIdentity(): string {
   return `linux:${stat.startTicks}`;
 }
 
+/** Scans until one scan is conclusive: on a busy machine some process can exit during every pass, which proves nothing. */
+async function inspectSettled(marker: string, root: string): Promise<ReturnType<typeof inspectScaleUpDescendants>> {
+  return vi.waitFor(() => {
+    const state = inspectScaleUpDescendants(marker, testStartIdentity(), undefined, 'scale_up', [], [root]);
+    expect(state).not.toMatchObject({ reason: 'proc_entries_changing' });
+    return state;
+  }, { timeout: 5_000 });
+}
+
 async function waitForSessionLeader(pid: number): Promise<void> {
   await vi.waitFor(() => {
     const stat = readLinuxProcStat(pid);
@@ -127,9 +136,7 @@ describe.skipIf(process.platform !== 'linux')('unreadable /proc cwd of scale-up 
     await waitForSessionLeader(pid);
 
     fault.cwdDenied.add(pid);
-    const state = inspectScaleUpDescendants(
-      `scale-up-cwd-denied-${process.pid}`, testStartIdentity(), undefined, 'scale_up', [], [root],
-    );
+    const state = await inspectSettled(`scale-up-cwd-denied-${process.pid}`, root);
     expect(state).toEqual({ status: 'stopped' });
   });
 
@@ -153,9 +160,7 @@ describe.skipIf(process.platform !== 'linux')('unreadable /proc cwd of scale-up 
     }, { timeout: 5_000 });
 
     fault.cwdAlways.add(pid);
-    const state = inspectScaleUpDescendants(
-      `scale-up-cwd-terminal-${process.pid}`, testStartIdentity(), undefined, 'scale_up', [], [root],
-    );
+    const state = await inspectSettled(`scale-up-cwd-terminal-${process.pid}`, root);
     expect(state).toEqual({ status: 'stopped' });
     expect(readLinuxProcStat(pid)?.state).not.toMatch(/^[ZX]$/);
   });

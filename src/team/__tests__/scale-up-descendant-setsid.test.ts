@@ -105,7 +105,7 @@ describe('a setsid hook that clears its environment', () => {
         .toMatchObject({ status: 'unknown', pids: expect.arrayContaining([hookPid]) });
 
       // A marker-preserving new-session process is still recognized by the environment marker.
-      const keeps = spawn('setsid', ['/bin/sh', '-c', 'while :; do sleep 1; done'], {
+      const keeps = spawn('setsid', ['/bin/sleep', '60'], {
         cwd: root, stdio: 'ignore',
         env: { ...process.env, [SCALE_UP_DESCENDANT_ENV_KEY]: marker },
       });
