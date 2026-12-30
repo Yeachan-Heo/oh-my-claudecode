@@ -660,7 +660,7 @@ function formatWorkerBaseRewrittenMessage(input: {
   return [
     `## Auto-merge held: ${input.workerName} is based on a commit the leader no longer has`,
     '',
-    `\`${input.leaderBranch}\` was rewritten (rebase, amend or reset), so the commits ${input.workerName} started from are no longer on it.`,
+    `\`${input.leaderBranch}\` was rewritten (rebase, amend or reset), so it no longer has some commits that the work of ${input.workerName} is based on.`,
     `Commits on \`${input.workerBranch}\` are not merged automatically, because that could bring back work the leader dropped.`,
     '',
     ...steps.map((step, index) => `${index + 1}. ${step}`),
@@ -1178,7 +1178,7 @@ export async function startMergeOrchestrator(
     if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
-      if (!baseSha || (i > 0 && baseSha === baseCandidates[0])) continue;
+      if (!baseSha) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
         // The worker may have picked up a later leader commit that the leader dropped since. Only a worker released
         // by a restored change still contains such commits rightly.
