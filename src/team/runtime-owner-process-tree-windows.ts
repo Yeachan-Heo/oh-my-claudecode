@@ -340,7 +340,12 @@ export function windowsOwnerTreeTerminationScript(
     '      $p = [System.Diagnostics.Process]::GetProcessById($id)',
     '      if ($p.HasExited) { continue }',
     '      $start = [string]$p.StartTime.ToUniversalTime().Ticks',
-    '      if (-not $start -or ([bigint]$start -lt [bigint]$owned[$parent].StartTicks)) { continue }',
+    // The row and the process are read at different times, so the PID can belong to another process by now. The row's date
+    // has microseconds and the start time 100 ns ticks. On a mismatch nothing is killed and ownership stays unverified.
+    '      if (-not $start -or -not $row.CreationDate) { exit 3 }',
+    '      $created = ([DateTime]$row.CreationDate).ToUniversalTime().Ticks',
+    '      if ([Math]::Abs([long]$start - [long]$created) -ge 10) { exit 3 }',
+    '      if ([bigint]$start -lt [bigint]$owned[$parent].StartTicks) { continue }',
     '      if (-not [OmcNative]::Suspend($p)) { exit 5 }',
     '      $owned[$id] = @{ Process = $p; Depth = ([int]$owned[$parent].Depth + 1); StartTicks = $start }',
     '      $added = $true',

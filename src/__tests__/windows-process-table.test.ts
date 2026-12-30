@@ -265,6 +265,46 @@ describe.runIf(process.platform === 'win32')('team owner tree termination on rea
     }
   }, 90_000);
 
+  it('kills nothing when the PID of a listed child belongs to another process by now', async () => {
+    const owner = await startTicker();
+    const other = await startTicker();
+    try {
+      // The row describes an earlier child of the owner; `other` has its PID now.
+      const query = `function Get-CimInstance { [pscustomobject]@{ ProcessId = ${other.pid}; ParentProcessId = ${owner.pid}; CreationDate = [System.Diagnostics.Process]::GetProcessById(${other.pid}).StartTime.AddMilliseconds(-50) } }`;
+      const script = windowsOwnerTreeTerminationScript([{ pid: owner.pid, startTicks: startTicks(owner.pid) }], Date.now() + 40_000);
+      expect(await powershell(`${query}\n${script}`, 60_000)).toBe(3);
+      const ended = Date.now();
+      for (const { ticks } of [owner, other]) {
+        await vi.waitFor(() => expect(ticks.at(-1)!).toBeGreaterThan(ended + 500), { timeout: 10_000 });
+      }
+    } finally {
+      owner.child.kill('SIGKILL');
+      other.child.kill('SIGKILL');
+    }
+  }, 90_000);
+
+  it('finds and kills a child that only the process query lists', async () => {
+    const child = spawn(process.execPath, ['-e',
+      "const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true }); console.log(c.pid); setInterval(() => {}, 1000);",
+    ], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    let output = '';
+    child.stdout!.on('data', (chunk) => { output += String(chunk); });
+    let grandchildPid: number | undefined;
+    try {
+      await vi.waitFor(() => expect(output).toMatch(/^\d+\s/), { timeout: 10_000 });
+      const listed = grandchildPid = Number(output.trim());
+      const script = windowsOwnerTreeTerminationScript([{ pid: child.pid!, startTicks: startTicks(child.pid!) }], Date.now() + 40_000);
+      expect(await powershell(script, 60_000)).toBe(0);
+      await vi.waitFor(() => expect(() => process.kill(listed, 0)).toThrow(), { timeout: 10_000 });
+      await vi.waitFor(() => expect(child.exitCode ?? child.signalCode).not.toBeNull(), { timeout: 10_000 });
+    } finally {
+      child.kill('SIGKILL');
+      if (grandchildPid !== undefined) {
+        try { process.kill(grandchildPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+    }
+  }, 90_000);
+
   it('terminates the owner tree', async () => {
     const { child, pid } = await startTicker();
     try {
