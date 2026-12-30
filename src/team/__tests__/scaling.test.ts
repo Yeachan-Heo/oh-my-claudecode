@@ -606,6 +606,97 @@ describe('scaleUp duplicate worker guard', () => {
     }
   });
 
+  it('retires a failed scale-up worker when a task is created right before the retire save', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    teamOpsMocks.teamWriteWorkerIdentity.mockRejectedValueOnce(new Error('identity write failed'));
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    let injected = false;
+    monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
+      // Only the retire save drops a worker that the stored config still holds.
+      if (!injected && config.workers.some((worker) => worker.name === 'worker-2')
+        && !nextConfig.workers.some((worker) => worker.name === 'worker-2')) {
+        injected = true;
+        config = { ...config, next_task_id: 7, state_revision: (config.state_revision ?? 0) + 1 };
+      }
+      if ((config.state_revision ?? 0) !== expectedRevision) return false;
+      // Store a copy: the rollback edits its own in-memory config while it runs.
+      config = structuredClone(nextConfig);
+      return true;
+    });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(injected).toBe(true);
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).not.toContain('scale_up_reservation_retire_failed');
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+    expect(config.next_task_id).toBe(7);
+    expect(config.active_scale_up).toBeUndefined();
+  });
+
+  it('does not retire a failed scale-up worker over another fence that took the reservation before the retire save', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    teamOpsMocks.teamWriteWorkerIdentity.mockRejectedValueOnce(new Error('identity write failed'));
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    let injected = false;
+    monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
+      if (!injected && config.workers.some((worker) => worker.name === 'worker-2')
+        && !nextConfig.workers.some((worker) => worker.name === 'worker-2')) {
+        injected = true;
+        const nextRevision = (config.state_revision ?? 0) + 1;
+        config = {
+          ...config,
+          next_task_id: 7,
+          state_revision: nextRevision,
+          active_scale_up: { ...config.active_scale_up!, operation_id: 'other-scale-up', state_revision: nextRevision },
+        };
+      }
+      if ((config.state_revision ?? 0) !== expectedRevision) return false;
+      // Store a copy: the rollback edits its own in-memory config while it runs.
+      config = structuredClone(nextConfig);
+      return true;
+    });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(injected).toBe(true);
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).toContain('scale_up_reservation_fence_lost');
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(config.active_scale_up).toMatchObject({ operation_id: 'other-scale-up' });
+  });
+
+  it('keeps a task created right before the reservation moves to effects', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    let injected = false;
+    monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
+      // The reserved -> effects transition is the only save that moves a stored reservation to effects before worker-2 exists.
+      if (!injected && nextConfig.active_scale_up?.phase === 'effects' && config.active_scale_up?.phase === 'reserved') {
+        injected = true;
+        const nextRevision = (config.state_revision ?? 0) + 1;
+        config = {
+          ...config,
+          next_task_id: 7,
+          state_revision: nextRevision,
+          active_scale_up: { ...config.active_scale_up!, state_revision: nextRevision },
+        };
+      }
+      if ((config.state_revision ?? 0) !== expectedRevision) return false;
+      config = nextConfig;
+      return true;
+    });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(injected).toBe(true);
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
+    expect(config.next_task_id).toBe(7);
+    expect(config.active_scale_up).toBeUndefined();
+  });
+
   it('starts a scaled-up worker in the leader directory when scale-up runs from the repository root', async () => {
     execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
     // beforeEach seeded the instance while cwd was not a repository, under the non-git state root.
