@@ -95,7 +95,7 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.sip_trunk_id, "ST_test")
         self.assertTrue(request.wait_until_answered)
         self.assertEqual(request.ringing_timeout.seconds, 40)
-        self.assertEqual(request.max_call_duration.seconds, 91 * 60)
+        self.assertEqual(request.max_call_duration.seconds, agent.CALL_LIMIT_S + 60)
 
     async def test_powitanie_z_pakietu_i_z_ustawien(self):
         await self._start()
