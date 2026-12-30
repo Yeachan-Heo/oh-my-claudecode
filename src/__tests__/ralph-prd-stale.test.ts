@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
@@ -621,6 +621,8 @@ describe('Ralph PRD Stale-State Detection & Reconciliation (#3669)', () => {
     expect(gateLine).toContain('omc ralph verify --write-baseline --session session-gate');
     expect(gateLine).toContain('omc ralph verify --session session-gate');
     expect(gateLine).toContain('Never hand-roll the diff');
+    expect(gateLine).toContain('--approve');
+    expect(gateLine).toContain('Never approve unseen commands');
   });
 
   it('reconcileStalePrdForStartup never throws and reports the remaining warning', () => {

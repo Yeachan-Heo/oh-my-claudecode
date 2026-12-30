@@ -164,33 +164,86 @@ export function remerge(repoRoot: string, base: string, commit: string, ontoSha:
   return driverSettles(repoRoot, conflicts, ontoSha) ? 'altered' : 'conflict';
 }
 
-/** The lines a diff adds, without surrounding space. Binary files are read as text, and a renamed file adds all its lines. */
-function addedLines(repoRoot: string, from: string, to: string): Set<string> {
-  const lines = new Set<string>();
+/**
+ * The lines a diff adds, without surrounding space, as a list of files with their hunks. Binary files are read as text,
+ * and a renamed file adds all its lines. Hunks with at most `gap` unchanged lines between them count as one.
+ */
+function addedLines(repoRoot: string, from: string, to: string, gap = 0): string[][][] {
+  const files: string[][][] = [];
   let inHunk = false;
   for (const line of git(
-    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv',
+    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', `--inter-hunk-context=${gap}`, '--no-renames', '--no-ext-diff', '--no-textconv',
     '--no-color', '--ignore-submodules=none', from, to,
   ).toString('utf-8').split('\n')) {
-    if (line.startsWith('@@')) inHunk = true;
-    else if (line.startsWith('diff ')) inHunk = false;
-    else if (inHunk && line.startsWith('+') && line.trim() !== '+') lines.add(line.slice(1).trim());
+    if (line.startsWith('@@')) {
+      inHunk = true;
+      files.at(-1)!.push([]);
+    } else if (line.startsWith('diff ')) {
+      inHunk = false;
+      files.push([]);
+    } else if (inHunk && line.startsWith('+') && line.trim() !== '+') files.at(-1)!.at(-1)!.push(line.slice(1).trim());
   }
-  return lines;
+  return files;
 }
 
-/** Shorter lines, such as `}` or `return;`, are in many files, so they count only when a change has no longer ones. */
+/** Shorter lines, such as `}` or `return;`, are in many files, so they count only where a change has no longer ones. */
 const TELLING_LINE_LENGTH = 8;
+const isTelling = (line: string): boolean => line.length >= TELLING_LINE_LENGTH;
+
+/** So many neighbouring lines show that work was moved. One line, such as `return null;`, can match by chance. */
+const MOVED_RUN_LENGTH = 3;
+
+/** Git splits a moved block where the new place already has one of its lines, such as an empty one or `}`. */
+const MOVED_BLOCK_GAP = 3;
+
+/** Git takes a search text as an argument, which has a limited size. */
+const SEARCH_TEXT_LENGTH = 1000;
+
+/** Whether the change `base..tip` adds, in any file, a line that one of these commits added. */
+export function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
+  const added = new Set(addedLines(repoRoot, base, tip).flat(2));
+  return commits.some((commit) => {
+    const lines = addedLines(repoRoot, `${commit}^`, commit).flat(2);
+    return (lines.some(isTelling) ? lines.filter(isTelling) : lines).some((line) => added.has(line));
+  });
+}
+
+/** Whether a file of this commit has this line, without surrounding space. */
+function hasLine(repoRoot: string, commit: string, line: string): boolean {
+  // An argument cannot have a NUL byte, and bytes that are not UTF-8 were replaced. Search for a part without them.
+  const part = line.split(/[\0\uFFFD]/).reduce((longest, next) => (next.length > longest.length ? next : longest))
+    .slice(0, SEARCH_TEXT_LENGTH).replace(/[\uD800-\uDBFF]$/, '');
+  if (part === '') return false;
+  try {
+    return git(
+      repoRoot, '-c', 'grep.lineNumber=false', '-c', 'grep.column=false', '-c', 'color.grep=false',
+      'grep', '-h', '-a', '-F', '-e', part, commit,
+    ).toString('utf-8').split('\n').some((found) => found.trim() === line);
+  } catch (err) {
+    if ((err as { status?: number }).status === 1) return false;
+    throw err;
+  }
+}
 
 /**
- * Whether the change `base..tip` adds a line, in any file, that one of these commits added. Finds work that was moved to
- * another file. A common line can match by chance, so this may only hold a worker.
+ * Whether the change `base..tip` adds, in any file, a block of neighbouring lines that this commit added. Unlike
+ * addsLinesOf(), it does not take one common line for moved work. Each hunk of the commit is judged alone: three
+ * neighbouring lines of it must match, or all of its lines if it has fewer. Such a short hunk does not count when all of
+ * its lines were in the repository before the commit. Lines that the change adds far apart are not neighbours.
  */
-export function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
-  const added = addedLines(repoRoot, base, tip);
-  return commits.some((commit) => {
-    const lines = Array.from(addedLines(repoRoot, `${commit}^`, commit));
-    const telling = lines.filter((line) => line.length >= TELLING_LINE_LENGTH);
-    return (telling.length > 0 ? telling : lines).some((line) => added.has(line));
+export function movesLinesOf(repoRoot: string, commit: string, base: string, tip: string): boolean {
+  const added = addedLines(repoRoot, base, tip, MOVED_BLOCK_GAP).flat();
+  return addedLines(repoRoot, `${commit}^`, commit).flat().some((hunk) => {
+    const counts = hunk.some(isTelling) ? isTelling : (): boolean => true;
+    const lines = hunk.filter(counts);
+    const length = Math.min(MOVED_RUN_LENGTH, lines.length);
+    if (length === 0) return false;
+    const runs = (from: string[]): string[] => (
+      from.slice(length - 1).map((_, index) => from.slice(index, index + length).join('\n'))
+    );
+    const known = new Set(runs(lines));
+    if (!added.some((block) => runs(block.filter(counts)).some((run) => known.has(run)))) return false;
+    return (length === MOVED_RUN_LENGTH && counts === isTelling)
+      || lines.some((line) => !hasLine(repoRoot, `${commit}^`, line));
   });
 }

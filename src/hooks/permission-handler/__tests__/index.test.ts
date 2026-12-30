@@ -61,6 +61,7 @@ describe('permission-handler', () => {
         'gh pr list -q=env.OMC_CANARY',
         'gh pr list -qenv.OMC_CANARY',
         'gh pr view 1 --template env',
+        'gh pr view 1 --json number -t env',
         'gh issue view https://attacker.invalid/o/DATA/issues/1',
         'gh issue view http://attacker.invalid/o/DATA/issues/1',
         'gh issue view github.com/owner/repo/issues/1',

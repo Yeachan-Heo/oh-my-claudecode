@@ -334,7 +334,12 @@ describe('SessionEnd action runner', () => {
     expect(cleanupEnvironment).not.toHaveProperty('OMC_SECRETS_OP');
   });
 
-  it('uses original bounded OpenClaw routing instead of a recovering session ambient environment', async () => {
+  it.each([
+    ['recorded by the ended session', { OMC_OPENCLAW: '1', OMC_OPENCLAW_CONFIG: '/tmp/ended.json', OPENCLAW_REPLY_CHANNEL: '#ended', OPENCLAW_REPLY_TARGET: '@ended', OPENCLAW_REPLY_THREAD: 'ended-thread', TMUX: '/tmp/tmux-ended', TMUX_PANE: '%7' }],
+    ['recorded without a reply channel', { OMC_OPENCLAW: '1' }],
+    ['recorded with OpenClaw off', {}],
+    ['missing from the job', undefined],
+  ])('gives the openclaw runner only the OpenClaw settings %s, never those of the worker', async (_name, recorded) => {
     const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
     directories.push(directory);
     const child = Object.assign(new EventEmitter(), { pid: 12349, unref: vi.fn() });
@@ -342,42 +347,20 @@ describe('SessionEnd action runner', () => {
       queueMicrotask(() => child.emit('exit', 0));
       return child;
     });
-    vi.stubEnv('OMC_OPENCLAW', '1');
-    vi.stubEnv('OMC_OPENCLAW_CONFIG', '/tmp/recovering-session.json');
-    vi.stubEnv('OPENCLAW_REPLY_CHANNEL', '#new-session');
-    vi.stubEnv('OPENCLAW_REPLY_TARGET', '@new-session');
-    vi.stubEnv('OPENCLAW_REPLY_THREAD', 'new-thread');
-    vi.stubEnv('OPENCLAW_REPLY_TOKEN', 'new-session-secret');
-    vi.stubEnv('TMUX', '/tmp/tmux-new');
-    vi.stubEnv('TMUX_PANE', '%99');
+    const keys = ['OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OPENCLAW_REPLY_CHANNEL', 'OPENCLAW_REPLY_TARGET', 'OPENCLAW_REPLY_THREAD', 'TMUX', 'TMUX_PANE', 'OPENCLAW_REPLY_TOKEN'];
+    for (const key of keys) vi.stubEnv(key, key === 'OMC_OPENCLAW' ? '1' : 'other-session');
+    vi.stubEnv('PATH', '/usr/bin');
     vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'not-for-openclaw');
 
     const runContext = context(directory, 'openclaw');
-    runContext.action.payload = {
-      openClawEnabled: true,
-      openClawRouting: {
-        openClawConfig: '/tmp/original-session.json',
-        replyChannel: '#original-session',
-        replyTarget: '@original-session',
-        replyThread: 'original-thread',
-        tmux: '/tmp/tmux-original',
-        tmuxPane: '%7',
-      },
-    };
+    runContext.action.payload = recorded ? { openClawEnvironment: { ...recorded, PATH: '/not-a-routing-key', OPENCLAW_REPLY_TOKEN: 'not-a-routing-key' } } : {};
     await runSessionEndAction(runContext, async () => undefined);
     const environment = childProcess.spawn.mock.calls[0][2].env as NodeJS.ProcessEnv;
-    expect(environment).toMatchObject({
-      OMC_OPENCLAW: '1',
-      OMC_OPENCLAW_CONFIG: '/tmp/original-session.json',
-      OPENCLAW_REPLY_CHANNEL: '#original-session',
-      OPENCLAW_REPLY_TARGET: '@original-session',
-      OPENCLAW_REPLY_THREAD: 'original-thread',
-      TMUX: '/tmp/tmux-original',
-      TMUX_PANE: '%7',
-    });
-    expect(environment).not.toHaveProperty('OPENCLAW_REPLY_TOKEN');
+    expect(Object.fromEntries(keys.flatMap((key) => key in environment ? [[key, environment[key]]] : []))).toEqual(recorded ?? {});
+    expect(environment.PATH).toBe('/usr/bin');
     expect(environment).not.toHaveProperty('OMC_DISCORD_WEBHOOK_URL');
   });
+
   it('fails closed without signalling any PID when synchronous identity capture returns null', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-identity-null-'));
     directories.push(directory);

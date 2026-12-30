@@ -73,6 +73,7 @@ import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides, type HookSource } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
+import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
   formatMergeConflictForLeader,
@@ -83,9 +84,12 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
-import { loadMergedTips, mergedTipRef, pendingMergeLanded, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
+import {
+  loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pendingMergeLanded, pinHeldWorker, pinMergedTip,
+  pinPendingMergedTip, pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
+} from './merge-tip-refs.js';
 import { leaderHasChangesOf } from './restored-changes.js';
-import { addsLinesOf, remerge } from './undone-change.js';
+import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -1629,13 +1633,11 @@ function commitsWithPatch(patches: PatchSet, patchId: string): string[] {
 // Context lines change when a rebase passes an edited neighbouring line. Context 0 keeps the id stable and is only
 // used to find such copies. Context 3 decides everything that can release a worker.
 function computePatchSet(cwd: string, include: string, exclude: string, contextLines: 0 | 3): PatchSet {
-  const diff = execFileSync('git', [
-    'log',
-    ...PATCH_LOG_OPTIONS,
-    `--unified=${contextLines}`,
-    include,
-    `^${exclude}`,
-  ], {
+  return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
+}
+
+function readPatchSet(cwd: string, args: string[]): PatchSet {
+  const diff = execFileSync('git', ['log', ...PATCH_LOG_OPTIONS, ...args], {
     cwd,
     encoding: 'utf-8',
     stdio: 'pipe',
@@ -2508,6 +2510,10 @@ export async function startMergeOrchestrator(
   // Tip and merge commit of publications whose worker was unregistered while Git could not tell whether they reached the
   // leader. The pending ref keeps the same record for a restart, which settles it before anything is merged.
   const unsettledTips = new Map<string, string>();
+  // Their tip is in the leader again, so mergedTips no longer shows that the leader withdrew them.
+  const withdrawnCommits = new Set<string>(loadWithdrawnCommits(config.repoRoot, config.teamName));
+  // Workers held for withdrawn work until they are released, by sanitized name, and whether that is saved as a ref.
+  const heldWorkers = new Map<string, boolean>(loadHeldWorkers(config.repoRoot, config.teamName).map((name) => [name, true]));
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : {
@@ -2827,6 +2833,9 @@ export async function startMergeOrchestrator(
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       entry.withdrawnBaseSha = undefined;
+      if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
+        unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
+      }
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
@@ -2841,6 +2850,12 @@ export async function startMergeOrchestrator(
       return;
     }
     entry.withdrawnBaseSha = tips.leaderSha;
+    const heldName = sanitizeName(entry.workerName);
+    if (!heldWorkers.get(heldName)) {
+      const saved = pinHeldWorker(config.repoRoot, config.teamName, entry.workerName, tips.workerSha);
+      heldWorkers.set(heldName, saved);
+      if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
+    }
     if (entry.withdrawnReported) return;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
@@ -3365,12 +3380,14 @@ export async function startMergeOrchestrator(
 
   /**
    * True when the worker still has the change of one of its commits: taking it out would alter the worker or conflict, or
-   * the worker would add its lines to the leader from another file, where it moved them.
+   * the worker would add its lines to the leader from another file, where it moved them. One of its lines is enough for
+   * that, also when the worker reverted the commit: it can have put a part of the lines back in another file.
    */
   function stillInWorker(commits: string[], { workerSha, leaderSha }: WorkerTips): boolean {
     if (commits.some((sha) => remerge(config.repoRoot, sha, `${sha}^`, workerSha) !== 'same')) return true;
     const bases = mergeBases(workerSha, leaderSha);
-    return bases.length === 0 || bases.some((base) => addsLinesOf(config.repoRoot, commits, base, workerSha));
+    if (bases.length === 0) return true;
+    return bases.some((base) => addsLinesOf(config.repoRoot, commits, base, workerSha));
   }
 
   /**
@@ -3403,6 +3420,42 @@ export async function startMergeOrchestrator(
       for (const base of sharedBases) {
         if (!recordedPatches.byCommit.has(base)) return true;
       }
+    }
+    return false;
+  }
+
+  /**
+   * Withdrawn commits that this merge brings back into the leader's history while the result lacks their change: the
+   * worker reverted them. Another worker that still starts from them would then look like it only adds new lines.
+   */
+  function withdrawnCommitsMergedWithoutChange(workerSha: string, leaderSha: string, mergeCommit: string): string[] {
+    const commits = new Set<string>();
+    for (const mergedSha of mergedTips) {
+      if (isAncestor(mergedSha, leaderSha)) continue;
+      const workerPatches = patchSetNotIn(workerSha, leaderSha);
+      for (const patchId of patchSetNotIn(mergedSha, leaderSha).ids) {
+        for (const sha of commitsWithPatch(workerPatches, patchId)) commits.add(sha);
+      }
+    }
+    return Array.from(commits).filter((sha) => remerge(config.repoRoot, `${sha}^`, sha, mergeCommit) !== 'same');
+  }
+
+  /**
+   * True when merging the worker would add lines of a withdrawn commit that is in the leader's history without its change.
+   * Only a worker that starts from the change, or that is held already, can carry it. Any other worker writes such a line anew.
+   */
+  function movesWithdrawnLines(entry: WorkerEntry, { workerSha, leaderSha }: WorkerTips): boolean {
+    let bases: string[] | undefined;
+    for (const sha of withdrawnCommits) {
+      if (!isAncestor(sha, leaderSha) || remerge(config.repoRoot, `${sha}^`, sha, leaderSha) === 'same') continue;
+      bases ??= mergeBases(workerSha, leaderSha);
+      const carried = bases.some((base) => (
+        (heldWorkers.has(sanitizeName(entry.workerName))
+          || (isAncestor(sha, base) && remerge(config.repoRoot, `${sha}^`, sha, base) === 'same'))
+        && movesLinesOf(config.repoRoot, sha, base, workerSha)
+      ));
+      // The leader can have restored the lines in an edited form, or in the file where the worker has them.
+      if (carried && movesLinesOf(config.repoRoot, sha, leaderSha, workerSha)) return true;
     }
     return false;
   }
@@ -3565,7 +3618,7 @@ export async function startMergeOrchestrator(
         const sharedBases = bases.filter((base) => !isAncestor(base, leaderSha));
         outsideLeader.push({ sha: mergedSha, sharedBases });
       }
-      if (outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) {
+      if ((outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) || movesWithdrawnLines(entry, tips)) {
         return 'withdrawn';
       }
     } catch {
@@ -4303,6 +4356,13 @@ export async function startMergeOrchestrator(
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
 
+        // Recorded before the leader can move. If the merge does not land, the commits stay out of the leader and do not count.
+        const withdrawn = withdrawnCommitsMergedWithoutChange(workerSha, tips.leaderSha, candidate)
+          .filter((sha) => !withdrawnCommits.has(sha));
+        if (withdrawn.length > 0) {
+          pinWithdrawnCommits(config.repoRoot, config.teamName, withdrawn);
+          for (const sha of withdrawn) withdrawnCommits.add(sha);
+        }
         // Make the record durable before the leader can move. If Git refuses it,
         // report a Git failure like any other and retry on the next poll.
         const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, candidate, leaderBranchName);
@@ -4442,17 +4502,21 @@ export async function startMergeOrchestrator(
       }
     }
     entry.rebase = undefined;
-    // Audit dirty files before cadence can include them in an auto-commit.
+    // Audit dirty files before cadence can include them in an auto-commit, and append the
+    // resolution marker + optional audit in one locked append so a concurrent inbox rewrite
+    // cannot land between them.
+    let resolvedMessage = REBASE_RESOLVED_NOTICE;
     try {
       const status = gitOutput(entry.workerWorktreePath, 'status', '--porcelain');
       const dirtyFiles = status.split('\n').map((line) => line.trim().replace(/^\S+\s+/, '')).filter(Boolean);
       if (dirtyFiles.length > 0) {
         const audit = `## Auto-commit audit: the following files were modified during rebase pause and will be folded into the next auto-commit:\n${dirtyFiles.map((f) => `- \`${f}\``).join('\n')}`;
-        await appendToInbox(config.teamName, entry.workerName, audit, config.cwd).catch(() => undefined);
+        resolvedMessage = `${REBASE_RESOLVED_NOTICE}${INBOX_SECTION_DELIMITER}${audit}`;
       }
     } catch {
       // Status failed. Resume cadence if Git confirms there is no active rebase.
     }
+    await appendToInbox(config.teamName, entry.workerName, resolvedMessage, config.cwd).catch(() => undefined);
     if (!canProcess(entry, deadline) || rebaseStateDir(entry.workerWorktreePath)) return;
     await resumeHookViaSentinel(entry.workerWorktreePath);
     if (!canProcess(entry, deadline)) return;

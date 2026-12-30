@@ -1264,7 +1264,6 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
     metrics,
     initialTeamNames: teamName ? [teamName] : [],
     notificationProfile: typeof process.env.OMC_NOTIFY_PROFILE === 'string' ? process.env.OMC_NOTIFY_PROFILE : undefined,
-    openClawEnabled: process.env.OMC_OPENCLAW === '1',
   };
 }
 
@@ -1285,7 +1284,6 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const payload = buildDurableSessionEndPayload(directory, input, metrics);
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
     const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
-    if (!manifest) return { continue: true };
     exportSessionSummary(directory, metrics);
     // The manifest already carries the enqueued chain, so the worker must be
     // launched even when inline cleanup or core sealing fails — the worker's
@@ -1293,6 +1291,8 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     // a spawn the enqueued chain stalls with no executor at all.
     let foregroundOutcome: Record<string, unknown> | undefined;
     try { foregroundOutcome = await runForegroundSessionEndCleanup(directory, input.session_id, false); } catch { /* worker post-grace path recovers */ }
+    // Without a signed job only job-dependent work is skipped; local cleanup and the summary do not need the key.
+    if (!manifest) return { continue: true };
     if (foregroundOutcome !== undefined) {
       try { completeForegroundCleanupAndSealCore(directory, input.session_id, foregroundOutcome); } catch { /* another writer holds the lease; it continues */ }
     }

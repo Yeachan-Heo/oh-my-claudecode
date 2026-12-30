@@ -61,7 +61,6 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   const current = readSessionEndJob(payload.directory, payload.sessionId);
   const routing = current?.actions.notification.payload;
   if (typeof routing?.notificationProfile === 'string') process.env.OMC_NOTIFY_PROFILE = routing.notificationProfile;
-  if (routing?.openClawEnabled === true) process.env.OMC_OPENCLAW = '1';
   // A manifest sealed by an older version may still carry a capture payload; no page is written for it.
   if (name === 'wiki-capture') return;
   if (name === 'team-cleanup') { const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
@@ -239,6 +238,11 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
 export function reconcileSessionEndJobs(directory: string, sessionIds?: readonly string[]): void {
   const tickets = sessionIds ? [...sessionIds].slice(0, 4).map(sessionId => ({ sessionId, nonce: '' })) : claimSessionEndDiscoveryTickets(directory, 4);
   for (const ticket of tickets) {
+    // Only manifests authenticated to this machine are reconciled; a committed/forged job is skipped (#6350).
+    if (!readSessionEndJob(directory, ticket.sessionId)) {
+      if (ticket.nonce) releaseSessionEndDiscoveryTicket(directory, ticket.sessionId, ticket.nonce, false);
+      continue;
+    }
     const spawned = spawnSessionEndWorker({ directory, sessionId: ticket.sessionId });
     if (ticket.nonce && !spawned) releaseSessionEndDiscoveryTicket(directory, ticket.sessionId, ticket.nonce, false);
   }

@@ -13,7 +13,7 @@ vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({
 }));
 
 import { cleanupMissionState, cleanupSessionPython, cleanupTransientState, processSessionEndCleanupWorker } from '../index.js';
-import { sessionEndJobPath } from '../cleanup-manifest.js';
+import { prepareCoreManifest, sessionEndJobPath } from '../cleanup-manifest.js';
 import { cleanupBridgeSessions } from '../../../tools/python-repl/bridge-manager.js';
 
 describe('session end: agent replay logs of other sessions', () => {
@@ -192,17 +192,7 @@ describe('cleanupSessionPython: transcript path of an existing session-end job',
       'utf-8',
     );
     const jobPath = sessionEndJobPath(tmpRoot, sessionId);
-    fs.mkdirSync(path.dirname(jobPath), { recursive: true });
-    fs.writeFileSync(
-      jobPath,
-      JSON.stringify({
-        version: 1,
-        sessionId,
-        revision: 3,
-        producers: { core: { state: 'absent' }, wiki: { state: 'absent' } },
-        actions: { 'python-cleanup': { status: 'pending', payload: { transcriptPath } } },
-      }),
-    );
+    expect(prepareCoreManifest(tmpRoot, sessionId, { transcriptPath })).not.toBeNull();
     const before = fs.readFileSync(jobPath, 'utf-8');
 
     await cleanupSessionPython(tmpRoot, sessionId);
