@@ -644,6 +644,10 @@ OMC는 교차 검증과 디자인 일관성을 위해 외부 AI 제공자를 선
 
 ---
 
+## 문의
+
+문의, 협업, 취재: [contact@layofflabs.com](mailto:contact@layofflabs.com)
+
 ## 라이선스
 
 MIT
