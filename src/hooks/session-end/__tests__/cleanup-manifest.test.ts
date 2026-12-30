@@ -64,21 +64,20 @@ describe('durable SessionEnd cleanup manifest', () => {
   it('seeds actions missing from an older-build manifest (plugin/standalone coexistence)', () => {
     const directory = project();
     const sessionId = 'stale-action-list';
-    const jobPath = join(sessionEndJobsDirectory(directory), `${sessionId}.json`);
 
-    // prepared-core manifest written by an older build that lacks spawn-next
+    // prepared-core manifest written before spawn-next existed
     expect(prepareCoreManifest(directory, sessionId, { source: 'core' })).not.toBeNull();
-    const stale = JSON.parse(readFileSync(jobPath, 'utf8')) as { actions: Record<string, unknown> };
-    delete stale.actions['spawn-next'];
-    writeFileSync(jobPath, JSON.stringify(stale));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      delete job.actions['spawn-next'];
+    })).not.toBeNull();
     expect(prepareCoreManifest(directory, sessionId, { source: 'core', chain: { intentId: 'i-1', includeUserSettings: true } })).not.toBeNull();
     expect(readSessionEndJob(directory, sessionId)?.actions['spawn-next']?.payload).toMatchObject({ chain: { intentId: 'i-1', includeUserSettings: true } });
 
-    // absent-core manifest from an older build: seed + durable payload merge
-    const absent = JSON.parse(readFileSync(jobPath, 'utf8')) as { actions: Record<string, unknown>; producers: { core: { state: string } } };
-    delete absent.actions['spawn-next'];
-    absent.producers.core.state = 'absent';
-    writeFileSync(jobPath, JSON.stringify(absent));
+    // absent-core manifest: seed + durable payload merge
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      delete job.actions['spawn-next'];
+      job.producers.core.state = 'absent';
+    })).not.toBeNull();
     expect(prepareCoreManifest(directory, sessionId, { source: 'core-2', chain: { intentId: 'i-2' } })).not.toBeNull();
     const job = readSessionEndJob(directory, sessionId);
     expect(job?.producers.core.state).toBe('prepared');
@@ -161,10 +160,9 @@ describe('durable SessionEnd cleanup manifest', () => {
     expect(renewed?.owner?.leaseGeneration).toBe(2);
 
     // A live owner is never a legal reap result, even after its lease is expired.
-    const path = join(sessionEndJobsDirectory(directory), `${sessionId}.json`);
-    const expired = JSON.parse(readFileSync(path, 'utf8')) as { owner: { leaseExpiresAt: string } };
-    expired.owner.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
-    writeFileSync(path, JSON.stringify(expired));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner!.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    })).not.toBeNull();
     const reap = reapStaleSessionEndOwner as unknown as (
       directory: string, sessionId: string, nonce: string, generation: number, liveness: string,
     ) => unknown;
@@ -172,9 +170,9 @@ describe('durable SessionEnd cleanup manifest', () => {
     expect(reapStaleSessionEndOwner(directory, sessionId, 'owner', 2, 'dead')?.owner).toBeNull();
 
     const again = claimSessionEndJob(directory, sessionId, 'reused-owner', 'reused-start', Date.now() + 5_000);
-    const expiresAgain = JSON.parse(readFileSync(path, 'utf8')) as { owner: { leaseExpiresAt: string } };
-    expiresAgain.owner.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
-    writeFileSync(path, JSON.stringify(expiresAgain));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner!.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    })).not.toBeNull();
     expect(again?.owner).toBeTruthy();
     expect(reapStaleSessionEndOwner(directory, sessionId, 'reused-owner', 1, 'mismatch')?.owner).toBeNull();
   });
@@ -341,10 +339,9 @@ describe('durable SessionEnd cleanup manifest', () => {
     const sessionId = preparedAndSealed(directory, 'reaped-delivery');
     const owner = claimSessionEndJob(directory, sessionId, 'owner', 'identity', Date.now() + 5_000)!;
     expect(claimSessionEndAction(directory, sessionId, 'owner', 'callback', Date.now() - 1)).not.toBeNull();
-    const manifestPath = join(sessionEndJobsDirectory(directory), `${sessionId}.json`);
-    const expired = JSON.parse(readFileSync(manifestPath, 'utf8')) as { owner: { leaseExpiresAt: string } };
-    expired.owner.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
-    writeFileSync(manifestPath, JSON.stringify(expired));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner!.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    })).not.toBeNull();
 
     expect(reapStaleSessionEndOwner(directory, sessionId, 'owner', owner.owner!.leaseGeneration, 'dead')?.actions.callback).toMatchObject({
       status: 'expired', lastOutcomeCode: 'delivery-uncertain-owner-reaped', runner: { phase: 'terminal' },

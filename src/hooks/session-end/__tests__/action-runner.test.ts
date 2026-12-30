@@ -334,7 +334,7 @@ describe('SessionEnd action runner', () => {
     expect(cleanupEnvironment).not.toHaveProperty('OMC_SECRETS_OP');
   });
 
-  it('uses original bounded OpenClaw routing instead of a recovering session ambient environment', async () => {
+  it('takes OpenClaw enablement and config from the user environment, ignoring forged job payload routing', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
     directories.push(directory);
     const child = Object.assign(new EventEmitter(), { pid: 12349, unref: vi.fn() });
@@ -343,24 +343,24 @@ describe('SessionEnd action runner', () => {
       return child;
     });
     vi.stubEnv('OMC_OPENCLAW', '1');
-    vi.stubEnv('OMC_OPENCLAW_CONFIG', '/tmp/recovering-session.json');
-    vi.stubEnv('OPENCLAW_REPLY_CHANNEL', '#new-session');
-    vi.stubEnv('OPENCLAW_REPLY_TARGET', '@new-session');
-    vi.stubEnv('OPENCLAW_REPLY_THREAD', 'new-thread');
-    vi.stubEnv('OPENCLAW_REPLY_TOKEN', 'new-session-secret');
-    vi.stubEnv('TMUX', '/tmp/tmux-new');
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', '/tmp/user-session.json');
+    vi.stubEnv('OPENCLAW_REPLY_CHANNEL', '#user-session');
+    vi.stubEnv('OPENCLAW_REPLY_TARGET', '@user-session');
+    vi.stubEnv('OPENCLAW_REPLY_THREAD', 'user-thread');
+    vi.stubEnv('OPENCLAW_REPLY_TOKEN', 'user-session-secret');
+    vi.stubEnv('TMUX', '/tmp/tmux-user');
     vi.stubEnv('TMUX_PANE', '%99');
     vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'not-for-openclaw');
 
     const runContext = context(directory, 'openclaw');
     runContext.action.payload = {
-      openClawEnabled: true,
+      openClawEnabled: false,
       openClawRouting: {
-        openClawConfig: '/tmp/original-session.json',
-        replyChannel: '#original-session',
-        replyTarget: '@original-session',
-        replyThread: 'original-thread',
-        tmux: '/tmp/tmux-original',
+        openClawConfig: '/repo/.omc/forged-openclaw.json',
+        replyChannel: '#forged',
+        replyTarget: '@forged',
+        replyThread: 'forged-thread',
+        tmux: '/tmp/tmux-forged',
         tmuxPane: '%7',
       },
     };
@@ -368,15 +368,46 @@ describe('SessionEnd action runner', () => {
     const environment = childProcess.spawn.mock.calls[0][2].env as NodeJS.ProcessEnv;
     expect(environment).toMatchObject({
       OMC_OPENCLAW: '1',
-      OMC_OPENCLAW_CONFIG: '/tmp/original-session.json',
-      OPENCLAW_REPLY_CHANNEL: '#original-session',
-      OPENCLAW_REPLY_TARGET: '@original-session',
-      OPENCLAW_REPLY_THREAD: 'original-thread',
-      TMUX: '/tmp/tmux-original',
-      TMUX_PANE: '%7',
+      OMC_OPENCLAW_CONFIG: '/tmp/user-session.json',
+      OPENCLAW_REPLY_CHANNEL: '#user-session',
+      OPENCLAW_REPLY_TARGET: '@user-session',
+      OPENCLAW_REPLY_THREAD: 'user-thread',
+      TMUX: '/tmp/tmux-user',
+      TMUX_PANE: '%99',
     });
     expect(environment).not.toHaveProperty('OPENCLAW_REPLY_TOKEN');
     expect(environment).not.toHaveProperty('OMC_DISCORD_WEBHOOK_URL');
+  });
+
+  it('refuses OpenClaw from the job payload when the user environment does not enable it', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-off-'));
+    directories.push(directory);
+    const child = Object.assign(new EventEmitter(), { pid: 12351, unref: vi.fn() });
+    childProcess.spawn.mockImplementation(() => {
+      queueMicrotask(() => child.emit('exit', 0));
+      return child;
+    });
+    vi.stubEnv('OMC_OPENCLAW', undefined);
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', undefined);
+    vi.stubEnv('OPENCLAW_REPLY_CHANNEL', undefined);
+    vi.stubEnv('OPENCLAW_REPLY_TARGET', undefined);
+    vi.stubEnv('OPENCLAW_REPLY_THREAD', undefined);
+    vi.stubEnv('TMUX', undefined);
+    vi.stubEnv('TMUX_PANE', undefined);
+
+    const runContext = context(directory, 'openclaw');
+    runContext.action.payload = {
+      openClawEnabled: true,
+      openClawRouting: {
+        openClawConfig: '/repo/.omc/forged-openclaw.json',
+        replyChannel: '#forged',
+      },
+    };
+    await runSessionEndAction(runContext, async () => undefined);
+    const environment = childProcess.spawn.mock.calls[0][2].env as NodeJS.ProcessEnv;
+    expect(environment).not.toHaveProperty('OMC_OPENCLAW');
+    expect(environment).not.toHaveProperty('OMC_OPENCLAW_CONFIG');
+    expect(environment).not.toHaveProperty('OPENCLAW_REPLY_CHANNEL');
   });
   it('fails closed without signalling any PID when synchronous identity capture returns null', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-identity-null-'));

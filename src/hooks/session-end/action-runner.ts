@@ -4,7 +4,7 @@ import * as path from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import type { OpenClawRoutingSnapshot, SessionEndActionName, SessionEndActionState, SessionEndJobV1 } from './cleanup-manifest.js';
+import type { SessionEndActionName, SessionEndActionState, SessionEndJobV1 } from './cleanup-manifest.js';
 import { getProcessStartIdentitySync, terminateOwnedProcessTree } from '../../platform/process-utils.js';
 import { markSessionEndActionRunner, readSessionEndJob } from './cleanup-manifest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -16,20 +16,6 @@ const RUNNER_ARG = '--omc-session-end-action-runner';
 export interface ActionRunContext { directory: string; sessionId: string; job: SessionEndJobV1; actionName: SessionEndActionName; action: SessionEndActionState; ownerNonce: string; runnerNonce: string; deadlineAt: number; }
 export interface ActionRunResult { code: string; completed: boolean; }
 function runDirectory(context: ActionRunContext): string { return path.join(getOmcRoot(context.directory), 'state', 'session-end-jobs', 'runs', context.job.jobId, context.actionName, String(context.action.attempts), context.runnerNonce); }
-function openClawRoutingEnvironment(payload: Record<string, unknown>): NodeJS.ProcessEnv {
-  const routing = payload.openClawRouting;
-  if (!routing || typeof routing !== 'object' || Array.isArray(routing)) return {};
-  const snapshot = routing as OpenClawRoutingSnapshot;
-  const values: Array<[keyof OpenClawRoutingSnapshot, string]> = [
-    ['openClawConfig', 'OMC_OPENCLAW_CONFIG'],
-    ['replyChannel', 'OPENCLAW_REPLY_CHANNEL'],
-    ['replyTarget', 'OPENCLAW_REPLY_TARGET'],
-    ['replyThread', 'OPENCLAW_REPLY_THREAD'],
-    ['tmux', 'TMUX'],
-    ['tmuxPane', 'TMUX_PANE'],
-  ];
-  return Object.fromEntries(values.flatMap(([property, environment]) => typeof snapshot[property] === 'string' ? [[environment, snapshot[property]]] : []));
-}
 
 export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv {
   // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
@@ -37,6 +23,8 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
   // tracker commands, so without them every tracker update fails auth.
   // OMC_STATE_TMP_ROOTS_SENSITIVE moves the state root of every action, so it must reach the runner as it reaches the worker.
   const baseKeys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_STATE_TMP_ROOTS_SENSITIVE', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_HOOK_BRIDGE', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'];
+  // OpenClaw enablement and routing come from the user's own environment at action time, never from the job payload (#6350).
+  const openClawKeys = ['OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OPENCLAW_REPLY_CHANNEL', 'OPENCLAW_REPLY_TARGET', 'OPENCLAW_REPLY_THREAD', 'TMUX', 'TMUX_PANE'];
   const notificationKeys = ['OMC_SECRETS_HELPER', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'OMC_SECRETS_OP', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN'];
   // OMC_TEMP_CLEANUP and OMC_ATTENTION are read by the foreground cleanup only (session-end/index.ts), so no other action gets them.
   const notifies = context.actionName === 'callback' || context.actionName === 'notification';
@@ -46,6 +34,7 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
     ...baseKeys,
     ...(notifies ? [...notificationKeys, ...presenceKeys, ...deliveryEnvironmentKeys(process.env)] : []),
     ...(context.actionName === 'foreground-cleanup' ? ['OMC_TEMP_CLEANUP', 'OMC_ATTENTION'] : []),
+    ...(context.actionName === 'openclaw' ? openClawKeys : []),
   ];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // the spawn-next runner launches claude chain links as its children, and
@@ -63,8 +52,7 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
   // only gets the switches: it decides which platforms notify() already covers from the same configuration, so it must see the same switches.
   const adapters = context.actionName === 'notification' ? chatAdapterEnvironment() : context.actionName === 'callback' ? chatAdapterSwitches() : {};
   if (context.actionName !== 'openclaw') return { ...exact, ...adapters };
-  const enabled = context.action.payload.openClawEnabled === true ? { OMC_OPENCLAW: '1' } : {};
-  return { ...exact, ...enabled, ...openClawRoutingEnvironment(context.action.payload) };
+  return exact;
 }
 
 const POST_KILL_SETTLE_MS = 250;
