@@ -456,6 +456,9 @@ const PRESERVED_INBOX_NOTICE_PREFIXES = [
   '### Runtime restart recovery — your branch is mid-rebase',
 ] as const;
 
+/** Appended once a rebase is over. Notices before it are not carried over when the inbox is rewritten. */
+export const REBASE_RESOLVED_NOTICE = '### Rebase resolved\n\nThe rebase notices above no longer apply.';
+
 function isPreservedInboxNotice(section: string): boolean {
   const trimmed = section.trimStart();
   return PRESERVED_INBOX_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
@@ -475,18 +478,23 @@ export async function readExistingInbox(inboxPath: string): Promise<string> {
 
 /**
  * Carry over merge-orchestrator notices appended via `appendToInbox` when a
- * caller replaces a worker's `inbox.md`. Ordinary assignment sections are
- * replaced, and notices already present in `nextContent` are not duplicated.
+ * caller replaces a worker's `inbox.md`. Ordinary assignment sections and
+ * notices of a finished rebase are dropped, and notices already present in
+ * `nextContent` are not duplicated.
  */
 export function mergeWorkerInboxPreservingNotices(
   existing: string,
   nextContent: string,
 ): string {
   if (!existing) return nextContent;
-  const preserved = existing
+  // `appendToInbox` puts a delimiter before every notice, so the first section is never one.
+  const appended = existing
     .split(INBOX_SECTION_DELIMITER)
-    .map((section) => section.trimStart())
-    .filter((section) => section.length > 0 && isPreservedInboxNotice(section));
+    .slice(1)
+    .map((section) => section.trim());
+  const preserved = appended
+    .slice(appended.lastIndexOf(REBASE_RESOLVED_NOTICE) + 1)
+    .filter(isPreservedInboxNotice);
   if (preserved.length === 0) return nextContent;
 
   const additions: string[] = [];

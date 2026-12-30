@@ -69,7 +69,7 @@ import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
-import { appendToInbox } from './worker-bootstrap.js';
+import { appendToInbox, REBASE_RESOLVED_NOTICE } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
   formatMergeConflictForLeader,
@@ -1551,6 +1551,8 @@ export async function startMergeOrchestrator(
       }
     }
     entry.rebase = undefined;
+    // Appended rather than cut out of the inbox: a rewrite here could lose an assignment the leader writes at the same time.
+    await appendToInbox(config.teamName, entry.workerName, REBASE_RESOLVED_NOTICE, config.cwd).catch(() => undefined);
     // Audit dirty files before cadence can include them in an auto-commit.
     try {
       const status = gitOutput(entry.workerWorktreePath, 'status', '--porcelain');

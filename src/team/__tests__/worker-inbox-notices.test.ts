@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
@@ -7,7 +7,7 @@ import { formatRebaseConflictForWorker } from '../conflict-mailbox.js';
 import { writeWorkerInbox } from '../monitor.js';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { teamWriteWorkerInbox } from '../team-ops.js';
-import { appendToInbox, composeInitialInbox } from '../worker-bootstrap.js';
+import { appendToInbox, composeInitialInbox, REBASE_RESOLVED_NOTICE } from '../worker-bootstrap.js';
 
 describe('worker inbox preserves merge-orchestrator notices across overwrites', () => {
   let cwd: string;
@@ -115,6 +115,33 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     await teamWriteWorkerInbox(teamName, workerName, '# Replacement task', cwd);
 
     expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Replacement task');
+  });
+
+  it('drops the notices of a finished rebase and keeps the ones that came after it', async () => {
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+    await appendToInbox(teamName, workerName, conflictNotice, cwd);
+    await appendToInbox(teamName, workerName, restartNotice, cwd);
+    await appendToInbox(teamName, workerName, REBASE_RESOLVED_NOTICE, cwd);
+    await appendToInbox(teamName, workerName, auditNotice, cwd);
+
+    await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
+
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}`);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not replace an inbox it cannot read', async () => {
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+    await appendToInbox(teamName, workerName, conflictNotice, cwd);
+    const before = readFileSync(inboxPath(), 'utf-8');
+    chmodSync(inboxPath(), 0o200);
+    try {
+      await expect(writeWorkerInbox(teamName, workerName, '# New', cwd)).rejects.toMatchObject({ code: 'EACCES' });
+      await expect(teamWriteWorkerInbox(teamName, workerName, '# New', cwd)).rejects.toMatchObject({ code: 'EACCES' });
+      await expect(composeInitialInbox(teamName, workerName, '# New', cwd)).rejects.toMatchObject({ code: 'EACCES' });
+    } finally {
+      chmodSync(inboxPath(), 0o600);
+    }
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(before);
   });
 
   it('does not duplicate a notice already contained in the replacement content', async () => {
