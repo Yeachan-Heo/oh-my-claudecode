@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 import { startMergeOrchestrator, recoverFromRestart } from '../merge-orchestrator.js';
 import { atomicWriteJson } from '../fs-utils.js';
 import { createWorkerWorktree } from '../git-worktree.js';
@@ -1874,6 +1874,108 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(next)).toBe(0);
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(withdrawnNoticeCount()).toBe(1);
+  });
+
+  it('releases a withdrawn sender after both sides are restored as patch-equivalent commits', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const leaderSha = commit(repoRoot, 'leader.txt', 'leader work\n');
+    // The dirty receiver keeps the sender's publication pending in pendingFanOut.
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits\n');
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(senderSha)).toBe(0);
+    const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      pendingFanOut?: { workers: Record<string, { receiverBases?: Record<string, string> }> };
+    };
+    expect(persisted.pendingFanOut?.workers[sender.name]?.receiverBases).toHaveProperty(receiver.name);
+
+    // The leader is reset while the dirty receiver keeps that publication pending.
+    git(repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect(withdrawnNoticeCount()).toBe(1);
+
+    // Advance the reset leader so the restored commits cannot reuse their old ids.
+    commit(repoRoot, 'after-reset.txt', 'work after reset\n');
+    // Restore both sides as copied commits with new ids.
+    git(repoRoot, 'cherry-pick', leaderSha);
+    git(repoRoot, 'cherry-pick', senderSha);
+    expect(ancestryStatus(leaderSha)).toBe(1);
+    expect(ancestryStatus(senderSha)).toBe(1);
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(true);
+    expect(refHasFile(leaderBranch, 'sender.txt')).toBe(true);
+
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(next)).toBe(0);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  async function withdrawnSenderWithDirtyReceiver(secondCommit: boolean) {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const leaderSha = commit(repoRoot, 'leader.txt', 'leader work\n');
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits\n');
+    const firstSender = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const senderSha = secondCommit
+      ? await fixture.commitFile(sender.name, 'sender-2.txt', 'second sender work\n')
+      : firstSender;
+    await handle.pollOnce();
+    expect(ancestryStatus(senderSha)).toBe(0);
+    git(repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    await handle.pollOnce();
+    return { handle, sender, base, leaderSha, firstSender, senderSha };
+  }
+
+  it.each([
+    ['nothing is restored', false],
+    ['only one of two sender commits is restored', true],
+  ])('keeps a withdrawn sender out when %s', async (_label, partial) => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, sender, leaderSha, firstSender, senderSha } = await withdrawnSenderWithDirtyReceiver(partial);
+    git(repoRoot, 'cherry-pick', leaderSha);
+    if (partial) git(repoRoot, 'cherry-pick', firstSender);
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(true);
+    expect(refHasFile(leaderBranch, 'sender-2.txt')).toBe(false);
+    const restoredHead = fixture.getBranchSha(leaderBranch);
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(restoredHead);
+    expect(ancestryStatus(next)).toBe(1);
+    expect(ancestryStatus(senderSha)).toBe(1);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the withdrawn fence when the patch-id read fails', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, sender, leaderSha, senderSha } = await withdrawnSenderWithDirtyReceiver(false);
+    git(repoRoot, 'cherry-pick', leaderSha);
+    git(repoRoot, 'cherry-pick', senderSha);
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+
+    await withFailingGit(repoRoot, 'patch-id', async () => {
+      await handle.pollOnce();
+    });
+    expect(ancestryStatus(next)).toBe(1);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(false);
+
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
   it('warns about plain rebase and resumes after dropping the undone commits with rebase --onto', async () => {

@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
-import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { delimiter, dirname, join } from 'node:path';
+import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 
 function hasSshKeygen(): boolean {
   const probe = spawnSync('ssh-keygen', ['-Y'], { encoding: 'utf-8' });
@@ -246,6 +246,118 @@ describe('auto-merge leader path settings', () => {
 
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('materializes a tracked core.attributesFile through a symlink target before converting', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), 'data.txt filter=omcsmudge\n');
+    symlinkSync('zzz-attrs', join(repoRoot, 'attr-link'));
+    git(repoRoot, 'add', '--', 'data.txt', 'zzz-attrs', 'attr-link');
+    git(repoRoot, 'commit', '-m', 'add data and tracked attributes symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'attr-link'));
+    installGitHook('pre-merge-commit', '[ "$(cat data.txt)" = "S:base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('materializes a tracked core.attributesFile through a symlink chain and symlinked parent directory', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), 'data.txt filter=omcsmudge\n');
+    mkdirSync(join(repoRoot, 'attrs-dir'));
+    symlinkSync('../zzz-attrs', join(repoRoot, 'attrs-dir', 'real.attrs'));
+    symlinkSync('attrs-dir', join(repoRoot, 'aaa-link'));
+    git(repoRoot, 'add', '--', 'data.txt', 'zzz-attrs', 'attrs-dir/real.attrs', 'aaa-link');
+    git(repoRoot, 'commit', '-m', 'add tracked attributes symlink chain');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'aaa-link', 'real.attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat data.txt)" = "S:base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32').each(['relative', 'absolute'])('never writes through a tracked attributes symlink that leaves the merger worktree (%s target)', async (kind) => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const outside = join(repoRoot, '.omc', 'team', config.teamName, 'outside-attrs');
+    mkdirSync(dirname(outside), { recursive: true });
+    writeFileSync(outside, 'sentinel\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    symlinkSync(kind === 'relative' ? '../outside-attrs' : outside, join(repoRoot, 'escape-attrs'));
+    git(repoRoot, 'add', '--', 'data.txt', 'escape-attrs');
+    git(repoRoot, 'commit', '-m', 'add escaping tracked attributes symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'escape-attrs'));
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(outside, 'utf-8')).toBe('sentinel\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('skips a tracked attributes symlink loop without writing or hanging', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    symlinkSync('loop-b', join(repoRoot, 'loop-a'));
+    symlinkSync('loop-a', join(repoRoot, 'loop-b'));
+    git(repoRoot, 'add', '--', 'data.txt', 'loop-a', 'loop-b');
+    git(repoRoot, 'commit', '-m', 'add looping tracked attributes symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'loop-a'));
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('throws when reading the attributes tree fails', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), 'data.txt filter=omcsmudge\n');
+    symlinkSync('zzz-attrs', join(repoRoot, 'attr-link'));
+    git(repoRoot, 'add', '--', 'data.txt', 'zzz-attrs', 'attr-link');
+    git(repoRoot, 'commit', '-m', 'add data and tracked attributes symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'attr-link'));
+
+    await withFailingGit(repoRoot, '--literal-pathspecs ls-tree', async () => {
+      await expect(start()).rejects.toThrow();
+    });
   });
 
   it('reads a tracked relative core.attributesFile from the candidate tree', async () => {

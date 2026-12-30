@@ -58,7 +58,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -1546,10 +1546,11 @@ function computePatchSet(cwd: string, include: string, exclude: string): PatchSe
 /**
  * Git resolves core.attributesFile lazily while converting a checkout. A tracked
  * attributes file rewritten to a worktree-relative path must exist before the
- * conversion pass starts, or Git caches the missing attributes and skips filters
- * for paths the later forced checkout leaves unchanged. Materialize it from the
- * target tree; the conversion checkout records the tracked file normally, so a
- * later merge still uses the candidate tree's copy.
+ * conversion pass starts, and any tracked symlinks on that path must already be
+ * in place; otherwise Git caches the missing attributes and skips filters for
+ * paths the later forced checkout leaves unchanged. Materialize the symlink
+ * chain and target from the target tree; the conversion checkout records the
+ * tracked files normally, so a later merge still uses the candidate tree's copy.
  */
 function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
   for (const setting of settings) {
@@ -1563,35 +1564,142 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
     if (resolved.tracked.length === 0) continue;
     const repoPath = unresolvedCheckoutPath(worktreePath, resolved.absolute);
     if (!repoPath) continue;
-    let existing: ReturnType<typeof lstatSync> | undefined;
-    try {
-      existing = lstatSync(resolved.absolute);
-    } catch {
-      // The file is absent in the new --no-checkout worktree.
-    }
-    if (existing && !existing.isFile()) continue;
-    // An unreadable tree must stop here: a checkout without the attributes would silently skip the filters.
-    const listing = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', tree, '--', repoPath], {
-      cwd: worktreePath,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    });
-    const record = listing.split('\0').find(Boolean);
-    if (!record) continue;
-    const tab = record.indexOf('\t');
-    if (tab < 0) continue;
-    const [mode, type, oid] = record.slice(0, tab).split(/\s+/);
-    if (type !== 'blob' || (mode !== '100644' && mode !== '100755') || !oid) continue;
-    const content = execFileSync('git', ['cat-file', 'blob', oid], {
+    const blob = resolveTrackedAttributesBlob(worktreePath, tree, repoPath);
+    if (!blob) continue;
+    for (const link of blob.links) writeTrackedAttributesSymlink(worktreePath, link.path, link.target);
+    const content = execFileSync('git', ['cat-file', 'blob', blob.oid], {
       cwd: worktreePath,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       maxBuffer: GIT_OUTPUT_MAX_BUFFER,
     });
-    mkdirSync(dirname(resolved.absolute), { recursive: true });
-    writeFileSync(resolved.absolute, content, mode === '100755' ? { mode: 0o755 } : undefined);
+    writeTrackedAttributesBlob(worktreePath, blob.path, content, blob.mode === '100755');
   }
+}
+
+function readTreeEntry(
+  worktreePath: string,
+  tree: string,
+  path: string,
+): { mode: string; type: string; oid: string } | undefined {
+  const listing = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', tree, '--', path], {
+    cwd: worktreePath,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+    maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+  });
+  const record = listing.split('\0').find(Boolean);
+  if (!record) return undefined;
+  const tab = record.indexOf('\t');
+  if (tab < 0) throw new Error('invalid_ls_tree_output');
+  const parts = record.slice(0, tab).split(/\s+/);
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) throw new Error('invalid_ls_tree_output');
+  return { mode: parts[0], type: parts[1], oid: parts[2] };
+}
+
+/**
+ * Resolve `tree:repoPath` through the tree's own symlinks to the regular blob
+ * that a checkout exposes there. Returns undefined when the path is absent,
+ * leaves the tree, or loops; Git read failures throw so the caller cannot skip
+ * the attributes file silently.
+ */
+function resolveTrackedAttributesBlob(
+  worktreePath: string,
+  tree: string,
+  repoPath: string,
+): { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }> } | undefined {
+  const pending = repoPath.split('/');
+  const followed: string[] = [];
+  const links: Array<{ path: string; target: string }> = [];
+  const visitedLinks = new Set<string>();
+  let linkCount = 0;
+  while (pending.length > 0) {
+    const part = pending.shift()!;
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (followed.length === 0) return undefined;
+      followed.pop();
+      continue;
+    }
+    const candidate = [...followed, part].join('/');
+    const entry = readTreeEntry(worktreePath, tree, candidate);
+    if (!entry) return undefined;
+    if (entry.mode === '120000' && entry.type === 'blob') {
+      if (++linkCount > 40 || visitedLinks.has(candidate)) return undefined;
+      visitedLinks.add(candidate);
+      const target = execFileSync('git', ['cat-file', 'blob', entry.oid], {
+        cwd: worktreePath,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+      });
+      if (!target || target.includes('\0')
+        || target.startsWith('/') || target.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(target)) return undefined;
+      links.push({ path: candidate, target });
+      pending.unshift(...target.split('/').filter((segment) => segment && segment !== '.'));
+      continue;
+    }
+    if (entry.type === 'tree') {
+      followed.push(part);
+      continue;
+    }
+    if ((entry.mode === '100644' || entry.mode === '100755') && entry.type === 'blob') {
+      if (pending.length > 0) return undefined;
+      return { path: [...followed, part].join('/'), mode: entry.mode, oid: entry.oid, links };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Write a materialized attributes symlink only inside the worktree. */
+function writeTrackedAttributesSymlink(worktreePath: string, repoPath: string, target: string): void {
+  const root = safeRealpath(worktreePath);
+  const destination = join(worktreePath, ...repoPath.split('/'));
+  let resolvedDestination: string;
+  try {
+    resolvedDestination = safeRealpath(destination, { strict: true });
+  } catch {
+    return;
+  }
+  if (!isInsidePath(root, resolvedDestination)) return;
+  try {
+    lstatSync(destination);
+    return;
+  } catch {
+    // The link is absent in the new --no-checkout worktree.
+  }
+  mkdirSync(dirname(destination), { recursive: true });
+  try {
+    symlinkSync(target, destination);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'ENOSYS') throw err;
+  }
+}
+
+/** Write a materialized attributes file only inside the worktree, never through an escaping symlink. */
+function writeTrackedAttributesBlob(worktreePath: string, repoPath: string, content: Buffer, executable: boolean): void {
+  const root = safeRealpath(worktreePath);
+  const destination = join(worktreePath, ...repoPath.split('/'));
+  let resolvedDestination: string;
+  try {
+    resolvedDestination = safeRealpath(destination, { strict: true });
+  } catch {
+    return;
+  }
+  if (!isInsidePath(root, resolvedDestination)) return;
+  let existing: ReturnType<typeof lstatSync> | undefined;
+  try {
+    existing = lstatSync(destination);
+  } catch {
+    // The file is absent in the new --no-checkout worktree.
+  }
+  if (existing && !existing.isFile()) return;
+  mkdirSync(dirname(destination), { recursive: true });
+  writeFileSync(destination, content, executable ? { mode: 0o755 } : undefined);
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {
@@ -2629,11 +2737,14 @@ export async function startMergeOrchestrator(
 
   /**
    * Whether the worker has commits of `part` that the leader does not. A rewritten worker may hold only its first commits.
+   * A copied or rebased commit restored on the leader counts as present, as in carriesWithdrawnWork().
    * When Git can no longer tell, any commit the leader lacks may be one of them.
    */
   function holdsLostPart(part: string, workerSha: string, leaderSha: string): boolean {
     if (isLostEvidence(part)) return !isAncestor(workerSha, leaderSha);
-    return sharedTips(part, workerSha).some((sha) => !isAncestor(sha, leaderSha));
+    const sharedBases = sharedTips(part, workerSha).filter((sha) => !isAncestor(sha, leaderSha));
+    if (sharedBases.length === 0) return false;
+    return carriesWithdrawnWork([{ sha: part, sharedBases }], workerSha, leaderSha);
   }
 
   /** `base` is a leader commit without these parts. A worker that drops them can start again from it or from a later one. */
@@ -2838,32 +2949,43 @@ export async function startMergeOrchestrator(
       return (err as { status?: number }).status === 1 ? 'blocked' : 'unreadable';
     }
     if (!commonBase) return 'blocked';
-    try {
-      // A worker holding the whole leader tip needs no recorded base, so a later leader rewind can recover.
-      if (commonBase !== tips.leaderSha
-        && (!withdrawn.base || !isAncestor(withdrawn.base, commonBase))) return 'blocked';
-    } catch {
-      return 'unreadable';
-    }
     let withdrawnGone = true;
+    let restoredCopy = false;
+    let shared: string[] = [];
     try {
-      const shared = gitOutput(config.repoRoot, 'merge-base', '--all', '--', withdrawn.tip, tips.workerSha);
-      for (const base of shared ? shared.split('\n').filter(Boolean) : []) {
-        try {
-          if (!isAncestor(base, tips.leaderSha)) {
-            withdrawnGone = false;
-            break;
-          }
-        } catch {
-          return 'unreadable';
-        }
-      }
+      const out = gitOutput(config.repoRoot, 'merge-base', '--all', '--', withdrawn.tip, tips.workerSha);
+      shared = out ? out.split('\n').filter(Boolean) : [];
     } catch (err) {
       if ((err as { status?: number }).status !== 1 && !isMissingObject(withdrawn.tip)) return 'unreadable';
       // The leader has the whole worker branch, or the worker may still hold first commits of the withdrawn tip.
       if (isLostEvidence(withdrawn.tip)) withdrawnGone = commonBase === tips.workerSha;
     }
+    let sharedOutsideLeader: string[];
+    try {
+      sharedOutsideLeader = shared.filter((base) => !isAncestor(base, tips.leaderSha));
+    } catch {
+      return 'unreadable';
+    }
+    if (sharedOutsideLeader.length > 0) {
+      try {
+        if (carriesWithdrawnWork([{ sha: withdrawn.tip, sharedBases: sharedOutsideLeader }], tips.workerSha, tips.leaderSha)) {
+          return 'blocked';
+        }
+      } catch {
+        return 'unreadable';
+      }
+      restoredCopy = true;
+    }
     if (!withdrawnGone) return 'blocked';
+    if (!restoredCopy) {
+      try {
+        // A worker holding the whole leader tip needs no recorded base, so a later leader rewind can recover.
+        if (commonBase !== tips.leaderSha
+          && (!withdrawn.base || !isAncestor(withdrawn.base, commonBase))) return 'blocked';
+      } catch {
+        return 'unreadable';
+      }
+    }
     withdrawnTips.delete(entry.workerName);
     persistState();
     return { recovered: commonBase };
