@@ -1650,17 +1650,16 @@ function temporaryPacks(gitDir: string): Set<string> {
  * then nothing is removed either. A timed-out gc may have removed its own lock on the signal, so when it timed out only the packs that
  * were not there before it started are removed; a dead gc that left its lock owns every temporary pack in the repository.
  */
-function removeGcLeftovers(gitDir: string, window: { before: ReadonlySet<string>; timedOut: boolean }): void {
+function removeGcLeftovers(gitDir: string, gc: { before: ReadonlySet<string>; timedOut: boolean }): void {
+  // List the packs before looking at the lock: a gc that starts later is not in the list, and one that started earlier holds the lock.
+  const packs = temporaryPacks(gitDir);
   const lock = join(gitDir, "gc.pid");
   if (existsSync(lock) && gcLockHeld(lock)) return;
-  if (!existsSync(lock) && !window.timedOut) return;
+  if (!existsSync(lock) && !gc.timedOut) return;
   rmSync(lock, { force: true });
-  const pack = join(gitDir, "objects", "pack");
-  if (!existsSync(pack)) return;
-  for (const name of readdirSync(pack)) {
-    if (!name.startsWith("tmp_pack_")) continue;
-    if (window.timedOut && window.before.has(name)) continue;
-    rmSync(join(pack, name), { force: true });
+  for (const name of packs) {
+    if (gc.timedOut && gc.before.has(name)) continue;
+    rmSync(join(gitDir, "objects", "pack", name), { force: true });
   }
 }
 
