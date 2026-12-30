@@ -13,9 +13,15 @@ import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import { getOmcRoot } from '../worktree-paths.js';
 import type { ParsedFile } from './parse.js';
 
+/**
+ * Bump when the schema or what the parser stores changes: an index of another version is emptied and built again.
+ */
+const INDEX_VERSION = 1;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS files (
-  path TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
   sha256 TEXT NOT NULL,
   mtime_ms REAL NOT NULL,
   size INTEGER NOT NULL
@@ -49,12 +55,12 @@ CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
 END;
 CREATE TABLE IF NOT EXISTS refs (
   id INTEGER PRIMARY KEY,
-  path TEXT NOT NULL,
+  file_id INTEGER NOT NULL,
   line INTEGER NOT NULL,
   name TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS refs_by_name ON refs(name);
-CREATE INDEX IF NOT EXISTS refs_by_path ON refs(path);
+CREATE INDEX IF NOT EXISTS refs_by_file ON refs(file_id);
 CREATE TABLE IF NOT EXISTS doc_refs (
   id INTEGER PRIMARY KEY,
   path TEXT NOT NULL,
@@ -99,7 +105,25 @@ export function openCodeIndex(root: string): Database {
   const db = new DatabaseConstructor(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('busy_timeout = 5000');
-  db.exec(SCHEMA);
+  const version = () => db.pragma('user_version', { simple: true });
+  if (version() !== INDEX_VERSION) {
+    const reset = db.transaction(() => {
+      if (version() === INDEX_VERSION) return false;
+      db.exec(
+        'DROP TABLE IF EXISTS chunks_fts; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS refs; DROP TABLE IF EXISTS doc_refs; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS skipped_files;',
+      );
+      db.exec(SCHEMA);
+      db.exec(`PRAGMA user_version = ${INDEX_VERSION}`);
+      return true;
+    });
+    if (reset.immediate()) {
+      try {
+        db.exec('VACUUM');
+      } catch {
+        // The free pages are reused.
+      }
+    }
+  }
   return db;
 }
 
@@ -126,7 +150,7 @@ function statesOf(db: Database, table: 'files' | 'skipped_files'): Map<string, F
 }
 
 const DELETE_CHUNKS = 'DELETE FROM chunks WHERE path = ?';
-const DELETE_REFS = 'DELETE FROM refs WHERE path = ?';
+const DELETE_REFS = 'DELETE FROM refs WHERE file_id = (SELECT id FROM files WHERE path = ?)';
 const DELETE_DOC_REFS = 'DELETE FROM doc_refs WHERE path = ?';
 const DELETE_FILE = 'DELETE FROM files WHERE path = ?';
 const DELETE_SKIPPED = 'DELETE FROM skipped_files WHERE path = ?';
@@ -145,7 +169,8 @@ export function applyParsed(db: Database, files: ParsedFile[]): void {
   const insertChunk = db.prepare(
     'INSERT INTO chunks (path, kind, start_line, end_line, name, signature, parent, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
   );
-  const insertRef = db.prepare('INSERT INTO refs (path, line, name) VALUES (?, ?, ?)');
+  const fileId = db.prepare('SELECT id FROM files WHERE path = ?');
+  const insertRef = db.prepare('INSERT INTO refs (file_id, line, name) VALUES (?, ?, ?)');
   const insertDocRef = db.prepare('INSERT INTO doc_refs (path, line, name) VALUES (?, ?, ?)');
   const deleteChunks = db.prepare(DELETE_CHUNKS);
   const deleteRefs = db.prepare(DELETE_REFS);
@@ -163,6 +188,7 @@ export function applyParsed(db: Database, files: ParsedFile[]): void {
       deleteDocRefs.run(file.path);
       deleteSkipped.run(file.path);
       upsertFile.run(file.path, file.sha256, file.mtimeMs, file.size);
+      const { id } = fileId.get(file.path) as { id: number };
       for (const def of file.defs) {
         insertChunk.run(
           file.path,
@@ -178,7 +204,7 @@ export function applyParsed(db: Database, files: ParsedFile[]): void {
       for (const window of file.windows) {
         insertChunk.run(file.path, 'text', window.startLine, window.endLine, null, null, null, window.text);
       }
-      for (const ref of file.refs) insertRef.run(file.path, ref.line, ref.name);
+      for (const ref of file.refs) insertRef.run(id, ref.line, ref.name);
       for (const ref of file.docRefs) insertDocRef.run(file.path, ref.line, ref.name);
     }
   });
@@ -302,12 +328,18 @@ export interface RefRow {
 }
 
 export function refsNamed(db: Database, name: string): RefRow[] {
-  return db.prepare('SELECT path, line, name FROM refs WHERE name = ? ORDER BY path, line').all(name) as RefRow[];
+  return db
+    .prepare(
+      'SELECT f.path AS path, r.line AS line, r.name AS name FROM refs r JOIN files f ON f.id = r.file_id WHERE r.name = ? ORDER BY f.path, r.line',
+    )
+    .all(name) as RefRow[];
 }
 
 export function refsInRange(db: Database, path: string, fromLine: number, toLine: number): RefRow[] {
   return db
-    .prepare('SELECT path, line, name FROM refs WHERE path = ? AND line >= ? AND line <= ? ORDER BY line')
+    .prepare(
+      'SELECT f.path AS path, r.line AS line, r.name AS name FROM files f JOIN refs r ON r.file_id = f.id WHERE f.path = ? AND r.line >= ? AND r.line <= ? ORDER BY r.line, r.id',
+    )
     .all(path, fromLine, toLine) as RefRow[];
 }
 

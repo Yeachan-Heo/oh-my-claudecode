@@ -591,8 +591,10 @@ function freeUnit(model: PanelModel, m: Member, order: number): Unit {
   if (memberState(model, m) !== 'on' && !manualWithOptions(m)) {
     // Without its own switch a member's options decide it; they are processed below.
     if (!view.canToggle && optionsOf(m).length === 0) unit.byHand.push({ id: m.feature, title: view.title, howTo: view.howTo ?? '' });
-    else if (view.held !== undefined) unit.byHand.push({ id: m.feature, title: view.title, howTo: view.held });
-    else if (view.canToggle) return withOptions(model, unit, m, order, memberDraft(model, m, 'on', order, offByYouNoteOf(view)));
+    else if (view.held !== undefined) {
+      unit.byHand.push({ id: m.feature, title: view.title, howTo: view.held });
+      return unit;
+    } else if (view.canToggle) return withOptions(model, unit, m, order, memberDraft(model, m, 'on', order, offByYouNoteOf(view)));
   }
   return withOptions(model, unit, m, order);
 }
@@ -875,7 +877,8 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
   const pending: Member[] = [];
 
   for (const m of members) {
-    left.push(...optionLeft(model, m));
+    // One option can belong to several members of a bundle; it is listed once.
+    for (const item of optionLeft(model, m)) if (!left.some((other) => other.id === item.id)) left.push(item);
     const view = viewOf(model, m.feature);
     const state = memberState(model, m);
     if (state === 'off' && !readerCannotTell(model, m)) continue;

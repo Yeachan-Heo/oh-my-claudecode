@@ -126,6 +126,23 @@ describe('part 5: state in a Claude Code session (CLAUDECODE=1)', () => {
     expect(view.held).toBe('.claude/settings.json sets it; change it there.');
   });
 
+  it('a shell value that the project file holds too is not an earlier value, so it is not marked old', () => {
+    writeUserEnv({});
+    writeProjectEnv({ OMC_TELEGRAM: '1' });
+    const view = featureOf(loadBundlePanelWith(depsWith({ CLAUDECODE: '1', OMC_TELEGRAM: '1' })), 'telegram');
+    expect(view.oldInSession).toBeUndefined();
+    expect(view.note ?? '').not.toContain('still holds an earlier value');
+    expect(view.held).toBe('.claude/settings.json sets it; change it there.');
+  });
+
+  it('a shell value that the project file holds with another value is an earlier value, so it is marked old', () => {
+    writeUserEnv({});
+    writeProjectEnv({ OMC_TELEGRAM: '0' });
+    const view = featureOf(loadBundlePanelWith(depsWith({ CLAUDECODE: '1', OMC_TELEGRAM: '1' })), 'telegram');
+    expect(view.oldInSession).toBe(true);
+    expect(view.note).toContain(SESSION_NOTE);
+  });
+
   it('a project file does not hold a switch that only the omc commands read, nor an option of such a feature', async () => {
     writeUserEnv({});
     writeProjectEnv({ OMC_CODEX_DISCOVERY: '0', OMC_GRAPH_REPAIR_TORN_WAL: '1', OMC_TELEGRAM: '0' });
@@ -216,6 +233,13 @@ describe('part 5: kind of a gap (missing, unchecked, switch)', () => {
     const gap = gapOf(view, 'Turn on provider-workers first; the panel cannot see whether it is on.');
     expect(gap.kind).toBe('unchecked');
     expect(view.state).toBe('off');
+  });
+
+  it('a provider feature that needs account-pool: unchecked without the variable, and no gap with it on', () => {
+    for (const id of ['provider-agent-roles', 'provider-outage-fallback']) {
+      expect(featureOf(loadPanelWith(noPrograms()), id).gaps.map((gap) => gap.kind)).toEqual(['unchecked']);
+      expect(featureOf(loadPanelWith(depsWith({ OMC_ACCOUNT_POOL: '1' })), id).gaps).toEqual([]);
+    }
   });
 
   it('a feature with two such needs gives one unchecked gap for each', () => {

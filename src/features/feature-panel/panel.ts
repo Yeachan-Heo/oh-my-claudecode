@@ -959,6 +959,7 @@ const SESSION_PROBE = 'OMC_PANEL_PROBE';
  * In a Claude Code session, drops the shell values of switches that differ from settings.json, also when settings.json lacks them. The
  * session keeps the environment it started with, so a shell value there is an earlier value, not the one the file holds. Outside a
  * Claude Code session, or when settings.json cannot be read, nothing changes. `old` maps the variables that were dropped to their shell values.
+ * A shell value that a project file holds too is not an earlier value: it is dropped, but not put in `old`.
  */
 export function withoutOldSessionValues(deps: PanelDeps): { deps: PanelDeps; old: ReadonlyMap<string, string> } {
   const unchanged = { deps, old: new Map<string, string>() };
@@ -969,12 +970,13 @@ export function withoutOldSessionValues(deps: PanelDeps): { deps: PanelDeps; old
     return unchanged;
   }
   const env: NodeJS.ProcessEnv = { ...deps.env };
+  const session = layersOf(deps).session;
   const old = new Map<string, string>();
   for (const name of sessionNamesOf(deps.registry)) {
     const value = deps.env[name];
     if (value === undefined || readUserSettingsEnv(name) === value) continue;
-    old.set(name, value);
     delete env[name];
+    if (session.all(name).find((found) => found.source === 'project')?.value !== value) old.set(name, value);
   }
   return { deps: { ...deps, env }, old };
 }

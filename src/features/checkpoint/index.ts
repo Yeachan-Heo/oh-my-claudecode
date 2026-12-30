@@ -32,9 +32,9 @@ import { preserveMaxBytesFromEnv } from "../../../scripts/lib/preserve-worktree.
 const GIT_TIMEOUT_MS = 60_000;
 /**
  * Config of every git call: no fsmonitor daemon and no repository hook. Their programs would run before the user approves anything,
- * and a checkpoint needs neither.
+ * and a checkpoint needs neither. core.ignorestat would mark index entries assume-unchanged, and a snapshot would miss later edits.
  */
-const SAFE_GIT_CONFIG = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] as const;
+const SAFE_GIT_CONFIG = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.ignorestat=false"] as const;
 /** Timeout of the synchronous checkpoint call now running. */
 let activeCheckpointTimeoutMs = GIT_TIMEOUT_MS;
 
@@ -592,8 +592,8 @@ function removeStaleIndexCopies(persisted: string): void {
 /**
  * Runs one snapshot on a private copy of the persisted snapshot index. The copy replaces the persisted index only when the snapshot
  * succeeds. A snapshot that fails or is killed removes its copy and the copy's lock, so no lock outlives it and two sessions never
- * write one index file. A persisted index with unmerged entries (a merge or rebase in progress) is not reused: the snapshot starts
- * from the real index.
+ * write one index file. A persisted index with unmerged entries (a merge or rebase in progress) or with assume-unchanged entries is
+ * not reused: the snapshot starts from the real index.
  */
 function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
   const persisted = snapshotIndexFile(repo);
@@ -608,7 +608,7 @@ function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T
       const { atimeMs, mtimeMs } = statSync(persisted);
       copyFileSync(persisted, copy);
       utimesSync(copy, Math.floor(atimeMs / 1000), Math.floor(mtimeMs / 1000));
-      if (!stageZeroOnly(repo, indexEnv)) rmSync(copy, { force: true });
+      if (!reusableIndex(repo, indexEnv)) rmSync(copy, { force: true });
     }
     const result = run(indexEnv);
     renameSync(copy, persisted);
@@ -619,12 +619,16 @@ function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T
   }
 }
 
-/** Whether every entry of the index at indexEnv is at stage 0. An index git cannot read is not usable either. */
-function stageZeroOnly(repo: Repo, indexEnv: NodeJS.ProcessEnv): boolean {
+/**
+ * Whether the index at indexEnv can seed a snapshot: every entry is at stage 0 and none is marked assume-unchanged. An index git cannot
+ * read is not usable either.
+ */
+function reusableIndex(repo: Repo, indexEnv: NodeJS.ProcessEnv): boolean {
   try {
-    return nulRecords(gitBytes(repo, ["ls-files", "--stage", "-z"], { env: indexEnv })).every((record) => {
+    return nulRecords(gitBytes(repo, ["ls-files", "--stage", "-v", "-z"], { env: indexEnv })).every((record) => {
       const tab = record.indexOf(0x09);
-      return tab >= 0 && record.subarray(0, tab).toString("latin1").endsWith(" 0");
+      // With -v, a lowercase tag marks an assume-unchanged entry; the snapshot would not re-read its file.
+      return tab >= 0 && record[0] < 0x61 && record.subarray(0, tab).toString("latin1").endsWith(" 0");
     });
   } catch {
     return false;
@@ -1432,36 +1436,57 @@ function identicalToCheckpoint(
  */
 function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void {
   const dropFromIndex = [...plan.remove, ...plan.kept];
+  let dropped: Buffer[] = [];
   if (dropFromIndex.length > 0) {
     // The kept files leave the index too, with the removed ones: a staged or committed kept file would otherwise be deleted by the restore,
     // which takes the index to the checkpoint's tree and, without overlay, deletes what that tree lacks. Only the index entry goes; the
     // file stays on disk with its bytes.
+    // The dropped entries are kept, so a failure below can put them back.
+    const names = new Set(dropFromIndex);
+    dropped = nulRecords(gitBytes(repo, ["ls-files", "--stage", "-z"], { detached: false })).filter((r) =>
+      names.has(r.subarray(r.indexOf(0x09) + 1).toString("utf8")),
+    );
     gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
       input: Buffer.from(dropFromIndex.map((file) => `${file}\0`).join("")),
       detached: false,
     });
   }
-  const dirs = new Set(plan.dirs);
-  for (const file of plan.remove) {
-    if (ancestorReplaced(repo.cwd, Buffer.from(file, "utf8"))) {
-      throw new CheckpointError(`"${file}" lies under a path that is no longer a directory; the rollback stopped here`);
+  try {
+    const dirs = new Set(plan.dirs);
+    for (const file of plan.remove) {
+      if (ancestorReplaced(repo.cwd, Buffer.from(file, "utf8"))) {
+        throw new CheckpointError(`"${file}" lies under a path that is no longer a directory; the rollback stopped here`);
+      }
+      // unlink never follows a link: a symlink is removed itself and its target stays.
+      if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })) unlinkSync(join(repo.cwd, file));
+      for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) dirs.add(dir);
     }
-    // unlink never follows a link: a symlink is removed itself and its target stays.
-    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })) unlinkSync(join(repo.cwd, file));
-    for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) dirs.add(dir);
-  }
-  // Deepest first, so a directory is empty by the time its turn comes; one that still holds something is kept.
-  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
-    if (ancestorReplaced(repo.cwd, Buffer.from(dir, "utf8"))) continue;
-    if (lstatSync(join(repo.cwd, dir), { throwIfNoEntry: false })?.isDirectory()) {
-      try {
-        rmdirSync(join(repo.cwd, dir));
-      } catch {
-        // Not empty.
+    // Deepest first, so a directory is empty by the time its turn comes; one that still holds something is kept.
+    for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+      if (ancestorReplaced(repo.cwd, Buffer.from(dir, "utf8"))) continue;
+      if (lstatSync(join(repo.cwd, dir), { throwIfNoEntry: false })?.isDirectory()) {
+        try {
+          rmdirSync(join(repo.cwd, dir));
+        } catch {
+          // Not empty.
+        }
       }
     }
+    restore();
+  } catch (error) {
+    // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back.
+    if (dropped.length > 0) {
+      try {
+        gitBytes(repo, ["update-index", "-z", "--index-info"], {
+          input: Buffer.concat(dropped.flatMap((r) => [r, Buffer.from([0])])),
+          detached: false,
+        });
+      } catch {
+        /* the first error is the one to report */
+      }
+    }
+    throw error;
   }
-  restore();
 }
 
 /**

@@ -1013,6 +1013,7 @@ describe('features screen: the home list', () => {
     const bundle = lines.findIndex((line) => line.includes('Chat notifications'));
     const feature = lines.findIndex((line) => line.includes('Chat core'));
     expect(bundle).toBe(2);
+    expect(lines.filter((line) => /Chat notifications +bundle\b/.test(line))).toHaveLength(1);
     expect(feature).toBeGreaterThan(bundle);
     // A feature's own row names its home, the bundle, in its right-hand column.
     expect(lines[feature]).toContain('Chat notifications');
@@ -1213,6 +1214,21 @@ describe('features screen: picks and menus', () => {
     expect(viewName(driver)).toBe('groups');
     expect(pendingKeys(driver)).toEqual(['feature:gen-guard']);
   });
+
+  it('a costs-money bundle chosen in the pick asks in its menu, and Enter on the default "Do not turn on" changes nothing', () => {
+    const driver = new Driver(patchedModel({ 'route-dc': { effects: [{ kind: 'costs-money', when: 'on', text: 'Costs.' }] } }), NORMAL, BUNDLE_CATALOG);
+    cursorToBundle(driver, 'chat').press(' ', ' ', 'enter');
+    expect(driver.text()).toContain('Costs money in Chat notifications?');
+    expect(driver.text()).toContain('› Do not turn on this bundle');
+    driver.press('enter');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('Esc in the costs-money menu of a bundle changes nothing and goes back to the groups', () => {
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'escape');
+    expect(viewName(driver)).toBe('groups');
+    expect(driver.state.pending.size).toBe(0);
+  });
 });
 
 describe('features screen: a bundle and the save', () => {
@@ -1235,6 +1251,23 @@ describe('features screen: a bundle and the save', () => {
     // One part is on in the files, so Space asks first: "Turn on the rest" prepares the failed switch again.
     cursorToBundle(driver, 'checks-all').press(' ', 'enter');
     expect(pendingKeys(driver)).toEqual(['feature:gen-guard']);
+  });
+
+  it('a plan of a saved bundle does not show once the results are left by search', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press(' ', 's', 'y');
+    const saved = patchedModel({ 'sec-patterns': { state: 'on', source: 'settings' }, 'gen-guard': { state: 'on', source: 'settings' } });
+    driver.send({
+      type: 'saved',
+      results: [
+        { target: { feature: 'sec-patterns' }, status: 'changed', message: '' },
+        { target: { feature: 'gen-guard' }, status: 'changed', message: '' },
+      ],
+      model: saved,
+    });
+    expect(viewName(driver)).toBe('results');
+    driver.press('/', 'sec-patterns', 'enter', ' ', 's');
+    expect(viewName(driver)).toBe('confirm');
+    expect(driver.wholeText()).not.toContain('you left it out');
   });
 
   it('Space on an add-on the bundle adds leaves it out of the save, and the confirmation says so', () => {

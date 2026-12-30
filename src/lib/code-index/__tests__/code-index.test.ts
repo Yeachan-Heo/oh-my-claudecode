@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync, existsSync, symlinkSync, utimesSync } from 'fs';
+import { createHash } from 'crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync, existsSync, statSync, symlinkSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,11 +19,12 @@ import {
 } from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
 import { listCodeFiles } from '../files.js';
-import { codeIndexDbPath, fileStates, nameWords, skippedFileStates } from '../store.js';
+import { codeIndexDbPath, fileStates, nameWords, refsNamed, skippedFileStates } from '../store.js';
 import { isTestPath } from '../test-paths.js';
 import { chunkSource } from '../../../features/semantic-index/chunker.js';
 import type { SemanticSearchResult } from '../../../features/semantic-index/search.js';
 import { buildToolWorker } from '../../../__tests__/helpers/tool-worker.js';
+import { loadSqliteEngine } from '../../../../scripts/lib/sqlite-engine.mjs';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'Fixture',
@@ -348,6 +350,45 @@ describe('index contents', () => {
     expect(new Set(backoff.map((hit) => hit.path))).toEqual(new Set(['notes/backoff.txt']));
   });
 
+  it('rebuilds an index of the previous layout, whose reference rows held the path, and reads references by file', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-old-'));
+    roots.push(repo);
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'client.ts', 'export function put(a: number): number {\n  return a;\n}\n');
+    write(repo, 'uses.ts', "import { put } from './client';\n\nexport function run(): number {\n  return put(1);\n}\n");
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'files']);
+
+    const { Database: OldDatabase } = loadSqliteEngine();
+    mkdirSync(dirname(codeIndexDbPath(repo)), { recursive: true });
+    const old = new OldDatabase(codeIndexDbPath(repo));
+    try {
+      old.exec(`
+        CREATE TABLE files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, mtime_ms REAL NOT NULL, size INTEGER NOT NULL);
+        CREATE TABLE skipped_files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, mtime_ms REAL NOT NULL, size INTEGER NOT NULL);
+        CREATE TABLE refs (id INTEGER PRIMARY KEY, path TEXT NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL);
+        CREATE INDEX refs_by_path ON refs(path);
+        PRAGMA user_version = 0;
+      `);
+      const stats = statSync(join(repo, 'client.ts'));
+      const sha256 = createHash('sha256').update(readFileSync(join(repo, 'client.ts'))).digest('hex');
+      old.prepare('INSERT INTO files (path, sha256, mtime_ms, size) VALUES (?, ?, ?, ?)').run('client.ts', sha256, stats.mtimeMs, stats.size);
+    } finally {
+      old.close();
+    }
+
+    expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 2, skipped: [] });
+    const stored = openCodeIndex(repo);
+    try {
+      const columns = (stored.prepare('PRAGMA table_info(refs)').all() as Array<{ name: string }>).map((column) => column.name);
+      expect(columns).toContain('file_id');
+      expect(columns).not.toContain('path');
+      expect(refsNamed(stored, 'put')).toContainEqual({ path: 'uses.ts', line: 4, name: 'put' });
+    } finally {
+      stored.close();
+    }
+  });
+
   it('a changed file is seen by the next query', async () => {
     appendFileSync(join(root, 'uploads/retry.ts'), 'export function retryDelay(): number {\n  return 1;\n}\n');
     await refreshCodeIndex(root);
@@ -664,6 +705,19 @@ process.stdin.on('end', () => {
 });
 `;
 
+// A parse child that dies on every request. The probe request appends the root it was given to the log first.
+const PROBE_ROOT_CHILD = `
+const { appendFileSync } = require('fs');
+let text = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => (text += chunk));
+process.stdin.on('end', () => {
+  const { payload } = JSON.parse(text);
+  if (payload.probe !== undefined) appendFileSync(process.env.OMC_TEST_CHILD_LOG, payload.root + '\\n');
+  process.kill(process.pid, 'SIGKILL');
+});
+`;
+
 // A parse child that replies with an error, as the worker does when the task cannot run.
 const ERROR_CHILD = `
 process.stdin.resume();
@@ -762,6 +816,37 @@ describe('a parse child that dies on one file', () => {
     }
   }, 60_000);
 
+  it('empties an index of another version, so a skipped file is parsed again', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-version-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const child = join(childDir, 'crashing-child.cjs');
+    writeFileSync(child, CRASHING_CHILD);
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'CRASH-b.ts', 'export const boom = 1; // BOOM\n');
+    write(repo, 'ok-a.ts', 'export const a = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'files']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', child);
+    try {
+      expect(await refreshCodeIndex(repo)).toMatchObject({ skipped: ['CRASH-b.ts'] });
+    } finally {
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+    const stored = openCodeIndex(repo);
+    try {
+      stored.pragma('user_version = 0');
+    } finally {
+      stored.close();
+    }
+
+    expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 2, skipped: [] });
+    expect(storedStates(repo).files.has('CRASH-b.ts')).toBe(true);
+    expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 0, skipped: [] });
+  }, 60_000);
+
   it('forgets a skipped file that is deleted from the repository', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-gone-'));
     roots.push(repo);
@@ -824,6 +909,31 @@ describe('a parse child that cannot answer', () => {
       expect(storedStates(repo).files.size).toBe(0);
       expect(storedStates(repo).skipped.size).toBe(0);
     } finally {
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+  }, 60_000);
+
+  it('removes the probe directory, even when the child dies on the probe', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-probe-dir-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const log = join(childDir, 'children.log');
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'CRASH-b.ts', 'export const boom = 1; // BOOM\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'file']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(PROBE_ROOT_CHILD));
+    vi.stubEnv('OMC_TEST_CHILD_LOG', log);
+    try {
+      await expect(refreshCodeIndex(repo)).rejects.toThrow('so no file is skipped');
+      const [probeRoot] = readFileSync(log, 'utf8').trim().split('\n');
+      expect(probeRoot).not.toBe(repo);
+      expect(existsSync(probeRoot)).toBe(false);
+      expect(storedStates(repo).skipped.size).toBe(0);
+    } finally {
+      vi.stubEnv('OMC_TEST_CHILD_LOG', '');
       vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
     }
   }, 60_000);

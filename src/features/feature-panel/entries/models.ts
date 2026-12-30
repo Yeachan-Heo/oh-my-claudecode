@@ -255,7 +255,15 @@ const features: FeatureEntry[] = [
     effects: [writes('on', 'Writes the role of each subagent into the account state directory.')],
     surface: 'session',
     // scripts/provider/lib/settings.cjs: roles are written only while accountPool.enabled is true.
-    needs: [{ kind: 'feature', anyOf: ['account-pool'] }],
+    needs: [
+      {
+        kind: 'any',
+        of: [
+          { kind: 'feature', anyOf: ['account-pool'] },
+          { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-accounts-launch.cjs' },
+        ],
+      },
+    ],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
@@ -278,7 +286,15 @@ const features: FeatureEntry[] = [
     ],
     surface: 'session',
     // scripts/provider/lib/profile.cjs: the fallback profile is checked only while accountPool.enabled is true.
-    needs: [{ kind: 'feature', anyOf: ['account-pool'] }],
+    needs: [
+      {
+        kind: 'any',
+        of: [
+          { kind: 'feature', anyOf: ['account-pool'] },
+          { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-accounts-launch.cjs' },
+        ],
+      },
+    ],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {

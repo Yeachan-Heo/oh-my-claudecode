@@ -124,7 +124,7 @@ const group: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days; with OMC_PRESERVE_DIRTY=1 or require, pre-tool-enforcer also saves the dirty tree, untracked files included, as a checkpoint before each program runs.',
+          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days; with OMC_PRESERVE_DIRTY=1 or require, pre-tool-enforcer also saves the dirty tree, untracked files included, as a checkpoint before each program runs, unless automatic checkpoints are off.',
         },
         {
           kind: 'blocks',
@@ -141,7 +141,6 @@ const group: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'program', anyOf: ['git'] },
-        { kind: 'feature', anyOf: ['auto-checkpoint'] },
       ],
       docs: 'docs/HOOKS.md#git-guardrails-git-guardrailsmjs',
       hooks: ['git-guardrails', 'pre-tool-use'],

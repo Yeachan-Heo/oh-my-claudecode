@@ -149,6 +149,17 @@ describe('extractSymbols', () => {
     expect(result!.defs).toContainEqual(expect.objectContaining({ name: 'LIMIT', kind: 'const' }));
   });
 
+  it('gives no definition to the names of a destructuring declaration, and a plain const its own', async () => {
+    const path = write(
+      'd.js',
+      "const { compareIdentifiers } = require('./identifiers');\nconst [first] = list;\nconst LIMIT = 1;\n",
+    );
+
+    const result = await extractSymbols(path);
+
+    expect(result!.defs.map((def) => def.name)).toEqual(['LIMIT']);
+  });
+
   it('returns sha256, size and mtime of the file', async () => {
     const content = 'export interface Shape { area: number }\n';
     const path = write('s.ts', content);

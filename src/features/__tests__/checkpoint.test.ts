@@ -118,6 +118,31 @@ describe("createCheckpoint", () => {
     expect(readFileSync(join(dir, "base.txt"), "utf8")).toBe("v2\n");
   });
 
+  it("takes a later edit when the user sets core.ignorestat", () => {
+    const dir = makeRepo();
+    git(dir, ["config", "core.ignorestat", "true"]);
+    createCheckpoint(dir, "first");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+
+    const id = createCheckpoint(dir, "second");
+
+    expect(git(dir, ["show", `${id}:base.txt`])).toBe("v3");
+  });
+
+  it("does not reuse a snapshot index that marks a file assume-unchanged", () => {
+    const dir = makeRepo();
+    createCheckpoint(dir, "first");
+    execFileSync("git", ["update-index", "--assume-unchanged", "base.txt"], {
+      cwd: dir,
+      env: { ...process.env, GIT_INDEX_FILE: checkpointIndex(dir) },
+    });
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+
+    const id = createCheckpoint(dir, "second");
+
+    expect(git(dir, ["show", `${id}:base.txt`])).toBe("v3");
+  });
+
   it("labels the shadow commit", () => {
     const dir = makeRepo();
     const id = createCheckpoint(dir, "my label");
@@ -607,6 +632,26 @@ describe("rollbackToCheckpoint", () => {
     expect(() => rollbackToCheckpoint(dir, id)).toThrow(/--force/);
     // Worktree untouched by the refused rollback.
     expect(readFileSync(join(dir, "base.txt"), "utf8")).toBe("v2\n");
+  });
+
+  const posixIt = process.platform === "win32" ? it.skip : it;
+
+  posixIt("puts the index entries back when the restore fails after they were dropped", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, ".gitattributes"), "*.dat filter=boom\n");
+    writeFileSync(join(dir, "a.dat"), "v1\n");
+    git(dir, ["add", ".gitattributes", "a.dat"]);
+    commit(dir, "add a.dat");
+    git(dir, ["config", "filter.boom.clean", "cat"]);
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, "a.dat"), "v2\n");
+    writeFileSync(join(dir, "new.txt"), "new\n");
+    git(dir, ["add", "new.txt"]);
+    git(dir, ["config", "filter.boom.smudge", "false"]);
+    git(dir, ["config", "filter.boom.required", "true"]);
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/git restore failed/);
+    expect(git(dir, ["ls-files", "new.txt"])).toBe("new.txt");
   });
 
   it("rejects unknown checkpoint ids", () => {

@@ -7,8 +7,7 @@
  */
 
 import { createHash } from 'crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { readFileSync, statSync, writeFileSync } from 'fs';
 import { extname, join } from 'path';
 import { EXT_TO_LANG } from '../../tools/ast-tools.js';
 import { SYMBOL_LANGUAGES, extractSymbols, type SymbolKind } from '../symbol-extract.js';
@@ -77,21 +76,16 @@ const PROBE_FRAGMENTS: Record<string, string> = {
 const PROBE_TEXT = 'probe text\n';
 
 /**
- * Parses a fixed fragment as a file with the extension, in a temporary directory. The parse child runs it before a file of
- * that extension is skipped: a child that cannot parse this kind of file at all fails the refresh, and only a file that
- * stops the child is skipped. The error of a failed parse is thrown.
+ * Parses a fixed fragment as a file with the extension, written into dir (the caller makes and removes dir). The parse child
+ * runs it before a file of that extension is skipped: a child that cannot parse this kind of file at all fails the refresh,
+ * and only a file that stops the child is skipped. The error of a failed parse is thrown.
  */
-export async function probeFile(extension: string): Promise<void> {
+export async function probeFile(dir: string, extension: string): Promise<void> {
   const lang = EXT_TO_LANG[extension] ?? null;
   const fragment = lang !== null && PROBE_FRAGMENTS[lang] !== undefined ? PROBE_FRAGMENTS[lang] : PROBE_TEXT;
-  const dir = mkdtempSync(join(tmpdir(), 'omc-code-index-probe-'));
-  try {
-    const name = `probe${extension}`;
-    writeFileSync(join(dir, name), fragment);
-    await parseFile(dir, name);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const name = `probe${extension}`;
+  writeFileSync(join(dir, name), fragment);
+  await parseFile(dir, name);
 }
 
 /**

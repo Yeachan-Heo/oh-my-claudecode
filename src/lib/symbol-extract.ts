@@ -217,8 +217,9 @@ function collectConsts(declaration: SgNode, out: SymbolDef[]): void {
   if (declaration.children()[0]?.text() !== "const") return;
   for (const declarator of declaration.children()) {
     if (declarator.kind() !== "variable_declarator") continue;
-    const name = declarator.field("name")?.text();
-    if (!name) continue;
+    const id = declarator.field("name");
+    if (id?.kind() !== "identifier") continue;
+    const name = id.text();
     const valueKind = declarator.field("value")?.kind();
     const isFunction = valueKind === "arrow_function" || valueKind === "function_expression" || valueKind === "function";
     out.push(makeDef(declarationNode(declaration), name, isFunction ? "function" : "const", undefined));

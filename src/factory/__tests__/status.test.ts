@@ -1,9 +1,10 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { readChainStatus } from '../status.js';
+import { factoryCommand } from '../../cli/commands/factory.js';
 import { factoryStateDir } from '../../hooks/session-end/chain-enqueuer.js';
 
 const tempRoots: string[] = [];
@@ -91,5 +92,24 @@ describe('readChainStatus', () => {
     }), 'utf8');
 
     expect(readChainStatus(dir).routeKeys).toEqual(['success:other', 'failed:*']);
+  });
+});
+
+describe('omc factory status', () => {
+  it('prints the chain status in English', async () => {
+    const dir = tempDir();
+    writeDecisions(dir, [{ decision: 'enqueued', intentId: 'intent-a', at: '2026-09-29T12:00:00.000Z' }]);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await factoryCommand().parseAsync(['status'], { from: 'user' });
+      const output = log.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(output).toContain('Chain status');
+      expect(output).toContain('Intents (1):');
+      expect(output).not.toMatch(/[\u4e00-\u9fff\uff00-\uffef]/);
+    } finally {
+      cwd.mockRestore();
+      log.mockRestore();
+    }
   });
 });

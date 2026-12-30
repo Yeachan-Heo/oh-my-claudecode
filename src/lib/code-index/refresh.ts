@@ -15,7 +15,8 @@
 
 import type { Database } from 'better-sqlite3';
 import { createHash } from 'crypto';
-import { readFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { extname, join, resolve } from 'path';
 import { listCodeFiles, type ListedFile } from './files.js';
 import { parseFileBatch, probeFile, type ParsedFile } from './parse.js';
@@ -75,7 +76,7 @@ async function runParse(request: ParseRequest, timeoutMs: number, signal: AbortS
   }
   if (!workerBuilt) {
     if (request.probe !== undefined) {
-      await probeFile(request.probe);
+      await probeFile(request.root, request.probe);
       return [];
     }
     return parseFileBatch(request.root, request.paths);
@@ -138,8 +139,9 @@ async function attempt(run: Run, request: ParseRequest, timeoutMs: number): Prom
  */
 async function ensureProbe(run: Run, extension: string): Promise<void> {
   if (run.probed.has(extension)) return;
+  const dir = mkdtempSync(join(tmpdir(), 'omc-code-index-probe-'));
   try {
-    await runParse({ root: run.root, paths: [], probe: extension }, run.timeoutMs, run.signal);
+    await runParse({ root: dir, paths: [], probe: extension }, run.timeoutMs, run.signal);
   } catch (error) {
     if (run.signal?.aborted) throw error;
     const reason = error instanceof Error ? error.message : String(error);
@@ -147,6 +149,8 @@ async function ensureProbe(run: Run, extension: string): Promise<void> {
       `The parse child cannot parse a fragment of a ${extension || 'plain'} file, so no file is skipped: ${reason}`,
       { cause: error },
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
   run.probed.add(extension);
 }
