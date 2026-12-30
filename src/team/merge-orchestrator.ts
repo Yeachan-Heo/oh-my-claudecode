@@ -1581,7 +1581,7 @@ export async function startMergeOrchestrator(
     leaderSha: string,
     workerBranch: string,
     formerLeaderShas: string[],
-  ): { fromLeader: string[]; allProven: boolean } | undefined {
+  ): { fromLeader: string[]; allProven: boolean; amended?: true } | undefined {
     if (entries.length === 0) return undefined;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
@@ -1644,8 +1644,48 @@ export async function startMergeOrchestrator(
       if (current || removed) fromLeader.push(target);
       if (!current && (removed || !originalWasFirst || !isAncestor(target, originalSha))) allProven = false;
     }
-    if (counted === 0 && !isAncestor(originalSha, workerSha)) return undefined;
+    if (counted === 0 && !isAncestor(originalSha, workerSha)) {
+      if (!provenAmendOnlyChain(entries, boundary, originalSha, workerSha)) return undefined;
+      return { fromLeader, allProven, amended: true };
+    }
     return { fromLeader, allProven };
+  }
+
+  /** True when the commit has more than one parent. */
+  function isMergeCommit(sha: string): boolean {
+    const line = gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--parents', sha);
+    if (!line) throw new Error('missing_commit_for_amend_proof');
+    return line.trim().split(/\s+/).length > 2;
+  }
+
+  /**
+   * Prove a worker tip reached only by commits and amendments on its branch from originalSha.
+   * The reflog must be contiguous to the current tip; any reset, checkout, merge, pull, rebase, cherry-pick or
+   * unknown entry breaks the proof. Amending a merge commit is never proof.
+   */
+  function provenAmendOnlyChain(
+    entries: HeadReflogEntry[],
+    boundary: number,
+    originalSha: string,
+    workerSha: string,
+  ): boolean {
+    const first = entries[boundary]!;
+    let index = boundary;
+    let cursor = originalSha;
+    if (first.newSha === originalSha) {
+      // This entry produced originalSha; the chain from the saved tip starts at the next entry.
+      index = boundary + 1;
+    } else if (first.oldSha !== originalSha) {
+      return false;
+    }
+    for (; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      if (entry.oldSha !== cursor) return false;
+      if (!/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
+      if (entry.message.startsWith('commit (amend):') && isMergeCommit(entry.oldSha)) return false;
+      cursor = entry.newSha;
+    }
+    return cursor === workerSha;
   }
 
   /**
@@ -1733,6 +1773,18 @@ export async function startMergeOrchestrator(
     const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
     if (!proof) return { unproven: true };
+    if (proof.amended) {
+      const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
+      if (!baseSha || !savedLeaderSha) return { unproven: true };
+      if (!isAncestor(baseSha, workerSha) || !isAncestor(baseSha, leaderSha)) return { unproven: true };
+      // If the saved original is already in the leader, the amended branch cannot reuse the older base safely.
+      if (isAncestor(originalSha, leaderSha)) return { unproven: true };
+      if (!options?.skipPublicationCheck
+        && workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha }, leaderSha)) {
+        return {};
+      }
+      return { base: baseSha };
+    }
     // The last leader commit a rebase targeted that is still in the worker's history is the base the rewrite landed on.
     let landed: string | undefined;
     for (const target of proof.fromLeader) {
