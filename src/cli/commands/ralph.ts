@@ -22,10 +22,10 @@
  *   therefore injects `--no-deslop`; HITL ralph runs keep the pass.
  */
 
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import type { Command } from 'commander';
 import { getSkillsDir } from '../../features/builtin-skills/skills.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
@@ -36,7 +36,6 @@ import {
   readBaseline,
   recordBaseline,
   signatureLines,
-  writeBaseline,
   type CommandBaseline,
 } from '../../hooks/ralph/feedback-baseline.js';
 import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache, type VerifyCache } from '../../hooks/ralph/verify-cache.js';
@@ -48,6 +47,9 @@ import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPro
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
 import { ralphLoopCommand, type LoopGate } from './ralph-loop.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
+import { getOmcConfigDir } from '../../utils/config-dir.js';
+import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { terminalText } from '../../lib/terminal-text.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
 const RALPH_AFK_READONLY_GIT = ['git status', 'git log', 'git diff', 'git rev-parse', 'git show', 'git merge-base'];
@@ -167,7 +169,7 @@ Examples:
       }
       const rejectedVerify = (options.verify ?? []).filter((command) => afkFeedbackCommands([command]).length === 0);
       if (rejectedVerify.length > 0) {
-        console.error(`ralph afk refused: --verify command(s) not accepted by the gate (start with a letter, use only letters, digits, spaces and _.:/=%@-, at most ${MAX_VERIFY_COMMAND_LENGTH} characters): ${rejectedVerify.join('; ')}`);
+        console.error(`ralph afk refused: --verify command(s) not accepted by the gate (start with a letter, use only letters, digits, spaces and _.:/=%@-, at most ${MAX_VERIFY_COMMAND_LENGTH} characters): ${rejectedVerify.map(commandText).join('; ')}`);
         process.exitCode = 1;
         return;
       }
@@ -199,7 +201,7 @@ Examples:
         return;
       }
       console.log(`ralph afk launched (session ${sessionId})`);
-      console.log(`cwd ${process.cwd()}; verify: ${(options.verify ?? []).length > 0 ? options.verify.join(', ') : '(none declared)'}`);
+      console.log(`cwd ${process.cwd()}; verify: ${(options.verify ?? []).length > 0 ? options.verify.map(commandText).join(', ') : '(none declared)'}`);
       if (materialized?.status === 'created') console.log(`ralph skill materialized: ${materialized.path} (consider gitignoring .claude/)`);
     });
 
@@ -208,7 +210,7 @@ Examples:
     ralphLoopCommand(cmd, {
       workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
       prepareSkill: prepareRalphSkill,
-      gateCommands: loopGateCommands,
+      gateCommands: (directory, approve) => loopGateCommands(directory, { approve }),
       // loopGateCommands rejects an invalid timeout before the first session, so the fallback is never taken.
       verify: (sessionId, directory, commands) => ralphVerify({ session: sessionId, trustedCommands: commands, timeoutMs: resolveFeedbackTimeoutMs() ?? undefined }, directory),
       feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
@@ -223,6 +225,7 @@ Examples:
     .option('--write-baseline', 'Record the current failures as the session baseline instead of judging')
     .option('--timeout <seconds>', 'Per-command timeout in seconds (default 600; env OMC_RALPH_VERIFY_TIMEOUT_SECONDS)')
     .option('--fresh', 'Run every feedback command even when a remembered result matches the HEAD and tree (env OMC_RALPH_VERIFY_REUSE=1)')
+    .option('--approve [code]', 'Approve the repository-supplied feedbackCommands in the PRD for this directory using the approval code printed with them (re-approval is required when the list changes)')
     .addHelpText('after', `
 Examples:
   $ omc ralph verify --write-baseline     Record the baseline (Step 1f, first iteration)
@@ -233,12 +236,21 @@ Examples:
   $ omc ralph verify --timeout 1800       Allow 30 minutes per feedback command
   Feedback commands come from the PRD's feedbackCommands, falling back to
   package.json build/lint/test scripts. Inside an \`omc ralph afk\` session only
-  the launcher's declared --verify commands run. A missing baseline is not a failure:
+  the launcher's declared --verify commands run. Repository-supplied PRD
+  feedbackCommands are printed with their source before anything runs and need
+  approval with --approve <code>; the refusal prints the exact approval
+  command, including a shell-quoted --session <id> when the PRD came from that
+  session, and the --write-baseline, --timeout, --fresh and --json of the
+  refused call. Run it as printed: without --write-baseline no baseline is
+  recorded. The approval code is a digest of the exact ordered command list and
+  the resolved directory, so a changed list asks again and a wrong or outdated
+  code is refused. OMC_SECURITY=strict refuses unapproved PRD commands.
+  A missing baseline is not a failure:
   verify reports the current signatures as a baseline candidate and exits 0.
   A command that exceeds the timeout is reported as timed out, not as a new
   failure: its partial output is discarded. Concurrent runs for one session are
   serialized; the second run exits 1 with a lock message.`)
-    .action((options: { json?: boolean; session?: string; writeBaseline?: boolean; timeout?: string; fresh?: boolean }) => {
+    .action((options: { json?: boolean; session?: string; writeBaseline?: boolean; timeout?: string; fresh?: boolean; approve?: boolean | string }) => {
       const timeoutMs = resolveFeedbackTimeoutMs(options.timeout);
       if (timeoutMs === null) {
         console.error('omc ralph verify: --timeout must be a positive number of seconds');
@@ -257,6 +269,7 @@ Examples:
     .option('--launch', 'With --execute: compose the PRD from claimed tickets and launch the loop (refuses while drafted criteria await acceptance)')
     .option('--finalize', 'Write back: close verified source tickets with evidence comments and append the map pointer (needs --session)')
     .option('--session <id>', 'Session id for --launch/--finalize (defaults to a fresh id for --launch)')
+    .option('--approve [code]', 'With --execute --launch: approve the repository PRD feedbackCommands for this directory using the printed code')
     .option('--json', 'Output the plan as JSON')
     .addHelpText('after', `
 Examples:
@@ -266,7 +279,7 @@ Examples:
   Human-gated tickets (grilling, prototype, bare task) are routed to the
   human and NEVER claimed; a criteria-less ticket stops the run until a
   human edits and accepts its drafted criteria.`)
-    .action((options: { map?: string; repo?: string; execute?: boolean; launch?: boolean; finalize?: boolean; session?: string; json?: boolean }) => {
+    .action((options: { map?: string; repo?: string; execute?: boolean; launch?: boolean; finalize?: boolean; session?: string; json?: boolean; approve?: boolean | string }) => {
       if (!options.map) {
         console.error('omc ralph from-map: --map <repo#number> is required');
         process.exitCode = 1;
@@ -339,6 +352,46 @@ Examples:
           return;
         }
       }
+      const directory = process.cwd();
+      let feedbackCommands: string[] = [];
+      if (options.launch) {
+        // Refuse unapproved repository-PRD commands before claiming any ticket.
+        // With --json, stdout carries one JSON document, also for a refusal.
+        const refuseLaunch = (reason: string, details: Record<string, unknown> = {}): void => {
+          const note = `launch refused — ${reason}`;
+          console.log(options.json ? JSON.stringify({ plan, outcomes: [], note, ...details }, null, 2) : note);
+          process.exitCode = 1;
+        };
+        const resolution = resolveFeedbackCommands(directory, sessionId);
+        if (resolution.prdError) {
+          refuseLaunch(resolution.prdError);
+          return;
+        }
+        const declaredFeedback = resolution.commands;
+        const rejectedFeedback = declaredFeedback.filter((command) => afkFeedbackCommands([command]).length === 0);
+        if (rejectedFeedback.length > 0) {
+          refuseLaunch(`feedback command(s) not accepted by the gate: ${rejectedFeedback.map(commandText).join('; ')}`);
+          return;
+        }
+        if (declaredFeedback.length > MAX_VERIFY_COMMANDS) {
+          refuseLaunch(`at most ${MAX_VERIFY_COMMANDS} feedback commands are allowed (got ${declaredFeedback.length})`);
+          return;
+        }
+        const approvalRefusal = displayAndCheckPrdFeedbackApproval(declaredFeedback, directory, resolution.source, {
+          approve: options.approve,
+          sessionId,
+          label: 'ralph from-map',
+          stream: options.json ? 'stderr' : 'stdout',
+        });
+        if (approvalRefusal !== null) {
+          refuseLaunch(approvalRefusal, {
+            approvalCode: feedbackApprovalCode(declaredFeedback, directory),
+            refusedCommands: declaredFeedback.map(commandText),
+          });
+          return;
+        }
+        feedbackCommands = afkFeedbackCommands(declaredFeedback);
+      }
       const outcomes = executePlanActions(plan, {
         provenance: { sessionId, mode: 'hitl', at: new Date().toISOString() },
       });
@@ -389,7 +442,6 @@ Examples:
         return;
       }
 
-      const directory = process.cwd();
       try {
         prepareRalphSkill(directory);
       } catch (error) {
@@ -399,24 +451,6 @@ Examples:
         process.exitCode = 1;
         return;
       }
-      const { commands: declaredFeedback, prdError } = resolveFeedbackCommands(directory);
-      if (prdError) {
-        report(`launch refused — ${prdError}`);
-        process.exitCode = 1;
-        return;
-      }
-      const rejectedFeedback = declaredFeedback.filter((command) => afkFeedbackCommands([command]).length === 0);
-      if (rejectedFeedback.length > 0) {
-        report(`launch refused — feedback command(s) not accepted by the gate: ${rejectedFeedback.join('; ')}`);
-        process.exitCode = 1;
-        return;
-      }
-      if (declaredFeedback.length > MAX_VERIFY_COMMANDS) {
-        report(`launch refused — at most ${MAX_VERIFY_COMMANDS} feedback commands are allowed (got ${declaredFeedback.length})`);
-        process.exitCode = 1;
-        return;
-      }
-      const feedbackCommands = afkFeedbackCommands(declaredFeedback);
       const composed = composeMapPrd(directory, sessionId, executablePlan, launchRecords, { feedbackCommands });
       if (!composed.written) {
         report(`launch refused — PRD not composed: ${composed.error ?? 'unknown'}`);
@@ -463,12 +497,25 @@ Examples:
  * package-script detection. A found but unreadable PRD returns its error
  * instead of falling through to package-script detection.
  */
-export function resolveFeedbackCommands(directory: string, sessionId?: string): { commands: string[]; prdError?: string } {
+export interface FeedbackCommandSource {
+  kind: 'prd' | 'package' | 'afk' | 'loop';
+  /** The file the commands came from, when they came from a repository file. */
+  path?: string;
+}
+
+export interface FeedbackCommandsResolution {
+  commands: string[];
+  source?: FeedbackCommandSource;
+  prdError?: string;
+}
+
+export function resolveFeedbackCommands(directory: string, sessionId?: string): FeedbackCommandsResolution {
   const afk = process.env[RALPH_AFK_FEEDBACK_ENV];
   if (afk !== undefined) {
     try {
       const parsed: unknown = JSON.parse(afk);
-      return { commands: Array.isArray(parsed) ? afkFeedbackCommands(parsed.filter((c): c is string => typeof c === 'string')) : [] };
+      const commands = Array.isArray(parsed) ? afkFeedbackCommands(parsed.filter((c): c is string => typeof c === 'string')) : [];
+      return commands.length > 0 ? { commands, source: { kind: 'afk' } } : { commands };
     } catch {
       return { commands: [] };
     }
@@ -477,20 +524,186 @@ export function resolveFeedbackCommands(directory: string, sessionId?: string): 
   if (prdPath) {
     const { prd, error } = readPrdFromPath(prdPath);
     if (error) return { commands: [], prdError: error };
-    if (prd?.feedbackCommands?.length) return { commands: [...prd.feedbackCommands] };
+    if (prd?.feedbackCommands?.length) return { commands: [...prd.feedbackCommands], source: { kind: 'prd', path: prdPath } };
   }
   try {
-    const pkg = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as { scripts?: Record<string, string> };
+    const packagePath = join(directory, 'package.json');
+    const pkg = JSON.parse(readFileSync(packagePath, 'utf8')) as { scripts?: Record<string, string> };
     const scripts = pkg.scripts ?? {};
     // Script NAMES are not commands — `test` is not an executable; the
     // detected entries must be runnable invocations.
     const commands = ['build', 'typecheck', 'lint', 'test', 'test:run']
       .filter((name) => typeof scripts[name] === 'string')
       .map((name) => `npm run ${name}`);
-    return { commands };
+    return commands.length > 0 ? { commands, source: { kind: 'package', path: packagePath } } : { commands };
   } catch {
     return { commands: [] };
   }
+}
+
+interface FeedbackApprovalRecord {
+  directory: string;
+  code: string;
+  commands: string[];
+  source?: string;
+  approvedAt: string;
+}
+
+/**
+ * A command as the user must see it before approving: every character that is invisible or reorders text is shown as an
+ * escape. Stricter than `terminalText`, which other commands use for prose, where joiners belong to words and emoji.
+ */
+function commandText(value: string): string {
+  return terminalText(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, (character) => (
+    `\\u{${character.codePointAt(0)!.toString(16)}}`
+  ));
+}
+
+/** Approval state lives in the user config dir, never in the repository it is meant to protect. */
+function feedbackApprovalPath(directory: string): string {
+  const root = resolve(directory);
+  const key = createHash('sha256').update(root).digest('hex');
+  return join(getOmcConfigDir(), 'ralph-feedback-approvals', `${key}.json`);
+}
+
+/** Short approval code binding the exact ordered command list to the resolved directory. */
+export function feedbackApprovalCode(commands: readonly string[], directory: string): string {
+  return createHash('sha256')
+    .update(JSON.stringify([resolve(directory), ...commands]))
+    .digest('hex')
+    .slice(0, 12);
+}
+
+function sameCommands(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((command, index) => command === right[index]);
+}
+
+function readFeedbackApproval(directory: string): FeedbackApprovalRecord | null {
+  try {
+    const parsed = JSON.parse(readFileSync(feedbackApprovalPath(directory), 'utf8')) as Partial<FeedbackApprovalRecord>;
+    if (parsed.directory !== resolve(directory) || typeof parsed.code !== 'string' || !Array.isArray(parsed.commands) || !parsed.commands.every((command) => typeof command === 'string')) return null;
+    return {
+      directory: parsed.directory,
+      code: parsed.code,
+      commands: [...parsed.commands],
+      ...(typeof parsed.source === 'string' ? { source: parsed.source } : {}),
+      approvedAt: typeof parsed.approvedAt === 'string' ? parsed.approvedAt : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeFeedbackApproval(directory: string, code: string, commands: readonly string[], source: string, now: Date): boolean {
+  try {
+    atomicWriteJsonSync(feedbackApprovalPath(directory), {
+      directory: resolve(directory),
+      code,
+      commands: [...commands],
+      source,
+      approvedAt: now.toISOString(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function describeFeedbackSource(source: FeedbackCommandSource | undefined): string {
+  if (!source) return 'unknown source';
+  if (source.kind === 'prd') return source.path ?? 'prd.json';
+  if (source.kind === 'package') return source.path ?? 'package.json';
+  if (source.kind === 'afk') return `launcher --verify list (${RALPH_AFK_FEEDBACK_ENV})`;
+  return 'ralph loop gate commands (pinned before the first worker session)';
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The options of a refused `ralph verify` call that its approval command must keep, so that it does what that call would have done. */
+interface KeptVerifyOptions { writeBaseline?: boolean; timeout?: string; fresh?: boolean; json?: boolean }
+
+function approvalCommand(approvalCode: string, sessionId?: string, kept: KeptVerifyOptions = {}): string {
+  return [
+    `omc ralph verify --approve ${approvalCode}`,
+    ...(sessionId ? [`--session ${shellQuote(sessionId)}`] : []),
+    ...(kept.writeBaseline ? ['--write-baseline'] : []),
+    ...(kept.timeout !== undefined ? [`--timeout ${Number(kept.timeout)}`] : []),
+    ...(kept.fresh ? ['--fresh'] : []),
+    ...(kept.json ? ['--json'] : []),
+  ].join(' ');
+}
+
+/**
+ * The approval check shared by `omc ralph verify`, `omc ralph loop` and
+ * `omc ralph from-map --launch`. `approve` records the exact command list for
+ * the resolved directory when its code matches; every refusal names the exact
+ * command to run, including the resolved `--session` (shell-quoted) when the
+ * commands came from a session-selected PRD.
+ */
+function checkPrdFeedbackApproval(
+  commands: readonly string[],
+  directory: string,
+  source: FeedbackCommandSource | undefined,
+  approve: boolean | string | undefined,
+  now: Date,
+  sessionId?: string,
+  retryWith: (approvalCode: string, sessionId?: string) => string = approvalCommand,
+): { ok: true } | { ok: false; message: string } {
+  const approvalCode = feedbackApprovalCode(commands, directory);
+  const approval = readFeedbackApproval(directory);
+  const approved = approval !== null && approval.code === approvalCode && sameCommands(approval.commands, commands);
+  const retry = retryWith(approvalCode, sessionId);
+  const approveProvided = approve !== undefined && approve !== false;
+  if (approveProvided) {
+    const supplied = typeof approve === 'string' ? approve.trim() : '';
+    if (supplied === '') {
+      return { ok: false, message: `--approve requires the approval code printed with the current repository-supplied feedback commands (approval code: ${approvalCode}); run ${retry}` };
+    }
+    if (supplied !== approvalCode) {
+      return { ok: false, message: `the approval code does not match the current repository-supplied feedback commands (approval code: ${approvalCode}); review the commands and their source (${commandText(describeFeedbackSource(source))}) and run ${retry}` };
+    }
+    if (!writeFeedbackApproval(directory, approvalCode, commands, describeFeedbackSource(source), now)) {
+      return { ok: false, message: `could not record approval for the repository-supplied feedback commands (${feedbackApprovalPath(directory)}); after fixing the store, run ${retry}` };
+    }
+    return { ok: true };
+  }
+  if (approved) return { ok: true };
+  const changed = approval !== null && (!sameCommands(approval.commands, commands) || approval.code !== approvalCode);
+  const reason = changed
+    ? 'the repository-supplied feedback commands changed since they were approved'
+    : 'the repository-supplied feedback commands are not approved';
+  const strictNote = process.env.OMC_SECURITY === 'strict'
+    ? '; OMC_SECURITY=strict refuses unapproved repository-supplied commands'
+    : '';
+  return { ok: false, message: `${reason}${strictNote}; review the commands and their source (${commandText(describeFeedbackSource(source))}), then run ${retry}` };
+}
+
+/**
+ * Displays repository-PRD feedback commands with their source and approval
+ * code, then checks the shared approval record. Returns the refusal message,
+ * or null when the commands are approved (or their source is not the PRD).
+ */
+function displayAndCheckPrdFeedbackApproval(
+  commands: readonly string[],
+  directory: string,
+  source: FeedbackCommandSource | undefined,
+  options: { approve?: boolean | string; sessionId?: string; now?: Date; label?: string; stream?: 'stdout' | 'stderr'; retryWith?: (approvalCode: string) => string } = {},
+): string | null {
+  if (source?.kind !== 'prd' || commands.length === 0) return null;
+  const approvalCode = feedbackApprovalCode(commands, directory);
+  printFeedbackPlan(commands, source, options.stream ?? 'stderr', approvalCode, options.label);
+  const outcome = checkPrdFeedbackApproval(commands, directory, source, options.approve, options.now ?? new Date(), options.sessionId, options.retryWith);
+  return outcome.ok ? null : outcome.message;
+}
+
+function printFeedbackPlan(commands: readonly string[], source: FeedbackCommandSource | undefined, stream: 'stdout' | 'stderr', approvalCode?: string, label = 'ralph verify'): void {
+  if (commands.length === 0) return;
+  const write = stream === 'stderr' ? (line: string) => console.error(line) : (line: string) => console.log(line);
+  write(`${label}: ${commands.length} feedback command(s) from ${commandText(describeFeedbackSource(source))}:`);
+  for (const command of commands) write(`  ${commandText(command)}`);
+  if (approvalCode) write(`  approval code: ${approvalCode}`);
 }
 
 const SHELL_MISSING_COMMAND_PATTERN = /^(?:[^:\r\n]*\/)?(?:sh|bash):\s*(?:(?:line\s+)?\d+:\s*)?[^:\r\n]+:\s*(?:command not found|not found)\s*$|^(?:zsh:\s*)?(?:(?:line\s+)?\d+:\s*)?command not found:\s*\S+\s*$|^['"][^'"\r\n]+['"] is not recognized as an internal or external command\b/im;
@@ -521,7 +734,7 @@ export function resolveFeedbackTimeoutMs(raw?: string): number | null {
  * a command such as `npm test` still runs the package.json script, which a worker
  * can rewrite. Package scripts are not read as a gate source.
  */
-export function loopGateCommands(directory: string): LoopGate {
+export function loopGateCommands(directory: string, options: { approve?: boolean | string; sessionId?: string; now?: Date } = {}): LoopGate {
   if (resolveFeedbackTimeoutMs() === null) {
     return { commands: [], prd: null, error: 'OMC_RALPH_VERIFY_TIMEOUT_SECONDS must be a positive number of seconds' };
   }
@@ -534,8 +747,20 @@ export function loopGateCommands(directory: string): LoopGate {
   if (commands.length !== declared.length) {
     // A command the gate would not run is an error, not a silent drop: the loop never passes with fewer checks than the PRD declares.
     const rejected = declared.filter((command) => afkFeedbackCommands([command]).length === 0);
-    const reason = rejected.length > 0 ? rejected.join('; ') : `more than ${MAX_VERIFY_COMMANDS} commands`;
+    const reason = rejected.length > 0 ? rejected.map(commandText).join('; ') : `more than ${MAX_VERIFY_COMMANDS} commands`;
     return { commands: [], prd: prd ?? null, error: `the PRD's feedbackCommands are not all accepted by the loop gate (${reason})` };
+  }
+  const approvalRefusal = displayAndCheckPrdFeedbackApproval(commands, directory, { kind: 'prd', path: prdPath }, {
+    approve: options.approve,
+    sessionId: options.sessionId,
+    now: options.now,
+    label: 'ralph loop',
+    stream: 'stderr',
+    // Without a session, `ralph verify` can select the PRD of a recorded session instead of the one the loop reads.
+    retryWith: (code) => `the same omc ralph loop command again with --approve ${code}`,
+  });
+  if (approvalRefusal !== null) {
+    return { commands: [], prd: prd ?? null, error: approvalRefusal };
   }
   return { commands, prd: prd ?? null };
 }
@@ -709,7 +934,7 @@ export function ralphCloseout(
 }
 
 /** The verify action, extracted so tests can drive it directly. Exit code is the contract. */
-export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
+export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeout?: string; timeoutMs?: number; fresh?: boolean; approve?: boolean | string; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
   const stateRoot = getOmcRoot(directory);
   let sessionId = options.session ?? process.env.OMC_SESSION_ID ?? '';
   if (sessionId) {
@@ -741,8 +966,8 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
   const readCurrentBaseline = () => (path ? readBaseline(path) : null);
   const baseline = readCurrentBaseline();
   // The loop's SHIP gate passes its commands in: it must not read the session PRD, which the worker can rewrite.
-  const resolution: { commands: string[]; prdError?: string } = options.trustedCommands
-    ? { commands: options.trustedCommands }
+  const resolution: FeedbackCommandsResolution = options.trustedCommands
+    ? { commands: options.trustedCommands, source: { kind: 'loop' } }
     : resolveFeedbackCommands(directory, sessionId || undefined);
   if (resolution.prdError) {
     console.error(`omc ralph verify: ${resolution.prdError}`);
@@ -752,6 +977,22 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     return 1;
   }
   const commands = resolution.commands;
+  const requiresApproval = resolution.source?.kind === 'prd' && commands.length > 0;
+  const approvalCode = requiresApproval ? feedbackApprovalCode(commands, directory) : undefined;
+  printFeedbackPlan(commands, resolution.source, options.json ? 'stderr' : 'stdout', approvalCode);
+  if (requiresApproval && approvalCode) {
+    const safeCommands = commands.map(commandText);
+    const refuse = (message: string): number => {
+      console.error(`omc ralph verify refused: ${message}`);
+      if (options.json) {
+        console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(baseline), commands: [], refusedCommands: safeCommands, approvalCode, newFailures: [], resolvedFailures: [], unrunnableCommands: [], error: message }));
+      }
+      return 1;
+    };
+    const outcome = checkPrdFeedbackApproval(commands, directory, resolution.source, options.approve, now, sessionId || undefined,
+      (code, session) => approvalCommand(code, session, options));
+    if (!outcome.ok) return refuse(outcome.message);
+  }
 
   // The loop's SHIP gate (trustedCommands) judges exit codes only. A worker can rewrite the baseline and the closeout record, and the
   // loop's reviewer closes the iteration, so neither applies; a gate run is never reused from memory.
@@ -804,7 +1045,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       for (const command of failing) {
         const entry = current[command];
         const state = entry.timedOut ? 'timed out' : entry.unrunnable ? 'could not run' : entry.exitCode !== undefined ? `exit ${entry.exitCode}` : 'no exit code';
-        console.log(`  failed (${state}): ${command}`);
+        console.log(`  failed (${state}): ${commandText(command)}`);
         for (const signature of entry.signatures) console.log(`    ${signature}`);
       }
       return 1;
@@ -813,7 +1054,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       const result = path ? recordBaseline(path, current, now) : { written: false, added: 0, removed: 0 };
       const { written, previousPath } = result;
       const transitionNote = result.becameUnrunnable?.length
-        ? `, ${result.becameUnrunnable.length} command${result.becameUnrunnable.length === 1 ? '' : 's'} became unrunnable (${result.becameUnrunnable.join(', ')})`
+        ? `, ${result.becameUnrunnable.length} command${result.becameUnrunnable.length === 1 ? '' : 's'} became unrunnable (${result.becameUnrunnable.map(commandText).join(', ')})`
         : '';
       const note = written
         ? previousPath
@@ -822,7 +1063,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         : path
           ? 'could not write a baseline'
           : 'could not write a baseline (no session id; pass --session)';
-      if (options.json) console.log(JSON.stringify({ sessionId: sessionId || null, baselineWritten: written, previousPath: previousPath ?? null, added: result.added, removed: result.removed, becameUnrunnable: result.becameUnrunnable ?? [], commands, signatures: Object.fromEntries(Object.entries(current).map(([c, e]) => [c, e.signatures.length])), unrunnableCommands }));
+      if (options.json) console.log(JSON.stringify({ sessionId: sessionId || null, baselineWritten: written, previousPath: previousPath ?? null, added: result.added, removed: result.removed, becameUnrunnable: (result.becameUnrunnable ?? []).map(commandText), commands: commands.map(commandText), signatures: Object.fromEntries(Object.entries(current).map(([c, e]) => [commandText(c), e.signatures.length])), unrunnableCommands: unrunnableCommands.map(commandText) }));
       else console.log(`ralph verify: ${note}`);
       return written ? 0 : 1;
     }
@@ -846,12 +1087,12 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     // When no feedback commands exist, still emit JSON with closeout judgment.
     if (options.json) {
       const noCommandsNote = commands.length === 0 ? 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts' : null;
-      console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands, newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands, timedOutCommands, reusedCommands, closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
+      console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands: commands.map(commandText), newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands: unrunnableCommands.map(commandText), timedOutCommands: timedOutCommands.map(commandText), reusedCommands: reusedCommands.map(commandText), closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
       const failed = diff.newSignatures.length > 0 || timedOutCommands.length > 0 || closeoutBlocked;
       if (!failed) deactivateAfterSuccessfulVerification();
       return failed ? 1 : 0;
     }
-    for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${command}" from ${cachePath} (same HEAD and tree)`);
+    for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${commandText(command)}" from ${cachePath} (same HEAD and tree)`);
     // Report no commands case only when not outputting JSON (JSON case is above).
     if (commands.length === 0) {
       const message = 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts';
@@ -869,7 +1110,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     if (timedOutCommands.length > 0) {
       const budgetSeconds = Math.round((options.timeoutMs ?? DEFAULT_FEEDBACK_TIMEOUT_MS) / 1000);
       console.log(`ralph verify: ${timedOutCommands.length} feedback command(s) timed out after ${budgetSeconds}s; the gate could not complete`);
-      for (const command of timedOutCommands) console.log(`  timed out: ${command}`);
+      for (const command of timedOutCommands) console.log(`  timed out: ${commandText(command)}`);
       console.log('  raise the budget with --timeout <seconds> or OMC_RALPH_VERIFY_TIMEOUT_SECONDS');
       const otherNew = diff.newSignatures.filter((signature) => !signature.endsWith(': <command timed out>'));
       if (otherNew.length > 0 && gateBaseline) {
@@ -904,7 +1145,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const stillUnrunnable = unrunnableCommands.filter((command) => gateBaseline.commands[command]?.unrunnable);
     if (stillUnrunnable.length > 0) {
       console.log(`ralph verify: ${stillUnrunnable.length} feedback command(s) remain unrunnable; no comparison was possible`);
-      for (const command of stillUnrunnable) console.log(`  unavailable: ${command}`);
+      for (const command of stillUnrunnable) console.log(`  unavailable: ${commandText(command)}`);
       if (closeoutNote) console.log(`ralph verify: ${closeoutNote}`);
       if (!closeoutBlocked) deactivateAfterSuccessfulVerification();
       return closeoutBlocked ? 1 : 0;
