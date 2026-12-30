@@ -81,7 +81,7 @@ export const guide: GuideFile = {
       does: 'You get omc ralph loop, which works on one task in rounds. A new Claude session does the work, a second one with no file-editing tools reviews it, and its notes go to the next round. The loop ends when the reviewer accepts and every check command in your task file succeeds.',
       when: 'A refactoring needs several attempts, and by the third one the old conversation is full of dead ends.',
       example: 'omc ralph loop "move the date helpers to one file" --max-iterations 3 asks you to confirm up to 6 sessions and then starts.',
-      after: 'Two paid sessions a round; 10 rounds by default, at most 20. A hard cost limit set in OMC may not stop them. Workers edit files without asking. It starts only if prd.json, the project\'s task file, lists feedbackCommands; package.json scripts do not count. A worker that needs your decision ends the loop.',
+      after: 'Two paid sessions a round; 10 rounds by default, at most 20. A hard cost limit set in OMC may not stop them. Workers edit files without asking. It starts only if prd.json, the project\'s task file, lists feedbackCommands and you approved them; package.json scripts do not count. A worker that needs you ends the loop.',
       with: [
         { feature: 'afk-user-settings', why: 'Worker sessions then load your own settings and hooks, which they skip otherwise.' },
       ],

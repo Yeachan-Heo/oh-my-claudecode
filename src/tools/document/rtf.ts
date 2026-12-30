@@ -213,8 +213,9 @@ function endOfGroup(src: string, start: number): number {
 }
 
 /**
- * The index after the `count` characters that a \u escape replaces: each is one character or one \'hh escape. Line
- * breaks are not text in RTF, so a generator may put one between the escape and its fallback; they are skipped uncounted.
+ * The index after the `count` characters that a \u escape replaces: each is one character, one \'hh escape, or one
+ * escaped \\, \{ or \} (two source characters). Line breaks are not text in RTF, so a generator may put one between the
+ * escape and its fallback; they are skipped uncounted.
  */
 function skipFallback(src: string, start: number, count: number): number {
   let i = start;
@@ -224,6 +225,9 @@ function skipFallback(src: string, start: number, count: number): number {
     if (c === '\r' || c === '\n') i++;
     else if (c === '\\' && src[i + 1] === "'") {
       i += 4;
+      units++;
+    } else if (c === '\\' && (src[i + 1] === '\\' || src[i + 1] === '{' || src[i + 1] === '}')) {
+      i += 2;
       units++;
     } else if (c === '\\' || c === '{' || c === '}') break;
     else {

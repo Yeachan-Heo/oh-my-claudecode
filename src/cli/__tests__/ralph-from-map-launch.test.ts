@@ -119,7 +119,7 @@ describe('ralph from-map --launch: the feedback commands reach the launched run'
       expect(output).toContain('node --version');
       expect(output).toContain(join(dir, 'prd.json'));
       expect(approvalCodeFrom(output)).toMatch(/^[0-9a-f]{12}$/i);
-      expect(output).toContain(`omc ralph verify --approve ${approvalCodeFrom(output)} --session '${SESSION}'`);
+      expect(output).toContain(`run the same omc ralph from-map command again with --approve ${approvalCodeFrom(output)}`);
     } finally {
       process.chdir(previousCwd);
     }

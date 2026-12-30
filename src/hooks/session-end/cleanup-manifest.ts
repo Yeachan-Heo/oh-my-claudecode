@@ -4,6 +4,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 export type SessionEndActionName = 'foreground-cleanup' | 'wiki-capture' | 'team-cleanup' | 'python-cleanup' | 'reply-cleanup' | 'callback' | 'notification' | 'openclaw' | 'spawn-next';
@@ -36,10 +37,12 @@ export interface SessionEndJobV1 {
   provenance?: string;
 }
 
-/** The switch and routing of an OpenClaw wake. They belong to the session that ends; tokens are never stored. */
+/** The switch and routing of an OpenClaw wake. They belong to the session that ends; tokens are never stored. The config path is made absolute here, because the worker that runs the job may have another working directory or CLAUDE_CONFIG_DIR. */
 export const OPENCLAW_ENVIRONMENT_KEYS = ['OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OPENCLAW_REPLY_CHANNEL', 'OPENCLAW_REPLY_TARGET', 'OPENCLAW_REPLY_THREAD', 'TMUX', 'TMUX_PANE'] as const;
 function openClawEnvironmentSnapshot(): Record<string, string> {
-  return Object.fromEntries(OPENCLAW_ENVIRONMENT_KEYS.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
+  const snapshot: Record<string, string> = Object.fromEntries(OPENCLAW_ENVIRONMENT_KEYS.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
+  if (process.env.OMC_OPENCLAW === '1') snapshot.OMC_OPENCLAW_CONFIG = path.resolve(process.env.OMC_OPENCLAW_CONFIG || path.join(getClaudeConfigDir(), 'omc_config.openclaw.json'));
+  return snapshot;
 }
 
 const ACTIONS: Array<[SessionEndActionName, 'required' | 'best-effort']> = [
@@ -175,7 +178,7 @@ function writeSignedJob(jobPath: string, job: SessionEndJobV1): SessionEndJobV1 
 function readPath(jobPath: string): SessionEndJobV1 | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(jobPath, 'utf8')) as SessionEndJobV1 | null;
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.provenance !== 'string') return null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.provenance !== 'string' || parsed.sessionId !== path.basename(jobPath, '.json')) return null;
     const { provenance, ...unsigned } = parsed;
     const expected = jobProvenanceDigest(jobPath, unsigned);
     const actualBytes = Buffer.from(provenance, 'utf8');

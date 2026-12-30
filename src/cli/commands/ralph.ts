@@ -239,7 +239,7 @@ Examples:
   the launcher's declared --verify commands run. Repository-supplied PRD
   feedbackCommands are printed with their source before anything runs and need
   approval with --approve <code>; the refusal prints the exact approval
-  command, including a shell-quoted --session <id> when the PRD came from that
+  command, including --session <id> (quoted if needed) when the PRD came from that
   session, and the --write-baseline, --timeout, --fresh and --json of the
   refused call. Run it as printed: without --write-baseline no baseline is
   recorded. The approval code is a digest of the exact ordered command list and
@@ -381,6 +381,7 @@ Examples:
           approve: options.approve,
           sessionId,
           label: 'ralph from-map',
+          retryWith: (code) => `the same omc ralph from-map command again with --approve ${code}`,
           stream: options.json ? 'stderr' : 'stdout',
         });
         if (approvalRefusal !== null) {
@@ -549,12 +550,18 @@ interface FeedbackApprovalRecord {
   approvedAt: string;
 }
 
+/** What `readFeedbackApproval` found: the record, or why the stored approval could not be read. */
+interface FeedbackApprovalRead {
+  record: FeedbackApprovalRecord | null;
+  readFailure: string | null;
+}
+
 /**
- * A command as the user must see it before approving: every character that is invisible or reorders text is shown as an
- * escape. Stricter than `terminalText`, which other commands use for prose, where joiners belong to words and emoji.
+ * A command as the user must see it before approving: every character that is invisible, reorders text, or is a space other
+ * than U+0020 is shown as an escape. Stricter than `terminalText`, which other commands use for prose, where joiners belong to words and emoji.
  */
 function commandText(value: string): string {
-  return terminalText(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, (character) => (
+  return terminalText(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?!\u0020)\p{Zs}/gu, (character) => (
     `\\u{${character.codePointAt(0)!.toString(16)}}`
   ));
 }
@@ -578,23 +585,39 @@ function sameCommands(left: readonly string[], right: readonly string[]): boolea
   return left.length === right.length && left.every((command, index) => command === right[index]);
 }
 
-function readFeedbackApproval(directory: string): FeedbackApprovalRecord | null {
+/** Why a store access failed: the error code when it has one, otherwise its message, escaped for display. */
+function storeErrorCause(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code === 'string') return code;
+  return commandText(error instanceof Error ? error.message : String(error));
+}
+
+/** A missing approval file is no approval; any other read or parse failure is reported as a broken store. */
+function readFeedbackApproval(directory: string): FeedbackApprovalRead {
+  let parsed: Partial<FeedbackApprovalRecord> | null;
   try {
-    const parsed = JSON.parse(readFileSync(feedbackApprovalPath(directory), 'utf8')) as Partial<FeedbackApprovalRecord>;
-    if (parsed.directory !== resolve(directory) || typeof parsed.code !== 'string' || !Array.isArray(parsed.commands) || !parsed.commands.every((command) => typeof command === 'string')) return null;
-    return {
+    parsed = JSON.parse(readFileSync(feedbackApprovalPath(directory), 'utf8')) as Partial<FeedbackApprovalRecord> | null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return { record: null, readFailure: null };
+    return { record: null, readFailure: storeErrorCause(error) };
+  }
+  if (parsed === null || parsed.directory !== resolve(directory) || typeof parsed.code !== 'string' || !Array.isArray(parsed.commands) || !parsed.commands.every((command) => typeof command === 'string')) {
+    return { record: null, readFailure: null };
+  }
+  return {
+    record: {
       directory: parsed.directory,
       code: parsed.code,
       commands: [...parsed.commands],
       ...(typeof parsed.source === 'string' ? { source: parsed.source } : {}),
       approvedAt: typeof parsed.approvedAt === 'string' ? parsed.approvedAt : '',
-    };
-  } catch {
-    return null;
-  }
+    },
+    readFailure: null,
+  };
 }
 
-function writeFeedbackApproval(directory: string, code: string, commands: readonly string[], source: string, now: Date): boolean {
+/** Records the approval; returns why it could not be stored, or null on success. */
+function writeFeedbackApproval(directory: string, code: string, commands: readonly string[], source: string, now: Date): string | null {
   try {
     atomicWriteJsonSync(feedbackApprovalPath(directory), {
       directory: resolve(directory),
@@ -603,9 +626,9 @@ function writeFeedbackApproval(directory: string, code: string, commands: readon
       source,
       approvedAt: now.toISOString(),
     });
-    return true;
-  } catch {
-    return false;
+    return null;
+  } catch (error) {
+    return storeErrorCause(error);
   }
 }
 
@@ -617,7 +640,9 @@ function describeFeedbackSource(source: FeedbackCommandSource | undefined): stri
   return 'ralph loop gate commands (pinned before the first worker session)';
 }
 
+/** A plain word is printed as it is: cmd.exe would pass single quotes on as part of the value. */
 function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) return value;
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -629,7 +654,7 @@ function approvalCommand(approvalCode: string, sessionId?: string, kept: KeptVer
     `omc ralph verify --approve ${approvalCode}`,
     ...(sessionId ? [`--session ${shellQuote(sessionId)}`] : []),
     ...(kept.writeBaseline ? ['--write-baseline'] : []),
-    ...(kept.timeout !== undefined ? [`--timeout ${Number(kept.timeout)}`] : []),
+    ...(kept.timeout?.trim() ? [`--timeout ${Number(kept.timeout)}`] : []),
     ...(kept.fresh ? ['--fresh'] : []),
     ...(kept.json ? ['--json'] : []),
   ].join(' ');
@@ -639,7 +664,7 @@ function approvalCommand(approvalCode: string, sessionId?: string, kept: KeptVer
  * The approval check shared by `omc ralph verify`, `omc ralph loop` and
  * `omc ralph from-map --launch`. `approve` records the exact command list for
  * the resolved directory when its code matches; every refusal names the exact
- * command to run, including the resolved `--session` (shell-quoted) when the
+ * command to run, including the resolved `--session` (quoted if needed) when the
  * commands came from a session-selected PRD.
  */
 function checkPrdFeedbackApproval(
@@ -652,7 +677,8 @@ function checkPrdFeedbackApproval(
   retryWith: (approvalCode: string, sessionId?: string) => string = approvalCommand,
 ): { ok: true } | { ok: false; message: string } {
   const approvalCode = feedbackApprovalCode(commands, directory);
-  const approval = readFeedbackApproval(directory);
+  const stored = readFeedbackApproval(directory);
+  const approval = stored.record;
   const approved = approval !== null && approval.code === approvalCode && sameCommands(approval.commands, commands);
   const retry = retryWith(approvalCode, sessionId);
   const approveProvided = approve !== undefined && approve !== false;
@@ -664,16 +690,19 @@ function checkPrdFeedbackApproval(
     if (supplied !== approvalCode) {
       return { ok: false, message: `the approval code does not match the current repository-supplied feedback commands (approval code: ${approvalCode}); review the commands and their source (${commandText(describeFeedbackSource(source))}) and run ${retry}` };
     }
-    if (!writeFeedbackApproval(directory, approvalCode, commands, describeFeedbackSource(source), now)) {
-      return { ok: false, message: `could not record approval for the repository-supplied feedback commands (${feedbackApprovalPath(directory)}); after fixing the store, run ${retry}` };
+    const writeFailure = writeFeedbackApproval(directory, approvalCode, commands, describeFeedbackSource(source), now);
+    if (writeFailure !== null) {
+      return { ok: false, message: `could not record approval for the repository-supplied feedback commands (${feedbackApprovalPath(directory)}: ${writeFailure}); after fixing the store, run ${retry}` };
     }
     return { ok: true };
   }
   if (approved) return { ok: true };
   const changed = approval !== null && (!sameCommands(approval.commands, commands) || approval.code !== approvalCode);
-  const reason = changed
-    ? 'the repository-supplied feedback commands changed since they were approved'
-    : 'the repository-supplied feedback commands are not approved';
+  const reason = stored.readFailure !== null
+    ? `the stored approval could not be read (${feedbackApprovalPath(directory)}: ${stored.readFailure}), so the repository-supplied feedback commands are not approved`
+    : changed
+      ? 'the repository-supplied feedback commands changed since they were approved'
+      : 'the repository-supplied feedback commands are not approved';
   const strictNote = process.env.OMC_SECURITY === 'strict'
     ? '; OMC_SECURITY=strict refuses unapproved repository-supplied commands'
     : '';

@@ -7,6 +7,8 @@ import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { openBoard, type Board, type BoardLease } from '../store.js';
 
 const SHORT_LEASE_MS = 200;
+/** Lease of the board that finishes a late task. done extends the expired lease by it, so the done step has this long. */
+const DONE_LEASE_MS = 10_000;
 const DEFAULT_LEASE_MS = 4 * 60 * 60 * 1000;
 
 let dir: string;
@@ -131,7 +133,13 @@ describe('board store', () => {
     const lease = await claimOk(board, '1', 'w1');
     await sleep(SHORT_LEASE_MS + 100);
 
-    expect(await board.done('1', lease, 'late')).toMatchObject({ ok: true, task: { status: 'completed', result: 'late' } });
+    // The short lease has run out. done extends it by the lease of the board it is called on, so it runs on a board
+    // with DONE_LEASE_MS over the same directory.
+    const doneBoard = openFor(DONE_LEASE_MS);
+    expect(await doneBoard.done('1', lease, 'late')).toMatchObject({
+      ok: true,
+      task: { status: 'completed', result: 'late' },
+    });
   });
 
   it('the old token fails after a takeover', async () => {
