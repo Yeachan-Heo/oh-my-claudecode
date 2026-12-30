@@ -3418,17 +3418,20 @@ export async function startMergeOrchestrator(
     }
   }
 
-  /** True when a leader commit the worker still contains has no commit or patch the leader lacks. */
+  /**
+   * True when merging a dropped leader commit again would change nothing in the leader, so a worker that contains it
+   * cannot bring removed work back. Patch ids do not show this: a copy may have been reverted since, and a dropped merge
+   * may have had changes of its own. False on a conflict, and with a Git older than 2.38, which cannot tell.
+   */
   function formerLeaderCommitRestored(staleBaseSha: string, leaderSha: string): boolean {
-    const missing = patchSetNotIn(staleBaseSha, leaderSha);
-    // A merge commit whose parents are both on the leader adds no change of its own.
-    if (missing.commitCount === 0) return true;
-    if (missing.ids.size === 0) return false;
-    const leader = patchSetNotIn(leaderSha, staleBaseSha);
-    for (const [patchId, count] of missing.counts) {
-      if ((leader.counts.get(patchId) ?? 0) < count) return false;
+    try {
+      const merged = gitOutput(config.repoRoot, 'merge-tree', '--write-tree', '--no-messages', leaderSha, staleBaseSha);
+      return merged === gitOutput(config.repoRoot, 'rev-parse', '--verify', `${leaderSha}^{tree}`);
+    } catch (err) {
+      const { status, stderr } = err as { status?: number; stderr?: Buffer | string };
+      if (status === 1 || /--write-tree|^usage:/m.test(String(stderr ?? ''))) return false;
+      throw err;
     }
-    return true;
   }
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
