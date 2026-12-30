@@ -805,7 +805,6 @@ export async function startMergeOrchestrator(
 
   /** Tells the leader once why a worker without a usable base is not merged. */
   async function reportUnknownBase(entry: WorkerEntry, tips: WorkerTips): Promise<void> {
-    const owed = entry.noticeOwed;
     entry.noticeOwed = false;
     const { lookalike } = entry;
     const baseSha = entry.baseSha ?? entry.reportBaseSha;
@@ -833,8 +832,9 @@ export async function startMergeOrchestrator(
       if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
       staleBaseSha = formerLeaderCommit(tips);
     } catch {
-      // Git could not tell; the next check of this worker tries again.
-      entry.noticeOwed = owed;
+      // Git could not tell; the message is owed until a later check can.
+      entry.noticeOwed = true;
+      entry.consecutiveFailures += 1;
       return;
     }
     // The branch still ends at a former leader commit: there is no worker commit to hold yet.
@@ -1650,8 +1650,8 @@ export async function startMergeOrchestrator(
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
-      savedNotices.delete(workerName);
-      if (workers.delete(workerName)) persistState();
+      const hadNotice = savedNotices.delete(workerName);
+      if (workers.delete(workerName) || hadNotice) persistState();
     },
 
     setPaused(value: boolean): void {
