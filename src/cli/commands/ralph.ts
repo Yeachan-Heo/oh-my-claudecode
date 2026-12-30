@@ -22,10 +22,10 @@
  *   therefore injects `--no-deslop`; HITL ralph runs keep the pass.
  */
 
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'fs';
+import { dirname, join, resolve } from 'path';
 import type { Command } from 'commander';
 import { getSkillsDir } from '../../features/builtin-skills/skills.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
@@ -48,6 +48,7 @@ import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPro
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
 import { ralphLoopCommand, type LoopGate } from './ralph-loop.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
+import { getOmcConfigDir } from '../../utils/config-dir.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
 const RALPH_AFK_READONLY_GIT = ['git status', 'git log', 'git diff', 'git rev-parse', 'git show', 'git merge-base'];
@@ -223,6 +224,7 @@ Examples:
     .option('--write-baseline', 'Record the current failures as the session baseline instead of judging')
     .option('--timeout <seconds>', 'Per-command timeout in seconds (default 600; env OMC_RALPH_VERIFY_TIMEOUT_SECONDS)')
     .option('--fresh', 'Run every feedback command even when a remembered result matches the HEAD and tree (env OMC_RALPH_VERIFY_REUSE=1)')
+    .option('--approve', 'Approve the repository-supplied feedbackCommands in the PRD for this directory (re-approval is required when the list changes)')
     .addHelpText('after', `
 Examples:
   $ omc ralph verify --write-baseline     Record the baseline (Step 1f, first iteration)
@@ -233,12 +235,16 @@ Examples:
   $ omc ralph verify --timeout 1800       Allow 30 minutes per feedback command
   Feedback commands come from the PRD's feedbackCommands, falling back to
   package.json build/lint/test scripts. Inside an \`omc ralph afk\` session only
-  the launcher's declared --verify commands run. A missing baseline is not a failure:
+  the launcher's declared --verify commands run. Repository-supplied PRD
+  feedbackCommands are printed with their source before anything runs and need
+  approval with --approve; the approval is tied to the exact command list, so a
+  changed list asks again. OMC_SECURITY=strict refuses unapproved PRD commands.
+  A missing baseline is not a failure:
   verify reports the current signatures as a baseline candidate and exits 0.
   A command that exceeds the timeout is reported as timed out, not as a new
   failure: its partial output is discarded. Concurrent runs for one session are
   serialized; the second run exits 1 with a lock message.`)
-    .action((options: { json?: boolean; session?: string; writeBaseline?: boolean; timeout?: string; fresh?: boolean }) => {
+    .action((options: { json?: boolean; session?: string; writeBaseline?: boolean; timeout?: string; fresh?: boolean; approve?: boolean }) => {
       const timeoutMs = resolveFeedbackTimeoutMs(options.timeout);
       if (timeoutMs === null) {
         console.error('omc ralph verify: --timeout must be a positive number of seconds');
@@ -463,12 +469,25 @@ Examples:
  * package-script detection. A found but unreadable PRD returns its error
  * instead of falling through to package-script detection.
  */
-export function resolveFeedbackCommands(directory: string, sessionId?: string): { commands: string[]; prdError?: string } {
+export interface FeedbackCommandSource {
+  kind: 'prd' | 'package' | 'afk' | 'loop';
+  /** The file the commands came from, when they came from a repository file. */
+  path?: string;
+}
+
+export interface FeedbackCommandsResolution {
+  commands: string[];
+  source?: FeedbackCommandSource;
+  prdError?: string;
+}
+
+export function resolveFeedbackCommands(directory: string, sessionId?: string): FeedbackCommandsResolution {
   const afk = process.env[RALPH_AFK_FEEDBACK_ENV];
   if (afk !== undefined) {
     try {
       const parsed: unknown = JSON.parse(afk);
-      return { commands: Array.isArray(parsed) ? afkFeedbackCommands(parsed.filter((c): c is string => typeof c === 'string')) : [] };
+      const commands = Array.isArray(parsed) ? afkFeedbackCommands(parsed.filter((c): c is string => typeof c === 'string')) : [];
+      return commands.length > 0 ? { commands, source: { kind: 'afk' } } : { commands };
     } catch {
       return { commands: [] };
     }
@@ -477,20 +496,80 @@ export function resolveFeedbackCommands(directory: string, sessionId?: string): 
   if (prdPath) {
     const { prd, error } = readPrdFromPath(prdPath);
     if (error) return { commands: [], prdError: error };
-    if (prd?.feedbackCommands?.length) return { commands: [...prd.feedbackCommands] };
+    if (prd?.feedbackCommands?.length) return { commands: [...prd.feedbackCommands], source: { kind: 'prd', path: prdPath } };
   }
   try {
-    const pkg = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as { scripts?: Record<string, string> };
+    const packagePath = join(directory, 'package.json');
+    const pkg = JSON.parse(readFileSync(packagePath, 'utf8')) as { scripts?: Record<string, string> };
     const scripts = pkg.scripts ?? {};
     // Script NAMES are not commands — `test` is not an executable; the
     // detected entries must be runnable invocations.
     const commands = ['build', 'typecheck', 'lint', 'test', 'test:run']
       .filter((name) => typeof scripts[name] === 'string')
       .map((name) => `npm run ${name}`);
-    return { commands };
+    return commands.length > 0 ? { commands, source: { kind: 'package', path: packagePath } } : { commands };
   } catch {
     return { commands: [] };
   }
+}
+
+interface FeedbackApprovalRecord {
+  directory: string;
+  commands: string[];
+  source?: string;
+  approvedAt: string;
+}
+
+/** Approval state lives in the user config dir, never in the repository it is meant to protect. */
+function feedbackApprovalPath(directory: string): string {
+  const root = resolve(directory);
+  const key = createHash('sha256').update(root).digest('hex');
+  return join(getOmcConfigDir(), 'ralph-feedback-approvals', `${key}.json`);
+}
+
+function sameCommands(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((command, index) => command === right[index]);
+}
+
+function readFeedbackApproval(directory: string): FeedbackApprovalRecord | null {
+  try {
+    const parsed = JSON.parse(readFileSync(feedbackApprovalPath(directory), 'utf8')) as Partial<FeedbackApprovalRecord>;
+    if (parsed.directory !== resolve(directory) || !Array.isArray(parsed.commands) || !parsed.commands.every((command) => typeof command === 'string')) return null;
+    return {
+      directory: parsed.directory,
+      commands: [...parsed.commands],
+      ...(typeof parsed.source === 'string' ? { source: parsed.source } : {}),
+      approvedAt: typeof parsed.approvedAt === 'string' ? parsed.approvedAt : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeFeedbackApproval(directory: string, commands: readonly string[], source: string, now: Date): boolean {
+  try {
+    const path = feedbackApprovalPath(directory);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ directory: resolve(directory), commands: [...commands], source, approvedAt: now.toISOString() }, null, 2));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function describeFeedbackSource(source: FeedbackCommandSource | undefined): string {
+  if (!source) return 'unknown source';
+  if (source.kind === 'prd') return source.path ?? 'prd.json';
+  if (source.kind === 'package') return source.path ?? 'package.json';
+  if (source.kind === 'afk') return `launcher --verify list (${RALPH_AFK_FEEDBACK_ENV})`;
+  return 'ralph loop gate commands (pinned before the first worker session)';
+}
+
+function printFeedbackPlan(commands: readonly string[], source: FeedbackCommandSource | undefined, stream: 'stdout' | 'stderr'): void {
+  if (commands.length === 0) return;
+  const write = stream === 'stderr' ? (line: string) => console.error(line) : (line: string) => console.log(line);
+  write(`ralph verify: ${commands.length} feedback command(s) from ${describeFeedbackSource(source)}:`);
+  for (const command of commands) write(`  ${command}`);
 }
 
 const SHELL_MISSING_COMMAND_PATTERN = /^(?:[^:\r\n]*\/)?(?:sh|bash):\s*(?:(?:line\s+)?\d+:\s*)?[^:\r\n]+:\s*(?:command not found|not found)\s*$|^(?:zsh:\s*)?(?:(?:line\s+)?\d+:\s*)?command not found:\s*\S+\s*$|^['"][^'"\r\n]+['"] is not recognized as an internal or external command\b/im;
@@ -709,7 +788,7 @@ export function ralphCloseout(
 }
 
 /** The verify action, extracted so tests can drive it directly. Exit code is the contract. */
-export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
+export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean; approve?: boolean; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
   const stateRoot = getOmcRoot(directory);
   let sessionId = options.session ?? process.env.OMC_SESSION_ID ?? '';
   if (sessionId) {
@@ -741,8 +820,8 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
   const readCurrentBaseline = () => (path ? readBaseline(path) : null);
   const baseline = readCurrentBaseline();
   // The loop's SHIP gate passes its commands in: it must not read the session PRD, which the worker can rewrite.
-  const resolution: { commands: string[]; prdError?: string } = options.trustedCommands
-    ? { commands: options.trustedCommands }
+  const resolution: FeedbackCommandsResolution = options.trustedCommands
+    ? { commands: options.trustedCommands, source: { kind: 'loop' } }
     : resolveFeedbackCommands(directory, sessionId || undefined);
   if (resolution.prdError) {
     console.error(`omc ralph verify: ${resolution.prdError}`);
@@ -752,6 +831,35 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     return 1;
   }
   const commands = resolution.commands;
+  printFeedbackPlan(commands, resolution.source, options.json ? 'stderr' : 'stdout');
+  if (resolution.source?.kind === 'prd' && commands.length > 0) {
+    const approval = readFeedbackApproval(directory);
+    const approved = approval !== null && sameCommands(approval.commands, commands);
+    if (options.approve) {
+      if (!writeFeedbackApproval(directory, commands, describeFeedbackSource(resolution.source), now)) {
+        const message = `could not record approval for the repository-supplied feedback commands (${feedbackApprovalPath(directory)})`;
+        console.error(`omc ralph verify: ${message}`);
+        if (options.json) {
+          console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(baseline), commands: [], newFailures: [], resolvedFailures: [], unrunnableCommands: [], error: message }));
+        }
+        return 1;
+      }
+    } else if (!approved) {
+      const changed = approval !== null && !sameCommands(approval.commands, commands);
+      const reason = changed
+        ? 'the repository-supplied feedback commands changed since they were approved'
+        : 'the repository-supplied feedback commands are not approved';
+      const strictNote = process.env.OMC_SECURITY === 'strict'
+        ? '; OMC_SECURITY=strict refuses unapproved repository-supplied commands'
+        : '';
+      const message = `${reason}${strictNote}; review the commands and their source (${describeFeedbackSource(resolution.source)}), then run omc ralph verify with --approve`;
+      console.error(`omc ralph verify refused: ${message}`);
+      if (options.json) {
+        console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(baseline), commands: [], refusedCommands: commands, newFailures: [], resolvedFailures: [], unrunnableCommands: [], error: message }));
+      }
+      return 1;
+    }
+  }
 
   // The loop's SHIP gate (trustedCommands) judges exit codes only. A worker can rewrite the baseline and the closeout record, and the
   // loop's reviewer closes the iteration, so neither applies; a gate run is never reused from memory.

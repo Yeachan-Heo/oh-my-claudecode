@@ -84,7 +84,7 @@ describe('ralph verify in a plugin-only install (issue #4814)', () => {
     expect(omcProbe.error && 'code' in omcProbe.error ? omcProbe.error.code : undefined).toBe('ENOENT');
 
     writeFixture(project, 'FAIL env-specific baseline failure');
-    const baselineRun = runVerify(project, ['--write-baseline', '--session', session], env);
+    const baselineRun = runVerify(project, ['--write-baseline', '--approve', '--session', session], env);
     expect(baselineRun.status).toBe(0);
     const baselinePath = /baseline recorded at (.+)$/m.exec(baselineRun.stdout ?? '')?.[1]?.trim();
     expect(baselinePath).toBeTruthy();

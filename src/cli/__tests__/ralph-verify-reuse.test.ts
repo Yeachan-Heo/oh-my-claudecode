@@ -4,7 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { ralphCloseout, ralphVerify } from '../commands/ralph.js';
+import { ralphCloseout, ralphVerify as ralphVerifyBase } from '../commands/ralph.js';
+
+// These tests predate PRD feedback-command approval; they drive verify directly,
+// so auto-approve the fixture PRD. The approval contract has its own test file.
+const ralphVerify = (options: Parameters<typeof ralphVerifyBase>[0], directory?: string, now?: Date) => ralphVerifyBase({ approve: true, ...options }, directory, now);
 import { getStoryGoverningCriteriaRevision } from '../../hooks/ralph/prd.js';
 
 const tempRoots: string[] = [];
