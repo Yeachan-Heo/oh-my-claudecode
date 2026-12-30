@@ -654,14 +654,20 @@ function autoMergeCommandDirectory(cwd: string): AutoMergeCommandDirectory {
   );
 }
 
-/** Words split like sh does for whitespace, quotes, backslash and operators, including quoted scripts. */
-function shellWords(command: string): string[] {
+/**
+ * Words split like sh does for whitespace, quotes, backslash and operators. Quoted text can be a script, so it is
+ * split again, unless the whole word is a path: `"my file.txt"` does not name `file.txt`.
+ */
+function shellWords(command: string, isPath: (word: string) => boolean): string[] {
   const words: string[] = [];
   const scan = (text: string, depth: number): void => {
     let word = '';
+    let quoted: string[] = [];
     const flush = (): void => {
       if (word) words.push(word);
+      if (quoted.length > 0 && depth < 16 && !isPath(word)) for (const content of quoted) scan(content, depth + 1);
       word = '';
+      quoted = [];
     };
     for (let index = 0; index < text.length; index += 1) {
       const char = text[index]!;
@@ -700,7 +706,7 @@ function shellWords(command: string): string[] {
           content += inner;
         }
         word += content;
-        if (depth < 16) scan(content, depth + 1);
+        quoted.push(content);
         continue;
       }
       word += char;
@@ -731,10 +737,18 @@ function isLeaderOnlyCommandPath(cwd: string, word: string, incomingTree?: strin
   return !treeTracksPath(cwd, incomingTree, word);
 }
 
+/** Whether a word names a path in the leader checkout or in a tree the merge uses. */
+function isKnownCheckoutPath(cwd: string, word: string, incomingTree?: string): boolean {
+  if (!word || word.includes('\0')) return false;
+  return existsSync(cleanCheckoutPath(cwd, word).absolute)
+    || leaderTracksPath(cwd, word) || treeTracksPath(cwd, 'HEAD', word) || treeTracksPath(cwd, incomingTree, word);
+}
+
 function commandMentionsLeaderLiteralPath(cwd: string, command: string, incomingTree?: string): boolean {
   // An option or assignment can hold the path after `=`, as in --file=.git/extra.
-  return shellWords(command).some(word => [word, word.slice(word.indexOf('=') + 1)]
-    .some(path => isLeaderOnlyCommandPath(cwd, path, incomingTree)));
+  const candidates = (word: string): string[] => [word, word.slice(word.indexOf('=') + 1)];
+  return shellWords(command, word => candidates(word).some(path => isKnownCheckoutPath(cwd, path, incomingTree)))
+    .some(word => candidates(word).some(path => isLeaderOnlyCommandPath(cwd, path, incomingTree)));
 }
 
 function shellQuotePath(value: string): string {

@@ -626,6 +626,22 @@ describe('auto-merge leader command working directory', () => {
     expect(cwds).toContain(join(repoRoot, '.omc', 'team', fixture.teamName, 'merger'));
   });
 
+  it.each([
+    ['in double quotes', ': "0-marker file.txt"'],
+    ['in single quotes', ": '0-marker file.txt'"],
+    ['quoted in part', ': 0-marker" file.txt"'],
+    ['after an option', ': --file="0-marker file.txt"'],
+    ['inside a quoted script', `sh -c ': "0-marker file.txt"'`],
+  ])('does not split a tracked file name with a space %s', async (_name, smudge) => {
+    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, '0-marker file.txt'), 'tracked\n');
+    git(repoRoot, 'add', '0-marker file.txt');
+    git(repoRoot, 'commit', '-m', 'file name with a space');
+    writeFileSync(join(repoRoot, 'file.txt'), 'untracked\n');
+    const cwds = await mergeWithCwdRecorder(smudge);
+    expect(cwds).toContain(join(repoRoot, '.omc', 'team', fixture.teamName, 'merger'));
+  });
+
   it('mentions omc.autoMergeCommandDirectory when a risky filter fails at startup', async () => {
     const { repoRoot } = config;
     writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
