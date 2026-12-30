@@ -26,11 +26,9 @@ import type {
   FeatureGuide,
   FeatureView,
   Finding,
-  Mode,
   OnOff,
   PanelModel,
   ScreenDeps,
-  SettingView,
   Source,
   Switch,
   SwitchView,
@@ -38,10 +36,8 @@ import type {
 } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
-import { bundleCommand, conflictsOfFeature, type FeaturePlace, placesOfFeature } from './features-bundle.js';
-
-/** `on` and `off` are the state; `not set` leaves the code default; `other` is a value the registry does not know. */
-type StateWord = 'on' | 'off' | 'not set' | 'other';
+import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
+import type { Control, FeatureDetails, SettingDetails } from './features-bundle.js';
 
 const APPLY_NOTE: Record<FeatureView['appliesAfter'], string> = {
   restart: 'A change applies to the next Claude Code session.',
@@ -98,13 +94,6 @@ async function run(action: () => Promise<void> | void): Promise<void> {
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error), 1);
   }
-}
-
-/** `not set` means the code default decides, whatever the default is. */
-function stateWord(view: SwitchView): StateWord {
-  if (view.state === 'custom') return 'other';
-  if (view.state === 'depends' || view.source === 'default') return 'not set';
-  return view.state;
 }
 
 /** The state word, for `not set` with what the default gives, and with a star when the feature is on but something it needs is missing. */
@@ -229,84 +218,6 @@ function list(options: ListOptions): void {
 
 // ---- show
 
-/** One switch as the command shows it. The revision is left out: it only guards a change. */
-interface Control {
-  state: StateWord;
-  source: Source;
-  note?: string;
-  mode?: string;
-  modes?: Mode[];
-  whenUnset: WhenUnset;
-  canToggle: boolean;
-  howTo?: string;
-  effects: Effect[];
-}
-
-interface SettingDetails {
-  name: string;
-  kind: 'option' | 'value';
-  /** For a value: whether the user has set it. The value itself is never shown. */
-  isSet: boolean;
-  title?: string;
-  summary?: string;
-  /** The description of the setting in the guides. */
-  description?: string;
-  control?: Control;
-}
-
-interface FeatureDetails extends Control {
-  id: string;
-  title: string;
-  summary: string;
-  group: string;
-  docs: string;
-  appliesAfter: FeatureView['appliesAfter'];
-  missing: string[];
-  searchNames: string[];
-  settings: SettingDetails[];
-  /** The guide of the feature; null when it has none. */
-  guide: FeatureGuide | null;
-  /** The places of the feature in the bundles; empty when it is in no bundle. */
-  bundle: FeaturePlace[];
-  conflicts: Array<{ feature: string; other: string; text: string }>;
-}
-
-/**
- * A stored list that is not text is changed by hand only: the panel refuses every change of it, and its howTo says how. The panel
- * marks it with storedCustom and a howTo; a shell value may still show a known state for it.
- */
-function heldByHand(view: SwitchView): boolean {
-  return view.storedCustom === true && view.howTo !== undefined;
-}
-
-function controlOf(view: SwitchView): Control {
-  return {
-    state: stateWord(view),
-    source: view.source,
-    ...(view.note === undefined ? {} : { note: view.note }),
-    ...(view.mode === undefined ? {} : { mode: view.mode }),
-    ...(view.modes === undefined ? {} : { modes: view.modes }),
-    whenUnset: view.whenUnset,
-    canToggle: view.canToggle && !heldByHand(view),
-    ...(view.howTo === undefined ? {} : { howTo: view.howTo }),
-    effects: view.effects,
-  };
-}
-
-function settingDetails(setting: SettingView, description: string | undefined): SettingDetails {
-  const described = description === undefined ? {} : { description };
-  if (setting.kind === 'value') return { name: setting.name, kind: 'value', isSet: setting.isSet, ...described };
-  return {
-    name: setting.name,
-    kind: 'option',
-    isSet: setting.isSet,
-    ...(setting.title === undefined ? {} : { title: setting.title }),
-    ...(setting.summary === undefined ? {} : { summary: setting.summary }),
-    ...described,
-    ...(setting.control === undefined ? {} : { control: controlOf(setting.control) }),
-  };
-}
-
 /** The details of one feature, with its guide, its places in the bundles and the pairs that get in its way from the catalog. */
 function detailsOf(view: FeatureView, catalog: Catalog): FeatureDetails {
   const guide: FeatureGuide | undefined = catalog.guides.features[view.id];
@@ -362,19 +273,6 @@ function settingLines(featureId: string, setting: SettingDetails): string[] {
     lines.push(`    Reset: omc features unset ${featureId} ${setting.name}`);
   }
   return lines;
-}
-
-/** The title of a feature, or its id when the model has no such feature. */
-function titleOf(model: PanelModel, id: string): string {
-  return model.features.find((view) => view.id === id)?.title ?? id;
-}
-
-function placeText(place: FeaturePlace): string {
-  if (place.role === 'core') return 'core';
-  if (place.role === 'route') return `a route of ${place.choice ?? ''}`.trimEnd();
-  if (place.role === 'part') return `a part of ${place.choice ?? ''}`.trimEnd();
-  if (place.role === 'addon') return 'an add-on';
-  return 'listed under Also needs';
 }
 
 function showLines(details: FeatureDetails, model: PanelModel): string[] {
