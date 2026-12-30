@@ -72,6 +72,8 @@ const SHORT_RELEASE_DRIVER = [
 
 /** shlex.quote of Python: what `add` writes around a path. */
 const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
+/** The statusMessage of the entry that `add` writes: Claude Code shows it while the hook holds a call. */
+const STATUS_MESSAGE = 'five-hour-guard: this tool call may wait until the usage limit pause ends';
 
 describe.skipIf(process.platform === 'win32').concurrent('the program runner of the five-hour guard tests', () => {
   it('gives the status and the output of a program that ends', async () => {
@@ -131,7 +133,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     expect(readJson(f.settings).hooks.PreToolUse, 'add appends its own entry and the handlers of the other tools stay')
-      .toEqual([...foreign, { matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] }]);
+      .toEqual([...foreign, { matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] }]);
   };
 
   it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', async () => {
@@ -151,7 +153,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     expect(statSync(f.settings).mode & 0o777, 'file mode kept').toBe(0o600);
     expect(readdirSync(f.dir).some((n) => n.endsWith('.tmp')), 'no temporary file left').toBe(false);
     const expected = base();
-    expected.hooks.PreToolUse.push({ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] } as never);
+    expected.hooks.PreToolUse.push({ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] } as never);
     expect(readJson(f.settings), 'only the hook entry is added, the rest is unchanged').toEqual(expected);
     expect((await tool(f, 'check')).status).toBe(0);
 
@@ -168,6 +170,23 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     expect(backups(f)).toHaveLength(2);
     expect((await tool(f, 'remove')).stdout).toMatch(/nothing to do/);
     expect(backups(f), 'remove with no entry makes no backup').toHaveLength(2);
+  });
+
+  it('the entry that add writes carries a statusMessage; check, add and remove recognise an entry with it and one written before it', async () => {
+    const f = fixture('settings-status-message');
+    const before = { matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] };
+    write(f, { hooks: { PreToolUse: [before] } });
+    expect((await tool(f, 'check')).status, 'an entry without statusMessage is still the entry of the guard').toBe(0);
+    expect((await tool(f, 'add')).status).toBe(0);
+    expect(readJson(f.settings).hooks.PreToolUse, 'add replaces it in place, with the message, and adds no second entry')
+      .toEqual([{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] }]);
+    expect((await tool(f, 'check')).status, 'check recognises the entry with its statusMessage').toBe(0);
+    expect((await tool(f, 'add')).stdout, 'add again is a no-op').toMatch(/already registered, nothing to do/);
+    expect((await tool(f, 'remove')).status, 'remove takes the entry with its statusMessage').toBe(0);
+    expect(readJson(f.settings).hooks ?? {}).toEqual({});
+    write(f, { hooks: { PreToolUse: [before] } });
+    expect((await tool(f, 'remove')).status, 'remove takes the entry without statusMessage too').toBe(0);
+    expect(readJson(f.settings).hooks ?? {}).toEqual({});
   });
 
   it('an entry with another hook path is replaced in place, in one write, between the entries around it', async () => {
@@ -377,7 +396,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     expect(add.stdout).toMatch(/the file did not exist, it was created/);
-    expect(readJson(f.settings)).toEqual({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] }] } });
+    expect(readJson(f.settings)).toEqual({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] }] } });
     expect(statSync(f.settings).mode & 0o777).toBe(0o600);
     expect(backups(f), 'nothing to back up').toHaveLength(0);
     const nodir = await tool({ ...f, settings: join(f.dir, 'no-such-dir', 'settings.json') }, 'add');
@@ -878,11 +897,11 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     expect(readText(f.settings), 'nothing written').toBe(original);
   });
 
-  it('the probe runs without the variables that mark a session as another provider: a model id of Bedrock or Vertex, or a provider flag, in the environment of the tool does not make the hook let the probe through', async () => {
+  it('the probe runs without the variables that name another provider or account: a model id of Bedrock or Vertex, a provider flag, or an OAuth token, in the environment of the tool does not make the hook let the probe through', async () => {
     const f = fixture('settings-probe-provider-env');
     const original = JSON.stringify(base(), null, 2) + '\n';
     for (const [key, value] of [['CLAUDE_MODEL', 'us.anthropic.claude-sonnet-4-6-v1:0'], ['ANTHROPIC_MODEL', 'vertex_ai/claude-sonnet-4-6'],
-      ['CLAUDE_CODE_BEDROCK_OPUS_MODEL', 'global.anthropic.claude-opus-4-8-v1:0'], ['CLAUDE_CODE_USE_VERTEX', 'true']]) {
+      ['CLAUDE_CODE_BEDROCK_OPUS_MODEL', 'global.anthropic.claude-opus-4-8-v1:0'], ['CLAUDE_CODE_USE_VERTEX', 'true'], ['CLAUDE_CODE_OAUTH_TOKEN', 'oauth-test-0000']]) {
       writeFileSync(f.settings, original, 'utf8');
       const r = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, [key]: value } });
       expect(r.status, `${key}=${value}: ${r.stdout}${r.stderr}`).toBe(0);

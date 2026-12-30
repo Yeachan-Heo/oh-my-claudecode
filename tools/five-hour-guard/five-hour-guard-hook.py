@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # PreToolUse hook for the five-hour limit guard (five-hour-guard.py). While the guard's pause file says "paused", every tool
-# call of every session that loads this hook WAITS here (no signal is sent to the session; it stays alive and keeps its id
+# call of every session on the account that the pause document names (`account`) WAITS here (no signal is sent to the session; it stays alive and keeps its id
 # and its connections). When the guard removes the pause file the hook returns at once and the tool call proceeds. The hook
 # never denies a call and never prints anything, so the model gets no reason to retry and makes no extra API request while
 # it waits.
@@ -8,14 +8,14 @@
 # Fail-open on purpose: unreadable or invalid pause file, no heartbeat from the guard (`valid_until` in the pause file is
 # rewritten by the guard every tick and has passed), a deadline passed by DEADLINE_GRACE_S, or a deadline further ahead than
 # the guard ever writes it (`valid_until` more than MAX_VALID_AHEAD_S, `resume_at` more than MAX_RESUME_AHEAD_S from now) all
-# mean "not paused". A dead guard, or a pause file written with absurd times, can therefore never wedge sessions.
+# mean "not paused". A dead guard, or a pause file written with absurd times, can therefore never wedge sessions. So do a document without `account`, a session whose account is not known (see session_accounts), and a session of another account: the hook holds a call only when it knows the session is on the account of the pause, and it asks again at every poll, so a change of account releases the wait.
 #
 #   five-hour-guard-hook.py --pause-file <file> [--log <file>] [--poll <seconds>]
 # Both paths come from the hook command that five-hour-guard-settings.py writes into settings.json; the hook reads no
 # configuration file (it runs on every tool call). Without --pause-file there is nothing to wait for: exit 0. --poll is the
 # time between two readings of the pause file while a call waits (2 s unless given); it is kept between MIN_POLL_S and MAX_POLL_S,
 # so that a hand-written value can neither spin a processor nor keep a call long after the pause has ended.
-import json, math, os, re, stat, sys, time
+import hashlib, json, math, os, re, stat, sys, time
 from urllib.parse import urlparse
 
 DEADLINE_GRACE_S = 900       # never hold longer than this past the stored resume time
@@ -198,6 +198,135 @@ def foreign_provider():
     return not (host == 'anthropic.com' or host.endswith('.anthropic.com'))
 
 
+ACCOUNT_ENV = 'CLAUDE_CODE_ACCOUNT_UUID'   # the account UUID of the session, when Claude Code is given it
+TOKEN_ENV = 'CLAUDE_CODE_OAUTH_TOKEN'   # the OAuth token of the session: OMC keys its usage cache by the token itself, so the token names the account
+UNKNOWN_ACCOUNT_ENV = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR')   # with one of these and neither an account UUID nor a token, the account is not known
+CLAUDE_JSON_MAX_BYTES = 33554432   # a .claude.json larger than this is not read in full: the account is unknown
+CLAUDE_JSON_RETRY_S = 0.1   # a reading of .claude.json that fails is tried once more after this pause (a write may be in progress)
+
+
+def js_json(value):
+    """JSON.stringify of JavaScript for a list of strings and null: no blanks, and non-ASCII text is written as it is."""
+    return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
+
+
+def sha256_hex(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def wrap_identity(base_url, credential):
+    """The identity OMC writes into the usage cache (hashCredentialIdentity of the Anthropic identity in src/hud/usage-api.ts): the SHA-256 of
+    the JSON of the provider, the base URL (null when there is none) and the credential. The text is hashed as UTF-8."""
+    return sha256_hex(js_json(['anthropic', base_url, credential]))
+
+
+def credential_identity(uuid, base_url):
+    """The identity of an OAuth account by its UUID (getOAuthAccountProfileIdentity in src/hud/usage-api.ts): the credential is the SHA-256 of
+    the JSON of 'oauth-account-uuid' and the UUID in lower case."""
+    return wrap_identity(base_url, sha256_hex(js_json(['oauth-account-uuid', uuid.lower()])))
+
+
+def token_identity(token, base_url):
+    """The identity of a session that runs on CLAUDE_CODE_OAUTH_TOKEN (getCredentials and getUsageCredentialIdentity in src/hud/usage-api.ts):
+    the credential is the SHA-256 of the token itself. No account UUID is read for such a session."""
+    return wrap_identity(base_url, sha256_hex(token))
+
+
+def config_file():
+    """The one .claude.json this hook reads, the one Claude Code reads for the session: <CLAUDE_CONFIG_DIR>/.claude.json when that is set,
+    else ~/.claude.json. No other file is looked at."""
+    directory = os.environ.get('CLAUDE_CONFIG_DIR', '').strip()
+    return os.path.join(os.path.expanduser(directory or '~'), '.claude.json')
+
+
+def read_config_account(path):
+    """The account UUID in the oauthAccount of the file at `path`. '' when the file is absent or names no account (the account is unknown);
+    None when the file cannot be read as it should be: not a regular file, larger than CLAUDE_JSON_MAX_BYTES, not JSON, not an object (also unknown).
+    A link is followed. The open does not wait for a FIFO (O_NONBLOCK), and the file type is checked on the open descriptor."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return ''
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            raw = f.read(CLAUDE_JSON_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > CLAUDE_JSON_MAX_BYTES:
+        return None
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    account = doc.get('oauthAccount')
+    if not account:
+        return ''
+    if not isinstance(account, dict):
+        return None
+    for key in ('accountUuid', 'accountUUID', 'uuid'):
+        value = account.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+CONFIG_READ = {'key': 'unread', 'uuid': None}   # the (mtime_ns, size) of the file at its last reading, and what that reading gave
+
+
+def config_account_uuid():
+    """The account UUID that read_config_account finds in config_file(), None when the account is unknown. The file is parsed again only when its
+    mtime_ns or size changed since the last reading: a call that waits asks at every poll, with a stat. A reading that fails is tried once more
+    after CLAUDE_JSON_RETRY_S before it counts as unknown."""
+    path = config_file()
+    try:
+        st = os.stat(path)
+        key = (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        key = 'absent'
+    except OSError:
+        return None
+    if key == CONFIG_READ['key']:
+        return CONFIG_READ['uuid']
+    uuid = read_config_account(path)
+    if uuid is None:
+        time.sleep(CLAUDE_JSON_RETRY_S)
+        uuid = read_config_account(path)
+    CONFIG_READ['key'], CONFIG_READ['uuid'] = key, uuid
+    return uuid
+
+
+def session_accounts():
+    """The identities under which the usage cache would name this session's account: for each base URL the session may run with (null, and
+    ANTHROPIC_BASE_URL as it is set). CLAUDE_CODE_OAUTH_TOKEN, when it is set, is the account alone, as in OMC's getCredentials (the token is
+    taken before any account UUID): CLAUDE_CODE_ACCOUNT_UUID is not read then. Without a token, CLAUDE_CODE_ACCOUNT_UUID names the account when
+    it is set. Without either of them, the account is the one in config_file(), unless the session has an API key, an auth token or a token file
+    of its own: then it is not known. Empty when the account is not known (no guess is made)."""
+    env = os.environ
+    bases = [None] + ([env['ANTHROPIC_BASE_URL']] if 'ANTHROPIC_BASE_URL' in env else [])
+    token = env.get(TOKEN_ENV, '').strip()
+    if token:
+        return {token_identity(token, base) for base in bases}
+    uuid = env.get(ACCOUNT_ENV, '').strip()
+    if not uuid:
+        if any(env.get(k, '').strip() for k in UNKNOWN_ACCOUNT_ENV):
+            return set()
+        uuid = config_account_uuid() or ''
+    return {credential_identity(uuid, base) for base in bases} if uuid else set()
+
+
+def account_holds(p):
+    """True when the pause document names the account of this session. A document without `account` (the usage cache had no identity when
+    the pause began) names no account and holds nobody; neither does a session whose account is not known. The identity itself is never printed."""
+    account = p.get('account')
+    return isinstance(account, str) and bool(account) and account in session_accounts()
+
+
 def spared(p, sid):
     """True when this pause document does not hold the session: an excluded prefix, or `only` naming other sessions."""
     if any(sid.startswith(x) for x in p.get('exclude', []) if x):
@@ -266,11 +395,13 @@ def session_model(transcript_path):
 
 
 def holds(p, sid, model):
-    """True when this pause document holds the session: any version 2 document (the five-hour pause holds every session),
-    or, in version 3, a five_hour or weekly entry (which hold every session), or a model_weekly entry of a bucket the
-    session's current model belongs to: the bucket id or family contained in the model id. A model that is not
-    determined (no transcript, none readable, `<synthetic>`) is held by nothing: the hook errs open."""
+    """True when this pause document holds the session: it names the session's account (account_holds), and then any version 2 document
+    (the five-hour pause holds every session of that account), or, in version 3, a five_hour or weekly entry (which hold every session), or a
+    model_weekly entry of a bucket the session's current model belongs to: the bucket id or family contained in the model id. A model that is
+    not determined (no transcript, none readable, `<synthetic>`) is held by nothing: the hook errs open."""
     if spared(p, sid):
+        return False
+    if not account_holds(p):
         return False
     if p.get('v') != 3:
         return True

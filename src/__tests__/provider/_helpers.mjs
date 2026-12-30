@@ -192,7 +192,8 @@ export function processAlive(pid) {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat[stat.lastIndexOf(')') + 2] !== 'Z';
   } catch {
-    return true;
+    // No /proc outside Linux. On Linux the process was reaped after the check above.
+    return process.platform !== 'linux';
   }
 }
 
@@ -200,8 +201,12 @@ export function processAlive(pid) {
 // The deadline is monotonic, so a wall-clock adjustment while waiting cannot end the wait early.
 export async function waitProcessGone(pid, timeoutMs = 5000) {
   const end = performance.now() + timeoutMs;
-  while (processAlive(pid) && performance.now() < end) await new Promise((done) => setTimeout(done, 50));
-  return !processAlive(pid);
+  // A process seen dead once is dead: a second look can race with its parent reaping it, and would call it alive.
+  while (processAlive(pid)) {
+    if (performance.now() >= end) return false;
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  return true;
 }
 
 // Reads a JSON or text file written by a fixture; returns null when it is missing.

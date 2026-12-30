@@ -111,6 +111,7 @@ import {
   teamWriteMonitorSnapshot,
 } from '../team-ops.js';
 import { startTeamV2 } from '../runtime-v2.js';
+import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
 import type { TeamTask } from '../types.js';
 
 const teamName = 'boundary-team';
@@ -357,6 +358,94 @@ describe('runtime storage boundaries', () => {
     await expect(teamListTasks(teamName, cwd)).resolves.toMatchObject([{ id: '1', status: 'pending', version: 1 }]);
     await expect(teamClaimTask(teamName, '1', 'worker-1', null, cwd)).resolves.toMatchObject({ ok: true });
     expect(runtime.teamName).toBe(teamName);
+  });
+
+  it('boundary: a task created during startup survives the final config commit', async () => {
+    let created = false;
+    mocks.deliverStartupInbox.mockImplementation(async (context: {
+      attempt: { team_name: string; worker_name: string; attempt_id: string };
+    }) => {
+      if (!created) {
+        created = true;
+        await teamCreateTask(teamName, {
+          subject: 'Created during startup',
+          description: 'Must survive the final startup config commit.',
+          status: 'pending',
+          owner: undefined,
+        }, cwd);
+      }
+      const statusPath = statePath(cwd, TeamPaths.workerStatus(context.attempt.team_name, context.attempt.worker_name));
+      await mkdir(dirname(statusPath), { recursive: true });
+      await writeFile(statusPath, JSON.stringify({
+        state: 'working',
+        current_task_id: '1',
+        updated_at: new Date().toISOString(),
+        launch_attempt_id: context.attempt.attempt_id,
+      }), 'utf8');
+      return { ok: true, kind: 'attempted_unconfirmed' };
+    });
+
+    const runtime = await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Startup task', description: 'Started before create.', owner: 'worker-1' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(runtime.config).toMatchObject({
+      next_task_id: 3,
+      lifecycle_state: 'active',
+      state_revision: 2,
+    });
+    expect(runtime.config.workers[0]?.pane_id).toBe('%2');
+    await expect(teamReadTask(teamName, '2', cwd)).resolves.toMatchObject({
+      id: '2',
+      subject: 'Created during startup',
+      status: 'pending',
+    });
+    const persisted = JSON.parse(await readFile(statePath(cwd, TeamPaths.config(teamName)), 'utf8')) as Record<string, unknown>;
+    expect(persisted).toMatchObject({ next_task_id: 3, lifecycle_state: 'active', state_revision: 2 });
+  });
+
+  it('boundary: startup stops when a shutdown wins the config revision', async () => {
+    let shutdownWritten = false;
+    mocks.deliverStartupInbox.mockImplementation(async (context: {
+      attempt: { team_name: string; worker_name: string; attempt_id: string };
+    }) => {
+      if (!shutdownWritten) {
+        shutdownWritten = true;
+        const current = await readRevisionedTeamConfig(teamName, cwd);
+        if (!current) throw new Error('missing team config');
+        const nextRevision = current.stateRevision + 1;
+        await saveTeamConfigAtRevision({
+          ...current.config,
+          lifecycle_state: 'shutting_down',
+          state_revision: nextRevision,
+        }, current.stateRevision, cwd);
+      }
+      const statusPath = statePath(cwd, TeamPaths.workerStatus(context.attempt.team_name, context.attempt.worker_name));
+      await mkdir(dirname(statusPath), { recursive: true });
+      await writeFile(statusPath, JSON.stringify({
+        state: 'working',
+        current_task_id: '1',
+        updated_at: new Date().toISOString(),
+        launch_attempt_id: context.attempt.attempt_id,
+      }), 'utf8');
+      return { ok: true, kind: 'attempted_unconfirmed' };
+    });
+
+    await expect(startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Startup task', description: 'Shutdown wins.', owner: 'worker-1' }],
+      cwd,
+      pluginConfig: {},
+    })).rejects.toMatchObject({
+      cause: expect.objectContaining({ message: 'stale_state_revision' }),
+    });
   });
 
   it('boundary: startup and create task records share canonical optional-field shape', async () => {

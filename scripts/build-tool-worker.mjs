@@ -13,9 +13,13 @@ import { dirname, join } from 'path';
 // replaces it: the jq tests build the worker into a temporary directory so that the tracked bridge file is not rewritten.
 const outfile = process.argv[2] ?? 'bridge/tool-worker.cjs';
 // esbuild truncates its outfile before it writes. A run that reads the bundle meanwhile would load half of it, so the bundle
-// is written to a per-process file and renamed over the output, which replaces it in one step.
-const tempFile = join(dirname(outfile), `.tool-worker.${process.pid}.tmp.cjs`);
+// is written to a per-process file and renamed over the output, which replaces it in one step. With the default outfile the
+// per-process file goes to .tmp at the repo root, off bridge/. With an outfile given as an argument it stays beside the
+// outfile, because that directory may be on another disk and the rename would then fail.
+const tempDir = process.argv[2] === undefined ? '.tmp' : dirname(outfile);
+const tempFile = join(tempDir, `.tool-worker.${process.pid}.tmp.cjs`);
 
+await mkdir(tempDir, { recursive: true });
 await mkdir(dirname(outfile), { recursive: true });
 
 await esbuild.build({

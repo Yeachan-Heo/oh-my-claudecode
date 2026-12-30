@@ -32,7 +32,8 @@ function isRunning(pid: number): boolean {
     const state = closeParen >= 0 ? stat.charAt(closeParen + 2) : '';
     return state !== 'Z' && state !== 'X';
   } catch {
-    return true;
+    // No /proc outside Linux. On Linux the process was reaped after the check above.
+    return process.platform !== 'linux';
   }
 }
 
@@ -155,7 +156,8 @@ describe('defaultGhRunner tracking', () => {
           const state = closeParen >= 0 ? stat.charAt(closeParen + 2) : '';
           return state !== 'Z' && state !== 'X';
         } catch {
-          return true;
+          // No /proc outside Linux. On Linux the process was reaped after the check above.
+          return process.platform !== 'linux';
         }
       };
       expect(isRunning(wrapperPid)).toBe(false);

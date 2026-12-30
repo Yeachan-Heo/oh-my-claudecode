@@ -3,6 +3,7 @@
 // CLAUDE_CONFIG_DIR point into that directory too, so no test can reach a real settings file, pause file or usage cache.
 // FIVE_HOUR_GUARD_TOOLS_DIR=<dir> runs the tests against another copy of the scripts (mutation checks).
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -35,10 +36,25 @@ export const ENV: NodeJS.ProcessEnv = { ...process.env, HOME: HOME_DIR, USERPROF
 export const PROVIDER_ENV = ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
   'CLAUDE_MODEL', 'ANTHROPIC_MODEL', 'OMC_MODEL_MEDIUM', 'CLAUDE_CODE_BEDROCK_SONNET_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'OMC_MODEL_HIGH', 'CLAUDE_CODE_BEDROCK_OPUS_MODEL',
   'ANTHROPIC_DEFAULT_OPUS_MODEL', 'OMC_MODEL_LOW', 'CLAUDE_CODE_BEDROCK_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'];
-for (const key of ['OMC_FIVE_HOUR_GUARD_CONFIG', 'CLAUDE_CODE_OAUTH_TOKEN', ...PROVIDER_ENV]) delete ENV[key];
+for (const key of ['OMC_FIVE_HOUR_GUARD_CONFIG', 'OMC_CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', ...PROVIDER_ENV]) delete ENV[key];
+// The account of the sessions the tests run on. OMC names an account in the usage cache by its credentialIdentity (hashCredentialIdentity in
+// src/hud/usage-api.ts) and the guard copies that identity into the pause file as `account`. The identities are computed here with node:crypto,
+// not with the code under test. Unless a test says otherwise, the usage caches carry ACCOUNT, the pause documents name ACCOUNT, and the sessions run
+// on ACCOUNT_UUID (ENV has it as CLAUDE_CODE_ACCOUNT_UUID). A test that needs another account, or none, sets that in its own document or environment:
+// `account: undefined` writes a document without one, and `credentialIdentity: undefined` a usage cache without one.
+export const ACCOUNT_UUID = '3f9c1d2e-7a4b-4c8d-9e0f-1a2b3c4d5e6f';
+export const OTHER_UUID = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+ENV.CLAUDE_CODE_ACCOUNT_UUID = ACCOUNT_UUID;
 
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 export const now = () => Date.now() / 1000;
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+/** The identity OMC writes into the usage cache for an OAuth account of this UUID (hashCredentialIdentity in src/hud/usage-api.ts). */
+export const identityOf = (uuid: string, baseUrl: string | null = null) =>
+  sha256(JSON.stringify(['anthropic', baseUrl, sha256(JSON.stringify(['oauth-account-uuid', uuid.toLowerCase()]))]));
+export const ACCOUNT = identityOf(ACCOUNT_UUID);
+export const OTHER_ACCOUNT = identityOf(OTHER_UUID);
 
 /** Poll until `fn` returns something truthy. The budget is generous: a busy machine slows the scripts, and the tests check behaviour, not speed. */
 export async function waitFor<T>(fn: () => T, ms = 20000, what = 'condition'): Promise<NonNullable<T>> {
@@ -178,6 +194,7 @@ export function writeCache(f: Fixture, { pct, resetMs, ageMs = 0, extra = {} }: 
     data: { fiveHourPercent: pct, fiveHourResetsAt: new Date(resetMs).toISOString() },
     source: 'anthropic',
     lastSuccessAt: timestamp,
+    credentialIdentity: ACCOUNT,
     ...extra,
   }), 'utf8');
 }
@@ -201,12 +218,12 @@ export function fixture(name: string, { config = {}, cache }: { config?: Record<
 }
 
 export const pauseDoc = (over: Record<string, unknown> = {}) => ({
-  v: 2, paused: true, since: now(), resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: 97, pid: 1, ...over,
+  v: 2, paused: true, since: now(), resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: 97, pid: 1, account: ACCOUNT, ...over,
 });
 export const writePause = (f: Fixture, over: Record<string, unknown> = {}) => writeFileSync(f.pause, JSON.stringify(pauseDoc(over)), 'utf8');
 /** A version 3 pause document (a pauses list and the hold cap) for the hook tests. */
 export const pauseDocV3 = (pauses: unknown[], over: Record<string, unknown> = {}) => ({
-  v: 3, paused: true, since: now(), resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: null, pid: 1, pauses, hold_cap: 21600, ...over,
+  v: 3, paused: true, since: now(), resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: null, pid: 1, pauses, hold_cap: 21600, account: ACCOUNT, ...over,
 });
 export const writePauseV3 = (f: Fixture, pauses: unknown[], over: Record<string, unknown> = {}) => writeFileSync(f.pause, JSON.stringify(pauseDocV3(pauses, over)), 'utf8');
 export const hookInput = (sid: string, extra: Record<string, unknown> = {}) => JSON.stringify({ session_id: sid, tool_name: 'Bash', ...extra });
@@ -220,7 +237,7 @@ export const writeTranscript = (path: string, model: string): void => {
  * plus optional root fields of the entry (credentialIdentity and the like). */
 export function writeCacheFull(f: Fixture, data: Record<string, unknown>, { root = {} as Record<string, unknown>, ageMs = 0 }: { root?: Record<string, unknown>; ageMs?: number } = {}): void {
   const timestamp = Date.now() - ageMs;
-  writeFileSync(f.cache, JSON.stringify({ timestamp, data, source: 'anthropic', lastSuccessAt: timestamp, ...root }), 'utf8');
+  writeFileSync(f.cache, JSON.stringify({ timestamp, data, source: 'anthropic', lastSuccessAt: timestamp, credentialIdentity: ACCOUNT, ...root }), 'utf8');
 }
 
 export const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), 'five-hour-guard-golden');
@@ -237,7 +254,7 @@ export function writeGoldenCache(f: Fixture, name: string): void {
   // every date of the cache, nested ones included (the resetsAt of each scopedWeeklyBuckets entry)
   const walk = (x: unknown): unknown => (Array.isArray(x) ? x.map(walk) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x as Record<string, unknown>).map(([k, v]) => [k, walk(v)])) : shift(x));
   doc.data = walk(doc.data) as Record<string, unknown>;
-  writeFileSync(f.cache, JSON.stringify(doc, null, 2), 'utf8');
+  writeFileSync(f.cache, JSON.stringify({ ...doc, credentialIdentity: ACCOUNT }, null, 2), 'utf8');
 }
 
 let hookRuns = 0;
