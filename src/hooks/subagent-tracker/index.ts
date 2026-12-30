@@ -207,6 +207,8 @@ export const DEADLOCK_CHECK_THRESHOLD = 3;
 
 const STATE_NAME = "subagent-tracking";
 const STALE_THRESHOLD_MS = 5 * 60 * 1000;
+// The same limit as RUNNING_SUBAGENT_STALE_MS in scripts/persistent-mode.mjs: the Stop hook waits for a running agent this long.
+const UNMATCHED_STOP_REAP_MS = 30 * 60 * 1000;
 const MAX_COMPLETED_AGENTS = 100;
 const WRITE_DEBOUNCE_MS = 100;
 const MAX_FLUSH_RETRIES = 3;
@@ -880,32 +882,10 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
 }
 
 /**
- * Find a single running agent that can be safely reconciled against an
- * unmatched Stop event. The tracking state is already session-scoped, so any
- * running entry here belongs to the current session. Reconciliation is only
- * considered reliable when there is exactly one candidate (optionally narrowed
- * by agent_type metadata) — otherwise the choice would be ambiguous and could
- * close the wrong agent. Returns the index of the candidate, or -1.
- */
-function findReconcilableRunningAgent(
-  state: SubagentTrackingState,
-  agentType?: string,
-): number {
-  const candidates: number[] = [];
-  for (let i = 0; i < state.agents.length; i++) {
-    const agent = state.agents[i];
-    if (agent.status !== "running") continue;
-    if (agentType && agent.agent_type !== agentType) continue;
-    candidates.push(i);
-  }
-  return candidates.length === 1 ? candidates[0] : -1;
-}
-
-/**
- * Mark running agents that have exceeded the stale threshold as failed. Used
- * during unmatched Stop reconciliation so native fork stop events carrying an
- * unknown agent_id cannot leave running entries lingering forever. Returns the
- * number of agents reaped.
+ * Mark running agents older than UNMATCHED_STOP_REAP_MS as failed. A younger
+ * one may still be working and will report its own stop (#6339). Used on an unmatched Stop so native fork stop events carrying an unknown
+ * agent_id cannot leave running entries lingering forever. Returns the number
+ * of agents reaped.
  */
 function reapStaleRunningAgents(
   state: SubagentTrackingState,
@@ -916,7 +896,7 @@ function reapStaleRunningAgents(
   for (const agent of state.agents) {
     if (agent.status !== "running") continue;
     const startTime = new Date(agent.started_at).getTime();
-    if (now - startTime > STALE_THRESHOLD_MS) {
+    if (now - startTime > UNMATCHED_STOP_REAP_MS) {
       agent.status = "failed";
       agent.completed_at = nowIso;
       agent.duration_ms = now - startTime;
@@ -1157,19 +1137,12 @@ export function processSubagentStop(
       const succeeded = !abnormal;
       const nowIso = new Date().toISOString();
 
-      // Find the agent by exact agent_id first.
+      // Find the agent by exact agent_id first. An unmatched stop never closes
+      // another running agent: its id may belong to a lost SubagentStart (#6339),
+      // and the recorded state cannot tell that from a native fork (#3252).
       let agentIndex = input.agent_id
         ? state.agents.findIndex((a) => a.agent_id === input.agent_id)
         : -1;
-
-      // Native fork stop events can arrive with an agent_id that was never
-      // registered by SubagentStart (#3252). When the exact lookup misses,
-      // attempt a safe fallback reconciliation against running agents in this
-      // (session-scoped) state before falling back to reap + create-and-close,
-      // so the running entry cannot leak as "running" forever.
-      if (agentIndex === -1 && input.agent_id) {
-        agentIndex = findReconcilableRunningAgent(state, input.agent_type);
-      }
 
       // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
       // stop without a tracked entry is not gated: it could never reach the reminder limit.
@@ -1225,10 +1198,11 @@ export function processSubagentStop(
           state.total_failed++;
         }
       } else if (input.agent_id) {
-        // No exact or fallback match. Reap any stale running agents so unmatched
-        // fork stops cannot accumulate "running" entries forever, then record
-        // this stop as an explicitly synthetic closed entry. Avoid duration_ms: 0
-        // and agent_type: "unknown" because those look like real telemetry.
+        // No exact match (e.g. a native fork or a lost SubagentStart). Reap any
+        // stale running agents so unmatched stops cannot accumulate "running"
+        // entries forever, then record this stop as an explicitly synthetic
+        // closed entry. Avoid duration_ms: 0 and agent_type: "unknown" because
+        // those look like real telemetry.
         reapStaleRunningAgents(state, nowIso);
 
         const synthetic: SubagentInfo = {
