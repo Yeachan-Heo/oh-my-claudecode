@@ -81,6 +81,7 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
+import { leaderUndid } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -1019,10 +1020,21 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * True when the leader has a copy of a recorded commit in its history but no longer its change. A later recorded commit
+   * can have undone it on purpose, so nothing counts as undone while the leader has the recorded work as a whole.
+   */
+  function copyWasUndone(recorded: PatchSet, patchId: string, mergedSha: string, leaderSha: string): boolean {
+    const undone = Array.from(recorded.byCommit).some(([sha, id]) => (
+      id === patchId && leaderUndid(config.repoRoot, `${sha}^`, sha, leaderSha)
+    ));
+    return undone && mergeBases(mergedSha, leaderSha).some((base) => leaderUndid(config.repoRoot, base, mergedSha, leaderSha));
+  }
+
+  /**
    * True when the worker carries a change from a recorded tip that is not in the leader.
    * Commits already shared by id are checked first; patch ids then catch rebased or
    * cherry-picked copies with new commit ids. A change present on the leader again as a
-   * copied commit counts as restored and does not hold the worker.
+   * copied commit counts as restored and does not hold the worker, unless the leader undid that copy too.
    */
   function carriesWithdrawnWork(
     outsideLeader: Array<{ sha: string; sharedBases: string[] }>,
@@ -1039,6 +1051,7 @@ export async function startMergeOrchestrator(
           if (!workerPatches.ids.has(patchId)) continue;
           leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
           if (!leaderPatches.ids.has(patchId)) return true;
+          if (copyWasUndone(recordedPatches, patchId, mergedSha, leaderSha)) return true;
         }
       }
       // Merge and empty commits have no patch id; keep the id-based hold for them.
