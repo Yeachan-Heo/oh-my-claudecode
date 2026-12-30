@@ -675,7 +675,7 @@ describe('scaleUp duplicate worker guard', () => {
     expect(config.active_scale_up).toBeUndefined();
   });
 
-  it.each(['save', 'read'])('reports a failed scale-up worker once when every %s of its retirement fails', async (step) => {
+  it.each(['retire save', 'read after a lost retire save'])('reports a failed scale-up worker once when every %s fails', async (step) => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
     teamOpsMocks.teamWriteWorkerIdentity.mockRejectedValueOnce(new Error('identity write failed'));
     tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
@@ -691,7 +691,7 @@ describe('scaleUp duplicate worker guard', () => {
     monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
       if (config.workers.some((worker) => worker.name === 'worker-2') && !nextConfig.workers.some((worker) => worker.name === 'worker-2')) {
         lost += 1;
-        if (step === 'read') failReads = 2;
+        if (step !== 'retire save') failReads = 2;
         config = { ...config, state_revision: (config.state_revision ?? 0) + 1 };
       }
       if ((config.state_revision ?? 0) !== expectedRevision) return false;
@@ -702,7 +702,7 @@ describe('scaleUp duplicate worker guard', () => {
     const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
       { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
 
-    expect(lost).toBe(step === 'save' ? 3 : 1);
+    expect(lost).toBe(step === 'retire save' ? 3 : 1);
     expect(result.ok ? [] : result.error.match(/scale_up_reservation_retire_failed/g)).toEqual(['scale_up_reservation_retire_failed']);
     expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
     expect(config.active_scale_up).toMatchObject({ phase: 'failed' });
