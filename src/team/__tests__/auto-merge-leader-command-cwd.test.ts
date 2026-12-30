@@ -430,6 +430,8 @@ describe('auto-merge leader command working directory', () => {
     ['a path from a PWD default value', 'cat; : "${R:=$PWD}"; cd /; cat "$R/.git/extra"'],
     ['a path from a saved Git directory value', 'cat; g=$(git rev-parse --git-dir); cat "$g/extra"'],
     ['a path from PWD in inline Python', `cat; python3 -c "print(open('$PWD/.git/extra').read(), end='')"`],
+    ['a function call that is skipped', 'cat; F=.git/extra; clear() { F=/dev/null; }; false && clear; cat "$F"'],
+    ['a function that returns early', 'cat; clear() { return 0; F=/dev/null; }; F=.git/extra; clear; cat "$F"'],
     ['a function a subshell redefines', 'cat; f() { cat "$F"; }; (f() { :; }); F=.git/extra; f'],
     ['a path from PWD saved before cd', 'cat; r=$PWD; cd /; cat "$r/.git/extra"'],
     ['a path after cd back to OLDPWD', 'cat; cd / ; cd "$OLDPWD"; cat .git/extra'],

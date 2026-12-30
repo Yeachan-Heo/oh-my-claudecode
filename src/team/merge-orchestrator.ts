@@ -1929,7 +1929,9 @@ function shellRunMentionsLeaderPath(
     // An assignment in front of the call holds for the body only.
     const restored = [...replacedValues].map(([name, value]) => (value === undefined ? `unset ${name}\n` : `${name}=${shellQuotePath(value)}\n`));
     replacedValues.clear();
-    command = `${command.slice(0, wordStart)}set --${argumentsText}\n${called.body}\n${restorePositional}${restored.join('')}called_function${command.slice(position)}`;
+    // The group is skipped as a whole after `&&` or `||`. After a `return` the rest of the body may not run either.
+    const body = /\breturn\b/.test(called.body) ? `if :\nthen\n${called.body}\nfi` : called.body;
+    command = `${command.slice(0, wordStart)}{\nset --${argumentsText}\n${body}\n}\n${restorePositional}${restored.join('')}called_function${command.slice(position)}`;
     documents.splice(nextDocument, 0, ...called.documents);
     flow = shellFlow(command);
     word = '';
