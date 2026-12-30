@@ -802,10 +802,63 @@ describe("subagent-tracker", () => {
       expect(state.total_failed).toBe(0);
     });
 
-    it("closes the sole running agent when a fork stop arrives with an unmatched agent_id", () => {
-      // #3252: native fork stop events can carry an agent_id never registered
-      // by SubagentStart. With exactly one running agent, reconcile it instead
-      // of leaving it "running" forever.
+    it("does not close another running agent when an unmatched stop's start was never recorded", () => {
+      // #6339: A and B of the same type run, A's start was lost, and A stops
+      // first. A's unmatched stop must not complete B, which will report its
+      // own stop.
+      processSubagentStart({
+        session_id: "session-unmatched-recorded-sibling",
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStart" as const,
+        agent_id: "agent-b",
+        agent_type: "oh-my-claudecode:executor",
+        prompt: "do B work",
+      });
+      flushPendingWrites();
+
+      processSubagentStop({
+        session_id: "session-unmatched-recorded-sibling",
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop" as const,
+        agent_id: "agent-a",
+        agent_type: "oh-my-claudecode:executor",
+        output: "A done",
+      });
+      flushPendingWrites();
+
+      const state = readTrackingState(testDir, "session-unmatched-recorded-sibling");
+      expect(state.agents.find((a) => a.agent_id === "agent-b")?.status).toBe("running");
+      const synthetic = state.agents.find((a) => a.agent_id === "agent-a");
+      expect(synthetic?.status).toBe("completed");
+      expect(synthetic?.synthetic).toBe(true);
+      expect(synthetic?.telemetry_status).toBe("unmatched_stop");
+      expect(state.total_completed).toBe(1);
+
+      processSubagentStop({
+        session_id: "session-unmatched-recorded-sibling",
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop" as const,
+        agent_id: "agent-b",
+        agent_type: "oh-my-claudecode:executor",
+        output: "B done",
+      });
+      flushPendingWrites();
+
+      const finished = readTrackingState(testDir, "session-unmatched-recorded-sibling");
+      expect(finished.agents.find((a) => a.agent_id === "agent-b")?.status).toBe("completed");
+      expect(finished.total_completed).toBe(2);
+    });
+
+    it("leaves the sole running agent alone when a fork stop arrives with an unmatched agent_id", () => {
+      // #3252/#6339: a native fork stop can carry an agent_id never registered
+      // by SubagentStart, but the sole running entry may belong to an agent that
+      // will report its own stop. Record the unmatched stop instead of closing it.
       processSubagentStart({
         session_id: "session-unmatched-single",
         transcript_path: join(testDir, "transcript.jsonl"),
@@ -831,16 +884,19 @@ describe("subagent-tracker", () => {
 
       const state = readTrackingState(testDir, "session-unmatched-single");
       expect(getStaleAgents(state)).toHaveLength(0);
-      expect(state.agents.filter((a) => a.status === "running")).toHaveLength(0);
-      const reconciled = state.agents.find((a) => a.agent_id === "registered-agent");
-      expect(reconciled?.status).toBe("completed");
-      expect(reconciled?.output_summary).toBe("fork done");
-      // No synthetic entry created for the unknown id when a fallback match exists.
-      expect(state.agents.some((a) => a.agent_id === "native-fork-agent-id")).toBe(false);
+      expect(state.agents.filter((a) => a.status === "running")).toHaveLength(1);
+      const registered = state.agents.find((a) => a.agent_id === "registered-agent");
+      expect(registered?.status).toBe("running");
+      expect(registered?.output_summary).toBeUndefined();
+      const synthetic = state.agents.find((a) => a.agent_id === "native-fork-agent-id");
+      expect(synthetic?.status).toBe("completed");
+      expect(synthetic?.agent_type).toBe("untracked-native-fork");
+      expect(synthetic?.synthetic).toBe(true);
+      expect(synthetic?.telemetry_status).toBe("unmatched_stop");
       expect(state.total_completed).toBe(1);
     });
 
-    it("reconciles an unmatched fork stop by agent_type when one type matches", () => {
+    it("leaves running agents alone and records the unmatched fork stop with its agent_type", () => {
       for (const [id, type] of [
         ["exec-1", "oh-my-claudecode:executor"],
         ["explore-1", "oh-my-claudecode:explorer"],
@@ -873,16 +929,18 @@ describe("subagent-tracker", () => {
       const state = readTrackingState(testDir, "session-unmatched-bytype");
       const explorer = state.agents.find((a) => a.agent_id === "explore-1");
       const executor = state.agents.find((a) => a.agent_id === "exec-1");
-      expect(explorer?.status).toBe("completed");
+      expect(explorer?.status).toBe("running");
       expect(executor?.status).toBe("running");
-      expect(state.agents.some((a) => a.agent_id === "native-fork-id")).toBe(false);
+      const synthetic = state.agents.find((a) => a.agent_id === "native-fork-id");
+      expect(synthetic?.status).toBe("completed");
+      expect(synthetic?.agent_type).toBe("oh-my-claudecode:explorer");
+      expect(synthetic?.synthetic).toBe(true);
       expect(state.total_completed).toBe(1);
     });
 
     it("reaps stale running agents and records a synthetic stop when reconciliation is ambiguous", () => {
-      // Two stale running agents of the same type make fallback ambiguous; the
-      // unmatched stop must reap the stale entries (so they cannot leak forever)
-      // and record the stop as a synthetic closed entry.
+      // Stale running agents cannot leak forever: an unmatched stop reaps them
+      // and records the stop as a synthetic closed entry.
       const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
       const seedState: SubagentTrackingState = {
         agents: [
