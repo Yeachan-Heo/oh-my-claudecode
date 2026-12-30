@@ -159,3 +159,34 @@ export function remerge(repoRoot: string, base: string, commit: string, ontoSha:
   if (conflicts.length === 0) return 'same';
   return driverSettles(repoRoot, conflicts, ontoSha) ? 'altered' : 'conflict';
 }
+
+/** The lines a diff adds, without surrounding space. Binary files are read as text, and a renamed file adds all its lines. */
+function addedLines(repoRoot: string, from: string, to: string): Set<string> {
+  const lines = new Set<string>();
+  let inHunk = false;
+  for (const line of git(
+    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv',
+    '--no-color', '--ignore-submodules=none', from, to,
+  ).toString('utf-8').split('\n')) {
+    if (line.startsWith('@@')) inHunk = true;
+    else if (line.startsWith('diff ')) inHunk = false;
+    else if (inHunk && line.startsWith('+') && line.trim() !== '+') lines.add(line.slice(1).trim());
+  }
+  return lines;
+}
+
+/** Shorter lines, such as `}` or `return;`, are in many files, so they count only when a change has no longer ones. */
+const TELLING_LINE_LENGTH = 8;
+
+/**
+ * Whether the change `base..tip` adds a line, in any file, that one of these commits added. Finds work that was moved to
+ * another file. A common line can match by chance, so this may only hold a worker.
+ */
+export function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
+  const added = addedLines(repoRoot, base, tip);
+  return commits.some((commit) => {
+    const lines = Array.from(addedLines(repoRoot, `${commit}^`, commit));
+    const telling = lines.filter((line) => line.length >= TELLING_LINE_LENGTH);
+    return (telling.length > 0 ? telling : lines).some((line) => added.has(line));
+  });
+}
