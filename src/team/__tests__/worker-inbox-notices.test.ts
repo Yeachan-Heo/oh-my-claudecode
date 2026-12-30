@@ -1,12 +1,37 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const fsHooks = vi.hoisted(() => ({
   onInboxRead: null as ((filePath: string) => Promise<void> | void) | null,
   failInboxReadWith: null as NodeJS.ErrnoException | null,
+  failStatUnder: null as string | null,
 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const refuse = (path: unknown): void => {
+    if (fsHooks.failStatUnder && String(path).startsWith(fsHooks.failStatUnder)) {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    }
+  };
+  return {
+    ...actual,
+    statSync: ((path: never, options: never) => {
+      refuse(path);
+      return actual.statSync(path, options);
+    }) as typeof actual.statSync,
+    existsSync: (path: Parameters<typeof actual.existsSync>[0]): boolean => {
+      try {
+        refuse(path);
+      } catch {
+        return false;
+      }
+      return actual.existsSync(path);
+    },
+  };
+});
 
 vi.mock('fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs/promises')>();
@@ -73,20 +98,31 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     return absPath(cwd, TeamPaths.inbox(teamName, workerName));
   }
 
+  function elsewhere(): string {
+    return join(cwd, 'saved-worktree');
+  }
+
+  /** Saves a team file with these workers, or one that does not parse. */
+  function writeTeamFile(relativePath: string, workers: Array<{ name: string; worktree_path?: string }> | undefined): void {
+    const path = absPath(cwd, relativePath);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, workers ? JSON.stringify({ workers }) : '{');
+  }
+
   let worktreeSerial = 0;
-  function createWorkerWorktree(activeRebase: boolean): string {
-    const worktreePath = getWorktreePath(cwd, teamName, workerName);
+  function createWorkerWorktree(activeRebase: boolean, worktreePath = getWorktreePath(cwd, teamName, workerName)): string {
     const gitDir = join(cwd, `worktree-gitdir-${worktreeSerial++}`);
     mkdirSync(gitDir, { recursive: true });
     if (activeRebase) mkdirSync(join(gitDir, 'rebase-merge'), { recursive: true });
     mkdirSync(worktreePath, { recursive: true });
     writeFileSync(join(worktreePath, '.git'), `gitdir: ${gitDir}\n`);
-    return worktreePath;
+    return gitDir;
   }
 
   beforeEach(() => {
     fsHooks.onInboxRead = null;
     fsHooks.failInboxReadWith = null;
+    fsHooks.failStatUnder = null;
     cwd = mkdtempSync(join(tmpdir(), 'omc-inbox-notices-'));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
@@ -100,6 +136,7 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
   afterEach(() => {
     fsHooks.onInboxRead = null;
     fsHooks.failInboxReadWith = null;
+    fsHooks.failStatUnder = null;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -172,6 +209,73 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(inbox).toContain('# Recovery assignment');
     expect(inbox.split('### Rebase conflict: ')).toHaveLength(2);
     expect(inbox.split('### Runtime restart recovery — your branch is mid-rebase')).toHaveLength(2);
+  });
+
+  /** Writes a legacy conflict notice, replaces the inbox through each of the three writers, and tells whether it survived. */
+  async function keptByEveryWriter(): Promise<boolean[]> {
+    const kept: boolean[] = [];
+    for (const write of [composeInitialInbox, teamWriteWorkerInbox, writeWorkerInbox]) {
+      rmSync(inboxPath(), { force: true });
+      await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+      await appendToInbox(teamName, workerName, conflictNotice, cwd);
+      await write(teamName, workerName, '# Next assignment', cwd);
+      const inbox = readFileSync(inboxPath(), 'utf-8');
+      expect(inbox).toContain('# Next assignment');
+      kept.push(inbox.includes('### Rebase conflict: '));
+    }
+    return kept;
+  }
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0).each([
+    ['the rebase state', 'rebase-apply'],
+    ['the Git directory', '.'],
+  ])('keeps a legacy rebase notice when %s cannot be read', async (_name, blocked) => {
+    const gitDir = createWorkerWorktree(false);
+    mkdirSync(join(gitDir, 'rebase-apply'));
+    writeFileSync(join(gitDir, 'rebase-apply', 'rebasing'), '');
+    chmodSync(join(gitDir, blocked), 0o000);
+    try {
+      expect(await keptByEveryWriter()).toEqual([true, true, true]);
+    } finally {
+      chmodSync(join(gitDir, blocked), 0o700);
+    }
+  });
+
+  // The same two cases with a simulated error, for root and Windows.
+  it.each([
+    ['the rebase state', 'rebase-apply'],
+    ['the Git directory', 'rebase-'],
+  ])('keeps a legacy rebase notice when reading %s reports EACCES', async (_name, blocked) => {
+    const gitDir = createWorkerWorktree(false);
+    fsHooks.failStatUnder = join(gitDir, blocked);
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+  });
+
+  it('keeps a legacy rebase notice when the Git directory is gone', async () => {
+    rmSync(createWorkerWorktree(false), { recursive: true });
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+  });
+
+  it.each([
+    ['config', (): void => writeTeamFile(TeamPaths.config(teamName), [{ name: workerName, worktree_path: elsewhere() }])],
+    ['manifest when there is no config', (): void => writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }])],
+    ['manifest when the config does not parse', (): void => {
+      writeTeamFile(TeamPaths.config(teamName), undefined);
+      writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    }],
+    ['manifest when the config has no worktree for the worker', (): void => {
+      writeTeamFile(TeamPaths.config(teamName), [{ name: workerName }, { name: 'worker-other', worktree_path: join(cwd, 'other') }]);
+      writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    }],
+  ])('reads the rebase state from the worktree saved in the %s, not from the default one', async (_name, save) => {
+    save();
+    createWorkerWorktree(false);
+    createWorkerWorktree(true, elsewhere());
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+
+    createWorkerWorktree(true);
+    createWorkerWorktree(false, elsewhere());
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
   });
 
   it('replaces ordinary inbox content verbatim when no orchestrator notices are present', async () => {

@@ -2,7 +2,7 @@
  * The lock, the reader and the notice merge that every writer of a worker's inbox.md shares. Kept apart from worker-bootstrap.ts,
  * which loads the agent prompts: monitor.ts and team-ops.ts are loaded by commands that must not read those at start-up.
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { readFile } from 'fs/promises';
 import { join, resolve } from 'node:path';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
@@ -80,6 +80,16 @@ function resolveWorktreeGitDir(worktreePath: string): string | undefined {
   }
 }
 
+/** Whether a path exists. Undefined for every error that is not proof of its absence. */
+function pathExists(path: string): boolean | undefined {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? false : undefined;
+  }
+}
+
 /** Undefined when the worker worktree cannot be inspected, so callers preserve notices until they can verify them. */
 function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boolean | undefined {
   if (!context) return undefined;
@@ -99,10 +109,12 @@ function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boole
   }
   if (!entry.isDirectory()) return undefined;
   const gitDir = resolveWorktreeGitDir(worktreePath);
-  if (!gitDir) return undefined;
-  if (statSync(join(gitDir, 'rebase-merge'), { throwIfNoEntry: false })?.isDirectory()) return true;
-  // git am uses the same directory without the rebasing marker.
-  return existsSync(join(gitDir, 'rebase-apply', 'rebasing'));
+  // Without the Git directory itself, missing rebase files prove nothing.
+  if (!gitDir || pathExists(gitDir) !== true) return undefined;
+  // git am uses rebase-apply too, but without the rebasing marker.
+  const states = [pathExists(join(gitDir, 'rebase-merge')), pathExists(join(gitDir, 'rebase-apply', 'rebasing'))];
+  if (states.includes(true)) return true;
+  return states.includes(undefined) ? undefined : false;
 }
 
 export function workerInboxLockPath(inboxPath: string): string {
