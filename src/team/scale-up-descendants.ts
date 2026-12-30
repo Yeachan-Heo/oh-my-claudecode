@@ -141,8 +141,8 @@ function pathIsWithinRoot(candidate: string, root: string): boolean {
  * process can be that subreaper, so its children count too. Only its parents, which wait for it, are ruled out.
  *
  * A hook can also start a new session (`setsid`), leaving both the marker and the recorded groups. A process that
- * starts such a session and works in one of `processRoots`, or is an orphan with an empty environment, is unknown
- * while it started after the operation; unrelated processes and older ones stay ruled out so cleanup still finishes.
+ * starts such a session and works in one of `processRoots` or a team worktree is unknown while it started after
+ * the operation; unrelated processes and older ones stay ruled out so cleanup still finishes.
  *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
  * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
@@ -300,18 +300,14 @@ function scanScaleUpDescendants(
       continue;
     }
     // A hook that called setsid left both the marker and the recorded groups. Retain it only when it
-    // still shows it belongs to this operation: a new session working in one of our workspace roots.
-    // Everything else remains unrelated so cleanup can finish.
+    // still shows it belongs to this operation: a new session in a recorded workspace root or a team
+    // worktree. Everything else remains unrelated so cleanup can finish.
     if (current.session === pid) {
       const cwd = linuxProcCwd(pid);
-      if (cwd !== null && processRoots.some((root) => pathIsWithinRoot(cwd, root))) {
+      const inWorktree = cwd !== null
+        && (cwd.includes(`${sep}.omc${sep}`) || cwd.includes(`${sep}worktrees${sep}`));
+      if (cwd !== null && (inWorktree || processRoots.some((root) => pathIsWithinRoot(cwd, root)))) {
         unknown.push({ pid, reason: `proc_unmarked_in_operation_root:${pid}` });
-        continue;
-      }
-      // An orphaned session with an empty environment fits a hook that called `setsid env -i` after its
-      // Git parent died. Keep it fenced even without a recorded root; other processes stay unrelated.
-      if (current.ppid <= 1 && raw === '') {
-        unknown.push({ pid, reason: `proc_unmarked_orphan_empty_environment:${pid}` });
         continue;
       }
     }
