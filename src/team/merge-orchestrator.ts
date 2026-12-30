@@ -1615,7 +1615,7 @@ function resolveTrackedAttributesBlob(
   worktreePath: string,
   tree: string,
   repoPath: string,
-) : { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }>; directories: string[] } | undefined {
+): { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }>; directories: string[] } | undefined {
   const pending = repoPath.split('/');
   const followed: string[] = [];
   const links: Array<{ path: string; target: string }> = [];
@@ -2806,11 +2806,12 @@ export async function startMergeOrchestrator(
    * A copied or rebased commit restored on the leader counts as present, as in carriesWithdrawnWork().
    * When Git can no longer tell, any commit the leader lacks may be one of them.
    */
-  function holdsLostPart(part: string, workerSha: string, leaderSha: string): boolean {
+  function holdsLostPart(part: string, workerSha: string, leaderSha: string, ownExempt = false): boolean {
     if (isLostEvidence(part)) return !isAncestor(workerSha, leaderSha);
     const sharedBases = sharedTips(part, workerSha).filter((sha) => !isAncestor(sha, leaderSha));
-    // A missing part cannot be compared by patch id; the isLostEvidence case above is the conservative one.
-    if (sharedBases.length === 0 && isMissingObject(part)) return false;
+    // The worker may publish a rewritten copy of its own undone publication. A missing part cannot be compared by
+    // patch id; the isLostEvidence case above is the conservative one.
+    if (sharedBases.length === 0 && (ownExempt || isMissingObject(part))) return false;
     // A rewritten worker shares no commit with the part but can still hold a cherry-picked copy of it.
     return carriesWithdrawnWork([{ sha: part, sharedBases }], workerSha, leaderSha);
   }
@@ -2829,7 +2830,7 @@ export async function startMergeOrchestrator(
   // Throws when Git cannot tell.
   function lostDeliveryBlocks(entry: WorkerEntry, tips: WorkerTips): boolean {
     return (lostDeliveries.get(entry.workerName)?.tips ?? [])
-      .some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha));
+      .some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha, withdrawnTipOwners.get(part) === entry.workerName));
   }
 
   // A worker that dropped a lost delivery, for example with a reset and new commits between two polls, also dropped the
@@ -3034,15 +3035,16 @@ export async function startMergeOrchestrator(
     } catch {
       return 'unreadable';
     }
-    try {
-      if (!isMissingObject(withdrawn.tip)
-        && carriesWithdrawnWork([{ sha: withdrawn.tip, sharedBases: sharedOutsideLeader }], tips.workerSha, tips.leaderSha)) {
-        return 'blocked';
+    if (sharedOutsideLeader.length > 0) {
+      try {
+        if (carriesWithdrawnWork([{ sha: withdrawn.tip, sharedBases: sharedOutsideLeader }], tips.workerSha, tips.leaderSha)) {
+          return 'blocked';
+        }
+      } catch {
+        return 'unreadable';
       }
-    } catch {
-      return 'unreadable';
+      restoredCopy = true;
     }
-    if (sharedOutsideLeader.length > 0) restoredCopy = true;
     if (!withdrawnGone) return 'blocked';
     if (!restoredCopy) {
       try {
