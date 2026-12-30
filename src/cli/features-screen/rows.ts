@@ -4,7 +4,8 @@
  * here counts a state a second time, and nothing here changes the state.
  */
 
-import { bundleView, planBundle, type PlanLeft, type PlanQuestion, type PlanRow } from '../../features/feature-panel/bundle-plan.js';
+import { bundleView } from '../../features/feature-panel/bundle-plan-state.js';
+import { planBundle, type PlanLeft, type PlanQuestion, type PlanRow } from '../../features/feature-panel/bundle-plan.js';
 import type {
   BundleChoice,
   BundleEntry,

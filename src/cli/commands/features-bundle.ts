@@ -5,8 +5,8 @@
  */
 
 import { Command } from 'commander';
+import { bundleView } from '../../features/feature-panel/bundle-plan-state.js';
 import {
-  bundleView,
   planBundle,
   type BundlePlan,
   type ConsentKind,

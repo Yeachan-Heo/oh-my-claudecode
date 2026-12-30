@@ -6,7 +6,7 @@
  */
 
 import { Chalk } from 'chalk';
-import { conflictsAfter } from '../../features/feature-panel/bundle-plan.js';
+import { conflictsAfter } from '../../features/feature-panel/bundle-plan-assembly.js';
 import type { BundleView, ChangeResult, Effect, EffectKind, FeatureView, Finding, PanelModel, SwitchView } from '../../features/feature-panel/types.js';
 import { padToWidth, sliceByWidth, stringWidth, stripAnsi, truncateToWidth } from '../../utils/string-width.js';
 import {
