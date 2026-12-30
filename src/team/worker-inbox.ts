@@ -99,7 +99,7 @@ function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boole
   }
   if (!entry.isDirectory()) return undefined;
   const gitDir = resolveWorktreeGitDir(worktreePath);
-  if (!gitDir) return false;
+  if (!gitDir) return undefined;
   if (statSync(join(gitDir, 'rebase-merge'), { throwIfNoEntry: false })?.isDirectory()) return true;
   // git am uses the same directory without the rebasing marker.
   return existsSync(join(gitDir, 'rebase-apply', 'rebasing'));
