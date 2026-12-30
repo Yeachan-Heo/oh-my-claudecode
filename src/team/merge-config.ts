@@ -230,7 +230,8 @@ export function gitConfigParameterWord(text: string): string {
  * hooks folder path inside their checkouts. A hook that `leaderSha` has is not
  * used: the merge deleted it. A dangling link that matches the leader's link
  * chain and resolves to a working leader hook runs that hook; a dangling link
- * whose chain differs fails the merge. `hookNames` selects other hooks to
+ * whose chain differs fails the merge if either link leads to a file in the
+ * leader, and is ignored otherwise. `hookNames` selects other hooks to
  * forward.
  */
 export function createPostMergeSuppressedHookDir(
@@ -283,13 +284,13 @@ export function createPostMergeSuppressedHookDir(
           `omc_leader_sha=${shellQuote(options.source!.leaderSha)}`,
           "omc_nl='",
           "'",
+          // Resolve $2 inside checkout $1. Links above the checkout are not part of the chain.
           'omc_walk() {',
-          '  omc_w_resolved=/',
-          '  omc_w_rest=$1',
-          '  case "$omc_w_rest" in /*) ;; *) omc_w_rest="/$omc_w_rest" ;; esac',
+          '  omc_w_root=$(cd -P -- "$1" 2>/dev/null && pwd -P) || { echo "omc: cannot read checkout $1" >&2; exit 1; }',
+          '  omc_w_resolved=$omc_w_root',
+          '  omc_w_rest=$2',
           '  omc_w_chain=',
           '  omc_w_dangling=0',
-          '  omc_w_exists=0',
           '  omc_w_steps=0',
           '  while :; do',
           '    while :; do',
@@ -300,7 +301,6 @@ export function createPostMergeSuppressedHookDir(
           '    done',
           '    if [ -z "$omc_w_rest" ]; then',
           '      omc_w_final=$omc_w_resolved',
-          '      if [ -e "$omc_w_final" ]; then omc_w_exists=1; fi',
           '      return',
           '    fi',
           '    case "$omc_w_rest" in',
@@ -358,28 +358,33 @@ export function createPostMergeSuppressedHookDir(
           '  "$PWD"/*) omc_rel=${hook#"$PWD"/} ;;',
           '  *) exit 0 ;;',
           'esac',
-          'omc_walk "$hook"',
+          'omc_walk "$PWD" "$omc_rel"',
           'omc_merge_chain=$omc_w_chain',
           'if [ "$omc_w_dangling" = 1 ]; then',
           '  omc_leader_hook="$omc_leader_root/$omc_rel"',
-          '  omc_walk "$omc_leader_hook"',
+          // Where the merged link would lead once it is in the leader checkout.
+          '  case "$omc_w_final" in',
+          '    "$omc_w_root"/*) omc_merged_target="$omc_leader_root/${omc_w_final#"$omc_w_root"/}" ;;',
+          '    *) omc_merged_target=$omc_w_final ;;',
+          '  esac',
+          '  omc_walk "$omc_leader_root" "$omc_rel"',
           '  if [ "$omc_merge_chain" != "$omc_w_chain" ]; then',
+          // Git ignores a dangling hook link, so only a hook that works in the leader stops the merge.
+          '    [ -f "$omc_leader_hook" ] || [ -f "$omc_merged_target" ] || exit 0',
           `    echo "omc: refusing hook ${name}: dangling symlink in the merge checkout differs from the leader: $hook" >&2`,
           '    exit 1',
           '  fi',
           '  omc_leader_final=$omc_w_final',
           leaderExecutableCheck,
-          '  omc_leader_root_real=$(cd -P -- "$omc_leader_root" 2>/dev/null && pwd -P) || exit 0',
           '  case "$omc_leader_final" in',
-          '    "$omc_leader_root_real"/*)',
-          '      omc_leader_final_rel=${omc_leader_final#"$omc_leader_root_real"/}',
+          '    "$omc_w_root"/*)',
+          '      omc_leader_final_rel=${omc_leader_final#"$omc_w_root"/}',
           '      if (cd "$omc_leader_root" 2>/dev/null && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_CONFIG_PARAMETERS && git cat-file -e "$omc_leader_sha:$omc_leader_final_rel" >/dev/null 2>&1); then',
           '        exit 0',
           '      fi',
           '      ;;',
           '  esac',
           '  exec "$omc_leader_hook" "$@"',
-          '  exit 0',
           'fi',
           'omc_hook_dir=${hook%/*}',
           'omc_cand_dir=$omc_hook_dir',

@@ -189,6 +189,38 @@ describe.skipIf(process.platform === 'win32')('dangling hook links through the m
     expect(existsSync(log)).toBe(false);
   });
 
+  it('runs a linked validator when the leader path goes through a symlink', () => {
+    const { root, leader, scratch, log } = initLeader();
+    mkdirSync(join(leader, '.hooks'));
+    symlinkSync('../private-validator', join(leader, '.hooks', 'pre-merge-commit'));
+    const sha = commitLeader(leader, scratch);
+    writeValidator(join(leader, 'private-validator'), log);
+    symlinkSync('leader', join(root, 'leader-link'));
+
+    const result = runWrapper(join(root, 'leader-link'), sha, scratch);
+
+    expect(result.stderr).toContain('validator-ran');
+    expect(result.status).toBe(1);
+    expect(readFileSync(log, 'utf8')).toBe('validator\n');
+  });
+
+  it.each([
+    ['ignores', 'nothing in the leader', false, 0],
+    ['stops the merge for', 'an untracked file in the leader', true, 1],
+  ])('%s a new dangling hook link that leads to %s', (_action, _target, present, status) => {
+    const { leader, scratch, log } = initLeader();
+    const sha = commitLeader(leader, scratch);
+    if (present) writeValidator(join(leader, 'private-validator'), log);
+    mkdirSync(join(scratch, '.hooks'));
+    symlinkSync('../private-validator', join(scratch, '.hooks', 'pre-merge-commit'));
+
+    const result = runWrapper(leader, sha, scratch);
+
+    expect(result.status).toBe(status);
+    expect(result.stderr.includes('dangling')).toBe(present);
+    expect(existsSync(log)).toBe(false);
+  });
+
   it('ignores a dangling link whose untracked target is not executable in the leader', () => {
     const { leader, scratch, log } = initLeader();
     mkdirSync(join(leader, '.hooks'));
@@ -214,7 +246,10 @@ describe.skipIf(process.platform === 'win32')('dangling hook links through the f
     ({ fixture, config } = context);
   });
 
-  it('runs a tracked hook link to an untracked validator and blocks the merge', async () => {
+  it.each([
+    ['relative', false],
+    ['absolute', true],
+  ])('runs a tracked hook link to an untracked validator and blocks the merge with a %s hooks path', async (_label, absolute) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const log = join(repoRoot, '..', 'linked-file-validator.log');
@@ -223,7 +258,7 @@ describe.skipIf(process.platform === 'win32')('dangling hook links through the f
     git(repoRoot, 'add', '--', '.hooks/pre-merge-commit');
     git(repoRoot, 'commit', '-m', 'track hook link');
     writeValidator(join(repoRoot, 'private-validator'), log);
-    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.hooks');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', absolute ? join(repoRoot, '.hooks') : '.hooks');
     const base = git(repoRoot, 'rev-parse', 'HEAD');
 
     const handle = await start();
