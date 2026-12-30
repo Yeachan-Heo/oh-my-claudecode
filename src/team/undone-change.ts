@@ -11,6 +11,9 @@ interface Side { mode: string; sha: string }
 /** What merging a change again does: nothing, alter something without a conflict, or only conflict. */
 export type RemergeResult = 'same' | 'altered' | 'conflict';
 
+/** A merge without the merge drivers of the checkout: whether it alters anything, and the paths it leaves in conflict. */
+interface PlainMerge { altered: boolean; conflicts: string[] }
+
 function git(cwd: string, ...args: string[]): Buffer {
   return execFileSync('git', args, { cwd, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER });
 }
@@ -49,27 +52,27 @@ function remergeFile(repoRoot: string, leader: string, base: string, changed: st
 }
 
 /** Merges files that have the same path on the leader. Used only when Git cannot merge without a checkout. */
-function remergePaths(repoRoot: string, base: string, commit: string, leaderSha: string): RemergeResult {
-  let result: RemergeResult = 'same';
+function remergePaths(repoRoot: string, base: string, commit: string, leaderSha: string): PlainMerge {
+  const conflicts: string[] = [];
   const missing = changedPaths(repoRoot, leaderSha, commit);
   for (const [path, change] of changedPaths(repoRoot, base, commit)) {
     const leader = missing.get(path)?.from;
     if (!leader) continue;
     if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode
-      && change.to.mode !== '000000')) return 'altered';
+      && change.to.mode !== '000000')) return { altered: true, conflicts };
     const regular = [change.from, change.to, leader].every((side) => side.mode.startsWith('100'));
     const merged = regular ? remergeFile(repoRoot, leader.sha, change.from.sha, change.to.sha) : 'conflict';
-    if (merged === 'altered') return merged;
-    if (merged === 'conflict') result = merged;
+    if (merged === 'altered') return { altered: true, conflicts };
+    if (merged === 'conflict') conflicts.push(path);
   }
-  return result;
+  return { altered: false, conflicts };
 }
 
 /**
  * Git's own merge of the change into the leader, so files that either side renamed are followed. It runs in an empty repository that only borrows the objects: attributes, merge drivers and settings of the
  * checkout do not count, and nothing is written to the team's repository. Undefined when Git is older than 2.38.
  */
-function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: string): RemergeResult | undefined {
+function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: string): PlainMerge | undefined {
   const objects = resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'objects').toString('utf-8').replace(/\r?\n$/, ''));
   const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
@@ -77,6 +80,8 @@ function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: 
     env[`GIT_${role}_NAME`] = 'omc';
     env[`GIT_${role}_EMAIL`] = 'omc@localhost';
   }
+  // Named outright: with safe.bareRepository=explicit, Git refuses a bare repository it finds through the directory.
+  env.GIT_DIR = dir;
   const run = (...args: string[]): string => execFileSync('git', args, {
     cwd: dir, env, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
   }).toString('utf-8');
@@ -108,8 +113,36 @@ function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: 
     const conflicted = new Set(conflicts);
     const altered = run('diff-tree', '-r', '-z', '--name-only', '--no-renames', '--ignore-submodules=none', ours, tree!)
       .split('\0').some((path) => path !== '' && !conflicted.has(path));
-    if (altered) return 'altered';
-    return conflicted.size > 0 ? 'conflict' : 'same';
+    return { altered, conflicts: [...conflicted] };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Whether a merge driver can settle a conflict in one of these paths without anyone noticing. `union` keeps the lines of
+ * both sides, and nobody knows what a custom driver does, so both count. The attributes are those the real merge starts
+ * with: the ones in the leader's tree, read through a temporary index, and those of the repository and the user.
+ */
+function driverSettles(repoRoot: string, paths: string[], leaderSha: string): boolean {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
+  const run = (args: string[], input?: string): string => execFileSync('git', ['-c', 'core.splitIndex=false', ...args], {
+    cwd: repoRoot, env: { ...process.env, GIT_INDEX_FILE: join(dir, 'index') }, input, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
+  }).toString('utf-8');
+  try {
+    run(['read-tree', leaderSha]);
+    let fallback = 'text';
+    try {
+      fallback = run(['config', '--get', 'merge.default']).trim() || fallback;
+    } catch (err) {
+      if ((err as { status?: unknown }).status !== 1) throw err; // 1 means that it is not set.
+    }
+    const fields = run(['check-attr', '--cached', '-z', '--stdin', 'merge'], paths.map((path) => `${path}\0`).join('')).split('\0');
+    for (let i = 2; i < fields.length; i += 3) {
+      const driver = fields[i] === 'unspecified' ? fallback : fields[i]!;
+      if (!['set', 'unset', 'text', 'binary'].includes(driver)) return true;
+    }
+    return false;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -117,8 +150,12 @@ function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: 
 
 /**
  * Merges the change `base..commit` into `ontoSha` again. `altered` means that something would come back without a
- * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
+ * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed unless a
+ * merge driver settles it.
  */
 export function remerge(repoRoot: string, base: string, commit: string, ontoSha: string): RemergeResult {
-  return remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+  const { altered, conflicts } = remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+  if (altered) return 'altered';
+  if (conflicts.length === 0) return 'same';
+  return driverSettles(repoRoot, conflicts, ontoSha) ? 'altered' : 'conflict';
 }
