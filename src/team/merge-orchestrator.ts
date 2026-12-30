@@ -372,12 +372,6 @@ function computePatchSet(cwd: string, include: string, exclude: string, contextL
   return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
 }
 
-/** The patch id, without context lines, of a commit that takes this one back. Undefined for an empty commit. */
-function revertPatchId(cwd: string, sha: string): string | undefined {
-  // Git swaps the prefixes in a reversed diff, so swap them back.
-  return readPatchSet(cwd, ['--unified=0', '-R', '--src-prefix=b/', '--dst-prefix=a/', '--max-count=1', sha]).byCommit.get(sha);
-}
-
 function readPatchSet(cwd: string, args: string[]): PatchSet {
   const diff = execFileSync('git', ['log', ...PATCH_LOG_OPTIONS, ...args], {
     cwd,
@@ -1057,20 +1051,13 @@ export async function startMergeOrchestrator(
   /**
    * True when the worker still has the change of one of its commits: taking it out would alter the worker or conflict, or
    * the worker would add its lines to the leader from another file, where it moved them. One of its lines is enough for
-   * that, unless the worker has an exact revert of the commit: then only a whole block of it shows that lines were kept.
+   * that, also when the worker reverted the commit: it can have put a part of the lines back in another file.
    */
   function stillInWorker(commits: string[], { workerSha, leaderSha }: WorkerTips): boolean {
     if (commits.some((sha) => remerge(config.repoRoot, sha, `${sha}^`, workerSha) !== 'same')) return true;
     const bases = mergeBases(workerSha, leaderSha);
     if (bases.length === 0) return true;
-    const workerPatches = patchSetNotIn(workerSha, leaderSha, 0);
-    return commits.some((sha) => {
-      const revert = revertPatchId(config.repoRoot, sha);
-      const reverted = revert !== undefined && workerPatches.ids.has(revert);
-      return bases.some((base) => (
-        reverted ? movesLinesOf(config.repoRoot, sha, base, workerSha) : addsLinesOf(config.repoRoot, [sha], base, workerSha)
-      ));
-    });
+    return bases.some((base) => addsLinesOf(config.repoRoot, commits, base, workerSha));
   }
 
   /**
