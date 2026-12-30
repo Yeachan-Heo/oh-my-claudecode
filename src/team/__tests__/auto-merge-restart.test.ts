@@ -1595,6 +1595,35 @@ describe('M6: restart recovery', () => {
     },
   );
 
+  it.each([[true, 'holds undone work'], [false, 'merges a worker whose copy was kept']])(
+    'with safe.bareRepository=explicit (reverted: %s) %s',
+    async (reverted) => {
+      const home = join(config.repoRoot, '..', 'home');
+      mkdirSync(home);
+      writeFileSync(join(home, '.gitconfig'), '[safe]\n\tbareRepository = explicit\n');
+      for (const name of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME']) vi.stubEnv(name, home);
+      const { worker, handle, undone } = await revertedCopy();
+      if (!reverted) git(config.repoRoot, 'cherry-pick', undone);
+      const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+      await handle.pollOnce();
+      expect(ancestryStatus(newer)).toBe(reverted ? 1 : 0);
+    },
+  );
+
+  it.each([[true, 'holds undone work'], [false, 'merges a worker whose copy was kept']])(
+    'with a union merge driver (reverted: %s) %s',
+    async (reverted) => {
+      commit(config.repoRoot, '.gitattributes', 'shared.txt merge=union\n');
+      const { worker, handle, text, undone } = await revertedCopy();
+      if (!reverted) git(config.repoRoot, 'cherry-pick', undone);
+      commit(config.repoRoot, 'shared.txt', text(reverted ? { 14: 'LEADER' } : { 2: 'LEADER', 14: 'WORKER' }));
+      const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+      await handle.pollOnce();
+      expect(ancestryStatus(newer)).toBe(reverted ? 1 : 0);
+      expect(git(config.repoRoot, 'show', `${config.leaderBranch}:shared.txt`).includes('WORKER')).toBe(!reverted);
+    },
+  );
+
   it('keeps holding a worker that reverted only a part of the undone work', async () => {
     const { worker, handle } = await revertedCopy();
     const partly = git(worker.worktreePath, 'show', 'HEAD:shared.txt').replace('WORKER', 'WORKER 2') + '\n';

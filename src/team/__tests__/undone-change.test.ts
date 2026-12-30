@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { remerge } from '../undone-change.js';
 
@@ -60,6 +60,7 @@ describe('remerge', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(repo, { recursive: true, force: true });
   });
 
@@ -114,6 +115,62 @@ describe('remerge', () => {
     git('rm', '-q', 'src/image');
     git('commit', '-q', '-m', 'remove');
     expect(undone(work)).toBe(true);
+  });
+
+  it('answers when Git refuses bare repositories it was not told about', () => {
+    const home = join(repo, '.git', 'home');
+    mkdirSync(home);
+    writeFileSync(join(home, '.gitconfig'), '[safe]\n\tbareRepository = explicit\n');
+    for (const name of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME']) vi.stubEnv(name, home);
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    expect(undone(work)).toBe(false);
+    revert();
+    expect(undone(work)).toBe(true);
+  });
+
+  /** The leader reverts its copy and edits the same line, so only a merge driver can settle the merge. */
+  const sameLine = (setUp: () => void, path = 'src/a.txt'): string => {
+    setUp();
+    base = commit({});
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    revert();
+    if (path !== 'src/a.txt') move('src/a.txt', path);
+    commit({ [path]: text({ 14: 'LEADER' }) });
+    return work;
+  };
+
+  it.each<[string, () => void]>([
+    ['the tree', () => writeFileSync(join(repo, '.gitattributes'), 'a.txt merge=union\n')],
+    ['info/attributes', () => {
+      mkdirSync(join(repo, '.git', 'info'), { recursive: true });
+      writeFileSync(join(repo, '.git', 'info', 'attributes'), 'a.txt merge=union\n');
+    }],
+    ['core.attributesFile', () => {
+      writeFileSync(join(repo, '.git', 'user-attributes'), 'a.txt merge=union\n');
+      git('config', 'core.attributesFile', join(repo, '.git', 'user-attributes'));
+    }],
+    ['merge.default', () => git('config', 'merge.default', 'union')],
+  ])('counts work that a union merge from %s brings back', (_name, setUp) => {
+    expect(undone(sameLine(setUp))).toBe(true);
+  });
+
+  it('counts work that a custom merge driver can bring back', () => {
+    expect(undone(sameLine(() => {
+      writeFileSync(join(repo, '.gitattributes'), 'a.txt merge=theirs\n');
+      git('config', 'merge.theirs.driver', 'cat %B > %A');
+    }))).toBe(true);
+  });
+
+  it('uses the attributes of the name the leader gave the file', () => {
+    expect(undone(sameLine(() => writeFileSync(join(repo, '.gitattributes'), 'b.txt merge=union\n'), 'src/b.txt'))).toBe(true);
+  });
+
+  it('accepts a kept copy in a file with a union merge', () => {
+    writeFileSync(join(repo, '.gitattributes'), 'a.txt merge=union\n');
+    base = commit({});
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    commit({ 'src/a.txt': text({ 2: 'LEADER', 14: 'WORKER' }) });
+    expect(undone(work)).toBe(false);
   });
 
   it('ignores merge drivers of the checkout and writes nothing to the repository', () => {
