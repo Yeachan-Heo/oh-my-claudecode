@@ -635,6 +635,79 @@ describe('scaleUp duplicate worker guard', () => {
     expect(config.active_scale_up).toBeUndefined();
   });
 
+  it('retires a failed scale-up worker when the read after a lost save fails, and retries a lost fence release', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    teamOpsMocks.teamWriteWorkerIdentity.mockRejectedValueOnce(new Error('identity write failed'));
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    let retireLost = false;
+    let releaseLost = false;
+    let failRead = false;
+    monitorMocks.readRevisionedTeamConfig.mockImplementation(async () => {
+      if (failRead) {
+        failRead = false;
+        throw new Error('config read unavailable');
+      }
+      return { config, stateRevision: config.state_revision ?? 0 };
+    });
+    monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
+      const has = (value: TeamConfig) => value.workers.some((worker) => worker.name === 'worker-2');
+      const retires = has(config) && !has(nextConfig);
+      const releases = !!config.active_scale_up && !nextConfig.active_scale_up;
+      if ((retires && !retireLost) || (releases && !releaseLost)) {
+        if (retires) retireLost = failRead = true;
+        else releaseLost = true;
+        config = { ...config, next_task_id: (config.next_task_id ?? 2) + 1, state_revision: (config.state_revision ?? 0) + 1 };
+      }
+      if ((config.state_revision ?? 0) !== expectedRevision) return false;
+      config = structuredClone(nextConfig);
+      return true;
+    });
+    const before = config.next_task_id ?? 2;
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect({ retireLost, releaseLost, failRead }).toEqual({ retireLost: true, releaseLost: true, failRead: false });
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).not.toContain('rollback incomplete');
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+    expect(config.next_task_id).toBe(before + 2);
+    expect(config.active_scale_up).toBeUndefined();
+  });
+
+  it.each(['save', 'read'])('reports a failed scale-up worker once when every %s of its retirement fails', async (step) => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    teamOpsMocks.teamWriteWorkerIdentity.mockRejectedValueOnce(new Error('identity write failed'));
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    let lost = 0;
+    let failReads = 0;
+    monitorMocks.readRevisionedTeamConfig.mockImplementation(async () => {
+      if (failReads > 0) {
+        failReads -= 1;
+        throw new Error('config read unavailable');
+      }
+      return { config, stateRevision: config.state_revision ?? 0 };
+    });
+    monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
+      if (config.workers.some((worker) => worker.name === 'worker-2') && !nextConfig.workers.some((worker) => worker.name === 'worker-2')) {
+        lost += 1;
+        if (step === 'read') failReads = 2;
+        config = { ...config, state_revision: (config.state_revision ?? 0) + 1 };
+      }
+      if ((config.state_revision ?? 0) !== expectedRevision) return false;
+      config = structuredClone(nextConfig);
+      return true;
+    });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(lost).toBe(step === 'save' ? 3 : 1);
+    expect(result.ok ? [] : result.error.match(/scale_up_reservation_retire_failed/g)).toEqual(['scale_up_reservation_retire_failed']);
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(config.active_scale_up).toMatchObject({ phase: 'failed' });
+  });
+
   it('does not retire a failed scale-up worker over another fence that took the reservation before the retire save', async () => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
     teamOpsMocks.teamWriteWorkerIdentity.mockRejectedValueOnce(new Error('identity write failed'));

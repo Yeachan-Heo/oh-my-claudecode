@@ -1168,7 +1168,13 @@ export async function scaleUpOwned(
             const persisted = await readRevisionedTeamConfig(
               sanitized,
               leaderCwd,
-            ).catch(() => null);
+            ).catch(() => undefined);
+            if (persisted === undefined) {
+              // An unreadable config may still hold the reserved rows; a missing one (null) holds none.
+              if (!lastAttempt) continue;
+              cleanupFailures.push("scale_up_reservation_retire_failed");
+              break;
+            }
             const reservedRows =
               persisted?.config.workers.filter((worker) =>
                 reservedWorkerNames.has(worker.name),
