@@ -2,7 +2,10 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
-import { readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
+import {
+  RESIDENT_RUNTIME_INSTANCE_ENV_KEY, belongsToTerminal, linuxAncestors, linuxProcCwd, linuxProcUser,
+  normalizeProcessRoots, pathIsWithinRoot, readLinuxBootId, readLinuxProcStat, uniquePids,
+} from './scale-up-descendants.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import {
   ownerTeamTreePaths,
@@ -18,12 +21,25 @@ interface OwnerGroupMember {
   pid: number;
   session: number;
   startTicks: number;
+  /** Present on a Git hook that left the owner's session; holds the environment marker it was fenced by. */
+  hookMarker?: string;
 }
 
 type OwnerGroupInspection =
   | { status: 'stopped' }
   | { status: 'alive'; members: OwnerGroupMember[] }
   | { status: 'unknown' };
+
+interface FencedOwnerHookContext {
+  marker: string;
+  ownerStartTicks: number;
+  teamRoots: readonly string[];
+}
+
+type DetailedOwnerGroupState =
+  | { status: 'stopped' }
+  | { status: 'unknown'; pids?: number[] }
+  | { status: 'ours-running'; pids: number[]; leaderAlive: boolean; members: OwnerGroupMember[] };
 
 /**
  * The detached owner has a single source of truth for whether its process group is gone,
@@ -69,14 +85,109 @@ function linuxProcEntryOwner(pid: number): 'current' | 'other' | 'gone' | 'unkno
 /** Passes after the first are short. A member would have to exit behind each of them to stay unseen. */
 const OWNER_SCAN_PASSES = 25;
 
+/** PIDs of this process and its ancestors; never a hook left behind by the owner. */
+function inspectorProcessPids(): Set<number> {
+  const pids = new Set<number>([process.pid]);
+  try {
+    for (const pid of linuxAncestors(process.pid) ?? []) pids.add(pid);
+  } catch {
+    // Without the parent chain only this process is ruled out.
+  }
+  return pids;
+}
+
+/** Every ancestor of a process that has a terminal. A tmux server is such an ancestor, not a hook. */
+function terminalAncestorPids(terminalPids: readonly number[]): Set<number> {
+  const ancestors = new Set<number>();
+  for (const terminalPid of terminalPids) {
+    let current = terminalPid;
+    const seen = new Set<number>([terminalPid]);
+    for (;;) {
+      let stat: ReturnType<typeof readLinuxProcStat>;
+      try {
+        stat = readLinuxProcStat(current);
+      } catch {
+        break;
+      }
+      if (!stat || stat.ppid <= 1 || seen.has(stat.ppid)) break;
+      seen.add(stat.ppid);
+      ancestors.add(stat.ppid);
+      current = stat.ppid;
+    }
+  }
+  return ancestors;
+}
+
+type HookClassification = { status: 'hook'; member: OwnerGroupMember } | { status: 'skip' } | { status: 'exited' };
+
+/** Classifies a non-member process as a fenced owner hook without trusting its name or command line. */
+function classifyFencedOwnerHook(
+  pid: number,
+  stat: NonNullable<ReturnType<typeof readLinuxProcStat>>,
+  context: FencedOwnerHookContext,
+  inspectorPids: ReadonlySet<number>,
+): HookClassification {
+  if (pid <= 1 || inspectorPids.has(pid) || stat.startTicks < context.ownerStartTicks) return { status: 'skip' };
+  const cwd = linuxProcCwd(pid);
+  if (cwd === null) {
+    try {
+      const current = readLinuxProcStat(pid);
+      if (!current || current.exiting || current.startTicks !== stat.startTicks) return { status: 'exited' };
+    } catch {
+      // Unreadable cwd of a live process cannot match a team path.
+    }
+    return { status: 'skip' };
+  }
+  if (!context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))) return { status: 'skip' };
+  let environment: string;
+  try {
+    environment = readFileSync(`/proc/${pid}/environ`, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return { status: 'exited' };
+    // An unreadable environment of another user (or an exited process) cannot carry this instance's marker.
+    return { status: 'skip' };
+  }
+  if (!environment.split('\0').includes(context.marker)) {
+    if (environment === '') {
+      try {
+        const current = readLinuxProcStat(pid);
+        if (!current || current.exiting || current.startTicks !== stat.startTicks) return { status: 'exited' };
+      } catch {
+        // An unreadable recheck leaves the process ruled out by the missing marker.
+      }
+    }
+    return { status: 'skip' };
+  }
+  const user = linuxProcUser(pid);
+  if (user === 'gone') return { status: 'exited' };
+  if (user !== 'current') return { status: 'skip' };
+  if (belongsToTerminal(pid)) return { status: 'skip' };
+  let current: ReturnType<typeof readLinuxProcStat>;
+  try {
+    current = readLinuxProcStat(pid);
+  } catch {
+    return { status: 'skip' };
+  }
+  if (!current || current.exiting) return { status: 'exited' };
+  if (current.state === 'Z' || current.state === 'X') return { status: 'exited' };
+  if (current.startTicks !== stat.startTicks) return { status: 'exited' };
+  return {
+    status: 'hook',
+    member: { pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker },
+  };
+}
+
 /**
  * One scan of the owner's process group and session; null when a process that may have left a member behind exited during it.
  * A Git hook can leave the original group with setpgrp() while remaining in the detached owner's session, so both scopes count.
+ * With a fenced hook context, a marked hook that left the session too is found while the group and session are empty.
  */
 function scanLinuxOwnerGroup(
   groupId: number,
   settled: Set<string>,
   scanState: { ownUnreadable: boolean },
+  fencedHooks?: FencedOwnerHookContext,
 ): OwnerGroupInspection | null {
   let entries: string[];
   try {
@@ -85,19 +196,23 @@ function scanLinuxOwnerGroup(
     return { status: 'unknown' };
   }
   const members: OwnerGroupMember[] = [];
+  const pendingHooks: OwnerGroupMember[] = [];
+  const terminalPids: number[] = [];
+  const inspectorPids = fencedHooks ? inspectorProcessPids() : undefined;
   let skippedForeign = false;
   let skippedOwn = false;
   let exited = false;
   for (const entry of entries) {
     // A process seen outside the session stays outside: no process can join an existing session of another one.
     if (!/^\d+$/.test(entry) || settled.has(entry)) continue;
+    const pid = Number(entry);
     let stat: ReturnType<typeof readLinuxProcStat>;
     try {
-      stat = readLinuxProcStat(Number(entry));
+      stat = readLinuxProcStat(pid);
     } catch {
       // A live member of our own user may have left the original group while staying in the session, so an
       // unreadable stat cannot prove the session stopped. Only ENOENT/ESRCH proves the process exited.
-      const owner = linuxProcEntryOwner(Number(entry));
+      const owner = linuxProcEntryOwner(pid);
       if (owner === 'gone') {
         exited = true;
       } else if (owner === 'other') {
@@ -109,15 +224,39 @@ function scanLinuxOwnerGroup(
       }
       continue;
     }
+    const live = stat !== null && stat.state !== 'Z' && stat.state !== 'X';
+    if (fencedHooks && stat && live && stat.tty !== 0) terminalPids.push(pid);
     const inGroup = stat?.pgid === groupId;
     const inSession = stat?.session === groupId;
     if (stat && (inGroup || inSession) && stat.state !== 'Z' && stat.state !== 'X') {
-      members.push({ pid: Number(entry), session: stat.session, startTicks: stat.startTicks });
+      members.push({ pid, session: stat.session, startTicks: stat.startTicks });
       continue;
     }
     // An unreaped zombie keeps the group or session visible even after all work has stopped.
     if (!stat || inGroup || inSession) exited = true;
+    if (fencedHooks && stat && live) {
+      if (stat.exiting) {
+        exited = true;
+        continue;
+      }
+      const hook = classifyFencedOwnerHook(pid, stat, fencedHooks, inspectorPids!);
+      if (hook.status === 'hook') {
+        pendingHooks.push(hook.member);
+        continue;
+      }
+      if (hook.status === 'exited') {
+        exited = true;
+        continue;
+      }
+    }
     if (stat) settled.add(entry);
+  }
+  if (pendingHooks.length > 0) {
+    const terminalAncestors = terminalAncestorPids(terminalPids);
+    for (const hook of pendingHooks) {
+      if (terminalAncestors.has(hook.pid)) settled.add(String(hook.pid));
+      else members.push(hook);
+    }
   }
   if (members.length > 0) return { status: 'alive', members };
   // An entry of our own user might still be in the session, so an empty group is not proof of a stopped session.
@@ -130,7 +269,7 @@ function scanLinuxOwnerGroup(
   return { status: 'unknown' };
 }
 
-function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
+function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext): OwnerGroupInspection {
   if (!Number.isInteger(groupId) || groupId <= 1) return { status: 'unknown' };
   if (process.platform === 'linux') {
     // A member can fork after the PID list is read and exit before its stat is read, so the child is in no list.
@@ -139,7 +278,7 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
     const settled = new Set<string>();
     const scanState = { ownUnreadable: false };
     for (let pass = 0; pass < OWNER_SCAN_PASSES; pass += 1) {
-      const state = scanLinuxOwnerGroup(groupId, settled, scanState);
+      const state = scanLinuxOwnerGroup(groupId, settled, scanState, fencedHooks);
       if (state !== null) return state;
     }
     // While a busy host starts and ends processes without a pause, every scan can meet an exit, and shutdown must still
@@ -175,13 +314,13 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
   return { status: 'unknown' };
 }
 
-/** Inspect the detached owner and its process group as one stopped / ours-running / unknown answer. */
-export function inspectServiceOwnerGroup(
+function inspectServiceOwnerTree(
   pid: number,
   processStartedAt: string,
   serviceOwnerStartedAt?: string,
   teamPaths: readonly string[] = [],
-): ServiceOwnerGroupState {
+  instanceId?: string,
+): DetailedOwnerGroupState {
   if (!Number.isInteger(pid) || pid <= 1) return { status: 'unknown' };
 
   // Windows has no POSIX process group: the creation-bound owner tree is
@@ -194,7 +333,7 @@ export function inspectServiceOwnerGroup(
       if (!current) return { status: 'unknown', pids: [pid] };
       const recorded = `win32:${rootStartTicks}`;
       return current === processStartedAt || current === recorded
-        ? { status: 'ours-running', pids: [pid], leaderAlive: true }
+        ? { status: 'ours-running', pids: [pid], leaderAlive: true, members: [] }
         : { status: 'stopped' };
     }
     if (!rootStartTicks) return { status: 'unknown', pids: [pid] };
@@ -207,7 +346,7 @@ export function inspectServiceOwnerGroup(
       ...(tree.leaderAlive ? [pid] : []),
       ...tree.members.map(member => member.pid),
     ]);
-    return { status: 'ours-running', pids, leaderAlive: tree.leaderAlive };
+    return { status: 'ours-running', pids, leaderAlive: tree.leaderAlive, members: [] };
   }
 
   if (pid === process.pid) {
@@ -218,7 +357,7 @@ export function inspectServiceOwnerGroup(
           const current = currentProcessStartIdentity(pid);
           if (!current) return { status: 'unknown' } as const;
           return current === processStartedAt
-            ? { status: 'ours-running', pids: [pid], leaderAlive: true } as const
+            ? { status: 'ours-running', pids: [pid], leaderAlive: true, members: [] } as const
             : { status: 'unknown' } as const;
         })();
   }
@@ -266,7 +405,7 @@ export function inspectServiceOwnerGroup(
         }
         if (leaderStat && !terminal) {
           if (leaderStat.pgid !== pid) return { status: 'unknown', pids: [pid] };
-          return { status: 'ours-running', pids: [pid], leaderAlive: true };
+          return { status: 'ours-running', pids: [pid], leaderAlive: true, members: [] };
         }
       } else {
         if (!isValidProcessStartIdentity(processStartedAt, 'linux')) {
@@ -277,7 +416,13 @@ export function inspectServiceOwnerGroup(
       }
     }
 
-    const group = inspectOwnerGroup(pid);
+    const hookRoots = instanceId && teamPaths.length > 0 ? normalizeProcessRoots(teamPaths) : [];
+    const startMatch = /^linux:(?:[^:]+:)?([1-9]\d*)$/.exec(processStartedAt);
+    const ownerStartTicks = strict?.ticks ?? (startMatch ? Number(startMatch[1]) : undefined);
+    const fencedHooks = instanceId && hookRoots.length > 0 && ownerStartTicks !== undefined
+      ? { marker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId}`, ownerStartTicks, teamRoots: hookRoots }
+      : undefined;
+    const group = inspectOwnerGroup(pid, fencedHooks);
     if (group.status === 'unknown') return { status: 'unknown' };
     if (group.status === 'stopped') return { status: 'stopped' };
     const memberPids = uniquePids(group.members.map(member => member.pid));
@@ -285,10 +430,10 @@ export function inspectServiceOwnerGroup(
       ? uniquePids([pid, ...memberPids])
       : memberPids;
     if (!strict || !bootId) return { status: 'unknown', pids };
-    if (!group.members.every(member => member.session === pid && member.startTicks >= strict.ticks)) {
-      return { status: 'unknown', pids };
-    }
-    return { status: 'ours-running', pids, leaderAlive: false };
+    if (!group.members.every(member => member.hookMarker !== undefined
+      ? member.startTicks >= strict.ticks
+      : member.session === pid && member.startTicks >= strict.ticks)) return { status: 'unknown', pids };
+    return { status: 'ours-running', pids, leaderAlive: false, members: group.members };
   }
 
   if (process.platform === 'darwin') {
@@ -324,7 +469,7 @@ export function inspectServiceOwnerGroup(
           alive = 'gone';
         } else if (leader.status === 'live') {
           if (leader.pgid !== pid) return { status: 'unknown', pids: [pid] };
-          return { status: 'ours-running', pids: [pid], leaderAlive: true };
+          return { status: 'ours-running', pids: [pid], leaderAlive: true, members: [] };
         }
       }
     }
@@ -333,10 +478,26 @@ export function inspectServiceOwnerGroup(
     if (group.status === 'stopped') return { status: 'stopped' };
     const pids = uniquePids(group.members.map(member => member.pid));
     if (!strictValid) return { status: 'unknown', pids };
-    return { status: 'ours-running', pids, leaderAlive: false };
+    return { status: 'ours-running', pids, leaderAlive: false, members: group.members };
   }
 
   return { status: 'unknown' };
+}
+
+/** Inspect the detached owner and its process group as one stopped / ours-running / unknown answer. */
+export function inspectServiceOwnerGroup(
+  pid: number,
+  processStartedAt: string,
+  serviceOwnerStartedAt?: string,
+  teamPaths: readonly string[] = [],
+  instanceId?: string,
+): ServiceOwnerGroupState {
+  const state = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
+  if (state.status === 'ours-running') {
+    return { status: 'ours-running', pids: state.pids, leaderAlive: state.leaderAlive };
+  }
+  if (state.status === 'unknown') return state.pids ? { status: 'unknown', pids: state.pids } : { status: 'unknown' };
+  return { status: 'stopped' };
 }
 
 function inspectDarwinLeader(
@@ -381,6 +542,36 @@ function killOwnerSessionMembers(sessionId: number, pids: readonly number[]): bo
   return killed;
 }
 
+/** Kill fenced hooks that left the owner's session after re-reading their identity right before the signal. */
+function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+  let killed = false;
+  for (const member of members) {
+    if (member.pid <= 1 || member.pid === process.pid || member.hookMarker === undefined) continue;
+    let stat: ReturnType<typeof readLinuxProcStat>;
+    try {
+      stat = readLinuxProcStat(member.pid);
+    } catch {
+      return 'unknown';
+    }
+    if (!stat || stat.exiting || stat.state === 'Z' || stat.state === 'X') continue;
+    if (stat.startTicks !== member.startTicks) return 'unknown';
+    let environment: string;
+    try {
+      environment = readFileSync(`/proc/${member.pid}/environ`, 'utf8');
+    } catch {
+      return 'unknown';
+    }
+    if (!environment.split('\0').includes(member.hookMarker)) return 'unknown';
+    try {
+      process.kill(member.pid, 'SIGKILL');
+      killed = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
+    }
+  }
+  return killed ? 'killed' : 'none';
+}
+
 /** Signal the detached owner's process group and session (Git and hooks inherit them) and wait until both are gone. */
 export async function terminateServiceOwnerProcessGroup(
   pid: number,
@@ -388,6 +579,7 @@ export async function terminateServiceOwnerProcessGroup(
   serviceOwnerStartedAt?: string,
   deadlineMs = 2_000,
   teamPaths: readonly string[] = [],
+  instanceId?: string,
 ): Promise<ServiceOwnerGroupTermination> {
   if (process.platform === 'win32') {
     if (pid <= 1 || pid === process.pid) return 'identity-mismatch';
@@ -423,7 +615,7 @@ export async function terminateServiceOwnerProcessGroup(
   const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;
   if (ownGroup === undefined) return 'unknown';
   if (ownGroup === pid) return 'identity-mismatch';
-  const initial = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths);
+  const initial = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
   if (initial.status === 'stopped') return 'already-dead';
   if (initial.status === 'unknown') return 'unknown';
   const deadline = Date.now() + deadlineMs;
@@ -447,11 +639,18 @@ export async function terminateServiceOwnerProcessGroup(
     }
   }
   while (true) {
-    const current = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths);
+    const current = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
     if (current.status === 'stopped') return result;
     if (current.status === 'unknown') return 'unknown';
     if (Date.now() >= deadline) return 'deadline-exceeded';
-    if (process.platform === 'linux' && killOwnerSessionMembers(pid, current.pids)) result = 'terminated';
+    if (process.platform === 'linux') {
+      const sessionPids = current.members.filter(member => member.hookMarker === undefined).map(member => member.pid);
+      const hookMembers = current.members.filter(member => member.hookMarker !== undefined);
+      if (killOwnerSessionMembers(pid, sessionPids)) result = 'terminated';
+      const hooks = killOwnerFencedHooks(hookMembers);
+      if (hooks === 'unknown') return 'unknown';
+      if (hooks === 'killed') result = 'terminated';
+    }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
 }
@@ -459,6 +658,7 @@ export async function terminateServiceOwnerProcessGroup(
 /** True only when the detached owner is gone and no work remains in its process group or, on Linux, its session. */
 export function isServiceOwnerGroupConfirmedStopped(
   pid: number, processStartedAt: string, serviceOwnerStartedAt?: string, teamPaths: readonly string[] = [],
+  instanceId?: string,
 ): boolean {
-  return inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths).status === 'stopped';
+  return inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId).status === 'stopped';
 }

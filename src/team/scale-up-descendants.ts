@@ -91,7 +91,7 @@ export type ScaleUpDescendantState =
  * /proc/<pid> does not tell: they belong to root once a process has turned off core dumps. A process that is gone
  * proves nothing about its user, and it may have left a child behind.
  */
-function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
+export function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
   if (uid === undefined) return 'unknown';
   try {
@@ -104,7 +104,7 @@ function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
   }
 }
 
-function linuxProcCwd(pid: number): string | null {
+export function linuxProcCwd(pid: number): string | null {
   try {
     return readlinkSync(`/proc/${pid}/cwd`);
   } catch {
@@ -117,7 +117,7 @@ function linuxProcCwd(pid: number): string | null {
  * started. A hook that outlived its operation has neither. The search ends at the inspector, which can be the
  * subreaper that adopted the hook.
  */
-function belongsToTerminal(pid: number): boolean {
+export function belongsToTerminal(pid: number): boolean {
   let current = pid;
   while (current > 1 && current !== process.pid) {
     const stat = readLinuxProcStat(current);
@@ -128,7 +128,7 @@ function belongsToTerminal(pid: number): boolean {
   return false;
 }
 
-function normalizeProcessRoots(roots: readonly string[]): string[] {
+export function normalizeProcessRoots(roots: readonly string[]): string[] {
   return Array.from(new Set(roots.map((root) => {
     const resolved = resolve(root);
     try {
@@ -139,7 +139,7 @@ function normalizeProcessRoots(roots: readonly string[]): string[] {
   })));
 }
 
-function pathIsWithinRoot(candidate: string, root: string): boolean {
+export function pathIsWithinRoot(candidate: string, root: string): boolean {
   if (candidate === root) return true;
   const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
   return candidate.startsWith(prefix);
@@ -193,7 +193,7 @@ export function inspectScaleUpDescendants(
 }
 
 /** The parents of the process, nearest first, without init. Undefined when one of them exits meanwhile. Throws when one cannot be read. */
-function linuxAncestors(pid: number): number[] | undefined {
+export function linuxAncestors(pid: number): number[] | undefined {
   const ancestors: number[] = [];
   for (let at = pid; ;) {
     const stat = readLinuxProcStat(at);

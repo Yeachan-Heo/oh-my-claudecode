@@ -172,7 +172,7 @@ export function hasLiveOrUnknownBootstrapCandidate(
       ownRequest ? input : { ...input, requestId: value.request_id, workerName: value.worker_name },
       ownRequest ? recoveryId : value.recovery_id,
       expectedEpoch, value.nonce, value.pid, value.process_started_at, predecessor)
-      || inspectServiceOwnerGroup(value.pid, value.process_started_at, undefined, ownerTeamTreePaths(input.cwd, { name: input.teamName })).status !== 'stopped') return true;
+      || inspectServiceOwnerGroup(value.pid, value.process_started_at, undefined, ownerTeamTreePaths(input.cwd, { name: input.teamName }), input.instanceId).status !== 'stopped') return true;
   }
   return false;
 }

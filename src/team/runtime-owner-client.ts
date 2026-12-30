@@ -295,11 +295,11 @@ function persistTerminalResult(input: RecoverDeadWorkerOwnerInput, recoveryId: s
 
 type OwnerAvailability = 'missing' | 'dead' | 'live' | 'unknown';
 
-function ownerAvailability(cwd: string, teamName: string): OwnerAvailability {
+function ownerAvailability(cwd: string, teamName: string, instanceId: string): OwnerAvailability {
   let owner;
   try { owner = readLatestOwnerEpoch(cwd, teamName); } catch { return 'unknown'; }
   if (!owner) return 'missing';
-  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at, ownerTeamTreePaths(cwd, { name: teamName }));
+  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at, ownerTeamTreePaths(cwd, { name: teamName }), instanceId);
   if (group.status === 'stopped') return 'dead';
   if (group.status === 'ours-running') return group.leaderAlive ? 'live' : 'unknown';
   if (isProcessIdentityDead(owner)) return 'unknown';
@@ -403,7 +403,7 @@ export async function startServiceOwner(
       let termination: ServiceOwnerGroupTermination | 'identity-unavailable' = 'unknown';
       try {
         termination = startedAt
-          ? await terminateServiceOwnerProcessGroup(pid, startedAt, strictStartedAt, undefined, ownerTeamTreePaths(cwd, config))
+          ? await terminateServiceOwnerProcessGroup(pid, startedAt, strictStartedAt, undefined, ownerTeamTreePaths(cwd, config), config.instance_id)
           : 'identity-unavailable';
       } catch {
         termination = 'unknown';
@@ -459,7 +459,7 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       try { predecessor = readLatestOwnerEpoch(input.cwd, input.teamName); } catch { return null; }
       const reservation = readRecoveryRequestReservation(input.cwd, input.requestId);
       if (priorEpoch !== (predecessor?.epoch ?? null)
-        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at, ownerTeamTreePaths(input.cwd, { name: input.teamName })).status !== 'stopped')
+        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at, ownerTeamTreePaths(input.cwd, { name: input.teamName }), input.instanceId).status !== 'stopped')
         || !reservation || reservation.kind !== 'reservation' || reservation.recovery_id.length === 0
         || reservation.team_name !== input.teamName || reservation.worker_name !== input.workerName
         || reservation.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)) return null;
@@ -661,7 +661,7 @@ export function createRecoveryOwnerClient(
         const state = await teamRecoveryState(normalized.cwd, normalized.teamName);
         let ownerReady: boolean | null = false;
         if (state === 'v2') {
-          const availability = ownerAvailability(normalized.cwd, normalized.teamName);
+          const availability = ownerAvailability(normalized.cwd, normalized.teamName, normalized.instanceId);
           if (availability === 'unknown') ownerReady = null;
           else if (availability === 'live') ownerReady = true;
           else {

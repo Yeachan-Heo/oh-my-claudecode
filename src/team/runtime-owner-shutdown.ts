@@ -288,7 +288,7 @@ export async function retireServiceOwnerGroupUnderLock(
     throw new Error('shutdown_request_timeout');
   }
   const group = inspectServiceOwnerGroup(
-    owner.pid, owner.process_started_at, fence.record.service_owner_started_at, teamPaths,
+    owner.pid, owner.process_started_at, fence.record.service_owner_started_at, teamPaths, binding.instance_id,
   );
   if (group.status === 'unknown') {
     if (group.pids && group.pids.length > 0) {
@@ -334,7 +334,7 @@ export async function retireServiceOwnerGroupUnderLock(
     }
   }
   const result = await terminateServiceOwnerProcessGroup(
-    owner.pid, owner.process_started_at, fence.record.service_owner_started_at, undefined, teamPaths,
+    owner.pid, owner.process_started_at, fence.record.service_owner_started_at, undefined, teamPaths, binding.instance_id,
   );
   if (result !== 'terminated' && result !== 'already-dead') {
     throw new Error(result === 'deadline-exceeded' ? 'runtime_owner_unavailable' : 'runtime_owner_fence_lost');

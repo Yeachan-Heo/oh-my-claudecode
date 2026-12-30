@@ -1,0 +1,230 @@
+// Regression: a detached owner's Git hook can leave the owner's session with setsid while keeping
+// the runtime instance marker. Such a hook must fence cleanup until it exits or is killed.
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup,
+} from '../runtime-owner-process-tree.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
+import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+const DEAD_OWNER_PID = 2_147_483_647;
+
+const children: ChildProcess[] = [];
+const dirs: string[] = [];
+
+function track(child: ChildProcess): ChildProcess {
+  children.push(child);
+  if (!child.pid) throw new Error('process did not start');
+  return child;
+}
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('waitFor timed out');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+function startTicksForDeadOwner(): { processStartedAt: string; strictStartedAt: string } {
+  const processStartedAt = currentProcessStartIdentity();
+  const strictStartedAt = currentStrictProcessStartIdentity();
+  if (!processStartedAt || !strictStartedAt) throw new Error('owner process identity unavailable');
+  return { processStartedAt, strictStartedAt };
+}
+
+async function killChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
+  try {
+    const stat = child.pid ? readLinuxProcStat(child.pid) : null;
+    if (child.pid && stat && stat.pgid === child.pid) process.kill(-child.pid, 'SIGKILL');
+    else child.kill('SIGKILL');
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+  await exit;
+}
+
+afterEach(async () => {
+  await Promise.all(children.splice(0).map(killChild));
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+interface HookFixture {
+  child: ChildProcess;
+  pid: number;
+  exit: Promise<void>;
+}
+
+function spawnSetsidProcess(cwd: string, env: NodeJS.ProcessEnv, command: string[]): HookFixture {
+  const child = track(spawn('setsid', command, { cwd, env, stdio: 'ignore' }));
+  const pid = child.pid!;
+  const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
+  return { child, pid, exit };
+}
+
+function spawnSetsidHook(cwd: string, env: NodeJS.ProcessEnv, instanceId?: string, marker?: boolean): HookFixture {
+  const hookEnv = { ...env };
+  delete hookEnv[RESIDENT_RUNTIME_INSTANCE_ENV_KEY];
+  if (marker !== false && instanceId !== undefined) hookEnv[RESIDENT_RUNTIME_INSTANCE_ENV_KEY] = instanceId;
+  return spawnSetsidProcess(cwd, hookEnv, [process.execPath, '-e', 'setInterval(() => {}, 1000)']);
+}
+
+async function waitForSessionLeader(pid: number): Promise<void> {
+  await waitFor(() => {
+    const stat = readLinuxProcStat(pid);
+    return stat !== null && stat.session === pid && stat.state !== 'Z' && stat.state !== 'X';
+  });
+}
+
+describe.skipIf(process.platform !== 'linux')('fenced owner hooks that left the owner session', () => {
+  it('blocks as stopped and is killed by forced termination only when marked for this instance', async () => {
+    const root = tempDir('omc-fenced-hook-');
+    const instanceId = 'fenced-instance-owner';
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const hook = spawnSetsidHook(root, process.env, instanceId);
+    await waitForSessionLeader(hook.pid);
+    await waitFor(() => {
+      try {
+        return readFileSync(`/proc/${hook.pid}/environ`, 'utf8').split('\0')
+          .includes(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId}`);
+      } catch {
+        return false;
+      }
+    });
+    expect(readlinkSync(`/proc/${hook.pid}/cwd`)).toBe(realpathSync(root));
+
+    const state = inspectServiceOwnerGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    );
+    expect(state.status).not.toBe('stopped');
+    expect(state).toMatchObject({ status: 'ours-running', pids: expect.arrayContaining([hook.pid]) });
+    expect(isServiceOwnerGroupConfirmedStopped(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    )).toBe(false);
+
+    const result = await terminateServiceOwnerProcessGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+    );
+    expect(result).toBe('terminated');
+    await hook.exit;
+    await waitFor(() => readLinuxProcStat(hook.pid) === null);
+    expect(inspectServiceOwnerGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    )).toEqual({ status: 'stopped' });
+  }, 20_000);
+
+  it('ignores another instance marker, no marker, and a cwd outside the team paths', async () => {
+    const root = tempDir('omc-fenced-team-');
+    const outside = tempDir('omc-fenced-outside-');
+    const instanceId = 'fenced-instance-current';
+    const otherInstanceId = 'fenced-instance-other';
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+
+    const control = spawnSetsidHook(root, process.env, instanceId);
+    const otherMarker = spawnSetsidHook(root, process.env, otherInstanceId);
+    const noMarker = spawnSetsidHook(root, process.env, undefined, false);
+    const outsideCwd = spawnSetsidHook(outside, process.env, instanceId);
+    for (const process of [control, otherMarker, noMarker, outsideCwd]) {
+      await waitForSessionLeader(process.pid);
+    }
+
+    // Positive control: without it the negative cases above would pass an unfenced scan.
+    const blocked = inspectServiceOwnerGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    );
+    expect(blocked).toMatchObject({
+      status: 'ours-running',
+      pids: expect.arrayContaining([control.pid]),
+    });
+    const blockedPids = 'pids' in blocked ? blocked.pids ?? [] : [];
+    expect(blockedPids).not.toContain(otherMarker.pid);
+    expect(blockedPids).not.toContain(noMarker.pid);
+    expect(blockedPids).not.toContain(outsideCwd.pid);
+
+    await killChild(control.child);
+    await waitFor(() => inspectServiceOwnerGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    ).status === 'stopped');
+    expect(isServiceOwnerGroupConfirmedStopped(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    )).toBe(true);
+    await expect(terminateServiceOwnerProcessGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+    )).resolves.toBe('already-dead');
+    for (const process of [otherMarker, noMarker, outsideCwd]) {
+      expect(readLinuxProcStat(process.pid)).not.toBeNull();
+    }
+  }, 20_000);
+
+  it('does not block on or kill a marked daemon that is an ancestor of a terminal process', async () => {
+    const root = tempDir('omc-fenced-daemon-');
+    const instanceId = 'fenced-instance-daemon';
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const terminalPidFile = join(root, 'terminal.pid');
+    const daemonScript = `
+      const { spawn } = require('node:child_process');
+      spawn('script', ['-qec', 'echo $$ > ${terminalPidFile}; exec sleep 60', '/dev/null'], {
+        stdio: 'ignore', env: process.env,
+      });
+      setInterval(() => {}, 1000);
+    `;
+    const daemonEnv = {
+      ...process.env,
+      [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId,
+    };
+    const daemon = spawnSetsidProcess(
+      root, daemonEnv, [process.execPath, '-e', daemonScript],
+    );
+    await waitForSessionLeader(daemon.pid);
+    let terminalPid = 0;
+    await waitFor(() => {
+      try {
+        terminalPid = Number(readFileSync(terminalPidFile, 'utf8').trim());
+      } catch {
+        return false;
+      }
+      const stat = terminalPid > 0 ? readLinuxProcStat(terminalPid) : null;
+      return stat !== null && stat.tty !== 0 && stat.state !== 'Z' && stat.state !== 'X';
+    });
+
+    const control = spawnSetsidHook(root, process.env, instanceId);
+    await waitForSessionLeader(control.pid);
+
+    const state = inspectServiceOwnerGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    );
+    expect(state).toMatchObject({ status: 'ours-running', pids: expect.arrayContaining([control.pid]) });
+    const pids = 'pids' in state ? state.pids ?? [] : [];
+    expect(pids).not.toContain(daemon.pid);
+
+    await killChild(control.child);
+    await waitFor(() => inspectServiceOwnerGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    ).status === 'stopped');
+    await expect(terminateServiceOwnerProcessGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+    )).resolves.toBe('already-dead');
+    expect(readLinuxProcStat(daemon.pid)).not.toBeNull();
+    expect(readLinuxProcStat(daemon.pid)?.state).not.toMatch(/^[ZX]$/);
+    expect(() => process.kill(daemon.pid, 0)).not.toThrow();
+    expect(readLinuxProcStat(terminalPid)?.tty).not.toBe(0);
+  }, 20_000);
+});
