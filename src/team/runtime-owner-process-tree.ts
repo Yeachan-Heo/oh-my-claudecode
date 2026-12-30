@@ -426,7 +426,10 @@ async function runWindowsOwnerTreeTermination(
   }
 }
 
-/** One scan of the group; null when a process that may have left a member behind exited during it. */
+/**
+ * One scan of the owner's process group and session; null when a process that may have left a member behind exited during it.
+ * A Git hook can leave the original group with setpgrp() while remaining in the detached owner's session, so both scopes count.
+ */
 function scanLinuxOwnerGroup(groupId: number, settled: Set<string>): OwnerGroupInspection | null {
   let entries: string[];
   try {
@@ -449,19 +452,23 @@ function scanLinuxOwnerGroup(groupId: number, settled: Set<string>): OwnerGroupI
       skippedUnreadable = true;
       continue;
     }
-    if (stat && stat.pgid === groupId && stat.state !== 'Z' && stat.state !== 'X') {
+    const inGroup = stat?.pgid === groupId;
+    const inSession = stat?.session === groupId;
+    if (stat && (inGroup || inSession) && stat.state !== 'Z' && stat.state !== 'X') {
       members.push({ pid: Number(entry), session: stat.session, startTicks: stat.startTicks });
       continue;
     }
-    // An unreaped zombie keeps the group visible even after all work has stopped.
-    if ((!stat || stat.pgid === groupId) && !settled.has(entry)) exited = true;
+    // An unreaped zombie keeps the group or session visible even after all work has stopped.
+    if ((!stat || inGroup || inSession) && !settled.has(entry)) exited = true;
     if (stat) settled.add(entry);
   }
   if (members.length > 0) return { status: 'alive', members };
   if (!skippedUnreadable && !exited) return { status: 'stopped' };
+  // An exit during this scan needs a fresh pass to catch a child it may have left in the session.
+  if (exited) return null;
   // Unrelated hidepid entries must not block cleanup when the group itself is empty.
   if (isProcessGroupConfirmedEmpty(groupId)) return { status: 'stopped' };
-  return exited ? null : { status: 'unknown' };
+  return { status: 'unknown' };
 }
 
 function inspectOwnerGroup(groupId: number): OwnerGroupInspection {

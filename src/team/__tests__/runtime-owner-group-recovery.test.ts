@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { requestOwnerShutdown, retireServiceOwnerGroupUnderLock } from '../runtime-owner-shutdown.js';
 import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { readLinuxProcStat } from '../scale-up-descendants.js';
 import {
   createRecoveryOwnerClient,
 } from '../runtime-owner-client.js';
@@ -214,6 +215,80 @@ async function spawnOrphanGroupMember(): Promise<{ leaderPid: number; memberPid:
 
 
 
+async function waitForCondition(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('waitFor timed out');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+async function spawnOrphanSessionMember(): Promise<{
+  leaderPid: number;
+  memberPid: number;
+  leaderStart: string;
+  leaderStrict: string;
+  cleanup: () => Promise<void>;
+}> {
+  const script = `
+    const { spawn } = require('node:child_process');
+    const child = spawn('python3', ['-c', 'import os, time; os.setpgrp(); time.sleep(60)'], { stdio: 'ignore' });
+    process.stdout.write(String(child.pid));
+    child.unref();
+    setInterval(() => {}, 1000);
+  `;
+  const leader = spawn(process.execPath, ['-e', script], {
+    detached: true, stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (!leader.pid) throw new Error('detached session leader did not start');
+  const leaderPid = leader.pid;
+  let output = '';
+  leader.stdout?.setEncoding('utf8');
+  leader.stdout?.on('data', chunk => { output += String(chunk); });
+  await waitForCondition(() => /^\d+$/.test(output.trim()), 5_000);
+  const memberPid = Number(output.trim());
+  if (!Number.isInteger(memberPid) || memberPid <= 0) {
+    leader.kill('SIGKILL');
+    throw new Error(`session member pid missing: ${output}`);
+  }
+  try {
+    await waitForCondition(() => {
+      const stat = readLinuxProcStat(memberPid);
+      return stat !== null && stat.pgid === memberPid && stat.session === leaderPid
+        && stat.state !== 'Z' && stat.state !== 'X';
+    }, 5_000);
+    const leaderStart = currentProcessStartIdentity(leaderPid);
+    const leaderStrict = currentStrictProcessStartIdentity(leaderPid);
+    if (!leaderStart || !leaderStrict) throw new Error('fixture leader identity unavailable');
+    const exited = new Promise<void>(resolve => leader.once('exit', () => resolve()));
+    leader.kill('SIGKILL');
+    await exited;
+    await waitForCondition(() => {
+      try {
+        process.kill(leaderPid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 5_000);
+    return {
+      leaderPid,
+      memberPid,
+      leaderStart,
+      leaderStrict,
+      cleanup: async () => {
+        try { process.kill(memberPid, 'SIGKILL'); } catch { /* already gone */ }
+        try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already gone */ }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      },
+    };
+  } catch (error) {
+    try { process.kill(memberPid, 'SIGKILL'); } catch { /* best effort */ }
+    try { leader.kill('SIGKILL'); } catch { /* best effort */ }
+    throw error;
+  }
+}
+
 async function spawnRuntimeOwner(cwd: string, env: NodeJS.ProcessEnv): Promise<ChildProcess> {
   const scriptPath = join(cwd, 'recovery-successor.cjs');
   writeFileSync(scriptPath, 'setInterval(() => {}, 1000);\n', 'utf8');
@@ -379,6 +454,28 @@ describe('service owner group classification and recovery', () => {
       expect(retryLocally).not.toHaveBeenCalled();
       expect(() => process.kill(group.memberPid, 0)).not.toThrow();
     },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'does not treat a Linux owner as retired while a session member left its process group',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-session-member-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      const session = await spawnOrphanSessionMember();
+      memberCleanups.push(session.cleanup);
+      expect(inspectServiceOwnerGroup(session.leaderPid, session.leaderStart, session.leaderStrict)).toEqual({
+        status: 'ours-running', pids: [session.memberPid], leaderAlive: false,
+      });
+      expect(isServiceOwnerGroupConfirmedStopped(
+        session.leaderPid, session.leaderStart, session.leaderStrict,
+      )).toBe(false);
+      await expect(terminateServiceOwnerProcessGroup(
+        session.leaderPid, session.leaderStart, session.leaderStrict, 250,
+      )).resolves.toBe('deadline-exceeded');
+      expect(() => process.kill(session.memberPid, 0)).not.toThrow();
+    },
+    20_000,
   );
 
   it('classifies a positively dead owner as stopped on mocked win32 without process-group data', () => {
