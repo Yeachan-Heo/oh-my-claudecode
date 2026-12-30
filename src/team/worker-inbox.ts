@@ -23,7 +23,7 @@ const ONCE_AFTER_RESOLVED_NOTICE_PREFIXES = [
 /** Appended once a rebase is over. Notices before it are not carried over when the inbox is rewritten. */
 export const REBASE_RESOLVED_NOTICE = '### Rebase resolved\n\nThe rebase notices above no longer apply.';
 
-/** Ends an audit that a rewrite carried over, so the next rewrite drops it whatever other notices the inbox has by then. */
+/** Ends an audit that a rewrite carried over, so the next assignment drops it whatever other notices the inbox has by then. */
 export const CARRIED_AUDIT_MARK = '<!-- omc: carried over once -->';
 
 function isPersistentInboxNotice(section: string): boolean {
@@ -46,13 +46,14 @@ export interface WorkerInboxMergeContext {
  * Every worktree path saved for the worker. A legacy team's config and manifest can
  * disagree, and the runtime may pick either row, so all of them count. The runtime
  * ignores the manifest once the config has a `state_revision`, even if that names no path.
+ * Undefined when a file exists but cannot be read: it may be the one that names the worktree.
  */
-function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string[] {
+function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string[] | undefined {
   const paths = new Set<string>();
   for (const relativePath of [TeamPaths.config(context.teamName), TeamPaths.manifest(context.teamName)]) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(absPath(context.cwd, relativePath), 'utf-8'));
-      if (!parsed || typeof parsed !== 'object') continue;
+      if (!parsed || typeof parsed !== 'object') return undefined;
       const revisioned = Object.hasOwn(parsed, 'state_revision');
       const workers = (parsed as { workers?: unknown }).workers;
       if (!Array.isArray(workers)) {
@@ -68,8 +69,8 @@ function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string
         }
       }
       if (revisioned) break;
-    } catch {
-      // Missing or unreadable state file: try the next source.
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
     }
   }
   return [...paths];
@@ -127,10 +128,11 @@ function anyActive(states: Array<boolean | undefined>): boolean | undefined {
   return states.includes(undefined) ? undefined : false;
 }
 
-/** Undefined when a worktree of the worker cannot be inspected, so callers preserve notices until they can verify them. */
+/** Undefined when the team files or a worktree of the worker cannot be inspected, so callers preserve notices until they can verify them. */
 function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boolean | undefined {
   if (!context) return undefined;
   let worktreePaths = configuredWorkerWorktreePaths(context);
+  if (!worktreePaths) return undefined;
   if (worktreePaths.length === 0) {
     try {
       worktreePaths = [join(teamOmcRoot(context.cwd), 'team', sanitizeName(context.teamName), 'worktrees', sanitizeName(context.workerName))];
@@ -139,6 +141,13 @@ function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boole
     }
   }
   return anyActive(worktreePaths.map(worktreeRebaseActive));
+}
+
+/** True when the inbox already is this content plus notices: recovery writes the same assignment twice before the worker reads it. */
+function isSameDelivery(existing: string, nextContent: string): boolean {
+  const start = `${nextContent.trimEnd()}${INBOX_SECTION_DELIMITER}`;
+  return existing.startsWith(start) && existing.slice(start.length).split(INBOX_SECTION_DELIMITER)
+    .every((section) => isPersistentInboxNotice(section) || isOnceAfterResolvedInboxNotice(section));
 }
 
 export function workerInboxLockPath(inboxPath: string): string {
@@ -168,7 +177,7 @@ export async function readExistingInbox(inboxPath: string): Promise<string> {
  * Carry over merge-orchestrator notices appended via `appendToInbox` when a
  * caller replaces a worker's `inbox.md`. Ordinary assignment sections and
  * notices of a finished rebase are dropped, one-shot post-rebase audits are
- * carried over once and then retired, and notices already present in
+ * carried over to one new assignment and then retired, and notices already present in
  * `nextContent` are not duplicated. An inbox written before the resolution
  * marker existed is reconciled against the worker's current Git rebase state so
  * a stale conflict or restart notice is not carried forward, while a legacy
@@ -190,12 +199,13 @@ export function mergeWorkerInboxPreservingNotices(
   const legacyInbox = resolvedIdx < 0;
   const hasLegacyRebaseNotice = legacyInbox && trailing.some((section) => isPersistentInboxNotice(section));
   const legacyRebaseActive = hasLegacyRebaseNotice ? workerRebaseActive(context) : undefined;
+  const sameDelivery = isSameDelivery(existing, nextContent);
   const preserved = trailing.filter((section) => {
     if (isPersistentInboxNotice(section)) {
       return !legacyInbox || legacyRebaseActive !== false;
     }
     if (isOnceAfterResolvedInboxNotice(section)) {
-      return !section.endsWith(CARRIED_AUDIT_MARK) && (!legacyInbox || hasLegacyRebaseNotice);
+      return section.endsWith(CARRIED_AUDIT_MARK) ? sameDelivery : !legacyInbox || hasLegacyRebaseNotice;
     }
     return false;
   });
@@ -208,7 +218,8 @@ export function mergeWorkerInboxPreservingNotices(
     const trimmedNotice = notice.trimEnd();
     if (seen.has(trimmedNotice)) continue;
     seen.add(trimmedNotice);
-    additions.push(isOnceAfterResolvedInboxNotice(trimmedNotice) ? `${trimmedNotice}\n\n${CARRIED_AUDIT_MARK}` : trimmedNotice);
+    const unmarkedAudit = isOnceAfterResolvedInboxNotice(trimmedNotice) && !trimmedNotice.endsWith(CARRIED_AUDIT_MARK);
+    additions.push(unmarkedAudit ? `${trimmedNotice}\n\n${CARRIED_AUDIT_MARK}` : trimmedNotice);
   }
   if (additions.length === 0) return nextContent;
   return `${nextContent.trimEnd()}${INBOX_SECTION_DELIMITER}${additions.join(INBOX_SECTION_DELIMITER)}`;

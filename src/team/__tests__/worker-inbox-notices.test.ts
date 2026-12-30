@@ -57,6 +57,7 @@ vi.mock('fs/promises', async (importOriginal) => {
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { formatRebaseConflictForWorker } from '../conflict-mailbox.js';
 import { getWorktreePath } from '../git-worktree.js';
+import { queueInboxInstruction } from '../mcp-comm.js';
 import { writeWorkerInbox } from '../monitor.js';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { teamWriteWorkerInbox } from '../team-ops.js';
@@ -259,10 +260,6 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
   it.each([
     ['config', (): void => writeTeamFile(TeamPaths.config(teamName), [{ name: workerName, worktree_path: elsewhere() }])],
     ['manifest when there is no config', (): void => writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }])],
-    ['manifest when the config does not parse', (): void => {
-      writeTeamFile(TeamPaths.config(teamName), undefined);
-      writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
-    }],
     ['manifest when the config has no worktree for the worker', (): void => {
       writeTeamFile(TeamPaths.config(teamName), [{ name: workerName }, { name: 'worker-other', worktree_path: join(cwd, 'other') }]);
       writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
@@ -291,6 +288,25 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
 
     rmSync(join(active, 'rebase-merge'), { recursive: true });
     expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
+  it.each([
+    ['config', 'cannot be read', (path: string): void => { mkdirSync(path, { recursive: true }); }],
+    ['config', 'does not parse', (path: string): void => writeFileSync(path, '{')],
+    ['config', 'holds no object', (path: string): void => writeFileSync(path, 'null')],
+    ['manifest', 'cannot be read', (path: string): void => { mkdirSync(path, { recursive: true }); }],
+    ['manifest', 'does not parse', (path: string): void => writeFileSync(path, '{')],
+  ])('keeps a legacy rebase notice when the %s %s, although every other known worktree is idle', async (file, _name, damage) => {
+    const [damaged, other] = file === 'config'
+      ? [TeamPaths.config(teamName), TeamPaths.manifest(teamName)]
+      : [TeamPaths.manifest(teamName), TeamPaths.config(teamName)];
+    writeTeamFile(other, [{ name: workerName, worktree_path: elsewhere() }]);
+    createWorkerWorktree(false);
+    createWorkerWorktree(false, elsewhere());
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+
+    damage(absPath(cwd, damaged));
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
   });
 
   it('ignores the manifest worktree once the config has a state revision', async () => {
@@ -362,6 +378,30 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
         expect(audits).toEqual([!rewrittenBetween, false, false]);
       }
     }
+  });
+
+  it('keeps an audit when recovery writes and then queues the same assignment, and drops it with the next one', async () => {
+    writeTeamFile(TeamPaths.config(teamName), [{ name: workerName }]);
+    await composeInitialInbox(teamName, workerName, '# Old assignment', cwd);
+    await appendToInbox(teamName, workerName, REBASE_RESOLVED_NOTICE, cwd);
+    await appendToInbox(teamName, workerName, auditNotice, cwd);
+    // An assignment can contain the delimiter itself.
+    const instruction = '# Continue task 1\n\n---\nDetails\n';
+    const queue = (inbox: string, key: string) => queueInboxInstruction({
+      teamName, workerName, workerIndex: 1, inbox, triggerMessage: `read ${key}`, cwd,
+      transportPreference: 'transport_direct', fallbackAllowed: false, inboxCorrelationKey: key,
+      notify: () => ({ ok: true, transport: 'tmux_send_keys', reason: 'sent' }),
+      deps: { writeWorkerInbox },
+    });
+
+    await composeInitialInbox(teamName, workerName, instruction, cwd);
+    const first = readFileSync(inboxPath(), 'utf-8');
+    expect(first).toBe(`${instruction.trimEnd()}\n\n---\n${auditNotice}\n\n${CARRIED_AUDIT_MARK}`);
+    expect(await queue(instruction, 'recovery')).toMatchObject({ ok: true });
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(first);
+
+    expect(await queue('# Continue task 1', 'next')).toMatchObject({ ok: true });
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Continue task 1');
   });
 
   it('follows a worktree whose .git is a directory: keeps the notice during a rebase and drops it afterwards', async () => {
