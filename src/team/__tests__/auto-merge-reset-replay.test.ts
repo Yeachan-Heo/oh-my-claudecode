@@ -1017,4 +1017,30 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
     expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
   }, 30_000);
+
+  it('ends the exemption when the undone work is restored while newer work of its owner is blocked', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, base, undone } = await undoAndRewriteOwnPublication();
+    git(repoRoot, 'merge', '--no-ff', '--no-edit', undone);
+    const restored = fixture.getBranchSha(leaderBranch);
+    await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    writeFileSync(lock, '');
+    await handle.pollOnce();
+    await drain(handle);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(restored);
+    rmSync(lock);
+
+    git(repoRoot, 'reset', '--hard', base);
+    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, leader);
+    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
+  }, 30_000);
 });
