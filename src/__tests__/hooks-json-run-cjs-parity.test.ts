@@ -160,7 +160,9 @@ const SCENARIOS: Scenario[] = [
   { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectOut: ['czwartek'] },
   { id: 'mr-precompact', script: 'memory-recall.mjs', env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'PreCompact', trigger: 'auto' } },
   { id: 'mr-postcompact', script: 'memory-recall.mjs', payload: { hook_event_name: 'PostCompact', trigger: 'auto' } },
-  { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
+  // A fresh project-memory snapshot keeps the detached rescan advisory child from rewriting the file and makes the
+  // project-memory block independent of whether that child answers inside the session-start budget.
+  { id: 'ss-startup', script: 'session-start.mjs', seed: ['project-memory', 'update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'bp-startup', script: 'beads-prime.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
@@ -313,12 +315,22 @@ function readText(path: string): string | undefined {
 // equivalent runs. Compare the database's presence only; the lock row lifecycle is
 // covered by the state-lock tests.
 const isSqliteLockArtifact = (path: string) => path.includes('.state-mutation-locks.db');
+// Atomic write temp files and lock files of the detached session-end worker can exist while the snapshot walks the sandbox.
+// The job manifest and discovery index themselves stay compared.
+const isSessionEndTransientArtifact = (path: string) => path.includes('/state/session-end-jobs/') && (path.endsWith('.lock') || path.includes('.json.tmp.'));
 
 // The usage cursor records the inode and the mtime of the transcript it has read. The file system hands out the inode of each file
 // written for a sandbox, and the mtime is the time the run wrote its own transcript, so two equivalent runs differ in both. The path,
 // the size and the offset are what the scan depends on, and they stay compared.
 // It must run before normalize, which rewrites the integer part of mtimeMs to <EPOCH> and would leave this pattern unmatched.
-const withoutVolatileFields = (path: string, text: string) => (path.endsWith('.cursor.json') ? text.replace(/"(inode|mtimeMs)":[\d.]+/g, '"$1":0') : text);
+const withoutVolatileFields = (path: string, text: string) => {
+  if (path.endsWith('.cursor.json')) return text.replace(/"(inode|mtimeMs)":[\d.]+/g, '"$1":0');
+  // The detached session-end worker bumps the job revision on claim, release and its final no-op write; compare the hook-written fields.
+  if (/\/state\/session-end-jobs\/[^/]+\.json$/.test(path) && !path.endsWith('/discovery.json')) {
+    return text.replace(/"revision":\s*\d+/g, '"revision":<N>');
+  }
+  return text;
+};
 
 function snapshot(root: string): Map<string, string> {
   const files = new Map<string, string>();
@@ -333,6 +345,7 @@ function snapshot(root: string): Map<string, string> {
           if (rel.endsWith('.state-mutation-locks.db')) files.set(rel, '<sqlite-lock-db>');
           continue;
         }
+        if (isSessionEndTransientArtifact(rel)) continue;
         const text = readText(path);
         if (text !== undefined) files.set(rel, normalize(withoutVolatileFields(rel, text), root));
       }
@@ -364,6 +377,36 @@ interface RemoveSandboxOptions {
 
 function waitSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+const DETACHED_SETTLE_TIMEOUT_MS = 10_000;
+const DETACHED_SETTLE_POLL_MS = 10;
+
+// The session-end hook returns before its detached worker claims and releases the job manifest. Wait until every manifest
+// has been released so run.cjs and direct execution are compared after the worker's claim pass; the final no-op write
+// after release only bumps revision, which withoutVolatileFields normalizes.
+function waitForDetachedSessionEndWorker(jobsDir: string): void {
+  const deadline = Date.now() + DETACHED_SETTLE_TIMEOUT_MS;
+  for (;;) {
+    const unsettled = listDir(jobsDir)
+      .filter(entry => entry.isFile() && entry.name.endsWith('.json') && entry.name !== 'discovery.json')
+      .map(entry => entry.name)
+      .filter(name => {
+        const text = readText(join(jobsDir, name));
+        if (text === undefined) return false;
+        try {
+          const job = JSON.parse(text) as { owner?: unknown; phase?: unknown };
+          return job.owner !== null || (job.phase !== 'recoverable-failure' && job.phase !== 'complete');
+        } catch {
+          return true;
+        }
+      });
+    if (unsettled.length === 0) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`detached session-end worker did not settle ${unsettled.join(', ')} in ${jobsDir} within ${DETACHED_SETTLE_TIMEOUT_MS}ms`);
+    }
+    waitSync(DETACHED_SETTLE_POLL_MS);
+  }
 }
 
 // Detached hook children (e.g. session-end) can still write under the sandbox after
@@ -436,8 +479,9 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
     const argv = [...(mode === 'run' ? [RUN_CJS] : []), join(REPO_ROOT, 'scripts', scenario.script), ...(scenario.args ?? [])];
     const before = snapshot(base);
     const result = spawnSync(process.execPath, argv, { cwd: proj, env, input: mode === 'empty' ? '' : payload, encoding: 'utf-8', timeout: 30_000 });
-    const after = snapshot(base);
     if (result.status === null) throw new Error(`${mode} ${scenario.id} did not exit: ${result.error?.message ?? result.signal}`);
+    waitForDetachedSessionEndWorker(join(proj, '.omc', 'state', 'session-end-jobs'));
+    const after = snapshot(base);
     return {
       status: result.status,
       stdout: normalize(result.stdout, base),
