@@ -134805,7 +134805,7 @@ function plural3(count2, noun2) {
 function needsCheck(feature) {
   return feature.state === "on" && feature.missing.length > 0;
 }
-function stateWord(view2) {
+function stateWord2(view2) {
   if (view2.state === "custom") return "set, custom";
   return view2.state === "on" && view2.mode !== void 0 ? `on, ${view2.mode}` : view2.state;
 }
@@ -135163,7 +135163,7 @@ function proposals(state, control, declined) {
   const needs = control.isOption ? stateAfterSave(state.pending, `feature:${feature.id}`, feature) === "off" ? [[feature]] : [] : feature.gaps.map((gap) => gapFeatures(state.model, gap)).filter((named) => named.every((other) => stateAfterSave(state.pending, `feature:${other.id}`, other) !== "on"));
   const open11 = needs.map(
     (named) => named.filter(
-      (other) => other.canToggle && other.state !== "custom" && other.held === void 0 && heldByHand(other) === void 0 && !declined.includes(targetKey({ feature: other.id }))
+      (other) => other.canToggle && other.state !== "custom" && other.held === void 0 && heldByHand2(other) === void 0 && !declined.includes(targetKey({ feature: other.id }))
     )
   );
   return open11.find((named) => named.length > 0) ?? [];
@@ -135189,7 +135189,7 @@ function propose(state, queue, declined) {
 function holdsUnknown(control) {
   return control.view.state === "custom" || control.view.storedCustom === true;
 }
-function heldByHand(view2) {
+function heldByHand2(view2) {
   return view2.storedCustom === true ? view2.howTo : void 0;
 }
 function choose(state, control, to, mode, force, queue = [control], declined = []) {
@@ -135225,7 +135225,7 @@ function keep(state, control, queue, declined) {
 function blockedReason(state, control) {
   if (state.model.problem !== void 0) return READ_ONLY;
   if (control.view.held !== void 0) return heldBlock(state, control);
-  const held = heldByHand(control.view);
+  const held = heldByHand2(control.view);
   if (held !== void 0) return held;
   if (control.view.canToggle) return void 0;
   if (control.view.howTo === void 0) return control.view.note ?? "This one cannot be switched from here.";
@@ -135269,7 +135269,7 @@ function chooser(state, control) {
   );
   return openMenu(state, {
     title: control.title,
-    text: [`Now: ${stateWord(view2)}. Nothing is saved until you confirm it.`],
+    text: [`Now: ${stateWord2(view2)}. Nothing is saved until you confirm it.`],
     options: [
       ...choices.map((choice) => ({
         label: isNow(choice) ? `${choice.label} (now)` : choice.label,
@@ -135326,7 +135326,7 @@ function notesAfter(model, change2) {
   const holds = change2.to === "reset" ? view2.source === "default" || view2.state === view2.whenUnset.state : view2.state === change2.to;
   if (!holds) {
     const note = view2.note === void 0 ? "" : ` ${view2.note}`;
-    return [`The state is still "${stateWord(view2)}", from ${SOURCE_TEXT2[view2.source]}.${note}`];
+    return [`The state is still "${stateWord2(view2)}", from ${SOURCE_TEXT2[view2.source]}.${note}`];
   }
   return view2.state === "on" ? feature.gaps.map((gap) => gapText(model, gap)) : [];
 }
@@ -136298,7 +136298,7 @@ function nextOf(state, control) {
     const { view: saved2 } = controlOfSwitch(state.model, control.isOption ? control.key : feature.id) ?? control;
     const stopped = bundlesStopped(state, change2).map((title) => `${title} stops working`);
     const does = stopped.length === 0 ? kindsText(effectsOf(change2)) : stopped.join(", ");
-    return { last: `* ${stateWord(saved2)} \u2192 ${changeText(change2)}: ${does}`, lastTone: "dim" };
+    return { last: `* ${stateWord2(saved2)} \u2192 ${changeText(change2)}: ${does}`, lastTone: "dim" };
   }
   if (!control.isOption && needsCheck(feature)) {
     const [first, ...others] = feature.gaps.map((gap) => gapText(state.model, gap));
@@ -136426,7 +136426,7 @@ var init_rows = __esm({
   }
 });
 
-// src/cli/features-screen/render.ts
+// src/cli/features-screen/layout.ts
 function clean(text18) {
   return stripAnsi(text18).replace(/[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+/gu, " ");
 }
@@ -136513,7 +136513,7 @@ function isWide(width) {
 function lookOf(control) {
   const { view: view2 } = control;
   if (view2.state === "on" && !control.isOption && needsCheck(control.feature)) return LOOKS.check;
-  return { ...LOOKS[view2.state], word: stateWord(view2) };
+  return { ...LOOKS[view2.state], word: stateWord2(view2) };
 }
 function pendingLook(change2) {
   return { sign: "*", word: PENDING_WORD[change2.to], short: change2.to, tones: ["accent", "strong"] };
@@ -136530,200 +136530,6 @@ function pointer(selected) {
 }
 function titleSpan(text18, selected) {
   return selected ? [text18, "strong"] : text18;
-}
-function listBody(rows, cursorLine, height, position) {
-  const start = Math.max(0, Math.min(cursorLine - Math.floor(height / 2), rows.length - height));
-  return { lines: rows.slice(start, start + height), layout: { page: height, maxScroll: 0, anchors: [] }, position };
-}
-function scopeTitle(model, scope) {
-  switch (scope.kind) {
-    case "on":
-      return "On now";
-    case "check":
-      return "On, but check the setup";
-    case "search":
-      return `Search: ${scope.query}`;
-    case "group":
-      return model.groups.find((group7) => group7.id === scope.id)?.title ?? scope.id;
-  }
-}
-function savedOf2(state, view2) {
-  return savedViewOf(state, view2.id) ?? view2;
-}
-function sameCounts(a, b) {
-  return a.places.on === b.places.on && a.counter?.on === b.counter?.on;
-}
-function bundleLook(state, view2) {
-  const waiting = waitingOf(state, view2.id);
-  const saved2 = savedOf2(state, view2);
-  if (waiting === void 0 && saved2.state === view2.state && sameCounts(saved2, view2)) {
-    const look = BUNDLE_LOOKS[saved2.state];
-    return saved2.state === "partly" ? { ...look, word: `partly ${saved2.places.on} of ${saved2.places.total}` } : look;
-  }
-  const works = (value) => value === "on" || value === "setup";
-  const word = view2.state === "off" && saved2.state !== "off" ? "turn off" : !works(saved2.state) && (works(view2.state) || waiting === "on") ? "turn on" : "edited";
-  return { sign: "*", word, short: word, tones: ["accent", "strong"] };
-}
-function counterText2({ counter: counter2 }) {
-  return counter2 === void 0 ? "" : `${counter2.on} of ${counter2.total} ${counter2.kind}`;
-}
-function bundleAction(state, view2) {
-  if (waitingOf(state, view2.id) !== void 0) return "undo";
-  if (view2.state === "hand") return "show the steps";
-  return view2.state === "on" || view2.state === "setup" ? "change" : "turn on";
-}
-function bundleLine(state, view2, selected, width, side) {
-  const look = bundleLook(state, view2);
-  const room = width - 6;
-  const withCounter = width >= 76;
-  const withState = side || width >= 61;
-  const rest = BUNDLE_STATE_WIDTH + COUNTER_WIDTH;
-  const titleWidth = withCounter ? Math.max(BUNDLE_TITLE_WIDTH, room - rest - 2) : withState ? BUNDLE_TITLE_WIDTH : room;
-  const stateWidth = Math.min(BUNDLE_STATE_WIDTH, room - titleWidth);
-  return [
-    pointer(selected),
-    "  ",
-    [`${look.sign} `, ...look.tones],
-    titleSpan(padToWidth(truncateToWidth(view2.title, titleWidth - 1, "\u2026"), titleWidth), selected),
-    ...withState ? [[padToWidth(stateWidth < BUNDLE_STATE_WIDTH ? look.short : look.word, stateWidth), ...look.tones]] : [],
-    ...withCounter ? [[counterText2(savedOf2(state, view2)).padStart(COUNTER_WIDTH), "dim"]] : []
-  ];
-}
-function foundBundleLine(state, view2, selected, width) {
-  const { sign: sign3, short, tones } = bundleLook(state, view2);
-  const stateWidth = isWide(width) ? STATE_WIDTH : SHORT_STATE_WIDTH;
-  const left = Math.max(0, width - 2 - stateWidth);
-  const word = "bundle";
-  const withWord = left >= 12 + 2 + word.length;
-  const titleWidth = withWord ? Math.min(TITLE_WIDTH + 2, left - 2 - word.length) : left;
-  return [
-    pointer(selected),
-    [padToWidth(truncateToWidth(`${sign3} ${short}`, stateWidth - 1, "\u2026"), stateWidth), ...tones],
-    titleSpan(padToWidth(truncateToWidth(view2.title, titleWidth - 1, "\u2026"), titleWidth), selected),
-    ...withWord ? [[`  ${word}`, "dim"]] : []
-  ];
-}
-function homeBody(state, view2, width, height, side) {
-  const rows = homeRows(state);
-  const at = selectableAt(rows, view2.cursor, isSelectableHome);
-  const lines2 = rows.map((row, index) => homeLine(state, row, index === at, width, side));
-  const { groups } = state.model;
-  const area = rows.slice(0, at + 1).findLast((row) => row.kind === "area");
-  const position = area?.kind === "area" ? `area ${groups.findIndex((group7) => group7.id === area.id) + 1} of ${groups.length}` : `${plural3(state.catalog.bundles.length, "bundle")}, ${plural3(groups.length, "area")}`;
-  return { lines: lines2.slice(view2.top, view2.top + height), layout: { page: height, maxScroll: Math.max(0, lines2.length - height), anchors: [] }, position };
-}
-function homeLine(state, row, selected, width, side) {
-  switch (row.kind) {
-    case "gap":
-      return [];
-    case "scope": {
-      const look = row.scope === "on" ? LOOKS.on : LOOKS.check;
-      const tones = row.count === 0 ? ["dim"] : look.tones;
-      return [pointer(selected), [`${look.sign} `, ...tones], titleSpan(padToWidth(row.title, NAME_WIDTH - 2), selected), [String(row.count).padStart(3), ...tones]];
-    }
-    case "starter":
-      return ["  ", [row.title, "strong"]];
-    case "area": {
-      const count2 = isWide(width) ? `${String(row.on).padStart(3)} of ${String(row.total).padEnd(2)} on  \u203A` : `${String(row.on).padStart(3)}/${row.total}`;
-      return bar([pointer(selected), [row.title, "strong", ...selected ? ["accent"] : []]], [[count2, ...row.on === 0 ? ["dim"] : []]], side ? width - 1 : width);
-    }
-    case "bundle":
-      return bundleLine(state, row.bundle, selected, width, side);
-  }
-}
-function bundleBody(state, view2, width, height) {
-  const rows = bundleRowsOf(state, view2.id, view2.expanded);
-  const at = selectableAt(rows, view2.cursor, isSelectableBundle);
-  const lines2 = rows.map((row, index) => bundleRowLine(state, row, index === at, width));
-  return {
-    lines: lines2.slice(view2.top, view2.top + height),
-    layout: { page: height, maxScroll: Math.max(0, lines2.length - height), anchors: [] },
-    position: ""
-  };
-}
-function skillsText(skills) {
-  return skills.map((skill) => `/${skill}`).join(", ");
-}
-function bundleRowLine(state, row, selected, width) {
-  const wide = isWide(width);
-  const left = wide ? STATE_WIDTH : SHORT_STATE_WIDTH;
-  switch (row.kind) {
-    case "about":
-      return [
-        pointer(selected),
-        titleSpan("About this bundle", selected),
-        ...row.skills.length === 0 || !wide ? [] : [[`   Used with: ${skillsText(row.skills)}`, "dim"]]
-      ];
-    case "heading": {
-      const text18 = stringWidth(row.text) <= width - 2 ? row.text : row.text.replace(/\. .*$/, "");
-      return ["  ", [text18, "strong"]];
-    }
-    case "member": {
-      const { control, note } = row;
-      const { title } = control.feature;
-      const room = width - 2 - left - TITLE_WIDTH - 2;
-      const line = [pointer(selected), stateCell(state, control, wide)];
-      if (note === void 0 || room < NOTE_WIDTH) return [...line, titleSpan(title, selected)];
-      return [...line, titleSpan(padToWidth(title, TITLE_WIDTH + 2), selected), [note.replace(LACKS, ""), "dim"]];
-    }
-    case "more":
-      return [pointer(selected), " ".repeat(left), [`${row.hidden} more`, ...selected ? ["strong"] : ["dim"]]];
-  }
-}
-function pickBody(state, view2, width, height) {
-  const rows = pickRows(state);
-  const { pick: pick5, options } = view2.question;
-  const intro = `${pick5 === "one" ? "Pick one." : "Pick at least one."} Space picks, Enter goes on.`;
-  const lines2 = wrap(intro, width - 2).map((text18) => ["  ", [text18, "dim"]]);
-  if (view2.typing || view2.query !== "") lines2.push(["  ", ["Filter: ", "dim"], [view2.query, "strong"], [view2.typing ? "_" : "", "accent"]]);
-  if (rows.length === 0) lines2.push([], ["  ", ["Nothing matches. / changes the filter.", "dim"]]);
-  const titleWidth = Math.max(...options.map((option) => stringWidth(option.title))) + 2;
-  let cursorLine = 0;
-  let heading2 = "";
-  rows.forEach((row, index) => {
-    const next = row.ready ? "Ready to use" : "Needs setup first";
-    if (next !== heading2) {
-      heading2 = next;
-      lines2.push([], ["  ", [next, "strong"]]);
-    }
-    const selected = index === view2.cursor;
-    if (selected) cursorLine = lines2.length;
-    const mark = pick5 === "one" ? row.picked ? "(x)" : "( )" : row.picked ? "[x]" : "[ ]";
-    const room = width - 6 - titleWidth;
-    lines2.push([
-      pointer(selected),
-      [`${mark} `, ...row.picked ? ["good", "strong"] : []],
-      titleSpan(padToWidth(row.title, titleWidth), selected || row.picked),
-      ...row.missing === void 0 || room < NOTE_WIDTH ? [] : [[row.missing, "dim"]]
-    ]);
-  });
-  return listBody(lines2, cursorLine, height, `${view2.picked.length} picked`);
-}
-function featuresBody(state, view2, width, height) {
-  const items = listItems2(state, view2);
-  const wide = isWide(width);
-  if (items.length === 0) {
-    const empty2 = view2.scope.kind === "search" && view2.scope.query.trim() === "" ? "Type a word: a name, a variable or what it does." : view2.scope.kind === "search" ? "Nothing matches. Try another word." : "Nothing here.";
-    return listBody(wrap(empty2, width - 2).map((text18) => ["  ", [text18, "dim"]]), 0, height, "");
-  }
-  const groupTitle = new Map(state.model.groups.map((group7) => [group7.id, group7.title]));
-  const { views, homes: homes2 } = boardOf(state);
-  const rows = items.map((item, index) => {
-    const selected = index === view2.cursor;
-    if (item.kind === "bundle") {
-      const bundle = views.get(item.id);
-      return bundle === void 0 ? [] : foundBundleLine(state, bundle, selected, width);
-    }
-    const { feature } = item;
-    const [control] = controlsOf(feature);
-    const row = [pointer(selected), stateCell(state, control, wide)];
-    const titleWidth = Math.min(TITLE_WIDTH, width - 2 - STATE_WIDTH - 2 - WHERE_WIDTH);
-    const room = width - 2 - STATE_WIDTH - titleWidth - 2;
-    if (view2.scope.kind === "group" || room < WHERE_WIDTH) return [...row, titleSpan(feature.title, selected)];
-    const where = view2.scope.kind === "search" ? homes2.get(feature.id) ?? "single feature" : groupTitle.get(feature.group) ?? "";
-    return [...row, titleSpan(padToWidth(truncateToWidth(feature.title, titleWidth, "\u2026"), titleWidth + 2), selected), [truncateToWidth(where, room, "\u2026"), "dim"]];
-  });
-  return listBody(rows, view2.cursor, height, `${view2.cursor + 1} of ${items.length}`);
 }
 function lastTones(about) {
   if (about.last.startsWith("*")) return ["accent"];
@@ -136789,35 +136595,201 @@ function effectLines(page2, effects, indent) {
     page2.text(text18, page2.wide ? indent + 20 : indent + 2, label);
   }
 }
-function switchFacts(page2, view2, indent, field) {
-  if (view2.source !== "default") page2.text(SOURCE_TEXT2[view2.source], indent, field("Set in"));
-  const { whenUnset } = view2;
-  page2.text(whenUnset.state === "depends" ? `depends. ${whenUnset.note}` : whenUnset.state, indent, field("Default"));
-  if (view2.note !== void 0) page2.text(view2.note, indent, field("Note"));
-  if (!view2.canToggle && view2.howTo !== void 0) page2.text(view2.howTo, indent, field("By hand"));
-  (view2.modes ?? []).forEach((mode, index) => page2.text(modeText(mode), indent, field(index === 0 ? "Modes" : "")));
-}
-function featureStory(page2, state, feature, heading2) {
-  const { catalog: catalog2 } = state;
-  const guide28 = catalog2.guides.features[feature.id];
-  const section2 = (title, ...texts3) => {
-    const shown = texts3.filter((text18) => text18 !== void 0);
-    if (shown.length === 0) return;
-    heading2(title);
-    for (const text18 of shown) page2.text(text18, 2);
-  };
-  section2("What it does", guide28?.does ?? feature.summary);
-  section2("When it helps", guide28?.when);
-  section2("For example", guide28?.example);
-  section2("After it is on", guide28?.after);
-  section2("Goes together with", ...(guide28?.with ?? []).map((other) => `${featureById(state.model, other.feature)?.title ?? other.feature}: ${other.why}`));
-  const place = placeOf2(catalog2, feature.id);
-  if (place !== void 0) {
-    const { lead, reason: reason3 } = placeTexts(place);
-    section2(`In the bundle: ${place.bundle.title}`, ...lead === void 0 && reason3 === void 0 ? ["One of the choices of this bundle."] : [lead, reason3]);
-    return;
+var WIDE, Page, LOOKS, PENDING_WORD, STATE_WIDTH, SHORT_STATE_WIDTH, EFFECT_TONES, APPLIES_TEXT, TITLE_WIDTH, NOTE_WIDTH, PART_LABELS, PARTS, DROPPED, SHRINK;
+var init_layout = __esm({
+  "src/cli/features-screen/layout.ts"() {
+    "use strict";
+    init_source();
+    init_string_width();
+    init_state3();
+    WIDE = 60;
+    Page = class {
+      constructor(width) {
+        this.width = width;
+      }
+      lines = [];
+      anchors = [];
+      get wide() {
+        return isWide(this.width);
+      }
+      /** The next line is a switch or a menu option. */
+      anchor() {
+        this.anchors.push(this.lines.length);
+      }
+      line(...spans) {
+        this.lines.push(spans);
+      }
+      blank() {
+        if (this.lines.length > 0) this.lines.push([]);
+      }
+      /** Wrapped text at `indent`. `lead` stands in front of the first line, or above it when it is too wide. */
+      text(text18, indent, lead = [], ...tones) {
+        const wrapped = wrap(text18, Math.max(8, this.width - indent));
+        const leadWidth = widthOf(lead);
+        if (leadWidth > indent) {
+          this.lines.push(lead);
+          for (const part of wrapped) this.lines.push([" ".repeat(indent), [part, ...tones]]);
+          return;
+        }
+        wrapped.forEach((part, index) => {
+          const front = index === 0 ? [...lead, " ".repeat(indent - leadWidth)] : [" ".repeat(indent)];
+          this.lines.push([...front, [part, ...tones]]);
+        });
+      }
+    };
+    LOOKS = {
+      on: { sign: "\u25CF", word: "on", short: "on", tones: ["good"] },
+      check: { sign: "!", word: "check setup", short: "check", tones: ["warn"] },
+      off: { sign: "\u25CB", word: "off", short: "off", tones: ["dim"] },
+      depends: { sign: "\u25D0", word: "depends", short: "depends", tones: [] },
+      custom: { sign: "\u25C6", word: "set, custom", short: "set", tones: ["accent"] }
+    };
+    PENDING_WORD = { on: "turn on", off: "turn off", reset: "to default" };
+    STATE_WIDTH = 15;
+    SHORT_STATE_WIDTH = 10;
+    EFFECT_TONES = {
+      "costs-money": ["warn"],
+      "sends-data": ["warn"],
+      "removes-protection": ["warn"],
+      blocks: ["warn"],
+      "git-or-github": ["warn"],
+      "writes-files": [],
+      "runs-program": [],
+      "less-context": []
+    };
+    APPLIES_TEXT = {
+      restart: "after you restart Claude Code",
+      "next-command": "with the next omc command",
+      now: "at once"
+    };
+    TITLE_WIDTH = 40;
+    NOTE_WIDTH = 28;
+    PART_LABELS = {
+      body: "What it does",
+      when: "When it helps",
+      example: "For example",
+      after: "After it is on",
+      need: "You need",
+      home: "In the bundle"
+    };
+    PARTS = ["lead", "reason", "body", "when", "example", "after", "need", "home", "note", "last"];
+    DROPPED = ["after", "example", "when", "home"];
+    SHRINK = [
+      ["after", 0],
+      ["example", 0],
+      ["when", 0],
+      ["home", 0],
+      ["need", 1],
+      ["air", 0],
+      ["note", 1],
+      ["body", 2],
+      ["last", 1],
+      ["reason", 1],
+      ["lead", 1],
+      ["note", 0],
+      ["need", 0],
+      ["body", 1],
+      ["reason", 0],
+      ["lead", 0]
+    ];
   }
-  section2("In no bundle", standaloneOf(catalog2, feature.id)?.reason);
+});
+
+// src/cli/features-screen/bundle.ts
+function savedOf2(state, view2) {
+  return savedViewOf(state, view2.id) ?? view2;
+}
+function sameCounts(a, b) {
+  return a.places.on === b.places.on && a.counter?.on === b.counter?.on;
+}
+function bundleLook(state, view2) {
+  const waiting = waitingOf(state, view2.id);
+  const saved2 = savedOf2(state, view2);
+  if (waiting === void 0 && saved2.state === view2.state && sameCounts(saved2, view2)) {
+    const look = BUNDLE_LOOKS[saved2.state];
+    return saved2.state === "partly" ? { ...look, word: `partly ${saved2.places.on} of ${saved2.places.total}` } : look;
+  }
+  const works = (value) => value === "on" || value === "setup";
+  const word = view2.state === "off" && saved2.state !== "off" ? "turn off" : !works(saved2.state) && (works(view2.state) || waiting === "on") ? "turn on" : "edited";
+  return { sign: "*", word, short: word, tones: ["accent", "strong"] };
+}
+function counterText2({ counter: counter2 }) {
+  return counter2 === void 0 ? "" : `${counter2.on} of ${counter2.total} ${counter2.kind}`;
+}
+function bundleAction(state, view2) {
+  if (waitingOf(state, view2.id) !== void 0) return "undo";
+  if (view2.state === "hand") return "show the steps";
+  return view2.state === "on" || view2.state === "setup" ? "change" : "turn on";
+}
+function bundleLine(state, view2, selected, width, side) {
+  const look = bundleLook(state, view2);
+  const room = width - 6;
+  const withCounter = width >= 76;
+  const withState = side || width >= 61;
+  const rest = BUNDLE_STATE_WIDTH + COUNTER_WIDTH;
+  const titleWidth = withCounter ? Math.max(BUNDLE_TITLE_WIDTH, room - rest - 2) : withState ? BUNDLE_TITLE_WIDTH : room;
+  const stateWidth = Math.min(BUNDLE_STATE_WIDTH, room - titleWidth);
+  return [
+    pointer(selected),
+    "  ",
+    [`${look.sign} `, ...look.tones],
+    titleSpan(padToWidth(truncateToWidth(view2.title, titleWidth - 1, "\u2026"), titleWidth), selected),
+    ...withState ? [[padToWidth(stateWidth < BUNDLE_STATE_WIDTH ? look.short : look.word, stateWidth), ...look.tones]] : [],
+    ...withCounter ? [[counterText2(savedOf2(state, view2)).padStart(COUNTER_WIDTH), "dim"]] : []
+  ];
+}
+function foundBundleLine(state, view2, selected, width) {
+  const { sign: sign3, short, tones } = bundleLook(state, view2);
+  const stateWidth = isWide(width) ? STATE_WIDTH : SHORT_STATE_WIDTH;
+  const left = Math.max(0, width - 2 - stateWidth);
+  const word = "bundle";
+  const withWord = left >= 12 + 2 + word.length;
+  const titleWidth = withWord ? Math.min(TITLE_WIDTH + 2, left - 2 - word.length) : left;
+  return [
+    pointer(selected),
+    [padToWidth(truncateToWidth(`${sign3} ${short}`, stateWidth - 1, "\u2026"), stateWidth), ...tones],
+    titleSpan(padToWidth(truncateToWidth(view2.title, titleWidth - 1, "\u2026"), titleWidth), selected),
+    ...withWord ? [[`  ${word}`, "dim"]] : []
+  ];
+}
+function bundleBody(state, view2, width, height) {
+  const rows = bundleRowsOf(state, view2.id, view2.expanded);
+  const at = selectableAt(rows, view2.cursor, isSelectableBundle);
+  const lines2 = rows.map((row, index) => bundleRowLine(state, row, index === at, width));
+  return {
+    lines: lines2.slice(view2.top, view2.top + height),
+    layout: { page: height, maxScroll: Math.max(0, lines2.length - height), anchors: [] },
+    position: ""
+  };
+}
+function skillsText(skills) {
+  return skills.map((skill) => `/${skill}`).join(", ");
+}
+function bundleRowLine(state, row, selected, width) {
+  const wide = isWide(width);
+  const left = wide ? STATE_WIDTH : SHORT_STATE_WIDTH;
+  switch (row.kind) {
+    case "about":
+      return [
+        pointer(selected),
+        titleSpan("About this bundle", selected),
+        ...row.skills.length === 0 || !wide ? [] : [[`   Used with: ${skillsText(row.skills)}`, "dim"]]
+      ];
+    case "heading": {
+      const text18 = stringWidth(row.text) <= width - 2 ? row.text : row.text.replace(/\. .*$/, "");
+      return ["  ", [text18, "strong"]];
+    }
+    case "member": {
+      const { control, note } = row;
+      const { title } = control.feature;
+      const room = width - 2 - left - TITLE_WIDTH - 2;
+      const line = [pointer(selected), stateCell(state, control, wide)];
+      if (note === void 0 || room < NOTE_WIDTH) return [...line, titleSpan(title, selected)];
+      return [...line, titleSpan(padToWidth(title, TITLE_WIDTH + 2), selected), [note.replace(LACKS, ""), "dim"]];
+    }
+    case "more":
+      return [pointer(selected), " ".repeat(left), [`${row.hidden} more`, ...selected ? ["strong"] : ["dim"]]];
+  }
 }
 function bundleDetailsPage(page2, state, id) {
   const { views, bundles: bundles14, catalog: catalog2 } = boardOf(state);
@@ -136874,6 +136846,67 @@ function bundleDetailsPage(page2, state, id) {
   items("To make it smaller, leave out what you can do without", optional3);
   if (optional3.length > 0) page2.text("Turn the bundle on, then press Space on each one you do not want, before you save.", 2, [], "dim");
   items("Stays off, and why", outline.left.map((item) => [item.title, item.text]));
+}
+function bundleState(state, view2, room) {
+  const { sign: sign3, word, tones } = bundleLook(state, view2);
+  const saved2 = savedOf2(state, view2);
+  const byHand = saved2.byHand > 0 && saved2.state === "on" ? `, ${saved2.byHand} by hand, not checked` : "";
+  const counter2 = counterText2(saved2);
+  const shapes = [`${byHand}${counter2 === "" ? "" : ` \xB7 ${counter2}`}`, byHand, ""];
+  const rest = shapes.find((text18) => stringWidth(`${sign3} ${word}${text18}`) <= room) ?? "";
+  return [[`${sign3} ${word}`, ...tones], [rest, "dim"]];
+}
+var BUNDLE_LOOKS, BUNDLE_TITLE_WIDTH, BUNDLE_STATE_WIDTH, COUNTER_WIDTH;
+var init_bundle = __esm({
+  "src/cli/features-screen/bundle.ts"() {
+    "use strict";
+    init_string_width();
+    init_layout();
+    init_rows();
+    init_state3();
+    BUNDLE_LOOKS = {
+      on: { sign: "\u25CF", word: "on", short: "on", tones: ["good"] },
+      setup: { sign: "!", word: "needs setup", short: "setup", tones: ["warn"] },
+      partly: { sign: "\u25D1", word: "partly", short: "partly", tones: ["accent"] },
+      off: { sign: "\u25CB", word: "off", short: "off", tones: ["dim"] },
+      hand: { sign: "\u25A1", word: "by hand", short: "by hand", tones: ["dim"] }
+    };
+    BUNDLE_TITLE_WIDTH = 41;
+    BUNDLE_STATE_WIDTH = 14;
+    COUNTER_WIDTH = 15;
+  }
+});
+
+// src/cli/features-screen/pages.ts
+function switchFacts(page2, view2, indent, field) {
+  if (view2.source !== "default") page2.text(SOURCE_TEXT2[view2.source], indent, field("Set in"));
+  const { whenUnset } = view2;
+  page2.text(whenUnset.state === "depends" ? `depends. ${whenUnset.note}` : whenUnset.state, indent, field("Default"));
+  if (view2.note !== void 0) page2.text(view2.note, indent, field("Note"));
+  if (!view2.canToggle && view2.howTo !== void 0) page2.text(view2.howTo, indent, field("By hand"));
+  (view2.modes ?? []).forEach((mode, index) => page2.text(modeText(mode), indent, field(index === 0 ? "Modes" : "")));
+}
+function featureStory(page2, state, feature, heading2) {
+  const { catalog: catalog2 } = state;
+  const guide28 = catalog2.guides.features[feature.id];
+  const section2 = (title, ...texts3) => {
+    const shown = texts3.filter((text18) => text18 !== void 0);
+    if (shown.length === 0) return;
+    heading2(title);
+    for (const text18 of shown) page2.text(text18, 2);
+  };
+  section2("What it does", guide28?.does ?? feature.summary);
+  section2("When it helps", guide28?.when);
+  section2("For example", guide28?.example);
+  section2("After it is on", guide28?.after);
+  section2("Goes together with", ...(guide28?.with ?? []).map((other) => `${featureById(state.model, other.feature)?.title ?? other.feature}: ${other.why}`));
+  const place = placeOf2(catalog2, feature.id);
+  if (place !== void 0) {
+    const { lead, reason: reason3 } = placeTexts(place);
+    section2(`In the bundle: ${place.bundle.title}`, ...lead === void 0 && reason3 === void 0 ? ["One of the choices of this bundle."] : [lead, reason3]);
+    return;
+  }
+  section2("In no bundle", standaloneOf(catalog2, feature.id)?.reason);
 }
 function detailsPage(page2, state, view2) {
   const feature = featureById(state.model, view2.id);
@@ -137109,28 +137142,174 @@ function readingBody(state, view2, width, height) {
   const position = maxScroll === 0 ? "" : `lines ${scroll + 1}-${Math.min(scroll + height, lines2.length)} of ${lines2.length}`;
   return { lines: lines2.slice(scroll, scroll + height), layout: { page: height, maxScroll, anchors }, position };
 }
+var FIRST_EFFECTS, RESULT_LOOKS, FINDING_LOOKS, KEYS, LEGEND;
+var init_pages = __esm({
+  "src/cli/features-screen/pages.ts"() {
+    "use strict";
+    init_bundle_plan_assembly();
+    init_string_width();
+    init_bundle();
+    init_layout();
+    init_rows();
+    init_state3();
+    FIRST_EFFECTS = [
+      ["costs-money", "Costs money"],
+      ["removes-protection", "Removes protection"],
+      ["sends-data", "Sends data"],
+      ["runs-program", "Runs a program"]
+    ];
+    RESULT_LOOKS = {
+      changed: { sign: "\u2713", word: "saved", tone: "good" },
+      unchanged: { sign: "=", word: "no change", tone: "dim" },
+      refused: { sign: "!", word: "refused", tone: "warn" },
+      failed: { sign: "\u2717", word: "failed", tone: "bad" },
+      skipped: { sign: "-", word: "skipped", tone: "warn" }
+    };
+    FINDING_LOOKS = {
+      ok: { sign: "\u2713", word: "ok", tone: "good" },
+      problem: { sign: "!", word: "problem", tone: "warn" },
+      unknown: { sign: "?", word: "unknown", tone: "accent" }
+    };
+    KEYS = [
+      ["\u2191 \u2193 or j k", "move"],
+      ["PgUp PgDn", "move by a page; Home and End go to the ends"],
+      ["Enter", "open a bundle, an area, a feature, or the choices of a switch"],
+      ["Space", "turn a bundle or a feature on or off; again takes the change back"],
+      ["a", "inside a bundle: change the whole bundle"],
+      ["Tab", "next area; Shift+Tab goes to the previous one"],
+      ["/", "search titles, names, variables and descriptions"],
+      ["d", "diagnose the feature: why it does not work and what to do"],
+      ["s", "review the waiting changes and save them"],
+      ["Esc", "back"],
+      ["q or Ctrl+C", "quit; asks when changes are not saved"]
+    ];
+    LEGEND = [
+      [LOOKS.on, "on, and nothing it needs is known to be missing"],
+      [BUNDLE_LOOKS.partly, "a bundle with some of the parts it needs; it does not work without the rest"],
+      [BUNDLE_LOOKS.setup, "a bundle that is on but lacks a key, a program or a setting"],
+      [LOOKS.check, "a feature that is on, but something is missing or could not be checked"],
+      [LOOKS.off, "off"],
+      [BUNDLE_LOOKS.hand, "turned on outside the panel; the panel does not see the state"],
+      [LOOKS.depends, "nothing is set, and the default depends on something else"],
+      [LOOKS.custom, "set to a value the panel does not know and does not show"],
+      [{ sign: "*", word: "turn on", short: "on", tones: ["accent", "strong"] }, "waits for you to save it"]
+    ];
+  }
+});
+
+// src/cli/features-screen/render.ts
+function listBody(rows, cursorLine, height, position) {
+  const start = Math.max(0, Math.min(cursorLine - Math.floor(height / 2), rows.length - height));
+  return { lines: rows.slice(start, start + height), layout: { page: height, maxScroll: 0, anchors: [] }, position };
+}
+function scopeTitle(model, scope) {
+  switch (scope.kind) {
+    case "on":
+      return "On now";
+    case "check":
+      return "On, but check the setup";
+    case "search":
+      return `Search: ${scope.query}`;
+    case "group":
+      return model.groups.find((group7) => group7.id === scope.id)?.title ?? scope.id;
+  }
+}
+function homeBody(state, view2, width, height, side) {
+  const rows = homeRows(state);
+  const at = selectableAt(rows, view2.cursor, isSelectableHome);
+  const lines2 = rows.map((row, index) => homeLine(state, row, index === at, width, side));
+  const { groups } = state.model;
+  const area = rows.slice(0, at + 1).findLast((row) => row.kind === "area");
+  const position = area?.kind === "area" ? `area ${groups.findIndex((group7) => group7.id === area.id) + 1} of ${groups.length}` : `${plural3(state.catalog.bundles.length, "bundle")}, ${plural3(groups.length, "area")}`;
+  return { lines: lines2.slice(view2.top, view2.top + height), layout: { page: height, maxScroll: Math.max(0, lines2.length - height), anchors: [] }, position };
+}
+function homeLine(state, row, selected, width, side) {
+  switch (row.kind) {
+    case "gap":
+      return [];
+    case "scope": {
+      const look = row.scope === "on" ? LOOKS.on : LOOKS.check;
+      const tones = row.count === 0 ? ["dim"] : look.tones;
+      return [pointer(selected), [`${look.sign} `, ...tones], titleSpan(padToWidth(row.title, NAME_WIDTH - 2), selected), [String(row.count).padStart(3), ...tones]];
+    }
+    case "starter":
+      return ["  ", [row.title, "strong"]];
+    case "area": {
+      const count2 = isWide(width) ? `${String(row.on).padStart(3)} of ${String(row.total).padEnd(2)} on  \u203A` : `${String(row.on).padStart(3)}/${row.total}`;
+      return bar([pointer(selected), [row.title, "strong", ...selected ? ["accent"] : []]], [[count2, ...row.on === 0 ? ["dim"] : []]], side ? width - 1 : width);
+    }
+    case "bundle":
+      return bundleLine(state, row.bundle, selected, width, side);
+  }
+}
+function pickBody(state, view2, width, height) {
+  const rows = pickRows(state);
+  const { pick: pick5, options } = view2.question;
+  const intro = `${pick5 === "one" ? "Pick one." : "Pick at least one."} Space picks, Enter goes on.`;
+  const lines2 = wrap(intro, width - 2).map((text18) => ["  ", [text18, "dim"]]);
+  if (view2.typing || view2.query !== "") lines2.push(["  ", ["Filter: ", "dim"], [view2.query, "strong"], [view2.typing ? "_" : "", "accent"]]);
+  if (rows.length === 0) lines2.push([], ["  ", ["Nothing matches. / changes the filter.", "dim"]]);
+  const titleWidth = Math.max(...options.map((option) => stringWidth(option.title))) + 2;
+  let cursorLine = 0;
+  let heading2 = "";
+  rows.forEach((row, index) => {
+    const next = row.ready ? "Ready to use" : "Needs setup first";
+    if (next !== heading2) {
+      heading2 = next;
+      lines2.push([], ["  ", [next, "strong"]]);
+    }
+    const selected = index === view2.cursor;
+    if (selected) cursorLine = lines2.length;
+    const mark = pick5 === "one" ? row.picked ? "(x)" : "( )" : row.picked ? "[x]" : "[ ]";
+    const room = width - 6 - titleWidth;
+    lines2.push([
+      pointer(selected),
+      [`${mark} `, ...row.picked ? ["good", "strong"] : []],
+      titleSpan(padToWidth(row.title, titleWidth), selected || row.picked),
+      ...row.missing === void 0 || room < NOTE_WIDTH ? [] : [[row.missing, "dim"]]
+    ]);
+  });
+  return listBody(lines2, cursorLine, height, `${view2.picked.length} picked`);
+}
+function featuresBody(state, view2, width, height) {
+  const items = listItems2(state, view2);
+  const wide = isWide(width);
+  if (items.length === 0) {
+    const empty2 = view2.scope.kind === "search" && view2.scope.query.trim() === "" ? "Type a word: a name, a variable or what it does." : view2.scope.kind === "search" ? "Nothing matches. Try another word." : "Nothing here.";
+    return listBody(wrap(empty2, width - 2).map((text18) => ["  ", [text18, "dim"]]), 0, height, "");
+  }
+  const groupTitle = new Map(state.model.groups.map((group7) => [group7.id, group7.title]));
+  const { views, homes: homes2 } = boardOf(state);
+  const rows = items.map((item, index) => {
+    const selected = index === view2.cursor;
+    if (item.kind === "bundle") {
+      const bundle = views.get(item.id);
+      return bundle === void 0 ? [] : foundBundleLine(state, bundle, selected, width);
+    }
+    const { feature } = item;
+    const [control] = controlsOf(feature);
+    const row = [pointer(selected), stateCell(state, control, wide)];
+    const titleWidth = Math.min(TITLE_WIDTH, width - 2 - STATE_WIDTH - 2 - WHERE_WIDTH);
+    const room = width - 2 - STATE_WIDTH - titleWidth - 2;
+    if (view2.scope.kind === "group" || room < WHERE_WIDTH) return [...row, titleSpan(feature.title, selected)];
+    const where = view2.scope.kind === "search" ? homes2.get(feature.id) ?? "single feature" : groupTitle.get(feature.group) ?? "";
+    return [...row, titleSpan(padToWidth(truncateToWidth(feature.title, titleWidth, "\u2026"), titleWidth + 2), selected), [truncateToWidth(where, room, "\u2026"), "dim"]];
+  });
+  return listBody(rows, view2.cursor, height, `${view2.cursor + 1} of ${items.length}`);
+}
 function under(parent, title, room) {
   const short = parent.replace(/ and .*$/, "");
   const shown = [parent, short].find((text18) => stringWidth(` ${text18} \u203A ${title}`) <= room);
   return [" ", [shown === void 0 ? "" : `${shown} \u203A `, "dim"], [title, "strong"]];
-}
-function bundleState(state, view2, room) {
-  const { sign: sign3, word, tones } = bundleLook(state, view2);
-  const saved2 = savedOf2(state, view2);
-  const byHand = saved2.byHand > 0 && saved2.state === "on" ? `, ${saved2.byHand} by hand, not checked` : "";
-  const counter2 = counterText2(saved2);
-  const shapes = [`${byHand}${counter2 === "" ? "" : ` \xB7 ${counter2}`}`, byHand, ""];
-  const rest = shapes.find((text18) => stringWidth(`${sign3} ${word}${text18}`) <= room) ?? "";
-  return [[`${sign3} ${word}`, ...tones], [rest, "dim"]];
 }
 function titleLine(state, position, width) {
   const { view: view2 } = state;
   const bundle = view2.name === "bundle" ? boardOf(state).views.get(view2.id) : void 0;
   const right = bundle !== void 0 ? bundleState(state, bundle, width - stringWidth(bundle.title) - 3) : position === "" ? [] : [[position, "dim"]];
   const rightWidth = widthOf(right);
-  return bar(titleOf2(state, rightWidth === 0 ? width : width - rightWidth - 2), right, width);
+  return bar(titleOf3(state, rightWidth === 0 ? width : width - rightWidth - 2), right, width);
 }
-function titleOf2(state, room) {
+function titleOf3(state, room) {
   const { view: view2, model } = state;
   const groupTitle = (id) => model.groups.find((group7) => group7.id === id)?.title ?? "OMC features";
   switch (view2.name) {
@@ -137317,18 +137496,18 @@ function plainLines(model) {
   }
   return lines2;
 }
-var MIN_COLUMNS, MIN_ROWS, WIDE, RULE_ROWS, SIDE_COLUMNS, SIDE_ROWS, LIST_COLUMNS, ABOUT_HEIGHTS, Page, LOOKS, PENDING_WORD, STATE_WIDTH, SHORT_STATE_WIDTH, EFFECT_TONES, APPLIES_TEXT, TITLE_WIDTH, WHERE_WIDTH, NAME_WIDTH, BUNDLE_LOOKS, BUNDLE_TITLE_WIDTH, BUNDLE_STATE_WIDTH, COUNTER_WIDTH, NOTE_WIDTH, PART_LABELS, PARTS, DROPPED, SHRINK, FIRST_EFFECTS, RESULT_LOOKS, FINDING_LOOKS, KEYS, LEGEND, HELP_HINT, TAB_HINT, SPARE_KEYS;
+var MIN_COLUMNS, MIN_ROWS, RULE_ROWS, SIDE_COLUMNS, SIDE_ROWS, LIST_COLUMNS, ABOUT_HEIGHTS, WHERE_WIDTH, NAME_WIDTH, HELP_HINT, TAB_HINT, SPARE_KEYS;
 var init_render = __esm({
   "src/cli/features-screen/render.ts"() {
     "use strict";
-    init_source();
-    init_bundle_plan_assembly();
     init_string_width();
     init_rows();
     init_state3();
+    init_bundle();
+    init_layout();
+    init_pages();
     MIN_COLUMNS = 40;
     MIN_ROWS = 10;
-    WIDE = 60;
     RULE_ROWS = 14;
     SIDE_COLUMNS = 110;
     SIDE_ROWS = 20;
@@ -137337,149 +137516,8 @@ var init_render = __esm({
       { rows: 24, lines: 6 },
       { rows: 16, lines: 3 }
     ];
-    Page = class {
-      constructor(width) {
-        this.width = width;
-      }
-      lines = [];
-      anchors = [];
-      get wide() {
-        return isWide(this.width);
-      }
-      /** The next line is a switch or a menu option. */
-      anchor() {
-        this.anchors.push(this.lines.length);
-      }
-      line(...spans) {
-        this.lines.push(spans);
-      }
-      blank() {
-        if (this.lines.length > 0) this.lines.push([]);
-      }
-      /** Wrapped text at `indent`. `lead` stands in front of the first line, or above it when it is too wide. */
-      text(text18, indent, lead = [], ...tones) {
-        const wrapped = wrap(text18, Math.max(8, this.width - indent));
-        const leadWidth = widthOf(lead);
-        if (leadWidth > indent) {
-          this.lines.push(lead);
-          for (const part of wrapped) this.lines.push([" ".repeat(indent), [part, ...tones]]);
-          return;
-        }
-        wrapped.forEach((part, index) => {
-          const front = index === 0 ? [...lead, " ".repeat(indent - leadWidth)] : [" ".repeat(indent)];
-          this.lines.push([...front, [part, ...tones]]);
-        });
-      }
-    };
-    LOOKS = {
-      on: { sign: "\u25CF", word: "on", short: "on", tones: ["good"] },
-      check: { sign: "!", word: "check setup", short: "check", tones: ["warn"] },
-      off: { sign: "\u25CB", word: "off", short: "off", tones: ["dim"] },
-      depends: { sign: "\u25D0", word: "depends", short: "depends", tones: [] },
-      custom: { sign: "\u25C6", word: "set, custom", short: "set", tones: ["accent"] }
-    };
-    PENDING_WORD = { on: "turn on", off: "turn off", reset: "to default" };
-    STATE_WIDTH = 15;
-    SHORT_STATE_WIDTH = 10;
-    EFFECT_TONES = {
-      "costs-money": ["warn"],
-      "sends-data": ["warn"],
-      "removes-protection": ["warn"],
-      blocks: ["warn"],
-      "git-or-github": ["warn"],
-      "writes-files": [],
-      "runs-program": [],
-      "less-context": []
-    };
-    APPLIES_TEXT = {
-      restart: "after you restart Claude Code",
-      "next-command": "with the next omc command",
-      now: "at once"
-    };
-    TITLE_WIDTH = 40;
     WHERE_WIDTH = 12;
     NAME_WIDTH = 27;
-    BUNDLE_LOOKS = {
-      on: { sign: "\u25CF", word: "on", short: "on", tones: ["good"] },
-      setup: { sign: "!", word: "needs setup", short: "setup", tones: ["warn"] },
-      partly: { sign: "\u25D1", word: "partly", short: "partly", tones: ["accent"] },
-      off: { sign: "\u25CB", word: "off", short: "off", tones: ["dim"] },
-      hand: { sign: "\u25A1", word: "by hand", short: "by hand", tones: ["dim"] }
-    };
-    BUNDLE_TITLE_WIDTH = 41;
-    BUNDLE_STATE_WIDTH = 14;
-    COUNTER_WIDTH = 15;
-    NOTE_WIDTH = 28;
-    PART_LABELS = {
-      body: "What it does",
-      when: "When it helps",
-      example: "For example",
-      after: "After it is on",
-      need: "You need",
-      home: "In the bundle"
-    };
-    PARTS = ["lead", "reason", "body", "when", "example", "after", "need", "home", "note", "last"];
-    DROPPED = ["after", "example", "when", "home"];
-    SHRINK = [
-      ["after", 0],
-      ["example", 0],
-      ["when", 0],
-      ["home", 0],
-      ["need", 1],
-      ["air", 0],
-      ["note", 1],
-      ["body", 2],
-      ["last", 1],
-      ["reason", 1],
-      ["lead", 1],
-      ["note", 0],
-      ["need", 0],
-      ["body", 1],
-      ["reason", 0],
-      ["lead", 0]
-    ];
-    FIRST_EFFECTS = [
-      ["costs-money", "Costs money"],
-      ["removes-protection", "Removes protection"],
-      ["sends-data", "Sends data"],
-      ["runs-program", "Runs a program"]
-    ];
-    RESULT_LOOKS = {
-      changed: { sign: "\u2713", word: "saved", tone: "good" },
-      unchanged: { sign: "=", word: "no change", tone: "dim" },
-      refused: { sign: "!", word: "refused", tone: "warn" },
-      failed: { sign: "\u2717", word: "failed", tone: "bad" },
-      skipped: { sign: "-", word: "skipped", tone: "warn" }
-    };
-    FINDING_LOOKS = {
-      ok: { sign: "\u2713", word: "ok", tone: "good" },
-      problem: { sign: "!", word: "problem", tone: "warn" },
-      unknown: { sign: "?", word: "unknown", tone: "accent" }
-    };
-    KEYS = [
-      ["\u2191 \u2193 or j k", "move"],
-      ["PgUp PgDn", "move by a page; Home and End go to the ends"],
-      ["Enter", "open a bundle, an area, a feature, or the choices of a switch"],
-      ["Space", "turn a bundle or a feature on or off; again takes the change back"],
-      ["a", "inside a bundle: change the whole bundle"],
-      ["Tab", "next area; Shift+Tab goes to the previous one"],
-      ["/", "search titles, names, variables and descriptions"],
-      ["d", "diagnose the feature: why it does not work and what to do"],
-      ["s", "review the waiting changes and save them"],
-      ["Esc", "back"],
-      ["q or Ctrl+C", "quit; asks when changes are not saved"]
-    ];
-    LEGEND = [
-      [LOOKS.on, "on, and nothing it needs is known to be missing"],
-      [BUNDLE_LOOKS.partly, "a bundle with some of the parts it needs; it does not work without the rest"],
-      [BUNDLE_LOOKS.setup, "a bundle that is on but lacks a key, a program or a setting"],
-      [LOOKS.check, "a feature that is on, but something is missing or could not be checked"],
-      [LOOKS.off, "off"],
-      [BUNDLE_LOOKS.hand, "turned on outside the panel; the panel does not see the state"],
-      [LOOKS.depends, "nothing is set, and the default depends on something else"],
-      [LOOKS.custom, "set to a value the panel does not know and does not show"],
-      [{ sign: "*", word: "turn on", short: "on", tones: ["accent", "strong"] }, "waits for you to save it"]
-    ];
     HELP_HINT = ["?", "help"];
     TAB_HINT = ["Tab", "next area"];
     SPARE_KEYS = ["/", "Tab", "d", "?", "q", "a"];
@@ -347827,6 +347865,50 @@ function conflictsOfFeature(catalog2, feature) {
     return [];
   });
 }
+function stateWord(view2) {
+  if (view2.state === "custom") return "other";
+  if (view2.state === "depends" || view2.source === "default") return "not set";
+  return view2.state;
+}
+function heldByHand(view2) {
+  return view2.storedCustom === true && view2.howTo !== void 0;
+}
+function controlOf(view2) {
+  return {
+    state: stateWord(view2),
+    source: view2.source,
+    ...view2.note === void 0 ? {} : { note: view2.note },
+    ...view2.mode === void 0 ? {} : { mode: view2.mode },
+    ...view2.modes === void 0 ? {} : { modes: view2.modes },
+    whenUnset: view2.whenUnset,
+    canToggle: view2.canToggle && !heldByHand(view2),
+    ...view2.howTo === void 0 ? {} : { howTo: view2.howTo },
+    effects: view2.effects
+  };
+}
+function settingDetails(setting, description) {
+  const described = description === void 0 ? {} : { description };
+  if (setting.kind === "value") return { name: setting.name, kind: "value", isSet: setting.isSet, ...described };
+  return {
+    name: setting.name,
+    kind: "option",
+    isSet: setting.isSet,
+    ...setting.title === void 0 ? {} : { title: setting.title },
+    ...setting.summary === void 0 ? {} : { summary: setting.summary },
+    ...described,
+    ...setting.control === void 0 ? {} : { control: controlOf(setting.control) }
+  };
+}
+function titleOf2(model, id) {
+  return model.features.find((view2) => view2.id === id)?.title ?? id;
+}
+function placeText(place) {
+  if (place.role === "core") return "core";
+  if (place.role === "route") return `a route of ${place.choice ?? ""}`.trimEnd();
+  if (place.role === "part") return `a part of ${place.choice ?? ""}`.trimEnd();
+  if (place.role === "addon") return "an add-on";
+  return "listed under Also needs";
+}
 function collect2(value, previous) {
   return [...previous, value];
 }
@@ -347893,13 +347975,8 @@ async function run(action) {
     fail10(error2 instanceof Error ? error2.message : String(error2), 1);
   }
 }
-function stateWord2(view2) {
-  if (view2.state === "custom") return "other";
-  if (view2.state === "depends" || view2.source === "default") return "not set";
-  return view2.state;
-}
 function listedState(view2) {
-  const word = stateWord2(view2);
+  const word = stateWord(view2);
   const state = word === "not set" ? `${word} (${view2.state})` : word;
   return view2.state === "on" && view2.missing.length > 0 ? `${state}*` : state;
 }
@@ -347969,7 +348046,7 @@ function list2(options) {
   }
   const views = model.features.filter((view2) => options.group === void 0 || view2.group === options.group).filter((view2) => options.on !== true || view2.state === "on");
   if (options.json === true) {
-    const features6 = views.map((view2) => ({ id: view2.id, title: view2.title, state: stateWord2(view2), effective: view2.state, missing: view2.missing }));
+    const features6 = views.map((view2) => ({ id: view2.id, title: view2.title, state: stateWord(view2), effective: view2.state, missing: view2.missing }));
     say2(JSON.stringify({ features: features6 }, null, 2));
     return;
   }
@@ -347988,35 +348065,6 @@ function list2(options) {
     '"not set" leaves the default of the code, given in brackets. * means on, but something it needs is missing.'
   );
   say2(lines2.join("\n"));
-}
-function heldByHand2(view2) {
-  return view2.storedCustom === true && view2.howTo !== void 0;
-}
-function controlOf(view2) {
-  return {
-    state: stateWord2(view2),
-    source: view2.source,
-    ...view2.note === void 0 ? {} : { note: view2.note },
-    ...view2.mode === void 0 ? {} : { mode: view2.mode },
-    ...view2.modes === void 0 ? {} : { modes: view2.modes },
-    whenUnset: view2.whenUnset,
-    canToggle: view2.canToggle && !heldByHand2(view2),
-    ...view2.howTo === void 0 ? {} : { howTo: view2.howTo },
-    effects: view2.effects
-  };
-}
-function settingDetails(setting, description) {
-  const described = description === void 0 ? {} : { description };
-  if (setting.kind === "value") return { name: setting.name, kind: "value", isSet: setting.isSet, ...described };
-  return {
-    name: setting.name,
-    kind: "option",
-    isSet: setting.isSet,
-    ...setting.title === void 0 ? {} : { title: setting.title },
-    ...setting.summary === void 0 ? {} : { summary: setting.summary },
-    ...described,
-    ...setting.control === void 0 ? {} : { control: controlOf(setting.control) }
-  };
 }
 function detailsOf(view2, catalog2) {
   const guide28 = catalog2.guides.features[view2.id];
@@ -348069,16 +348117,6 @@ function settingLines(featureId, setting) {
   }
   return lines2;
 }
-function titleOf3(model, id) {
-  return model.features.find((view2) => view2.id === id)?.title ?? id;
-}
-function placeText(place) {
-  if (place.role === "core") return "core";
-  if (place.role === "route") return `a route of ${place.choice ?? ""}`.trimEnd();
-  if (place.role === "part") return `a part of ${place.choice ?? ""}`.trimEnd();
-  if (place.role === "addon") return "an add-on";
-  return "listed under Also needs";
-}
 function showLines2(details, model) {
   const lines2 = [details.title, `${details.id} (group ${details.group})`, details.summary, "", ...controlLines(details)];
   const guide28 = details.guide;
@@ -348087,14 +348125,14 @@ function showLines2(details, model) {
     if (guide28.example !== void 0) lines2.push(`Example: ${guide28.example}`);
     lines2.push(`After: ${guide28.after}`);
     if (guide28.with.length > 0) {
-      lines2.push("Works with:", ...guide28.with.map((item) => `  ${titleOf3(model, item.feature)}: ${item.why}`));
+      lines2.push("Works with:", ...guide28.with.map((item) => `  ${titleOf2(model, item.feature)}: ${item.why}`));
     }
   }
   if (details.bundle.length > 0) {
     lines2.push("", "Bundles:", ...details.bundle.map((place) => `  ${place.title} (${place.id}): ${placeText(place)}`));
   }
   if (details.conflicts.length > 0) {
-    lines2.push("", "Conflicts:", ...details.conflicts.map((row) => `  Gets in the way of ${titleOf3(model, row.other)}: ${row.text}`));
+    lines2.push("", "Conflicts:", ...details.conflicts.map((row) => `  Gets in the way of ${titleOf2(model, row.other)}: ${row.text}`));
   }
   if (details.canToggle) lines2.push(`Turn on or off: omc features enable|disable ${details.id}`);
   lines2.push(`Applies: ${APPLY_NOTE[details.appliesAfter]}`, ...missingLines(details.missing));
@@ -348216,10 +348254,10 @@ function reportKeptBy(deps, intent, after, wanted) {
   const keepers = keepersOf(deps, intent.target, wanted);
   if (keepers.length === 0) {
     const note = after.note === void 0 ? "" : ` ${after.note}`;
-    say2(`${intent.label}: the state is ${stateWord2(after)}, from ${SOURCE_TEXT3[after.source]}.${note}`);
+    say2(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT3[after.source]}.${note}`);
     return;
   }
-  say2(`${intent.label} is still ${stateWord2(after)} because of:`);
+  say2(`${intent.label} is still ${stateWord(after)} because of:`);
   for (const keeper of keepers) say2(`  - ${keeperLine(keeper)}`);
 }
 async function change(intent) {

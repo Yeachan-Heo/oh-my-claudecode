@@ -9,7 +9,7 @@ import { applyChangesWith, defaultDeps, defaultStateOf, keepersOf, loadBundlePan
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
-import { bundleCommand, conflictsOfFeature, placesOfFeature } from './features-bundle.js';
+import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
 const APPLY_NOTE = {
     restart: 'A change applies to the next Claude Code session.',
     'next-command': 'A change applies to the next omc command.',
@@ -60,14 +60,6 @@ async function run(action) {
     catch (error) {
         fail(error instanceof Error ? error.message : String(error), 1);
     }
-}
-/** `not set` means the code default decides, whatever the default is. */
-function stateWord(view) {
-    if (view.state === 'custom')
-        return 'other';
-    if (view.state === 'depends' || view.source === 'default')
-        return 'not set';
-    return view.state;
 }
 /** The state word, for `not set` with what the default gives, and with a star when the feature is on but something it needs is missing. */
 function listedState(view) {
@@ -170,40 +162,7 @@ function list(options) {
     lines.push('', 'Details, effects and needs: omc features show <id>. Turn on or off: omc features enable|disable <id>.', '"not set" leaves the default of the code, given in brackets. * means on, but something it needs is missing.');
     say(lines.join('\n'));
 }
-/**
- * A stored list that is not text is changed by hand only: the panel refuses every change of it, and its howTo says how. The panel
- * marks it with storedCustom and a howTo; a shell value may still show a known state for it.
- */
-function heldByHand(view) {
-    return view.storedCustom === true && view.howTo !== undefined;
-}
-function controlOf(view) {
-    return {
-        state: stateWord(view),
-        source: view.source,
-        ...(view.note === undefined ? {} : { note: view.note }),
-        ...(view.mode === undefined ? {} : { mode: view.mode }),
-        ...(view.modes === undefined ? {} : { modes: view.modes }),
-        whenUnset: view.whenUnset,
-        canToggle: view.canToggle && !heldByHand(view),
-        ...(view.howTo === undefined ? {} : { howTo: view.howTo }),
-        effects: view.effects,
-    };
-}
-function settingDetails(setting, description) {
-    const described = description === undefined ? {} : { description };
-    if (setting.kind === 'value')
-        return { name: setting.name, kind: 'value', isSet: setting.isSet, ...described };
-    return {
-        name: setting.name,
-        kind: 'option',
-        isSet: setting.isSet,
-        ...(setting.title === undefined ? {} : { title: setting.title }),
-        ...(setting.summary === undefined ? {} : { summary: setting.summary }),
-        ...described,
-        ...(setting.control === undefined ? {} : { control: controlOf(setting.control) }),
-    };
-}
+// ---- show
 /** The details of one feature, with its guide, its places in the bundles and the pairs that get in its way from the catalog. */
 function detailsOf(view, catalog) {
     const guide = catalog.guides.features[view.id];
@@ -261,21 +220,6 @@ function settingLines(featureId, setting) {
         lines.push(`    Reset: omc features unset ${featureId} ${setting.name}`);
     }
     return lines;
-}
-/** The title of a feature, or its id when the model has no such feature. */
-function titleOf(model, id) {
-    return model.features.find((view) => view.id === id)?.title ?? id;
-}
-function placeText(place) {
-    if (place.role === 'core')
-        return 'core';
-    if (place.role === 'route')
-        return `a route of ${place.choice ?? ''}`.trimEnd();
-    if (place.role === 'part')
-        return `a part of ${place.choice ?? ''}`.trimEnd();
-    if (place.role === 'addon')
-        return 'an add-on';
-    return 'listed under Also needs';
 }
 function showLines(details, model) {
     const lines = [details.title, `${details.id} (group ${details.group})`, details.summary, '', ...controlLines(details)];

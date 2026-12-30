@@ -555,6 +555,63 @@ export function conflictsOfFeature(catalog, feature) {
         return [];
     });
 }
+/** `not set` means the code default decides, whatever the default is. */
+export function stateWord(view) {
+    if (view.state === 'custom')
+        return 'other';
+    if (view.state === 'depends' || view.source === 'default')
+        return 'not set';
+    return view.state;
+}
+/**
+ * A stored list that is not text is changed by hand only: the panel refuses every change of it, and its howTo says how. The panel
+ * marks it with storedCustom and a howTo; a shell value may still show a known state for it.
+ */
+function heldByHand(view) {
+    return view.storedCustom === true && view.howTo !== undefined;
+}
+export function controlOf(view) {
+    return {
+        state: stateWord(view),
+        source: view.source,
+        ...(view.note === undefined ? {} : { note: view.note }),
+        ...(view.mode === undefined ? {} : { mode: view.mode }),
+        ...(view.modes === undefined ? {} : { modes: view.modes }),
+        whenUnset: view.whenUnset,
+        canToggle: view.canToggle && !heldByHand(view),
+        ...(view.howTo === undefined ? {} : { howTo: view.howTo }),
+        effects: view.effects,
+    };
+}
+export function settingDetails(setting, description) {
+    const described = description === undefined ? {} : { description };
+    if (setting.kind === 'value')
+        return { name: setting.name, kind: 'value', isSet: setting.isSet, ...described };
+    return {
+        name: setting.name,
+        kind: 'option',
+        isSet: setting.isSet,
+        ...(setting.title === undefined ? {} : { title: setting.title }),
+        ...(setting.summary === undefined ? {} : { summary: setting.summary }),
+        ...described,
+        ...(setting.control === undefined ? {} : { control: controlOf(setting.control) }),
+    };
+}
+/** The title of a feature, or its id when the model has no such feature. */
+export function titleOf(model, id) {
+    return model.features.find((view) => view.id === id)?.title ?? id;
+}
+export function placeText(place) {
+    if (place.role === 'core')
+        return 'core';
+    if (place.role === 'route')
+        return `a route of ${place.choice ?? ''}`.trimEnd();
+    if (place.role === 'part')
+        return `a part of ${place.choice ?? ''}`.trimEnd();
+    if (place.role === 'addon')
+        return 'an add-on';
+    return 'listed under Also needs';
+}
 // ---- commands
 function collect(value, previous) {
     return [...previous, value];
