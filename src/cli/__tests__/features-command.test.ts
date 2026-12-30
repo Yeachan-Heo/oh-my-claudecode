@@ -459,6 +459,15 @@ describe('omc features', () => {
     expect(settingsEnv()[sample.name]).toBe(saved);
   });
 
+  it('set of a setting to on falls back to its on value when settings.json holds its off value, which is also a mode', async () => {
+    await run('set', 'jev', 'OMC_JEV_PLAN_MODE', 'off');
+    expect(exitCodeNow()).toBe(0);
+    expect(settingsEnv().OMC_JEV_PLAN_MODE).toBe('off');
+    await run('set', 'jev', 'OMC_JEV_PLAN_MODE', 'on');
+    expect(exitCodeNow()).toBe(0);
+    expect(settingsEnv().OMC_JEV_PLAN_MODE).toBe('shadow');
+  });
+
   it('a repeated enable of a feature with an adapter, whose switch has no modes, is not refused', async () => {
     await run('enable', 'guard-set');
     expect(exitCodeNow()).toBe(0);
