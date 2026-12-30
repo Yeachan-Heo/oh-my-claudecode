@@ -84,6 +84,37 @@ async function waitForHealth(port: number): Promise<void> {
   throw new Error(`no GET /health 200 on 127.0.0.1:${port}`);
 }
 
+const COMMAND_LINE_TIMEOUT_MS = 5_000;
+const COMMAND_LINE_POLL_MS = 10;
+
+/**
+ * Waits until the process shows its own command line. Node's spawn returns when the child's CLOEXEC
+ * descriptors close inside execve, before Linux installs the new argument area (begin_new_exec runs
+ * before the ELF loader calls setup_arg_pages), so /proc/<pid>/cmdline can read empty for a moment
+ * under load. A process that never shows it fails clearly instead of racing the checks that read it.
+ */
+async function waitForOwnCommandLine(pid: number, argv: string[]): Promise<void> {
+  if (process.platform !== 'linux') return;
+  const deadline = Date.now() + COMMAND_LINE_TIMEOUT_MS;
+  for (;;) {
+    let args: string[] = [];
+    try {
+      args = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter((token) => token !== '');
+    } catch {
+      // Process gone or procfs entry in transition.
+    }
+    if (argv.length > 0 && args.length >= argv.length
+      && argv.every((token, index) => args[args.length - argv.length + index] === token)) return;
+    if (!isProcessAlive(pid)) {
+      throw new Error(`command-line process ${pid} exited before it showed its command line (${argv.join(' ')})`);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`command-line process ${pid} did not show its command line (${argv.join(' ')}) within ${COMMAND_LINE_TIMEOUT_MS} ms`);
+    }
+    await new Promise((resolve) => { setTimeout(resolve, COMMAND_LINE_POLL_MS); });
+  }
+}
+
 /**
  * A live node process whose command line is `node -e <script> -- <argv...>`. With `listenPort` it
  * answers GET /health on that loopback port; without it the process only stays alive.
@@ -96,13 +127,12 @@ async function spawnCommandLine(argv: string[], listenPort?: number): Promise<{ 
   const kill = () => { child.kill(); };
   const pid = child.pid;
   if (pid === undefined) throw new Error('command-line process did not start');
-  if (listenPort !== undefined) {
-    try {
-      await waitForHealth(listenPort);
-    } catch (error) {
-      kill();
-      throw error;
-    }
+  try {
+    await waitForOwnCommandLine(pid, argv);
+    if (listenPort !== undefined) await waitForHealth(listenPort);
+  } catch (error) {
+    kill();
+    throw error;
   }
   return { pid, kill };
 }

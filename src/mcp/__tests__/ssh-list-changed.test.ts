@@ -195,8 +195,10 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
     } else {
       process.env.XDG_RUNTIME_DIR = originalXdgRuntimeDir;
     }
-    rmSync(runtime, { recursive: true, force: true });
-    rmSync(root, { recursive: true, force: true });
+    // A cancelled task can still be starting its bridge after tasks/cancel returns: retry removal while that
+    // background work creates its socket and lock files, instead of failing the cleanup with ENOTEMPTY.
+    rmSync(runtime, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
   const envelope = (extensions?: Record<string, unknown>): Record<string, unknown> => ({
