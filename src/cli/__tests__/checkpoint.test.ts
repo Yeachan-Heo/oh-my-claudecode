@@ -305,6 +305,30 @@ describe('omc checkpoint rollback', () => {
     expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A']).split('\n').sort()).toEqual(['other/big.bin', 'run.sh']);
   });
 
+  it.skipIf(process.platform === 'win32')('keeps the index mode of an intent-to-add file whose executable bit changed on disk, when the restore fails', async () => {
+    const dir = makeRepo();
+    git(dir, ['config', 'core.fileMode', 'true']);
+    writeFileSync(join(dir, 'run.sh'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    const [entry] = listCheckpoints(dir);
+    git(dir, ['add', '-N', 'run.sh']);
+    chmodSync(join(dir, 'run.sh'), 0o755);
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['ls-files', '--stage', '--', 'run.sh'])).toMatch(/^100644 /);
+    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A'])).toBe('run.sh');
+    expect(existsSync(join(dir, 'run.sh'))).toBe(true);
+  });
+
   it.skipIf(process.platform === 'win32')('keeps the entry and the other flags when an intent-to-add flag cannot be put back', async () => {
     const dir = makeRepo();
     writeFileSync(join(dir, 'big.bin'), '0123456789');
