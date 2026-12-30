@@ -83,7 +83,7 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
-import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
+import { loadMergedTips, mergedTipRef, pendingMergeLanded, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
 import { leaderHasChangesOf } from './restored-changes.js';
 import { addsLinesOf, remerge } from './undone-change.js';
 
@@ -533,10 +533,11 @@ function unresolvedCheckoutPath(cwd: string, path: string): string | undefined {
 }
 
 /** True when the path exists in a checkout of `tree`, following the symlinks of that tree and not those on disk. */
-function treeResolvesPath(cwd: string, tree: string | undefined, path: string | undefined): boolean {
+function treeResolvesPath(cwd: string, tree: string | undefined, path: string | undefined, symlinksEnabled = true): boolean {
   if (!tree || !path || path.includes('\n')) return false;
   try {
-    const object = execFileSync('git', ['cat-file', '--batch-check', '--follow-symlinks'], {
+    const follow = symlinksEnabled ? ['--follow-symlinks'] : [];
+    const object = execFileSync('git', ['cat-file', '--batch-check', ...follow], {
       cwd,
       input: `${tree}:${path}\n`,
       encoding: 'utf-8',
@@ -554,9 +555,9 @@ function treeResolvesPath(cwd: string, tree: string | undefined, path: string | 
  * symlinks of the tree lead to in the leader's Git directory, among its untracked files or outside the checkout.
  * Undefined when the tree has neither the path nor a symlink on it.
  */
-function treePathLocation(cwd: string, tree: string | undefined, path: string | undefined): string | undefined {
+function treePathLocation(cwd: string, tree: string | undefined, path: string | undefined, symlinksEnabled = true): string | undefined {
   if (!tree || !path) return undefined;
-  if (treeResolvesPath(cwd, tree, path)) return 'tree';
+  if (treeResolvesPath(cwd, tree, path, symlinksEnabled)) return 'tree';
   const rest = path.split('/');
   const followed: string[] = [];
   let links = 0;
@@ -585,6 +586,8 @@ function treePathLocation(cwd: string, tree: string | undefined, path: string | 
     const name = followed.join('/');
     try {
       if (!gitOutput(cwd, '--literal-pathspecs', 'ls-tree', '--full-tree', tree, '--', name).startsWith('120000 ')) continue;
+      // With core.symlinks off Git materializes a 120000 entry as a plain file and never follows it.
+      if (!symlinksEnabled) return undefined;
       const target = gitOutputRaw(cwd, 'cat-file', 'blob', `${tree}:${name}`);
       links += 1;
       if (links > 40) return undefined;
@@ -601,16 +604,16 @@ function treePathLocation(cwd: string, tree: string | undefined, path: string | 
   }
   if (links === 0) return undefined;
   const name = followed.join('/');
-  return treeResolvesPath(cwd, tree, name) ? 'tree' : join(safeRealpath(cwd), name);
+  return treeResolvesPath(cwd, tree, name, symlinksEnabled) ? 'tree' : join(safeRealpath(cwd), name);
 }
 
 /**
  * The hooks path when the merge decides whether it is versioned or where a symlink on it leads. Hooks run
  * after the merge updated the files, so the worker's version counts if the worker changed it, and the leader's otherwise.
  */
-function mergedHooksPath(cwd: string, path: string, incomingTree: string | undefined): string | undefined {
+function mergedHooksPath(cwd: string, path: string, incomingTree: string | undefined, symlinksEnabled = true): string | undefined {
   const unresolved = unresolvedCheckoutPath(cwd, path);
-  const incoming = treePathLocation(cwd, incomingTree, unresolved);
+  const incoming = treePathLocation(cwd, incomingTree, unresolved, symlinksEnabled);
   let base: string | undefined;
   if (incomingTree && unresolved) {
     try {
@@ -619,22 +622,76 @@ function mergedHooksPath(cwd: string, path: string, incomingTree: string | undef
       // Without a common commit, everything in the incoming tree is new.
     }
   }
-  const changed = incoming !== treePathLocation(cwd, base, unresolved);
+  const changed = incoming !== treePathLocation(cwd, base, unresolved, symlinksEnabled);
   if (changed && incoming === 'tree') return unresolved;
-  const current = treePathLocation(cwd, 'HEAD', unresolved);
+  const current = treePathLocation(cwd, 'HEAD', unresolved, symlinksEnabled);
   // The worker deleted the path, so the merged checkout has no hooks there.
   if (changed && incoming === undefined && current !== undefined) return unresolved;
   const location = changed ? incoming : current;
   if (location === undefined || location === 'tree') return undefined;
   // One side can have the symlink and the other the versioned directory it leads to.
   const target = unresolvedCheckoutPath(cwd, location);
-  return [incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, target)) ? target : location;
+  return [incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, target, symlinksEnabled)) ? target : location;
 }
 
-function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
+function treeTracksPath(cwd: string, tree: string | undefined, path: string, symlinksEnabled = true): boolean {
   if (!tree) return false;
-  if (treeResolvesPath(cwd, tree, unresolvedCheckoutPath(cwd, path))) return true;
+  if (treeResolvesPath(cwd, tree, unresolvedCheckoutPath(cwd, path), symlinksEnabled)) return true;
   return cleanCheckoutPath(cwd, path).tracked.some(name => treeTracksName(cwd, tree, name));
+}
+
+/** The path of an absolute config path inside the leader checkout, keeping `..` and links for tree resolution. */
+function absoluteLeaderRelativePath(cwd: string, path: string): string | undefined {
+  if (!isAbsolute(path)) return undefined;
+  const unresolved = unresolvedCheckoutPath(cwd, path);
+  if (unresolved !== undefined) return unresolved === '..' || unresolved.startsWith('../') ? undefined : unresolved;
+  const toSlashes = (value: string): string => process.platform === 'win32' ? value.replace(/\\/g, '/') : value;
+  const trimmed = toSlashes(path).replace(/\/+$/, '');
+  const roots = [resolve(cwd), safeRealpath(cwd)].map(value => toSlashes(value).replace(/\/+$/, ''));
+  return roots.includes(trimmed) ? '.' : undefined;
+}
+
+/** The tree of the merge result of HEAD and `incomingTree`, or undefined when Git cannot compute it. */
+function mergedResultTree(cwd: string, incomingTree: string | undefined): string | undefined {
+  if (!incomingTree) return 'HEAD';
+  try {
+    return gitOutput(cwd, 'merge-tree', '--write-tree', '--no-messages', 'HEAD', incomingTree).split('\n')[0]?.trim() || undefined;
+  } catch (err) {
+    const failure = err as { status?: unknown; stdout?: unknown };
+    if (failure.status !== 1 || !failure.stdout) return undefined;
+    const tree = String(failure.stdout).split('\n')[0]?.trim();
+    return tree && OBJECT_SHA.test(tree) ? tree : undefined;
+  }
+}
+
+/** What a checkout of `tree` has at `path`, following tracked links when the checkout honors them. */
+function treePathContentKey(cwd: string, tree: string, path: string, symlinksEnabled: boolean): string {
+  const follow = symlinksEnabled ? ['--follow-symlinks'] : [];
+  const output = execFileSync('git', ['cat-file', '--batch-check', ...follow], {
+    cwd,
+    input: `${tree}:${path === '.' ? '' : path}\n`,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  return output
+    .split('\n')
+    .map(line => line.startsWith(`${tree}:`) ? line.slice(tree.length + 1) : line)
+    .join('\n')
+    .replace(/\n+$/, '');
+}
+
+/** Whether the merge changes, adds or deletes anything versioned at an absolute hooks path in the leader. */
+function versionedHooksFolderChanged(
+  cwd: string,
+  relativePath: string,
+  incomingTree: string | undefined,
+  symlinksEnabled: boolean,
+): boolean {
+  const mergedTree = mergedResultTree(cwd, incomingTree);
+  if (mergedTree === undefined) return true; // Without Git's merged tree, let the merged checkout decide.
+  return treePathContentKey(cwd, 'HEAD', relativePath, symlinksEnabled)
+    !== treePathContentKey(cwd, mergedTree, relativePath, symlinksEnabled);
 }
 
 /**
@@ -916,6 +973,7 @@ function leaderConfigPath(
   mergerRoot: string,
   incomingTree?: string,
   commandDirectory: AutoMergeCommandDirectory = 'auto',
+  symlinksEnabled = true,
 ): string | undefined {
   if (!value) return undefined;
   if (kind === 'program-path') {
@@ -948,13 +1006,24 @@ function leaderConfigPath(
   const path = value.slice(optional.length);
   if (!path || gitExpandsConfigPath(path)) return undefined;
   if (kind === 'hooks-path' || kind === 'tree-path') {
-    const merged = kind === 'hooks-path' ? mergedHooksPath(cwd, path, incomingTree) : undefined;
+    if (kind === 'hooks-path') {
+      // An absolute hooks path into the leader runs the leader's copy when the merge changes nothing
+      // versioned in that folder, so untracked support files beside the hook stay available as in a
+      // native checkout. A versioned change, addition or deletion lets the merged checkout decide; when
+      // that version needs an untracked helper the merge checkout lacks, the hook fails and the merge
+      // stays blocked, which is intended (fail closed).
+      const relative = absoluteLeaderRelativePath(cwd, path);
+      if (relative !== undefined && !versionedHooksFolderChanged(cwd, relative, incomingTree, symlinksEnabled)) {
+        return undefined;
+      }
+    }
+    const merged = kind === 'hooks-path' ? mergedHooksPath(cwd, path, incomingTree, symlinksEnabled) : undefined;
     if (merged !== undefined) return `${optional}${merged}`;
     const privatePath = absoluteLeaderPrivatePath(cwd, path);
     if (privatePath !== undefined) return `${optional}${privatePath}`;
     // The merge can retarget a versioned symlink, so a path that needs no untracked directory is left for the candidate.
     const unresolved = unresolvedCheckoutPath(cwd, path);
-    if ([incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, unresolved))) return `${optional}${unresolved}`;
+    if ([incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, unresolved, symlinksEnabled))) return `${optional}${unresolved}`;
     const resolved = cleanCheckoutPath(cwd, path);
     const tracked = resolved.tracked.find(name => leaderTracksName(cwd, name) || treeTracksName(cwd, incomingTree, name));
     if (tracked !== undefined) return `${optional}${tracked}`;
@@ -974,6 +1043,17 @@ function effectiveGpgFormat(settings: string[]): string {
   }, 'openpgp');
 }
 
+/** Whether the merge checkout interprets 120000 entries as symlinks; false materializes them as plain files. */
+function effectiveCoreSymlinks(cwd: string, settings: string[]): boolean {
+  const overrides = settings
+    .filter((setting) => {
+      const separator = setting.indexOf('=');
+      return canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator)) === 'core.symlinks';
+    })
+    .flatMap((setting) => ['-c', setting]);
+  return gitOutput(cwd, ...overrides, 'config', '--bool', '--default=true', '--get', 'core.symlinks') === 'true';
+}
+
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
 function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string): string[] {
@@ -991,13 +1071,14 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
     throw err;
   }
   const gpgFormat = effectiveGpgFormat(settings);
+  const symlinksEnabled = effectiveCoreSymlinks(cwd, settings);
   return settings.map(setting => {
     const separator = setting.indexOf('=');
     if (separator < 0) return setting;
     const keyText = setting.slice(0, separator);
     const kind = leaderPathKind(canonicalConfigKey(keyText), gpgFormat);
     if (!kind) return setting;
-    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot, incomingTree, commandDirectory);
+    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot, incomingTree, commandDirectory, symlinksEnabled);
     return resolved === undefined ? setting : `${keyText}=${resolved}`;
   });
 }
@@ -4419,6 +4500,23 @@ export async function startMergeOrchestrator(
       // Receivers may already hold this publication, and nothing else records it. It blocks them only while the leader
       // lacks a part of it that they have, so it is remembered without asking Git, also for a reset that comes later.
       const pendingPublication = pendingFanOut.get(workerName);
+      if (pendingPublication) {
+        // Dropping the sender also drops the path that would record its landed tip in mergedTips and settle the
+        // merged-tip ref. Record only a publication Git evidence shows reached the leader, before sender state goes.
+        let landed = false;
+        try {
+          const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+          landed = pendingMergeLanded(
+            config.repoRoot, leaderBranchName, published, pendingPublication.workerSha, pendingPublication.candidate,
+          );
+        } catch {
+          // Unreadable evidence keeps the pending ref for a later start to settle, without holding anyone blindly.
+        }
+        if (landed) {
+          recordMergedTip(pendingPublication.workerSha, false, mergedTips.has(pendingPublication.workerSha));
+          clearTipOwner(pendingPublication.workerSha);
+        }
+      }
       for (const receiverName of Object.keys(pendingPublication?.receiverBases ?? {})) {
         const { leaderSha, workerSha } = pendingPublication!;
         rememberLostParts(receiverName, [leaderSha, workerSha], leaderSha);

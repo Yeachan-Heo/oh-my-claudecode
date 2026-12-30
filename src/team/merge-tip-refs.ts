@@ -73,7 +73,7 @@ function leaderReflogContains(cwd: string, leaderBranch: string, commit: string)
 }
 
 /** True when Git evidence shows a pending merge reached the leader branch. */
-function pendingMergeLanded(
+export function pendingMergeLanded(
   cwd: string,
   leaderBranch: string,
   leaderSha: string,
