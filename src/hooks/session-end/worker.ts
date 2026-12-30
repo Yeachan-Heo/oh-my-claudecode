@@ -40,7 +40,7 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
   } catch { return false; }
 }
 /**
- * A session that started again after its job was created is live: its state, teams, Python bridge, replies and session summary belong to it
+ * A session that started again after its job was created or last refreshed is live: its state, teams, Python bridge, replies and session summary belong to it
  * now, so the cleanups and the summary of that job must not touch them. Read right before each destructive call, since a resume can land during a run.
  */
 function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
@@ -60,10 +60,10 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
       const durable = recorded && typeof recorded === 'object' ? { ...prepared, metrics: recorded } : prepared;
       if (!updateSessionEndActionPayload(payload.directory, payload.sessionId, authority, ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'callback', 'notification', 'openclaw'], durable)) throw new Error('foreground-payload-not-durable');
       // The summary carries an ended_at of now; written for a resumed session it would mark a live session as ended.
-      const resumed = sessionResumedAfterJob(payload.directory, payload.sessionId);
-      if (!resumed) {
+      if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) {
         await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
-        legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
+        // The cleanup can take a while, so the resume check is read again right before the summary.
+        if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
       }
     } else if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) {
       await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);

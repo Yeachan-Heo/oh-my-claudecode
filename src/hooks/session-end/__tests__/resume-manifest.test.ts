@@ -203,40 +203,40 @@ describe('session-end manifest: resumed session', () => {
     expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId: second.jobId, phase: 'complete' });
   });
 
-  it('an unfinished job plus a later start gives the next core manifest a new job', () => {
-    const directory = tmp('s5970-project-');
-    const sessionId = 'resumed-unfinished-s5970';
+  it('an unfinished job plus a later start keeps its job id for the next core manifest', () => {
+    const directory = tmp('resume-refresh-');
+    const sessionId = 'resume-unfinished-keeps-id';
     const first = prepareCoreManifest(directory, sessionId, {})!;
-    // The job never completed, yet a start after its creation is a resume: its end is over.
+    // The job never completed; a start after its creation is a resume, so the job is refreshed for the new end.
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
     const second = prepareCoreManifest(directory, sessionId, {});
     expect(second).not.toBeNull();
-    expect(second!.jobId).not.toBe(first.jobId);
+    expect(second!.jobId).toBe(first.jobId);
     expect(second!.phase).not.toBe('complete');
     expect(second!.producers.core.state).toBe('prepared');
   });
 
-  it('a wiki intent sealed after a resume stays in the unfinished job, and the core manifest moves it to one new job', () => {
-    const directory = tmp('s5970-project-');
-    const sessionId = 'resumed-unfinished-wiki-s5970';
+  it('a wiki intent sealed after a resume goes into the unfinished job, which keeps it when the core manifest refreshes it', () => {
+    const directory = tmp('resume-refresh-');
+    const sessionId = 'resume-wiki-into-unfinished';
     const first = prepareCoreManifest(directory, sessionId, {})!;
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
-    // The production order: the wiki intent is sealed first, into the unfinished job; the core manifest then replaces that job.
+    // The production order: the wiki intent is sealed first, into the unfinished job; the core manifest then refreshes that job.
     const wiki = sealWikiManifest(directory, sessionId, { captured: true })!;
     expect(wiki.jobId).toBe(first.jobId);
     expect(wiki.producers.wiki.state).toBe('sealed');
     const core = prepareCoreManifest(directory, sessionId, {})!;
-    expect(core.jobId).not.toBe(first.jobId);
-    expect(readSessionEndJob(directory, sessionId)?.jobId).toBe(core.jobId);
+    expect(core.jobId).toBe(first.jobId);
+    expect(readSessionEndJob(directory, sessionId)?.jobId).toBe(first.jobId);
     expect(core.producers).toMatchObject({ core: { state: 'prepared' }, wiki: { state: 'sealed' } });
     expect(core.actions['wiki-capture']).toMatchObject({ status: 'pending', payload: { captured: true } });
   });
 
-  it('a wiki capture the old worker still holds is not carried as claimed; the new job gets a pending one with the same payload', () => {
-    const directory = tmp('s5970-project-');
-    const sessionId = 'resumed-claimed-wiki-s5970';
+  it('a wiki capture the old worker still holds keeps its claim in the unfinished job after a resume', () => {
+    const directory = tmp('resume-refresh-');
+    const sessionId = 'resume-claimed-wiki-kept';
     const first = prepareCoreManifest(directory, sessionId, {})!;
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
     expect(sealWikiManifest(directory, sessionId, { captured: true })).not.toBeNull();
@@ -253,13 +253,10 @@ describe('session-end manifest: resumed session', () => {
     })).not.toBeNull();
 
     const core = prepareCoreManifest(directory, sessionId, {})!;
-    expect(core.jobId).not.toBe(first.jobId);
+    expect(core.jobId).toBe(first.jobId);
     expect(core.producers.wiki.state).toBe('sealed');
-    const capture = core.actions['wiki-capture'];
-    expect(capture).toMatchObject({ status: 'pending', attempts: 0, payload: { captured: true } });
-    expect(capture.claimantNonce).toBeUndefined();
-    expect(capture.runner).toBeUndefined();
-    expect(capture.idempotencyKey).toBe(digest(['wiki-capture', sessionId, capture.payload, core.jobId]));
+    expect(core.owner?.nonce).toBe('worker-old');
+    expect(core.actions['wiki-capture']).toMatchObject({ status: 'claimed', claimantNonce: 'worker-old', runner: { runnerNonce: 'runner-old' } });
   });
 
   it('a start written ahead of the clock does not make the job of the next end count as resumed again', () => {
@@ -283,33 +280,33 @@ describe('session-end manifest: resumed session', () => {
     expect(sealWikiManifest(directory, sessionId)).toMatchObject({ jobId: first.jobId });
   });
 
-  it('a pending chain of the unfinished job is in the spawn-next payload of the new job, under a key of that job', () => {
-    const directory = tmp('resume-project-');
-    const sessionId = 'resumed-chain';
+  it('a pending chain of the unfinished job stays in its spawn-next action, with its key, after a resume', () => {
+    const directory = tmp('resume-chain-');
+    const sessionId = 'resume-chain-kept';
     const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
     const second = prepareCoreManifest(directory, sessionId, {})!;
-    expect(second.jobId).not.toBe(first.jobId);
+    expect(second.jobId).toBe(first.jobId);
     const spawn = second.actions['spawn-next'];
-    expect(spawn.payload).toEqual({ chain: { intentId: 'i-old' } });
-    expect(spawn.idempotencyKey).toBe(digest(['spawn-next', sessionId, spawn.payload, second.jobId]));
+    expect(spawn).toMatchObject({ status: 'pending', payload: { chain: { intentId: 'i-old' } } });
+    expect(spawn.idempotencyKey).toBe(digest(['spawn-next', sessionId, spawn.payload, first.jobId]));
   });
 
-  it('still: a chain of the new end wins over the pending chain of the unfinished job', () => {
-    const directory = tmp('resume-project-');
-    const sessionId = 'resumed-chain-wins';
+  it('a chain of the new end does not replace the chain of the unfinished job, which runs once', () => {
+    const directory = tmp('resume-chain-');
+    const sessionId = 'resume-chain-not-replaced';
     const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
     const second = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-new' } })!;
-    expect(second.jobId).not.toBe(first.jobId);
-    expect(second.actions['spawn-next'].payload).toEqual({ chain: { intentId: 'i-new' } });
+    expect(second.jobId).toBe(first.jobId);
+    expect(second.actions['spawn-next'].payload).toEqual({ chain: { intentId: 'i-old' } });
   });
 
-  it('still: a chain whose action is completed is not carried into the new job', () => {
-    const directory = tmp('resume-project-');
-    const sessionId = 'resumed-chain-done';
+  it('a completed chain of the unfinished job stays completed after a resume, so the chain does not run again', () => {
+    const directory = tmp('resume-chain-');
+    const sessionId = 'resume-chain-completed';
     const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
     expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
       job.actions['spawn-next'].status = 'completed';
@@ -318,8 +315,66 @@ describe('session-end manifest: resumed session', () => {
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
     const second = prepareCoreManifest(directory, sessionId, {})!;
-    expect(second.jobId).not.toBe(first.jobId);
-    expect(second.actions['spawn-next'].payload).not.toHaveProperty('chain');
+    expect(second.jobId).toBe(first.jobId);
+    expect(second.actions['spawn-next']).toMatchObject({ status: 'completed', payload: { chain: { intentId: 'i-old' } } });
+  });
+
+  it('after a resume, cleanup actions are pending again with the payload of the new end, and a claimed one keeps its claim', () => {
+    const directory = tmp('resume-refresh-');
+    const sessionId = 'resume-cleanup-refresh';
+    const first = prepareCoreManifest(directory, sessionId, { initialTeamNames: ['old-team'] })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    const now = new Date().toISOString();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner = { nonce: 'worker-old', pid: 1, processStartIdentity: 'start-old', claimedAt: now, heartbeatAt: now, leaseExpiresAt: now, runDeadlineAt: now, leaseGeneration: 1, claimedFromRevision: job.revision };
+      for (const name of ['foreground-cleanup', 'python-cleanup', 'reply-cleanup'] as const) {
+        Object.assign(job.actions[name], { status: 'completed', attempts: 1, completedAt: now, lastOutcomeCode: 'completed' });
+      }
+      Object.assign(job.actions['team-cleanup'], { status: 'claimed', attempts: 1, claimantNonce: 'worker-old', claimedAt: now, runner: { attempt: 1, runnerNonce: 'runner-old', phase: 'started', deadlineAt: now } });
+    })).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+
+    const next = prepareCoreManifest(directory, sessionId, { initialTeamNames: ['new-team'] })!;
+    expect(next.jobId).toBe(first.jobId);
+    const newPayload = { initialTeamNames: ['new-team'] };
+    for (const name of ['foreground-cleanup', 'python-cleanup', 'reply-cleanup'] as const) {
+      expect(next.actions[name]).toMatchObject({ status: 'pending', attempts: 0 });
+      expect(next.actions[name].completedAt).toBeUndefined();
+      expect(next.actions[name].payload).toEqual(newPayload);
+      expect(next.actions[name].idempotencyKey).toBe(digest([name, sessionId, newPayload, first.jobId]));
+    }
+    expect(next.actions['team-cleanup']).toMatchObject({ status: 'claimed', attempts: 1, claimantNonce: 'worker-old', payload: newPayload });
+    expect(next.actions['team-cleanup'].runner).toMatchObject({ runnerNonce: 'runner-old' });
+    expect(next.owner?.nonce).toBe('worker-old');
+  });
+
+  it('after a resume, the unfinished job is no longer resumed, stores the start, and a second end without a start changes nothing', () => {
+    const directory = tmp('resume-refresh-');
+    const sessionId = 'resume-idempotent-refresh';
+    const first = prepareCoreManifest(directory, sessionId, {})!;
+    const start = new Date(Date.parse(first.createdAt) + 1_000);
+    markSessionStarted(directory, sessionId, start);
+
+    const next = prepareCoreManifest(directory, sessionId, {})!;
+    expect(next.sessionStartedAt).toBe(start.toISOString());
+    expect(sessionStartedAfterJob(directory, sessionId, next)).toBe(false);
+    expect(prepareCoreManifest(directory, sessionId, {})).toEqual(next);
+  });
+
+  it('a wiki-first unfinished job of a resumed session takes the core intent under the same id and stores the start', () => {
+    const directory = tmp('resume-refresh-');
+    const sessionId = 'resume-wiki-first-refresh';
+    const first = sealWikiManifest(directory, sessionId, { captured: true })!;
+    expect(first.producers.core.state).toBe('absent');
+    const start = new Date(Date.parse(first.createdAt) + 1_000);
+    markSessionStarted(directory, sessionId, start);
+
+    const core = prepareCoreManifest(directory, sessionId, {})!;
+    expect(core.jobId).toBe(first.jobId);
+    expect(core.producers).toMatchObject({ core: { state: 'prepared' }, wiki: { state: 'sealed' } });
+    expect(core.sessionStartedAt).toBe(start.toISOString());
+    expect(sessionStartedAfterJob(directory, sessionId, core)).toBe(false);
   });
 
   it('a session whose first start was written ahead of the clock counts as resumed by an earlier start with the correct time', () => {

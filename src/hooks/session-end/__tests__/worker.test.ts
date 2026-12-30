@@ -1013,6 +1013,67 @@ describe('SessionEnd durable worker', () => {
     expect(readSessionEndJob(directory, sessionId)).toMatchObject({ phase: 'complete', owner: null });
   });
 
+  it('a session resumed after its first end runs no cleanup in the first worker run, and each cleanup once in the worker of the second end', async () => {
+    const directory = project();
+    const sessionId = 'resumed-between-ends';
+    const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
+    const first = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [], chain: { intentId: 'i-first' } })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    // The session resumed a second after the first end: the first worker run leaves the cleanups to the new end.
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
+    expect(actions.runForegroundSessionEndCleanup).not.toHaveBeenCalled();
+    expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
+    expect(actions.cleanupSessionPython).not.toHaveBeenCalled();
+    expect(actions.cleanupSessionReplies).not.toHaveBeenCalled();
+    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
+
+    // The first job is complete, so the second end gets a new job that carries no chain.
+    const second = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [] })!;
+    expect(second.jobId).not.toBe(first.jobId);
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actions.runForegroundSessionEndCleanup).toHaveBeenCalledTimes(1);
+    expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledTimes(1);
+    expect(actions.cleanupSessionPython).toHaveBeenCalledTimes(1);
+    expect(actions.cleanupSessionReplies).toHaveBeenCalledTimes(1);
+    expect(actions.exportSessionSummary).toHaveBeenCalledTimes(1);
+    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: second.jobId, phase: 'complete', owner: null });
+  });
+
+  it('a second end that comes before the first worker run refreshes the same job, and its worker runs each cleanup once', async () => {
+    const directory = project();
+    const sessionId = 'resumed-before-run';
+    const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
+    const first = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [], chain: { intentId: 'i-first' } })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+
+    const second = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [] })!;
+    expect(second.jobId).toBe(first.jobId);
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actions.runForegroundSessionEndCleanup).toHaveBeenCalledTimes(1);
+    expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledTimes(1);
+    expect(actions.cleanupSessionPython).toHaveBeenCalledTimes(1);
+    expect(actions.cleanupSessionReplies).toHaveBeenCalledTimes(1);
+    expect(actions.exportSessionSummary).toHaveBeenCalledTimes(1);
+    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
+  });
+
   describe('workerEnvironment()', () => {
     it('forwards the presence inputs to the worker and on to the notification runner', () => {
       const saved = process.env;

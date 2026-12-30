@@ -25,7 +25,7 @@ export interface SessionEndJobV1 {
   actions: Record<SessionEndActionName, SessionEndActionState>; owner: WorkerOwner | null;
   phase: 'collecting' | 'ready' | 'processing' | 'recoverable-failure' | 'complete';
   completion?: { completedAt: string; terminalDigest: string; terminalRevision: number };
-  /** The started_at of last-start.json the job was created after, normalized to ISO. Absent when no valid record existed then, and in jobs of older builds. */
+  /** The started_at of last-start.json that the job was created or last refreshed after, normalized to ISO. Absent when no valid record existed then, and in jobs of older builds. */
   sessionStartedAt?: string;
   /** The job's one presence reading, recorded by its owner before the callback or notification action; absent when no switch needed it. */
   presence?: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string };
@@ -266,7 +266,7 @@ export function setSessionEndOffRecord(directory: string, sessionId: string, off
 // resume stays visible after the marker of the session-end path is gone.
 const LAST_START_FILE = 'last-start.json';
 /**
- * True when SessionStart ran after the job was created, i.e. the session was resumed and this end is a new end.
+ * True when SessionStart ran after the job was created or last refreshed, i.e. the session was resumed since the job's end.
  * A job that stores the start it was created after is resumed by a valid start that differs from it, so a start written ahead of the
  * clock stays comparable. A job without a stored start (an older build, or no record then) is resumed by a start later than its createdAt.
  * A missing record means no start after the job: a repeated end reuses the job, completed or not.
@@ -295,27 +295,29 @@ function startedAtField(directory: string, sessionId: string): { sessionStartedA
   return started === undefined ? {} : { sessionStartedAt: new Date(started).toISOString() };
 }
 
+/** The cleanup actions a resumed session's worker runs again, with the payload of the new end. */
+const RESUME_CLEANUP_ACTIONS: readonly SessionEndActionName[] = ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'reply-cleanup'];
+
 /**
- * Carries an unfinished job of a resumed session into the job that replaces it, so the new job does not wait for work the old end already
- * did: a wiki producer that is sealed or no-op, with its capture action, and a pending or retryable chain that the new end does not set.
- * A chain of the new end wins. A wiki capture still claimed by the worker of the old job is not copied: its claimant and runner belong to a job
- * that is replaced, so the new job takes a fresh action with the old payload. The key of a carried or fresh action is computed over its final payload, as newAction does.
+ * Refreshes an unfinished job in place when its session was resumed. The job keeps its id, owner, producers and every action that is not a cleanup
+ * (wiki capture, chain, callback, notification, openclaw), so the chain and the wiki intent still run once. Its start is the start recorded now, so it
+ * no longer counts as resumed, and its deadlines are set anew, so its pending actions can run. Each cleanup action takes the payload of the new end.
+ * A cleanup action that is not claimed goes back to a fresh pending state; a claimed one keeps its claim, and its worker reads the resume check again.
  */
-function carryUnfinishedJob(previous: SessionEndJobV1, next: SessionEndJobV1, sessionId: string): void {
-  const rekey = (name: SessionEndActionName, action: SessionEndActionState): void => { action.idempotencyKey = digest([name, sessionId, action.payload, next.jobId]); };
-  if (['sealed', 'no-op'].includes(previous.producers.wiki.state)) {
-    next.producers.wiki = previous.producers.wiki;
-    const oldCapture = previous.actions['wiki-capture'];
-    if (oldCapture.status === 'claimed') {
-      next.actions['wiki-capture'].payload = oldCapture.payload;
-      rekey('wiki-capture', next.actions['wiki-capture']);
-    } else next.actions['wiki-capture'] = oldCapture;
-  }
-  const oldChain = previous.actions['spawn-next'];
-  const spawn = next.actions['spawn-next'];
-  if (['pending', 'retryable'].includes(oldChain.status) && oldChain.payload.chain !== undefined && spawn.payload.chain === undefined) {
-    spawn.payload = { ...spawn.payload, chain: oldChain.payload.chain };
-    rekey('spawn-next', spawn);
+function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Record<string, unknown>): void {
+  Object.assign(job, { ...initialDeadlines(), ...startedAtField(directory, job.sessionId) });
+  for (const name of RESUME_CLEANUP_ACTIONS) {
+    const action = job.actions[name];
+    action.payload = payload;
+    if (action.status === 'claimed') continue;
+    action.status = 'pending';
+    action.attempts = 0;
+    action.lastOutcomeCode = undefined;
+    action.claimantNonce = undefined;
+    action.claimedAt = undefined;
+    action.runner = undefined;
+    action.completedAt = undefined;
+    action.idempotencyKey = digest([name, job.sessionId, payload, job.jobId]);
   }
 }
 
@@ -325,8 +327,8 @@ function mutateLatest(directory: string, sessionId: string, mutate: (job: Sessio
 /**
  * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
  * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of the same round gets that round's job
- * back, completed or not. A session that started again after the job was created (a resume) gets a new job instead, so the flag of
- * this end is written to the egress actions when it differs.
+ * back, completed or not. A resumed session gets a new job when its job completed, and otherwise its unfinished job is refreshed; either way
+ * the flag of this end is written to the egress actions when it differs.
  */
 export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
   const offRecord = isOffRecordEgress({ sessionId });
@@ -345,33 +347,30 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
       // A repeated end of the same round reuses its job, completed or not: a completed one sends nothing twice, an unfinished one keeps its actions.
-      // A session that started again after the job was created (a resume) is a new end, so it gets a new job, completed or not;
-      // an unfinished job of a resumed session hands its wiki intent and pending chain to that new job.
+      // A session that started again after the job was created or last refreshed (a resume) is a new end. A completed job then gets a new job;
+      // an unfinished one is refreshed in place, so its id, owner, producers, chain and wiki intent stay with it.
       const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
       if (existing?.phase === 'complete' && !resumed) return existing;
-      if (existing && existing.phase !== 'complete' && !resumed) {
+      if (existing && existing.phase !== 'complete') {
         // Coexistence: a manifest created by an older OMC build (e.g. a plugin
         // install predating this version) carries a stale action list. Seed any
         // actions this build knows that the manifest lacks — otherwise new
         // deferred actions (spawn-next chain enqueue) are silently dropped and
         // the chain halts despite a recorded 'enqueued' decision.
         const missing = ACTIONS.filter(([name]) => !(name in existing.actions));
-        if (existing.producers.core.state !== 'absent') {
-          if (missing.length === 0) return existing;
-          const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
-          for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
-          writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
-        }
-        const next = { ...existing, producers: { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } }, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
+        if (existing.producers.core.state !== 'absent' && missing.length === 0 && !resumed) return existing;
+        const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
         for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
-        // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
-        for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = payloadFor(name); action.idempotencyKey = digest([name, sessionId, action.payload, existing.jobId]); }
+        if (existing.producers.core.state === 'absent') {
+          next.producers = { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } };
+          // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
+          for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = payloadFor(name); action.idempotencyKey = digest([name, sessionId, action.payload, existing.jobId]); }
+        }
+        if (resumed) refreshResumedJob(next, directory, durablePayload);
         writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];
       const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
-      // Only an unfinished job of a resumed session reaches this point with an existing job; a completed one is replaced without carry-over.
-      if (existing && existing.phase !== 'complete') carryUnfinishedJob(existing, job, sessionId);
       writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
@@ -414,8 +413,8 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
     let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // Same rule as prepareCoreManifest: a repeated end reuses its job, completed or not. A session that started again after a completed
-      // job (a resume) seals its wiki intent into a new job; an unfinished job is sealed into, and prepareCoreManifest replaces it when resumed.
+      // Same rule as prepareCoreManifest: a completed job is final unless its session started again (a resume), which seals the wiki intent
+      // into a new job. An unfinished job is sealed into, resumed or not; prepareCoreManifest then refreshes it.
       const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
       if (existing?.phase === 'complete' && !resumed) return existing;
       if (!existing || existing.phase === 'complete') {
