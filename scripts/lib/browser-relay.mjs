@@ -233,7 +233,8 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
   // The new_page goes to the server unchanged, and the queue waits for its answer (finishFallback settles it) or for its cancel.
   const passOn = async (line, message, signal) => {
     const before = await pagesByUrl();
-    if (signal.aborted) return;
+    // The server can exit during the wait. Its close handler has settled the pending requests, and nothing would settle a new one.
+    if (signal.aborted || serverClosed) return;
     const key = keyOf(message.id);
     const answered = new Promise((resolveAnswer) => {
       clientPending.set(key, { fallback: before, settle: resolveAnswer });
