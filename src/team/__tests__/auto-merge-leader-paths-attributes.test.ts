@@ -618,6 +618,34 @@ describe('auto-merge leader path settings', () => {
     expect(ancestryStatus(second)).toBe(0);
   });
 
+  it.skipIf(process.platform === 'win32')('applies the rules a self-filtering attributes file has through link/.. after its own filter ran', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    mkdirSync(join(repoRoot, 'real', 'deep'), { recursive: true });
+    writeFileSync(join(repoRoot, 'real', 'zzz-attrs'), 'zzz-attrs filter=attrs\nTOKEN\n');
+    writeFileSync(join(repoRoot, 'real', 'deep', 'keep.txt'), 'keep\n');
+    symlinkSync('real/deep', join(repoRoot, 'link'));
+    git(repoRoot, 'add', '--', '0-data.txt', 'real/zzz-attrs', 'real/deep/keep.txt', 'link');
+    git(repoRoot, 'commit', '-m', 'attributes source behind link parent that filters itself');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.attrs.smudge', "sed 's|TOKEN|0-data.txt filter=content|'");
+    git(repoRoot, 'config', 'filter.attrs.clean', "sed 's|0-data.txt filter=content|TOKEN|'");
+    git(repoRoot, 'config', 'filter.content.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.content.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', `${repoRoot}/link/../zzz-attrs`);
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:$(git show HEAD:0-data.txt)" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it.skipIf(process.platform === 'win32')('applies the rules an attributes file has after its own filter ran', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];

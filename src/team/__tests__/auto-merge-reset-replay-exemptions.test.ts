@@ -377,6 +377,33 @@ describe('auto-merge reset after a receiver publication', () => {
     rmSync(lock, { force: true });
     expect(savedOwner()).toBeUndefined();
   }, 30_000);
+  it('keeps the exemption when the leader reverted a copied restoration', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, undone } = await undoAndRewriteOwnPublication();
+    advanceLeader('leader-copy.txt', 'leader before copy\n');
+    git(repoRoot, 'cherry-pick', undone);
+    git(repoRoot, 'revert', '--no-edit', 'HEAD');
+    const reverted = fixture.getBranchSha(leaderBranch);
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const savedOwner = (): string | undefined => {
+      const saved = JSON.parse(readFileSync(statePath, 'utf-8')) as {
+        withdrawnTipOwners?: { tips?: Record<string, string> };
+      };
+      return saved.withdrawnTipOwners?.tips?.[undone];
+    };
+    expect(savedOwner()).toBe(worker.name);
+
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    writeFileSync(lock, '');
+    await handle.pollOnce();
+    await drain(handle);
+    rmSync(lock, { force: true });
+
+    expect(savedOwner()).toBe(worker.name);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(reverted);
+    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
+  }, 30_000);
+
   it('republishes an exempt owner\'s work that resembles its own undone commit', async () => {
     const { repoRoot, leaderBranch } = config;
     const [worker] = fixture.workers;

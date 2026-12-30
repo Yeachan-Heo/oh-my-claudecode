@@ -23,6 +23,7 @@ describe('auto-merge reset after a receiver publication', () => {
     acceptWithdrawnTip,
     advanceLeader,
     assertReplacementPublished,
+    undoAndRewriteOwnPublication,
   } = createResetReplayHelpers({
     get fixture() { return fixture; },
     get config() { return config; },
@@ -577,5 +578,24 @@ describe('auto-merge reset after a receiver publication', () => {
       unmerged: [{ workerName: receiver.name, reason: 'worker-base-unknown' }],
     });
   });
+
+  it('keeps the fence when the leader reverted a copied restoration', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, undone } = await undoAndRewriteOwnPublication();
+    advanceLeader('leader-copy.txt', 'leader before copy\n');
+    git(repoRoot, 'cherry-pick', undone);
+    git(repoRoot, 'revert', '--no-edit', 'HEAD');
+    const held = fixture.getBranchSha(leaderBranch);
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next work\n');
+
+    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(held);
+    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
+    expect(ancestryStatus(next)).toBe(1);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  }, 30_000);
 
 });

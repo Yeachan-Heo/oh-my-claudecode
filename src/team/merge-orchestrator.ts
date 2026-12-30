@@ -84,7 +84,7 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
-import { leaderHasChangesOf } from './restored-changes.js';
+import { leaderHasChangesOf, leaderHasCommitChanges } from './restored-changes.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -1536,7 +1536,7 @@ const MAX_ATTRIBUTES_PASSES = 5;
  * No pass runs checkout hooks; the caller's checkout follows.
  */
 function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
-  let attributesFile: string | undefined;
+  let attributesPath: string | undefined;
   for (const setting of settings) {
     const separator = setting.indexOf('=');
     if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'core.attributesfile') continue;
@@ -1544,10 +1544,12 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
     const path = value.startsWith(OPTIONAL_PATH_PREFIX) ? value.slice(OPTIONAL_PATH_PREFIX.length) : value;
     const own = Boolean(path) && !isAbsolute(path) && !gitExpandsConfigPath(path)
       && unresolvedCheckoutPath(worktreePath, path) !== undefined;
-    attributesFile = own ? join(worktreePath, path) : undefined;
+    attributesPath = own ? path : undefined;
   }
-  if (attributesFile === undefined) return;
-  const source = attributesFile;
+  if (attributesPath === undefined) return;
+  // Git opens the config path relative to the checkout and follows symlinks before `..`. Keep the traversal as written:
+  // join() would collapse `link/..` before the filesystem can follow the link.
+  const source = `${worktreePath}${sep}${attributesPath}`;
   const rules = (): string | undefined => {
     try {
       return readFileSync(source, 'latin1');
@@ -3049,7 +3051,8 @@ export async function startMergeOrchestrator(
     for (const [patchId, count] of recorded.counts) {
       if ((leader.counts.get(patchId) ?? 0) < count) return false;
     }
-    return true;
+    // A copied patch only in the leader's history may have been reverted or overwritten since.
+    return leaderHasChangesOf(config.repoRoot, tip, mergeBases(tip, leaderSha), leaderSha);
   }
 
   function clearRestoredTipOwners(leaderSha: string): void {
@@ -3183,6 +3186,19 @@ export async function startMergeOrchestrator(
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
   const patchSets = new Map<string, PatchSet>();
+  const restoredCommitChecks = new Map<string, boolean>();
+  function leaderHasCommitChange(commit: string, leaderSha: string): boolean {
+    const key = `${commit}:${leaderSha}`;
+    const cached = restoredCommitChecks.get(key);
+    if (cached !== undefined) return cached;
+    const restored = leaderHasCommitChanges(config.repoRoot, commit, leaderSha);
+    if (restoredCommitChecks.size >= 256) {
+      const oldest = restoredCommitChecks.keys().next().value;
+      if (oldest !== undefined) restoredCommitChecks.delete(oldest);
+    }
+    restoredCommitChecks.set(key, restored);
+    return restored;
+  }
   function patchSetNotIn(include: string, exclude: string, contextLines: 0 | 3 = 3): PatchSet {
     const key = `${include}:${exclude}:${contextLines}`;
     const cached = patchSets.get(key);
@@ -3213,10 +3229,12 @@ export async function startMergeOrchestrator(
       if (recordedPatches.ids.size > 0) {
         workerPatches ??= patchSetNotIn(workerSha, leaderSha);
         let leaderPatches: PatchSet | undefined;
-        for (const patchId of recordedPatches.ids) {
+        for (const [commit, patchId] of recordedPatches.byCommit) {
           if (!workerPatches.ids.has(patchId)) continue;
           leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
           if (!leaderPatches.ids.has(patchId)) return true;
+          // A copy patch id in the leader's history is not restoration if a later revert removed its change.
+          if (!leaderHasCommitChange(commit, leaderSha)) return true;
         }
       }
       // Merge and empty commits have no patch id; keep the id-based hold for them.
@@ -3304,7 +3322,12 @@ export async function startMergeOrchestrator(
         const workerCommit = workerCommits.get(patchId);
         if (!workerCommit) continue;
         const exactId = patchSetNotIn(undoneTip, leaderSha).byCommit.get(undoneCommit);
-        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId)) continue;
+        if (exactId) {
+          const leaderPatches = patchSetNotIn(leaderSha, undoneTip);
+          const restored = Array.from(leaderPatches.byCommit)
+            .some(([leaderCommit, patchId]) => patchId === exactId && leaderHasCommitChange(leaderCommit, leaderSha));
+          if (restored) continue;
+        }
         return { workerCommit, undoneCommit };
       }
     }

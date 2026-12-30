@@ -578,4 +578,51 @@ describe('auto-merge of a receiver with an older delivery still pending', () => 
     expect(ancestryStatus(own)).toBe(0);
     expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
   }, 30_000);
+
+  it('keeps a receiver out when the leader reverted a copy of a removed leader-side commit', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+
+    const first = await fixture.commitFile(sender.name, 'first.txt', 'first\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader work\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-m', 'leader work');
+    const removedLeader = fixture.getBranchSha(leaderBranch);
+
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const second = await fixture.commitFile(sender.name, 'second.txt', 'second\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+    rmSync(hook, { force: true });
+    const crashed = readFileSync(statePath, 'utf-8');
+    await drain(handle);
+    writeFileSync(statePath, crashed);
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', base);
+    writeFileSync(join(repoRoot, 'leader-copy.txt'), 'leader before copy\n');
+    git(repoRoot, 'add', 'leader-copy.txt');
+    git(repoRoot, 'commit', '-m', 'leader before copy');
+    git(repoRoot, 'cherry-pick', removedLeader);
+    git(repoRoot, 'revert', '--no-edit', 'HEAD');
+    const revertedLeader = fixture.getBranchSha(leaderBranch);
+
+    git(receiver.worktreePath, 'reset', '--hard', base);
+    git(receiver.worktreePath, 'cherry-pick', removedLeader);
+    const copied = fixture.getBranchSha(receiver.branch);
+
+    handle = await start();
+    await handle.unregisterWorker(sender.name);
+    await handle.registerWorker(receiver.name, base);
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(revertedLeader);
+    expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
+  }, 30_000);
 });
