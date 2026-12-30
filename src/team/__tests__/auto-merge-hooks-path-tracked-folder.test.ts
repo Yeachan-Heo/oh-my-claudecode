@@ -1,0 +1,253 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { commitTrackedHooks, withFailingWorktreeList, writeUntrackedHook } from './helpers/hooks-path-fixture.js';
+
+describe('auto-merge leader hooksPath', () => {
+  const context = useMergeFixture();
+  const { start, events, ancestryStatus, leaderPolicy } = context;
+  let fixture: typeof context.fixture;
+  let config: typeof context.config;
+
+  beforeEach(() => {
+    ({ fixture, config } = context);
+  });
+
+    it('blocks publication when an untracked pre-merge-commit rejects in a tracked hooks folder', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = commitTrackedHooks(repoRoot, { '.githooks/README.md': { content: 'hooks\n' } });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const log = join(repoRoot, '..', 'tracked-folder-untracked-pre-merge.log');
+    writeUntrackedHook(repoRoot, 'pre-merge-commit', [
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+    ]);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('blocks publication when the worker deletes the tracked hooks folder and an untracked leader hook rejects', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = commitTrackedHooks(repoRoot, { '.githooks/README.md': { content: 'hooks\n' } });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const log = join(repoRoot, '..', 'removed-folder-untracked-pre-merge.log');
+    writeUntrackedHook(repoRoot, 'pre-merge-commit', [
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+    ]);
+    git(worker.worktreePath, 'rm', '-q', '--', '.githooks/README.md');
+    git(worker.worktreePath, 'commit', '-m', 'delete tracked hooks folder');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('does not run a tracked hook the worker deleted with its hooks folder', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'removed-folder-tracked-hook.log');
+    const base = commitTrackedHooks(repoRoot, {
+      '.githooks/README.md': { content: 'hooks\n' },
+      '.githooks/pre-merge-commit': {
+        content: ['#!/bin/sh', `echo ran >> ${JSON.stringify(log)}`, 'exit 1', ''].join('\n'),
+        mode: 0o755,
+      },
+    });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    git(worker.worktreePath, 'rm', '-q', '--', '.githooks/README.md', '.githooks/pre-merge-commit');
+    git(worker.worktreePath, 'commit', '-m', 'delete tracked hooks folder');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(existsSync(log)).toBe(false);
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('blocks publication when checkout discovery fails while locating the hook source', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = commitTrackedHooks(repoRoot, { '.hooks/.gitkeep': { content: '' } });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const log = join(repoRoot, '..', 'source-discovery-pre-merge.log');
+    writeFileSync(join(repoRoot, '.hooks', 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', `${repoRoot.replace(/\\/g, '/')}/.hooks`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await withFailingWorktreeList(repoRoot, 6, async () => {
+      await handle.pollOnce();
+    });
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(log)).toBe(false);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+
+    // Discovery is readable again; the untracked validator still rejects the publication.
+    await handle.pollOnce();
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs an accepting untracked pre-merge-commit in a tracked hooks folder exactly once', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = commitTrackedHooks(repoRoot, { '.githooks/README.md': { content: 'hooks\n' } });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const log = join(repoRoot, '..', 'tracked-folder-accepting-pre-merge.log');
+    writeUntrackedHook(repoRoot, 'pre-merge-commit', [`echo call >> ${JSON.stringify(log)}`]);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs an ignored untracked hook in a tracked hooks folder', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = commitTrackedHooks(repoRoot, {
+      '.githooks/README.md': { content: 'hooks\n' },
+      '.gitignore': { content: '.githooks/pre-merge-commit\n' },
+    });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const log = join(repoRoot, '..', 'tracked-folder-ignored-pre-merge.log');
+    writeUntrackedHook(repoRoot, 'pre-merge-commit', [
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+    ]);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs a tracked hook and an untracked hook in the same folder once each', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'tracked-and-untracked-hooks.log');
+    const base = commitTrackedHooks(repoRoot, {
+      '.githooks/pre-merge-commit': {
+        content: ['#!/bin/sh', `echo tracked >> ${JSON.stringify(log)}`, 'exit 0', ''].join('\n'),
+        mode: 0o755,
+      },
+    });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    writeUntrackedHook(repoRoot, 'commit-msg', [`echo untracked >> ${JSON.stringify(log)}`]);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(log, 'utf8').trim().split('\n').sort()).toEqual(['tracked', 'untracked']);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs an untracked post-checkout in a tracked hooks folder when creating the merger', async () => {
+    const { repoRoot } = config;
+    commitTrackedHooks(repoRoot, { '.githooks/README.md': { content: 'hooks\n' } });
+    const log = join(repoRoot, '..', 'tracked-folder-post-checkout.log');
+    writeUntrackedHook(repoRoot, 'post-checkout', [`echo call >> ${JSON.stringify(log)}`]);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+
+    await start();
+
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+  });
+
+  it('does not run a tracked hook the worker deleted from the leader checkout', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'deleted-tracked-hook.log');
+    const base = commitTrackedHooks(repoRoot, {
+      '.githooks/README.md': { content: 'hooks\n' },
+      '.githooks/pre-merge-commit': {
+        content: ['#!/bin/sh', `echo ran >> ${JSON.stringify(log)}`, 'exit 1', ''].join('\n'),
+        mode: 0o755,
+      },
+    });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    git(worker.worktreePath, 'rm', '-q', '--', '.githooks/pre-merge-commit');
+    git(worker.worktreePath, 'commit', '-m', 'delete tracked hook');
+    const sha = fixture.getBranchSha(worker.branch);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(existsSync(log)).toBe(false);
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it.skipIf(process.platform === 'win32')('skips a non-executable untracked hook in a tracked hooks folder', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = commitTrackedHooks(repoRoot, { '.githooks/README.md': { content: 'hooks\n' } });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const log = join(repoRoot, '..', 'tracked-folder-non-executable-pre-merge.log');
+    writeUntrackedHook(repoRoot, 'pre-merge-commit', [
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+    ], 0o644);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.githooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(existsSync(log)).toBe(false);
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+});

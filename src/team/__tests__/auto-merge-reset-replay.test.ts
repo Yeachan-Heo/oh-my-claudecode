@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { git, removeKeptCommitRefs, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
+import { createResetReplayHelpers } from './helpers/reset-replay-fixture.js';
 
 describe('auto-merge reset after a receiver publication', () => {
   const context = useMergeFixture();
@@ -14,29 +15,19 @@ describe('auto-merge reset after a receiver publication', () => {
     ({ fixture, config } = context);
   });
 
-  async function publishBothAfterBlockedFanOut() {
-    const { repoRoot, leaderBranch } = config;
-    const [sender, receiver] = fixture.workers;
-    const handle = await start();
-    await handle.registerWorker(sender.name);
-    await handle.registerWorker(receiver.name);
-    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
-    const hook = installGitHook('pre-rebase', [
-      `[ "$(git rev-parse --show-toplevel)" = ${JSON.stringify(realpathSync(receiver.worktreePath))} ] && exit 1`,
-    ].join('\n'));
-    await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
-    await handle.pollOnce();
-    expect(ancestryStatus(receiverSha)).toBe(0);
-    const persisted = JSON.parse(readFileSync(
-      join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json'), 'utf-8',
-    )) as { pendingFanOut: { workers: Record<string, { candidate: string }> } };
-    const original = persisted.pendingFanOut.workers[sender.name].candidate;
-    expect(fixture.getBranchSha(leaderBranch)).not.toBe(original);
-    git(repoRoot, 'reset', '--hard', original);
-    expect(ancestryStatus(receiverSha)).toBe(1);
-    rmSync(hook, { force: true });
-    return { handle, receiverSha, original };
-  }
+  const {
+    publishBothAfterBlockedFanOut,
+    withdrawReceiverPublication,
+    removeDeliveryAfterCrash,
+    pruneCommit,
+    acceptWithdrawnTip,
+    advanceLeader,
+    assertReplacementPublished,
+  } = createResetReplayHelpers({
+    get fixture() { return fixture; },
+    get config() { return config; },
+    start, drain, ancestryStatus, installGitHook, events,
+  });
 
   it('does not replay work removed by a leader reset after a newer publication', async () => {
     const { leaderBranch } = config;
@@ -115,33 +106,6 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(ancestryStatus(receiverSha)).toBe(0);
   });
 
-  async function withdrawReceiverPublication() {
-    const { leaderBranch } = config;
-    const [sender, receiver] = fixture.workers;
-    const handle = await start();
-    await handle.registerWorker(sender.name);
-    await handle.registerWorker(receiver.name);
-    // The dirty receiver misses the sender's fan-out, so the pending publication keeps the older base.
-    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
-    await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
-    const base = fixture.getBranchSha(leaderBranch);
-    await handle.pollOnce();
-    const leader = fixture.getBranchSha(leaderBranch);
-    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
-    expect(ancestryStatus(receiverSha)).toBe(1);
-
-    // The receiver publishes, and the leader hook withdraws that publication.
-    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${leader}`);
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
-    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
-    expect(ancestryStatus(receiverSha)).toBe(1);
-    rmSync(hook, { force: true });
-    git(receiver.worktreePath, 'checkout', '--', 'README.md');
-    expect(git(receiver.worktreePath, 'status', '--porcelain')).toBe('');
-    return { handle, sender, receiver, receiverSha, leader, base };
-  }
-
   it('does not revive a withdrawn receiver publication from an older pending fan-out', async () => {
     const { repoRoot, leaderBranch } = config;
     const { handle, receiver, receiverSha, leader } = await withdrawReceiverPublication();
@@ -158,36 +122,6 @@ describe('auto-merge reset after a receiver publication', () => {
     const leaderInbox = readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
     expect(leaderInbox).toContain(receiver.name);
   });
-
-  /** A service crashes with a delivered but unconfirmed publication, and the user then removes it from the leader. */
-  async function removeDeliveryAfterCrash(keepsPart = false) {
-    const { repoRoot, leaderBranch } = config;
-    const [sender, receiver] = fixture.workers;
-    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
-    const base = fixture.getBranchSha(leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(sender.name, base);
-    await handle.registerWorker(receiver.name, base);
-    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
-    const firstSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
-    const senderSha = keepsPart ? await fixture.commitFile(sender.name, 'sender-2.txt', 'more\n') : firstSha;
-    await handle.pollOnce();
-    expect(ancestryStatus(senderSha)).toBe(0);
-    rmSync(hook, { force: true });
-    // A crashed service leaves the publication unconfirmed, without a final drain.
-    const crashed = readFileSync(statePath, 'utf-8');
-    await drain(handle);
-    writeFileSync(statePath, crashed);
-    expect(Object.keys(JSON.parse(crashed).pendingFanOut.workers[sender.name].receiverBases)).toEqual([receiver.name]);
-
-    git(receiver.worktreePath, 'rebase', leaderBranch);
-    if (keepsPart) git(receiver.worktreePath, 'reset', '--hard', firstSha);
-    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
-    git(repoRoot, 'checkout', leaderBranch);
-    git(repoRoot, 'reset', '--hard', base);
-    const pendingSenders = () => Object.keys(JSON.parse(readFileSync(statePath, 'utf-8')).pendingFanOut?.workers ?? {});
-    return { sender, receiver, base, pendingSenders, restarted: await start() };
-  }
 
   it.each([
     ['sender', false, false], ['receiver', false, false], ['sender', true, false], ['receiver', true, false],
@@ -243,17 +177,6 @@ describe('auto-merge reset after a receiver publication', () => {
     await restarted.registerWorker(sender.name, base);
     expect(pendingSenders()).toEqual([]);
   });
-
-  /** Deletes a removed commit for good, as Git does once nothing refers to it any more. */
-  function pruneCommit(sha: string, base: string): void {
-    const { repoRoot } = config;
-    git(repoRoot, 'branch', '-D', 'parked');
-    git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
-    removeKeptCommitRefs(repoRoot);
-    git(repoRoot, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all');
-    git(repoRoot, 'prune', '--expire=now');
-    expect(() => git(repoRoot, 'cat-file', '-e', sha)).toThrow();
-  }
 
   it('publishes new work after a restart when the commits of a removed delivery were pruned', async () => {
     const { sender, receiver, base, pendingSenders, restarted } = await removeDeliveryAfterCrash();
@@ -413,11 +336,6 @@ describe('auto-merge reset after a receiver publication', () => {
     await drain(restarted);
   });
 
-  function acceptWithdrawnTip(receiverBranch: string): string {
-    git(config.repoRoot, 'merge', '--no-ff', '--no-edit', receiverBranch);
-    return fixture.getBranchSha(config.leaderBranch);
-  }
-
   it('publishes a new worker commit after the leader accepts the withdrawn tip', async () => {
     const { repoRoot } = config;
     const { handle, receiver, receiverSha } = await withdrawReceiverPublication();
@@ -481,24 +399,6 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
     expect(existsSync(join(repoRoot, 'after-removed.txt'))).toBe(false);
   });
-
-  function advanceLeader(file: string, content: string): string {
-    const { repoRoot, leaderBranch } = config;
-    writeFileSync(join(repoRoot, file), content);
-    git(repoRoot, 'add', '--', file);
-    git(repoRoot, 'commit', '-m', `leader ${file}`);
-    return fixture.getBranchSha(leaderBranch);
-  }
-
-  function assertReplacementPublished(after: string, leader2: string, withdrawn: string): void {
-    const { repoRoot, leaderBranch } = config;
-    expect(fixture.getBranchSha(leaderBranch)).not.toBe(leader2);
-    expect(ancestryStatus(leader2)).toBe(0);
-    expect(ancestryStatus(after)).toBe(0);
-    expect(ancestryStatus(withdrawn)).toBe(1);
-    expect(existsSync(join(repoRoot, 'after-replacement.txt'))).toBe(true);
-    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
-  }
 
   it('publishes replacement work after a withdrawn worker resets onto the leader and the leader advances', async () => {
     const { leaderBranch } = config;
@@ -678,432 +578,4 @@ describe('auto-merge reset after a receiver publication', () => {
     });
   });
 
-  async function leaveUnconfirmedReceiverPublication() {
-    const { repoRoot, leaderBranch } = config;
-    const [sender, receiver] = fixture.workers;
-    const handle = await start();
-    await handle.registerWorker(sender.name);
-    await handle.registerWorker(receiver.name);
-    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
-    await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
-    await handle.pollOnce();
-    const before = fixture.getBranchSha(leaderBranch);
-    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
-    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(leaderBranch)).not.toBe(before);
-    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
-    rmSync(hook, { force: true });
-    git(repoRoot, 'checkout', leaderBranch);
-    git(repoRoot, 'reset', '--hard', before);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(before);
-    return { handle, receiver, receiverSha, before };
-  }
-
-  it('publishes new work when the commits of an unconfirmed publication were pruned', async () => {
-    const { handle, receiver, receiverSha, before } = await leaveUnconfirmedReceiverPublication();
-    git(receiver.worktreePath, 'reset', '--hard', before);
-    pruneCommit(receiverSha, before);
-    const replacement = await fixture.commitFile(receiver.name, 'replacement.txt', 'new work\n');
-    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
-
-    expect(ancestryStatus(replacement)).toBe(0);
-    expect(existsSync(join(config.repoRoot, 'receiver.txt'))).toBe(false);
-  });
-
-  it('does not revive an unconfirmed receiver publication from an older pending fan-out', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, receiver, receiverSha, before } = await leaveUnconfirmedReceiverPublication();
-    git(receiver.worktreePath, 'checkout', '--', 'README.md');
-
-    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
-
-    expect(fixture.getBranchSha(leaderBranch)).toBe(before);
-    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
-    expect(ancestryStatus(receiverSha)).toBe(1);
-    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
-    expect(events().filter((event) => event.type === 'merge_succeeded' && event.worker === receiver.name)).toHaveLength(0);
-  });
-
-  it('does not revive an unconfirmed receiver publication from an older pending fan-out after a restart', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, receiver, receiverSha, before } = await leaveUnconfirmedReceiverPublication();
-    await drain(handle);
-    git(receiver.worktreePath, 'checkout', '--', 'README.md');
-
-    const restarted = await start();
-    await restarted.registerWorker(fixture.workers[0].name);
-    await restarted.registerWorker(receiver.name);
-    for (let poll = 0; poll < 6; poll += 1) await restarted.pollOnce();
-
-    expect(fixture.getBranchSha(leaderBranch)).toBe(before);
-    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
-    expect(ancestryStatus(receiverSha)).toBe(1);
-    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
-    expect(events().filter((event) => event.type === 'merge_succeeded' && event.worker === receiver.name)).toHaveLength(0);
-  });
-
-  it('records a publication confirmed on a later poll so copied withdrawn work is not republished', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const [worker] = fixture.workers;
-    const base = fixture.getBranchSha(leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
-    const workerSha = await fixture.commitFile(worker.name, 'old.txt', 'old worker\n');
-    await handle.pollOnce();
-    expect(ancestryStatus(workerSha)).toBe(0);
-    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
-    rmSync(hook, { force: true });
-    git(repoRoot, 'checkout', leaderBranch);
-    await handle.pollOnce();
-    expect(events().filter((event) => event.type === 'merge_succeeded' && event.worker === worker.name)).toHaveLength(1);
-
-    git(repoRoot, 'reset', '--hard', base);
-    git(worker.worktreePath, 'reset', '--hard', base);
-    await handle.pollOnce();
-    writeFileSync(join(worker.worktreePath, 'old.txt'), 'old worker\n');
-    git(worker.worktreePath, 'add', '--', 'old.txt');
-    git(worker.worktreePath, 'commit', '-m', 'copy the old worker change');
-    const copied = fixture.getBranchSha(worker.branch);
-    expect(copied).not.toBe(workerSha);
-    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
-
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    expect(ancestryStatus(copied)).toBe(1);
-    expect(existsSync(join(repoRoot, 'old.txt'))).toBe(false);
-  });
-
-  async function leaveLeaderResetByHook() {
-    const { repoRoot, leaderBranch } = config;
-    const [first, second] = fixture.workers;
-    const base = fixture.getBranchSha(leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(first.name, base);
-    await handle.registerWorker(second.name, base);
-    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${base}`);
-    const firstSha = await fixture.commitFile(first.name, 'withdrawn.txt', 'work\n');
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    expect(events().filter((event) => event.type === 'merge_succeeded')).toHaveLength(0);
-    rmSync(hook, { force: true });
-    return { repoRoot, leaderBranch, base, handle, first, second, firstSha };
-  }
-
-  it('holds a second worker carrying a publication the post-merge hook reset', async () => {
-    const { repoRoot, leaderBranch, base, handle, second, firstSha } = await leaveLeaderResetByHook();
-
-    git(second.worktreePath, 'reset', '--hard', firstSha);
-    await handle.pollOnce();
-
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
-  });
-
-  it('holds a second worker carrying the reset publication after a restart', async () => {
-    const { repoRoot, leaderBranch, base, handle, second, firstSha } = await leaveLeaderResetByHook();
-    await drain(handle);
-
-    git(second.worktreePath, 'reset', '--hard', firstSha);
-    const restarted = await start();
-    await restarted.registerWorker(second.name, base);
-    await restarted.registerWorker(fixture.workers[0].name, base);
-    await restarted.pollOnce();
-
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
-  });
-
-  it('holds a second worker with a copy of a publication the post-merge hook reset', async () => {
-    const { repoRoot, leaderBranch, base, handle, second, firstSha } = await leaveLeaderResetByHook();
-
-    writeFileSync(join(second.worktreePath, 'withdrawn.txt'), 'work\n');
-    git(second.worktreePath, 'add', '--', 'withdrawn.txt');
-    git(second.worktreePath, 'commit', '-m', 'copy the reset worker change');
-    expect(fixture.getBranchSha(second.branch)).not.toBe(firstSha);
-    await handle.pollOnce();
-
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
-  });
-
-  it('keeps the fence when the recorded withdrawal base is unreadable', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, receiver, receiverSha, leader, base } = await withdrawReceiverPublication();
-    await drain(handle);
-    const persistedPath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
-    const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
-      withdrawnShas: { workers: Record<string, unknown> };
-    };
-    const record = persisted.withdrawnShas.workers[receiver.name] as { tip: string; base: string };
-    persisted.withdrawnShas.workers[receiver.name] = { ...record, base: '0'.repeat(receiverSha.length) };
-    writeFileSync(persistedPath, JSON.stringify(persisted));
-    git(receiver.worktreePath, 'reset', '--hard', leader);
-    const leader2 = advanceLeader('leader-2.txt', 'leader advanced\n');
-    const after = await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
-
-    const restarted = await start();
-    await restarted.registerWorker(receiver.name, base);
-    await restarted.registerWorker(fixture.workers[0].name);
-    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
-
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leader2);
-    expect(ancestryStatus(after)).toBe(1);
-    expect(ancestryStatus(receiverSha)).toBe(1);
-    expect(await drain(restarted)).toEqual({
-      unmerged: [{ workerName: receiver.name, reason: 'worker-base-unknown' }],
-    });
-  });
-
-  async function undoPublicationContainingEarlierTip() {
-    const { repoRoot, leaderBranch } = config;
-    const [worker] = fixture.workers;
-    const base = fixture.getBranchSha(leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
-    git(repoRoot, 'add', 'leader.txt');
-    git(repoRoot, 'commit', '-m', 'leader before the worker');
-    const leaderBeforeEarlier = fixture.getBranchSha(leaderBranch);
-    const earlier = await fixture.commitFile(worker.name, 'a.txt', 'A\n');
-    await handle.pollOnce();
-    expect(ancestryStatus(earlier)).toBe(0);
-    const leaderAfterEarlier = fixture.getBranchSha(leaderBranch);
-
-    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${leaderAfterEarlier}`);
-    const later = await fixture.commitFile(worker.name, 'b.txt', 'B\n');
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderAfterEarlier);
-    rmSync(hook, { force: true });
-    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${earlier}`))).toBe(true);
-    return { handle, worker, base, earlier, later, leaderBeforeEarlier };
-  }
-
-  it('keeps an earlier merged tip recorded when an exempt publication containing it is undone', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, worker, earlier, later, leaderBeforeEarlier } = await undoPublicationContainingEarlierTip();
-
-    git(repoRoot, 'reset', '--hard', leaderBeforeEarlier);
-    git(worker.worktreePath, 'rebase', leaderBranch);
-    const copied = fixture.getBranchSha(worker.branch);
-    expect(copied).not.toBe(later);
-    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
-
-    expect(ancestryStatus(copied)).toBe(1);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderBeforeEarlier);
-    expect(existsSync(join(repoRoot, 'a.txt'))).toBe(false);
-    expect(existsSync(join(repoRoot, 'b.txt'))).toBe(false);
-    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${earlier}`))).toBe(true);
-  }, 30_000);
-
-  it('keeps an earlier merged tip recorded when an exempt publication containing it is undone after a restart', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, worker, base, earlier, later, leaderBeforeEarlier } = await undoPublicationContainingEarlierTip();
-    await drain(handle);
-
-    git(repoRoot, 'reset', '--hard', leaderBeforeEarlier);
-    git(worker.worktreePath, 'rebase', leaderBranch);
-    const copied = fixture.getBranchSha(worker.branch);
-    expect(copied).not.toBe(later);
-    const restarted = await start();
-    await restarted.registerWorker(worker.name, base);
-    for (let poll = 0; poll < 4; poll += 1) await restarted.pollOnce();
-
-    expect(ancestryStatus(copied)).toBe(1);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderBeforeEarlier);
-    expect(existsSync(join(repoRoot, 'a.txt'))).toBe(false);
-    expect(existsSync(join(repoRoot, 'b.txt'))).toBe(false);
-    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${earlier}`))).toBe(true);
-  }, 30_000);
-
-  it('keeps a recorded tip that is an ancestor of an owner-exempt record', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const [worker] = fixture.workers;
-    const base = fixture.getBranchSha(leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
-    git(repoRoot, 'add', 'leader.txt');
-    git(repoRoot, 'commit', '-m', 'leader before exempt');
-    const leaderSha = fixture.getBranchSha(leaderBranch);
-    const ancestor = await fixture.commitFile(worker.name, 'a.txt', 'A\n');
-    await fixture.commitFile(worker.name, 'b.txt', 'B\n');
-
-    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${leaderSha}`);
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderSha);
-    rmSync(hook, { force: true });
-
-    // Clear the withdrawal fences and publish the ancestor as non-exempt work.
-    await handle.unregisterWorker(worker.name);
-    git(worker.worktreePath, 'reset', '--hard', ancestor);
-    await handle.registerWorker(worker.name, base);
-    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
-    expect(ancestryStatus(ancestor)).toBe(0);
-    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${ancestor}`))).toBe(true);
-
-    // A later reset and rewrite must keep the ancestor out.
-    git(repoRoot, 'reset', '--hard', leaderSha);
-    git(worker.worktreePath, 'rebase', leaderBranch);
-    const copied = fixture.getBranchSha(worker.branch);
-    expect(copied).not.toBe(ancestor);
-    await handle.unregisterWorker(worker.name);
-    await handle.registerWorker(worker.name, leaderSha);
-    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
-
-    expect(ancestryStatus(copied)).toBe(1);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderSha);
-    expect(existsSync(join(repoRoot, 'a.txt'))).toBe(false);
-  }, 30_000);
-
-  /** A worker's publication is undone by a leader hook, and the worker then rewrites its own work onto a newer leader. */
-  async function undoAndRewriteOwnPublication() {
-    const { leaderBranch } = config;
-    const [worker] = fixture.workers;
-    const base = fixture.getBranchSha(leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    const undone = await fixture.commitFile(worker.name, 'own.txt', 'own work\n');
-    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${base}`);
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    rmSync(hook, { force: true });
-    return { handle, worker, base, undone };
-  }
-
-  it('publishes a rewritten copy of its own undone work after a blocked attempt and a restart', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, worker, undone } = await undoAndRewriteOwnPublication();
-    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
-    git(worker.worktreePath, 'rebase', leaderBranch);
-    const copied = fixture.getBranchSha(worker.branch);
-    expect(copied).not.toBe(undone);
-
-    // The withdrawal fence is cleared, but a lock on the leader ref keeps the replacement from landing.
-    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
-    writeFileSync(lock, '');
-    await handle.pollOnce();
-    await drain(handle);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
-    rmSync(lock);
-
-    const restarted = await start();
-    await restarted.registerWorker(worker.name, leader);
-    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
-
-    expect(ancestryStatus(copied)).toBe(0);
-    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(true);
-    expect(await drain(restarted)).toEqual({ unmerged: [] });
-  }, 30_000);
-
-  it('does not restore the exemption after a restart once the leader had the undone work', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, worker, base, undone } = await undoAndRewriteOwnPublication();
-    // The user merges the work by hand, and removes it again after the service saw it on the leader.
-    git(repoRoot, 'merge', '--no-ff', '--no-edit', undone);
-    await handle.pollOnce();
-    await drain(handle);
-    git(repoRoot, 'reset', '--hard', base);
-    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
-    git(worker.worktreePath, 'rebase', leaderBranch);
-    const copied = fixture.getBranchSha(worker.branch);
-    expect(copied).not.toBe(undone);
-
-    const restarted = await start();
-    await restarted.registerWorker(worker.name, leader);
-    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
-
-    expect(ancestryStatus(copied)).toBe(1);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
-    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
-  }, 30_000);
-
-  it('ends the exemption when the undone work is restored while newer work of its owner is blocked', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, worker, base, undone } = await undoAndRewriteOwnPublication();
-    git(repoRoot, 'merge', '--no-ff', '--no-edit', undone);
-    const restored = fixture.getBranchSha(leaderBranch);
-    await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
-    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
-    writeFileSync(lock, '');
-    await handle.pollOnce();
-    await drain(handle);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(restored);
-    rmSync(lock);
-
-    git(repoRoot, 'reset', '--hard', base);
-    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
-    git(worker.worktreePath, 'rebase', leaderBranch);
-    const copied = fixture.getBranchSha(worker.branch);
-    const restarted = await start();
-    await restarted.registerWorker(worker.name, leader);
-    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
-
-    expect(ancestryStatus(copied)).toBe(1);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
-    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
-  }, 30_000);
-
-  it('ends the exemption when the undone work is restored as a copied commit while newer work of its owner is blocked', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const { handle, worker, base, undone } = await undoAndRewriteOwnPublication();
-    advanceLeader('leader-copy.txt', 'leader before copy\n');
-    git(repoRoot, 'cherry-pick', undone);
-    const restored = fixture.getBranchSha(leaderBranch);
-    expect(restored).not.toBe(undone);
-    expect(ancestryStatus(undone)).toBe(1);
-    await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
-    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
-    writeFileSync(lock, '');
-    await handle.pollOnce();
-    await drain(handle);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(restored);
-    rmSync(lock);
-
-    git(repoRoot, 'reset', '--hard', base);
-    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
-    git(worker.worktreePath, 'rebase', leaderBranch);
-    const copied = fixture.getBranchSha(worker.branch);
-    const restarted = await start();
-    await restarted.registerWorker(worker.name, leader);
-    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
-
-    expect(ancestryStatus(copied)).toBe(1);
-    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
-    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
-  }, 30_000);
-
-  it('keeps the exemption for a partial copied restoration and clears it once the rest is copied', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const [worker] = fixture.workers;
-    const base = fixture.getBranchSha(leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    const first = await fixture.commitFile(worker.name, 'first.txt', 'first\n');
-    const undone = await fixture.commitFile(worker.name, 'second.txt', 'second\n');
-    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${base}`);
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    rmSync(hook, { force: true });
-    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
-    const savedOwner = (): string | undefined => {
-      const saved = JSON.parse(readFileSync(statePath, 'utf-8')) as {
-        withdrawnTipOwners?: { tips?: Record<string, string> };
-      };
-      return saved.withdrawnTipOwners?.tips?.[undone];
-    };
-
-    advanceLeader('leader-copy.txt', 'leader before partial copy\n');
-    git(repoRoot, 'cherry-pick', first);
-    await handle.pollOnce();
-    expect(savedOwner()).toBe(worker.name);
-
-    git(repoRoot, 'cherry-pick', undone);
-    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
-    writeFileSync(lock, '');
-    await handle.pollOnce();
-    await drain(handle);
-    rmSync(lock, { force: true });
-    expect(savedOwner()).toBeUndefined();
-  }, 30_000);
 });

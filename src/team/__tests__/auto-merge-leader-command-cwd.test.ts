@@ -1,86 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
-
-function nativeDiffQuiet(cwd: string, path: string): number | null {
-  return spawnSync('git', ['diff', '--quiet', 'HEAD', '--', path], { cwd, stdio: 'pipe' }).status;
-}
-
-function nativeRoundTrip(cwd: string, path: string): void {
-  rmSync(join(cwd, path), { force: true });
-  git(cwd, 'checkout', '--', path);
-  expect(nativeDiffQuiet(cwd, path)).toBe(0);
-}
-
-function writeProcessFilterScript(repoRoot: string, log: string): void {
-  const script = [
-    "const fs = require('fs');",
-    `const log = ${JSON.stringify(log)};`,
-    "fs.appendFileSync(log, 'start ' + process.pid + ' ' + process.cwd() + ' ' + (process.env.GIT_DIR || '') + '\\n');",
-    'function readExact(n) {',
-    '  const buffer = Buffer.alloc(n);',
-    '  let offset = 0;',
-    '  while (offset < n) {',
-    '    const read = fs.readSync(0, buffer, offset, n - offset, null);',
-    '    if (read === 0) process.exit(0);',
-    '    offset += read;',
-    '  }',
-    '  return buffer;',
-    '}',
-    'function readPacket() {',
-    "  const header = readExact(4).toString('ascii');",
-    '  const size = parseInt(header, 16);',
-    '  if (size === 0) return null;',
-    '  return readExact(size - 4);',
-    '}',
-    'function writePacket(data) {',
-    "  process.stdout.write((data.length + 4).toString(16).padStart(4, '0'));",
-    '  process.stdout.write(data);',
-    '}',
-    "function textPacket(text) { writePacket(Buffer.from(text + '\\n', 'utf8')); }",
-    "function flush() { process.stdout.write('0000'); }",
-    'readPacket();',
-    'while (readPacket() !== null) {}',
-    "textPacket('git-filter-server');",
-    "textPacket('version=2');",
-    'flush();',
-    'while (readPacket() !== null) {}',
-    "textPacket('capability=clean');",
-    "textPacket('capability=smudge');",
-    'flush();',
-    'for (;;) {',
-    '  const headers = [];',
-    '  for (;;) {',
-    '    const packet = readPacket();',
-    '    if (packet === null) break;',
-    "    headers.push(packet.toString('utf8').replace(/\\n$/, ''));",
-    '  }',
-    "  let command = '';",
-    "  let pathname = '';",
-    '  for (const header of headers) {',
-    "    if (header.startsWith('command=')) command = header.slice(8);",
-    "    if (header.startsWith('pathname=')) pathname = header.slice(9);",
-    '  }',
-    '  const chunks = [];',
-    '  for (;;) {',
-    '    const packet = readPacket();',
-    '    if (packet === null) break;',
-    '    chunks.push(packet);',
-    '  }',
-    '  const input = Buffer.concat(chunks);',
-    "  fs.appendFileSync(log, 'req ' + command + ' ' + pathname + ' ' + process.pid + ' ' + process.cwd() + ' ' + (process.env.GIT_DIR || '') + '\\n');",
-    "  textPacket('status=success');",
-    '  flush();',
-    '  if (input.length > 0) writePacket(input);',
-    '  flush();',
-    '  flush();',
-    '}',
-    '',
-  ].join('\n');
-  writeFileSync(join(repoRoot, '.git', 'process-filter.cjs'), script);
-}
+import { createCommandCwdHelpers, nativeRoundTrip, writeProcessFilterScript } from './helpers/leader-command-cwd-fixture.js';
 
 describe('auto-merge leader command working directory', () => {
   const context = useMergeFixture();
@@ -92,18 +14,13 @@ describe('auto-merge leader command working directory', () => {
     ({ fixture, config } = context);
   });
 
-  async function mergeWorkerData(content = 'worker\n') {
-    const worker = fixture.workers[0];
-    const base = git(config.repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    const sha = await fixture.commitFile(worker.name, 'data.txt', content);
-    await handle.pollOnce();
-    return { sha, base };
-  }
+  const { mergeWorkerData, mergeWithCwdRecorder, mergeWithComputedFilter } = createCommandCwdHelpers({
+    get fixture() { return fixture; },
+    get config() { return config; },
+    start, events, ancestryStatus, leaderPolicy,
+  });
 
-  it('merges with a filter whose inline script is longer than a file name may be', async () => {
+    it('merges with a filter whose inline script is longer than a file name may be', async () => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=inline\n');
     writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
@@ -437,77 +354,12 @@ describe('auto-merge leader command working directory', () => {
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 
-  function commandDirectorySetting(value: string): void {
-    const { repoRoot } = config;
-    const policy = leaderPolicy();
-    git(repoRoot, 'config', '--file', policy, 'omc.autoMergeCommandDirectory', value);
-  }
 
-  async function mergeWithCwdRecorder(
-    smudge: string,
-    setting?: string,
-    settingKey = 'omc.autoMergeCommandDirectory',
-  ): Promise<string[]> {
-    const { repoRoot } = config;
-    const marker = join(repoRoot, '..', 'recorded-cwds');
-    const bin = join(repoRoot, '..', 'record-bin');
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, 'record-cwd-filter'), [
-      '#!/bin/sh',
-      `pwd >> ${JSON.stringify(marker)}`,
-      'cat',
-      '',
-    ].join('\n'), { mode: 0o755 });
-    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
-    writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '0-marker.txt', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base marker');
-    const policy = leaderPolicy();
-    if (setting !== undefined) git(repoRoot, 'config', '--file', policy, settingKey, setting);
-    const command = `${smudge}; record-cwd-filter`;
-    git(repoRoot, 'config', '--file', policy, 'filter.cwdrec.clean', command);
-    git(repoRoot, 'config', '--file', policy, 'filter.cwdrec.smudge', command);
-    git(repoRoot, 'config', '--file', policy, 'filter.cwdrec.required', 'true');
-    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cwdrec\n');
-    git(repoRoot, 'add', '.gitattributes');
-    git(repoRoot, 'commit', '-m', 'base attributes');
-    const worker = fixture.workers[0];
-    const base = git(repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    const handle = await start();
-    rmSync(marker, { force: true });
-    await handle.registerWorker(worker.name, base);
-    await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
-    await handle.pollOnce();
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-    return readFileSync(marker, 'utf-8').trim().split('\n');
-  }
+  
 
-  async function mergeWithComputedFilter(smudge: string): Promise<void> {
-    const { repoRoot, leaderBranch } = config;
-    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
-    mkdirSync(join(repoRoot, 'private-filter'));
-    writeFileSync(join(repoRoot, 'private-filter', 'extra.tail'), 'private\n');
-    mkdirSync(join(repoRoot, '0-tools'));
-    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
-    mkdirSync(join(repoRoot, 'local-filter'));
-    writeFileSync(join(repoRoot, 'local-filter', 'a.tail'), 'private\n');
-    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=computed\n');
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    const policy = leaderPolicy();
-    git(repoRoot, 'config', '--file', policy, 'omc.autoMergeCommandDirectory', 'leader');
-    git(repoRoot, 'config', '--file', policy, 'filter.computed.clean', "grep -v '^private$'");
-    git(repoRoot, 'config', '--file', policy, 'filter.computed.smudge', smudge);
-    git(repoRoot, 'config', '--file', policy, 'filter.computed.required', 'true');
-    const { sha } = await mergeWorkerData();
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-    expect(ancestryStatus(sha)).toBe(0);
-    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
-  }
+  
 
+  
   it.each([
     ['a direct .git path', 'cat; cat .git/extra >/dev/null'],
     ['a .git path in a redirection', 'cat; cat < .git/extra >/dev/null'],
@@ -669,163 +521,5 @@ describe('auto-merge leader command working directory', () => {
     writeFileSync(join(repoRoot, 'file.txt'), 'untracked\n');
     const cwds = await mergeWithCwdRecorder(smudge);
     expect(cwds).toContain(join(repoRoot, '.omc', 'team', fixture.teamName, 'merger'));
-  });
-
-  it('mentions omc.autoMergeCommandDirectory when a risky filter fails at startup', async () => {
-    const { repoRoot } = config;
-    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
-    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter=fail\n');
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '.gitattributes', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    const policy = leaderPolicy();
-    git(repoRoot, 'config', '--file', policy, 'filter.fail.clean', 'cat');
-    git(repoRoot, 'config', '--file', policy, 'filter.fail.smudge', 'cat; cd .git && cat extra >/dev/null');
-    git(repoRoot, 'config', '--file', policy, 'filter.fail.required', 'true');
-    await expect(start()).rejects.toThrow(/smudge filter[\s\S]*git config omc\.autoMergeCommandDirectory leader/);
-  });
-
-  it('mentions omc.autoMergeCommandDirectory when a risky merge driver fails', async () => {
-    const { repoRoot } = config;
-    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
-    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt merge=fail\n');
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '.gitattributes', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    git(repoRoot, 'config', '--file', leaderPolicy(), 'merge.fail.driver', 'cd .git && cat extra >/dev/null');
-    const worker = fixture.workers[0];
-    const base = git(repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    writeFileSync(join(repoRoot, 'data.txt'), 'leader\n');
-    git(repoRoot, 'commit', '-am', 'leader data');
-    await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
-    await handle.pollOnce();
-
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
-    const inbox = join(repoRoot, '.omc', 'state', 'team', fixture.teamName, 'leader', 'inbox.md');
-    expect(readFileSync(inbox, 'utf-8')).toContain('git config omc.autoMergeCommandDirectory leader');
-  });
-
-  it('does not mention omc.autoMergeCommandDirectory for a plain conflict', async () => {
-    const { repoRoot } = config;
-    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter=ok\n');
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '.gitattributes', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    const policy = leaderPolicy();
-    git(repoRoot, 'config', '--file', policy, 'filter.ok.clean', 'cat');
-    git(repoRoot, 'config', '--file', policy, 'filter.ok.smudge', 'cat; : "$OMC_TEST_UNSET"');
-    const worker = fixture.workers[0];
-    const base = git(repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    writeFileSync(join(repoRoot, 'data.txt'), 'leader\n');
-    git(repoRoot, 'commit', '-am', 'leader data');
-    await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
-    await handle.pollOnce();
-
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
-    expect(JSON.stringify(events())).not.toContain('omc.autoMergeCommandDirectory');
-  });
-
-  it('stops with a clear error for an unknown omc.autoMergeCommandDirectory value', async () => {
-    commandDirectorySetting('bogus');
-    await expect(start()).rejects.toThrow(/omc\.autoMergeCommandDirectory.*auto.*leader.*merge/i);
-  });
-
-  it('mentions omc.autoMergeCommandDirectory when a risky filter left in the merger fails', async () => {
-    const { repoRoot } = config;
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    const policy = leaderPolicy();
-    git(repoRoot, 'config', '--file', policy, 'filter.fail.clean', 'cat');
-    git(repoRoot, 'config', '--file', policy, 'filter.fail.smudge', 'cat; cat "$OMC_TEST_MISSING_PATH"');
-    git(repoRoot, 'config', '--file', policy, 'filter.fail.required', 'true');
-    const worker = fixture.workers[0];
-    const base = git(repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=fail\n');
-    git(worker.worktreePath, 'add', '.gitattributes');
-    git(worker.worktreePath, 'commit', '-m', 'add failing filter');
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
-    await handle.pollOnce();
-
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
-    expect(JSON.stringify(events())).toContain('omc.autoMergeCommandDirectory');
-    const inbox = join(repoRoot, '.omc', 'state', 'team', fixture.teamName, 'leader', 'inbox.md');
-    expect(readFileSync(inbox, 'utf-8')).toContain('omc.autoMergeCommandDirectory');
-  });
-
-  it('does not mention omc.autoMergeCommandDirectory when nothing fails', async () => {
-    const { repoRoot } = config;
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    const policy = leaderPolicy();
-    git(repoRoot, 'config', '--file', policy, 'filter.ok.clean', 'cat');
-    git(repoRoot, 'config', '--file', policy, 'filter.ok.smudge', 'cat; : "$OMC_TEST_UNSET"');
-    git(repoRoot, 'config', '--file', policy, 'filter.ok.required', 'true');
-    const worker = fixture.workers[0];
-    const base = git(repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=ok\n');
-    git(worker.worktreePath, 'add', '.gitattributes');
-    git(worker.worktreePath, 'commit', '-m', 'add working filter');
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
-    await handle.pollOnce();
-
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-    expect(JSON.stringify(events())).not.toContain('omc.autoMergeCommandDirectory');
-    const inbox = join(repoRoot, '.omc', 'state', 'team', fixture.teamName, 'leader', 'inbox.md');
-    expect(readFileSync(inbox, 'utf-8')).not.toContain('omc.autoMergeCommandDirectory');
-  });
-});
-
-describe('auto-merge leader command working directory with a space and quote', () => {
-  const context = useMergeFixture({ workerCount: 1, repoDir: "repo with space and 'quote'" });
-  const { start, events, ancestryStatus, leaderPolicy } = context;
-  let fixture: typeof context.fixture;
-  let config: typeof context.config;
-
-  beforeEach(() => {
-    ({ fixture, config } = context);
-  });
-
-  it('runs a leader-private filter from a leader checkout whose path has a space and quote', async () => {
-    const { repoRoot, leaderBranch } = config;
-    expect(repoRoot).toContain("space and 'quote'");
-    writeFileSync(join(repoRoot, '.git', 'space-tail'), '.git/space-line\n');
-    writeFileSync(join(repoRoot, '.git', 'space-smudge'), '#!/bin/sh\ncat\ncat .git/space-tail\n', { mode: 0o755 });
-    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=space\n');
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '.gitattributes', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    const policy = leaderPolicy();
-    git(repoRoot, 'config', '--file', policy, 'filter.space.clean', "grep -v '^.git/space-line$'");
-    git(repoRoot, 'config', '--file', policy, 'filter.space.smudge', '.git/space-smudge');
-    git(repoRoot, 'config', '--file', policy, 'filter.space.required', 'true');
-    rmSync(join(repoRoot, 'data.txt'), { force: true });
-    git(repoRoot, 'checkout', '--', 'data.txt');
-    expect(nativeDiffQuiet(repoRoot, 'data.txt')).toBe(0);
-
-    const worker = fixture.workers[0];
-    const base = git(repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
-    await handle.pollOnce();
-
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-    expect(ancestryStatus(sha)).toBe(0);
-    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 });
