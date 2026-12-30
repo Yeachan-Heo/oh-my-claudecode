@@ -22,7 +22,7 @@
 
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, utimesSync, writeFileSync } from "fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { homedir, hostname, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -1454,23 +1454,45 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
 
 /**
  * Sets intent-to-add entries for files that git cannot reach, for example under a directory without search permission. `git add -N`
- * needs a file only for its name and mode, so it runs in a temporary work tree that holds an empty file for each record.
+ * needs a file only for its name and mode, so it runs in a temporary work tree that holds an empty file for each record, or a link for
+ * each symbolic link. Each mode has its own try: a failure puts that mode's records back without the flag, and the other modes still run.
  */
-function addUnreachable(repo: Repo, records: readonly Buffer[], nameOf: (record: Buffer) => string): void {
+function addUnreachable(
+  repo: Repo,
+  records: readonly Buffer[],
+  nameOf: (record: Buffer) => string,
+  put: (records: readonly Buffer[]) => void,
+): void {
   const workTree = mkdtempSync(join(tmpdir(), "omc-git-"));
   try {
     const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"], { detached: false });
-    for (const mode of ["100644", "100755"]) {
-      const names = records.filter((record) => record.toString("latin1", 0, 6) === mode).map(nameOf);
-      if (names.length === 0) continue;
-      for (const name of names) {
-        mkdirSync(dirname(join(workTree, name)), { recursive: true });
-        writeFileSync(join(workTree, name), "");
+    // git runs in the temporary work tree, so a relative GIT_INDEX_FILE is resolved against the repository here.
+    const indexFile = repo.env.GIT_INDEX_FILE;
+    const env = indexFile ? { ...repo.env, GIT_INDEX_FILE: resolve(repo.cwd, indexFile) } : undefined;
+    for (const mode of ["100644", "100755", "120000"]) {
+      const modeRecords = records.filter((record) => record.toString("latin1", 0, 6) === mode);
+      if (modeRecords.length === 0) continue;
+      try {
+        const names = modeRecords.map(nameOf);
+        for (const name of names) {
+          mkdirSync(dirname(join(workTree, name)), { recursive: true });
+          if (mode === "120000") symlinkSync("x", join(workTree, name));
+          else writeFileSync(join(workTree, name), "");
+        }
+        // A link has no executable bit to set: git takes its mode from the link itself, so no --chmod is given.
+        const chmod = mode === "100755" ? ["--chmod=+x"] : mode === "100644" ? ["--chmod=-x"] : [];
+        const options = ["-N", "-f", ...(isSparseCheckout(repo) ? ["--sparse"] : []), ...chmod];
+        gitBytes(repo, [`--git-dir=${gitDir}`, `--work-tree=${workTree}`, "add", ...options, "--", ...names.map((name) => `:(literal)${name}`)], {
+          detached: false,
+          env,
+        });
+      } catch {
+        try {
+          put(modeRecords);
+        } catch {
+          /* the first error is the one to report */
+        }
       }
-      const options = ["-N", "-f", ...(isSparseCheckout(repo) ? ["--sparse"] : []), mode === "100755" ? "--chmod=+x" : "--chmod=-x"];
-      gitBytes(repo, [`--git-dir=${gitDir}`, `--work-tree=${workTree}`, "add", ...options, "--", ...names.map((name) => `:(literal)${name}`)], {
-        detached: false,
-      });
     }
   } finally {
     rmSync(workTree, { recursive: true, force: true });
@@ -1512,7 +1534,7 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
   }
   try {
-    if (unreachable.length > 0) addUnreachable(repo, unreachable, nameOf);
+    if (unreachable.length > 0) addUnreachable(repo, unreachable, nameOf, put);
   } catch {
     /* the first error is the one to report */
   }

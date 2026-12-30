@@ -279,6 +279,8 @@ export function explicitWorkerRole(tasks: readonly { role?: string }[]): Canonic
   return only !== undefined && (CANONICAL_TEAM_ROLES as readonly string[]).includes(only) ? (only as CanonicalTeamRole) : undefined;
 }
 
+const SCALE_UP_CONFIG_SAVE_ATTEMPTS = 3;
+
 function scaleUpAttempt(config: TeamConfig): TeamScaleUpAttempt | undefined {
   return config.active_scale_up;
 }
@@ -554,7 +556,7 @@ export async function scaleUpOwned(
       ): Promise<TeamConfig | null> => {
         let candidate = next;
         let expected = expectedRevision;
-        for (let attempt = 0; attempt < 3; attempt += 1) {
+        for (let attempt = 0; attempt < SCALE_UP_CONFIG_SAVE_ATTEMPTS; attempt += 1) {
           let saved = false;
           try {
             saved = await saveTeamConfigAtRevision(
@@ -695,120 +697,126 @@ export async function scaleUpOwned(
         failureReason?: string,
       ): Promise<boolean> =>
         withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
-          const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
-          const reservation = current
-            ? scaleUpAttempt(current.config)
-            : undefined;
-          if (
-            !current ||
-            !reservation ||
-            reservation.operation_id !== operationId ||
-            reservation.pid !== process.pid ||
-            reservation.process_started_at !== processStartedAt
-          )
-            return false;
-          try {
-            await assertScalingInstanceUnderLock(
-              current.config,
-              sanitized,
-              leaderCwd,
-              originalInstanceId,
-            );
-          } catch {
-            return false;
+          for (let attempt = 1; attempt <= SCALE_UP_CONFIG_SAVE_ATTEMPTS; attempt += 1) {
+            const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
+            const reservation = current
+              ? scaleUpAttempt(current.config)
+              : undefined;
+            if (
+              !current ||
+              !reservation ||
+              reservation.operation_id !== operationId ||
+              reservation.pid !== process.pid ||
+              reservation.process_started_at !== processStartedAt
+            )
+              return false;
+            try {
+              await assertScalingInstanceUnderLock(
+                current.config,
+                sanitized,
+                leaderCwd,
+                originalInstanceId,
+              );
+            } catch {
+              return false;
+            }
+            const reservationInstanceId = reservation.instance_id;
+            if (
+              !reservationInstanceId ||
+              reservationInstanceId.toLowerCase() !==
+                originalInstanceId.toLowerCase()
+            )
+              return false;
+            // Never clear a committed fence or advance state while shutdown owns the team.
+            if (
+              !failureReason &&
+              current.config.lifecycle_state &&
+              current.config.lifecycle_state !== "active"
+            ) {
+              return false;
+            }
+            const nextRevision = current.stateRevision + 1;
+            const next: TeamConfig = {
+              ...current.config,
+              state_revision: nextRevision,
+              ...(failureReason
+                ? {
+                    active_scale_up: {
+                      ...reservation,
+                      phase: "failed" as const,
+                      failure_reason: failureReason,
+                      state_revision: nextRevision,
+                      updated_at: new Date().toISOString(),
+                    },
+                  }
+                : { active_scale_up: undefined }),
+            };
+            const saveOpts = failureReason
+              ? undefined // same-owner phase transition reserved/effects/committed → failed
+              : { release: { active_scale_up: true as const } };
+            if (!(await saveScaleUpConfig(next, current.stateRevision, saveOpts)))
+              continue;
+            config = next;
+            configRevision = nextRevision;
+            return !failureReason;
           }
-          const reservationInstanceId = reservation.instance_id;
-          if (
-            !reservationInstanceId ||
-            reservationInstanceId.toLowerCase() !==
-              originalInstanceId.toLowerCase()
-          )
-            return false;
-          // Never clear a committed fence or advance state while shutdown owns the team.
-          if (
-            !failureReason &&
-            current.config.lifecycle_state &&
-            current.config.lifecycle_state !== "active"
-          ) {
-            return false;
-          }
-          const nextRevision = current.stateRevision + 1;
-          const next: TeamConfig = {
-            ...current.config,
-            state_revision: nextRevision,
-            ...(failureReason
-              ? {
-                  active_scale_up: {
-                    ...reservation,
-                    phase: "failed" as const,
-                    failure_reason: failureReason,
-                    state_revision: nextRevision,
-                    updated_at: new Date().toISOString(),
-                  },
-                }
-              : { active_scale_up: undefined }),
-          };
-          const saveOpts = failureReason
-            ? undefined // same-owner phase transition reserved/effects/committed → failed
-            : { release: { active_scale_up: true as const } };
-          if (!(await saveScaleUpConfig(next, current.stateRevision, saveOpts)))
-            return false;
-          config = next;
-          configRevision = nextRevision;
-          return !failureReason;
+          return false;
         });
       const reserveScaleUpEffects = async (): Promise<boolean> =>
         withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
-          const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
-          const reservation = current
-            ? scaleUpAttempt(current.config)
-            : undefined;
-          if (
-            !current ||
-            !reservation ||
-            reservation.operation_id !== operationId ||
-            reservation.pid !== process.pid ||
-            reservation.process_started_at !== processStartedAt ||
-            reservation.phase !== "reserved" ||
-            current.config.active_recovery ||
-            current.config.active_scale_down ||
-            current.config.lifecycle_state === "shutting_down" ||
-            current.config.lifecycle_state === "stopped"
-          )
-            return false;
-          try {
-            await assertScalingInstanceUnderLock(
-              current.config,
-              sanitized,
-              leaderCwd,
-              originalInstanceId,
-            );
-          } catch {
-            return false;
-          }
-          const reservationInstanceId = reservation.instance_id;
-          if (
-            !reservationInstanceId ||
-            reservationInstanceId.toLowerCase() !==
-              originalInstanceId.toLowerCase()
-          )
-            return false;
-          const nextRevision = current.stateRevision + 1;
-          const next: TeamConfig = {
-            ...current.config,
-            state_revision: nextRevision,
-            active_scale_up: {
-              ...reservation,
-              phase: "effects" as const,
+          for (let attempt = 1; attempt <= SCALE_UP_CONFIG_SAVE_ATTEMPTS; attempt += 1) {
+            const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
+            const reservation = current
+              ? scaleUpAttempt(current.config)
+              : undefined;
+            if (
+              !current ||
+              !reservation ||
+              reservation.operation_id !== operationId ||
+              reservation.pid !== process.pid ||
+              reservation.process_started_at !== processStartedAt ||
+              reservation.phase !== "reserved" ||
+              current.config.active_recovery ||
+              current.config.active_scale_down ||
+              current.config.lifecycle_state === "shutting_down" ||
+              current.config.lifecycle_state === "stopped"
+            )
+              return false;
+            try {
+              await assertScalingInstanceUnderLock(
+                current.config,
+                sanitized,
+                leaderCwd,
+                originalInstanceId,
+              );
+            } catch {
+              return false;
+            }
+            const reservationInstanceId = reservation.instance_id;
+            if (
+              !reservationInstanceId ||
+              reservationInstanceId.toLowerCase() !==
+                originalInstanceId.toLowerCase()
+            )
+              return false;
+            const nextRevision = current.stateRevision + 1;
+            const next: TeamConfig = {
+              ...current.config,
               state_revision: nextRevision,
-              updated_at: new Date().toISOString(),
-            },
-          };
-          if (!(await saveScaleUpConfig(next, current.stateRevision)))
-            return false;
-          config = next;
-          configRevision = nextRevision;
-          return true;
+              active_scale_up: {
+                ...reservation,
+                phase: "effects" as const,
+                state_revision: nextRevision,
+                updated_at: new Date().toISOString(),
+              },
+            };
+            if (!(await saveScaleUpConfig(next, current.stateRevision)))
+              continue;
+            config = next;
+            configRevision = nextRevision;
+            return true;
+          }
+          return false;
         });
       const assertScaleUpEffectsAuthority = async (): Promise<boolean> =>
         withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
@@ -1155,71 +1163,97 @@ export async function scaleUpOwned(
         config.worker_count = config.workers.length;
         config.next_worker_index = nextIndex;
         if (reservedWorkerNames.size > 0) {
-          const persisted = await readRevisionedTeamConfig(
-            sanitized,
-            leaderCwd,
-          ).catch(() => null);
-          const reservedRows =
-            persisted?.config.workers.filter((worker) =>
-              reservedWorkerNames.has(worker.name),
-            ) ?? [];
-          if (
-            persisted &&
-            (persisted.config.lifecycle_state ?? "active") === "active"
-          ) {
-            const addedByName = new Map(
-              addedWorkers.map((worker) => [worker.name, worker]),
-            );
-            const safeToRetire = new Set<string>();
-            for (const row of reservedRows) {
-              const expectedLaunch = reservedLaunchDescriptors.get(row.name);
-              const launchMatches =
-                JSON.stringify(row.launch_descriptor) ===
-                JSON.stringify(expectedLaunch);
-              const activated = addedByName.get(row.name);
-              if (preserveIdentity.has(row.name)) {
-                cleanupFailures.push(
-                  `scale_up_reservation_preserved:${row.name}`,
-                );
-              } else if (
-                launchMatches &&
-                (row.operational_state === "starting" ||
-                  (row.operational_state === "active" &&
-                    activated?.pane_id === row.pane_id))
-              ) {
-                safeToRetire.add(row.name);
-              } else {
-                cleanupFailures.push(
-                  `scale_up_reservation_fence_lost:${row.name}`,
-                );
-              }
+          for (let attempt = 1; attempt <= SCALE_UP_CONFIG_SAVE_ATTEMPTS; attempt += 1) {
+            const lastAttempt = attempt === SCALE_UP_CONFIG_SAVE_ATTEMPTS;
+            const persisted = await readRevisionedTeamConfig(
+              sanitized,
+              leaderCwd,
+            ).catch(() => undefined);
+            if (persisted === undefined) {
+              // An unreadable config may still hold the reserved rows; a missing one (null) holds none.
+              if (!lastAttempt) continue;
+              cleanupFailures.push("scale_up_reservation_retire_failed");
+              break;
             }
-            if (safeToRetire.size > 0) {
-              const retired = withScaleUpFenceRevision(
-                {
-                  ...persisted.config,
-                  workers: persisted.config.workers.filter(
-                    (worker) => !safeToRetire.has(worker.name),
-                  ),
-                },
-                persisted.stateRevision + 1,
+            const reservedRows =
+              persisted?.config.workers.filter((worker) =>
+                reservedWorkerNames.has(worker.name),
+              ) ?? [];
+            // Failures of this attempt; they reach cleanupFailures only from the attempt that ends the loop.
+            const attemptFailures: string[] = [];
+            let saveLost = false;
+            if (
+              persisted &&
+              (persisted.config.lifecycle_state ?? "active") === "active"
+            ) {
+              const addedByName = new Map(
+                addedWorkers.map((worker) => [worker.name, worker]),
               );
-              retired.worker_count = retired.workers.length;
-              if (
-                !(await saveScaleUpConfig(retired, persisted.stateRevision))
-              ) {
-                cleanupFailures.push("scale_up_reservation_retire_failed");
-              } else {
-                config = retired;
-                configRevision = retired.state_revision ?? configRevision;
-                for (const workerName of safeToRetire)
-                  reservedWorkerNames.delete(workerName);
+              const safeToRetire = new Set<string>();
+              for (const row of reservedRows) {
+                const expectedLaunch = reservedLaunchDescriptors.get(row.name);
+                const launchMatches =
+                  JSON.stringify(row.launch_descriptor) ===
+                  JSON.stringify(expectedLaunch);
+                const activated = addedByName.get(row.name);
+                if (preserveIdentity.has(row.name)) {
+                  attemptFailures.push(
+                    `scale_up_reservation_preserved:${row.name}`,
+                  );
+                } else if (
+                  launchMatches &&
+                  (row.operational_state === "starting" ||
+                    (row.operational_state === "active" &&
+                      activated?.pane_id === row.pane_id))
+                ) {
+                  safeToRetire.add(row.name);
+                } else {
+                  attemptFailures.push(
+                    `scale_up_reservation_fence_lost:${row.name}`,
+                  );
+                }
               }
+              if (safeToRetire.size > 0) {
+                const fence = scaleUpAttempt(persisted.config);
+                const ownsFence =
+                  fence?.operation_id === operationId &&
+                  fence.pid === process.pid &&
+                  fence.process_started_at === processStartedAt;
+                if (attempt > 1 && !ownsFence) {
+                  attemptFailures.push("scale_up_reservation_fence_lost");
+                } else {
+                  const retired = withScaleUpFenceRevision(
+                    {
+                      ...persisted.config,
+                      workers: persisted.config.workers.filter(
+                        (worker) => !safeToRetire.has(worker.name),
+                      ),
+                    },
+                    persisted.stateRevision + 1,
+                  );
+                  retired.worker_count = retired.workers.length;
+                  if (
+                    await saveScaleUpConfig(retired, persisted.stateRevision)
+                  ) {
+                    config = retired;
+                    configRevision = retired.state_revision ?? configRevision;
+                    for (const workerName of safeToRetire)
+                      reservedWorkerNames.delete(workerName);
+                  } else {
+                    saveLost = true;
+                  }
+                }
+              }
+            } else if (reservedRows.length > 0) {
+              attemptFailures.push("scale_up_reservation_fence_lost");
+            } else {
+              reservedWorkerNames.clear();
             }
-          } else if (reservedRows.length > 0) {
-            cleanupFailures.push("scale_up_reservation_fence_lost");
-          } else {
-            reservedWorkerNames.clear();
+            if (saveLost && !lastAttempt) continue;
+            if (saveLost)
+              attemptFailures.push("scale_up_reservation_retire_failed");
+            cleanupFailures.push(...attemptFailures);
+            break;
           }
         }
         if (cleanupFailures.length > 0) {

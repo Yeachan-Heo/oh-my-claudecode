@@ -229,7 +229,9 @@ function decodeBody(message: EmailMessage, charset: string): string {
 
 function decodeCharset(bytes: Buffer, charset: string): string {
   try {
-    return new TextDecoder(charset).decode(bytes);
+    // Some Node versions read windows-1252 as Latin-1 unless the bytes go through a streaming decode.
+    const decoder = new TextDecoder(charset);
+    return decoder.decode(bytes, { stream: true }) + decoder.decode();
   } catch {
     return new TextDecoder('utf-8').decode(bytes);
   }
