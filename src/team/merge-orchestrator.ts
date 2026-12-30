@@ -1661,10 +1661,10 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * True when the leader reflog shows a commit that contained both the merged worker and the old leader tip,
-   * or when the reflog cannot prove the worker was never published: empty (disabled/expired), or missing the
-   * retirement snapshot ontoSha. A Git read failure throws so the caller keeps the retired evidence for a
-   * later poll instead of restoring a base on incomplete ancestry evidence.
+   * True when the leader reflog shows a commit that contained both the merged worker and the old leader tip.
+   * Throws when the reflog cannot answer: it is empty (disabled/expired), misses the retirement snapshot ontoSha,
+   * or cannot be read. The caller then keeps the retired evidence for a later poll instead of restoring or
+   * dropping the base on incomplete evidence.
    *
    * A reflog entry whose commit object was pruned (verified with git cat-file, not a read error) cannot prove
    * publication either. Entries older than the retirement snapshot ontoSha cannot have published this worker
