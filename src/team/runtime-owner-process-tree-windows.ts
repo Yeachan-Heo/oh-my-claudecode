@@ -1,0 +1,394 @@
+import { execFile } from 'node:child_process';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+import { readWindowsProcessTableSync } from '../platform/windows-process-table.js';
+import { uniquePids } from './scale-up-descendants.js';
+import { teamOmcRoot } from './state-paths.js';
+import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
+import { sanitizeName } from './team-name.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface WindowsOwnerTreeMember {
+  pid: number;
+  startTicks: string;
+  depth: number;
+}
+
+export type WindowsOwnerTree =
+  | { status: 'stopped' }
+  | { status: 'unknown'; pids?: number[] }
+  | { status: 'ours-running'; leaderAlive: boolean; members: WindowsOwnerTreeMember[] };
+
+/** Paths that identify a team's repository and worktrees in Windows process command lines. */
+export function ownerTeamTreePaths(
+  cwd: string,
+  config?: {
+    name?: string;
+    team_state_root?: string;
+    workers?: ReadonlyArray<{
+      working_dir?: string;
+      worktree_path?: string;
+      worktree_repo_root?: string;
+    }>;
+  },
+): string[] {
+  const paths = new Set<string>();
+  const add = (value: string | undefined): void => {
+    const trimmed = value?.trim();
+    if (trimmed) paths.add(trimmed);
+  };
+  add(cwd);
+  add(config?.team_state_root);
+  if (config?.name) {
+    const teamRoot = join(teamOmcRoot(cwd), 'team', sanitizeName(config.name));
+    add(teamRoot);
+    add(join(teamRoot, 'worktrees'));
+  }
+  for (const worker of config?.workers ?? []) {
+    add(worker.working_dir);
+    add(worker.worktree_path);
+    add(worker.worktree_repo_root);
+  }
+  return [...paths];
+}
+
+function normalizeWindowsCommandLinePath(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function windowsCommandLineNamesTeam(commandLine: string, teamPaths: readonly string[]): boolean {
+  if (!commandLine || teamPaths.length === 0) return false;
+  const normalizedCommandLine = commandLine.replace(/\\/g, '/').toLowerCase();
+  for (const teamPath of teamPaths) {
+    const normalizedPath = normalizeWindowsCommandLinePath(teamPath);
+    if (!normalizedPath) continue;
+    let index = normalizedCommandLine.indexOf(normalizedPath);
+    while (index !== -1) {
+      const before = index > 0 ? normalizedCommandLine[index - 1] : undefined;
+      const after = normalizedCommandLine[index + normalizedPath.length];
+      const beforeOk = before === undefined
+        || (!/[a-z0-9._-]/.test(before) && !(normalizedPath.startsWith('/') && before === '/'));
+      const afterOk = after === undefined || !/[a-z0-9._-]/.test(after);
+      if (beforeOk && afterOk) return true;
+      index = normalizedCommandLine.indexOf(normalizedPath, index + 1);
+    }
+  }
+  return false;
+}
+
+/** The shutdown process and its ancestors in the table are never the dead owner's hook orphans. */
+function windowsSelfAndAncestorPids(table: Map<number, { ppid: number; startTicks: string | null }>): Set<number> {
+  const pids = new Set<number>([process.pid]);
+  let cursor = process.pid;
+  for (;;) {
+    if (cursor <= 1) break;
+    const row = table.get(cursor);
+    if (!row) break;
+    const parentPid = row.ppid;
+    if (parentPid <= 1 || parentPid === cursor || pids.has(parentPid)) break;
+    const parent = table.get(parentPid);
+    if (!parent) break;
+    if (row.startTicks !== null && parent.startTicks !== null) {
+      try {
+        if (BigInt(parent.startTicks) > BigInt(row.startTicks)) break;
+      } catch {
+        break;
+      }
+    }
+    pids.add(parentPid);
+    cursor = parentPid;
+  }
+  return pids;
+}
+
+function windowsParentLinkIsBroken(table: Map<number, { ppid: number; startTicks: string | null }>, entry: { pid: number; ppid: number; startTicks: string | null }): boolean {
+  if (entry.ppid <= 1 || entry.ppid === entry.pid) return false;
+  const parent = table.get(entry.ppid);
+  if (!parent) return true;
+  if (parent.startTicks === null || entry.startTicks === null) return false;
+  try {
+    return BigInt(parent.startTicks) > BigInt(entry.startTicks);
+  } catch {
+    return false;
+  }
+}
+
+export function windowsOwnerStartTicks(
+  serviceOwnerStartedAt: string | undefined,
+  processStartedAt: string,
+): string | null {
+  const strict = isValidStrictProcessStartIdentity(serviceOwnerStartedAt, 'win32')
+    ? serviceOwnerStartedAt
+    : isValidStrictProcessStartIdentity(processStartedAt, 'win32')
+      ? processStartedAt
+      : undefined;
+  if (!strict) return null;
+  const match = /^win32:([1-9]\d*)$/.exec(strict);
+  return match ? match[1] : null;
+}
+
+/**
+ * Windows has no POSIX process group. Bind the owner's Git/hook descendants to
+ * its creation time through trusted Win32_Process parent links: a child must
+ * have started no earlier than its parent, and a reused owner PID excludes
+ * children created by the new incarnation. An unreadable child under an owned
+ * process makes the tree unknown so cleanup fails closed.
+ *
+ * Once the owner is dead, a parent link alone proves nothing: another process
+ * may have had its PID in the meantime and left the child. Such a child counts
+ * as the owner's only if it is in `verified`, the processes (`pid:startTicks`)
+ * found under the live owner before. Any other makes the tree unknown.
+ *
+ * A hook grandchild can outlive its direct parent, breaking the parent chain.
+ * Once the owner is dead, we also inspect the same table for processes started
+ * at or after the owner whose parent is missing or was replaced by a newer
+ * process, and that can be tied to this team by a command line naming the
+ * repository or a worktree. Those processes make the tree unknown and are
+ * named in the refusal, but are never terminated on that evidence alone. This
+ * tie is best-effort: a hook whose command line does not name the repository or
+ * one of its worktrees cannot be distinguished from an unrelated orphan from
+ * the available data and is therefore not refused. Unrelated orphans that do
+ * not name the team remain ignored so an ordinary Windows shutdown still works.
+ */
+export function readWindowsOwnerTree(
+  pid: number,
+  rootStartTicks: string,
+  teamPaths: readonly string[] = [],
+  verified: ReadonlySet<string> = new Set(),
+): WindowsOwnerTree {
+  if (!Number.isInteger(pid) || pid <= 1 || !/^[1-9]\d*$/.test(rootStartTicks)) return { status: 'unknown' };
+  const table = readWindowsProcessTableSync();
+  if (!table) return { status: 'unknown' };
+  const rootRow = table.get(pid);
+  if (rootRow && rootRow.startTicks === null) return { status: 'unknown', pids: [pid] };
+  const rootTicks = BigInt(rootStartTicks);
+  let rootAlive = false;
+  let excludeChildAtOrAfter: bigint | undefined;
+  if (rootRow && rootRow.startTicks !== null) {
+    const rowTicks = BigInt(rootRow.startTicks);
+    if (rowTicks === rootTicks) rootAlive = true;
+    else excludeChildAtOrAfter = rowTicks;
+  } else {
+    try {
+      process.kill(pid, 0);
+      return { status: 'unknown', pids: [pid] };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return { status: 'unknown', pids: [pid] };
+    }
+  }
+  const byParent = new Map<number, Array<{ pid: number; startTicks: string | null }>>();
+  for (const [childPid, entry] of table) {
+    if (entry.ppid === childPid) continue;
+    const list = byParent.get(entry.ppid);
+    const row = { pid: childPid, startTicks: entry.startTicks };
+    if (list) list.push(row);
+    else byParent.set(entry.ppid, [row]);
+  }
+  const seen = new Set<number>([pid]);
+  const members: WindowsOwnerTreeMember[] = [];
+  const queue: Array<{ pid: number; startTicks: bigint; depth: number }> = [];
+  let ambiguous = false;
+  const ambiguousPids = new Set<number>();
+  const selfAndAncestors = rootAlive ? new Set<number>() : windowsSelfAndAncestorPids(table);
+  for (const child of byParent.get(pid) ?? []) {
+    if (child.pid === pid || selfAndAncestors.has(child.pid)) continue;
+    if (child.startTicks === null || !/^[1-9]\d*$/.test(child.startTicks)) {
+      ambiguous = true;
+      ambiguousPids.add(child.pid);
+      continue;
+    }
+    const ticks = BigInt(child.startTicks);
+    if (ticks < rootTicks) continue;
+    if (excludeChildAtOrAfter !== undefined && ticks >= excludeChildAtOrAfter) continue;
+    if (!rootAlive && !verified.has(`${child.pid}:${child.startTicks}`)) {
+      ambiguous = true;
+      ambiguousPids.add(child.pid);
+      continue;
+    }
+    if (seen.has(child.pid)) continue;
+    seen.add(child.pid);
+    members.push({ pid: child.pid, startTicks: child.startTicks, depth: 0 });
+    queue.push({ pid: child.pid, startTicks: ticks, depth: 0 });
+  }
+  while (queue.length > 0) {
+    const parent = queue.shift()!;
+    for (const child of byParent.get(parent.pid) ?? []) {
+      if (child.pid === parent.pid) continue;
+      if (child.startTicks === null || !/^[1-9]\d*$/.test(child.startTicks)) {
+        ambiguous = true;
+        ambiguousPids.add(child.pid);
+        continue;
+      }
+      const ticks = BigInt(child.startTicks);
+      if (ticks < parent.startTicks) continue;
+      if (seen.has(child.pid)) continue;
+      seen.add(child.pid);
+      members.push({ pid: child.pid, startTicks: child.startTicks, depth: parent.depth + 1 });
+      queue.push({ pid: child.pid, startTicks: ticks, depth: parent.depth + 1 });
+    }
+  }
+  const orphanPids = new Set<number>();
+  if (!rootAlive && teamPaths.length > 0) {
+    for (const [candidatePid, entry] of table) {
+      if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)
+        || selfAndAncestors.has(candidatePid)) continue;
+      if (entry.startTicks === null || !/^[1-9]\d*$/.test(entry.startTicks)) continue;
+      let ticks: bigint;
+      try {
+        ticks = BigInt(entry.startTicks);
+      } catch {
+        continue;
+      }
+      if (ticks < rootTicks) continue;
+      if (excludeChildAtOrAfter !== undefined && ticks >= excludeChildAtOrAfter) continue;
+      if (!windowsParentLinkIsBroken(table, { pid: candidatePid, ppid: entry.ppid, startTicks: entry.startTicks })) continue;
+      if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths)) continue;
+      orphanPids.add(candidatePid);
+    }
+  }
+  if (ambiguous || orphanPids.size > 0) {
+    const pids = uniquePids([
+      ...(rootAlive ? [pid] : []),
+      ...members.map(member => member.pid),
+      ...ambiguousPids,
+      ...orphanPids,
+    ]);
+    return pids.length > 0 ? { status: 'unknown', pids } : { status: 'unknown' };
+  }
+  if (rootAlive) return { status: 'ours-running', leaderAlive: true, members };
+  if (members.length > 0) return { status: 'ours-running', leaderAlive: false, members };
+  return { status: 'stopped' };
+}
+
+/** Extra time for the helper to stop by itself. Killing it before that could leave the processes it holds suspended. */
+const WINDOWS_TERMINATION_GRACE_MS = 5_000;
+
+/**
+ * Suspends the owner tree, then kills it from the leaves up. At the deadline a thread of its own resumes whatever is
+ * still suspended and ends the helper, even while a process query hangs.
+ */
+export function windowsOwnerTreeTerminationScript(
+  targets: Array<{ pid: number; startTicks: string }>,
+  deadlineMs: number,
+): string {
+  const targetLines = targets
+    .map(target => `  [pscustomobject]@{ Id = ${target.pid}; Ticks = '${target.startTicks}' }`)
+    .join('\n');
+  return [
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Collections.Generic;',
+    'using System.Diagnostics;',
+    'using System.Runtime.InteropServices;',
+    'using System.Threading;',
+    'public static class OmcNative {',
+    '  [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr handle);',
+    '  [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr handle);',
+    '  static readonly List<Process> held = new List<Process>();',
+    '  static bool closed;',
+    '  public static bool Suspend(Process p) {',
+    '    lock (held) {',
+    '      if (closed) return false;',
+    '      if (NtSuspendProcess(p.Handle) == 0) held.Add(p);',
+    '      return true;',
+    '    }',
+    '  }',
+    '  public static void ResumeAll() {',
+    '    lock (held) {',
+    '      closed = true;',
+    '      foreach (Process p in held) { try { if (!p.HasExited) NtResumeProcess(p.Handle); } catch {} }',
+    '      held.Clear();',
+    '    }',
+    '  }',
+    '  public static void StopAfter(int ms) {',
+    '    Thread t = new Thread(() => { Thread.Sleep(ms); ResumeAll(); Environment.Exit(5); });',
+    '    t.IsBackground = true;',
+    '    t.Start();',
+    '  }',
+    '}',
+    '"@',
+    `$deadline = ([DateTime]'1970-01-01').AddMilliseconds(${Math.floor(deadlineMs)})`,
+    '$left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds',
+    'if ($left -le 0) { exit 5 }',
+    '[OmcNative]::StopAfter($left)',
+    '$targets = @(',
+    targetLines,
+    ')',
+    '$owned = @{}',
+    'try {',
+    'foreach ($t in $targets) {',
+    '  $procId = [int]$t.Id; $expected = [string]$t.Ticks',
+    '  try {',
+    '    $p = [System.Diagnostics.Process]::GetProcessById($procId)',
+    '    if ($p.HasExited) { continue }',
+    '    $actual = [string]$p.StartTime.ToUniversalTime().Ticks',
+    '    if ($actual -ne $expected) { continue }',
+    '    if (-not $owned.ContainsKey($procId)) {',
+    '      if (-not [OmcNative]::Suspend($p)) { exit 5 }',
+    '      $owned[$procId] = @{ Process = $p; Depth = 0; StartTicks = $actual }',
+    '    }',
+    '  } catch {}',
+    '}',
+    'for ($pass = 0; $pass -lt 64; $pass++) {',
+    '  $added = $false',
+    '  foreach ($row in Get-CimInstance Win32_Process) {',
+    '    $parent = [int]$row.ParentProcessId; $id = [int]$row.ProcessId',
+    '    if ($owned.ContainsKey($id) -or -not $owned.ContainsKey($parent)) { continue }',
+    '    try {',
+    '      $p = [System.Diagnostics.Process]::GetProcessById($id)',
+    '      if ($p.HasExited) { continue }',
+    '      $start = [string]$p.StartTime.ToUniversalTime().Ticks',
+    '      if (-not $start -or ([bigint]$start -lt [bigint]$owned[$parent].StartTicks)) { continue }',
+    '      if (-not [OmcNative]::Suspend($p)) { exit 5 }',
+    '      $owned[$id] = @{ Process = $p; Depth = ([int]$owned[$parent].Depth + 1); StartTicks = $start }',
+    '      $added = $true',
+    '    } catch {}',
+    '  }',
+    '  if (-not $added) { break }',
+    '}',
+    'if ($owned.Count -eq 0) { exit 2 }',
+    '  $ordered = $owned.Values | Sort-Object -Property Depth -Descending',
+    '  foreach ($entry in $ordered) {',
+    '    try {',
+    '      if (-not $entry.Process.HasExited) { $entry.Process.Kill() }',
+    '    } catch { exit 4 }',
+    '  }',
+    '  foreach ($entry in $ordered) {',
+    '    $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)',
+    '    if (-not $entry.Process.HasExited -and -not $entry.Process.WaitForExit($remaining)) { exit 5 }',
+    '  }',
+    '  exit 0',
+    '} catch {',
+    '  exit 6',
+    '} finally {',
+    '  [OmcNative]::ResumeAll()',
+    '}',
+  ].join('\n');
+}
+
+export async function runWindowsOwnerTreeTermination(
+  targets: Array<{ pid: number; startTicks: string }>,
+  timeoutMs: number,
+): Promise<'terminated' | 'already-dead' | 'unknown' | 'deadline-exceeded'> {
+  if (targets.length === 0) return 'already-dead';
+  for (const target of targets) {
+    if (!Number.isSafeInteger(target.pid) || target.pid <= 1 || target.pid === process.pid
+      || !/^[1-9]\d*$/.test(target.startTicks)) return 'unknown';
+  }
+  const deadline = Date.now() + timeoutMs;
+  try {
+    await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+      windowsOwnerTreeTerminationScript(targets, deadline)], {
+      encoding: 'utf8', timeout: Math.max(1, Math.floor(timeoutMs)) + WINDOWS_TERMINATION_GRACE_MS, windowsHide: true, maxBuffer: 1024 * 1024,
+    });
+    return 'terminated';
+  } catch (error: unknown) {
+    const status = (error as { status?: number; code?: number }).status ?? (error as { code?: number }).code;
+    if (status === 2) return 'already-dead';
+    if (status === 5) return 'deadline-exceeded';
+    if (Date.now() >= deadline) return 'deadline-exceeded';
+    return 'unknown';
+  }
+}
