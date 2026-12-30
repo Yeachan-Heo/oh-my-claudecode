@@ -26,6 +26,19 @@ export const CONTRACT_ROLES = new Set([
     'security-reviewer',
     'test-engineer',
 ]);
+/**
+ * Reviewer roles judge the work and do not publish it: under the team PR flow they get no publication step and no PR line. A
+ * test-engineer writes code, so it is not one of them.
+ */
+export const REVIEWER_ROLES = new Set([
+    'critic',
+    'code-reviewer',
+    'security-reviewer',
+]);
+/** The PR-flow base branch of a task of this role: undefined for a reviewer role, so its instruction has no publication step and no PR line. */
+export function prFlowPublishBase(role, base) {
+    return role && REVIEWER_ROLES.has(role) ? undefined : base;
+}
 const VALID_VERDICTS = new Set(['approve', 'revise', 'reject']);
 const VALID_SEVERITIES = new Set(['critical', 'major', 'minor', 'nit']);
 /**

@@ -218,6 +218,45 @@ export function setPriorityContext(directory, content, config = DEFAULT_CONFIG) 
         return { success: false };
     }
 }
+// True when the body already holds the note as whole lines; line endings do not matter.
+function bodyHoldsNote(body, note) {
+    return `\n${body.replace(/\r\n/g, "\n")}\n`.includes(`\n${note.replace(/\r\n/g, "\n")}\n`);
+}
+/**
+ * Add an agent note to the end of Priority Context without replacing the user's text. The section stays within
+ * priorityMaxChars; a note that does not fit goes to MANUAL, so nothing is dropped.
+ */
+export function addPriorityNote(directory, content, config = DEFAULT_CONFIG) {
+    if (!existsSync(getNotepadPath(directory))) {
+        if (!initNotepad(directory)) {
+            return false;
+        }
+    }
+    const notepadPath = getNotepadPath(directory);
+    const note = keepInsideNote(content.trim());
+    try {
+        const appended = withFileLockSync(lockPathFor(notepadPath), () => {
+            const section = findSection(readFileSync(notepadPath, "utf-8"), PRIORITY_HEADER);
+            if (!section) {
+                return false;
+            }
+            // A repeated tag from the same agent output: the note is already in Priority Context.
+            if (bodyHoldsNote(section.body, note)) {
+                return true;
+            }
+            const next = section.body ? `${section.body}${section.eol}${note}` : note;
+            if (next.length > config.priorityMaxChars) {
+                return false;
+            }
+            atomicWriteFileSync(notepadPath, section.replace(next));
+            return true;
+        }, { timeoutMs: 5000 });
+        return appended || addManualEntry(directory, content);
+    }
+    catch {
+        return false;
+    }
+}
 /**
  * Add entry to Working Memory with timestamp
  */
@@ -273,13 +312,39 @@ export function pruneOldEntries(directory, daysOld = DEFAULT_CONFIG.workingMemor
                 return { pruned: 0, remaining: 0 };
             }
             const { body } = section;
+            // Calculate cutoff date. Days are counted in UTC, like the entry times.
+            const cutoff = new Date();
+            cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
+            // A comment may hide old dated lines. It cannot run across a recent entry heading unless it
+            // opens inside a recent entry: then the hidden lines are only not-pruned text, so no recent
+            // text is removed. An unclosed `<!--` in an old note still cannot swallow the newer entries.
+            const headings = [...body.matchAll(/^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm)].map((heading) => ({
+                at: heading.index,
+                recent: new Date(`${heading[1]}Z`) >= cutoff,
+            }));
+            const commentEnd = (open) => {
+                const close = body.indexOf("-->", open + 4);
+                if (close < 0)
+                    return 0;
+                const crossesRecent = headings.some((h) => h.recent && h.at > open && h.at < close);
+                const opener = headings.filter((h) => h.at < open).at(-1);
+                if (crossesRecent && !opener?.recent)
+                    return 0;
+                return close + 3;
+            };
             // Match visible timestamps outside comments, but keep offsets into the original text.
             const entryHeading = /^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$/;
             const entries = [];
             let start = 0;
-            for (const token of body.matchAll(/<!--[\s\S]*?-->|\r?\n|$/g)) {
-                if (token[0].startsWith("<!--"))
+            let hiddenUntil = 0;
+            for (const token of body.matchAll(/<!--|\r?\n|$/g)) {
+                if (token.index < hiddenUntil)
                     continue;
+                if (token[0] === "<!--") {
+                    // An unclosed or blocked `<!--` is plain text and is left for the next token.
+                    hiddenUntil = commentEnd(token.index);
+                    continue;
+                }
                 const line = body.slice(start, token.index);
                 const heading = entryHeading.exec(line.replace(HTML_COMMENTS, ""));
                 if (heading) {
@@ -287,9 +352,6 @@ export function pruneOldEntries(directory, daysOld = DEFAULT_CONFIG.workingMemor
                 }
                 start = token.index + token[0].length;
             }
-            // Calculate cutoff date. Days are counted in UTC, like the entry times.
-            const cutoff = new Date();
-            cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
             // Copy retained ranges verbatim so pruning cannot change Markdown indentation.
             const kept = [];
             let from = 0;

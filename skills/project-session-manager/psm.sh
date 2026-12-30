@@ -224,8 +224,9 @@ psm_render_precheck() {
 psm_consent_prepare_worktree() {
     local local_repo="$1" alias="$2" pr_number="$3" access="$4" head_sha="$5"
     local session_id="${alias}:pr-${pr_number}"
-    local worktree_path session_json registered_access registered_sha registered_tmux
-    worktree_path="$(psm_get_worktree_root)/${alias}/pr-${pr_number}"
+    local worktree_path session_json registered_access registered_sha registered_tmux worktree_root
+    worktree_root="$(psm_get_worktree_root)" || return 1
+    worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
     session_json=$(psm_get_session "$session_id")
 
     if [[ -z "$session_json" ]]; then
@@ -526,6 +527,9 @@ cmd_review() {
         if [[ "$consent_on" == 1 ]]; then export GIT_LFS_SKIP_SMUDGE=1; fi
         psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch" "$precheck_sha" "$review_skip_deps"
     ) || worktree_rc=$?
+    if [[ "$worktree_rc" -ne 0 && -z "$worktree_result" ]]; then
+        return 1
+    fi
 
     local worktree_status
     local worktree_path
@@ -589,6 +593,7 @@ cmd_review() {
     local session_id="${alias}:pr-${pr_number}"
     local session_name=$(psm_tmux_name_from_id "$session_id")
     local review_started=0
+    local claude_attempted=0
 
     if [[ "$no_tmux" != "true" ]]; then
         log_info "Creating tmux session..."
@@ -611,6 +616,7 @@ cmd_review() {
             if [[ "$no_claude" != "true" ]]; then
                 log_info "Launching Claude Code..."
                 local launch_result launch_status launch_session launch_prompt
+                claude_attempted=1
                 launch_result=$(psm_launch_claude "$session_name" "$context_rel" "$review_claude_args") || log_warn "Review prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
                 IFS='|' read -r launch_status launch_session launch_prompt <<< "$launch_result"
                 # Without a context file nothing waits for Claude's prompt, so the start is not confirmed.
@@ -624,7 +630,7 @@ cmd_review() {
     fi
 
     # The read-only settings reach only the claude this review starts; one started by hand in the worktree has no restriction.
-    if [[ "$review_access" == readonly && ( "$no_claude" == "true" || "$no_tmux" == "true" ) ]]; then
+    if [[ "$review_access" == readonly && "$claude_attempted" -ne 1 ]]; then
         log_warn "Claude was not started with the read-only settings; a claude you start by hand in this worktree is not restricted."
     fi
 
@@ -875,6 +881,9 @@ cmd_fix() {
     log_info "Creating worktree and branch..."
     local worktree_result worktree_rc=0
     worktree_result=$(psm_create_issue_worktree "$local_path" "$alias" "$issue_number" "$slug" "$base") || worktree_rc=$?
+    if [[ "$worktree_rc" -ne 0 && -z "$worktree_result" ]]; then
+        return 1
+    fi
 
     local worktree_status worktree_path branch_name
     IFS='|' read -r worktree_status worktree_path branch_name <<< "$worktree_result"
@@ -973,6 +982,9 @@ cmd_feature() {
     log_info "Creating worktree and branch..."
     local worktree_result worktree_rc=0
     worktree_result=$(psm_create_feature_worktree "$local_path" "$project" "$feature_name" "$base") || worktree_rc=$?
+    if [[ "$worktree_rc" -ne 0 && -z "$worktree_result" ]]; then
+        return 1
+    fi
 
     local worktree_status worktree_path branch_name
     IFS='|' read -r worktree_status worktree_path branch_name <<< "$worktree_result"
@@ -1189,7 +1201,8 @@ cmd_status() {
 
     # Check if we're in a worktree
     local cwd=$(pwd)
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
 
     if [[ "$cwd" == "$worktree_root"* ]]; then
         local meta_file="${cwd}/.psm-session.json"

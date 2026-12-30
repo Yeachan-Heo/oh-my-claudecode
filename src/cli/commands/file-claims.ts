@@ -8,7 +8,7 @@ import { join, resolve } from 'path';
 import { Command } from 'commander';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
-import { listFileClaims, releaseFileClaim } from '../../../scripts/lib/file-edit-claims.mjs';
+import { claimTime, listFileClaims, releaseFileClaim } from '../../../scripts/lib/file-edit-claims.mjs';
 
 export interface LocksOptions {
   /** Project directory; the current directory by default. */
@@ -41,7 +41,7 @@ export function listLocks(options: LocksOptions = {}): number {
   }
   for (const claim of claims) {
     const owner = claim.owner.agent_id === 'main' ? 'main thread' : `agent ${claim.owner.agent_id}`;
-    console.log(`${claim.live ? 'live ' : 'stale'} ${claim.path}  ${owner}  since ${new Date(claim.claimed_at).toISOString()}`);
+    console.log(`${claim.live ? 'live ' : 'stale'} ${claim.path}  ${owner}  since ${claimTime(claim.claimed_at)}`);
   }
   return 0;
 }

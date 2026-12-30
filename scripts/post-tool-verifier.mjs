@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
+import { downscaledCopyPath, downscaledSourceStateName, imageMaxPx, isDownscaleSource, takeDownscaledSource } from './lib/png-resize.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -41,6 +42,7 @@ import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars, pressureStaticChars, pressureTextCost, readAcceptedTokens, recordAcceptedTokens, withPressureLock } from './lib/pressure-output.mjs';
+import { claimAdvisoryMark, hasSessionFlag, removeSessionMarks, setSessionFlag } from './lib/advisory-marks.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { maskSecretLiterals, maskStoredSecretsWith } from './lib/secret-mask.mjs';
@@ -267,6 +269,9 @@ function plainMap(value) {
   return Object.assign(Object.create(null), isRecord(value) ? value : {});
 }
 
+// The statistics file is read and written by every PostToolUse call without a lock: counting may lose a count under parallel hooks.
+// The once-per-session marks are separate files (scripts/lib/advisory-marks.mjs), so they do not depend on this file.
+
 // Load session statistics
 function loadStats() {
   try {
@@ -298,7 +303,7 @@ function saveStats(stats) {
 }
 
 // Update stats for this session
-function updateStats(toolName, sessionId, projectRoot) {
+function updateStats(toolName, sessionId, projectRoot, agentReminderMain = false) {
   const stats = loadStats();
 
   if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
@@ -317,8 +322,13 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.updated_at = Math.floor(Date.now() / 1000);
   // Set once: a later call that ran after a `cd` must not move the session to another project.
   if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // The agent reminder (OMC_AGENT_REMINDER=1) counts the main session's own searches; a subagent's calls are not counted.
+  if (agentReminderMain && AGENT_REMINDER_SEARCH_TOOLS.has(toolName.toLowerCase())) {
+    session.agent_reminder_searches = (session.agent_reminder_searches || 0) + 1;
+  }
 
   const sessionEntries = Object.entries(stats.sessions);
+  const dropped = [];
   if (sessionEntries.length > MAX_SESSION_STATS) {
     sessionEntries
       .filter(([id]) => id !== sessionId)
@@ -326,11 +336,34 @@ function updateStats(toolName, sessionId, projectRoot) {
         (right?.updated_at || right?.started_at || 0) - (left?.updated_at || left?.started_at || 0)
       )
       .slice(MAX_SESSION_STATS - 1)
-      .forEach(([id]) => delete stats.sessions[id]);
+      .forEach(([id]) => {
+        delete stats.sessions[id];
+        dropped.push(id);
+      });
   }
 
+  // The statistics go first: a marks directory removed before a failed save would leave the session counted with no marks.
   saveStats(stats);
+  // A marks directory that survives this (a failed removal) is left to the age sweep at session start.
+  for (const id of dropped) {
+    try { removeSessionMarks(cfgDir, id); } catch { /* see above */ }
+  }
   return session.tool_counts[toolName];
+}
+
+// Repeated successful-tool reminders are guidance for the first call, not once per call: a long session would add the same
+// text on every Read/Edit. The first emission per session leaves a mark file (scripts/lib/advisory-marks.mjs); a subagent's mark
+// is kept apart by its agent_id, so each of them is shown the reminder once. Without a session id nothing is recorded, so such
+// a reminder is shown on every call: a record under a shared placeholder id would hide it from every later session without an id.
+// A mark that cannot be written shows the reminder: it repeats rather than hiding a tool result.
+function claimAdvisory(sessionId, key, agentId = '') {
+  if (!key) return true;
+  if (typeof sessionId !== 'string' || sessionId === '') return true;
+  try {
+    return claimAdvisoryMark(cfgDir, sessionId, agentId, key);
+  } catch {
+    return true;
+  }
 }
 
 // Read bash history config (default: enabled)
@@ -852,10 +885,9 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, 
   if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
     const label = stalenessLabelOf(jevResult.answer);
     const heuristicAction = action;
-    // Map staleness to action: fresh/recent -> none, aging -> warn, stale -> compact
-    if (label === 'fresh' || label === 'recent') {
-      action = 'none';
-    } else if (label === 'aging') {
+    // Map staleness to action: aging -> warn, stale -> compact. A fresh or recent answer keeps the heuristic action: it judges the
+    // result that just came in, not how full the context is, so it never silences the warning.
+    if (label === 'aging') {
       action = 'warn';
     } else if (label === 'stale') {
       action = 'compact';
@@ -867,11 +899,6 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, 
   }
 
   // Build message based on the computed action
-  if (action === 'none') {
-    if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'none' });
-    return '';
-  }
-
   const now = Date.now();
   const sessionId = data.session_id || data.sessionId || 'unknown';
   // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1 a Jev "stale" answer below the critical threshold stays a warning.
@@ -1304,6 +1331,22 @@ function getAgentCompletionSummary(directory, quietLevel = QUIET_LEVEL, sessionI
   return '';
 }
 
+// OMC_AGENT_REMINDER=1 (off by default): a main-session search (Grep, Glob, WebFetch, WebSearch) that comes after more than
+// AGENT_REMINDER_SEARCH_THRESHOLD searches in the session, with no Agent or Task call yet, shows once per session that a wider
+// search can go to an agent. The threshold is the one read-extensive uses (toolCount > 10). The reminder never blocks.
+const AGENT_REMINDER_SEARCH_TOOLS = new Set(['grep', 'glob', 'webfetch', 'websearch']);
+const AGENT_REMINDER_SEARCH_THRESHOLD = 10;
+
+// The main session's searches so far and whether it has delegated: the count is in the statistics, the delegation is a flag file that
+// a parallel hook cannot overwrite.
+function agentReminderCounts(sessionId) {
+  const session = loadStats().sessions[sessionId];
+  return {
+    searches: isRecord(session) ? Number(session.agent_reminder_searches) || 0 : 0,
+    delegated: hasSessionFlag(cfgDir, sessionId, 'delegated'),
+  };
+}
+
 // Generate contextual message
 function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, options = {}) {
   const {
@@ -1312,8 +1355,10 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     structuredWriteSuccess = false,
     structuredWriteFailure = false,
     toolInput = {},
+    agentReminder = null,
   } = options;
   let message = '';
+  let advisoryKey = '';
   const normalizedToolName = isAgentDelegationTool(toolName)
     ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
     : (/^bash$/i.test(toolName) ? 'Bash' : toolName); // a lowercase "bash" name gets the same failure checks as "Bash"
@@ -1329,6 +1374,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         message = 'Command failed. Please investigate the error and fix before continuing.';
       } else if (QUIET_LEVEL < 2 && isBackgroundToolInvocation(toolInput)) {
         message = 'Background operation detected. Remember to verify results before proceeding.';
+        advisoryKey = 'bash-background';
       }
       break;
 
@@ -1344,15 +1390,19 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         (isBackgroundToolInvocation(toolInput) || detectAnnouncedBackgroundLaunch(toolOutput))
       ) {
         message = 'Background task launched. Check the results when it finishes; if the completion notification lists an output file, read it for details.';
-      } else if (QUIET_LEVEL < 2 && toolCount > 5) {
+        advisoryKey = 'agent-background';
+      } else if (QUIET_LEVEL < 2 && toolCount > 5 && isAgentDelegationTool(toolName)) {
         message = `Multiple tasks delegated (${toolCount} total). Track their completion status.`;
+        advisoryKey = 'agent-many';
       }
       if (wasTruncated) {
         const truncationNote = `Agent result stream clipped for context safety (${rawLength} chars). Synthesize only key outcomes in main session.`;
         message = message ? `${message} | ${truncationNote}` : truncationNote;
+        advisoryKey = '';
       }
       if (agentSummary) {
         message = message ? `${message} | ${agentSummary}` : agentSummary;
+        advisoryKey = '';
       }
       break;
     }
@@ -1376,6 +1426,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         message = 'Edit operation failed. Verify file exists and content matches exactly.';
       } else if (QUIET_LEVEL === 0) {
         message = 'Code modified. Verify changes work as expected before marking complete.';
+        advisoryKey = 'edit-verify';
       }
       break;
 
@@ -1384,39 +1435,53 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         message = 'Write operation failed. Check file permissions and directory existence.';
       } else if (QUIET_LEVEL === 0) {
         message = 'File written. Test the changes to ensure they work correctly.';
+        advisoryKey = 'write-verify';
       }
       break;
 
     case 'TodoWrite':
       if (QUIET_LEVEL === 0 && /created|added/i.test(toolOutput)) {
         message = 'Todo list updated. Proceed with next task on the list.';
+        advisoryKey = 'todo-updated';
       } else if (QUIET_LEVEL === 0 && /completed|done/i.test(toolOutput)) {
         message = 'Task marked complete. Continue with remaining todos.';
+        advisoryKey = 'todo-completed';
       } else if (QUIET_LEVEL === 0 && /in_progress/i.test(toolOutput)) {
         message = 'Task marked in progress. Focus on completing this task.';
+        advisoryKey = 'todo-in-progress';
       }
       break;
 
     case 'Read':
       if (QUIET_LEVEL === 0 && toolCount > 10) {
         message = `Extensive reading (${toolCount} files). Consider using Grep for pattern searches.`;
+        advisoryKey = 'read-extensive';
       }
       break;
 
     case 'Grep':
       if (QUIET_LEVEL === 0 && /^0$|no matches/i.test(toolOutput)) {
         message = 'No matches found. Verify pattern syntax or try broader search.';
+        advisoryKey = 'grep-no-matches';
       }
       break;
 
     case 'Glob':
       if (QUIET_LEVEL === 0 && (!toolOutput.trim() || /no files/i.test(toolOutput))) {
         message = 'No files matched pattern. Verify glob syntax and directory.';
+        advisoryKey = 'glob-no-files';
       }
       break;
   }
 
-  return message;
+  // The agent reminder only fills an empty message, so it never replaces another note of the same call.
+  if (!message && agentReminder && QUIET_LEVEL === 0 && AGENT_REMINDER_SEARCH_TOOLS.has(toolName.toLowerCase())
+    && !agentReminder.delegated && agentReminder.searches > AGENT_REMINDER_SEARCH_THRESHOLD) {
+    message = 'A wider search can be delegated to an agent (the Agent tool), which keeps its results out of this session.';
+    advisoryKey = 'agent-reminder';
+  }
+
+  return { message, advisoryKey };
 }
 
 function combineMessages(...messages) {
@@ -1614,6 +1679,24 @@ function readInputBeforeSkeleton(toolInput, directory, omcRoot) {
   } catch {
     return toolInput;
   }
+}
+
+// OMC_IMAGE_DOWNSCALE: a Read of a large PNG runs on its copy in <state>/images (PreToolUse updatedInput), and PostToolUse gets the copy's path.
+// PreToolUse remembers the source path of each rewrite in a session state file (image-source-*-state.json), so a copy counts for the file
+// that Read was made from. The source still has to be a downscale source of at most MAX_SOURCE_BYTES and still hash to the copy: a picture
+// changed after the read does not count.
+async function readInputBeforeImageCopy(toolInput, directory, omcRoot, sessionId, toolUseId) {
+  if (typeof toolInput?.file_path !== 'string') return toolInput;
+  const file = resolve(directory, toolInput.file_path);
+  const stateDir = resolve(omcRoot, 'state');
+  if (dirname(file) !== join(stateDir, 'images')) return toolInput;
+  const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(toolUseId || basename(file)), sessionId, { omcRoot });
+  const source = takeDownscaledSource(sessionScopedPath, file);
+  if (!source || !isDownscaleSource(source)) return toolInput;
+  try {
+    if (downscaledCopyPath(stateDir, readFileSync(source), imageMaxPx(process.env.OMC_IMAGE_MAX_PX)) === file) return { ...toolInput, file_path: source };
+  } catch { /* a source that cannot be read is no source of this copy */ }
+  return toolInput;
 }
 
 // The command of a Bash call, or null. The input is either the object of the call or its command text. A secret proxy wrapper is
@@ -2107,7 +2190,8 @@ async function main() {
         const { sessionScopedPath: prerequisiteStatePath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', prerequisiteSessionId, { omcRoot: prerequisiteOmcRoot });
         if (prerequisiteStatePath && existsSync(prerequisiteStatePath)) {
           const { recordPromptPrerequisiteProgressOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'prompt-prerequisites.mjs')).href);
-          await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput: readInputBeforeSkeleton(toolInput, directory, prerequisiteOmcRoot) });
+          const readInput = await readInputBeforeImageCopy(readInputBeforeSkeleton(toolInput, directory, prerequisiteOmcRoot), directory, prerequisiteOmcRoot, prerequisiteSessionId, data.tool_use_id || data.toolUseId);
+          await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput: readInput });
         }
       } catch { /* best-effort: a failed record leaves the progress as it was */ }
     }
@@ -2233,7 +2317,14 @@ async function main() {
 
     // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
     // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
+    // The agent reminder (OMC_AGENT_REMINDER=1) is for the main session with a real session id: without one nothing is counted or shown.
+    const agentReminderMain = process.env.OMC_AGENT_REMINDER === '1' && Boolean(data.session_id || data.sessionId)
+      && !data.agent_id && !data.agentId;
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory), agentReminderMain);
+    if (agentReminderMain && isAgentDelegationTool(toolName)) {
+      // A failed write leaves the flag unset: the reminder may then show after a delegation, which is the fail-open side.
+      try { setSessionFlag(cfgDir, sessionId, 'delegated'); } catch { /* see above */ }
+    }
 
     // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript, and the
     // session's unread review notes are shown with this call's output (scripts/lib/advisor.mjs).
@@ -2420,14 +2511,19 @@ async function main() {
     const stateRootForCompose = compressMode() || pressureOn ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pressure = pressureOn ? await resolveAutoCompactAnchor(data, directory) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
+    const generated = generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
+      wasTruncated,
+      rawLength: rawOutput.length,
+      structuredWriteSuccess,
+      structuredWriteFailure,
+      toolInput,
+      agentReminder: agentReminderMain ? agentReminderCounts(sessionId) : null,
+    });
+    const advisoryMessage = generated.advisoryKey && !claimAdvisory(data.session_id || data.sessionId || '', generated.advisoryKey, data.agent_id || data.agentId || '')
+      ? ''
+      : generated.message;
     const baseMessage = combineMessages(
-      generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
-        wasTruncated,
-        rawLength: rawOutput.length,
-        structuredWriteSuccess,
-        structuredWriteFailure,
-        toolInput,
-      }),
+      advisoryMessage,
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
       loopWarning,
       stallWarning?.note,

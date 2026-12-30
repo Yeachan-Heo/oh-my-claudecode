@@ -1,7 +1,7 @@
 # TypeScript patterns
 
 Read these examples before applying [TypeScript best practices](../SKILL.md).
-Use the type system discipline in [principles](../../principles/SKILL.md#type-system-discipline).
+Load and use the type system discipline in [principles](../../principles/SKILL.md#type-system-discipline) through `skill-router`.
 The examples use Zod because it is already installed in this repository.
 Reuse an existing schema before defining another one.
 

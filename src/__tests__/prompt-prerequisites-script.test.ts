@@ -3,10 +3,12 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
 import { clearWorktreeCache } from '../lib/worktree-paths.js';
 import { withStateFileMutationLock } from '../lib/mode-state-io.js';
+import { encodePng } from '../../scripts/lib/png-resize.mjs';
 
 // The real hook scripts run over stdin, with the built package beside them. Every sandbox is a git repository with its own HOME, so no
 // config or state of the machine is read or written. Each assertion that a state is gone comes after a check that it was there.
@@ -20,6 +22,10 @@ const EDIT = { file_path: 'src/notes.md', old_string: 'Notes', new_string: 'Note
 const ENABLED = { promptPrerequisites: { enabled: true } };
 const AUTOPILOT_PROMPT = 'autopilot fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n';
 const OFF = { OMC_HOOK_DISPATCHER: 'off' };
+// The hook makes no PNG copy where an organization policy source exists (see png-resize.test.ts). The copy tests are skipped there, judged with the
+// environment the hook child gets (DOWNSCALE clears the two policy path variables).
+const { orgPolicyPresent } = createRequire(import.meta.url)('../../scripts/provider/lib/settings.cjs');
+const copyOff = orgPolicyPresent(join(tmpdir(), 'omc-prereq-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
 
 interface Sandbox {
   base: string;
@@ -354,6 +360,21 @@ describe('prompt prerequisites on the plugin hooks', () => {
       expect(stateJson(stateOf(sb) as string)).toEqual(before);
     });
 
+    it('records the read under the skeleton path when the skeleton file is gone', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
+      submit(sb, PROMPT);
+      const first = preTool(sb, 'Read', { file_path: 'src/big.ts' }, SKELETON);
+      const skeletonPath = String(first.hookSpecificOutput?.updatedInput?.file_path);
+      const statePath = stateOf(sb) as string;
+      const state = stateJson(statePath);
+      writeFileSync(statePath, JSON.stringify({ ...state, required_file_paths: [...state.required_file_paths, skeletonPath] }));
+      expect(existsSync(skeletonPath)).toBe(true);
+      rmSync(skeletonPath);
+      postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
+      expect(stateJson(statePath).completed_file_paths).toEqual([skeletonPath]);
+    });
+
     it('leaves the required file open when the skeleton header is invalid', () => {
       const sb = sandbox(ENABLED);
       writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
@@ -366,6 +387,75 @@ describe('prompt prerequisites on the plugin hooks', () => {
       const out = postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
       expect(out.continue).not.toBe(false);
       expect(stateJson(stateOf(sb) as string)).toEqual(before);
+    });
+  });
+
+  it('saves no requirement on a binary file that Read does not open, and keeps the images Read shows and PDFs', () => {
+    const sb = sandbox(ENABLED);
+    writeFileSync(join(sb.project, 'src', 'app.db'), Buffer.from([0x53, 0x51, 0x4c, 0x00]));
+    writeFileSync(join(sb.project, 'src', 'scan.bmp'), Buffer.from([0x42, 0x4d, 0x00, 0x00]));
+    writeFileSync(join(sb.project, 'src', 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(sb.project, 'src', 'photo.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    writeFileSync(join(sb.project, 'src', 'guide.pdf'), '%PDF-1.4\n');
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/app.db`, `src/scan.bmp`, `src/shot.png`, `src/photo.jpg` and `src/guide.pdf` before editing.\n');
+    const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
+    expect(required).toEqual(['guide.pdf', 'notes.md', 'photo.jpg', 'shot.png']);
+  });
+
+  // A file whose extension is not on the binary-extension list is judged by its first 8 KB: a NUL byte there makes it binary, so no
+  // requirement is saved for it. A NUL byte after those 8 KB does not.
+  it('saves no requirement on a file with a NUL byte in its first 8 KB, and keeps a text file or one whose NUL comes later', () => {
+    const sb = sandbox(ENABLED);
+    writeFileSync(join(sb.project, 'src', 'blob.raw'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
+    writeFileSync(join(sb.project, 'src', 'plain.txt'), 'just text\n');
+    writeFileSync(join(sb.project, 'src', 'late-nul.txt'), Buffer.concat([Buffer.alloc(8192, 0x61), Buffer.from([0x00])]));
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/blob.raw`, `src/plain.txt` and `src/late-nul.txt` before editing.\n');
+    const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
+    expect(required).toEqual(['late-nul.txt', 'notes.md', 'plain.txt']);
+  });
+
+  // OMC_IMAGE_DOWNSCALE: a full Read of a large PNG runs on its copy in <state>/images, named by a hash of the bytes it was made from. PostToolUse
+  // gets the copy's path. The copy counts for the PNG it was made from, and for no other picture.
+  describe('a Read that OMC_IMAGE_DOWNSCALE copied', () => {
+    const DOWNSCALE = { OMC_IMAGE_DOWNSCALE: '1', CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' };
+    const PROMPT = 'ralph fix src/wide.png, ok?\n\n## CONTEXT\nRead `src/wide.png` and `src/notes.md` before editing.\n';
+    const completedNames = (path: string): string[] => stateJson(path).completed_file_paths.map((file) => basename(file));
+    const picture = (value: number): Buffer => encodePng({ width: 1200, height: 800, data: new Uint8Array(1200 * 800 * 4).fill(value) });
+    const copyOf = (out: HookOutput): string => String(out.hookSpecificOutput?.updatedInput?.file_path);
+
+    it.skipIf(copyOff)('counts the required PNG read as its copy', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'wide.png'), picture(180));
+      submit(sb, PROMPT);
+      const copyPath = copyOf(preTool(sb, 'Read', { file_path: 'src/wide.png' }, DOWNSCALE));
+      expect(copyPath).toMatch(/[\\/]state[\\/]images[\\/][0-9a-f]{12}\.png$/);
+      expect(completedNames(stateOf(sb) as string)).toEqual([]);
+      postTool(sb, 'Read', { file_path: copyPath }, DOWNSCALE);
+      expect(completedNames(stateOf(sb) as string)).toEqual(['wide.png']);
+      postTool(sb, 'Read', { file_path: 'src/notes.md' });
+      expect(stateOf(sb)).toBeUndefined();
+    });
+
+    it.skipIf(copyOff)('does not count the copy of another picture', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'wide.png'), picture(180));
+      writeFileSync(join(sb.project, 'src', 'other.png'), picture(90));
+      submit(sb, PROMPT);
+      const otherCopy = copyOf(preTool(sb, 'Read', { file_path: 'src/other.png' }, DOWNSCALE));
+      expect(otherCopy).toMatch(/[\\/]state[\\/]images[\\/][0-9a-f]{12}\.png$/);
+      postTool(sb, 'Read', { file_path: otherCopy }, DOWNSCALE);
+      expect(completedNames(stateOf(sb) as string)).toEqual([]);
+    });
+
+    it.skipIf(copyOff)('does not count the copy of a picture that changed after it was read', () => {
+      const sb = sandbox(ENABLED);
+      const source = join(sb.project, 'src', 'wide.png');
+      writeFileSync(source, picture(180));
+      submit(sb, PROMPT);
+      const copyPath = copyOf(preTool(sb, 'Read', { file_path: 'src/wide.png' }, DOWNSCALE));
+      writeFileSync(source, picture(90));
+      postTool(sb, 'Read', { file_path: copyPath }, DOWNSCALE);
+      expect(completedNames(stateOf(sb) as string)).toEqual([]);
     });
   });
 

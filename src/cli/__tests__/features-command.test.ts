@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import { ADAPTERS } from '../../features/feature-panel/adapters/index.js';
 import { diagnoseFeature } from '../../features/feature-panel/diagnose.js';
 import { applyChangesWith } from '../../features/feature-panel/panel.js';
-import { REGISTRY } from '../../features/feature-panel/registry.js';
+import { catalog } from '../../features/feature-panel/catalog.js';
+import { conflictsOfFeature, placesOfFeature } from '../commands/features-bundle.js';
+import { loadableVariables, REGISTRY } from '../../features/feature-panel/registry.js';
 import { featuresCommand } from '../commands/features.js';
 import { loadedFromSettings } from '../settings-env.js';
 import type { ChangeResult, ScreenDeps } from '../../features/feature-panel/types.js';
@@ -122,6 +124,7 @@ describe('omc features', () => {
 
   beforeEach(() => {
     // The panel reads the shell and the project: the developer's variables and project files must not change what these tests see.
+    delete process.env.CLAUDECODE;
     savedOmc = {};
     for (const name of Object.keys(process.env)) {
       if (name.startsWith('OMC_')) {
@@ -215,14 +218,15 @@ describe('omc features', () => {
       expect(stdout.join('\n')).toBe(bare);
     });
 
-    it('lists every registry feature with its state, and list --json has only id, title, state and missing', async () => {
+    it('lists every registry feature with its state, and list --json has only id, title, state, effective and missing', async () => {
       await run('list', '--json');
       expect(exitCodeNow()).toBe(0);
       const parsed = JSON.parse(stdout.join('\n')) as { features: Array<Record<string, unknown>> };
       expect(parsed.features.map((feature) => feature.id)).toEqual(REGISTRY.features.map((feature) => feature.id));
       for (const feature of parsed.features) {
-        expect(Object.keys(feature).sort()).toEqual(['id', 'missing', 'state', 'title']);
+        expect(Object.keys(feature).sort()).toEqual(['effective', 'id', 'missing', 'state', 'title']);
         expect(['on', 'off', 'not set', 'other']).toContain(feature.state);
+        expect(['on', 'off', 'depends', 'custom']).toContain(feature.effective);
       }
       expect(stdout.join('\n')).not.toContain('"settings"');
     });
@@ -280,6 +284,73 @@ describe('omc features', () => {
       expect(text).toContain(`Mode: ${sample.modes[0]}`);
       expect(text).toContain(`Modes: ${sample.modes[0]} (`);
       expect(text).toContain(`Change: omc features set ${sample.feature} ${sample.name} on|off|${sample.modes.join('|')}`);
+    });
+
+    it('show of a list in settings.json with a value that is not text gives the way by hand, and no Turn on or off line', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_ENABLE_TOOLS: ['homeassistant', 3] } }));
+      process.env.OMC_ENABLE_TOOLS = 'homeassistant';
+      await run('show', 'tools-homeassistant');
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain('How to set it: Fix it by hand in settings.json.');
+      expect(text).not.toContain('Turn on or off:');
+      expect(text).not.toContain('Change: omc features');
+      expect(text).not.toContain('Reset: omc features');
+    });
+
+    it('show of a plain list in settings.json gives the Turn on or off line and no way by hand', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_ENABLE_TOOLS: 'homeassistant' } }));
+      await run('show', 'tools-homeassistant');
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain('Turn on or off: omc features enable|disable tools-homeassistant');
+      expect(text).not.toContain('How to set it:');
+    });
+
+    it('show of a feature in a bundle prints its guide, its place in the bundle, and the JSON fields for them', async () => {
+      const guide = catalog.guides.features.telegram;
+      expect(guide).toBeDefined();
+      await run('show', 'telegram');
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain(`Does: ${guide.does}`);
+      expect(text).toContain(`When: ${guide.when}`);
+      expect(text).toContain(`After: ${guide.after}`);
+      expect(text).toContain('Bundles:\n  Chat notifications (chat-notifications): a route of Where the messages go');
+      expect(text).not.toContain('Conflicts:');
+
+      stdout = [];
+      await run('show', 'telegram', '--json');
+      const parsed = JSON.parse(stdout.join('\n')) as Record<string, unknown>;
+      expect(parsed).toMatchObject({ id: 'telegram', state: 'not set', guide, conflicts: [] });
+      // Telegram is also a place of two other bundles (uses), so only its route in chat-notifications is named here.
+      expect(parsed.bundle).toContainEqual({ id: 'chat-notifications', title: 'Chat notifications', role: 'route', choice: 'Where the messages go' });
+    });
+
+    it('show --json gives each setting the description of the guides, when it has one', async () => {
+      const described = REGISTRY.settings.find((setting) => catalog.guides.options[setting.name] !== undefined);
+      expect(described).toBeDefined();
+      if (described === undefined) return;
+      await run('show', described.feature, '--json');
+      const parsed = JSON.parse(stdout.join('\n')) as { settings: Array<{ name: string; description?: string }> };
+      const entry = parsed.settings.find((setting) => setting.name === described.name);
+      expect(entry?.description).toBe(catalog.guides.options[described.name]);
+    });
+
+    it('show of a feature in no bundle and with no conflict prints no Bundles or Conflicts block, and empty lists in the JSON', async () => {
+      const plain = REGISTRY.features.find(
+        (feature) => placesOfFeature(catalog, feature.id).length === 0 && conflictsOfFeature(catalog, feature.id).length === 0,
+      );
+      expect(plain).toBeDefined();
+      if (plain === undefined) return;
+      await run('show', plain.id);
+      const text = stdout.join('\n');
+      expect(text).not.toContain('Bundles:');
+      expect(text).not.toContain('Conflicts:');
+
+      stdout = [];
+      await run('show', plain.id, '--json');
+      expect(JSON.parse(stdout.join('\n'))).toMatchObject({ guide: catalog.guides.features[plain.id] ?? null, bundle: [], conflicts: [] });
     });
 
     it('show --json leaves out every revision', async () => {
@@ -359,6 +430,61 @@ describe('omc features', () => {
       expectPreviewBeforeSave();
       expect(output()).not.toContain(TOKEN);
     });
+  });
+
+  it('a repeated enable without --mode keeps the mode of a feature that is on', async () => {
+    await run('enable', 'loop-guard', '--mode', 'stop');
+    await run('enable', 'loop-guard');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('stop');
+    await run('disable', 'loop-guard');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('off');
+    expect(stdout.join('\n')).toContain('Before it is saved: loop-guard to off.');
+    await run('enable', 'loop-guard');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('warn');
+  });
+
+  it('a repeated enable takes the mode from settings.json, not an older one from the shell', async () => {
+    writeFileSync(settings, JSON.stringify({ env: { OMC_LOOP_GUARD: 'warn' } }));
+    process.env.OMC_LOOP_GUARD = 'stop';
+    await run('enable', 'loop-guard');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('warn');
+  });
+
+  it('set of a setting to on keeps the mode that settings.json holds', async () => {
+    const sample = modeSettingSample();
+    const last = sample.modes[sample.modes.length - 1];
+    await run('set', sample.feature, sample.name, last);
+    const saved = settingsEnv()[sample.name];
+    await run('set', sample.feature, sample.name, 'on');
+    expect(settingsEnv()[sample.name]).toBe(saved);
+  });
+
+  it('set of a setting to on falls back to its on value when settings.json holds its off value, which is also a mode', async () => {
+    await run('set', 'jev', 'OMC_JEV_PLAN_MODE', 'off');
+    expect(exitCodeNow()).toBe(0);
+    expect(settingsEnv().OMC_JEV_PLAN_MODE).toBe('off');
+    await run('set', 'jev', 'OMC_JEV_PLAN_MODE', 'on');
+    expect(exitCodeNow()).toBe(0);
+    expect(settingsEnv().OMC_JEV_PLAN_MODE).toBe('shadow');
+  });
+
+  it('a repeated enable of a feature with an adapter, whose switch has no modes, is not refused', async () => {
+    await run('enable', 'guard-set');
+    expect(exitCodeNow()).toBe(0);
+    await run('enable', 'guard-set');
+    expect(exitCodeNow()).toBe(0);
+  });
+
+  it('list says what the default gives for a feature that is not set', async () => {
+    await run('list', '--json');
+    const parsed = JSON.parse(stdout.join('\n')) as { features: Array<{ id: string; state: string; effective: string }> };
+    const of = (id: string) => parsed.features.find((feature) => feature.id === id);
+    expect(of('context7')).toMatchObject({ state: 'not set', effective: 'on' });
+    expect(of('memory-backup')).toMatchObject({ state: 'not set', effective: 'off' });
+    stdout.length = 0;
+    await run('list');
+    expect(stdout.join('\n')).toMatch(/^context7 +not set \(on\) /m);
+    expect(stdout.join('\n')).toMatch(/^memory-backup +not set \(off\) /m);
   });
 
   describe('effects of a mode', () => {
@@ -612,6 +738,16 @@ describe('omc features', () => {
         absent: ['the shell'],
       },
       {
+        name: 'group: a stored item in capitals is removed, and the report names the item as removed',
+        run: 'disable',
+        feature: GROUP,
+        settings: { OMC_ENABLE_TOOLS: 'HOMEASSISTANT,other' },
+        items: { OMC_ENABLE_TOOLS: ['other'] },
+        state: ['off', 'not set'],
+        says: ['saved to settings.json: homeassistant removed from OMC_ENABLE_TOOLS.'],
+        absent: ['OMC_ENABLE_TOOLS set'],
+      },
+      {
         name: 'group: disabled, its item is removed and nothing keeps it on',
         run: 'disable',
         feature: GROUP,
@@ -780,6 +916,77 @@ describe('omc features', () => {
         expect(existsSync(settings)).toBe(false);
       });
     }
+  });
+
+  describe('a project settings file that cannot be read', () => {
+    const projectDir = (): string => join(home, '.claude');
+    const warnings = (): string[] => stderr.filter((line) => line.includes('cannot be read'));
+
+    it('list gives one warning line that names the file, prints no content, and exits 0', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), `{ "env": { "OMC_PLAN_REMINDER": "${TOKEN}" `);
+
+      await run('list');
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('.claude/settings.json');
+      expect(warnings()[0]).not.toContain(home);
+      expect(warnings()[0]).not.toContain('not valid JSON');
+      expect(output()).not.toContain(TOKEN);
+    });
+
+    it('enable gives the same one warning line, saves the switch, and exits 0', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), '{"env": {');
+
+      await run('enable', first.id);
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(settingsEnv()).toEqual({ [first.env]: first.on });
+    });
+
+    it('disable gives the same one warning line, saves the switch, and exits 0', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), '{"env": {');
+
+      await run('disable', first.id);
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(settingsEnv()).toEqual({ [first.env]: first.off });
+    });
+
+    it('names the local file when it is the one that cannot be read', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), JSON.stringify({ env: {} }));
+      writeFileSync(join(projectDir(), 'settings.local.json'), '{"env": [');
+
+      await run('list');
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('.claude/settings.local.json');
+      expect(warnings()[0]).toContain('so the values there are not seen');
+    });
+
+    it('names both files when both cannot be read, and list --json prints only JSON on stdout', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), '{"env": {');
+      writeFileSync(join(projectDir(), 'settings.local.json'), '{"env": [');
+
+      await run('list', '--json');
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('.claude/settings.local.json and .claude/settings.json');
+      expect(() => JSON.parse(stdout.join('\n'))).not.toThrow();
+    });
+
+    it('a readable project settings file gives no warning', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), JSON.stringify({ env: { OMC_PLAN_REMINDER: '1' } }));
+
+      await run('list');
+      expect(exitCodeNow()).toBe(0);
+      expect(stderr).toEqual([]);
+    });
   });
 
   describe('changes', () => {
@@ -1034,6 +1241,14 @@ describe('omc features', () => {
     });
   });
 
+  describe('the values that omc reads from settings.json at start', () => {
+    it('OMC_TEAM_MULTIPLEXER is not one of them, so settings.json does not pick the team multiplexer for omc or omc interop', () => {
+      const loadable = loadableVariables(REGISTRY.features, REGISTRY.settings);
+      expect(loadable.has('OMC_TEAM_MULTIPLEXER')).toBe(false);
+      expect(loadable.has('OMC_TEAM_TASK_LEASE_MS')).toBe(true);
+    });
+  });
+
   describe('doctor', () => {
     it('checks the feature it is given with the variables loaded from settings.json', async () => {
       await run('doctor', 'telegram');
@@ -1051,6 +1266,23 @@ describe('omc features', () => {
       expect(stdout.join('\n')).toContain('next: Set it in your shell.');
     });
 
+    it('without an id, an unmet need of a feature that is on only by default is unknown and leaves exit code 0', async () => {
+      vi.mocked(diagnoseFeature).mockImplementation(async (id) =>
+        id === 'exa' ? [{ status: 'problem', message: 'Set EXA_API_KEY.', nextStep: 'Set it in your shell.' }] : []);
+      await run('doctor');
+      expect(exitCodeNow()).toBe(0);
+      expect(stdout.join('\n')).toContain('[unknown] On by default, but it does nothing yet. Set EXA_API_KEY.');
+      await run('doctor', 'exa');
+      expect(exitCodeNow()).toBe(1);
+    });
+
+    it('without an id, another problem of a feature that is on by default stays a problem', async () => {
+      vi.mocked(diagnoseFeature).mockImplementation(async (id) =>
+        id === 'exa' ? [{ status: 'problem', message: 'The hook file is missing.', nextStep: 'Install it again.' }] : []);
+      await run('doctor');
+      expect(exitCodeNow()).toBe(1);
+    });
+
     it('without an id checks the features that are on', async () => {
       await run('enable', 'telegram');
       vi.mocked(diagnoseFeature).mockClear();
@@ -1064,6 +1296,36 @@ describe('omc features', () => {
       await run('doctor', 'no-such-feature');
       expect(exitCodeNow()).toBe(2);
       expect(diagnoseFeature).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('notify when the config file holds its keys', () => {
+    it('list --json shows notify on when OMC_NOTIFY=1 in settings.json, whatever the file says', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_NOTIFY: '1' } }));
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
+      expect(await stateNow('notify')).toBe('on');
+    });
+
+    it('list --json shows notify as not set when OMC_NOTIFY is unset and the file holds the keys, the state depends', async () => {
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
+      expect(await stateNow('notify')).toBe('not set');
+    });
+
+    it('enable notify with the file on writes OMC_NOTIFY=1 and does not say the state is not set', async () => {
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
+      await run('enable', 'notify');
+      expect(exitCodeNow()).toBe(0);
+      const changes = vi.mocked(applyChangesWith).mock.calls.flatMap((call) => [...call[1]]);
+      expect(changes).toContainEqual(expect.objectContaining({ target: { feature: 'notify' }, to: 'on' }));
+      expect(output()).not.toContain('not set');
+    });
+
+    it('doctor without an id checks notify when OMC_NOTIFY=1, even though the file holds the keys', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_NOTIFY: '1' } }));
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
+      vi.mocked(diagnoseFeature).mockClear();
+      await run('doctor');
+      expect(vi.mocked(diagnoseFeature).mock.calls.map((call) => call[0])).toContain('notify');
     });
   });
 

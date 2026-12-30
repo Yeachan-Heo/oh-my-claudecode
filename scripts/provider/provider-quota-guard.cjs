@@ -19,6 +19,7 @@ const { mask } = require('./lib/redact.cjs');
 const { quotaLevel, quotaUrl, readQuota, thresholds } = require('./lib/quota.cjs');
 const { QUOTA_LEVELS } = require('./lib/vocab.cjs');
 const { encodeProjectPath } = require('../lib/encode-project-path.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 
 const NAME = 'provider-quota-guard';
 const LOG_FILE = 'quota-guard.log';
@@ -334,6 +335,10 @@ function main() {
   loop().then((code) => process.exit(code), (e) => fail(1, `loop error (${e.message}); guard stopped`));
 }
 
-if (require.main === module) main();
+if (require.main === module) {
+  // The switches of the user's settings.json go into the environment before main reads it.
+  loadUserSwitches(process.env);
+  main();
+}
 
 module.exports = { runRound, stopMatching, sendSigterm, descendantTree, checkCandidate, newestSession, touchFile, removeFile, windowPercent, processTable }; // exports for tests

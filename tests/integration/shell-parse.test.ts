@@ -488,4 +488,19 @@ describe('shell-parse.mjs', () => {
   it('splits PowerShell at the separators outside its quotes', () => {
     expect(psSegmentSubcommands(tokenizePowerShell("ssh h 'a;b'; ls"))).toEqual([['ssh', 'h', 'a;b'], ['ls']]);
   });
+
+  it('stops a PowerShell tokenization that runs past its time limit, even in one large segment', () => {
+    // The nth call of checkTime throws. Calls 1-13 are the start of the tokenizer (one per 4096 characters of the 50 016 or 50 018 characters);
+    // call 14 is the next one: the loop at its 4096th character in the first text, and the scan of the quoted string at its 4096th character
+    // in the second.
+    const throwsOnCall = (n: number) => {
+      let calls = 0;
+      return () => {
+        calls += 1;
+        if (calls === n) throw new RangeError('reading it takes too long');
+      };
+    };
+    expect(() => tokenizePowerShell(`git push origin ${'a'.repeat(50_000)}`, false, false, throwsOnCall(14))).toThrow(RangeError);
+    expect(() => tokenizePowerShell(`git push origin '${'a'.repeat(50_000)}'`, false, false, throwsOnCall(14))).toThrow(RangeError);
+  });
 });

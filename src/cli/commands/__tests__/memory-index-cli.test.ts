@@ -16,6 +16,7 @@ import { readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
@@ -55,6 +56,7 @@ describe('omc memory subcommands', () => {
     execFileSync('git', ['init', '-q'], { cwd: root });
     process.chdir(root);
     clearWorktreeCache();
+    clearSecurityConfigCache();
   });
 
   afterEach(() => {

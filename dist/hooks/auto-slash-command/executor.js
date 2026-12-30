@@ -9,6 +9,7 @@ import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, basename } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { projectSkillsDisabledBySecurity } from '../learner/constants.js';
 import { hasLiveDataScriptArgumentPlaceholder, introducesLiveDataDirective, resolveLiveData, } from './live-data.js';
 import { parseFrontmatter, parseFrontmatterAliases, stripOptionalQuotes } from '../../utils/frontmatter.js';
 import { rewriteOmcCliInvocations } from '../../utils/omc-cli-rendering.js';
@@ -171,9 +172,11 @@ export function discoverAllCommands() {
     const userSkillsDir = join(CLAUDE_CONFIG_DIR, 'skills');
     const userCommands = discoverCommandsFromDir(userCommandsDir, 'user');
     const projectCommands = discoverCommandsFromDir(projectCommandsDir, 'project');
-    const projectClaudeSkills = discoverSkillsFromDir(projectClaudeSkillsDir);
-    const projectOmcSkills = discoverSkillsFromDir(projectOmcSkillsDir);
-    const projectAgentSkills = discoverSkillsFromDir(projectAgentSkillsDir);
+    // security.disableProjectSkills hides all three project skill directories.
+    const skipProjectSkills = projectSkillsDisabledBySecurity(process.cwd());
+    const projectClaudeSkills = skipProjectSkills ? [] : discoverSkillsFromDir(projectClaudeSkillsDir);
+    const projectOmcSkills = skipProjectSkills ? [] : discoverSkillsFromDir(projectOmcSkillsDir);
+    const projectAgentSkills = skipProjectSkills ? [] : discoverSkillsFromDir(projectAgentSkillsDir);
     const userSkills = discoverSkillsFromDir(userSkillsDir);
     const builtinSkills = discoverSkillsFromDir(getSkillsDir(), true);
     // Priority: project commands > user commands > project Claude Code skills > project OMC skills > project compatibility skills > user skills > builtin skills

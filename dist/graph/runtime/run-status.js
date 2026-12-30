@@ -74,7 +74,7 @@ function readRunText(open, name) {
     }
 }
 // Reads the files of one run. Returns null when there is no run directory.
-function readRunFiles(runDir, interlock) {
+export function readRunFiles(runDir, interlock) {
     let before;
     try {
         before = lstatSync(runDir);

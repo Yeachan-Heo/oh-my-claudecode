@@ -163,8 +163,8 @@ Before decomposing, state the done predicate and the artifact or report the
 run must return. Classify the fan-out shape: **coverage** (partition into
 slices), **race** (identical briefs), or **mixed**. For a race or mixed
 shape, declare `first pass`, `rank all`, or `best-of` before launching.
-Route an explicitly authorized artifact bakeoff to `arena`; do not start
-additional paid model calls from Team itself.
+For an explicitly authorized artifact bakeoff, load `arena` through
+`skill-router`; do not start additional paid model calls from Team itself.
 
 Use `explore` or `architect` (via MCP or agent) to analyze the codebase and break the task into N subtasks:
 

@@ -133,10 +133,16 @@ export function getInvocationStats(state) {
         averageConfidence,
     };
 }
+// The session id names the history file, so only plain id characters may reach a path.
+const SAFE_SESSION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 /**
  * Save invocation history to disk for analytics
  */
 export function saveInvocationHistory(state) {
+    if (!SAFE_SESSION_ID.test(state.sessionId)) {
+        console.error('[auto-invoke] Refusing to save invocation history: unsafe session id');
+        return Promise.resolve();
+    }
     const historyDir = getGlobalOmcStatePath('analytics', 'invocations');
     const historyFile = path.join(historyDir, `${state.sessionId}.json`);
     // Use atomic write to prevent corruption from concurrent sessions (Bug #11 fix)
@@ -164,6 +170,9 @@ function invocationHistoryDirs() {
  * Load invocation history from disk
  */
 export function loadInvocationHistory(sessionId) {
+    if (!SAFE_SESSION_ID.test(sessionId)) {
+        return null;
+    }
     const historyFileCandidates = invocationHistoryDirs().map((dir) => path.join(dir, `${sessionId}.json`));
     try {
         // Try each candidate path, taking the first one that exists
@@ -214,10 +223,25 @@ export function getAggregatedStats() {
         const files = [...sessionFiles.values()];
         const allInvocations = [];
         const skillStats = new Map();
+        let validSessions = 0;
         for (const file of files) {
-            const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
-            allInvocations.push(...data.invocations);
-            for (const inv of data.invocations) {
+            let invocations;
+            try {
+                const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+                if (!Array.isArray(data?.invocations))
+                    continue;
+                const malformed = data.invocations.some((inv) => typeof inv !== 'object' || inv === null || typeof inv.skillId !== 'string');
+                if (malformed)
+                    throw new Error('malformed invocation record');
+                invocations = data.invocations;
+            }
+            catch (error) {
+                console.error('[auto-invoke] Skipping unreadable invocation history:', error);
+                continue;
+            }
+            validSessions++;
+            allInvocations.push(...invocations);
+            for (const inv of invocations) {
                 const existing = skillStats.get(inv.skillId) || { name: inv.skillName, total: 0, successful: 0 };
                 existing.total++;
                 if (inv.wasSuccessful === true) {
@@ -238,7 +262,7 @@ export function getAggregatedStats() {
             .sort((a, b) => b.count - a.count)
             .slice(0, 10);
         return {
-            totalSessions: files.length,
+            totalSessions: validSessions,
             totalInvocations: allInvocations.length,
             successRate: withKnownStatus > 0 ? (successful / withKnownStatus) * 100 : 0,
             topSkills,

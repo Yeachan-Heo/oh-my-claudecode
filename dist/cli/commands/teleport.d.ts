@@ -10,6 +10,8 @@ export interface TeleportOptions {
     base?: string;
     noCd?: boolean;
     json?: boolean;
+    /** The directory the repository is read from. The process directory when absent. */
+    cwd?: string;
 }
 export interface TeleportResult {
     success: boolean;

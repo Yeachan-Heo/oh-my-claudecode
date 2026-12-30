@@ -80,6 +80,8 @@ import {
   type PaneTrustPromptKind,
 } from "./pane-readiness.js";
 
+export { sanitizeName };
+
 export {
   detectPaneTrustPromptKind,
   paneHasActiveTask,
@@ -109,8 +111,6 @@ import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
-
-export { sanitizeName };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);

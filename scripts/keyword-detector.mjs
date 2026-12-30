@@ -224,6 +224,23 @@ const KNOWLEDGE_QUALITY_GATES = new Map([
   ['ultragoal', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
 ]);
 
+// The gate line of the first named workflow that has one, when OMC_KNOWLEDGE_GATES=1 and the prompt is knowledge work with medium or
+// high confidence; undefined otherwise. The detection is the work-context function itself. Fails open: an error gives no line.
+function knowledgeGateLine(names, prompt, directory, omcRoot) {
+  if (process.env.OMC_KNOWLEDGE_GATES !== '1' || names.length === 0) return undefined;
+  try {
+    const workContext = detectWorkContext({
+      prompt,
+      files: () => scanProjectFiles(projectScanDirectory(directory)),
+      state: readWorkContextMode(omcRoot),
+    });
+    if (workContext.context !== 'knowledge' || workContext.confidence === 'low') return undefined;
+    return names.map((name) => KNOWLEDGE_QUALITY_GATES.get(name)).find(Boolean);
+  } catch {
+    return undefined;
+  }
+}
+
 // Extract prompt from various JSON structures
 function extractPrompt(input) {
   try {
@@ -467,6 +484,8 @@ function stripPastedCommandPayloads(text) {
 
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+    // Patterns that end in `$` are tested on the line without its CR, so CRLF input matches like LF.
+    const bare = line.replace(/\r$/, '');
 
     // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
     // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
@@ -493,7 +512,7 @@ function stripPastedCommandPayloads(text) {
         continue;
       }
 
-      if (USER_REQUEST_LINE_PATTERN.test(line)) {
+      if (USER_REQUEST_LINE_PATTERN.test(bare)) {
         magicBlockSawUserRequest = true;
         magicBlockSawRequestPayload = false;
         continue;
@@ -520,7 +539,7 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
-    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
+    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(bare)) {
       insideMagicKeywordBlock = true;
       sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
@@ -550,12 +569,12 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
-    if (USER_REQUEST_LINE_PATTERN.test(line) || SKILL_TRANSCRIPT_LINE_PATTERN.test(line)) {
-      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(line);
+    if (USER_REQUEST_LINE_PATTERN.test(bare) || SKILL_TRANSCRIPT_LINE_PATTERN.test(bare)) {
+      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(bare);
       continue;
     }
 
-    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(line) && !/^\s*\$\w/.test(line)) {
+    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(bare) && !/^\s*\$\w/.test(bare)) {
       continue;
     }
 
@@ -3376,8 +3395,11 @@ async function main() {
       // The explicit /ralplan run is started here, so it saves the prompt's prerequisites like the keyword path does.
       await startPromptPrerequisites(directory, sessionId, prompt, ['ralplan']);
       commitWorkContextNote();
+      // The explicit slash form returns here, before the keyword path, so its gate line is added here too.
+      const ralplanGate = knowledgeGateLine(['ralplan'], cleanPrompt, directory, omcRoot);
       console.log(JSON.stringify(createHookOutput(
         workContextNoteText +
+        (ralplanGate ? `[OMC CONTEXT: knowledge]\n${ralplanGate}\n\n` : '') +
         `[RALPLAN INIT]\n` +
         `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
         `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
@@ -3742,22 +3764,9 @@ async function main() {
     }
 
     // Quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1): a workflow started on document work names its completion
-    // criteria. The detection is the work-context function itself; when it fails, no line is added.
-    if (process.env.OMC_KNOWLEDGE_GATES === '1' && resolved.length > 0) {
-      try {
-        const workContext = detectWorkContext({
-          prompt: cleanPrompt,
-          files: () => scanProjectFiles(projectScanDirectory(directory)),
-          state: readWorkContextMode(omcRoot),
-        });
-        const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
-          ? resolved.map((match) => KNOWLEDGE_QUALITY_GATES.get(match.name)).find(Boolean)
-          : undefined;
-        if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
-      } catch {
-        // Fail open: the workflow runs without the gate line.
-      }
-    }
+    // criteria (knowledgeGateLine).
+    const gate = knowledgeGateLine(resolved.map((match) => match.name), cleanPrompt, directory, omcRoot);
+    if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
 
     if (resolved.length > 0) {
       additionalContextParts.push(createMultiSkillInvocation(resolved, prompt, directory));

@@ -16,24 +16,35 @@ const OWNED_MODULE = fileURLToPath(new URL('../../../../scripts/lib/owned-proces
 
 // A process that registers one child and exits. Its exit is reaped by spawnSync, so the registering process is gone
 // when the test reads the record: the child is an orphan. 'detached' starts a process-group leader with a grandchild.
+// 'shielded' is the same, but the grandchild ignores SIGTERM, so a stop ends the leader and leaves a member of the group alive.
 const REGISTRANT = `
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { registerOwned } from ${JSON.stringify(OWNED_MODULE)};
 
 const [mode, kind, group, out] = process.argv.slice(2);
+// The shielded grandchild is a fresh sh that sets the SIGTERM ignore, writes its own pid to $0, then execs sleep, which keeps that pid.
+// The leader passes that script as $1 to the fresh sh.
+const grandchildScript = mode === 'shielded'
+  ? 'sh -c "$1" "$0" & wait'
+  : 'sleep 1000 & echo $! > "$0"; wait';
+const shieldedGrandchild = 'trap "" TERM; echo $$ > "$0"; exec sleep 1000';
 let pid;
-if (mode === 'detached') {
-  const leader = spawn('sh', ['-c', 'sleep 1000 & echo $! > "$0"; wait', out + '.grandchild'], { detached: true, stdio: 'ignore' });
+if (mode === 'detached' || mode === 'shielded') {
+  const leader = spawn('sh', ['-c', grandchildScript, out + '.grandchild', shieldedGrandchild], { detached: true, stdio: 'ignore' });
   leader.unref();
   pid = leader.pid;
+} else if (mode === 'named') {
+  const child = spawn(process.execPath, ['-e', "require('node:fs').writeFileSync('/proc/self/comm', 'foo) Z'); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+  child.unref();
+  pid = child.pid;
 } else {
   const child = spawn('sleep', ['1000'], { stdio: 'ignore' });
   child.unref();
   pid = child.pid;
 }
 registerOwned({ pid, kind, group: group === '1' });
-if (mode === 'detached') {
+if (mode === 'detached' || mode === 'shielded') {
   for (let i = 0; i < 300; i++) {
     if (existsSync(out + '.grandchild') && readFileSync(out + '.grandchild', 'utf8').trim()) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -42,11 +53,18 @@ if (mode === 'detached') {
 writeFileSync(out, String(pid));
 `;
 
-// True when the pid no longer runs: gone, or a zombie on Linux.
+// True when the pid no longer runs: gone, or on Linux a dead (X) process or a zombie (Z) with no other thread left.
+// A zombie whose leader thread ended while another thread still runs (num_threads above 1) is still running.
 function endedNow(pid: number): boolean {
   if (process.platform === 'linux') {
     try {
-      return /\) [ZX]/.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const close = stat.lastIndexOf(')');
+      // The command name may contain ') '; the fields follow the closing ')' at the last such delimiter.
+      const fields = close === -1 ? [] : stat.slice(close + 1).trimStart().split(' ');
+      // num_threads is stat field 20: index 17 here, since the state is index 0.
+      if (fields[0] === 'X') return true;
+      return fields[0] === 'Z' && !(Number(fields[17]) > 1);
     } catch {
       return true;
     }
@@ -124,7 +142,7 @@ describe('omc doctor processes', () => {
 
   // Starts a registrant under the temporary home and returns the pid it registered. The registrant has exited and
   // been reaped when this returns. Detached mode also returns the grandchild pid it started.
-  function registerAsOrphan(mode: 'detached' | 'plain', kind: string, group: boolean): { pid: number; grandchild?: number } {
+  function registerAsOrphan(mode: 'detached' | 'shielded' | 'plain' | 'named', kind: string, group: boolean): { pid: number; grandchild?: number } {
     const script = join(home, `registrant-${randomUUID()}.mjs`);
     writeFileSync(script, REGISTRANT);
     const out = join(home, `pid-${randomUUID()}`);
@@ -136,7 +154,7 @@ describe('omc doctor processes', () => {
     expect(result.status).toBe(0);
     const pid = Number(readFileSync(out, 'utf8'));
     pids.push(pid);
-    if (mode !== 'detached') return { pid };
+    if (mode === 'plain' || mode === 'named') return { pid };
     const grandchild = Number(readFileSync(`${out}.grandchild`, 'utf8'));
     expect(grandchild).toBeGreaterThan(1);
     pids.push(grandchild);
@@ -186,6 +204,34 @@ describe('omc doctor processes', () => {
     expect(recordFiles(home)).toEqual([]);
   });
 
+  it.skipIf(process.platform === 'win32')('keeps the record while a member of the stopped group lives on, and says so', async () => {
+    const { pid, grandchild } = registerAsOrphan('shielded', 'council', true);
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(await waitEnded(pid)).toBe(true);
+    expect(endedNow(grandchild!)).toBe(false);
+    expect(recordFiles(home)).toHaveLength(1);
+    expect(logged.join('\n')).toContain('other members of its process group are still running');
+  }, 15_000);
+
+  it.skipIf(process.platform === 'win32')('refuses a second stop once the group leader has ended, says the members run on, and signals nothing', async () => {
+    const { pid, grandchild } = registerAsOrphan('shielded', 'council', true);
+    expect(await doctorProcessesCommand({ stop: String(pid) })).toBe(0);
+    expect(await waitEnded(pid)).toBe(true);
+    expect(endedNow(grandchild!)).toBe(false);
+    logged.length = 0;
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(1);
+    expect(logged.join('\n')).toContain('the group leader has ended, but other members of its process group are still running; OMC does not stop them');
+    expect(endedNow(grandchild!)).toBe(false);
+    expect(recordFiles(home)).toHaveLength(1);
+  }, 15_000);
+
   it.skipIf(process.platform === 'win32')('stops an orphan language-server child by its identity and removes the record', async () => {
     const { pid } = registerAsOrphan('plain', 'lsp', false);
     expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
@@ -217,6 +263,7 @@ describe('omc doctor processes', () => {
     const code = await doctorProcessesCommand({ stop: String(pid) });
 
     expect(code).toBe(1);
+    expect(logged.join('\n')).toContain('is gone');
     expect(endedNow(pid)).toBe(false);
     expect(recordFiles(home)).toHaveLength(1);
   });
@@ -278,6 +325,87 @@ describe('omc doctor processes', () => {
     expect(code).toBe(1);
     expect(logged.join('\n')).toContain('does not lead its own process group');
     expect(endedNow(pid)).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'linux')('signals nothing when the orphan leader has ended unreaped, and drops its record', async () => {
+    // The shell starts a child that exits once the shell has been replaced by sleep; sleep never reaps it, so the child stays a zombie.
+    // The child waits for the leader's comm to become sleep: exiting earlier can race with the shell reaping it before exec.
+    const shell = spawn('sh', ['-c', `sh -c 'while [ "$(cat /proc/$PPID/comm 2>/dev/null)" != sleep ]; do sleep 0.01; done' & echo $!; exec sleep 1000`], { stdio: ['ignore', 'pipe', 'ignore'] });
+    started.push(shell);
+    const zombie = Number(await new Promise<string>((resolve) => shell.stdout!.once('data', (chunk: Buffer) => resolve(String(chunk)))));
+    expect(await waitEnded(zombie)).toBe(true);
+    expect(registerOwned({ pid: zombie, kind: 'lsp', group: false })).not.toBeNull();
+    // The registering process is gone: the pid of a child that spawnSync has already reaped.
+    const record = recordAt(home, zombie);
+    writeFileSync(record.path, JSON.stringify({ ...record.value, parentPid: spawnSync('true').pid }));
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === zombie)).toMatchObject({ state: 'orphan' });
+
+    const kill = vi.spyOn(process, 'kill');
+    const code = await doctorProcessesCommand({ stop: String(zombie) });
+
+    expect(code).toBe(0);
+    expect(logged.join('\n')).toContain('already-ended');
+    expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== 'linux' || spawnSync('python3', ['-c', ''], { stdio: 'ignore' }).status !== 0)('stops an orphan whose leader is a zombie while another thread runs, and the process ends', async () => {
+    // Python's pthread_exit ends only the main thread: the leader becomes a zombie with num_threads above 1, and a daemon thread still runs.
+    const leader = spawn(
+      'python3',
+      ['-c', "import ctypes, threading, time\nthreading.Thread(target=lambda: time.sleep(30), daemon=True).start()\ntime.sleep(0.05)\nctypes.CDLL(None).pthread_exit(None)"],
+      { detached: true, stdio: 'ignore' },
+    );
+    started.push(leader);
+    const pid = leader.pid as number;
+    const zombieWithThread = (): boolean => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        return fields[0] === 'Z' && Number(fields[17]) > 1;
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 200 && !zombieWithThread(); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(zombieWithThread()).toBe(true);
+
+    expect(registerOwned({ pid, kind: 'lsp', group: false })).not.toBeNull();
+    // The registering process is gone: the pid of a child that spawnSync has already reaped.
+    const record = recordAt(home, pid);
+    writeFileSync(record.path, JSON.stringify({ ...record.value, parentPid: spawnSync('true').pid }));
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(logged.join('\n')).toContain('signalled');
+    expect(logged.join('\n')).not.toContain('already-ended');
+    expect(await waitEnded(pid)).toBe(true);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== 'linux')('does not take text inside the process name for a zombie state', async () => {
+    const { pid } = registerAsOrphan('named', 'lsp', false);
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
+    let comm = '';
+    for (let i = 0; i < 200 && comm.trim() !== 'foo) Z'; i++) {
+      try {
+        comm = readFileSync(`/proc/${pid}/comm`, 'utf8');
+      } catch {
+        // The child has not started or has already ended.
+      }
+      if (comm.trim() !== 'foo) Z') await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(comm.trim()).toBe('foo) Z');
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(logged.join('\n')).toContain('signalled');
+    expect(logged.join('\n')).not.toContain('already-ended');
+    expect(await waitEnded(pid)).toBe(true);
+    expect(recordFiles(home)).toEqual([]);
   });
 
   it('treats a record with pid 1 as damaged and never signals pid 1', async () => {

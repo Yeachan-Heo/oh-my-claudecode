@@ -546,6 +546,43 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     ]);
   }, 90_000);
 
+  it('model-routing: an agent definition in a subdirectory of the project agents gives the baseline effort, over the session effort', async () => {
+    const context = makeContext();
+    const agents = join(context.cwd, '.claude', 'agents', 'team');
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, 'nested.md'), '---\nname: nested-agent\nmodel: sonnet\neffort: high\n---\nReview the change.\n');
+    const env = { CLAUDE_CODE_EFFORT_LEVEL: 'low' };
+    const input = TASK_CALL(context.cwd, { subagent_type: 'nested-agent' });
+
+    // Keeping the definition's high effort is not a low-to-high change from the session.
+    stubAnswers = { effort: { type: 'score', score: 2 } };
+    const same = await runHook(context, 'pre-tool-enforcer.mjs', input, 'model-routing', env);
+    expect(same.hookSpecificOutput.updatedInput).toMatchObject({ effort: 'high' });
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+
+    stubAnswers = { effort: { type: 'score', score: 0 } };
+    const lower = await runHook(context, 'pre-tool-enforcer.mjs', input, 'model-routing', env);
+    expect(lower.hookSpecificOutput.updatedInput).toMatchObject({ effort: 'low' });
+    expect(readLog(context, 'applied.jsonl')).toEqual([
+      expect.objectContaining({ applied: { subagent_type: 'nested-agent', effort: { from: 'high', to: 'low', score: 0, confidence: null } } }),
+    ]);
+  }, 90_000);
+
+  it('model-routing: an agent file in a subdirectory of the project agents whose frontmatter name is another agent does not give the baseline effort, the session effort does', async () => {
+    const context = makeContext();
+    const agents = join(context.cwd, '.claude', 'agents', 'docs');
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, 'nested-agent.md'), '---\nname: other-agent\nmodel: sonnet\neffort: high\n---\nReview the change.\n');
+    const env = { CLAUDE_CODE_EFFORT_LEVEL: 'low' };
+    // The file is named nested-agent.md but declares other-agent, so it is not the definition of nested-agent: the baseline is the session's low.
+    stubAnswers = { effort: { type: 'score', score: 2 } };
+    const output = await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd, { subagent_type: 'nested-agent' }), 'model-routing', env);
+    expect(output.hookSpecificOutput.updatedInput).toMatchObject({ effort: 'high' });
+    expect(readLog(context, 'applied.jsonl')).toEqual([
+      expect.objectContaining({ applied: { subagent_type: 'nested-agent', effort: { from: 'low', to: 'high', score: 2, confidence: null } } }),
+    ]);
+  }, 90_000);
+
   it.each(['project', 'user'])('model-routing: %s agent effort overrides the session effort in the applied baseline', async (scope) => {
     const context = makeContext();
     const agents = join(scope === 'project' ? context.cwd : context.home, '.claude', 'agents');
@@ -617,18 +654,18 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
 
-  it('context-pruning: the action Jev changed', async () => {
+  it('context-pruning: a fresh answer keeps the warning and changes no action', async () => {
     stubAnswers = { staleness: { type: 'score', score: 0 } };
     const context = makeContext();
-    await runHook(context, 'post-tool-verifier.mjs', {
+    const output = await runHook(context, 'post-tool-verifier.mjs', {
       cwd: context.cwd,
       session_id: 'session-1',
       tool_name: 'Read',
       tool_response: 'A retained tool result with useful context.\nMore content.',
       context_window: { used_percentage: 80 },
     }, 'context-pruning');
-    const [line] = readLog(context, 'applied.jsonl');
-    expect(line).toMatchObject({ point: 'context-pruning', applied: { action: { from: 'warn', to: 'none' }, staleness: 'fresh', message: 'none' } });
+    expect(JSON.stringify(output)).toContain('[OMC WARNING]');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
 
   it('context-pruning: a stale answer leads to the critical message, then to a suppressed one inside the cooldown', async () => {
@@ -785,6 +822,26 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(lines[0]).toMatchObject({ point: 'loop-continuation', applied: { mode: 'ralph', block: { from: true, to: false }, noul: 0.9 } });
     expect(lines[0].applied).not.toHaveProperty('completed');
     expect(JSON.parse(readFileSync(path, 'utf8')).active).toBe(true);
+  }, 60_000);
+
+  it('loop-continuation: a task-complete answer of 0.4 releases the Stop; the yes threshold of this point is 0.33', async () => {
+    stubAnswers = { task_complete: { type: 'noul', noul: 0.4 } };
+    const context = makeContext();
+    const path = ralphState(context, 'jev-session');
+    await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
+    expect(readLog(context, 'applied.jsonl')).toMatchObject([{ point: 'loop-continuation', applied: { mode: 'ralph', block: { from: true, to: false }, noul: 0.4 } }]);
+    expect(JSON.parse(readFileSync(path, 'utf8')).active).toBe(true);
+  }, 60_000);
+
+  it('loop-continuation: a task-complete answer of 0.32 keeps the Stop, below the yes threshold of this point', async () => {
+    stubAnswers = { task_complete: { type: 'noul', noul: 0.32 } };
+    const context = makeContext();
+    ralphState(context, 'jev-session');
+    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'Work continues.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
+    // The hook asked Jev (its answer is in the shadow log) and the Stop stayed blocked.
+    expect(readLog(context, 'shadow.jsonl').filter((line) => line.point === 'loop-continuation').map((line) => line.answers?.task_complete?.noul)).toContain(0.32);
+    expect(output.decision).toBe('block');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
 
   it('loop-continuation: a release at the autopilot reinforcement cap writes no row (the fallback already releases)', async () => {

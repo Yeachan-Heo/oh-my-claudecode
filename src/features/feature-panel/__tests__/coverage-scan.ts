@@ -557,9 +557,16 @@ export function needCycles(features: readonly FeatureEntry[]): string[][] {
 }
 
 /**
+ * A variable name that looks like a credential: it ends in the word (`..._TOKEN`, `..._API_KEY`, `..._WEBHOOK_URL`). Entries have no
+ * secret marker, so the name is the test. A plural such as `..._TOKENS` is a count, not a credential.
+ */
+const SECRET_NAME = /(TOKEN|KEY|SECRET|PASSWORD|WEBHOOK)(_URL)?$/;
+
+/**
  * Problems in the loaded entries: duplicate ids or variables (buildRegistry throws on the first), missing `effects`,
  * effects of an unknown kind, over-long titles or summaries, docs paths that do not exist, a setting whose `feature` or a
- * `needs` target that no entry defines (only when `complete`), and loops in `needs`.
+ * `needs` target that no entry defines (only when `complete`), loops in `needs`, and a `readByOmc` value whose name looks like
+ * a secret (the setting has no secret marker, so the name decides).
  */
 export function entryProblems(
   loaded: ReadonlyMap<EntryFile, GroupFile>,
@@ -590,6 +597,9 @@ export function entryProblems(
     }
   };
   for (const feature of features) {
+    if (feature.switch.kind === 'manual' && feature.switch.readByOmc === true && feature.switch.env !== undefined && SECRET_NAME.test(feature.switch.env)) {
+      problems.push(`${feature.id}: a secret cannot be read by the omc commands from settings.json (readByOmc)`);
+    }
     checkEffects(feature.id, feature.effects);
     checkText(feature.id, feature.title, feature.summary);
     if (!options.docExists(feature.docs.split('#')[0])) problems.push(`${feature.id}: docs ${feature.docs} does not exist`);
@@ -603,6 +613,9 @@ export function entryProblems(
   for (const setting of settings) {
     if (options.complete && !featureIds.has(setting.feature)) {
       problems.push(`${setting.name}: feature ${setting.feature}, which no entry defines`);
+    }
+    if (setting.kind === 'value' && setting.readByOmc === true && SECRET_NAME.test(setting.name)) {
+      problems.push(`${setting.name}: a secret cannot be read by the omc commands from settings.json (readByOmc)`);
     }
     if (setting.kind !== 'option') continue;
     checkEffects(setting.name, setting.effects);

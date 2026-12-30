@@ -102,13 +102,44 @@ function writeAllSync(fd, content, label, position = null) {
         throw new Error(`${label} size verification failed`);
     }
 }
+/** Errno codes meaning the filesystem cannot change Unix permissions (DrvFs, exFAT, some shares). */
+const MODE_UNSUPPORTED_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
+/**
+ * Decide whether the filesystem enforces Unix modes for this temp file. A file already
+ * at mode 0600 keeps the check. Any other mode is probed with a chmod to 0600: when the
+ * chmod is refused with an unsupported-filesystem code, or leaves the mode unchanged,
+ * the filesystem does not enforce modes and the check is skipped for this file.
+ * When the chmod DOES change the mode, the filesystem enforces modes, so the mode we
+ * found was set after creation (by someone other than us). The probe restores that
+ * mode instead of keeping its repair, so the verification refuses the file.
+ */
+function privateModeEnforced(fd) {
+    if (process.platform === "win32")
+        return true;
+    const before = Number(fsSync.fstatSync(fd).mode) & 0o777;
+    if (before === 0o600)
+        return true;
+    try {
+        fsSync.fchmodSync(fd, 0o600);
+    }
+    catch (error) {
+        if (MODE_UNSUPPORTED_CODES.has(error.code ?? ""))
+            return false;
+        throw error;
+    }
+    const after = Number(fsSync.fstatSync(fd).mode) & 0o777;
+    if (after === before)
+        return false;
+    fsSync.fchmodSync(fd, before);
+    return true;
+}
 /**
  * Verify the unpublished generation before it can be renamed into place.
  * The descriptor check prevents writes through a special file or a hardlink;
  * comparing the pathname identity with the open descriptor also rejects an
  * attacker that replaced the temporary pathname after creation.
  */
-function verifyPrivateTempFile(fd, tempPath, label, operations) {
+function verifyPrivateTempFile(fd, tempPath, label, operations, modeEnforced = true) {
     const fdStats = descriptorStats(fd, operations);
     let pathStats;
     try {
@@ -120,7 +151,7 @@ function verifyPrivateTempFile(fd, tempPath, label, operations) {
     const isWindows = process.platform === "win32";
     const isPrivateRegularSingleLink = (stats) => stats.isFile() &&
         (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) &&
-        (isWindows || (Number(stats.mode) & 0o777) === 0o600);
+        (isWindows || !modeEnforced || (Number(stats.mode) & 0o777) === 0o600);
     if (!isPrivateRegularSingleLink(fdStats) ||
         !isPrivateRegularSingleLink(pathStats)) {
         throw new Error(`${label} temporary file must be a private regular single-link file`);
@@ -277,6 +308,7 @@ export async function atomicWriteJson(filePath, data, hooks) {
         // Write to temp file with exclusive creation (wx = O_CREAT | O_EXCL | O_WRONLY)
         fd = await fs.open(tempPath, "wx", 0o600);
         try {
+            const modeEnforced = privateModeEnforced(fd.fd);
             let offset = 0;
             while (offset < jsonContent.length) {
                 const { bytesWritten } = await fd.write(jsonContent, offset, jsonContent.length - offset, offset);
@@ -287,7 +319,7 @@ export async function atomicWriteJson(filePath, data, hooks) {
             }
             // Sync file data to disk before rename
             await fd.sync();
-            verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write");
+            verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write", undefined, modeEnforced);
             backupPath = preservePriorTarget(filePath);
             hooks?.beforeRename?.({ fd: fd.fd, tempPath });
             // Keep the opened descriptor live through rename so publication can be
@@ -359,7 +391,7 @@ export function atomicWriteSync(filePath, content, hooks) {
  * @param content String content to write, or bytes that are written as they are
  * @throws Error if write operation fails
  */
-export function atomicWriteFileSync(filePath, content, hooks, operations) {
+export function atomicWriteFileSync(filePath, content, hooks, operations, requirePrivateMode = false) {
     if (operations && (!filePath || path.basename(filePath) !== filePath || filePath === "." || filePath === ".."))
         throw new RangeError("contained atomic write requires a basename");
     const dir = path.dirname(filePath);
@@ -376,11 +408,15 @@ export function atomicWriteFileSync(filePath, content, hooks, operations) {
         fd = operations
             ? operations.open(tempPath, fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_WRONLY, 0o600)
             : fsSync.openSync(tempPath, "wx", 0o600);
+        const modeEnforced = privateModeEnforced(fd);
+        if (requirePrivateMode && !modeEnforced) {
+            throw new Error("atomic write target requires a filesystem that enforces 0600 mode");
+        }
         // Write content
         writeAllSync(fd, content, "atomic write");
         // Sync file data to disk before rename
         fsSync.fsyncSync(fd);
-        verifyPrivateTempFile(fd, tempPath, "atomic write", operations);
+        verifyPrivateTempFile(fd, tempPath, "atomic write", operations, modeEnforced);
         backupPath = preservePriorTarget(filePath, operations);
         hooks?.beforeRename?.({ fd, tempPath });
         // Keep the opened descriptor live through rename so publication can be
@@ -444,8 +480,52 @@ export function atomicWriteFileSync(filePath, content, hooks, operations) {
         }
     }
 }
+/** Longest chain of dangling symlinks followed when resolving a user file path (the kernel's own limit). */
+const MAX_DANGLING_LINK_HOPS = 40;
+/**
+ * The path a write to a user file lands in. A symlink is followed to its target so the link survives.
+ * A dangling link is followed hop by hop, each relative target resolved against the real directory that
+ * holds its link, until the path it names is not a symlink; that path is where the target is created.
+ * Any other path is returned as is.
+ */
+export function userFileWriteTarget(filePath) {
+    if (!isSymbolicLinkAt(filePath))
+        return filePath;
+    try {
+        return fsSync.realpathSync(filePath);
+    }
+    catch {
+        // Dangling: the link names a path that does not exist, so follow the chain below.
+    }
+    let link = filePath;
+    for (let hops = 0; hops < MAX_DANGLING_LINK_HOPS; hops++) {
+        const next = path.resolve(fsSync.realpathSync(path.dirname(link)), fsSync.readlinkSync(link));
+        if (!isSymbolicLinkAt(next))
+            return next;
+        link = next;
+    }
+    throw new Error(`too many levels of symbolic links: ${filePath}`);
+}
+function isSymbolicLinkAt(filePath) {
+    try {
+        return fsSync.lstatSync(filePath).isSymbolicLink();
+    }
+    catch {
+        return false;
+    }
+}
 /** `rename` errors that mean Windows refused to replace a file another process holds open. */
 const RENAME_REFUSAL_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+/** `rename` errors on POSIX when the target is a mount point (EBUSY) or lies on another filesystem (EXDEV). */
+const MOUNT_RENAME_REFUSAL_CODES = new Set(["EBUSY", "EXDEV"]);
+function canWriteInPlace(code, stage, allowInPlace) {
+    if (stage.renameReached) {
+        if (process.platform === "win32")
+            return RENAME_REFUSAL_CODES.has(code);
+        return allowInPlace && MOUNT_RENAME_REFUSAL_CODES.has(code);
+    }
+    return allowInPlace && !stage.tempFileReady && (code === "EACCES" || code === "EPERM");
+}
 /**
  * Windows fallback for a refused rename: write the new content into the existing
  * file. The previous content is read into memory first and written back if the
@@ -498,13 +578,12 @@ function writeUserFileInPlaceSync(target, content, identity) {
  * other hard links (the rename would split them), or that was replaced or
  * modified after `expected` was read.
  *
- * Returns `{ fallback: true }` when Windows refused the rename and the content
- * was written into the existing file instead; that path is not atomic.
+ * Returns `{ fallback: true }` when the content was written into the existing file instead of
+ * being renamed over it; that path is not atomic. Windows does this for any refused rename. Other
+ * platforms do it only with `options.allowInPlace`, for the refusals listed on UserFileReplaceOptions.
  */
-export function atomicReplaceUserFileSync(filePath, content, expected, testHooks) {
-    const target = fsSync.lstatSync(filePath).isSymbolicLink()
-        ? fsSync.realpathSync(filePath)
-        : filePath;
+export function atomicReplaceUserFileSync(filePath, content, expected, testHooks, options) {
+    const target = userFileWriteTarget(filePath);
     const stats = fsSync.lstatSync(target, { bigint: true });
     if (!stats.isFile()) {
         throw new Error(`target is not a regular file: ${target}`);
@@ -527,13 +606,14 @@ export function atomicReplaceUserFileSync(filePath, content, expected, testHooks
     if (stats.mtimeMs !== expected.mtimeMs) {
         throw new Error(`target was modified after it was read: ${target}`);
     }
-    const mode = Number(stats.mode) & 0o7777;
+    const mode = testHooks?.mode ?? (Number(stats.mode) & 0o7777);
     const uid = Number(stats.uid);
     const gid = Number(stats.gid);
-    let renameReached = false;
+    const stage = { tempFileReady: false, renameReached: false };
     try {
         atomicWriteFileSync(target, content, {
             beforeRename: ({ fd }) => {
+                stage.tempFileReady = true;
                 testHooks?.beforeTargetRecheck?.();
                 // The temporary file is private (0600); give it the target's mode and owner
                 // so the published file keeps them.
@@ -551,18 +631,20 @@ export function atomicReplaceUserFileSync(filePath, content, expected, testHooks
                     !sameFileIdentity(fileIdentityOf(currentDir), fileIdentityOf(dirStats))) {
                     throw new Error(`target was replaced: ${target}`);
                 }
-                renameReached = true;
+                stage.renameReached = true;
             },
         });
     }
     catch (error) {
-        // Only a refusal raised by the rename itself takes the in-place path; errors
-        // from earlier steps (temporary file, checks, hooks) are rethrown.
+        // Only the refusals canWriteInPlace names take the in-place path; errors from the
+        // checks and hooks are rethrown.
         const code = error.code ?? "";
-        if (!renameReached || process.platform !== "win32" || !RENAME_REFUSAL_CODES.has(code)) {
+        if (!canWriteInPlace(code, stage, options?.allowInPlace === true)) {
             throw error;
         }
         writeUserFileInPlaceSync(target, content, fileIdentityOf(stats));
+        if (testHooks?.mode !== undefined)
+            fsSync.chmodSync(target, testHooks.mode);
         return { fallback: true };
     }
     return { fallback: false };
@@ -575,9 +657,9 @@ export function atomicReplaceUserFileSync(filePath, content, expected, testHooks
  * @param data Data to serialize as JSON
  * @throws Error if JSON serialization fails or write operation fails
  */
-export function atomicWriteJsonSync(filePath, data, hooks, operations) {
+export function atomicWriteJsonSync(filePath, data, hooks, operations, requirePrivateMode = false) {
     const jsonContent = JSON.stringify(data, null, 2);
-    atomicWriteFileSync(filePath, jsonContent, hooks, operations);
+    atomicWriteFileSync(filePath, jsonContent, hooks, operations, requirePrivateMode);
 }
 const ATOMIC_BATCH_MAX_WRITES = 64;
 const ATOMIC_BATCH_MAX_CONTENT_BYTES = 1024 * 1024;
@@ -624,10 +706,11 @@ export function atomicWriteBatchSync(writes, hooks) {
             // target mode; the latter is applied only after the atomic replacement.
             const fd = fsSync.openSync(write.tempPath, "wx", 0o600);
             write.fd = fd;
+            const modeEnforced = privateModeEnforced(fd);
             try {
                 writeAllSync(fd, write.content, "atomic batch write");
                 fsSync.fsyncSync(fd);
-                verifyPrivateTempFile(fd, write.tempPath, "atomic batch write");
+                verifyPrivateTempFile(fd, write.tempPath, "atomic batch write", undefined, modeEnforced);
             }
             catch (error) {
                 fsSync.closeSync(fd);

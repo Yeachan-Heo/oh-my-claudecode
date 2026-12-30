@@ -2,6 +2,8 @@
 name: omc-doctor
 description: Diagnose and fix oh-my-claudecode installation issues
 level: 3
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Doctor Skill

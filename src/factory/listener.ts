@@ -301,8 +301,10 @@ export function startListener(config: ListenerConfig, deps: ListenerDeps = {}): 
         try { res.writeHead(500).end(); } catch { /* response already sent */ }
       });
   });
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
     server.listen(config.port, host, () => {
+      server.off('error', reject);
       mkdirSync(join(pidFilePath(config.cwd), '..'), { recursive: true });
       const addr = server.address();
       const portForLog = addr && typeof addr !== 'string' ? addr.port : config.port;

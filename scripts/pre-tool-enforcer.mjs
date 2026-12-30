@@ -7,7 +7,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
@@ -17,7 +17,7 @@ import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
-import { downscaledReadInput, isDownscaleCandidate } from './lib/png-resize.mjs';
+import { downscaledReadInput, downscaledSourceStateName, isDownscaleCandidate, rememberDownscaledSource } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
 import { CONFLICT_WRITE_TOOL, OFFLOAD_WRITE_TOOL, offloadTargetsOf, offloadWriteRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
@@ -25,6 +25,7 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { parseFrontmatter } from './lib/project-registers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
@@ -49,7 +50,7 @@ import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, recordJevApplie
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
 import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
-import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isNonClaudeModelName, isProviderSpecificModelId, isTransparentLoopbackProxyUrl, isTruthyProviderFlag, TIER_ALIASES } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -85,14 +86,6 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
-// Inlined from src/config/models.ts — avoids a dist/ import so the hook works
-// before a build and stays consistent with the TypeScript source.
-function isProviderSpecificModelId(modelId) {
-  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
-  if (/^arn:aws(-[^:]+)?:bedrock:/i.test(modelId)) return true;
-  if (modelId.toLowerCase().startsWith('vertex_ai/')) return true;
-  return false;
-}
 function hasExtendedContextSuffix(modelId) {
   return /\[\d+[mk]\]$/i.test(modelId);
 }
@@ -143,6 +136,7 @@ function hasNormalClaudeActiveModel() {
   return getActiveModelIds().some(isNormalClaudeModelId);
 }
 function isConfigForceInheritProxyEnv() {
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === 'false') return false;
   return routingForceInheritInConfigFiles() && !hasNormalClaudeActiveModel();
 }
 // A base URL is Anthropic's when its host is anthropic.com or ends in .anthropic.com: the host
@@ -178,6 +172,12 @@ function isCustomBaseUrlEnv() {
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
   return Boolean(baseUrl) && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl);
 }
+// The session model (normalizedSessionModelId: CLAUDE_MODEL, then ANTHROPIC_MODEL) names a model that is not Claude's, e.g. a gateway
+// model ID. A Bedrock or Vertex session (flag or provider-specific model ID) keeps the group alias: it is not counted here.
+function isNonClaudeSessionModelEnv() {
+  const model = normalizedSessionModelId();
+  return model !== '' && isNonClaudeModelName(model) && !isCloudProviderEnv(true);
+}
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
 // http://127.0.0.1:<that port> (the same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs).
 function isAccountPoolGateway(baseUrl) {
@@ -192,16 +192,6 @@ function isAccountPoolGateway(baseUrl) {
   } catch {
     return false;
   }
-}
-// A model name is not Claude's when it is a provider-specific ID (Bedrock, Vertex) or does not
-// contain "claude" and is not a native alias. The value is trimmed, a context suffix ([1m],
-// [200k]) is dropped and the case is ignored; a blank value is not a name.
-function isNonClaudeModelName(value) {
-  const name = String(value).trim().replace(/\[\d+[mk]\]$/i, '');
-  if (!name) return false;
-  if (isProviderSpecificModelId(name)) return true;
-  const lower = name.toLowerCase();
-  return !lower.includes('claude') && !TIER_ALIASES.has(lower);
 }
 // The model values that identify the provider: the first non-blank of CLAUDE_MODEL and
 // ANTHROPIC_MODEL; with neither, the first non-blank native default of each tier
@@ -231,7 +221,6 @@ function acceptsProxyAnthropicDefaultTierValue(key, value, forNamedGate = false)
     && isNonClaudeProviderEnv(forNamedGate)
     && !isCloudProviderEnv(forNamedGate);
 }
-const TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
 function isTierAlias(modelId) {
   return TIER_ALIASES.has((modelId || '').toLowerCase());
 }
@@ -326,27 +315,25 @@ function normalizeToCcAlias(model) {
  * Read the `effort:` field from an OMC agent definition's YAML frontmatter.
  * Returns the raw effort string (e.g. "high") or null if not found.
  */
-function readAgentDefinitionEffort(subagentType, onlyAgentsDir) {
+function readAgentDefinitionEffort(subagentType) {
   const agentType = (typeof subagentType === 'string' ? subagentType : '').replace(/^oh-my-claudecode:/, '');
   if (!agentType) return null;
   if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return null;
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   const scriptAgentsDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'agents');
-  const candidateDirs = onlyAgentsDir ? [onlyAgentsDir] : [
+  const candidateDirs = [
     ...(pluginRoot ? [join(pluginRoot, 'agents')] : []),
     scriptAgentsDir,
   ];
   const agentFile = candidateDirs.map(d => join(d, `${agentType}.md`)).find(f => existsSync(f)) ?? null;
-  try {
-    if (!agentFile) return null;
-    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
-    // Only the frontmatter block counts, like readAgentDefinitionModel: the file starts with
-    // `---`, and a body line that mentions `effort:` is not a declaration.
-    const fmMatch = content.match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
-    if (!fmMatch) return null;
-    const effortMatch = fmMatch[1].match(/^effort:\s*(\S+)/m);
-    return effortMatch ? effortMatch[1].trim().replace(/^["']|["']$/g, '') : null;
-  } catch { return null; }
+  return agentFile === null ? null : readAgentFileEffort(agentFile);
+}
+
+// The `effort:` declared in an agent definition file's frontmatter, or null when there is none or the file cannot be read.
+function readAgentFileEffort(agentFile) {
+  // Only the frontmatter block counts: a body line that mentions `effort:` is not a declaration.
+  const effortMatch = readAgentFrontmatter(agentFile)?.match(/^effort:[ \t]*(\S+)/m);
+  return effortMatch ? effortMatch[1].trim().replace(/^["']|["']$/g, '') : null;
 }
 
 /**
@@ -356,15 +343,10 @@ function readAgentDefinitionEffort(subagentType, onlyAgentsDir) {
 function resolveBaselineEffort(callEffort, subagentType, directory) {
   if (typeof callEffort === 'string') return callEffort;
   const sessionEffort = process.env.CLAUDE_CODE_EFFORT_LEVEL || null;
-  // Resolve the winning definition before reading effort: a missing field does not
-  // allow a lower-priority definition of the same bare name to take over.
-  if (typeof subagentType === 'string' && /^[a-zA-Z0-9_-]+$/.test(subagentType)) {
-    for (const agentsDir of [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]) {
-      if (existsSync(join(agentsDir, `${subagentType}.md`))) {
-        return readAgentDefinitionEffort(subagentType, agentsDir) || sessionEffort;
-      }
-    }
-  }
+  // The definition findOwnAgentDefinitionFile resolves to wins, with or without an effort: a missing field does not
+  // let a lower-priority definition of the same bare name take over.
+  const own = findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOnly: true });
+  if (own !== null) return readAgentFileEffort(own) || sessionEffort;
   return readAgentDefinitionEffort(subagentType) || sessionEffort;
 }
 
@@ -372,7 +354,7 @@ function resolveBaselineEffort(callEffort, subagentType, directory) {
  * Read the `model:` field from an OMC agent definition's YAML frontmatter.
  * Returns the raw model string (e.g. "claude-opus-4-6") or null if not found.
  */
-function readAgentDefinitionModel(subagentType, onlyAgentsDir) {
+function readAgentDefinitionModel(subagentType) {
   // Guard: subagent_type must be a string — non-string payloads would throw on .replace()
   // and the catch block would silently return {continue:true}, bypassing enforcement.
   const agentType = (typeof subagentType === 'string' ? subagentType : '').replace(/^oh-my-claudecode:/, '');
@@ -385,26 +367,22 @@ function readAgentDefinitionModel(subagentType, onlyAgentsDir) {
   // plugin install doesn't hide agents that exist in the script-relative tree.
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   const scriptAgentsDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'agents');
-  const candidateDirs = onlyAgentsDir ? [onlyAgentsDir] : [
+  const candidateDirs = [
     ...(pluginRoot ? [join(pluginRoot, 'agents')] : []),
     scriptAgentsDir,
   ];
   const agentFile = candidateDirs.map(d => join(d, `${agentType}.md`)).find(f => existsSync(f)) ?? null;
-  try {
-    if (!agentFile) return null;
-    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
-    // Extract the YAML frontmatter block (content between the opening and closing ---).
-    // Searching the whole file would match `model:` lines in the body/prompt text, causing
-    // false denies for agents whose prompt happens to contain that word.
-    const fmMatch = content.match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
-    if (!fmMatch) return null;
-    // Strip surrounding quotes so `model: "global.anthropic.claude-sonnet-4-6"` and
-    // `model: global.anthropic.claude-sonnet-4-6` are treated identically.
-    const modelMatch = fmMatch[1].match(/^model:\s*(\S+)/m);
-    return modelMatch ? modelMatch[1].trim().replace(/^["']|["']$/g, '') : null;
-  } catch {
-    return null;
-  }
+  return agentFile === null ? null : readAgentFileModel(agentFile);
+}
+
+// The `model:` declared in an agent definition file's frontmatter, or null when there is none or the file cannot be read.
+function readAgentFileModel(agentFile) {
+  // Only the frontmatter block is searched: a `model:` line in the body or prompt text is not a declaration, which would cause
+  // false denies for agents whose prompt happens to contain that word.
+  // Strip surrounding quotes so `model: "global.anthropic.claude-sonnet-4-6"` and
+  // `model: global.anthropic.claude-sonnet-4-6` are treated identically.
+  const modelMatch = readAgentFrontmatter(agentFile)?.match(/^model:[ \t]*(\S+)/m);
+  return modelMatch ? modelMatch[1].trim().replace(/^["']|["']$/g, '') : null;
 }
 // ---------------------------------------------------------------------------
 // Skill vs agent namespace guard (issue #3667)
@@ -484,6 +462,31 @@ function parseSkillFrontmatterIdentifiers(content) {
     }
   }
   return { aliases, primary };
+}
+
+/** Read whether a bundled skill is manual-only or on-demand adaptive. */
+function skillExecutionFlags(primary) {
+  for (const skillsDir of getPluginSkillsDirs()) {
+    let entries = [];
+    try {
+      entries = readdirSync(skillsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const entry = entries.find((candidate) => candidate.isDirectory() && candidate.name.toLowerCase() === primary.toLowerCase());
+    if (!entry) continue;
+    const directPath = join(skillsDir, entry.name, 'SKILL.md');
+    if (!existsSync(directPath)) continue;
+    try {
+      const fmMatch = stripLeadingUtf8Bom(readFileSync(directPath, 'utf-8')).match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
+      if (!fmMatch) return { manual: false, onDemand: false };
+      const flag = (key) => new RegExp(`^${key}:\\s*(?:true|["']true["'])\\s*(?:#.*)?$`, 'm').test(fmMatch[1]);
+      return { manual: flag('disable-model-invocation'), onDemand: flag('omc-on-demand') };
+    } catch {
+      return { manual: false, onDemand: false };
+    }
+  }
+  return { manual: false, onDemand: false };
 }
 
 /**
@@ -723,11 +726,17 @@ function evaluateSkillAsAgentCall(toolName, toolInput, directory) {
   const queriedName = isPrimaryMatch
     ? `"${subagentType}"`
     : `"${subagentType}" (alias of "${skill.primary}")`;
+  const flags = skillExecutionFlags(skill.primary);
+  const recovery = flags.manual
+    ? flags.onDemand
+      ? `Use the user command /oh-my-claudecode:${skill.primary}, or load it through the skill-router skill: Skill(skill="oh-my-claudecode:skill-router") with args "--load ${skill.primary}". `
+      : `Use the user command /oh-my-claudecode:${skill.primary}. `
+    : `Use the Skill tool instead: Skill(skill="${skillIdentifier}"). `;
   const reason =
     `[SKILL vs AGENT] ${queriedName} is a Skill, not an agent. ` +
     `Do NOT call it via ${toolName}(subagent_type=...) — that subagent type does not exist, ` +
     `and Claude Code will fail the call with a generic "Agent type not found". ` +
-    `Use the Skill tool instead: Skill(skill="${skillIdentifier}"). ` +
+    recovery +
     `Do NOT substitute a similarly-named agent as a "closest match".`;
   return {
     continue: true,
@@ -1030,10 +1039,8 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
   if (fromPlugin || typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return fromPlugin;
   // The first definition file found wins, with or without a model: a missing field does not
   // let a lower-priority definition of the same name take over.
-  for (const agentsDir of [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]) {
-    if (existsSync(join(agentsDir, `${subagentType}.md`))) return readAgentDefinitionModel(subagentType, agentsDir);
-  }
-  return null;
+  const file = findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOnly: true });
+  return file === null ? null : readAgentFileModel(file);
 }
 
 // The model alias of the model group an agent belongs to (routing.modelAliases, OMC_MODEL_ALIAS_*). The group is the tier
@@ -1042,32 +1049,235 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
 function resolveGroupAliasModel(subagentType, directory) {
   const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
   if (!group) return null;
-  // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
-  if (hasOwnAgentDefinition(subagentType, directory)) return null;
-  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL, keeps the call on the
-  // model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
-  if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
-  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && isCustomBaseUrlEnv()) return null;
+  // The alias is looked up first; the checks that read files or directories run only for a call that has one.
   const model = resolveConfiguredModelAlias(group, directory);
   if (!model || model === 'inherit' || !isTierAlias(model)) return null;
+  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL or a non-Claude session model,
+  // keeps the call on the model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
+  if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && (isCustomBaseUrlEnv() || isNonClaudeSessionModelEnv())) return null;
+  // A bare name with its own definition in an agents directory that counts for it (agentDirsOwnDefinitionScope) is that agent, not the plugin's group.
+  if (hasOwnAgentDefinition(subagentType, directory)) return null;
   if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
   return model;
 }
 
-// A bare agent name (no oh-my-claudecode: prefix) with a definition in the project or the user agents directory.
+// A bare agent name (no oh-my-claudecode: prefix) with a definition in an agents directory that counts for it: a file named
+// <name>.md, or a file whose frontmatter `name:` is that name, in that directory or any subdirectory of it.
 function hasOwnAgentDefinition(subagentType, directory) {
-  if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
-  return [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]
-    .some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)));
+  return findOwnAgentDefinitionFile(subagentType, directory) !== null;
 }
 
-// routing.forceInherit as omc.jsonc sets it: the project file first, then the user file (config.jsonc), and the first file
-// that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
-function omcJsoncForceInherit(directory) {
+// The definition file a bare name resolves to, or null. The agents directories of the scope are visited in order (the working directory,
+// then its ancestors up to the repository root, then the user directory). In each one, a file <name>.md directly in it comes first; then the
+// first file in its subdirectories that declares the name; the next directory is visited only when the current one has neither. The direct
+// file is checked without the walk, so it is found even after the entry budget is used up. A file in a subdirectory declares the name when
+// its frontmatter `name:` is it; a file named <name>.md there counts too, unless frontmatterNameOnly is set. hasOwnAgentDefinition keeps the
+// file-name rule. The model and effort lookups set frontmatterNameOnly, so they read a subdirectory file only when its frontmatter name is the name.
+function findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOnly = false } = {}) {
+  if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return null;
+  const memoKey = JSON.stringify([subagentType, directory ?? null, frontmatterNameOnly]);
+  if (ownAgentDefinitionMemo.has(memoKey)) return ownAgentDefinitionMemo.get(memoKey);
+  const found = searchOwnAgentDefinitionFile(subagentType, directory, frontmatterNameOnly);
+  ownAgentDefinitionMemo.set(memoKey, found);
+  return found;
+}
+
+function searchOwnAgentDefinitionFile(subagentType, directory, frontmatterNameOnly) {
+  const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null, frontmatterNameOnly };
+  for (const agentsDir of agentDirsOwnDefinitionScope(directory)) {
+    const direct = directAgentDefinitionFile(agentsDir, subagentType);
+    if (direct !== null) return direct;
+    const declaring = agentDeclaringFile(agentsDir, subagentType, walk);
+    if (declaring !== null) return declaring;
+  }
+  return null;
+}
+
+// The file <name>.md directly in agentsDir, or null. On a case-insensitive file system a stat of executor.md also finds Executor.md, so the
+// name is compared with the entry names of the directory: only the exact name is that agent's definition.
+function directAgentDefinitionFile(agentsDir, subagentType) {
+  const name = `${subagentType}.md`;
+  let entries;
+  try {
+    entries = readdirSync(agentsDir);
+  } catch {
+    return null;
+  }
+  if (!entries.includes(name)) return null;
+  const path = join(agentsDir, name);
+  return isRegularFile(path) ? path : null;
+}
+
+// The agents directories that count for a bare name: <dir>/.claude/agents in the working directory and in each ancestor up to the
+// repository root, then the user agents directory. Outside a repository only the working directory counts.
+function agentDirsOwnDefinitionScope(directory) {
+  const start = resolve(directory || process.cwd());
+  const root = gitRootOfDirectory(start);
+  const dirs = [join(start, '.claude', 'agents')];
+  let cursor = start;
+  while (root !== null && cursor !== root && dirname(cursor) !== cursor) {
+    cursor = dirname(cursor);
+    dirs.push(join(cursor, '.claude', 'agents'));
+  }
+  dirs.push(join(getClaudeConfigDir(), 'agents'));
+  return dirs;
+}
+
+// The nearest ancestor of start (start itself included) that holds a .git entry, found without spawning git; null outside a repository.
+function gitRootOfDirectory(start) {
+  for (let cursor = start; ; cursor = dirname(cursor)) {
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    if (dirname(cursor) === cursor) return null;
+  }
+}
+
+// Upper bound on the directory entries one agent-definition search reads: one Agent or Task call, across all its agents directories.
+// Once it is reached the search ends and declares nothing.
+const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
+
+// Bytes read from the start of an agent definition file to find its frontmatter; the rest of the file is not read.
+const FRONTMATTER_READ_LIMIT = 64 * 1024;
+
+// The findOwnAgentDefinitionFile results of this hook process, by name, directory and frontmatterNameOnly: one call can ask for the same name up to four times.
+const ownAgentDefinitionMemo = new Map();
+
+// The first file in agentsDir, or in a subdirectory of it, that declares <name>: an .md file whose frontmatter
+// `name:` is <name>, or a file <name>.md unless walk.frontmatterNameOnly is set; null when there is none. A subdirectory is searched when it is a directory, or a symlink or junction that leads to
+// one; enterableDirectory says which links are not entered. walk is shared by the agents directories of one call: seen holds the realpath
+// of each directory searched, so a link back to one already searched is not searched again; entriesLeft is the entry budget; top is the
+// realpath of agentsDir. A directory or file that cannot be read declares nothing.
+function agentDeclaringFile(agentsDir, name, walk) {
+  let real;
+  try {
+    real = realpathSync(agentsDir);
+  } catch {
+    return null;
+  }
+  walk.top = real;
+  return searchAgentsDir(agentsDir, real, name, walk);
+}
+
+// The first declaring file under agentsDir (see agentDeclaringFile), or null.
+function searchAgentsDir(agentsDir, real, name, walk) {
+  if (walk.seen.has(real)) return null;
+  walk.seen.add(real);
+  let dir;
+  try {
+    dir = opendirSync(agentsDir);
+  } catch {
+    return null;
+  }
+  try {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+      walk.entriesLeft -= 1;
+      if (walk.entriesLeft < 0) return null;
+      const path = join(agentsDir, entry.name);
+      if (isDirectoryEntry(path, entry)) {
+        const target = enterableDirectory(path, entry, walk);
+        const found = target === null ? null : searchAgentsDir(path, target, name, walk);
+        if (found !== null) return found;
+      } else if (entry.name.endsWith('.md')) {
+        const byFileName = !walk.frontmatterNameOnly && entry.name === `${name}.md` && isRegularFile(path);
+        if (byFileName || frontmatterDeclares(path, name)) return path;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    dir.closeSync();
+  }
+}
+
+// Whether path is a regular file (following a symlink); a FIFO or device would block a read.
+function isRegularFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The frontmatter block of an agent definition file, `---` lines included, read from its first FRONTMATTER_READ_LIMIT bytes without
+// a BOM; null when the file is not a regular file (a FIFO or device would block the read), cannot be read, or has no frontmatter block.
+function readAgentFrontmatter(agentFile) {
+  if (!isRegularFile(agentFile)) return null;
+  let fd;
+  try {
+    fd = openSync(agentFile, 'r');
+    const buffer = Buffer.alloc(FRONTMATTER_READ_LIMIT);
+    const bytes = readSync(fd, buffer, 0, FRONTMATTER_READ_LIMIT, 0);
+    const content = stripLeadingUtf8Bom(buffer.toString('utf-8', 0, bytes));
+    return content.match(/^---[\r\n]+[\s\S]*?[\r\n]+---/)?.[0] ?? null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+// Whether an .md file has the frontmatter `name:` <name>; a file without a readable frontmatter block does not.
+function frontmatterDeclares(path, name) {
+  const frontmatter = readAgentFrontmatter(path);
+  return frontmatter !== null && frontmatterNameOf(frontmatter) === name;
+}
+
+// The real path of a directory entry the search enters, or null when it is not entered. A plain directory is always entered. A link or
+// junction is not when its real path is the filesystem root, the home directory or a directory above either (isBroadDirectory), or an
+// ancestor of the agents directory searched (walk.top): searching from there reads the whole tree.
+function enterableDirectory(path, entry, walk) {
+  let target;
+  try {
+    target = realpathSync(path);
+  } catch {
+    return null;
+  }
+  if (!entry.isDirectory() && (isBroadDirectory(target, walk.home) || isPathInDirectory(walk.top, target))) return null;
+  return target;
+}
+
+// The real home directory, or null when it is unknown.
+function realHomeDirectory() {
+  const home = homedir();
+  if (!home) return null;
+  try {
+    return realpathSync(home);
+  } catch {
+    return resolve(home);
+  }
+}
+
+// A directory entry, or a symlink or junction (or other entry that is not a plain file) whose target is a directory: statSync follows the link.
+function isDirectoryEntry(path, entry) {
+  if (entry.isDirectory()) return true;
+  if (entry.isFile()) return false;
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// The value of the frontmatter `name:`, without a trailing comment and without one pair of quotes (single or double); '' when absent.
+function frontmatterNameOf(text) {
+  const value = String(parseFrontmatter(text).name ?? '').replace(/\s+#.*$/, '').trim();
+  return value.replace(/^(['"])(.*)\1$/, '$2');
+}
+
+// The omc config files in lookup order: the project file first, then the user file (config.jsonc).
+function omcJsoncFiles(directory) {
   const userFile = join(process.platform === 'win32'
     ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
     : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config')), 'claude-omc', 'config.jsonc');
-  for (const path of [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile]) {
+  return [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile];
+}
+
+// routing.forceInherit as omc.jsonc sets it: the first file that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
+function omcJsoncForceInherit(directory) {
+  for (const path of omcJsoncFiles(directory)) {
     const value = readJsoncObject(path)?.routing?.forceInherit;
     if (typeof value === 'boolean') return value;
   }
@@ -3061,6 +3271,7 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   if (!downscaled) return null;
   const { original: source, from, to } = downscaled;
   return {
+    source,
     updatedInput: downscaled.toolInput,
     note: `[OMC IMAGE DOWNSCALE] ${source} is ${from.width}x${from.height} px; this Read returns a ${to.width}x${to.height} px copy (OMC_IMAGE_DOWNSCALE=1).`,
   };
@@ -4372,7 +4583,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
 
 // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1). While ralplan, or deep-interview in its deep-interview phase,
 // is live for the session, a call without agent_type (the main session) may write only inside the OMC state root, the plan
-// directories of planDirectories and the project memory directories under the Claude config directory. Live means active,
+// directories of planDirectories, the planOutput.directory copy target inside the project (planOutputRoots) and the project memory directories under the Claude config directory. Live means active,
 // not stale (see isStaleModeState) and not awaiting confirmation. A live state of any other mode in MODE_STATE_FILES or of
 // autoresearch silences the guard: that mode is the work the planning hands to. Only the write tools (isWriteTool) are checked.
 const PLAN_PHASE_MODES = [
@@ -4415,28 +4626,58 @@ function claudeMemoryDirectories() {
 }
 
 // acp_run (the MCP tool of the acp group) runs an external agent with that agent's own permissions. It is refused in plan
-// mode, and for an agent type whose definition disallows both Write and Edit, so such an agent cannot write through ACP.
+// mode, for an agent type whose definition disallows both Write and Edit, and for an agent type whose definition has no readable header, so
+// such an agent cannot write through ACP.
 const ACP_RUN_TOOL_RE = /(?:^|__)acp_run$/;
 
+// The disallowedTools of an agent type: [] when it has no definition file, null when the definition exists but its frontmatter cannot be
+// read (a FIFO, an unreadable file, a file with no header block, or a header that does not close within FRONTMATTER_READ_LIMIT).
+// readAgentFrontmatter reads only a regular file, so a FIFO in place of the definition cannot block the hook.
 function agentDisallowedTools(subagentType) {
   const agentType = String(subagentType ?? '').trim().replace(/^oh-my-claudecode:/, '');
   if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
   const agentFile = getPluginAgentDirs().map((dir) => join(dir, `${agentType}.md`)).find((file) => existsSync(file));
   if (!agentFile) return [];
-  try {
-    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
-    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? '';
-    const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
-    return line.split(',').map((name) => name.trim()).filter(Boolean);
-  } catch {
-    return [];
+  const frontmatter = readAgentFrontmatter(agentFile);
+  if (frontmatter === null) return null;
+  const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
+  return line.split(',').map((name) => name.trim()).filter(Boolean);
+}
+
+// planOutput.directory as the config loader (src/config/loader.ts) merges the files: the project layer overrides the user
+// layer. A planOutput section that is not an object replaces the whole section, and the first layer that sets directory
+// decides its value even when it is blank or not a string. A lower layer's value then never applies.
+function effectivePlanOutputDirectory(cwd) {
+  for (const path of omcJsoncFiles(cwd)) {
+    const config = readJsoncObject(path);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+    if (!Object.hasOwn(config, 'planOutput')) continue;
+    const planOutput = config.planOutput;
+    if (planOutput === null || typeof planOutput !== 'object' || Array.isArray(planOutput)) return undefined;
+    if (!Object.hasOwn(planOutput, 'directory')) continue;
+    return planOutput.directory;
   }
+  return undefined;
+}
+
+// The planOutput.directory copy target (src/config/plan-output.ts): a value that is not text or that getPlanOutputDirectory
+// rejects (absolute, `~`, or with `..`) gives no root. The root is the real path of the directory, and it is a root only when
+// it lies strictly inside the project: a link that leads out of the project, or the project itself, gives none.
+function planOutputRoots(cwd) {
+  const directory = effectivePlanOutputDirectory(cwd);
+  if (typeof directory !== 'string') return [];
+  const value = directory.trim();
+  if (value === '' || value.includes('..') || value.startsWith('~') || isAbsolute(value)) return [];
+  const project = walkKernelPath(cwd, cwd);
+  const real = walkKernelPath(resolve(cwd, value), cwd);
+  return project !== null && real !== null && insideRoot(real, project) ? [real] : [];
 }
 
 function planPhaseWriteRoots(stateDir, cwd) {
-  return [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
+  const roots = [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
     .map((root) => walkKernelPath(root, cwd))
     .filter((root) => root !== null);
+  return [...roots, ...planOutputRoots(cwd)];
 }
 
 function insideRoot(path, root) {
@@ -4507,9 +4748,12 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   if (data?.permission_mode === 'plan') {
     reason = 'plan mode';
   } else {
-    const disallowed = agentDisallowedTools(data?.agent_type ?? data?.agentType);
-    if (disallowed.includes('Write') && disallowed.includes('Edit')) {
-      reason = `agent type "${data.agent_type ?? data.agentType}" disallows Write and Edit`;
+    const agentType = data?.agent_type ?? data?.agentType;
+    const disallowed = agentDisallowedTools(agentType);
+    if (disallowed === null) {
+      reason = `the definition of agent type "${agentType}" has no readable header`;
+    } else if (disallowed.includes('Write') && disallowed.includes('Edit')) {
+      reason = `agent type "${agentType}" disallows Write and Edit`;
     }
   }
   if (!reason) return null;
@@ -5213,12 +5457,18 @@ async function main() {
     // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and first-write turn saves (OMC_AUTO_COMMIT=1). Only calls that
     // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
     const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
-    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
+    // A program tool can name another directory than the session's, so with OMC_PRESERVE_DIRTY saveWork makes that test itself.
+    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1' || ['1', 'require'].includes(process.env.OMC_PRESERVE_DIRTY)) {
       try {
-        const { onPreTool } = await import('./lib/auto-checkpoint.mjs');
+        const { onPreTool, saveWork } = await import('./lib/auto-checkpoint.mjs');
         const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
-        const notice = await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: (data.tool_input || data.toolInput || {}).command, cwd: directory, stateDir });
-        if (notice) checkpointNotice = notice;
+        const input = data.tool_input || data.toolInput || {};
+        const call = { sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: input.command, input, cwd: directory, stateDir };
+        // The work point's notice is kept before the turn point runs: if the turn point throws, its notice still reaches the user.
+        checkpointNotice = (await saveWork(call)) ?? '';
+        const notice = await onPreTool(call);
+        // Both notices stay: each on its own line, and a line that repeats an earlier one is shown once.
+        if (notice) checkpointNotice = [...new Set([checkpointNotice, notice].filter(Boolean).flatMap((text) => text.split('\n')))].join('\n');
       } catch { /* fail-open */ }
     }
 
@@ -5821,7 +6071,21 @@ async function main() {
     const fileClaimNote = await evaluateFileEditClaim(toolName, data, directory, stateDir);
 
     // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
-    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    let downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    if (downscale && SESSION_ID_PATTERN.test(sessionId)) {
+      // Only prompt prerequisites read the record, so it is written only while the session has them. Without it PostToolUse cannot credit a required
+      // picture, so a Read whose source cannot be recorded keeps the original.
+      try {
+        const options = { omcRoot: dirname(stateDir) };
+        const { sessionScopedPath: prerequisitesPath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', sessionId, options);
+        if (existsSync(prerequisitesPath)) {
+          const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId || basename(downscale.updatedInput.file_path)), sessionId, options);
+          rememberDownscaledSource(sessionScopedPath, downscale.updatedInput.file_path, downscale.source);
+        }
+      } catch {
+        downscale = null;
+      }
+    }
     if (downscale) {
       updatedToolInput = downscale.updatedInput;
       updatedInputNote = downscale.note;

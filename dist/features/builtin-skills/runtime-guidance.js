@@ -29,6 +29,30 @@ function countRun(text, index, character) {
         end += 1;
     return end - index;
 }
+function isWordCharacter(char) {
+    return char !== undefined && /[\p{L}\p{N}_]/u.test(char);
+}
+// An apostrophe inside a word (don't, user's) is prose. A single quote next to
+// unquoted text but followed by whitespace or punctuation opens a quoted scope.
+function isProseApostrophe(text, index) {
+    return text[index] === "'" && isWordCharacter(text[index - 1]) && isWordCharacter(text[index + 1]);
+}
+const CONTRACTION_SUFFIXES = new Set(['s', 't', 'd', 'm', 're', 've', 'll']);
+// Inside an open single-quoted scope, a quote between word characters is an
+// internal apostrophe (don't, user's, l'équipe) only for contractions or
+// single-letter elisions. Otherwise, as in 'src/file.ts'backup, it closes the
+// scope despite the unquoted word suffix.
+function isInnerProseApostrophe(text, index) {
+    if (!isProseApostrophe(text, index))
+        return false;
+    const suffix = /^[\p{L}\p{N}_]+/u.exec(text.slice(index + 1))?.[0] ?? '';
+    if (CONTRACTION_SUFFIXES.has(suffix.toLowerCase()))
+        return true;
+    let start = index - 1;
+    while (start >= 0 && isWordCharacter(text[start]))
+        start -= 1;
+    return index - 1 - start === 1;
+}
 // Backslash pairs are literal; an odd remainder escapes the next item.
 // Escaped backtick runs stay whole, so a suffix cannot close the scope.
 export function maskInvocationScope(args) {
@@ -37,17 +61,16 @@ export function maskInvocationScope(args) {
     while (index < args.length) {
         const start = index;
         const quote = args[index];
-        // Apostrophes inside words are task prose, not opening quote delimiters.
-        if (quote === "'" && /\w/.test(args[index - 1] ?? '') && /\w/.test(args[index + 1] ?? '')) {
-            result += args[index++];
-            continue;
-        }
         if (quote === '\\') {
             const backslashes = countRun(args, index, '\\');
             index += backslashes;
             if (index < args.length && backslashes % 2 === 1) {
                 index += args[index] === '`' ? countRun(args, index, '`') : 1;
             }
+        }
+        else if (isProseApostrophe(args, index)) {
+            result += args[index++];
+            continue;
         }
         else if (quote === '"' || quote === "'" || quote === '`') {
             const delimiterLength = quote === '`' ? countRun(args, index, '`') : 1;
@@ -66,7 +89,7 @@ export function maskInvocationScope(args) {
                 }
                 else if (args[index] === quote) {
                     const runLength = quote === '`' ? countRun(args, index, '`') : 1;
-                    if (runLength === delimiterLength) {
+                    if (runLength === delimiterLength && !(quote === "'" && isInnerProseApostrophe(args, index))) {
                         index += runLength;
                         closed = true;
                         break;

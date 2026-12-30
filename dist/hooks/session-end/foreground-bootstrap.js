@@ -1,6 +1,9 @@
-import { prepareCoreManifest } from './cleanup-manifest.js';
+import { prepareSessionEndManifest } from './cleanup-manifest.js';
 import { planChainEnqueue, recordChainDecision } from './chain-enqueuer.js';
 import { resolveToWorktreeRoot, validateSessionId } from '../../lib/worktree-paths.js';
+import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
+// The SessionEnd hook (scripts/session-end.mjs) imports the marker writer through this tracked module.
+export { recordTeamLeaderTransition } from './team-leader-transition.js';
 /**
  * Publish the durable core cleanup intent (without sealing it) and hand off
  * to the existing worker. Core stays `prepared`, not `sealed`: sealing is
@@ -11,6 +14,7 @@ import { resolveToWorktreeRoot, validateSessionId } from '../../lib/worktree-pat
  */
 export async function publishSessionEndBootstrap(input) {
     validateSessionId(input.session_id);
+    recordSkillCuratorSessionEnd(input.session_id, Date.now());
     const directory = resolveToWorktreeRoot(input.cwd);
     // Plugin installs route SessionEnd here (hooks/hooks.json → scripts/session-end.mjs),
     // so the chain enqueue must happen on this path — the standalone settings.json
@@ -19,7 +23,7 @@ export async function publishSessionEndBootstrap(input) {
     const payload = chain
         ? { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [], chain }
         : { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [] };
-    const prepared = prepareCoreManifest(directory, input.session_id, payload);
+    const prepared = prepareSessionEndManifest(directory, input.session_id, payload);
     if (!prepared) {
         // The enqueuer already recorded 'enqueued'; without a manifest (another
         // writer holds the lease) nothing will ever execute that chain. Record the

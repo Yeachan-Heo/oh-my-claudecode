@@ -155,7 +155,7 @@ const COMMANDS = [
 ];
 
 const NON_COMMANDS = [
-  // An indented force: is a config key, not a command
+  // An indented force: (on a later line) is a config key, not a command
   'options:\n  force: autopilot',
   'What if you build me a CLI that reads invoices from CSV, validates customers and line items, applies tax and discounts, reconciles partial payments, retries transient errors, writes an audit log and reconciliation report, includes tests for duplicates, malformed rows, rounding, and output formatting, and also provides sample config, status/help commands, and separate staging/production endpoints?',
   'Where should I build me a CLI?',

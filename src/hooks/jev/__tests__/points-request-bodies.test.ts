@@ -312,6 +312,7 @@ function childEnv(): NodeJS.ProcessEnv {
 async function captureScript(id: string, point: string, state: unknown, questions: QuestionSet): Promise<void> {
   const requestFile = join(tmpDir, `request-${requestSeq++}.json`);
   writeFileSync(requestFile, JSON.stringify({ point, state, questions, heuristic: null, permissionMode: undefined, spawnMode: 'shadow' }));
+  let spawned: ReturnType<typeof spawn> | undefined;
   let exited: Promise<number | null> | undefined;
   const body = await new Promise<PairBody>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -327,6 +328,7 @@ async function captureScript(id: string, point: string, state: unknown, question
       env: childEnv(),
       stdio: ['ignore', 'ignore', 'inherit'],
     });
+    spawned = child;
     exited = new Promise(done => child.once('exit', done));
     child.on('exit', (code) => {
       if (pendingCapture === (undefined as never)) return;
@@ -338,7 +340,17 @@ async function captureScript(id: string, point: string, state: unknown, question
     });
   });
   // The child writes its shadow log to tmpDir after the request, so it must exit before teardown removes tmpDir.
-  const code = await exited;
+  // A child that does not exit within the limit is killed, and the error names the capture.
+  let stop: ReturnType<typeof setTimeout> | undefined;
+  const code = await Promise.race([
+    exited,
+    new Promise<never>((_, reject) => {
+      stop = setTimeout(() => {
+        spawned?.kill();
+        reject(new Error(`jev-resolve did not exit for ${id}`));
+      }, 15000);
+    }),
+  ]).finally(() => clearTimeout(stop));
   if (code !== 0) throw new Error(`jev-resolve exited with ${code} for ${id}`);
   keep(id, body);
 }

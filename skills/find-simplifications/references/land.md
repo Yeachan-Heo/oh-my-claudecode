@@ -48,7 +48,7 @@ Read the full diff as if it were wrong. Write down what each pass raised and how
 
 ## 5. PR
 
-Open the PR against `dev`, the development branch; `main` is the release branch. Use the `pr` skill for the title and body. The prose says why the surface is unneeded, without naming files in the prose. Put the machine detail in one collapsed `<details>` block: id, class, every consumer and its kind, the proof steps run, and lines removed. End the body with the marker line:
+Open the PR against `dev`, the development branch; `main` is the release branch. Load and use the `pr` skill through `skill-router` for the title and body. The prose says why the surface is unneeded, without naming files in the prose. Put the machine detail in one collapsed `<details>` block: id, class, every consumer and its kind, the proof steps run, and lines removed. End the body with the marker line:
 
 `<!-- find-simplifications:id=<id> -->`
 

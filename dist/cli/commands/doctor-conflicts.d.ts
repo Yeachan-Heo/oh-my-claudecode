@@ -3,6 +3,7 @@
  * Scans for and reports plugin coexistence issues.
  */
 import { inspectUnifiedMcpRegistrySync } from '../../installer/mcp-registry.js';
+import type { PolicyFinding } from '../../policy/types.js';
 export interface WorkspaceMarkerStatus {
     /** Absolute path to the directory containing .omc-workspace, or null if absent. */
     markerRoot: string | null;
@@ -49,6 +50,12 @@ export interface ConflictReport {
     }[];
     mcpRegistrySync: ReturnType<typeof inspectUnifiedMcpRegistrySync>;
     workspaceMarker: WorkspaceMarkerStatus;
+    /** The findings of .omc/policy.jsonc, present only when OMC_POLICY=1. `missing` names a directory with no policy file, so nothing was checked; `error` names a policy file that cannot be read. */
+    policy?: {
+        findings: PolicyFinding[];
+        missing?: boolean;
+        error?: string;
+    };
     hasConflicts: boolean;
 }
 export interface ClaudeMdFileStatus {

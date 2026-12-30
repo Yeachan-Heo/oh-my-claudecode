@@ -456,6 +456,19 @@ describe('security switches that OMC_SECURITY=strict forces on', () => {
     expect(viewWith(id, {})).toMatchObject({ state: 'off' });
     expect(viewWith(id, { OMC_SECURITY: 'off' })).toMatchObject({ state: 'off' });
   });
+
+  it.each(ids)('%s says that OMC_SECURITY decides it, wherever strict is set', (id) => {
+    const sentence = (place: string): string => `OMC_SECURITY=strict in ${place} forces this on; change OMC_SECURITY there.`;
+    expect(viewWith(id, { OMC_SECURITY: 'strict' })).toMatchObject({ held: sentence('the shell') });
+    const project = join(home, 'project');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+    expect(loadPanelWith({ registry, env: {}, cwd: project, home, adapters: ADAPTERS }).features.find((candidate) => candidate.id === id)).toMatchObject({
+      held: sentence('.claude/settings.json'),
+    });
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+    expect(viewWith(id, {})).toMatchObject({ held: sentence('settings.json') });
+  });
 });
 
 describe('a project settings file that cannot be read', () => {
@@ -491,7 +504,7 @@ describe('a project settings file that cannot be read', () => {
     expect(view).toMatchObject({
       state: 'on',
       source: 'settings',
-      note: expect.stringContaining('A project settings file cannot be read'),
+      note: expect.stringContaining('Project settings cannot be read, so the values there are not seen.'),
     });
     const [result] = await applyChangesWith(deps, [
       { target: { feature: 'panel-switch' }, to: 'off', expected: view?.revision ?? '' },
@@ -597,6 +610,13 @@ describe('keepers and refusals that name the layer', () => {
       { name: 'OMC_MULTI=1', source: 'project' },
       { name: 'OMC_MULTI=1', source: 'settings', command: 'omc features disable multi' },
     ]);
+  });
+
+  it('names a value that settings.local.json and settings.json of the project both hold once, as one project row', () => {
+    writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
+    writeFileSync(join(project, '.claude', 'settings.local.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
+    const deps: PanelDeps = { registry, env: {}, cwd: project, home, adapters: ADAPTERS };
+    expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([{ name: 'OMC_MULTI=1', source: 'project' }]);
   });
 
   it('replaces a value in settings.json when only the shell value is custom', async () => {

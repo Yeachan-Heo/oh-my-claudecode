@@ -201,6 +201,16 @@ describe('telemetry adapter', () => {
     expect(telemetry.read()).toEqual({ state: 'on' });
   });
 
+  it('names the key in the message when a repeated key blocks the write, and writes nothing', async () => {
+    const file = join(claude, '.omc-config.json');
+    const broken = '{ "telemetry": { "enabled": false }, "telemetry": { "other": "kept" } }\n';
+    writeFileSync(file, broken);
+
+    const result = await adapters().telemetry.apply('on', { env: commandEnv() });
+    expect(result).toEqual({ ok: false, message: expect.stringContaining('telemetry.enabled in omc-config') });
+    expect(readFileSync(file, 'utf8')).toBe(broken);
+  });
+
   it('says it is off while OMC_DISABLE_TELEMETRY=1 is set', () => {
     process.env.OMC_DISABLE_TELEMETRY = '1';
     expect(adapters().telemetry.read()).toEqual({

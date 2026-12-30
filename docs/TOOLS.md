@@ -1679,8 +1679,6 @@ Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It rea
 
 #### `github_view`
 
-Deprecated: use `gh` (`gh issue view`, `gh pr view --comments`, `gh pr diff`). It still runs and is removed in the next major.
-
 Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository is the one of the working directory. With the caller's login, gh picks it as its own default (`gh repo set-default`) sets it, with its host. Under a `githubIdentity` profile, the `origin` remote of the directory names it, so in a fork the fork is read. An `origin` with userinfo (`bot@` or `token@`) is read without that userinfo. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
 
 The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
@@ -1880,6 +1878,22 @@ With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never dow
 
 The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
 
+#### Alternative database: IP2Location LITE DB11
+
+The IP2Location LITE DB11 database is a city-level MMDB file that covers IPv4 and IPv6 and uses the same field names as other MaxMind-format city databases. It is published as a ZIP archive, and `OMC_GEOIP_DB` must name an uncompressed MMDB file, so download and extract it first, then point `OMC_GEOIP_DB` at the extracted file:
+
+```bash
+curl -LO https://download.ip2location.com/lite/ip2location/db11/IP2LOCATION-LITE-DB11.MMDB.ZIP
+unzip IP2LOCATION-LITE-DB11.MMDB.ZIP
+export OMC_GEOIP_DB="$PWD/IP2LOCATION-LITE-DB11.MMDB"
+export OMC_GEOIP_ATTRIBUTION_TEXT="oh-my-claudecode uses the IP2Location LITE database for IP geolocation"
+export OMC_GEOIP_ATTRIBUTION_URL="https://www.ip2location.com"
+```
+
+The download needs no account. Registering at https://www.ip2location.com/register?id=lite is recommended but optional. Do not set `OMC_GEOIP_DB_URL` to the ZIP URL, because the download is rejected as not an MMDB file. A file set with `OMC_GEOIP_DB` is never refreshed, so download it again when you want a newer release. IP2Location LITE DB11 is updated on the 1st and 15th of each month.
+
+The IP2Location LITE data is licensed under CC BY-SA 4.0. Keep the attribution when you show results.
+
 ## X
 
 Reads an X (Twitter) page through the hosted `x_search` tool of xAI. It is registered only when the `x` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs an xAI API key: without one, each call returns an error that names `OMC_X_API_KEY`. The tool sends the URL to xAI, so it is refused under `OMC_SECURITY=strict` and whenever `disableExternalLLM` is set.
@@ -1983,7 +1997,7 @@ Text (`body`) goes to glab or to the API on stdin, never into an argument list. 
 
 ## Code Index
 
-Search and structure of the project code, answered from an index at `<omcRoot>/state/code-index/index.sqlite`. Opt-in group `code`: `OMC_ENABLE_TOOLS=code` registers the nine `code_*` tools. Before each answer the index is refreshed: a file whose mtime or size changed is parsed again in the tool worker, in batches of 200. The files are those git lists (tracked and untracked, not ignored), up to 1 MB each; binary files are skipped. Definitions come from the symbol rules of `src/lib/symbol-extract.ts`; any other text file is cut into 40-line windows. Each result has an `epistemic` field: `name-match` when a definition name matches the request or the symbol, `text` when only text does. Call edges match identifiers by name, so `ambiguous: true` means several definitions share the name. Answers are JSON capped to 24 KB and marked as untrusted data.
+Search and structure of the project code, answered from an index at `<omcRoot>/state/code-index/index.sqlite`. Opt-in group `code`: `OMC_ENABLE_TOOLS=code` registers the nine `code_*` tools. Before each answer the index is refreshed: a file whose mtime or size changed is parsed again in a child process of the tool worker, in batches of 50 files; each batch ends its process, because the native parser keeps the memory of the files it parsed. A batch whose child ends without a reply (a crash of the parser) or runs past 30 s is split until a file is alone. That file gets a second attempt with the full 30 s; only a second failure leaves it out of the index, and the refresh lists it as skipped. After a time limit, the halves of a batch get shares of it, at least 5 s each. Before the first file of an extension is left out, the child must parse a fixed fragment of that extension; a child that cannot, cannot start, or replies with an error ends the refresh with that error, and nothing is left out. A skipped file stays skipped until its content changes: its mtime or size must change and its SHA-256 must differ from the one recorded when it was skipped. While files are skipped, each `code_*` answer starts with one line that says how many were skipped, because the parser crashed on them or ran past its time limit, and names up to five of them. Refreshes of one repository run one after another; each lists the files when it starts. The files are those git lists (tracked and untracked, not ignored), up to 1 MB each; binary files are skipped. Definitions come from the symbol rules of `src/lib/symbol-extract.ts`; any other text file is cut into 40-line windows. Each result has an `epistemic` field: `name-match` when a definition name matches the request or the symbol, `text` when only text does. Call edges match identifiers by name, so `ambiguous: true` means several definitions share the name. Answers are JSON capped to 24 KB and marked as untrusted data. The index is a cache: an update of OMC that changes its layout empties it and builds it again. OMC versions before the numbered layout cannot read the new index: a session that still runs one gets an error from the `code_*` tools until it is restarted, and after going back to one, delete `index.sqlite`.
 
 Definitions, call edges and prompt pointers need the `@ast-grep/napi` package installed where the plugin runs, as for the AST Grep tools. Without it the index keeps text windows only, and the code tools find no definitions.
 

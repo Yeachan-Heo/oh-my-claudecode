@@ -47,6 +47,15 @@ const MODELS: [string, Record<string, string>, boolean][] = [
   ["a blank CLAUDE_MODEL before a Claude ANTHROPIC_MODEL", { CLAUDE_MODEL: "  ", ANTHROPIC_MODEL: "claude-sonnet-4-6" }, false],
   ["only blank session models", { CLAUDE_MODEL: " ", ANTHROPIC_MODEL: "\t" }, false],
   ["a Claude model ID", { ANTHROPIC_MODEL: "claude-sonnet-4-6" }, false],
+  // Claude Code's own names (tier aliases, opusplan, default, best), with or without a context suffix, are not a foreign provider.
+  ["the opusplan name", { ANTHROPIC_MODEL: "opusplan" }, false],
+  ["the default name", { ANTHROPIC_MODEL: "default" }, false],
+  ["the best name", { CLAUDE_MODEL: "best" }, false],
+  ["a tier alias", { ANTHROPIC_MODEL: "opus" }, false],
+  ["an opus[1m] session", { ANTHROPIC_MODEL: "opus[1m]" }, false],
+  ["a sonnet[1m] session", { ANTHROPIC_MODEL: "sonnet[1m]" }, false],
+  ["a non-Claude name with a [1m] suffix", { ANTHROPIC_MODEL: "deepseek-chat[1m]" }, true],
+  ["a bare name that only contains a tier alias", { ANTHROPIC_MODEL: "my-opus-proxy" }, true],
   ["no model", {}, false],
 ];
 

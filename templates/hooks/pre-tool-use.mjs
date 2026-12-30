@@ -256,6 +256,31 @@ function parseSkillFrontmatterIdentifiers(content) {
   return { aliases, primary };
 }
 
+/** Read whether a bundled skill is manual-only or on-demand adaptive. */
+function skillExecutionFlags(primary) {
+  for (const skillsDir of getPluginSkillsDirs()) {
+    let entries = [];
+    try {
+      entries = readdirSync(skillsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const entry = entries.find((candidate) => candidate.isDirectory() && candidate.name.toLowerCase() === primary.toLowerCase());
+    if (!entry) continue;
+    const directPath = path.join(skillsDir, entry.name, 'SKILL.md');
+    if (!existsSync(directPath)) continue;
+    try {
+      const fmMatch = stripLeadingUtf8Bom(readFileSync(directPath, 'utf-8')).match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
+      if (!fmMatch) return { manual: false, onDemand: false };
+      const flag = (key) => new RegExp(`^${key}:\\s*(?:true|["']true["'])\\s*(?:#.*)?$`, 'm').test(fmMatch[1]);
+      return { manual: flag('disable-model-invocation'), onDemand: flag('omc-on-demand') };
+    } catch {
+      return { manual: false, onDemand: false };
+    }
+  }
+  return { manual: false, onDemand: false };
+}
+
 // Claude Code native command names are renamed when bundled as skills.
 const CC_NATIVE_SKILL_COMMANDS = new Set([
   'review',
@@ -371,11 +396,17 @@ function evaluateSkillAsAgentCall(toolName, toolInput, directory) {
   const queriedName = isPrimaryMatch
     ? `"${subagentType}"`
     : `"${subagentType}" (alias of "${skill.primary}")`;
+  const flags = skillExecutionFlags(skill.primary);
+  const recovery = flags.manual
+    ? flags.onDemand
+      ? `Use the user command /oh-my-claudecode:${skill.primary}, or load it through the skill-router skill: Skill(skill="oh-my-claudecode:skill-router") with args "--load ${skill.primary}". `
+      : `Use the user command /oh-my-claudecode:${skill.primary}. `
+    : `Use the Skill tool instead: Skill(skill="${skillIdentifier}"). `;
   const reason =
     `[SKILL vs AGENT] ${queriedName} is a Skill, not an agent. ` +
     `Do NOT call it via ${toolName}(subagent_type=...) — that subagent type does not exist, ` +
     `and Claude Code will fail the call with a generic "Agent type not found". ` +
-    `Use the Skill tool instead: Skill(skill="${skillIdentifier}"). ` +
+    recovery +
     `Do NOT substitute a similarly-named agent as a "closest match".`;
   return {
     continue: true,

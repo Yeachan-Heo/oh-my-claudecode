@@ -9,17 +9,32 @@
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
 //   snapshotNotified, filterNotified  the timeout and the filter notices were already shown in this session
+//
+// The work points of OMC_PRESERVE_DIRTY (saveWork) do not use that state: a team worker, or a call in another worktree than the
+// prompt's, has no turn. Their own file, work-point.json next to it, holds for each repository, by its root:
+//   pausedUntil     a snapshot failed, and none is tried before this time
+//   reported        the untracked files the last point left out for their size; a notice names only the ones not in this list
+// The filter notice of a work point is the session's (filterNotified in the session state above), so a write and a program call share it.
 
-import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { accessSync, constants, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
-import { autoCheckpointsOn } from './auto-checkpoint-switch.mjs';
+import { autoCheckpointsOn, gitRoot } from './auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
+import { preserveMaxBytesFromEnv, preserveModeFromEnv } from './preserve-worktree.mjs';
+import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
-const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl', 'research_exec']);
+// The tools that run a program or another agent. The text of the call does not tell which files it changes or removes. A custom tool of the user
+// has a name of its own, so it is not here.
+const PROGRAM_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell', 'python_repl', 'research_exec', 'debug', 'acp_run', 'sandbox_run', 'sandbox_batch']);
+// These run in the directory of the shell, which a cd moves. The other program tools run in the process of the OMC tool server.
+const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// The argument that names the directory a program tool runs in.
+const DIRECTORY_ARGUMENTS = new Map([['debug', 'cwd'], ['acp_run', 'cwd'], ['python_repl', 'projectDir']]);
 // The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
 const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -28,6 +43,11 @@ const SNAPSHOT_TIMEOUT_MS = 8000;
 const SNAPSHOT_TIMED_OUT = /timed out|time limit reached/;
 export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the snapshot of this turn took longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so this turn has no checkpoint and undo cannot restore its files from one.`;
 export const AUTO_CHECKPOINT_FILTER_NOTICE = 'OMC auto checkpoint skipped: this repository configures a git clean or process filter (filter.<name>.clean or .process). A snapshot would run that program before you approve anything, so automatic checkpoints stay off here while it is configured. Undo cannot restore the files of this turn.';
+// A failed snapshot can take SNAPSHOT_TIMEOUT_MS, so the calls after it do not each try again.
+const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
+export const WORK_POINT_FAILED_NOTICE = `OMC could not save your uncommitted work before this program ran, and does not try again for ${WORK_POINT_PAUSE_MS / 60_000} minutes. Work a program destroys until then cannot be restored from a checkpoint. Reason:`;
+// A failed snapshot with little time left in its call: no pause is set, so the next call tries again.
+export const WORK_POINT_FAILED_BRIEF_NOTICE = 'OMC could not save your uncommitted work before this program ran. Work a program destroys in that case cannot be restored from a checkpoint. Reason:';
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -97,6 +117,10 @@ async function withStateLock(path, fn) {
       }
     }
   }
+}
+
+function loadCheckpoints() {
+  return import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
 }
 
 /** Checkpoint label part for the agent: the agent id when the call comes from a subagent, otherwise "main". */
@@ -182,19 +206,20 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
 
     // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
     // newest point, so --turn still finds the state the turn started from.
-    const checkpoint = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
-    // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
-    // is configured, and the user hears about it once per session.
-    if (checkpoint.snapshotFilters(cwd, { shadowFallback: true }).length > 0) {
-      if (state.filterNotified === true) return undefined;
-      state.filterNotified = true;
-      writeState(path, state);
-      return AUTO_CHECKPOINT_FILTER_NOTICE;
-    }
+    const checkpoint = await loadCheckpoints();
     // The session is part of the label: turn numbers count per session.
     const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
+    const deadline = Date.now() + timeoutMs;
     try {
-      checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs });
+      // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
+      // is configured, and the user hears about it once per session.
+      if (checkpoint.snapshotFilters(cwd, { shadowFallback: true, timeoutMs }).length > 0) {
+        if (state.filterNotified === true) return undefined;
+        state.filterNotified = true;
+        writeState(path, state);
+        return AUTO_CHECKPOINT_FILTER_NOTICE;
+      }
+      checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
       checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
     } catch (error) {
       if (!SNAPSHOT_TIMED_OUT.test(String(error?.message ?? ''))) throw error;
@@ -205,6 +230,158 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
       return AUTO_CHECKPOINT_TIMEOUT_NOTICE;
     }
     return undefined;
+  });
+}
+
+function canEnter(directory) {
+  try {
+    accessSync(directory, constants.X_OK);
+    return statSync(directory).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The directory a program tool runs in. A shell tool runs in `cwd`. The tool server runs in the project directory: its tools start there, or in the
+ * directory the call names (DIRECTORY_ARGUMENTS), relative to it. A name that is no directory, or one that cannot be entered, counts as none: the
+ * tool fails, and the work in the project is saved as usual. Without a usable project directory, `cwd` stands in for it.
+ */
+function programDirectory(tool, input, cwd) {
+  if (SHELL_TOOLS.has(tool)) return cwd;
+  const project = canEnter(process.env.CLAUDE_PROJECT_DIR) ? process.env.CLAUDE_PROJECT_DIR : cwd;
+  const argument = DIRECTORY_ARGUMENTS.get(tool);
+  const named = argument && input?.[argument];
+  if (typeof named !== 'string') return project;
+  const directory = resolve(project, named);
+  return canEnter(directory) ? directory : project;
+}
+
+/** Whether two directories are the same one by real path. A path that cannot be resolved is compared as text. */
+function sameDirectory(a, b) {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return a === b;
+  }
+}
+
+/**
+ * The directories a program call saves a work point in: the one the program runs in (programDirectory). For a tool of the OMC server also
+ * the repository of `cwd` when it is another one, since the shell may have moved there with a cd. Roots that name the same directory by
+ * real path (a link to a repository) count as one. A shell tool runs in `cwd` alone.
+ */
+function workDirectories(tool, input, cwd) {
+  const target = programDirectory(tool, input, cwd);
+  if (SHELL_TOOLS.has(tool)) return [target];
+  const shell = gitRoot(cwd);
+  const root = gitRoot(target);
+  return shell !== null && (root === null || !sameDirectory(shell, root)) ? [target, cwd] : [target];
+}
+
+/** The notice that names the untracked files a work point left out for their size: the first ten, then the count. */
+function omittedNotice(paths, maxBytes) {
+  const shown = paths.slice(0, 10).join(', ');
+  const more = paths.length > 10 ? ` and ${paths.length - 10} more` : '';
+  return `OMC work point left out ${paths.length} untracked file(s) larger than ${maxBytes} bytes, so the point does not hold them: ${shown}${more}`;
+}
+
+/**
+ * The work point of one directory of a program call. A pause (pausedUntil) is written at once, so it never drops the change of another
+ * directory. A filter result is returned without a notice: saveWork decides whether the session has shown it already.
+ */
+async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause }) {
+  const repository = gitRoot(directory) ?? directory;
+  const state = states[repository] ?? {};
+  const remember = (change) => {
+    states[repository] = { ...states[repository], ...change };
+    writeState(path, states);
+  };
+  if (state.pausedUntil > Date.now()) return undefined;
+  try {
+    if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
+      return { repository, filter: true };
+    }
+    // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
+    // The name of the work tree tells the points of several worktrees apart.
+    const maxFileBytes = preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES);
+    const label = `work ${sessionId}/${agentLabel(agentId)} in ${basename(repository)}: before ${tool}`;
+    const omitted = checkpoint.recordWorkPoint(directory, label, { shadowFallback: true, timeoutMs: deadline - Date.now(), maxFileBytes });
+    // The notice names the files this call finds newly left out; the ones already named are kept in the state, not named again.
+    const named = Array.isArray(state.reported) ? state.reported : [];
+    const fresh = omitted.filter((path) => !named.includes(path));
+    if (!(named.length === omitted.length && fresh.length === 0)) remember({ reported: omitted });
+    return fresh.length > 0 ? { repository, notice: omittedNotice(fresh, maxFileBytes) } : undefined;
+  } catch (error) {
+    const reason = String(error?.message ?? error).split('\n')[0].slice(0, 300);
+    if (!mayPause) return { repository, notice: `${WORK_POINT_FAILED_BRIEF_NOTICE} ${reason}` };
+    // A full disk can refuse the pause too. The notice of the failed copy comes anyway, but without the pause it promised.
+    try {
+      remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+    } catch {
+      return { repository, notice: `${WORK_POINT_FAILED_BRIEF_NOTICE} ${reason}` };
+    }
+    return { repository, notice: `${WORK_POINT_FAILED_NOTICE} ${reason}` };
+  }
+}
+
+/**
+ * The filter notice comes once per session. onPreTool keeps its flag in the session state too, so a write and a program call share it.
+ * Returns whether this call takes the notice.
+ */
+async function takeFilterNotice(stateDir, sessionId) {
+  const path = statePath(stateDir, sessionId);
+  return withStateLock(path, () => {
+    const state = readState(path) ?? {};
+    if (state.filterNotified === true) return false;
+    writeState(path, { ...state, filterNotified: true });
+    return true;
+  });
+}
+
+/**
+ * PreToolUse with OMC_PRESERVE_DIRTY: before a tool runs a program, record the work tree, whatever the call says it does. A failed
+ * snapshot never blocks the tool. Returns the notices for the user, one per line, if any. The directories are those of workDirectories; they
+ * share one time limit, the program directory first. A failure in one of them does not stop the work point of the other, and each failure is
+ * reported.
+ */
+export async function saveWork({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
+  if (preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' || !SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
+  const tool = bareToolName(toolName);
+  if (!PROGRAM_TOOLS.has(tool)) return undefined;
+  // A Monitor call without a command runs no program.
+  if (tool === 'Monitor' && typeof command !== 'string') return undefined;
+  if ((tool === 'Bash' || tool === 'Monitor') && bashOnlyReads(command)) return undefined;
+  const directories = workDirectories(tool, input, cwd).filter((directory) => autoCheckpointsOn(directory));
+  if (directories.length === 0) return undefined;
+  // The resolver refuses an id that starts with "_" or "-", which SESSION_ID takes: such an id is hashed.
+  const { writePath: path } = await resolveSessionStatePathsForHook(cwd, 'work-point', sessionId, {
+    fileName: 'work-point.json',
+    omcRoot: dirname(stateDir),
+    hashInvalidSessionId: true,
+  });
+  return withStateLock(path, async () => {
+    const states = readState(path) ?? {};
+    const checkpoint = await loadCheckpoints();
+    const deadline = Date.now() + timeoutMs;
+    const results = [];
+    for (const [index, directory] of directories.entries()) {
+      const left = deadline - Date.now();
+      // The first directory may have taken the whole time limit. Then the second gets no attempt. A failure of the second with little time
+      // left sets no pause and gets the short notice.
+      if (index > 0 && left <= 0) break;
+      const mayPause = index === 0 || left > timeoutMs / 2;
+      // Every directory gets its point, and each failure is reported.
+      const result = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
+      if (result) results.push(result);
+    }
+    const notices = [];
+    for (const result of results) {
+      // A filtered directory gives the session's notice unless the session has had it: the flag is taken once, the rest see it taken.
+      const notice = result.filter ? ((await takeFilterNotice(stateDir, sessionId)) ? AUTO_CHECKPOINT_FILTER_NOTICE : undefined) : result.notice;
+      if (notice !== undefined && !notices.includes(notice)) notices.push(notice);
+    }
+    return notices.length > 0 ? notices.join('\n') : undefined;
   });
 }
 

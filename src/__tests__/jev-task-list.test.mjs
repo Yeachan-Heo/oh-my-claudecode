@@ -43,7 +43,9 @@ afterAll(() => {
 /** Environment of a hook process: opt-in on, log directory in the temporary directory. */
 function envFor(extra = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(OMC_|DISABLE_OMC|TYPESAFE_|ANTHROPIC_|CLAUDE)/i.test(k)));
-  Object.assign(env, { HOME: DOM, USERPROFILE: DOM, OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS });
+  // Hooks run through run.cjs get a compile cache under HOME (Node 22.1+); this suite checks what the hook writes under HOME, so the
+  // cache is switched off here. The cache has its own test (run-cjs-compile-cache.test.ts).
+  Object.assign(env, { HOME: DOM, USERPROFILE: DOM, OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS, NODE_DISABLE_COMPILE_CACHE: '1' });
   for (const [k, v] of Object.entries(extra)) {
     if (v === undefined) delete env[k];
     else env[k] = v;

@@ -16,6 +16,11 @@
 //
 // Exit codes: 2 bad configuration or usage, 3 no gateway or cannot prepare the copy, 127 `claude` cannot be started, otherwise the exit code of
 // `claude` (128 + signal number after a signal).
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
+
+// The switches of the user's settings.json go into the environment before the first read of process.env.
+loadUserSwitches(process.env);
+
 const { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');

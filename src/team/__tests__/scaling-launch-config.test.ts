@@ -1079,6 +1079,45 @@ describe('scaleUp launch config', () => {
     expect(overlay!.includes('gh pr create --fill --base main')).toBe(baseBranch !== undefined);
   });
 
+  it.each([
+    ['with the push guard under the stored PR flow', 'main', 'core.hooksPath'],
+    ['without the push guard outside the PR flow', undefined, undefined],
+  ] as const)('starts a claude scale-up worker %s', async (_label, baseBranch, expectedKey) => {
+    const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.getWorkerEnv.mockImplementation(getWorkerEnv);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/claude']);
+    config = makeConfig({
+      agent_type: 'claude',
+      worktree_mode: 'named',
+      ...(baseBranch === undefined ? {} : { pr_flow_base_branch: baseBranch }),
+    });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: createWorkerWorktreeDir(cwd),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    const spawned = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as unknown as { envVars: Record<string, string | undefined> };
+    expect(spawned.envVars.GIT_CONFIG_KEY_0).toBe(expectedKey);
+  });
+
   // A reviewer judges and does not publish, also when it is added by scale-up: the stored base branch does not give it the publication step.
   it('a scale-up reviewer worker gets no publication step in its overlay under the stored PR flow', async () => {
     const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');

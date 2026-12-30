@@ -164,6 +164,43 @@ describe("escalate: state and commands", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(() => readFileSync(esc.escalationStorePath(), "utf8")).toThrow();
   });
+
+  it("a broken store gives one error line and exit 1 for list, stale and create, and is left unchanged", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, "{ broken");
+
+    expect(await run(cli, ["list"])).toBe(1);
+    expect(await run(cli, ["stale"])).toBe(1);
+    expect(await run(cli, ["-s", "high", "x"])).toBe(1);
+
+    expect(readFileSync(file, "utf8")).toBe("{ broken");
+    expect(fetchMock).not.toHaveBeenCalled();
+    const errors = vi.mocked(console.error).mock.calls.map((call) => String(call[0]));
+    expect(errors).toHaveLength(3);
+    for (const line of errors) expect(line).toMatch(/^omc escalate: /);
+  });
+
+  it("-s before a subcommand name is rejected and stores nothing, while the subcommands and a multi-word message still work", async () => {
+    writeConfig();
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+
+    await expect(
+      cli.escalateCommand().exitOverride().parseAsync(["-s", "high", "list"], { from: "user" }),
+    ).rejects.toThrow();
+    await expect(
+      cli.escalateCommand().exitOverride().parseAsync(["--dry-run", "stale"], { from: "user" }),
+    ).rejects.toThrow(/stale --dry-run/);
+    expect(() => readFileSync(file, "utf8")).toThrow();
+
+    expect(await run(cli, ["list"])).toBe(0);
+    expect(await run(cli, ["stale", "--dry-run"])).toBe(0);
+    expect(await run(cli, ["-s", "high", "list failed"])).toBe(0);
+    expect(readStore(file)).toHaveLength(1);
+  });
 });
 
 describe("escalate: severity routing", () => {

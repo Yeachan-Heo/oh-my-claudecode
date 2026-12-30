@@ -1,14 +1,5 @@
 const TEAM_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/;
 
-export function validateTeamName(teamName: string): string {
-  if (!TEAM_NAME_PATTERN.test(teamName)) {
-    throw new Error(
-      `Invalid team name: "${teamName}". Team name must match /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/.`
-    );
-  }
-  return teamName;
-}
-
 /** Sanitize name to prevent tmux command injection (alphanum + hyphen only) */
 export function sanitizeName(name: string): string {
   const sanitized = name.replace(/[^a-zA-Z0-9-]/g, "");
@@ -25,3 +16,13 @@ export function sanitizeName(name: string): string {
   // Truncate to safe length for tmux session names
   return sanitized.slice(0, 50);
 }
+
+export function validateTeamName(teamName: string): string {
+  if (!TEAM_NAME_PATTERN.test(teamName)) {
+    throw new Error(
+      `Invalid team name: "${teamName}". Team name must match /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/.`
+    );
+  }
+  return teamName;
+}
+

@@ -1,14 +1,16 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { killProcessTreeSync } from '../../../platform/process-utils.js';
 import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
+import { planBundle } from '../bundle-plan.js';
+import { catalog as repoCatalog } from '../catalog.js';
 import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
 import { defaultDeps, loadPanelWith } from '../panel.js';
-import { FEATURE_REGISTRY } from '../registry.js';
+import { FEATURE_REGISTRY, REGISTRY } from '../registry.js';
 import type { FeatureEntry, Finding, Registry, SettingEntry } from '../types.js';
 
 vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
@@ -429,7 +431,7 @@ describe('diagnoseFeatureWith', () => {
     );
     const off = findings.find((finding) => finding.message.includes('DISABLE_OMC'));
     expect(off?.message).toContain('the hooks code-pointers do not run');
-    expect(off?.message).not.toContain('git-guardrails');
+    expect(off?.message).toContain('the hooks code-pointers do not run. Its part in git-guardrails is not affected.');
   });
 
   it('gives no hook finding for a command-line feature', async () => {
@@ -666,7 +668,7 @@ describe('diagnoseFeatureWith', () => {
   it('checks the browser profile that OMC_BROWSER_PROFILE names, not the default one', async () => {
     const cache = join(root, 'ms-playwright', 'firefox-1466');
     mkdirSync(cache, { recursive: true });
-    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox' } } } });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox', driver: 'playwright' } } } });
     const env = {
       PATH: '',
       CHROME_PATH: join(root, 'no-browser'),
@@ -675,12 +677,14 @@ describe('diagnoseFeatureWith', () => {
     };
     const findings = await diagnoseFeatureWith(depsWith({ env }), 'browser', ctxWith());
     expect(findings.some((finding) => finding.message.startsWith('Install Chrome'))).toBe(false);
+    // The Playwright cache is what this profile checks: without it the install command is the finding.
+    expect(findings.some((finding) => finding.message.includes('install-browser'))).toBe(false);
   });
 
   it('checks the browser profile that the registered omc-browser entry names, not the default one', async () => {
     const cache = join(root, 'ms-playwright', 'firefox-1466');
     mkdirSync(cache, { recursive: true });
-    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox' } } } });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox', driver: 'playwright' } } } });
     writeJson(join(configDir, '.claude.json'), {
       mcpServers: {
         'omc-browser': { type: 'stdio', command: 'node', args: ['/plugin/scripts/browser-mcp.mjs', 'run', '--profile', 'other'], env: {} },
@@ -689,6 +693,8 @@ describe('diagnoseFeatureWith', () => {
     const env = { PATH: '', CHROME_PATH: join(root, 'no-browser'), PLAYWRIGHT_BROWSERS_PATH: join(root, 'ms-playwright') };
     const findings = await diagnoseFeatureWith(depsWith({ env }), 'browser', ctxWith());
     expect(findings.some((finding) => finding.message.startsWith('Install Chrome'))).toBe(false);
+    // The Playwright cache is what this profile checks: without it the install command is the finding.
+    expect(findings.some((finding) => finding.message.includes('install-browser'))).toBe(false);
   });
 
   it('tells a setting whose config key holds an unknown value to fix the config file', async () => {
@@ -719,6 +725,80 @@ describe('diagnoseFeatureWith', () => {
     expect(problems(findings)).toEqual([
       expect.objectContaining({ message: 'OMC_TEST_PY is set in settings.json only; commands in a plain shell do not see it.' }),
     ]);
+  });
+
+  it('does not warn for a settings-only value when the command need it belongs to is inactive', async () => {
+    userSettings({ env: { OMC_TEST_PY: '/usr/bin/python3' } });
+    const gateway = feature({
+      id: 'gateway-inactive',
+      needs: [
+        {
+          kind: 'any',
+          of: [{ kind: 'command', run: 'omc test gateway start' }, { kind: 'env', anyOf: ['OMC_TEST_PY'] }],
+          when: { env: 'OMC_TEST_MODE', value: 'active', not: true },
+        },
+      ],
+    });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_TEST_MODE: 'active' },
+        registry: registryOf([gateway], [{ kind: 'value', name: 'OMC_TEST_PY', feature: 'gateway-inactive' }]),
+      }),
+      'gateway-inactive',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
+  });
+
+  it('warns for a settings-only value when the command need it belongs to is active', async () => {
+    userSettings({ env: { OMC_TEST_PY: '/usr/bin/python3' } });
+    const gateway = feature({
+      id: 'gateway-active',
+      needs: [
+        {
+          kind: 'any',
+          of: [{ kind: 'command', run: 'omc test gateway start' }, { kind: 'env', anyOf: ['OMC_TEST_PY'] }],
+          when: { env: 'OMC_TEST_MODE', value: 'active', not: true },
+        },
+      ],
+    });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_TEST_MODE: 'hard' },
+        registry: registryOf([gateway], [{ kind: 'value', name: 'OMC_TEST_PY', feature: 'gateway-active' }]),
+      }),
+      'gateway-active',
+      ctxWith(),
+    );
+    expect(problems(findings)).toContainEqual(
+      expect.objectContaining({ message: 'OMC_TEST_PY is set in settings.json only; commands in a plain shell do not see it.' }),
+    );
+  });
+
+  it('does not warn for OMC_RUN_BUDGET_TOKENS in settings.json when budget enforcement is active', async () => {
+    userSettings({ env: { OMC_RUN_BUDGET_TOKENS: '1000' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_BUDGET_ENFORCE: 'active' },
+        registry: REGISTRY,
+      }),
+      'budget-enforce',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
+  });
+
+  it('does not warn for OMC_RUN_BUDGET_TOKENS set only in settings.json when the hard budget is on, since only the hooks read it', async () => {
+    userSettings({ env: { OMC_RUN_BUDGET_TOKENS: '1000' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_BUDGET_ENFORCE: 'hard' },
+        registry: REGISTRY,
+      }),
+      'budget-enforce',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
   });
 
   it('names the value that an env need with values must hold, in the step that sets it', async () => {
@@ -779,6 +859,42 @@ describe('diagnoseFeatureWith', () => {
     expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'OMC_AGENT_TYPE_DENY: set in settings.json.' }));
   });
 
+  it('reports a feature need on a feature the panel cannot see as unknown, not as a problem', async () => {
+    const helper = feature({ id: 'hand-helper', switch: { kind: 'manual', howTo: 'Start it yourself.' } });
+    const dependent = feature({ id: 'hand-dependent', needs: [{ kind: 'feature', anyOf: ['hand-helper'] }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([dependent, helper]) }), 'hand-dependent', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(findings).toContainEqual(
+      expect.objectContaining({ status: 'unknown', message: 'Turn on hand-helper first; the panel cannot see whether it is on.' }),
+    );
+  });
+
+  describe('OMC_RUN_BUDGET_USD in settings.json only, by the mode of budget-enforce', () => {
+    const settingsOnly = (mode: string) => {
+      userSettings({ env: { OMC_RUN_BUDGET_USD: '5' } });
+      return diagnoseFeatureWith(depsWith({ env: { PATH: '', OMC_BUDGET_ENFORCE: mode } }), 'budget-enforce', ctxWith());
+    };
+
+    it.each(['off', 'shadow'])('gives no shell warning in mode %s, which blocks nothing', async (mode) => {
+      expect(JSON.stringify(await settingsOnly(mode))).not.toContain('commands in a plain shell');
+    });
+
+    it('warns in mode hard, which blocks, that a plain shell does not see the value', async () => {
+      expect(problems(await settingsOnly('hard'))).toContainEqual(
+        expect.objectContaining({ message: 'OMC_RUN_BUDGET_USD is set in settings.json only; commands in a plain shell do not see it.' }),
+      );
+    });
+  });
+
+  it.each([['unset', undefined], ['off', 'off'], ['shadow', 'shadow']])(
+    'names no budget limit while OMC_BUDGET_ENFORCE is %s and no limit is set',
+    async (_label, mode) => {
+      const env = mode === undefined ? { PATH: '' } : { PATH: '', OMC_BUDGET_ENFORCE: mode };
+      const findings = await diagnoseFeatureWith(depsWith({ env }), 'budget-enforce', ctxWith());
+      expect(JSON.stringify(findings)).not.toMatch(/Set OMC_RUN_BUDGET|omc budget usd/);
+    },
+  );
+
   describe('a manual switch with a variable (OMC_STATE_DIR)', () => {
     const stateDir = feature({
       id: 'state-dir',
@@ -811,6 +927,24 @@ describe('diagnoseFeatureWith', () => {
       expect(problems(findings)).toEqual([]);
       expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'State directory is off; the code default applies.' }));
     });
+  });
+
+  it('names a tool group that OMC_DISABLE_TOOLS turns off in capitals, as the tool registry reads it', async () => {
+    const group = feature({
+      id: 'group-ssh',
+      switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'ssh' },
+    });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_DISABLE_TOOLS: 'SSH' }, registry: registryOf([group]) }),
+      'group-ssh',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({
+        message: 'ssh is turned off by OMC_DISABLE_TOOLS in the shell.',
+        nextStep: 'Remove ssh from OMC_DISABLE_TOOLS in the shell.',
+      }),
+    ]);
   });
 
   it('names a tool group that OMC_DISABLE_TOOLS turns off', async () => {
@@ -960,8 +1094,45 @@ describe('diagnoseFeatureWith', () => {
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([feature({ id: 'broken' })]) }), 'broken', ctxWith());
     expect(findings).toHaveLength(1);
     expect(findings[0].status).toBe('problem');
-    expect(findings[0].nextStep).toContain('valid JSON');
+    expect(findings[0].nextStep).toContain('each hold a JSON object');
     expect(JSON.stringify(findings)).not.toContain('SECRET-BROKEN-9c1');
+  });
+
+  it('says a project settings file that is JSON but not an object holds no settings, and does not call it broken', async () => {
+    for (const text of ['[]', 'null']) {
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(join(project, '.claude', 'settings.json'), text);
+      const findings = await diagnoseFeatureWith(
+        depsWith({ registry: registryOf([feature({ id: 'not-object' })]) }),
+        'not-object',
+        ctxWith(),
+      );
+      expect(findings).toContainEqual(
+        expect.objectContaining({
+          status: 'problem',
+          message: '.claude/settings.json does not contain a settings object, so it sets no values.',
+        }),
+      );
+      expect(JSON.stringify(findings)).not.toContain('each hold a JSON object');
+    }
+  });
+
+  it('reports a settings file that is not valid JSON for a command-line feature that a session need reads', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), '{"env": SECRET-BROKEN-4d2a');
+    const session = feature({
+      id: 'cli-session-broken',
+      surface: 'cli',
+      needs: [{ kind: 'env', anyOf: ['OMC_TEST_SESSION_KEY'], readBy: 'session' }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([session]) }), 'cli-session-broken', ctxWith());
+    expect(findings).toHaveLength(1);
+    expect(findings[0].nextStep).toContain('each hold a JSON object');
+    expect(JSON.stringify(findings)).not.toContain('SECRET-BROKEN-4d2a');
+
+    const plain = feature({ id: 'cli-plain-broken', surface: 'cli' });
+    const plainFindings = await diagnoseFeatureWith(depsWith({ registry: registryOf([plain]) }), 'cli-plain-broken', ctxWith());
+    expect(JSON.stringify(plainFindings)).not.toContain('each hold a JSON object');
   });
 
   it('never puts a planted secret value in a finding', async () => {
@@ -1052,11 +1223,26 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('letta-test-placeholder');
   });
 
-  it('gives the git guardrail features their own hook, so DISABLE_OMC does not report them', async () => {
-    for (const id of ['git-guardrails', 'preserve-dirty']) {
-      const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', DISABLE_OMC: '1' } }), id, ctxWith());
-      expect(findings.some((finding) => finding.message.includes('DISABLE_OMC')), id).toBe(false);
-    }
+  it('gives git-guardrails its own hook, so DISABLE_OMC does not report it', async () => {
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', DISABLE_OMC: '1' } }), 'git-guardrails', ctxWith());
+    expect(findings.some((finding) => finding.message.includes('DISABLE_OMC'))).toBe(false);
+  });
+
+  it.each([{ DISABLE_OMC: '1' }, { OMC_SKIP_HOOKS: 'pre-tool-use' }])('says for preserve-dirty that the copies before programs stop with %j', async (off) => {
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', ...off } }), 'preserve-dirty', ctxWith());
+    expect(findings.map((finding) => finding.message).join('\n')).toContain('the hooks pre-tool-use do not run. Its part in git-guardrails is not affected.');
+  });
+
+  it('does not report git-guardrails as switched off by OMC_SKIP_HOOKS, which its script does not read', async () => {
+    const guarded = feature({ id: 'guarded', hooks: ['git-guardrails', 'code-pointers'] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_SKIP_HOOKS: 'git-guardrails,code-pointers' }, registry: registryOf([guarded]) }),
+      'guarded',
+      ctxWith(),
+    );
+    const off = findings.find((finding) => finding.message.includes('OMC_SKIP_HOOKS in'));
+    expect(off?.message).toContain('the hooks code-pointers do not run');
+    expect(off?.message).toContain('the hooks code-pointers do not run. Its part in git-guardrails is not affected.');
   });
 
   it('tells a session that holds an old settings value to start a new session, when CLAUDECODE is set', async () => {
@@ -1067,7 +1253,7 @@ describe('diagnoseFeatureWith', () => {
       ctxWith(),
     );
     const override = problems(findings).find((finding) => finding.message.includes('overrides'));
-    expect(override?.nextStep).toBe('This session still holds the old value; start a new session.');
+    expect(override?.nextStep).toBe('This session still holds the old value; start a new session. If the old value is still there after a restart, remove it from the shell that starts Claude Code.');
   });
 
   it('says the panel does not know the hooks of a feature without hooks, when OMC_SKIP_HOOKS is set', async () => {
@@ -1121,6 +1307,61 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('.claude/settings.json');
   });
 
+  it.skipIf(process.platform === 'win32')('does not read settings.json of a linked home directory as a project file', async () => {
+    const home = join(root, 'home');
+    const link = join(root, 'home-link');
+    process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
+    writeJson(join(home, '.claude', 'settings.json'), { env: { OMC_TEST_SWITCH: '1' } });
+    symlinkSync(home, link);
+    const findings = await diagnoseFeatureWith(
+      depsWith({ cwd: link, registry: registryOf([feature({ id: 'linked-home' })]) }),
+      'linked-home',
+      ctxWith({ OMC_TEST_SWITCH: '0' }),
+    );
+    expect(problems(findings).find((finding) => finding.message.includes('loaded OMC_TEST_SWITCH'))).toBeDefined();
+    expect(JSON.stringify(findings)).not.toContain('.claude/settings.json');
+  });
+
+  it.skipIf(process.platform === 'win32')('does not read settings.json of a home directory as a project file through a linked config directory', async () => {
+    const home = join(root, 'home');
+    const link = join(root, 'config-link');
+    mkdirSync(home, { recursive: true });
+    writeJson(join(home, '.claude', 'settings.json'), { env: { OMC_TEST_SWITCH: '1' } });
+    symlinkSync(join(home, '.claude'), link);
+    process.env.CLAUDE_CONFIG_DIR = link;
+    const findings = await diagnoseFeatureWith(
+      depsWith({ cwd: home, registry: registryOf([feature({ id: 'linked-config' })]) }),
+      'linked-config',
+      ctxWith({ OMC_TEST_SWITCH: '0' }),
+    );
+    expect(problems(findings).find((finding) => finding.message.includes('loaded OMC_TEST_SWITCH'))).toBeDefined();
+    expect(JSON.stringify(findings)).not.toContain('.claude/settings.json');
+  });
+
+  it('does not judge a vision model of a profile that extends a catalog and has no model id, which loadProfile rejects', async () => {
+    const file = join(root, 'providers.jsonc');
+    writeJson(file, {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          extends: 'catalog:acme',
+          models: { sonnet: { id: 'acme-large' } },
+          extraModels: { v: { id: 'acme-text', vision: false } },
+        },
+      },
+    });
+    const vision = feature({ id: 'vision-profile', needs: [{ kind: 'check', name: 'vision-model' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_PROVIDER_PROFILES_FILE: file }, registry: registryOf([vision]) }),
+      'vision-profile',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([]);
+    expect(findings).toContainEqual(
+      expect.objectContaining({ status: 'unknown', message: 'Not checked by the panel: Fix the provider profiles file.' }),
+    );
+  });
+
   it('gives every problem a next step across the real registry', async () => {
     const ids = new Set<string>();
     for (const entry of FEATURE_REGISTRY) {
@@ -1133,4 +1374,14 @@ describe('diagnoseFeatureWith', () => {
       }
     }
   }, 120_000);
+});
+
+describe('the session-coordinator plan', () => {
+  it('asks removes-protection consent for coordinator, the addon that adds sessions by hand', () => {
+    const env = { PATH: '', OMC_COORDINATOR_MCP_MUTATIONS: '1', OMC_COORDINATOR_MCP_ROOTS: '/tmp' };
+    const plan = planBundle(loadPanelWith(depsWith({ env })), repoCatalog, 'session-coordinator', 'on');
+    expect(plan.consent).toContainEqual(
+      expect.objectContaining({ kind: 'removes-protection', items: expect.arrayContaining([expect.objectContaining({ id: 'coordinator' })]) }),
+    );
+  });
 });

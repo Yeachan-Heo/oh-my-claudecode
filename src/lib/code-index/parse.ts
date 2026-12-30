@@ -1,13 +1,13 @@
 /**
  * Parsing for the code index: the definitions, identifier references and text windows of a batch of project files.
- * It keeps no state. The refresh runs it in the tool worker (task code-index-parse), or in this process when the worker
- * bundle is missing. A file with a symbol language gets its definitions from extractSymbols (src/lib/symbol-extract.ts);
+ * It keeps no state. The refresh runs it in a child process of the tool worker bundle (task code-index-parse), or in this
+ * process when the bundle is missing. A file with a symbol language gets its definitions from extractSymbols (src/lib/symbol-extract.ts);
  * any other text file is cut into windows of WINDOW_LINES lines. Markdown files also yield the names written in
  * backticks, which the graph reads as documented_in edges.
  */
 
 import { createHash } from 'crypto';
-import { readFileSync, statSync } from 'fs';
+import { readFileSync, statSync, writeFileSync } from 'fs';
 import { extname, join } from 'path';
 import { EXT_TO_LANG } from '../../tools/ast-tools.js';
 import { SYMBOL_LANGUAGES, extractSymbols, type SymbolKind } from '../symbol-extract.js';
@@ -41,8 +41,6 @@ export interface ParsedFile {
   sha256: string;
   mtimeMs: number;
   size: number;
-  /** Symbol language, or null for a file without symbol rules. */
-  lang: string | null;
   binary: boolean;
   defs: ParsedDef[];
   refs: ParsedRef[];
@@ -58,7 +56,7 @@ export async function parseFileBatch(root: string, paths: string[]): Promise<Par
   const parsed: ParsedFile[] = [];
   for (const path of paths) {
     try {
-      parsed.push(await parseOne(root, path));
+      parsed.push(await parseFile(root, path));
     } catch {
       // Left out, see above.
     }
@@ -66,7 +64,34 @@ export async function parseFileBatch(root: string, paths: string[]): Promise<Par
   return parsed;
 }
 
-async function parseOne(root: string, path: string): Promise<ParsedFile> {
+/** Fixed fragments that the probe parses, one per symbol language. */
+const PROBE_FRAGMENTS: Record<string, string> = {
+  javascript: 'export function probe(a) {\n  return a + 1;\n}\n',
+  typescript: 'export function probe(a: number): number {\n  return a + 1;\n}\n',
+  tsx: 'export function probe(a: number): number {\n  return a + 1;\n}\n',
+  python: 'def probe(a):\n    return a + 1\n',
+  go: 'package probe\n\nfunc Probe(a int) int {\n\treturn a + 1\n}\n',
+  rust: 'pub fn probe(a: i32) -> i32 {\n    a + 1\n}\n',
+};
+const PROBE_TEXT = 'probe text\n';
+
+/**
+ * Parses a fixed fragment as a file with the extension, written into dir (the caller makes and removes dir). The parse child
+ * runs it before a file of that extension is skipped: a child that cannot parse this kind of file at all fails the refresh,
+ * and only a file that stops the child is skipped. The error of a failed parse is thrown.
+ */
+export async function probeFile(dir: string, extension: string): Promise<void> {
+  const lang = EXT_TO_LANG[extension] ?? null;
+  const fragment = lang !== null && PROBE_FRAGMENTS[lang] !== undefined ? PROBE_FRAGMENTS[lang] : PROBE_TEXT;
+  const name = `probe${extension}`;
+  writeFileSync(join(dir, name), fragment);
+  await parseFile(dir, name);
+}
+
+/**
+ * Parses one file. Unlike parseFileBatch, an error is thrown, not left out: the probe needs the error.
+ */
+export async function parseFile(root: string, path: string): Promise<ParsedFile> {
   const absolute = join(root, path);
   const stats = statSync(absolute);
   const bytes = readFileSync(absolute);
@@ -77,7 +102,7 @@ async function parseOne(root: string, path: string): Promise<ParsedFile> {
     size: stats.size,
   };
   if (bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)) {
-    return { ...base, lang: null, binary: true, defs: [], refs: [], docRefs: [], windows: [] };
+    return { ...base, binary: true, defs: [], refs: [], docRefs: [], windows: [] };
   }
 
   const content = bytes.toString('utf-8');
@@ -88,7 +113,6 @@ async function parseOne(root: string, path: string): Promise<ParsedFile> {
     if (symbols !== null) {
       return {
         ...base,
-        lang,
         binary: false,
         defs: symbols.defs.map((def) => ({
           name: def.name,
@@ -107,7 +131,6 @@ async function parseOne(root: string, path: string): Promise<ParsedFile> {
 
   return {
     ...base,
-    lang: null,
     binary: false,
     defs: [],
     refs: [],

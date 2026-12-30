@@ -132,3 +132,29 @@ describe('scripts/lib/provider-env-helpers.mjs: isTransparentLoopbackProxyUrl()'
     expect(isTransparentLoopbackProxyUrl('https://api.anthropic.com', transparent)).toBe(false);
   });
 });
+
+describe('scripts/lib/provider-env-helpers.mjs: isNonClaudeModelName()', () => {
+  it.each(['deepseek-chat', 'gpt-4o', ' deepseek-chat ', 'deepseek-chat[1m]', 'my-opus-proxy', 'acme-large[200k]'])('counts %j as a non-Claude model', async (value) => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName(value)).toBe(true);
+  });
+
+  it.each(['opus', 'sonnet', 'haiku', 'fable', 'opus[1m]', 'sonnet[1m]', 'opusplan', 'default', 'best', 'OPUS', ' best '])('does not count the Claude name %j', async (value) => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName(value)).toBe(false);
+  });
+
+  it('does not count a Claude model ID or a blank value', async () => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName('claude-sonnet-4-6')).toBe(false);
+    expect(isNonClaudeModelName('claude-opus-4-8[1m]')).toBe(false);
+    expect(isNonClaudeModelName('')).toBe(false);
+    expect(isNonClaudeModelName('   ')).toBe(false);
+  });
+
+  it('counts provider-specific IDs, Bedrock and Vertex alike', async () => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName('us.anthropic.claude-sonnet-4-6-v1:0')).toBe(true);
+    expect(isNonClaudeModelName('vertex_ai/claude-sonnet-4-6')).toBe(true);
+  });
+});

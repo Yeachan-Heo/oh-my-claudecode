@@ -5,15 +5,18 @@
  */
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 export const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 /** Same directory as ultragoalDir(cwd) without a plan id; computed here to keep this module free of an import cycle with artifacts.ts. */
+function reviewRecordsRoot(cwd) {
+    return join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'ultragoal');
+}
 function reviewRecordsPath(cwd) {
-    return join(getOmcRoot(cwd), 'ultragoal', REVIEW_RECORDS_FILE);
+    return join(reviewRecordsRoot(cwd), REVIEW_RECORDS_FILE);
 }
 export function appendReviewRecord(cwd, record) {
     const path = reviewRecordsPath(cwd);
-    mkdirSync(join(getOmcRoot(cwd), 'ultragoal'), { recursive: true });
+    mkdirSync(reviewRecordsRoot(cwd), { recursive: true });
     appendFileSync(path, `${JSON.stringify(record)}\n`);
 }
 /** Every record in file order. A line that is not a JSON object is skipped. */

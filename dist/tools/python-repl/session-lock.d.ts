@@ -58,9 +58,10 @@ export declare class SessionLock {
      * Blocks until lock is acquired or timeout is reached.
      *
      * @param timeout - Maximum time to wait in milliseconds
+     * @param signal - Ends the wait early; the lock is then not held and the call throws LockError
      * @throws LockTimeoutError if lock cannot be acquired within timeout
      */
-    acquire(timeout?: number): Promise<void>;
+    acquire(timeout?: number, signal?: AbortSignal): Promise<void>;
     /**
      * Try to acquire lock (non-blocking).
      * Returns immediately with result indicating success or failure.

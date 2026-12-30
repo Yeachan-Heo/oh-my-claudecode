@@ -45,3 +45,27 @@ export function isTransparentLoopbackProxyUrl(baseUrl, env = process.env) {
   const pathLower = parsed.pathname.toLowerCase();
   return !CLOUD_METADATA_PATHS.some((dangerous) => pathLower.startsWith(dangerous));
 }
+
+export const TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
+// Claude's own names for the non-Claude test: the tier aliases plus Claude Code's opusplan, default and best.
+const CLAUDE_NAMES = new Set([...TIER_ALIASES, 'opusplan', 'default', 'best']);
+
+// Inlined from src/config/models.ts (isProviderSpecificModelId): the hooks run before a build, so this file cannot import dist/.
+// Change them together.
+export function isProviderSpecificModelId(modelId) {
+  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
+  if (/^arn:aws(-[^:]+)?:bedrock:/i.test(modelId)) return true;
+  if (modelId.toLowerCase().startsWith('vertex_ai/')) return true;
+  return false;
+}
+
+// A model name is not Claude's when it is a provider-specific ID (Bedrock, Vertex) or does not contain "claude" and is not a Claude
+// name (a tier alias, opusplan, default or best). The value is trimmed, a context suffix ([1m], [200k]) is dropped and the case is
+// ignored; a blank value is not a name.
+export function isNonClaudeModelName(value) {
+  const name = String(value).trim().replace(/\[\d+[mk]\]$/i, '');
+  if (!name) return false;
+  if (isProviderSpecificModelId(name)) return true;
+  const lower = name.toLowerCase();
+  return !lower.includes('claude') && !CLAUDE_NAMES.has(lower);
+}

@@ -1,6 +1,6 @@
 ---
 name: principles
-description: "Twenty-four engineering principles for design, debugging, or delegation briefs."
+description: "Twenty-four engineering principles and design guidelines for design, debugging, or delegation briefs."
 aliases: []
 metadata:
   credits:
@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Engineering Principles

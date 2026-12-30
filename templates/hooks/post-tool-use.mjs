@@ -334,7 +334,7 @@ function conflictHintFor(toolName, toolInput, cwd) {
   const word = blocks.length === 1 ? 'conflict' : 'conflicts';
   const next = isToolGroupEnabled('conflict', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)
     ? 'Use conflict_list to see the blocks and conflict_resolve to replace one.'
-    : 'See the fix-merge-conflicts skill for the procedure.';
+    : 'Load fix-merge-conflicts through the skill-router skill for the procedure.';
   return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
 }
 

@@ -232,6 +232,12 @@ function isAwaitingConfirmation(state: unknown): boolean {
   return Date.now() - setAtMs < AWAITING_CONFIRMATION_TTL_MS;
 }
 
+// Same condition as isAutopilotPaused in scripts/persistent-mode.mjs: a string that Date.parse reads.
+// Missing, null or unparsable means not paused.
+function isAutopilotPaused(state: AutopilotState): boolean {
+  return typeof state.paused_at === "string" && !Number.isNaN(Date.parse(state.paused_at));
+}
+
 // keyword-detector persists this in place of a prompt that was only a pasted
 // system echo; a state carrying it has no user request to resume (#4250).
 export const PASTED_ECHO_PROMPT_SENTINEL = "(prompt omitted: pasted system echo)";
@@ -296,6 +302,11 @@ export async function checkAutopilot(
 
   // Strict session isolation: only process state for matching session
   if (state.session_id !== sessionId) {
+    return null;
+  }
+
+  // A paused run releases the Stop before any integrity check, counter or write below.
+  if (isAutopilotPaused(state)) {
     return null;
   }
 

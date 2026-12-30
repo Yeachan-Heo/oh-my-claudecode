@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -829,6 +829,21 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: false, error: 'stack_base_unavailable' });
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    });
+
+    it('withdraws the claim when the worker replaced the managed root AGENTS.md with a link to the same text', async () => {
+      const { dependent } = await completedBaseWithDependent();
+      installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
+      const copy = join(dependent.path, '..', 'overlay-copy.md');
+      writeFileSync(copy, '# managed overlay\n');
+      rmSync(join(dependent.path, 'AGENTS.md'));
+      symlinkSync(copy, join(dependent.path, 'AGENTS.md'));
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({
+        ok: false,
+        error: 'stack_base_unavailable',
+        reason: expect.stringMatching(/agents_dirty/),
+      });
     });
 
     it('claims when the base commit changes AGENTS.md and the dependent worktree holds the overlay', async () => {

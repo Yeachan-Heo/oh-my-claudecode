@@ -93,6 +93,8 @@ The supported monitoring surfaces on current builds are:
 - **Session-end summaries** in `.omc/sessions/<sessionId>.json`
 - **Session-end notifications** emitted through configured callbacks
 
+The summary's `started_at` and `modes_used` come from the ending session's own state in `.omc/state/sessions/<sessionId>/`, read before that state is removed. Only when the session has no such state do the legacy `.omc/state/*.json` files count, and a file that names another session never does.
+
 #### Supported Inspection Commands
 
 ```bash

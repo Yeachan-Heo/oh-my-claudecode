@@ -744,6 +744,8 @@ function isMain() {
 }
 
 if (isMain()) {
+  // The switches of the user's settings.json go into the environment before main reads it (lib/user-switches.cjs).
+  createRequire(import.meta.url)('./lib/user-switches.cjs').loadUserSwitches(process.env);
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

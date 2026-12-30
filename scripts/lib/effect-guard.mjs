@@ -810,14 +810,18 @@ function readsOnly(commands) {
 
 /**
  * Whether a Bash text only reads: every simple command is a plain READ_VERBS command (no git commit), and nothing can write a file, so the
- * text has no `>` beyond the descriptor and /dev/null forms and no `$` or backquote (a substitution could run anything). The automatic
- * checkpoint takes no point for such a call.
+ * text has no `>` beyond the descriptor and /dev/null forms. A text with a `$`, backquote, `<` or `(` is no read: a substitution, a zsh
+ * glob or a here-document can run a command that the parser does not see. The automatic checkpoint takes no point for a read, so a
+ * doubtful text costs one point and not the work.
  */
 export function bashOnlyReads(command) {
-  if (typeof command !== 'string' || /[$`]/.test(command)) return false;
+  if (typeof command !== 'string' || /[$`<(]/.test(command)) return false;
+  // In `>&1" x"` the quoted text is part of a file name.
+  if (/>&\s*(?:\d+|-)["']/.test(command)) return false;
   if (command.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ').includes('>')) return false;
   const commands = commandsOf(command, false);
-  return commands.length > 0 && commands.every((c) => c.plain && READ_VERBS.has(c.verb));
+  // The word itself and not `verb`, which drops the directory: `./ls` can be any program.
+  return commands.length > 0 && commands.every((c) => c.plain && READ_VERBS.has(c.values[0]));
 }
 
 /**

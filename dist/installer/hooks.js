@@ -180,6 +180,16 @@ export const HOOKS_SETTINGS_CONFIG_NODE = {
                 ],
             },
         ],
+        UserPromptExpansion: [
+            {
+                hooks: [
+                    {
+                        type: "command",
+                        command: buildHookCommand('skill-state-expansion.mjs'),
+                    },
+                ],
+            },
+        ],
         SessionStart: [
             {
                 hooks: [

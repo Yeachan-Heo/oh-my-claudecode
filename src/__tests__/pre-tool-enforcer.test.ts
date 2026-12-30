@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +8,7 @@ vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
 import { randomBytes } from 'crypto';
+import { pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { closeEvents, eventsDbPath, insertObservation, memRowId, openEvents } from '../../scripts/lib/observation-store.mjs';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
@@ -27,9 +28,14 @@ function runPreToolEnforcer(input: Record<string, unknown>): Record<string, unkn
   return runPreToolEnforcerWithEnv(input);
 }
 
+// A key set to undefined is left out of the child's environment, so the hook sees the variable as unset.
+function dropUnset(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+}
+
 function runPreToolEnforcerWithEnv(
   input: Record<string, unknown>,
-  env: Record<string, string> = {},
+  env: Record<string, string | undefined> = {},
 ): Record<string, unknown> {
   const cwd = typeof input.cwd === 'string' ? input.cwd : process.cwd();
   const homeDir = join(cwd, '.test-home');
@@ -38,7 +44,7 @@ function runPreToolEnforcerWithEnv(
     input: JSON.stringify(input),
     encoding: 'utf-8',
     timeout: 5000,
-    env: {
+    env: dropUnset({
       ...process.env,
       HOME: homeDir,
       USERPROFILE: homeDir,
@@ -84,7 +90,7 @@ function runPreToolEnforcerWithEnv(
       CLAUDE_CODE_BEDROCK_FABLE_MODEL: '',
       ANTHROPIC_DEFAULT_FABLE_MODEL: '',
       ...env,
-    },
+    }),
   });
 
   return JSON.parse(stdout.trim()) as Record<string, unknown>;
@@ -2664,7 +2670,13 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
     writeFileSync(join(dir, 'omc.jsonc'), jsonc);
   }
 
-  function run(input: Record<string, unknown>, env: Record<string, string> = {}): Record<string, unknown> {
+  function writeProjectAgent(fileName: string, content: string): void {
+    const dir = join(tempDir, '.claude', 'agents');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, fileName), content);
+  }
+
+  function run(input: Record<string, unknown>, env: Record<string, string | undefined> = {}): Record<string, unknown> {
     return runPreToolEnforcerWithEnv(
       { cwd: tempDir, ...input },
       { XDG_CONFIG_HOME: xdgConfigHome, OMC_ROUTING_FORCE_INHERIT: 'false', ...env },
@@ -2731,6 +2743,246 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
       { OMC_MODEL_ALIAS_SONNET: 'inherit', CLAUDE_MODEL: 'claude-opus-4-6' },
     );
     expect(updatedModel(output)).toBeUndefined();
+  });
+
+  // With routing.forceInherit unset, a session model that is not Claude's (CLAUDE_MODEL or ANTHROPIC_MODEL) keeps the call on its definition.
+  it('keeps the definition model for a non-Claude session model when forceInherit is not set', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-gateway-model',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: 'gpt-5-mini' },
+    );
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).not.toBe('deny');
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('applies the alias for a Claude session model when forceInherit is not set', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-claude-model',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', CLAUDE_MODEL: 'claude-sonnet-5' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // The session model that counts is the first non-blank of CLAUDE_MODEL and ANTHROPIC_MODEL: a Claude one there settles it.
+  it('applies the alias when CLAUDE_MODEL is a Claude model, even with a non-Claude ANTHROPIC_MODEL', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-first-model',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', CLAUDE_MODEL: 'claude-sonnet-5', ANTHROPIC_MODEL: 'gpt-5-mini' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // On Bedrock and Vertex the session is on the provider, so a model name that is not Claude's does not switch the automatic forceInherit.
+  it.each([
+    ['Bedrock', { CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_BEDROCK_OPUS_MODEL: 'global.anthropic.claude-opus-4-6-v1:0' }],
+    ['Vertex', { CLAUDE_CODE_USE_VERTEX: '1', ANTHROPIC_DEFAULT_OPUS_MODEL: 'vertex_ai/claude-opus-4-6' }],
+  ])('applies the alias on %s with a session model that is not Claude\'s', (_label, provider) => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-cloud-flag',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: 'gpt-5-mini', ...provider },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // A provider-specific session model ID names the provider itself, so it is not a model that is not Claude's either.
+  it('applies the alias to a Bedrock session model ID without the Bedrock flag', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-cloud-id',
+      },
+      {
+        OMC_ROUTING_FORCE_INHERIT: undefined,
+        OMC_MODEL_ALIAS_SONNET: 'opus',
+        ANTHROPIC_MODEL: 'global.anthropic.claude-sonnet-4-6-v1:0',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 'global.anthropic.claude-opus-4-6-v1:0',
+      },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // A project agent whose frontmatter name is the subagent type is that agent, so the group alias does not apply to it.
+  it.each([
+    ['a plain name', 'name: executor'],
+    ['a single-quoted name', "name: 'executor'"],
+    ['a double-quoted name with a trailing comment', 'name: "executor" # own agent'],
+  ])('keeps a project agent declared by frontmatter name (%s) off the group alias', (_label, nameLine) => {
+    writeProjectAgent('reviewer.md', `---\n${nameLine}\nmodel: haiku\n---\nBody\n`);
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-frontmatter-name',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('applies the group alias when the project agent file declares another name', () => {
+    writeProjectAgent('reviewer.md', '---\nname: reviewer\nmodel: haiku\n---\nBody\n');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-other-name',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  it('keeps a project agent in a subdirectory of .claude/agents off the group alias', () => {
+    const dir = join(tempDir, '.claude', 'agents', 'team');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'executor.md'), '---\nmodel: haiku\n---\nBody\n');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-subdir-agent',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('keeps a project agent declared by frontmatter name in a subdirectory off the group alias', () => {
+    const dir = join(tempDir, '.claude', 'agents', 'team');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'reviewer.md'), '---\nname: executor\nmodel: haiku\n---\nBody\n');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-subdir-name',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('keeps an agent in an ancestor of the working directory, up to the repository root, off the group alias', () => {
+    mkdirSync(join(tempDir, '.claude', 'agents'), { recursive: true });
+    writeFileSync(join(tempDir, '.claude', 'agents', 'executor.md'), '---\nmodel: haiku\n---\nBody\n');
+    const cwd = join(tempDir, 'pkg', 'app');
+    mkdirSync(cwd, { recursive: true });
+    const output = run(
+      {
+        cwd,
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-ancestor-agent',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('does not count an agent above the repository root', () => {
+    const outer = mkdtempSync(join(tmpdir(), 'pre-tool-enforcer-outer-'));
+    try {
+      const repo = join(outer, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+      mkdirSync(join(outer, '.claude', 'agents'), { recursive: true });
+      writeFileSync(join(outer, '.claude', 'agents', 'executor.md'), '---\nmodel: haiku\n---\nBody\n');
+      const output = run(
+        {
+          cwd: repo,
+          tool_name: 'Agent',
+          toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+          session_id: 'session-alias-above-root',
+        },
+        { OMC_MODEL_ALIAS_SONNET: 'opus' },
+      );
+      expect(updatedModel(output)).toBe('opus');
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  });
+
+  it('ends the search at a directory symlink loop in .claude/agents', () => {
+    const agentsDir = join(tempDir, '.claude', 'agents');
+    mkdirSync(agentsDir, { recursive: true });
+    symlinkSync(agentsDir, join(agentsDir, 'loop'), 'dir');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-symlink-loop',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // opusplan, default and best are Claude's names: a session model with one of them keeps the group alias.
+  it.each(['opusplan', 'default', 'best', 'sonnet[1m]'])('applies the group alias when the session model is %s', (model) => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: `session-alias-claude-name-${model}`,
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: model },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // Preloaded into the hook process: a stat of a path that is not on disk resolves to the entry of its directory that differs only in case,
+  // as on a case-insensitive file system (macOS, Windows).
+  const CASE_INSENSITIVE_STAT_PRELOAD = [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "import { syncBuiltinESMExports } from 'node:module';",
+    'const statSyncExact = fs.statSync;',
+    'fs.statSync = function statSyncCaseInsensitive(file, ...rest) {',
+    '  try {',
+    '    return statSyncExact.call(fs, file, ...rest);',
+    '  } catch (error) {',
+    "    if (error.code !== 'ENOENT' || typeof file !== 'string') throw error;",
+    '    const dir = path.dirname(file);',
+    '    const base = path.basename(file).toLowerCase();',
+    '    const hit = fs.readdirSync(dir).find((name) => name.toLowerCase() === base);',
+    '    if (hit === undefined) throw error;',
+    '    return statSyncExact.call(fs, path.join(dir, hit), ...rest);',
+    '  }',
+    '};',
+    'syncBuiltinESMExports();',
+  ].join('\n');
+
+  it('does not take an Executor.md without a name for the executor agent on a case-insensitive file system', () => {
+    mkdirSync(join(tempDir, '.claude', 'agents'), { recursive: true });
+    writeFileSync(join(tempDir, '.claude', 'agents', 'Executor.md'), 'Body without a name\n');
+    const preload = join(tempDir, 'case-insensitive-stat.mjs');
+    writeFileSync(preload, CASE_INSENSITIVE_STAT_PRELOAD);
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-case-insensitive',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus', NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` },
+    );
+    expect(updatedModel(output)).toBe('opus');
   });
 
   it('changes nothing when no alias is set', () => {
@@ -2941,7 +3193,13 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       const output = runTask(`oh-my-claudecode:${skill}`, 'Task', {}, { USER_TYPE: '' });
       expect(output.continue).toBe(true);
       expect((output.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-      expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill}")`);
+      if (skill === 'remember') {
+        expect(denyReason(output)).toContain('skill-router');
+        expect(denyReason(output)).toContain('--load remember');
+        expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+      } else {
+        expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill}")`);
+      }
     },
   );
 
@@ -2952,7 +3210,12 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       const hookOutput = output.hookSpecificOutput as Record<string, unknown>;
 
       expect(hookOutput.permissionDecision).toBe('deny');
-      expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${hiddenSkill}")`);
+      if (hiddenSkill === 'remember') {
+        expect(denyReason(output)).toContain('--load remember');
+        expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+      } else {
+        expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${hiddenSkill}")`);
+      }
     },
   );
 
@@ -3004,7 +3267,6 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       ['oh-my-claudecode:Plan', 'oh-my-claudecode:omc-plan'],
       ['oh-my-claudecode:AI-Slop-Cleaner', 'oh-my-claudecode:ai-slop-cleaner'],
       ['oh-my-claudecode:Cancel-Ralph', 'oh-my-claudecode:cancel'],
-      ['oh-my-claudecode:PSM', 'oh-my-claudecode:project-session-manager'],
     ])('denies mixed-case %s with the canonical namespaced identifier %s', (input, expected) => {
       const output = runTask(input, 'Task', {}, { USER_TYPE: '' });
       const hookOutput = output.hookSpecificOutput as Record<string, unknown>;
@@ -3012,12 +3274,26 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       expect(denyReason(output)).toContain(`Skill(skill="${expected}")`);
     });
 
+    it('denies mixed-case oh-my-claudecode:PSM through skill-router', () => {
+      const output = runTask('oh-my-claudecode:PSM', 'Task', {}, { USER_TYPE: '' });
+      const hookOutput = output.hookSpecificOutput as Record<string, unknown>;
+      expect(hookOutput.permissionDecision).toBe('deny');
+      expect(denyReason(output)).toContain('--load project-session-manager');
+      expect(denyReason(output)).toContain('skill-router');
+      expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:project-session-manager")');
+    });
+
     it.each(['Remember', 'VERIFY', 'Debug'])(
       'denies the mixed-case visible %s skill for a non-ant user',
       (skill) => {
         const output = runTask(`oh-my-claudecode:${skill}`, 'Task', {}, { USER_TYPE: '' });
         expect((output.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-        expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill.toLowerCase()}")`);
+        if (skill.toLowerCase() === 'remember') {
+          expect(denyReason(output)).toContain('--load remember');
+          expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+        } else {
+          expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill.toLowerCase()}")`);
+        }
       },
     );
 
@@ -3028,7 +3304,8 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       expect((omcUpper.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
       expect(denyReason(omcUpper)).toContain('Skill(skill="oh-my-claudecode:ai-slop-cleaner")');
       expect((fullUpper.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-      expect(denyReason(fullUpper)).toContain('Skill(skill="oh-my-claudecode:remember")');
+      expect(denyReason(fullUpper)).toContain('--load remember');
+      expect(denyReason(fullUpper)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
     });
 
     it('applies case folding before explicit-model and force-inherit routing', () => {
@@ -3052,7 +3329,7 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
         { USER_TYPE: '', OMC_ROUTING_FORCE_INHERIT: 'true' },
       );
       expect((forceInheritRemember.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-      expect(denyReason(forceInheritRemember)).toContain('Skill(skill="oh-my-claudecode:remember")');
+      expect(denyReason(forceInheritRemember)).toContain('--load remember');
     });
   });
   describe('native/session-defined bare agent boundary (issue #3667 P1)', () => {
