@@ -140,11 +140,25 @@ export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
   return activeRuns(stateRoot, sessionId, (state, mode) => isLive(state, mode, sessionId, now, activity));
 }
 
+// States whose work has ended. Only strings count, so a field of another type never throws.
+const ENDED_PHASES = new Set(['complete', 'completed', 'done', 'all-done', 'all_done', 'failed', 'cancelled', 'canceled', 'aborted', 'terminated', 'cancel']);
+
+/**
+ * Whether a mode state has ended: its first non-empty phase or status is a final one, or it names none and has a completion time.
+ * The phase goes first, because state_write merges a new team or autopilot run into the old state, which leaves its completed_at.
+ */
+function hasEnded(state) {
+  const named = [state.current_phase, state.phase, state.status].find((value) => typeof value === 'string' && value.trim() !== '');
+  if (named !== undefined) return ENDED_PHASES.has(named.trim().toLowerCase());
+  return typeof state.completed_at === 'string' && state.completed_at !== '';
+}
+
 /**
  * Whether the session is in an unattended run, for a guard that must not end before the run does. A state that names the
  * session counts however old it is, because a long turn does not touch it. A state that names no session would count in every
  * session, so it counts for STALE_STATE_THRESHOLD_MS after its last known time, and not at all without one. For autopilot and
  * team, state_write names the session and the time in `_meta` only (see getStateSessionOwner in src/lib/mode-state-io.ts).
+ * A state that has ended (see hasEnded) does not count.
  */
 export function inUnattendedRun(stateRoot, sessionId, now = Date.now()) {
   const ownerOf = (state) => state._meta?.sessionId || state.session_id;
@@ -154,12 +168,12 @@ export function inUnattendedRun(stateRoot, sessionId, now = Date.now()) {
       .filter(Number.isFinite);
     return times.length > 0 && now - Math.max(...times) <= STALE_STATE_THRESHOLD_MS;
   };
-  if (activeRuns(stateRoot, sessionId, (state) => (ownerOf(state) ? ownerOf(state) === sessionId : isRecent(state))).length > 0) return true;
+  if (activeRuns(stateRoot, sessionId, (state) => !hasEnded(state) && (ownerOf(state) ? ownerOf(state) === sessionId : isRecent(state))).length > 0) return true;
   // activeRuns reads the shared state of a mode only when the session has none of its own, and a run that ended leaves one.
   const inSharedRun = GUARDED_MODES.some((mode) => {
     if (mode === 'graph') return false;
     const state = readJson(join(stateRoot, 'state', `${mode}-state.json`));
-    return state?.active === true && !ownerOf(state) && isRecent(state);
+    return state?.active === true && !hasEnded(state) && !ownerOf(state) && isRecent(state);
   });
   return inSharedRun || leadsTeam(stateRoot, sessionId);
 }

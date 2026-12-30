@@ -4,9 +4,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listCheckpoints, recordTurnPoint, recordWorkPoint } from '../../features/checkpoint/index.js';
 import { checkpointCommand } from '../checkpoint.js';
@@ -52,6 +52,7 @@ afterEach(() => {
     if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
   }
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   process.exitCode = undefined;
 });
 
@@ -221,5 +222,121 @@ describe('omc checkpoint rollback', () => {
     expect(process.exitCode).toBe(1);
     expect(output(error)).toContain('give either <id> or --turn, not both');
     expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('v2\n');
+  });
+
+  it('keeps the intent-to-add flag of a kept file, and no entry of a removed one, when the restore fails', async () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, 'big.bin'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    const [entry] = listCheckpoints(dir);
+    writeFileSync(join(dir, 'new.txt'), 'new\n');
+    git(dir, ['add', '-N', 'big.bin', 'new.txt']);
+    // A smudge filter that fails makes `git restore` stop after the rollback has dropped the index entries. big.bin is kept, not removed.
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A'])).toBe('big.bin');
+    expect(existsSync(join(dir, 'big.bin'))).toBe(true);
+    // new.txt was removed before the restore failed. Its entry would come back as a staged empty file.
+    expect(existsSync(join(dir, 'new.txt'))).toBe(false);
+    expect(git(dir, ['ls-files', '--', 'new.txt'])).toBe('');
+  });
+
+  it('keeps the skip-worktree flag of a sparse-checkout path when the restore fails', async () => {
+    const dir = makeRepo();
+    await runCheckpoint(dir, ['create', '--label', 'v1']);
+    const [entry] = listCheckpoints(dir);
+    // A tracked path outside the sparse cone, created after the checkpoint: the rollback drops its index entry.
+    mkdirSync(join(dir, 'other'), { recursive: true });
+    writeFileSync(join(dir, 'other', 'tracked.txt'), 'out\n');
+    git(dir, ['add', 'other/tracked.txt']);
+    commitAll(dir, 'add other');
+    git(dir, ['sparse-checkout', 'init', '--cone']);
+    expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
+    // A failing smudge filter stops `git restore` after the rollback has dropped the index entry.
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
+  });
+
+  it('keeps the recorded mode of an intent-to-add file, also outside the sparse cone, when the restore fails', async () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, 'other'));
+    writeFileSync(join(dir, 'other', 'tracked.txt'), 'v1\n');
+    commitAll(dir, 'add other');
+    git(dir, ['config', 'core.fileMode', 'false']);
+    git(dir, ['sparse-checkout', 'init', '--cone']);
+    mkdirSync(join(dir, 'other'), { recursive: true });
+    writeFileSync(join(dir, 'run.sh'), '0123456789');
+    writeFileSync(join(dir, 'other', 'big.bin'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    const [entry] = listCheckpoints(dir);
+    git(dir, ['add', '-N', '--chmod=+x', 'run.sh']);
+    git(dir, ['add', '-N', '--sparse', 'other/big.bin']);
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['ls-files', '--stage', '--', 'run.sh'])).toMatch(/^100755 /);
+    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A']).split('\n').sort()).toEqual(['other/big.bin', 'run.sh']);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the entry and the other flags when an intent-to-add flag cannot be put back', async () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, 'big.bin'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    const [entry] = listCheckpoints(dir);
+    mkdirSync(join(dir, 'other'));
+    writeFileSync(join(dir, 'other', 'tracked.txt'), 'out\n');
+    git(dir, ['add', 'other/tracked.txt']);
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'add other']);
+    git(dir, ['sparse-checkout', 'init', '--cone']);
+    git(dir, ['add', '-N', 'big.bin']);
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A git that fails only for `add -N`, first on PATH.
+    const bin = mkdtempSync(join(tmpdir(), 'omc-checkpoint-git-'));
+    tempDirs.push(bin);
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = -N ] && { echo "$a" >> "${bin}/refused"; exit 1; }; done\nexec "${realGit}" "$@"\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    vi.unstubAllEnvs();
+    expect(existsSync(join(bin, 'refused'))).toBe(true);
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['ls-files', '--', 'big.bin'])).toBe('big.bin');
+    expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
   });
 });

@@ -301,6 +301,8 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
       ['a run whose old state names this session the way state_write does', 'sessions/s1/autopilot-state.json', { last_checked_at: hoursAgo(3), _meta: { sessionId: 's1' } }],
       ['a run an hour old that names no session', 'ralph-state.json', { started_at: hoursAgo(1) }],
       ['a run state_write recorded an hour ago without a session', 'autopilot-state.json', { _meta: { updatedAt: hoursAgo(1) } }],
+      ['a run of this session in a phase that has not ended', 'sessions/s1/autopilot-state.json', { session_id: 's1', started_at: hoursAgo(0), current_phase: 'execution' }],
+      ['a new run whose state still has the completion time of the last one', 'sessions/s1/team-state.json', { session_id: 's1', started_at: hoursAgo(0), current_phase: 'team-plan', completed_at: hoursAgo(1) }],
     ])('is saved in %s', async (_name, file, state) => {
       const dir = dirtyRepo();
       writeState(dir, file, { active: true, ...state });
@@ -314,6 +316,11 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
       ['a run three hours old that names no session', 'ralph-state.json', { active: true, started_at: hoursAgo(3) }],
       ['a run state_write recorded three hours ago without a session', 'autopilot-state.json', { active: true, _meta: { updatedAt: hoursAgo(3) } }],
       ['a run that names neither a session nor a time', 'team-state.json', { active: true }],
+      ['a run of this session that completed', 'sessions/s1/ralph-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), completed_at: hoursAgo(0) }],
+      ['a run of this session in the complete phase', 'sessions/s1/autopilot-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), current_phase: 'complete' }],
+      ['a team run in the terminated phase', 'sessions/s1/team-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), current_phase: 'terminated' }],
+      ['a team run whose phase is cancel', 'sessions/s1/team-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1), phase: 'cancel' }],
+      ['a run without a session that completed', 'ralph-state.json', { active: true, started_at: hoursAgo(1), completed_at: hoursAgo(0) }],
     ])('is not saved for %s', async (_name, file, state) => {
       const dir = dirtyRepo();
       writeState(dir, file, state);
