@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteJson } from '../fs-utils.js';
 import type { WorkerFixture } from './helpers/git-fixture.js';
-import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 
 describe('auto-merge unregister pending publication', () => {
   const context = useMergeFixture({ workerCount: 2 });
@@ -85,7 +85,42 @@ describe('auto-merge unregister pending publication', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded', worker: copier.name }));
   });
 
-  it('does not record a pending publication that never reached the leader', async () => {
+  it.each([[false], [true]])('holds the removed work when Git cannot read the leader while its sender is unregistered (restart: %s)', async (restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const { sender, copier, base, published, handle: first } = await publishWithCheckoutSwitchedAway();
+    let handle = first;
+
+    await withFailingGit(repoRoot, `rev-parse refs/heads/${leaderBranch}`, () => handle.unregisterWorker(sender.name), true);
+    if (restart) {
+      git(repoRoot, 'checkout', leaderBranch);
+      git(repoRoot, 'reset', '--hard', base);
+      await drain(handle);
+      handle = await start();
+    }
+    const copierSha = await resetLeaderAndRegisterCopy(copier, base, published, handle);
+    await handle.pollOnce();
+
+    expect(ancestryStatus(copierSha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: copier.name, reason: 'worker-base-unknown' }] });
+  });
+
+  it('merges unrelated work after Git could not read the leader while a sender was unregistered', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { sender, copier, base, handle } = await publishWithCheckoutSwitchedAway();
+
+    await withFailingGit(repoRoot, `rev-parse refs/heads/${leaderBranch}`, () => handle.unregisterWorker(sender.name), true);
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', base);
+    const sha = await fixture.commitFile(copier.name, 'own.txt', 'own work\n');
+    await handle.registerWorker(copier.name, base);
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it.each([[false], [true]])('does not record a pending publication that never reached the leader (Git fails once: %s)', async (fails) => {
     const [sender, copier] = fixture.workers;
     const base = fixture.getBranchSha(config.leaderBranch);
     const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'copy me\n');
@@ -105,7 +140,8 @@ describe('auto-merge unregister pending publication', () => {
     });
     const handle = await start();
 
-    await handle.unregisterWorker(sender.name);
+    if (fails) await withFailingGit(config.repoRoot, `rev-parse refs/heads/${config.leaderBranch}`, () => handle.unregisterWorker(sender.name), true);
+    else await handle.unregisterWorker(sender.name);
     git(copier.worktreePath, 'cherry-pick', senderSha);
     const copierSha = git(copier.worktreePath, 'rev-parse', 'HEAD');
     await handle.registerWorker(copier.name, base);

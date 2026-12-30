@@ -60,7 +60,7 @@
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, rmSync, statSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -640,6 +640,43 @@ function treeTracksPath(cwd: string, tree: string | undefined, path: string, sym
   return cleanCheckoutPath(cwd, path).tracked.some(name => treeTracksName(cwd, tree, name));
 }
 
+/**
+ * An absolute path that enters the leader checkout through links outside it, rewritten to start at the checkout. Only
+ * the links outside are followed: versioned links stay in the path, because a merge can change where they lead.
+ */
+function pathThroughOutsideLinks(cwd: string, path: string): string | undefined {
+  const split = (value: string): string[] => value.split(process.platform === 'win32' ? /[\\/]/ : '/');
+  const root = safeRealpath(cwd);
+  let current = parse(path).root;
+  const rest = split(path.slice(current.length));
+  let links = 0;
+  while (current !== root) {
+    const part = rest.shift();
+    if (part === undefined) return undefined;
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, part);
+    try {
+      if (!lstatSync(next).isSymbolicLink()) {
+        current = next;
+        continue;
+      }
+      links += 1;
+      if (links > 40) return undefined;
+      const target = readlinkSync(next);
+      const targetRoot = isAbsolute(target) ? parse(target).root : '';
+      if (targetRoot) current = targetRoot;
+      rest.unshift(...split(target.slice(targetRoot.length)));
+    } catch {
+      return undefined; // Nothing is there, so the path does not reach the checkout.
+    }
+  }
+  return [root, ...rest].join('/');
+}
+
 /** The path of an absolute config path inside the leader checkout, keeping `..` and links for tree resolution. */
 function absoluteLeaderRelativePath(cwd: string, path: string): string | undefined {
   if (!isAbsolute(path)) return undefined;
@@ -1023,8 +1060,11 @@ function leaderConfigPath(
     return cleanCheckoutPath(cwd, value).absolute;
   }
   const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
-  const path = value.slice(optional.length);
+  let path = value.slice(optional.length);
   if (!path || gitExpandsConfigPath(path)) return undefined;
+  if (kind === 'hooks-path' && isAbsolute(path) && absoluteLeaderRelativePath(cwd, path) === undefined) {
+    path = pathThroughOutsideLinks(cwd, path) ?? path;
+  }
   if (kind === 'hooks-path' || kind === 'tree-path') {
     if (kind === 'hooks-path') {
       // An absolute hooks path into the leader runs the leader's copy when the merge changes nothing
@@ -2465,6 +2505,9 @@ export async function startMergeOrchestrator(
 
   // Merged tips are recorded only as private refs; settle and load them before taking service ownership.
   const mergedTips = new Set<string>(loadMergedTips(config.repoRoot, config.teamName, leaderBranchName));
+  // Tip and merge commit of publications whose worker was unregistered while Git could not tell whether they reached the
+  // leader. The pending ref keeps the same record for a restart, which settles it before anything is merged.
+  const unsettledTips = new Map<string, string>();
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : {
@@ -3420,8 +3463,25 @@ export async function startMergeOrchestrator(
     mergedTips.add(tip);
   }
 
+  /** Records publications of unregistered workers that reached the leader. One that Git cannot check yet stays unsettled. */
+  function settleUnregisteredTips(): void {
+    for (const [tip, candidate] of [...unsettledTips]) {
+      try {
+        const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+        if (pendingMergeLanded(config.repoRoot, leaderBranchName, published, tip, candidate)) {
+          recordMergedTip(tip, false, mergedTips.has(tip));
+          clearTipOwner(tip);
+        }
+        unsettledTips.delete(tip);
+      } catch {
+        // The next check tries again. Until then the tip counts as merged, which holds only workers that carry it.
+      }
+    }
+  }
+
   function dropMergedTip(sha: string): void {
     mergedTips.delete(sha);
+    unsettledTips.delete(sha);
     unpinMergedTip(config.repoRoot, config.teamName, sha);
     clearTipOwner(sha);
   }
@@ -3477,8 +3537,9 @@ export async function startMergeOrchestrator(
     }
     // A recorded merged tip that the leader no longer contains and the worker still carries is withdrawn work.
     const outsideLeader: Array<{ sha: string; sharedBases: string[] }> = [];
+    settleUnregisteredTips();
     try {
-      for (const mergedSha of Array.from(mergedTips)) {
+      for (const mergedSha of new Set([...mergedTips, ...unsettledTips.keys()])) {
         if (withdrawnTipOwners.get(mergedSha) === entry.workerName) continue;
         let mergedInLeader: boolean;
         try {
@@ -4523,19 +4584,8 @@ export async function startMergeOrchestrator(
       if (pendingPublication) {
         // Dropping the sender also drops the path that would record its landed tip in mergedTips and settle the
         // merged-tip ref. Record only a publication Git evidence shows reached the leader, before sender state goes.
-        let landed = false;
-        try {
-          const published = gitRevParseHead(config.repoRoot, leaderBranchName);
-          landed = pendingMergeLanded(
-            config.repoRoot, leaderBranchName, published, pendingPublication.workerSha, pendingPublication.candidate,
-          );
-        } catch {
-          // Unreadable evidence keeps the pending ref for a later start to settle, without holding anyone blindly.
-        }
-        if (landed) {
-          recordMergedTip(pendingPublication.workerSha, false, mergedTips.has(pendingPublication.workerSha));
-          clearTipOwner(pendingPublication.workerSha);
-        }
+        unsettledTips.set(pendingPublication.workerSha, pendingPublication.candidate);
+        settleUnregisteredTips();
       }
       for (const receiverName of Object.keys(pendingPublication?.receiverBases ?? {})) {
         const { leaderSha, workerSha } = pendingPublication!;

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 describe('auto-merge absolute leader hooks path', () => {
@@ -80,6 +80,72 @@ describe('auto-merge absolute leader hooks path', () => {
     const line = readFileSync(log, 'utf8').trim();
     expect(line.startsWith('merged:')).toBe(true);
     expect(line).not.toContain(`${repoRoot}/.husky`);
+  });
+
+  /** An absolute hooks path that reaches the leader's `.husky` through a link outside the checkout. */
+  function hooksPathThroughLink(via: 'the repo' | 'its parent folder' | 'the hooks folder'): string {
+    const { repoRoot } = config;
+    const link = join(repoRoot, '..', 'link');
+    const target = { 'the repo': repoRoot, 'its parent folder': dirname(repoRoot), 'the hooks folder': join(repoRoot, '.husky') }[via];
+    symlinkSync(target, link);
+    return { 'the repo': join(link, '.husky'), 'its parent folder': join(link, basename(repoRoot), '.husky'), 'the hooks folder': link }[via];
+  }
+
+  it.each([
+    ['the repo', false], ['its parent folder', false], ['the hooks folder', false],
+    ['the repo', true], ['its parent folder', true], ['the hooks folder', true],
+  ] as const)('treats a hooks path through a link to %s like the direct path (merge changes the hook: %s)', async (via, changes) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'through-link.log');
+    const hookPath = '.husky/pre-merge-commit';
+    const helper = '. "$(dirname -- "$0")/_/husky.sh"\n';
+    mkdirSync(join(repoRoot, '.husky', '_'), { recursive: true });
+    writeFileSync(join(repoRoot, hookPath), `#!/bin/sh\n${helper}echo leader >> ${JSON.stringify(log)}\n`, { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.husky', '.gitignore'), '_\n');
+    git(repoRoot, 'add', '--', hookPath, '.husky/.gitignore');
+    git(repoRoot, 'commit', '-m', 'track hook');
+    // Only the leader's checkout has the untracked helper.
+    writeFileSync(join(repoRoot, '.husky', '_', 'husky.sh'), ':\n');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    git(repoRoot, 'config', 'core.hooksPath', hooksPathThroughLink(via));
+    const handle = await start();
+    await handle.registerWorker(worker.name, fixture.getBranchSha(leaderBranch));
+    const sha = changes
+      ? await fixture.commitFile(worker.name, hookPath, `#!/bin/sh\necho merged >> ${JSON.stringify(log)}\n`)
+      : await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(log, 'utf8').trim()).toBe(changes ? 'merged' : 'leader');
+  });
+
+  it('runs the merged hook when the merge retargets a versioned link that a path through an outside link leads to', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'retargeted.log');
+    for (const name of ['old', 'new']) {
+      mkdirSync(join(repoRoot, name));
+      writeFileSync(join(repoRoot, name, 'pre-merge-commit'), `#!/bin/sh\necho ${name} >> ${JSON.stringify(log)}\n`, { mode: 0o755 });
+    }
+    symlinkSync('old', join(repoRoot, '.husky'));
+    git(repoRoot, 'add', '--', 'old', 'new', '.husky');
+    git(repoRoot, 'commit', '-m', 'linked hooks folder');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    rmSync(join(worker.worktreePath, '.husky'));
+    symlinkSync('new', join(worker.worktreePath, '.husky'));
+    git(worker.worktreePath, 'add', '--', '.husky');
+    git(worker.worktreePath, 'commit', '-m', 'retarget hooks');
+    git(repoRoot, 'config', 'core.hooksPath', hooksPathThroughLink('the hooks folder'));
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(git(worker.worktreePath, 'rev-parse', 'HEAD'))).toBe(0);
+    expect(readFileSync(log, 'utf8').trim()).toBe('new');
   });
 
   it('runs the merged hook when the hook is a link and the merge changes the versioned file it leads to', async () => {
