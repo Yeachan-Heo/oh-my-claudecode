@@ -217,9 +217,8 @@ test("capture CLI forwards SIGINT shutdown to the detached gh process tree", { t
     const pidFile = path.join(dir, "descendant.pid");
     writeFileSync(path.join(dir, "pr"), [
       'import { spawn } from "node:child_process";',
-      'import { writeFileSync } from "node:fs";',
-      String.raw`const grandchild = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });`,
-      'writeFileSync(process.env.GH_CHILD_PID, String(grandchild.pid));',
+      // The descendant writes its own pid once it ignores SIGTERM, so only the SIGKILL escalation can end it.
+      String.raw`spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.env.GH_CHILD_PID, String(process.pid)); setInterval(() => {}, 1000)"], { stdio: "ignore" });`,
       'setInterval(() => {}, 1000);',
     ].join("\n"));
     child = spawn(process.execPath, ["--import", tsx, cli, "--repo", "example/project", "--pr", "7"], {
@@ -230,12 +229,12 @@ test("capture CLI forwards SIGINT shutdown to the detached gh process tree", { t
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
     const deadline = Date.now() + 10_000;
-    while (!existsSync(pidFile)) {
-      if (Date.now() > deadline) throw new Error(`gh fixture did not start: ${output}`);
+    // The file exists before the fixture has written the pid into it, so wait for the pid itself.
+    while (!(descendantPid > 0)) {
+      if (Date.now() > deadline) throw new Error(`gh fixture did not write its descendant pid: ${output}`);
       await new Promise((resolve) => setTimeout(resolve, 20));
+      if (existsSync(pidFile)) descendantPid = Number(readFileSync(pidFile, "utf8"));
     }
-    descendantPid = Number(readFileSync(pidFile, "utf8"));
-    assert.ok(descendantPid > 0, `invalid descendant pid: ${output}`);
     const exited = new Promise<void>((resolve) => child!.once("close", () => resolve()));
     const killer = setTimeout(() => { child?.kill("SIGKILL"); }, 10_000);
     try {
@@ -244,9 +243,15 @@ test("capture CLI forwards SIGINT shutdown to the detached gh process tree", { t
     } finally {
       clearTimeout(killer);
     }
+    // The CLI cannot wait for a process that is not its child: a killed descendant stays visible until init reaps it.
     let alive = true;
-    try { process.kill(descendantPid, 0); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+    const reapDeadline = Date.now() + 2_000;
+    while (alive) {
+      try { process.kill(descendantPid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+      }
+      if (!alive || Date.now() > reapDeadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.equal(alive, false, `descendant ${descendantPid} survived capture shutdown: ${output}`);
   } finally {
