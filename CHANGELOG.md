@@ -1,8 +1,8 @@
-# oh-my-claudecode v5.31.1: opt-in features, automatic checkpoints, and quieter hooks
+# oh-my-claudecode v5.31.2: opt-in features, automatic checkpoints, and quieter hooks
 
 ## Release Notes
 
-v5.31.0 was tagged but not published: its release tests failed on Node 24 before anything was published, so this release replaces it.
+v5.31.0 and v5.31.1 were tagged but not published: their release tests failed on Node 24 before anything was published, so this release replaces them.
 
 The stdin approval prompt no longer calls pause or resume on a closed readline interface under Node 24, so a prompt whose input closed fails closed to `denied` instead of rejecting with `ERR_USE_AFTER_CLOSE`.
 

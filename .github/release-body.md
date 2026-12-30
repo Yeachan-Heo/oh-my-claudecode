@@ -1,8 +1,8 @@
-# oh-my-claudecode v5.31.1: opt-in features, automatic checkpoints, and quieter hooks
+# oh-my-claudecode v5.31.2: opt-in features, automatic checkpoints, and quieter hooks
 
 ## Release Notes
 
-v5.31.0 was tagged but not published: its release tests failed on Node 24 before anything was published, so this release replaces it.
+v5.31.0 and v5.31.1 were tagged but not published: their release tests failed on Node 24 before anything was published, so this release replaces them.
 
 The stdin approval prompt no longer calls pause or resume on a closed readline interface under Node 24, so a prompt whose input closed fails closed to `denied` instead of rejecting with `ERR_USE_AFTER_CLOSE`.
 
@@ -139,7 +139,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.31.1
+npm install -g oh-my-claude-sisyphus@5.31.2
 ```
 
 **Claude Code plugin:**
@@ -148,7 +148,7 @@ npm install -g oh-my-claude-sisyphus@5.31.1
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.30.1...v5.31.1
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.30.1...v5.31.2
 
 ## Contributors
 
