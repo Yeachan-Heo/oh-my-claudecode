@@ -291398,6 +291398,9 @@ function remergeTree(repoRoot5, base, commit, leaderSha) {
     env2[`GIT_${role}_EMAIL`] = "omc@localhost";
   }
   env2.GIT_DIR = dir;
+  env2.GIT_CONFIG_GLOBAL = "/dev/null";
+  env2.GIT_CONFIG_NOSYSTEM = "1";
+  env2.GIT_ATTR_NOSYSTEM = "1";
   const run13 = (...args) => (0, import_node_child_process82.execFileSync)("git", args, {
     cwd: dir,
     env: env2,

@@ -73,6 +73,10 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
     }
     // Named outright: with safe.bareRepository=explicit, Git refuses a bare repository it finds through the directory.
     env.GIT_DIR = dir;
+    // The user's and the system's settings can name a default merge driver, which would settle a conflict unseen.
+    env.GIT_CONFIG_GLOBAL = '/dev/null';
+    env.GIT_CONFIG_NOSYSTEM = '1';
+    env.GIT_ATTR_NOSYSTEM = '1';
     const run = (...args) => execFileSync('git', args, {
         cwd: dir, env, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
     }).toString('utf-8');
