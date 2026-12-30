@@ -969,4 +969,113 @@ describe('auto-merge leader path settings', () => {
     const cwds = readFileSync(marker, 'utf-8').trim().split('\n');
     expect(cwds.every(cwd => cwd === repoRoot)).toBe(true);
   });
+
+  it.skipIf(process.platform === 'win32')('materializes a tracked attributes path that revisits a symlink after ..', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    mkdirSync(join(repoRoot, 'real'));
+    writeFileSync(join(repoRoot, 'real', 'zzz-attrs'), '0-data.txt filter=omcsmudge\n');
+    symlinkSync('real', join(repoRoot, 'link'));
+    git(repoRoot, 'add', '--', '0-data.txt', 'real/zzz-attrs', 'link');
+    git(repoRoot, 'commit', '-m', 'add data and revisited attributes symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', `${join(repoRoot, 'link')}/../link/zzz-attrs`);
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('writes a final tracked attributes symlink as a plain file when core.symlinks is false', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=omcsmudge\n');
+    symlinkSync('zzz-attrs', join(repoRoot, 'attr-link'));
+    git(repoRoot, 'add', '--', '0-data.txt', 'zzz-attrs', 'attr-link');
+    git(repoRoot, 'commit', '-m', 'add data and tracked attributes symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'attr-link'));
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'core.symlinks', 'false');
+    unlinkSync(join(repoRoot, 'attr-link'));
+    git(repoRoot, 'checkout', '--force', '--', 'attr-link');
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, '0-data.txt'), 'utf-8')).toBe('base\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('treats a middle tracked attributes symlink as missing when core.symlinks is false', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    mkdirSync(join(repoRoot, 'real'));
+    writeFileSync(join(repoRoot, 'real', 'zzz-attrs'), '0-data.txt filter=omcsmudge\n');
+    symlinkSync('real', join(repoRoot, 'link'));
+    git(repoRoot, 'add', '--', '0-data.txt', 'real/zzz-attrs', 'link');
+    git(repoRoot, 'commit', '-m', 'add data and tracked attributes directory symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', `${join(repoRoot, 'link')}/zzz-attrs`);
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'core.symlinks', 'false');
+    unlinkSync(join(repoRoot, 'link'));
+    git(repoRoot, 'checkout', '--force', '--', 'link');
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, '0-data.txt'), 'utf-8')).toBe('base\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('follows a final tracked attributes symlink when core.symlinks is true', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=omcsmudge\n');
+    symlinkSync('zzz-attrs', join(repoRoot, 'attr-link'));
+    git(repoRoot, 'add', '--', '0-data.txt', 'zzz-attrs', 'attr-link');
+    git(repoRoot, 'commit', '-m', 'add data and tracked attributes symlink');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'attr-link'));
+    git(repoRoot, 'config', 'core.symlinks', 'true');
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
 });

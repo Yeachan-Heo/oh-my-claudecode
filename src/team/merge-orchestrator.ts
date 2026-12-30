@@ -1010,7 +1010,7 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
   let settings: string[];
   try {
     settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
-      '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\\.gpgsign|gpg\\..*|' +
+      '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf|symlinks)|commit\\.gpgsign|gpg\\..*|' +
       'filter\\..+\\.(clean|smudge|process|required)|' +
       'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
       'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$')
@@ -1471,7 +1471,7 @@ function conversionArgs(cwd: string, settings: string[]): string[] {
   const conversions = settings.filter(setting => {
     const separator = setting.indexOf('=');
     const key = canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator));
-    return key.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf)$/.test(key);
+    return key.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf|symlinks)$/.test(key);
   });
   return mergeConfigArgs(cwd, conversions);
 }
@@ -1562,7 +1562,19 @@ function computePatchSet(cwd: string, include: string, exclude: string): PatchSe
  * chain and target from the target tree; the conversion checkout records the
  * tracked files normally, so a later merge still uses the candidate tree's copy.
  */
+/** Git's own boolean parsing for the value the merge checkout actually uses. */
+function effectiveCoreSymlinks(worktreePath: string, settings: string[]): boolean {
+  const overrides = settings
+    .filter((setting) => {
+      const separator = setting.indexOf('=');
+      return canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator)) === 'core.symlinks';
+    })
+    .flatMap((setting) => ['-c', setting]);
+  return gitOutput(worktreePath, ...overrides, 'config', '--bool', '--default=true', '--get', 'core.symlinks') === 'true';
+}
+
 function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
+  let symlinksEnabled: boolean | undefined;
   for (const setting of settings) {
     const separator = setting.indexOf('=');
     if (separator < 0) continue;
@@ -1574,14 +1586,17 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
     // so normalizing on disk would collapse `link/..` before the link that redirects it exists.
     const repoPath = unresolvedCheckoutPath(worktreePath, path);
     if (!repoPath) continue;
-    const blob = resolveTrackedAttributesBlob(worktreePath, tree, repoPath);
+    symlinksEnabled ??= effectiveCoreSymlinks(worktreePath, settings);
+    const blob = resolveTrackedAttributesBlob(worktreePath, tree, repoPath, symlinksEnabled);
     if (!blob) continue;
     for (const directory of blob.directories) {
       const entry = inspectTrackedAttributesEntry(worktreePath, directory);
       if (!entry || entry.existing) continue;
       mkdirSync(entry.destination, { recursive: true });
     }
-    for (const link of blob.links) writeTrackedAttributesSymlink(worktreePath, link.path, link.target);
+    if (symlinksEnabled) {
+      for (const link of blob.links) writeTrackedAttributesSymlink(worktreePath, link.path, link.target);
+    }
     const content = execFileSync('git', ['cat-file', 'blob', blob.oid], {
       cwd: worktreePath,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1623,14 +1638,18 @@ function resolveTrackedAttributesBlob(
   worktreePath: string,
   tree: string,
   repoPath: string,
+  symlinksEnabled: boolean,
 ): { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }>; directories: string[] } | undefined {
   const pending = repoPath.split('/');
   const followed: string[] = [];
   const links: Array<{ path: string; target: string }> = [];
   const directories: string[] = [];
-  const visitedLinks = new Set<string>();
+  const seenStates = new Set<string>();
   let linkCount = 0;
   while (pending.length > 0) {
+    const state = `${followed.join('/')}\0${pending.join('/')}`;
+    if (seenStates.has(state)) return undefined;
+    seenStates.add(state);
     const part = pending.shift()!;
     if (!part || part === '.') continue;
     if (part === '..') {
@@ -1642,8 +1661,12 @@ function resolveTrackedAttributesBlob(
     const entry = readTreeEntry(worktreePath, tree, candidate);
     if (!entry) return undefined;
     if (entry.mode === '120000' && entry.type === 'blob') {
-      if (++linkCount > 40 || visitedLinks.has(candidate)) return undefined;
-      visitedLinks.add(candidate);
+      if (!symlinksEnabled) {
+        // Git writes a 120000 entry as a plain file holding the target text and does not follow it.
+        if (pending.length > 0) return undefined;
+        return { path: candidate, mode: entry.mode, oid: entry.oid, links, directories };
+      }
+      if (++linkCount > 40) return undefined;
       const target = execFileSync('git', ['cat-file', 'blob', entry.oid], {
         cwd: worktreePath,
         encoding: 'utf-8',
