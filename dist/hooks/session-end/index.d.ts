@@ -50,6 +50,9 @@ export declare function hasExplicitNotificationConfig(profileName?: string): boo
  * When multiple files match, the earliest started_at is returned so that
  * duration reflects the full session span (e.g. autopilot started before
  * ultrawork).
+ *
+ * The session's own mode state in state/sessions/<session>/ is read first; the flat state files above are read only when
+ * that gives no start time.
  */
 export declare function getSessionStartTime(directory: string, sessionId?: string): string | undefined;
 /**

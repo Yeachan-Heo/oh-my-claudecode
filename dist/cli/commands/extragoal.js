@@ -142,6 +142,9 @@ function readStateFile(path) {
     if (state === null || typeof state !== 'object' || typeof state.round !== 'number' || !Array.isArray(state.rounds)) {
         throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `round state has no round count or rounds: ${path}`);
     }
+    if (!state.rounds.every((r) => Array.isArray(r?.concerns) && r.concerns.every((c) => c !== null && typeof c === 'object'))) {
+        throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `round state has a round without a concerns list: ${path}`);
+    }
     return state;
 }
 // Rounds count per repository and branch. A different spelling of the base (main, origin/main) names the same review, so

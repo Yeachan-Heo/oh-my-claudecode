@@ -85,6 +85,17 @@ export declare function recordIdleNotificationSent(stateDir: string, sessionId?:
  * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
  */
 export declare function recordRepoStateSent(stateDir: string, sessionId?: string, repoState?: IdleNotificationRepoState | null): void;
+type PathApi = {
+    normalize(path: string): string;
+    sep: string;
+};
+/**
+ * A path in the form worktree roots and paths are compared in: normalized, without a trailing separator, and with a lower-case
+ * drive letter on Windows. `pathModule` is `path.win32` to compare Windows paths on any host.
+ */
+export declare function normalizeWorktreePath(p: string, pathModule?: PathApi): string;
+/** Whether `p` lies under the worktree `root`. A sibling whose name starts with the root's name does not. */
+export declare function isPathUnderWorktreeRoot(p: string, root: string, pathModule?: PathApi): boolean;
 /**
  * Main persistent mode checker.
  * Resolves which mode (if any) should block, then applies the thinking-only
@@ -101,3 +112,4 @@ export declare function createHookOutput(result: PersistentModeResult): {
     continue: boolean;
     message?: string;
 };
+export {};

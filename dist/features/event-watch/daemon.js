@@ -40,7 +40,15 @@ export function subscriptionStates() {
     const file = subscriptionStateFile();
     if (!existsSync(file))
         return {};
-    return JSON.parse(readFileSync(file, 'utf8'));
+    try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        if (!parsed || typeof parsed !== 'object')
+            return {};
+        return parsed;
+    }
+    catch {
+        return {};
+    }
 }
 /** The record for a pid, with its start identity so a reused pid is never taken for the daemon. */
 function recordFor(pid) {

@@ -5530,7 +5530,7 @@ var init_raft = __esm({
     import_node_http3 = require("node:http");
     RAFT_TOKEN_HEADER = "x-raft-bridge-token";
     RAFT_WAKE_PATH = "/wake";
-    RAFT_WAKE_NOTICE = "Raft: nowe wiadomo\u015Bci, uruchom raft message check";
+    RAFT_WAKE_NOTICE = "Raft: new messages, run raft message check";
     RAFT_CHAT = "wake";
     RAFT_SENDER_ID = "raft-bridge";
     MAX_BODY_BYTES3 = 16384;
@@ -11057,6 +11057,7 @@ __export(config_exports, {
   isEventEnabled: () => isEventEnabled,
   isEventWatchEvent: () => isEventWatchEvent,
   isFeishuReplyEnabled: () => isFeishuReplyEnabled,
+  notificationsFileIsJson: () => notificationsFileIsJson,
   parseMentionAllowedMentions: () => parseMentionAllowedMentions,
   replyEnabledFromConfig: () => replyEnabledFromConfig,
   replyEnabledOf: () => replyEnabledOf,
@@ -11076,6 +11077,16 @@ function readRawConfig() {
     return JSON.parse((0, import_fs21.readFileSync)(file, "utf-8"));
   } catch {
     return null;
+  }
+}
+function notificationsFileIsJson() {
+  const file = configFilePath();
+  if (!(0, import_fs21.existsSync)(file)) return true;
+  try {
+    JSON.parse((0, import_fs21.readFileSync)(file, "utf-8"));
+    return true;
+  } catch (error2) {
+    return !(error2 instanceof SyntaxError);
   }
 }
 function legacyTagList(block) {

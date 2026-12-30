@@ -56,13 +56,13 @@ export async function applyLoopContinuationShadow(args) {
         const taskComplete = noulAnswerIsYes(answer);
         if (!taskComplete)
             return result;
+        // A twin that already released the Stop keeps its own message (circuit breaker, max runtime notices), with or without the text switch.
+        if (!result.shouldBlock)
+            return result;
         // Off by default (OMC_JEV_LOOP_RELEASE_TEXT unset): the released Stop reads "exiting loop", as before.
         if (process.env.OMC_JEV_LOOP_RELEASE_TEXT !== '1') {
             return { ...result, shouldBlock: false, message: '[jev-completion] task complete; exiting loop' };
         }
-        // A twin that already released the Stop keeps its own message (circuit breaker, max runtime notices).
-        if (!result.shouldBlock)
-            return result;
         // This Stop is released once; the mode is not completed here, so it stays active until /cancel.
         return { ...result, shouldBlock: false, message: `[jev-completion] task complete; this Stop is released and ${result.mode} mode stays active. Run /oh-my-claudecode:cancel to end it.` };
     };

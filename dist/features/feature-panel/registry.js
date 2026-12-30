@@ -49,7 +49,8 @@ function onOffValues(onOff) {
 }
 /**
  * The variables that omc loads from settings.json, each with the test of the values the registry knows. Only features outside the
- * `session` surface count, with their options. A `list` variable takes a comma-separated list of its known items.
+ * `session` surface count, with their options. A `list` variable takes a comma-separated list of its known items. A value setting
+ * or a manual switch with `readByOmc` takes any text that is not blank, and only when its feature is outside the `session` surface.
  * Config and manual switches name no value that the registry knows, so they load nothing. The loader and the panel share this test.
  */
 export function loadableVariables(features, settings) {
@@ -82,6 +83,16 @@ export function loadableVariables(features, settings) {
             const tokens = value.split(',').map((token) => token.trim());
             return tokens.every((token) => token !== '' && known.has(token));
         });
+    }
+    for (const sw of switches) {
+        if (sw.kind === 'manual' && sw.readByOmc === true && sw.env !== undefined) {
+            accepts.set(sw.env, (value) => value.trim() !== '');
+        }
+    }
+    for (const setting of settings) {
+        if (setting.kind === 'value' && setting.readByOmc === true && cliIds.has(setting.feature)) {
+            accepts.set(setting.name, (value) => value.trim() !== '');
+        }
     }
     return accepts;
 }

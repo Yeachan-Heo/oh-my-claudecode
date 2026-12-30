@@ -8031,7 +8031,7 @@ var init_jev_points = __esm({
       },
       "loop-continuation": {
         status: "experimental",
-        calibrationModel: "not recorded",
+        calibrationModel: "jev-1.14.0",
         blocking: true,
         event: "Stop",
         hook: "persistent-mode",
@@ -21863,6 +21863,7 @@ function sensitiveAbsoluteRoots() {
     const drive = /^[a-zA-Z]:/.exec((0, import_path.resolve)((0, import_os.homedir)()))?.[0];
     if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
   } else {
+    if (process.env.OMC_STATE_TMP_ROOTS_SENSITIVE === "1") roots.push("/tmp", "/private/tmp");
     roots.push("/var", "/usr", "/etc", "/opt", "/private/var");
   }
   return roots;
@@ -24359,7 +24360,7 @@ function loadEnvConfig() {
   if (process.env.EXA_API_KEY) {
     config2.mcpServers = {
       ...config2.mcpServers,
-      exa: { enabled: true, apiKey: process.env.EXA_API_KEY }
+      exa: { apiKey: process.env.EXA_API_KEY }
     };
   }
   if (process.env.OMC_PARALLEL_EXECUTION !== void 0) {

@@ -1,9 +1,11 @@
+import { sanitizeName } from "./team-name.js";
 import { type HerdrExecOptions } from "./herdr-session.js";
 import type { MailboxNotificationTarget, MailboxTargetOwnership } from "./mailbox-notification-guard.js";
 import type { CliAgentType } from "./model-contract.js";
 import { type TeamInstanceId, type TmuxServerIdentity } from "./types.js";
 import { type ProcessIdentityObservation } from "./team-owner-epoch.js";
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind } from "./pane-readiness.js";
+export { sanitizeName };
 export { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind, };
 import { type WorkerLaunchAttempt, type WorkerLaunchContext } from "./worker-launch-ack.js";
 import type { WorkerBinaryAttestation } from "./binary-attestation.js";
@@ -273,8 +275,6 @@ export declare function workerPaneShellCommand(): WorkerPaneShell;
 export declare function buildWorkerStartCommand(config: WorkerPaneConfig, authorityDigest?: string): string;
 /** Validate tmux is available. Throws with install instructions if not. */
 export declare function validateTmux(hasTmuxContext?: boolean): void;
-/** Sanitize name to prevent tmux command injection (alphanum + hyphen only) */
-export declare function sanitizeName(name: string): string;
 /** Build session name: "omc-team-{teamName}-{workerName}" */
 export declare function sessionName(teamName: string, workerName: string): string;
 /** @deprecated Use isWorkerAlive() with pane ID instead */

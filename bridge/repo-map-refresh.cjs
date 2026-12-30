@@ -8182,12 +8182,36 @@ function declarationNode(node) {
   const parent = node.parent();
   return parent?.kind() === "export_statement" ? parent : node;
 }
+function boundNames(pattern) {
+  switch (pattern?.kind()) {
+    case "identifier":
+    case "shorthand_property_identifier_pattern":
+      return [pattern.text()];
+    case "object_pattern":
+    case "array_pattern":
+    case "rest_pattern":
+      return pattern.children().flatMap(boundNames);
+    case "pair_pattern":
+      return boundNames(pattern.field("value"));
+    case "assignment_pattern":
+    case "object_assignment_pattern":
+      return boundNames(pattern.field("left"));
+    default:
+      return [];
+  }
+}
 function collectConsts(declaration, out) {
   if (declaration.children()[0]?.text() !== "const") return;
   for (const declarator of declaration.children()) {
     if (declarator.kind() !== "variable_declarator") continue;
-    const name = declarator.field("name")?.text();
-    if (!name) continue;
+    const id = declarator.field("name");
+    if (id?.kind() !== "identifier") {
+      if (declaration.parent()?.kind() === "export_statement") {
+        for (const bound of boundNames(id)) out.push(makeDef(declarationNode(declaration), bound, "const", void 0));
+      }
+      continue;
+    }
+    const name = id.text();
     const valueKind = declarator.field("value")?.kind();
     const isFunction = valueKind === "arrow_function" || valueKind === "function_expression" || valueKind === "function";
     out.push(makeDef(declarationNode(declaration), name, isFunction ? "function" : "const", void 0));
@@ -8219,15 +8243,18 @@ function collectDefs(node, rules, owner, out) {
     }
   }
 }
-function collectRefs(node, out) {
-  for (const child of node.children()) {
-    if (child.kind().endsWith("identifier")) {
-      const name = child.text();
-      if (name.length >= REF_MIN_LENGTH) out.push({ name, line: child.range().start.line + 1 });
-    } else {
-      collectRefs(child, out);
-    }
+function collectRefs(root, identifiers, out) {
+  let end;
+  for (const node of root.findAll({ rule: { any: identifiers.map((kind) => ({ kind })) } })) {
+    const range = node.range();
+    if (end !== void 0 && comparePosition(range.start, end) < 0) continue;
+    end = range.end;
+    const name = node.text();
+    if (name.length >= REF_MIN_LENGTH) out.push({ name, line: range.start.line + 1 });
   }
+}
+function comparePosition(a, b) {
+  return a.line - b.line || a.column - b.column;
 }
 async function extractSymbols(filePath, opts = {}) {
   const lang = opts.lang ?? EXT_TO_LANG[(0, import_path10.extname)(filePath).toLowerCase()];
@@ -8241,7 +8268,7 @@ async function extractSymbols(filePath, opts = {}) {
   const defs = [];
   collectDefs(root, rules, void 0, defs);
   const refs = [];
-  collectRefs(root, refs);
+  collectRefs(root, IDENTIFIER_KINDS[lang], refs);
   return {
     path: filePath,
     lang,
@@ -8252,7 +8279,7 @@ async function extractSymbols(filePath, opts = {}) {
     refs
   };
 }
-var import_crypto2, import_fs7, import_path10, SIGNATURE_MAX, REF_MIN_LENGTH, fixed, functionOrMethod, TS_RULES, PY_RULES, GO_RULES, RUST_RULES, RULES_BY_LANG, SYMBOL_LANGUAGES;
+var import_crypto2, import_fs7, import_path10, SIGNATURE_MAX, REF_MIN_LENGTH, fixed, functionOrMethod, TS_RULES, PY_RULES, GO_RULES, RUST_RULES, RULES_BY_LANG, SYMBOL_LANGUAGES, IDENTIFIER_KINDS;
 var init_symbol_extract = __esm({
   "src/lib/symbol-extract.ts"() {
     "use strict";
@@ -8325,6 +8352,32 @@ var init_symbol_extract = __esm({
       rust: RUST_RULES
     };
     SYMBOL_LANGUAGES = Object.keys(RULES_BY_LANG);
+    IDENTIFIER_KINDS = {
+      javascript: ["identifier", "private_property_identifier", "property_identifier", "shorthand_property_identifier", "statement_identifier"],
+      typescript: [
+        "identifier",
+        "nested_identifier",
+        "nested_type_identifier",
+        "private_property_identifier",
+        "property_identifier",
+        "shorthand_property_identifier",
+        "statement_identifier",
+        "type_identifier"
+      ],
+      tsx: [
+        "identifier",
+        "nested_identifier",
+        "nested_type_identifier",
+        "private_property_identifier",
+        "property_identifier",
+        "shorthand_property_identifier",
+        "statement_identifier",
+        "type_identifier"
+      ],
+      python: ["identifier"],
+      go: ["blank_identifier", "field_identifier", "identifier", "package_identifier", "type_identifier"],
+      rust: ["field_identifier", "identifier", "scoped_identifier", "scoped_type_identifier", "shorthand_field_identifier", "type_identifier"]
+    };
   }
 });
 

@@ -68,12 +68,18 @@ interface AutomaticPointOptions {
     shadowFallback?: boolean;
     timeoutMs?: number;
 }
+interface WorkPointOptions extends AutomaticPointOptions {
+    /** Untracked files larger than this many bytes stay out of the point, and their paths are returned. */
+    readonly maxFileBytes?: number;
+}
 /**
  * Record the work tree before a program runs, unless one of the newer work points already holds the same tree. Sessions in several
  * worktrees share the refs, so the newest point is often another worktree's. A point that is old, or in the older half of those kept,
  * is not reused: pruning could remove it soon after the program destroyed the work.
+ * Returns the untracked files over `maxFileBytes` that the point leaves out. The point is reused only when a recent one holds the same tree
+ * and names the same left-out files; otherwise a new point is written, so the list of a point is always the current one.
  */
-export declare function recordWorkPoint(cwd: string, label: string, options?: AutomaticPointOptions): void;
+export declare function recordWorkPoint(cwd: string, label: string, options?: WorkPointOptions): string[];
 /** Remove the work points beyond the newest 200 or older than OMC_AUTO_CHECKPOINT_DAYS. Returns the count. */
 export declare function pruneWorkPoints(cwd: string, options?: {
     shadowFallback?: boolean;
@@ -115,7 +121,10 @@ export declare function isWorktreeDirty(cwd: string, options?: {
  */
 export declare function snapshotFilters(cwd: string, options?: AutomaticPointOptions): string[];
 export interface CheckpointChange {
-    /** git status letter: A (added in the worktree), M (modified), D (deleted). */
+    /**
+     * git status letter: A (added in the worktree), M (modified), D (deleted), O (in the worktree, not in the checkpoint because the work point
+     * left it out for its size).
+     */
     readonly status: string;
     readonly path: string;
 }
@@ -136,11 +145,16 @@ export interface RollbackOptions {
  *
  * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
  * A full rollback removes the files the pre-rollback point holds and the checkpoint lacks, and nothing else (ignored files, nested repositories and untracked secrets stay)
- * and refuses when the worktree is dirty unless force is set. A full rollback also refuses, before anything is written, when a
+ * and refuses when the worktree is dirty unless force is set. An untracked file the checkpoint leaves out for its size is never removed
+ * and is returned in `kept`. A full rollback also refuses, before anything is written, when a
  * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
- * only the listed paths.
+ * only the listed paths; it refuses a listed path the checkpoint leaves out.
  */
-export declare function rollbackToCheckpoint(cwd: string, checkpointId: string, force?: boolean, options?: RollbackOptions): void;
+export declare function rollbackToCheckpoint(cwd: string, checkpointId: string, force?: boolean, options?: RollbackOptions): RollbackResult;
+/** What a rollback did: `kept` names the untracked files it left in place because the checkpoint leaves them out. */
+export interface RollbackResult {
+    readonly kept: readonly string[];
+}
 export interface PruneOptions {
     /** Only checkpoints whose label starts with this prefix are pruned, e.g. "auto ". */
     readonly prefix: string;

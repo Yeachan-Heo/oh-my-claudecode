@@ -271,3 +271,13 @@ export async function askCommand(args) {
         process.exitCode = status;
     }
 }
+// CLI entry: a refused or failed ask prints its one-line message instead of a stack trace.
+export async function runAskCommand(args) {
+    try {
+        await askCommand(args);
+    }
+    catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+    }
+}

@@ -113,9 +113,42 @@ function getAgentCounts(directory, sessionId) {
     return { spawned: 0, completed: 0 };
 }
 /**
- * Detect which modes were used during the session
+ * The state of the given modes that the session owns, read from state/sessions/<session>/ (readModeStateWithMeta applies
+ * the owner check). An invalid session id has no session state.
  */
-function getModesUsed(directory) {
+function readSessionOwnedModeStates(directory, sessionId, modes) {
+    const owned = [];
+    for (const mode of modes) {
+        let state;
+        try {
+            state = readModeStateWithMeta(mode, directory, sessionId);
+        }
+        catch {
+            return [];
+        }
+        if (state && typeof state === 'object')
+            owned.push({ mode, state: state });
+    }
+    return owned;
+}
+// Modes whose session-owned state can hold the session's start time. SESSION_END_MODE_STATE_FILES omits ultrawork and
+// ultragoal because they are not session-end cleanup files, but keyword-detector writes them under
+// state/sessions/<session>/ as well.
+const SESSION_START_MODE_NAMES = [
+    ...SESSION_END_MODE_STATE_FILES.map(({ mode }) => mode),
+    'ultrawork',
+    'ultragoal',
+];
+/**
+ * Detect which modes were used during the session. The session's own state decides when it has any; otherwise the legacy
+ * state files count, except those that name another session.
+ */
+function getModesUsed(directory, sessionId) {
+    if (sessionId) {
+        const sessionModes = readSessionOwnedModeStates(directory, sessionId, SESSION_METRICS_MODE_FILES.map(({ mode }) => mode));
+        if (sessionModes.length > 0)
+            return sessionModes.map(({ mode }) => mode);
+    }
     const stateDir = path.join(getOmcRoot(directory), 'state');
     const modes = [];
     if (!fs.existsSync(stateDir)) {
@@ -123,11 +156,37 @@ function getModesUsed(directory) {
     }
     for (const { file, mode } of SESSION_METRICS_MODE_FILES) {
         const statePath = path.join(stateDir, file);
-        if (fs.existsSync(statePath)) {
-            modes.push(mode);
+        if (!fs.existsSync(statePath))
+            continue;
+        if (sessionId) {
+            let legacy = null;
+            try {
+                legacy = readModeStateWithMeta(mode, directory);
+            }
+            catch {
+                // An unreadable state root cannot name another session: the file counts as before.
+            }
+            if (legacy && typeof legacy === 'object' && !canClearStateForSession(legacy, sessionId))
+                continue;
         }
+        modes.push(mode);
     }
     return modes;
+}
+/** The earliest started_at among the values that parse as a date; undefined when none does. */
+function earliestStartedAt(values) {
+    let earliest;
+    let earliestEpoch = Infinity;
+    for (const value of values) {
+        if (typeof value !== 'string' || !value)
+            continue;
+        const ts = Date.parse(value);
+        if (Number.isFinite(ts) && ts < earliestEpoch) {
+            earliestEpoch = ts;
+            earliest = value;
+        }
+    }
+    return earliest;
 }
 /**
  * Get session start time from state files.
@@ -143,8 +202,17 @@ function getModesUsed(directory) {
  * When multiple files match, the earliest started_at is returned so that
  * duration reflects the full session span (e.g. autopilot started before
  * ultrawork).
+ *
+ * The session's own mode state in state/sessions/<session>/ is read first; the flat state files above are read only when
+ * that gives no start time.
  */
 export function getSessionStartTime(directory, sessionId) {
+    if (sessionId) {
+        const sessionStart = earliestStartedAt(readSessionOwnedModeStates(directory, sessionId, SESSION_START_MODE_NAMES)
+            .map(({ state }) => state.started_at));
+        if (sessionStart)
+            return sessionStart;
+    }
     const stateDir = path.join(getOmcRoot(directory), 'state');
     if (!fs.existsSync(stateDir)) {
         return undefined;
@@ -195,7 +263,7 @@ export function recordSessionMetrics(directory, input) {
     const endedAt = new Date().toISOString();
     const startedAt = getSessionStartTime(directory, input.session_id);
     const { spawned, completed } = getAgentCounts(directory, input.session_id);
-    const modesUsed = getModesUsed(directory);
+    const modesUsed = getModesUsed(directory, input.session_id);
     const metrics = {
         session_id: input.session_id,
         started_at: startedAt,

@@ -26,20 +26,20 @@ import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../../notifications/secrets-helper.js';
 function renderChainStatus(status) {
     const lines = [];
-    lines.push(`链状态 ${status.directory}`);
-    lines.push(`路由表（.omc/factory-routes.json，单一权威）: ${status.routeKeys.length} 键${status.routeKeys.length > 0 ? ` — ${status.routeKeys.join(', ')}` : ''}`);
-    lines.push(`活跃 ledger: ${status.activeLedgers}`);
-    lines.push(`意图（${status.intents.length}）:`);
+    lines.push(`Chain status ${status.directory}`);
+    lines.push(`Route table (.omc/factory-routes.json, single source of truth): ${status.routeKeys.length} ${status.routeKeys.length === 1 ? 'key' : 'keys'}${status.routeKeys.length > 0 ? ` — ${status.routeKeys.join(', ')}` : ''}`);
+    lines.push(`Active ledgers: ${status.activeLedgers}`);
+    lines.push(`Intents (${status.intents.length}):`);
     if (status.intents.length === 0)
-        lines.push('  （无决策记录）');
+        lines.push('  (no decisions recorded)');
     for (const intent of status.intents) {
-        const last = intent.lastDecision ? `${intent.lastDecision} @ ${intent.lastDecisionAt ?? '?'}` : '无';
-        const stopped = intent.stopped ? `  停链[${intent.stopped.reason}]` : '';
-        lines.push(`  ${intent.intentId}  决策 ${intent.decisionCount}  末次 ${last}${stopped}`);
+        const last = intent.lastDecision ? `${intent.lastDecision} @ ${intent.lastDecisionAt ?? '?'}` : 'none';
+        const stopped = intent.stopped ? `  stopped[${intent.stopped.reason}]` : '';
+        lines.push(`  ${intent.intentId}  decisions ${intent.decisionCount}  last ${last}${stopped}`);
     }
-    lines.push(`停滞环（阈值 30min 未推进）: ${status.stalled.length}`);
+    lines.push(`Stalled links (no progress for 30 min): ${status.stalled.length}`);
     for (const stall of status.stalled) {
-        lines.push(`  ${stall.intentId} stage=${stall.stage} 停滞 ${Math.round(stall.stalledForMs / 60_000)}min session=${stall.session}`);
+        lines.push(`  ${stall.intentId} stage=${stall.stage} stalled ${Math.round(stall.stalledForMs / 60_000)}min session=${stall.session}`);
     }
     return lines.join('\n');
 }
@@ -56,7 +56,7 @@ export function factoryCommand() {
         .action((options) => {
         // The listener is long-lived: the helper gets its configured timeout, not the 1 s hook budget. The first call decides.
         const secret = secretsEnvironment(NO_HOOK_BUDGET_MS).OMC_FACTORY_HMAC_SECRET;
-        if (!secret) {
+        if (!secret?.trim()) {
             console.error(chalk.red('refused: no HMAC secret. Set OMC_FACTORY_HMAC_SECRET.'));
             process.exitCode = 1;
             return;
@@ -80,6 +80,9 @@ export function factoryCommand() {
             };
             process.on('SIGINT', stop);
             process.on('SIGTERM', stop);
+        }, (error) => {
+            console.error(chalk.red(error.code === 'EADDRINUSE' ? `refused: port ${options.port} on ${options.host} is already in use.` : `refused: cannot listen on ${options.host}:${options.port}: ${error.message}`));
+            process.exitCode = 1;
         });
     });
     cmd

@@ -25,6 +25,14 @@ function turnOf(label) {
     const match = /^auto t(\d+) /.exec(label);
     return match ? `t${match[1]}` : '-';
 }
+/** Names the untracked files a rollback left in place: the checkpoint leaves them out, so the rollback never removes them. */
+function printKept(kept) {
+    if (kept.length === 0)
+        return;
+    console.log('Left in place (the checkpoint leaves them out for their size, so the rollback does not remove them). In a git repository, one that was staged or committed is no longer in the index; run git add to track it again:');
+    for (const path of kept)
+        console.log(`  ${path}`);
+}
 function collectPath(value, previous) {
     return [...previous, value];
 }
@@ -119,15 +127,17 @@ export function checkpointCommand() {
             if (target === undefined)
                 throw new CheckpointError('give a checkpoint <id> or --turn <n>');
             if (options.path.length > 0) {
-                rollbackToCheckpoint(cwd, target, options.force, { paths: options.path, shadowFallback: shadow });
+                const result = rollbackToCheckpoint(cwd, target, options.force, { paths: options.path, shadowFallback: shadow });
                 console.log(`Restored ${options.path.length} path(s) from ${chalk.bold(target)}.`);
+                printKept(result.kept);
                 return;
             }
             const dirty = isWorktreeDirty(cwd, { shadowFallback: shadow });
-            rollbackToCheckpoint(cwd, target, options.force, { shadowFallback: shadow });
+            const result = rollbackToCheckpoint(cwd, target, options.force, { shadowFallback: shadow });
             console.log(dirty
                 ? `Rolled back to ${chalk.bold(target)} (uncommitted changes were discarded).`
                 : `Rolled back to ${chalk.bold(target)}.`);
+            printKept(result.kept);
         }
         catch (error) {
             fail(errorMessage(error), error instanceof CheckpointError ? error.exitCode : 1);

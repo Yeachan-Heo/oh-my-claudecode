@@ -48,7 +48,7 @@ function getVerificationAgentStep(mode) {
    \`\`\`
    ${formatOmcCliInvocation('ask codex --agent-prompt critic "<verification prompt covering the task, completion claim, and acceptance criteria>"')}
    \`\`\`
-   Use the Codex output as the reviewer verdict before deciding pass/fix.`;
+   Use the Codex output as the reviewer verdict before deciding pass/fix. A Codex run started in the background sends its own completion notice; while one is still running, wait for that notice and do not start a second run.`;
         default:
             return `1. **Spawn Architect Agent** for verification:
    \`\`\`
@@ -168,9 +168,10 @@ export function startVerification(directory, completionClaim, originalTask, crit
     return state;
 }
 /**
- * Record architect feedback
+ * Record architect feedback. `rejectionKey` names the reviewer run that gave it: a rejection already counted for this request
+ * is not counted again.
  */
-export function recordArchitectFeedback(directory, approved, feedback, sessionId) {
+export function recordArchitectFeedback(directory, approved, feedback, sessionId, rejectionKey) {
     const state = readVerificationState(directory, sessionId);
     if (!state) {
         return null;
@@ -178,6 +179,7 @@ export function recordArchitectFeedback(directory, approved, feedback, sessionId
     state.verification_attempts += 1;
     state.architect_approved = approved;
     state.architect_feedback = feedback;
+    state.counted_rejections = [...(state.counted_rejections ?? []), rejectionKey];
     if (approved) {
         // Clear state on approval
         clearVerificationState(directory, sessionId);

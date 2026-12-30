@@ -9,13 +9,24 @@ import { mkdirSync, realpathSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import { getOmcRoot } from '../worktree-paths.js';
+/**
+ * Bump when the schema or what the parser stores changes: an index of another version is emptied and built again.
+ */
+const INDEX_VERSION = 1;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS files (
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  sha256 TEXT NOT NULL,
+  mtime_ms REAL NOT NULL,
+  size INTEGER NOT NULL
+);
+-- A file whose parse child died. It has no rows but this one until its content changes.
+CREATE TABLE IF NOT EXISTS skipped_files (
   path TEXT PRIMARY KEY,
   sha256 TEXT NOT NULL,
   mtime_ms REAL NOT NULL,
-  size INTEGER NOT NULL,
-  lang TEXT
+  size INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY,
@@ -39,12 +50,12 @@ CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
 END;
 CREATE TABLE IF NOT EXISTS refs (
   id INTEGER PRIMARY KEY,
-  path TEXT NOT NULL,
+  file_id INTEGER NOT NULL,
   line INTEGER NOT NULL,
   name TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS refs_by_name ON refs(name);
-CREATE INDEX IF NOT EXISTS refs_by_path ON refs(path);
+CREATE INDEX IF NOT EXISTS refs_by_file ON refs(file_id);
 CREATE TABLE IF NOT EXISTS doc_refs (
   id INTEGER PRIMARY KEY,
   path TEXT NOT NULL,
@@ -89,26 +100,55 @@ export function openCodeIndex(root) {
     const db = new DatabaseConstructor(dbPath);
     db.pragma('journal_mode = WAL');
     db.pragma('busy_timeout = 5000');
-    db.exec(SCHEMA);
+    const version = () => db.pragma('user_version', { simple: true });
+    if (version() !== INDEX_VERSION) {
+        const reset = db.transaction(() => {
+            if (version() === INDEX_VERSION)
+                return false;
+            db.exec('DROP TABLE IF EXISTS chunks_fts; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS refs; DROP TABLE IF EXISTS doc_refs; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS skipped_files;');
+            db.exec(SCHEMA);
+            db.exec(`PRAGMA user_version = ${INDEX_VERSION}`);
+            return true;
+        });
+        if (reset.immediate()) {
+            try {
+                db.exec('VACUUM');
+            }
+            catch {
+                // The free pages are reused.
+            }
+        }
+    }
     return db;
 }
 export function fileStates(db) {
-    const rows = db.prepare('SELECT path, sha256, mtime_ms AS mtimeMs, size FROM files').all();
+    return statesOf(db, 'files');
+}
+/** The files whose parse child died, with the state they had when they were skipped. */
+export function skippedFileStates(db) {
+    return statesOf(db, 'skipped_files');
+}
+function statesOf(db, table) {
+    const rows = db.prepare(`SELECT path, sha256, mtime_ms AS mtimeMs, size FROM ${table}`).all();
     return new Map(rows.map((row) => [row.path, { mtimeMs: row.mtimeMs, size: row.size, sha256: row.sha256 }]));
 }
 const DELETE_CHUNKS = 'DELETE FROM chunks WHERE path = ?';
-const DELETE_REFS = 'DELETE FROM refs WHERE path = ?';
+const DELETE_REFS = 'DELETE FROM refs WHERE file_id = (SELECT id FROM files WHERE path = ?)';
 const DELETE_DOC_REFS = 'DELETE FROM doc_refs WHERE path = ?';
+const DELETE_FILE = 'DELETE FROM files WHERE path = ?';
+const DELETE_SKIPPED = 'DELETE FROM skipped_files WHERE path = ?';
 /**
  * Stores parsed files. A file whose sha256 did not change only gets its stat; a changed file replaces its rows.
  * Each batch is one transaction, so a failed batch leaves the previous rows in place.
  */
 export function applyParsed(db, files) {
     const states = fileStates(db);
-    const upsertFile = db.prepare('INSERT INTO files (path, sha256, mtime_ms, size, lang) VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, mtime_ms = excluded.mtime_ms, size = excluded.size, lang = excluded.lang');
+    const upsertFile = db.prepare('INSERT INTO files (path, sha256, mtime_ms, size) VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, mtime_ms = excluded.mtime_ms, size = excluded.size');
+    const deleteSkipped = db.prepare(DELETE_SKIPPED);
     const touchFile = db.prepare('UPDATE files SET mtime_ms = ?, size = ? WHERE path = ?');
     const insertChunk = db.prepare('INSERT INTO chunks (path, kind, start_line, end_line, name, signature, parent, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-    const insertRef = db.prepare('INSERT INTO refs (path, line, name) VALUES (?, ?, ?)');
+    const fileId = db.prepare('SELECT id FROM files WHERE path = ?');
+    const insertRef = db.prepare('INSERT INTO refs (file_id, line, name) VALUES (?, ?, ?)');
     const insertDocRef = db.prepare('INSERT INTO doc_refs (path, line, name) VALUES (?, ?, ?)');
     const deleteChunks = db.prepare(DELETE_CHUNKS);
     const deleteRefs = db.prepare(DELETE_REFS);
@@ -123,7 +163,9 @@ export function applyParsed(db, files) {
             deleteChunks.run(file.path);
             deleteRefs.run(file.path);
             deleteDocRefs.run(file.path);
-            upsertFile.run(file.path, file.sha256, file.mtimeMs, file.size, file.lang);
+            deleteSkipped.run(file.path);
+            upsertFile.run(file.path, file.sha256, file.mtimeMs, file.size);
+            const { id } = fileId.get(file.path);
             for (const def of file.defs) {
                 insertChunk.run(file.path, 'def', def.line, def.endLine, def.name, def.signature, def.parent, `${nameWords(def.name)} ${def.name} ${def.signature}`);
             }
@@ -131,24 +173,51 @@ export function applyParsed(db, files) {
                 insertChunk.run(file.path, 'text', window.startLine, window.endLine, null, null, null, window.text);
             }
             for (const ref of file.refs)
-                insertRef.run(file.path, ref.line, ref.name);
+                insertRef.run(id, ref.line, ref.name);
             for (const ref of file.docRefs)
                 insertDocRef.run(file.path, ref.line, ref.name);
         }
     });
     apply(files);
 }
-/** Drops the rows of files that are gone from the repository or from the index scope. */
+/** Drops the rows of files that are gone from the repository or from the index scope, skipped ones included. */
 export function removeFiles(db, paths) {
     const remove = db.transaction((batch) => {
         for (const path of batch) {
-            db.prepare(DELETE_CHUNKS).run(path);
-            db.prepare(DELETE_REFS).run(path);
-            db.prepare(DELETE_DOC_REFS).run(path);
-            db.prepare('DELETE FROM files WHERE path = ?').run(path);
+            dropRows(db, path);
+            db.prepare(DELETE_SKIPPED).run(path);
         }
     });
     remove(paths);
+}
+/**
+ * Records files whose parse child died. Their rows are dropped, so a changed file does not keep answering with its old
+ * definitions, and each is stored as skipped with the content it had.
+ */
+export function markSkipped(db, files) {
+    const upsertSkipped = db.prepare('INSERT INTO skipped_files (path, sha256, mtime_ms, size) VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, mtime_ms = excluded.mtime_ms, size = excluded.size');
+    const mark = db.transaction((batch) => {
+        for (const file of batch) {
+            dropRows(db, file.path);
+            upsertSkipped.run(file.path, file.sha256, file.mtimeMs, file.size);
+        }
+    });
+    mark(files);
+}
+/** Stores the stat of skipped files whose content did not change, so they are not stat-ed as changed again. */
+export function touchSkipped(db, files) {
+    const touch = db.prepare('UPDATE skipped_files SET mtime_ms = ?, size = ? WHERE path = ?');
+    const apply = db.transaction((batch) => {
+        for (const file of batch)
+            touch.run(file.mtimeMs, file.size, file.path);
+    });
+    apply(files);
+}
+function dropRows(db, path) {
+    db.prepare(DELETE_CHUNKS).run(path);
+    db.prepare(DELETE_REFS).run(path);
+    db.prepare(DELETE_DOC_REFS).run(path);
+    db.prepare(DELETE_FILE).run(path);
 }
 const CHUNK_COLUMNS = 'id, path, kind, start_line AS startLine, end_line AS endLine, name, signature, parent, body';
 /** FTS5 match over the bodies of the chunks, best matches first. `match` is an FTS5 expression. */
@@ -183,11 +252,13 @@ export function windowAt(db, path, line) {
     return row ?? null;
 }
 export function refsNamed(db, name) {
-    return db.prepare('SELECT path, line, name FROM refs WHERE name = ? ORDER BY path, line').all(name);
+    return db
+        .prepare('SELECT f.path AS path, r.line AS line, r.name AS name FROM refs r JOIN files f ON f.id = r.file_id WHERE r.name = ? ORDER BY f.path, r.line')
+        .all(name);
 }
 export function refsInRange(db, path, fromLine, toLine) {
     return db
-        .prepare('SELECT path, line, name FROM refs WHERE path = ? AND line >= ? AND line <= ? ORDER BY line')
+        .prepare('SELECT f.path AS path, r.line AS line, r.name AS name FROM files f JOIN refs r ON r.file_id = f.id WHERE f.path = ? AND r.line >= ? AND r.line <= ? ORDER BY r.line, r.id')
         .all(path, fromLine, toLine);
 }
 export function docRefsNamed(db, name) {

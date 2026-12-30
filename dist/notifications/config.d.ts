@@ -7,6 +7,11 @@
 import type { NotificationConfig, NotificationEvent, NotificationPlatform, VerbosityLevel } from "./types.js";
 import { type FollowThroughPolicy } from "../features/commitments/store.js";
 /**
+ * Whether the notifications file passes JSON.parse, the way the sender reads it: a file that does not is read as if it had no sections.
+ * A missing file passes. A file that cannot be read passes too, since it has no text to fail; its read problem is reported elsewhere.
+ */
+export declare function notificationsFileIsJson(): boolean;
+/**
  * Validate Discord mention format: <@USER_ID> or <@&ROLE_ID>.
  * Returns the mention string if valid, undefined otherwise.
  */

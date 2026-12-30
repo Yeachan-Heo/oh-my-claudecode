@@ -137,7 +137,7 @@ import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
-import { askCommand, ASK_USAGE } from './ask.js';
+import { runAskCommand, ASK_USAGE } from './ask.js';
 import { codexDiscoveryWarnings, MODELS_USAGE, modelsCommand } from './commands/models.js';
 import { asideCommand } from './aside.js';
 import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
@@ -261,7 +261,7 @@ async function defaultAction() {
     // Defensive fallback: wrapper/bridge invocations must preserve explicit ask routing
     // so nested Claude launch checks only apply to actual Claude launches.
     if (args[0] === 'ask') {
-        await askCommand(args.slice(1));
+        await runAskCommand(args.slice(1));
         return;
     }
     // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
@@ -340,7 +340,7 @@ program
     .allowUnknownOption()
     .addHelpText('after', `\n${ASK_USAGE}`)
     .action(async (args) => {
-    await askCommand(args || []);
+    await runAskCommand(args || []);
 });
 /**
  * Jq command - jq with the program built in, for pipelines in Bash (the same run as the jq_query tool)
@@ -2657,7 +2657,7 @@ ciEvidenceCmd
  */
 const ledgerCmd = program
     .command('ledger')
-    .description('Notification event ledger: status, query, verify');
+    .description('Log of sent notifications: status, query, verify');
 ledgerCmd
     .command('status')
     .description('Show ledger segment and record counts')
@@ -3790,7 +3790,7 @@ operateCmd
  */
 const crashCmd = program
     .command('crash')
-    .description('Crash journal of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
+    .description('Log of OMC failures of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
 crashCmd
     .command('list')
     .description('Group recorded crashes by signature')

@@ -14,7 +14,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { ADAPTERS } from './adapters/index.js';
 import { configFileExists, readConfigKey, removeConfigKey, setConfigKey, } from './config-store.js';
 import { GROUPS } from './groups.js';
-import { featureChoices, missingNeeds } from './needs.js';
+import { featureChoices, missingGaps, missingNeeds, requiredChoices } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS } from './readers.js';
 import { readUserSettingsEnv, revisionOf, TOOL_GROUP_VARIABLES, writeUserSettingsChanges, } from '../whats-new/index.js';
@@ -98,9 +98,9 @@ function layersOf(deps) {
         if (Object.hasOwn(deps.env, name))
             found.push({ value: deps.env[name], source: 'shell' });
         if (withProject && Object.hasOwn(local.env, name))
-            found.push({ value: local.env[name], source: 'project' });
+            found.push({ value: local.env[name], source: 'project', file: '.claude/settings.local.json' });
         if (withProject && Object.hasOwn(project.env, name))
-            found.push({ value: project.env[name], source: 'project' });
+            found.push({ value: project.env[name], source: 'project', file: '.claude/settings.json' });
         const value = user(name);
         if (value !== undefined)
             found.push({ value, source: 'settings' });
@@ -289,8 +289,8 @@ const ALSO_ON_START = 'Also on through another variable';
  * when its own switch is 0 or the variable is not set. Each note names the variables to turn off.
  */
 const ALSO_ON = {
-    HOMEASSISTANT: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1, or homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Turn those off too.`,
-    HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Turn it off too.`,
+    HOMEASSISTANT: `${ALSO_ON_START}: the homeassistant item of OMC_ENABLE_TOOLS (the switch "Home Assistant in the tool list") or of OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this off again; turning it off also sets OMC_HOMEASSISTANT to 0.`,
+    HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Set OMC_HOMEASSISTANT to 0 or remove it, then turn this off again. This feature's own switch is the homeassistant item in OMC_ENABLE_TOOLS.`,
 };
 function isAlsoOnReader(reader) {
     return reader !== undefined && Object.hasOwn(ALSO_ON, reader);
@@ -330,16 +330,47 @@ function unsetState(name, whenUnset, reader, ctx) {
     const note = answer.on && isAlsoOnReader(reader) ? ALSO_ON[reader] : undefined;
     return { state: answer.on ? 'on' : 'off', source: answer.source, note };
 }
+/**
+ * The layers as they are when `item` of the variable `name` is left out: the variable itself is gone, or, for a list, only that item.
+ * The reader of a switch reads the rest through this, so its answer is the one it gives once the switch is reset.
+ */
+function withoutItem(name, item, ctx) {
+    const lookup = (variable) => {
+        if (variable !== name)
+            return ctx.layers.lookup(variable);
+        const found = ctx.layers.lookup(name);
+        if (item === undefined || found === undefined || typeof found.value !== 'string')
+            return undefined;
+        return { ...found, value: listItemsOf(name, found.value).filter((listed) => listed !== item).join(',') };
+    };
+    return { ...ctx, layers: { ...ctx.layers, lookup } };
+}
+/**
+ * The second source of a switch: its reader says on once the own variable (or the list item) is left out. Undefined when there is none.
+ * The value `off` turns the feature off too, unless the reader is one of ALSO_ON: those say on whatever the own value is.
+ */
+function secondSourceOf(name, item, reader, ctx) {
+    const answer = readerAnswer(reader, name, withoutItem(name, item, ctx));
+    if (answer === undefined || answer === null || !answer.on)
+        return undefined;
+    return isAlsoOnReader(reader) ? { offWorks: false, note: ALSO_ON[reader] } : { offWorks: true };
+}
+function withSecondSourceOf(resolved, name, item, reader, ctx) {
+    const second = secondSourceOf(name, item, reader, ctx);
+    return second === undefined ? resolved : { ...resolved, secondSource: second };
+}
+/** The state of an env switch: its variable's value, with the second source of its reader. */
 function resolveEnv(name, sw, whenUnset, reader, ctx) {
     const revision = revisionOf(ctx.layers.user(name));
     const found = ctx.layers.lookup(name);
-    if (found === undefined)
-        return { ...unsetState(name, whenUnset, reader, ctx), canToggle: true, revision };
+    if (found === undefined) {
+        return withSecondSourceOf({ ...unsetState(name, whenUnset, reader, ctx), canToggle: true, revision }, name, undefined, reader, ctx);
+    }
     const classified = classify(found.value, sw);
     const userValue = ctx.layers.user(name);
     const note = found.source === 'shell' && userValue !== undefined && userValue !== found.value ? SHELL_NOTE : undefined;
     const own = { state: classified.state, mode: classified.mode, source: found.source, note, canToggle: true, revision };
-    return withSecondSource(own, reader, name, ctx);
+    return withSecondSourceOf(withSecondSource(own, reader, name, ctx), name, undefined, reader, ctx);
 }
 function resolveList(sw, whenUnset, reader, ctx) {
     const revision = revisionOf(ctx.layers.user(sw.env));
@@ -352,8 +383,9 @@ function resolveList(sw, whenUnset, reader, ctx) {
     }
     const found = ctx.layers.lookup(sw.env);
     if (found === undefined) {
-        if (reader !== undefined)
-            return { ...unsetState(sw.env, whenUnset, reader, ctx), canToggle: true, revision };
+        if (reader !== undefined) {
+            return withSecondSourceOf({ ...unsetState(sw.env, whenUnset, reader, ctx), canToggle: true, revision }, sw.env, sw.item, reader, ctx);
+        }
         return { state: (sw.unsetItems ?? []).includes(sw.item) ? 'on' : 'off', source: 'default', canToggle: true, revision };
     }
     if (typeof found.value !== 'string') {
@@ -364,7 +396,7 @@ function resolveList(sw, whenUnset, reader, ctx) {
         return { state: 'custom', source: found.source, note, canToggle: false, howTo, revision };
     }
     const own = { state: listedIn(sw.env, sw.item, found.value) ? 'on' : 'off', source: found.source, canToggle: true, revision };
-    return withSecondSource(own, reader, sw.env, ctx);
+    return withSecondSourceOf(withSecondSource(own, reader, sw.env, ctx), sw.env, sw.item, reader, ctx);
 }
 /** The note of a security switch that OMC_SECURITY=strict forces on. */
 const STRICT_NOTE = 'OMC_SECURITY=strict forces it on; a config file cannot turn it off.';
@@ -582,10 +614,71 @@ function isSetOf(sw, ctx) {
             return sw.env !== undefined && ctx.layers.lookup(sw.env) !== undefined;
     }
 }
-/** The view of a switch. `layers` are the session layers `applyWith` reads, so the view shows what a change would refuse. */
-function switchViewOf(resolved, sw, whenUnset, effects, layers) {
-    const view = { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
-    if (resolved.state === 'custom' || !storedCustom(sw, view, layers))
+/** The variable a switch of kind `env`, `list` or `command` writes. Config and manual switches are not session variables. */
+function sessionVariableOf(sw) {
+    if (sw.kind === 'env' || sw.kind === 'list')
+        return sw.env;
+    if (sw.kind === 'command')
+        return sw.env?.env;
+    return undefined;
+}
+/** The place a layer names in a ready sentence: the shell, the project file, or settings.json. */
+function placeOf(found) {
+    if (found.source === 'shell')
+        return 'the shell';
+    if (found.source === 'project')
+        return found.file ?? '.claude/settings.json';
+    return 'settings.json';
+}
+/** Whether the user's settings.json switches the switch off: its `off` or `offAlso` value (env), or its file value (config). */
+function offByUserOf(sw, ctx) {
+    if (sw.kind === 'env') {
+        const stored = ctx.layers.user(sw.env);
+        return stored !== undefined && classify(stored, sw).state === 'off';
+    }
+    if (sw.kind === 'config') {
+        const read = ctx.config(sw.file, sw.path);
+        return read.ok && read.present && read.value === sw.off;
+    }
+    return false;
+}
+/** The ready sentence that another place decides the state of the switch, or undefined when none does. Read in the order of FeatureView.held. */
+function heldOf(sw, ctx) {
+    if (sw.kind === 'config') {
+        const forced = strictForcing(sw, ctx);
+        if (forced !== undefined)
+            return `OMC_SECURITY=strict in ${placeOf(forced)} forces this on; change OMC_SECURITY there.`;
+    }
+    if (sw.kind === 'list') {
+        const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
+        if (disabled !== undefined && listedIn('OMC_DISABLE_TOOLS', sw.item, disabled.value)) {
+            return `Remove ${sw.item} from OMC_DISABLE_TOOLS in ${placeOf(disabled)}.`;
+        }
+    }
+    const name = variableOf(sw);
+    const found = name === undefined ? undefined : ctx.layers.lookup(name);
+    if (name === undefined || found === undefined)
+        return undefined;
+    if (found.source === 'project')
+        return `${placeOf(found)} sets it; change it there.`;
+    if (found.source === 'shell' && ctx.layers.user(name) !== found.value)
+        return 'The shell sets it; change it there.';
+    return undefined;
+}
+/** The view of a switch. `ctx` is the context of its feature: a project file that the omc commands do not read does not hold a `cli` switch. */
+function switchViewOf(resolved, sw, whenUnset, effects, ctx) {
+    const held = heldOf(sw, ctx);
+    const view = {
+        ...resolved,
+        modes: modesOf(sw),
+        whenUnset,
+        effects,
+        canReset: sw.kind !== 'command',
+        offByUser: offByUserOf(sw, ctx),
+        ...(held === undefined ? {} : { held }),
+        ...(sw.kind === 'config' && strictForcing(sw, ctx) !== undefined ? { forcedByStrict: true } : {}),
+    };
+    if (resolved.state === 'custom' || !storedCustom(sw, view, ctx.layers))
         return view;
     // A list in settings.json that is not text is never replaced from here: howTo says so, and the screen names it instead of asking.
     if (sw.kind === 'list')
@@ -600,7 +693,7 @@ function settingViewOf(setting, feature, ctx) {
         const valueCtx = readsSessionLayers(feature, setting.name) ? ctx : featureCtx;
         return { name: setting.name, kind: 'value', isSet: valueCtx.layers.lookup(setting.name) !== undefined };
     }
-    const control = switchViewOf(withProjectNote(feature.surface, withProjectProblemNote(featureCtx.layers, resolveSwitch(setting.switch, setting.whenUnset, undefined, featureCtx))), setting.switch, setting.whenUnset, setting.effects, ctx.layers);
+    const control = switchViewOf(withProjectNote(feature.surface, withProjectProblemNote(featureCtx.layers, resolveSwitch(setting.switch, setting.whenUnset, undefined, featureCtx))), setting.switch, setting.whenUnset, setting.effects, featureCtx);
     return {
         name: setting.name,
         kind: 'option',
@@ -614,6 +707,43 @@ function appliesAfterOf(feature) {
     if (feature.appliesNow === true)
         return 'now';
     return feature.surface === 'cli' ? 'next-command' : 'restart';
+}
+/** The switch of a planned change: a feature's, or a setting's (`option:<name>`). */
+function switchOfPlanned(id, registry) {
+    if (id.startsWith('option:')) {
+        const name = id.slice('option:'.length);
+        const setting = registry.settings.find((candidate) => candidate.kind === 'option' && candidate.name === name);
+        return setting?.kind === 'option' ? setting.switch : undefined;
+    }
+    return registry.features.find((feature) => feature.id === id)?.switch;
+}
+/**
+ * The values that planned changes give the variables and the features, so the needs that read them see the saved state. An env switch
+ * takes its on value (its mode when the change names one), its off value, or no value after a reset; a list takes the item in or out.
+ * A config or manual switch gives no value here, so the needs that read it keep what they read now.
+ */
+function plannedOverlay(changes, registry, base) {
+    const env = new Map();
+    const features = new Map();
+    for (const change of changes) {
+        const sw = switchOfPlanned(change.id, registry);
+        if (sw === undefined)
+            continue;
+        if (!change.id.startsWith('option:') && change.to !== 'reset')
+            features.set(change.id, change.to === 'on');
+        const written = sw.kind === 'env' ? { name: sw.env, on: sw } : sw.kind === 'command' && sw.env !== undefined ? { name: sw.env.env, on: sw.env } : undefined;
+        if (written !== undefined) {
+            const value = change.to === 'on' ? (change.mode ?? written.on.on) : change.to === 'off' ? written.on.off : undefined;
+            env.set(written.name, value);
+        }
+        else if (sw.kind === 'list') {
+            const current = env.has(sw.env) ? (env.get(sw.env) ?? '') : (base.envValue(sw.env) ?? '');
+            const kept = listItemsOf(sw.env, current).filter((item) => item !== sw.item);
+            const on = change.to === 'on' || (change.to === 'reset' && (sw.unsetItems ?? []).includes(sw.item));
+            env.set(sw.env, (on ? [...kept, sw.item] : kept).join(','));
+        }
+    }
+    return { env, features };
 }
 /** Reads every switch of the registry. It starts no program: a program is only looked for on PATH. */
 function buildPanel(deps) {
@@ -645,14 +775,17 @@ function buildPanel(deps) {
     const features = pairs.map(({ feature, ctx: featureCtx, resolved }) => {
         const settings = deps.registry.settings.filter((setting) => setting.feature === feature.id);
         const variable = variableOf(feature.switch);
+        const gaps = missingGaps(feature.needs, needsOf(feature, featureCtx), deps.registry);
         return {
-            ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, ctx.layers),
+            ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, featureCtx),
             id: feature.id,
             title: feature.title,
             summary: feature.summary,
             group: feature.group,
-            missing: missingNeeds(feature.needs, needsOf(feature, featureCtx)),
-            requires: feature.needs.flatMap((need) => featureChoices(need)),
+            missing: gaps.map((gap) => gap.text),
+            gaps,
+            offeredByHand: feature.switch.kind === 'manual' && feature.switch.env === undefined,
+            requires: requiredChoices(feature.needs, needsOf(feature, featureCtx), deps.registry),
             appliesAfter: appliesAfterOf(feature),
             settings: settings.map((setting) => settingViewOf(setting, feature, ctx)),
             searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],
@@ -664,6 +797,19 @@ function buildPanel(deps) {
         features,
         ...(ctx.layers.problem === undefined ? {} : { problem: ctx.layers.problem }),
         ...(ctx.layers.projectProblemFile === undefined ? {} : { projectProblemFile: ctx.layers.projectProblemFile }),
+        gapsAfter: (feature, changes) => {
+            const pair = pairs.find((candidate) => candidate.feature.id === feature);
+            if (pair === undefined)
+                return [];
+            const base = needsOf(pair.feature, pair.ctx);
+            const planned = plannedOverlay(changes, deps.registry, base);
+            const next = {
+                ...base,
+                envValue: (name) => (planned.env.has(name) ? planned.env.get(name) : base.envValue(name)),
+                featureOn: (id) => (planned.features.has(id) ? planned.features.get(id) === true : base.featureOn(id)),
+            };
+            return missingGaps(pair.feature.needs, next, deps.registry);
+        },
     };
     return { model, ctx };
 }
@@ -674,6 +820,90 @@ export function loadPanel() {
 /** `loadPanel` with explicit dependencies: the tests point it at their own project, home and adapters. */
 export function loadPanelWith(deps) {
     return buildPanel(deps).model;
+}
+/** The variables whose shell value a Claude Code session may hold from an earlier value: see `withoutOldSessionValues`. */
+function sessionNamesOf(registry) {
+    const names = new Set(['OMC_DISABLE_TOOLS']);
+    const add = (sw) => {
+        const name = sessionVariableOf(sw);
+        if (name !== undefined)
+            names.add(name);
+    };
+    for (const feature of registry.features)
+        add(feature.switch);
+    for (const setting of registry.settings) {
+        if (setting.kind === 'option')
+            add(setting.switch);
+    }
+    return names;
+}
+const SESSION_PROBE = 'OMC_PANEL_PROBE';
+/**
+ * In a Claude Code session, drops the shell values of switches that differ from settings.json, also when settings.json lacks them. The
+ * session keeps the environment it started with, so a shell value there is an earlier value, not the one the file holds. Outside a
+ * Claude Code session, or when settings.json cannot be read, nothing changes. `old` maps the variables that were dropped to their shell values.
+ * A shell value that a project file holds too is not an earlier value: it is dropped, but not put in `old`.
+ */
+export function withoutOldSessionValues(deps) {
+    const unchanged = { deps, old: new Map() };
+    if (deps.env.CLAUDECODE !== '1')
+        return unchanged;
+    try {
+        readUserSettingsEnv(SESSION_PROBE);
+    }
+    catch {
+        return unchanged;
+    }
+    const env = { ...deps.env };
+    const session = layersOf(deps).session;
+    const old = new Map();
+    for (const name of sessionNamesOf(deps.registry)) {
+        const value = deps.env[name];
+        if (value === undefined || readUserSettingsEnv(name) === value)
+            continue;
+        delete env[name];
+        if (session.all(name).find((found) => found.source === 'project')?.value !== value)
+            old.set(name, value);
+    }
+    return { deps: { ...deps, env }, old };
+}
+const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
+/**
+ * The view with `oldInSession` and its note, when its variable was dropped by `withoutOldSessionValues`. A tool group is also decided by
+ * OMC_DISABLE_TOOLS, so it is marked when the dropped value or the value in settings.json names it (`namedByDisable`).
+ */
+function markOld(view, sw, old, namedByDisable) {
+    const name = sw === undefined ? undefined : sessionVariableOf(sw);
+    const disabledOld = sw?.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS' && old.has('OMC_DISABLE_TOOLS') && namedByDisable(sw.item);
+    if (!disabledOld && (name === undefined || !old.has(name)))
+        return view;
+    const note = view.note === undefined ? SESSION_OLD_NOTE : `${view.note} ${SESSION_OLD_NOTE}`;
+    return { ...view, oldInSession: true, note };
+}
+/**
+ * The panel model that the bundles and the screen read: `loadPanelWith` on the deps of `withoutOldSessionValues`, with each switch whose
+ * shell value was dropped marked `oldInSession`.
+ */
+export function loadBundlePanelWith(deps) {
+    const { deps: current, old } = withoutOldSessionValues(deps);
+    const model = loadPanelWith(current);
+    if (old.size === 0)
+        return model;
+    // The groups named by the dropped OMC_DISABLE_TOOLS value or by the one in settings.json, the value that now holds.
+    const droppedDisable = old.get('OMC_DISABLE_TOOLS');
+    const settingsDisable = readUserSettingsEnv('OMC_DISABLE_TOOLS');
+    const namedByDisable = (item) => listedIn('OMC_DISABLE_TOOLS', item, droppedDisable) || listedIn('OMC_DISABLE_TOOLS', item, settingsDisable);
+    const featureSwitch = new Map(deps.registry.features.map((feature) => [feature.id, feature.switch]));
+    const optionSwitch = new Map(deps.registry.settings.flatMap((setting) => (setting.kind === 'option' ? [[setting.name, setting.switch]] : [])));
+    return {
+        ...model,
+        features: model.features.map((feature) => ({
+            ...markOld(feature, featureSwitch.get(feature.id), old, namedByDisable),
+            settings: feature.settings.map((setting) => setting.control === undefined
+                ? setting
+                : { ...setting, control: markOld(setting.control, optionSwitch.get(setting.name), old, namedByDisable) }),
+        })),
+    };
 }
 function resolveTarget(target, model, registry) {
     if ('feature' in target) {

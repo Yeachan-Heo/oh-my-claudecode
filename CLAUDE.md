@@ -1,5 +1,5 @@
 <!-- OMC:START -->
-<!-- OMC:VERSION:5.31.1 -->
+<!-- OMC:VERSION:5.32.0 -->
 
 # oh-my-claudecode - Intelligent Multi-Agent Orchestration
 
