@@ -1,26 +1,28 @@
 /**
  * `omc phone`: the phone from the command line. The session driver comes from the caller, so this command never picks
- * one. setup, start and call need OMC_PHONE=1 and refuse without it, before anything is read or changed. stop, status
- * and remove work without the switch, so a phone that is switched off can still be stopped, inspected and removed.
+ * one. setup, start, call and supervise need OMC_PHONE=1 and refuse without it, before anything is read or changed. stop,
+ * status and remove work without the switch, so a phone that is switched off can still be stopped, inspected and removed.
  * Exit codes: 0 done, 3 the session cannot answer, 1 any other refusal.
  */
 import { Command } from 'commander';
-import { placeCall, SESSION_WAITS } from '../../phone/call.js';
+import { placeCall, SESSION_WAITS, type CallSource } from '../../phone/call.js';
 import { phoneEnabled, readPhoneConfig } from '../../phone/config.js';
 import { phonePaths } from '../../phone/paths.js';
 import {
   callActive,
   callDriverContext,
   childBaseEnvironment,
-  installedVersionDir,
   startVoice,
   stopVoice,
   venvPythonOf,
   voiceRunning,
+  voiceVersionDir,
 } from '../../phone/process.js';
+import { writeRuntimeFile } from '../../phone/python-env.js';
 import { removePhone } from '../../phone/remove.js';
 import { runSetup, terminalSetupIo, type SetupIo } from '../../phone/setup.js';
 import type { Readiness, SessionDriver } from '../../phone/session-driver.js';
+import { runVoiceSupervisor } from '../../phone/supervisor.js';
 
 const EXIT_DONE = 0;
 const EXIT_OTHER = 1;
@@ -89,7 +91,9 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
 
   cmd
     .command('call')
-    .description('Call the owner number; refused with a reason when the session cannot answer')
+    .description(
+      'Call the owner number; refused with a reason when the session cannot answer. An agent runs it only when the user asked for a call in this conversation',
+    )
     .action(async () => {
       process.exitCode = await switched(() => callCommand(driver));
     });
@@ -99,6 +103,13 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
     .description('End the call and the session, delete the trunks and every file of the phone')
     .action(async () => {
       process.exitCode = await attempt(() => removePhone({ io, driver }));
+    });
+
+  cmd
+    .command('supervise', { hidden: true })
+    .description('Run the voice supervisor in this process; start runs it detached')
+    .action(async () => {
+      process.exitCode = await switched(() => superviseCommand(driver));
     });
 
   return cmd;
@@ -136,7 +147,10 @@ async function startCommand(driver: SessionDriver): Promise<number> {
       ? `The voice process runs already (pid ${started.pid}).`
       : `The voice process started (pid ${started.pid}).`,
   );
-  const readiness = await driver.ensureWaiting(callDriverContext(readPhoneConfig()), SESSION_WAITS);
+  const config = readPhoneConfig();
+  // A process that started now wrote the settings itself; one that runs already reads the file as it is now.
+  if (started.alreadyRunning) writeRuntimeFile(config);
+  const readiness = await driver.ensureWaiting(callDriverContext(config), SESSION_WAITS);
   return readinessExit(readiness);
 }
 
@@ -147,8 +161,19 @@ async function stopCommand(): Promise<number> {
   return EXIT_DONE;
 }
 
+/** The supervisor that start runs detached. It returns when SIGTERM ends it. */
+async function superviseCommand(driver: SessionDriver): Promise<number> {
+  await runVoiceSupervisor({ driver });
+  return EXIT_DONE;
+}
+
+/** A shell that runs under Claude Code is a session agent; its calls count against the hourly limit. */
+function callSource(env: NodeJS.ProcessEnv): CallSource {
+  return env.CLAUDECODE || env.CLAUDE_PID ? 'agent' : 'cli';
+}
+
 async function callCommand(driver: SessionDriver): Promise<number> {
-  const result = await placeCall(driver, { source: 'cli' });
+  const result = await placeCall(driver, { source: callSource(process.env) });
   if (result.ok) {
     console.log('The call is placed.');
     return EXIT_DONE;
@@ -217,7 +242,7 @@ function exitFor(reason: string): number {
 
 function installedDirOrNull(): string | null {
   try {
-    return installedVersionDir();
+    return voiceVersionDir();
   } catch {
     return null;
   }

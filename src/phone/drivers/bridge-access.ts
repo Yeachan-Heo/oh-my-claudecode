@@ -10,14 +10,24 @@ const COMMANDS = ['wait', 'say', 'answer', 'later'] as const;
 
 /** The bridge access the Bash variant gives the session. The driver does not know which variant it is. */
 export function bridgeAccess(ctx: DriverContext): BridgeAccess {
+  const command = bridgeCommandText(ctx.bridgeCommand);
   return {
-    allow: COMMANDS.map((name) => `Bash(${ctx.bridgeCommand} ${name} *)`),
+    allow: COMMANDS.map((name) => `Bash(${command} ${name} *)`),
     // The launcher exports its own variables, so the session needs none of its own.
     env: {},
-    howTo: howTo(shellQuote(ctx.bridgeCommand)),
+    howTo: howTo(command),
     // No file: the launcher is written by setup, and holds no key.
     files: {},
   };
+}
+
+/**
+ * The launcher as the session types it: the plain path when it has no character a shell reads specially, otherwise the
+ * path in single quotes. The permission rules, the instruction and the wait prompt all use this form, so the command the
+ * session runs is the one its rule allows.
+ */
+export function bridgeCommandText(path: string): string {
+  return /^[\w@%+=:,./-]+$/.test(path) ? path : shellQuote(path);
 }
 
 function howTo(command: string): string {

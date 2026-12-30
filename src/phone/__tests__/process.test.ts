@@ -7,7 +7,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
-import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning } from '../process.js';
+import type { RunCommand } from '../python-env.js';
+import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../process.js';
 import { phonePaths } from '../paths.js';
 import { type SessionStatus, superviseVoice, type SupervisorOptions } from '../supervisor.js';
 import { writeSecrets } from '../secrets.js';
@@ -53,17 +54,26 @@ async function deadPid(): Promise<number> {
   return child.pid as number;
 }
 
-/** The directory of the installed version, with a venv Python that the tests need not run. */
-function installFixture(): string {
-  const dir = phonePaths(getRuntimePackageVersion()).versionDir as string;
+/** The folder of this package's version. */
+const ownDir = (): string => phonePaths(getRuntimePackageVersion()).versionDir as string;
+
+/** A version folder with a finished install: a venv Python and the mark, which the tests need not run. */
+function installedVersion(version: string): string {
+  const dir = phonePaths(version).versionDir as string;
   mkdirSync(join(dir, 'venv', 'bin'), { recursive: true });
   writeFileSync(venvPythonOf(dir), '');
+  writeFileSync(join(dir, '.installed'), 'digest\n');
   return dir;
 }
 
-function writePidRecord(pid: number, start: string | null): void {
+/** This package's version, installed. */
+function installFixture(): string {
+  return installedVersion(getRuntimePackageVersion());
+}
+
+function writePidRecord(pid: number, start: string | null, dir: string = ownDir()): void {
   mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
-  writeFileSync(phonePaths().pidFile, JSON.stringify({ pid, start }));
+  writeFileSync(phonePaths().pidFile, JSON.stringify({ pid, start, dir }));
 }
 
 beforeEach(() => {
@@ -105,9 +115,11 @@ describe('startVoice', () => {
     const [command, args, options] = vi.mocked(spawn).mock.calls.at(-1) as unknown as [string, string[], SpawnOptions];
     expect(command).toBe(process.execPath);
     expect(options).toMatchObject({ detached: true, cwd: dir });
+    expect(args).toEqual([process.argv[1], 'phone', 'supervise']);
     const argsText = JSON.stringify(args);
     for (const secret of [LIVEKIT_KEY, LIVEKIT_SECRET, OPENAI_KEY]) expect(argsText).not.toContain(secret);
-    expect(JSON.parse(readFileSync(phonePaths().pidFile, 'utf8')).pid).toBe(started.pid);
+    const record = JSON.parse(readFileSync(phonePaths().pidFile, 'utf8'));
+    expect(record).toMatchObject({ pid: started.pid, dir });
     expect(voiceRunning()).toBe(true);
   });
 
@@ -150,9 +162,127 @@ describe('startVoice', () => {
     expect(vi.mocked(spawn)).not.toHaveBeenCalled();
   });
 
-  it('refuses when the phone is not installed', async () => {
-    await expect(startVoice()).rejects.toThrow('not installed');
+  it('refuses when only an unfinished install exists, and installs nothing', async () => {
+    mkdirSync(join(ownDir(), 'venv', 'bin'), { recursive: true });
+    writeFileSync(venvPythonOf(ownDir()), '');
+    const run = vi.fn();
+
+    await expect(startVoice({ run })).rejects.toThrow('not installed');
+    expect(run).not.toHaveBeenCalled();
     expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+
+  it('installs this version from an older finished install, writes the launcher, and starts it', async () => {
+    const older = installedVersion('1.0.0-older');
+    const run: RunCommand = async (_command, args) => {
+      if (args[0] === '-c') return { code: 0, stdout: '3.12\n', stderr: '' };
+      if (args[0] === '-m' && args[1] === 'venv') {
+        mkdirSync(join(args[2], 'bin'), { recursive: true });
+        writeFileSync(join(args[2], 'bin', 'python'), '');
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    nextSpawnRuns(SLEEPER);
+
+    await startVoice({ run });
+
+    expect(existsSync(join(ownDir(), '.installed'))).toBe(true);
+    expect(existsSync(join(ownDir(), 'bridge.py'))).toBe(true);
+    expect(existsSync(phonePaths().bridgeLauncher)).toBe(true);
+    expect(existsSync(join(older, '.installed'))).toBe(true);
+    expect(vi.mocked(spawn).mock.calls.at(-1)?.[2]).toMatchObject({ cwd: ownDir() });
+    expect(JSON.parse(readFileSync(phonePaths().pidFile, 'utf8')).dir).toBe(ownDir());
+  });
+
+  it('refuses without the program path of the CLI, and starts nothing', async () => {
+    installFixture();
+    const argv = process.argv;
+    process.argv = [argv[0]];
+    try {
+      await expect(startVoice()).rejects.toThrow('program path is missing');
+    } finally {
+      process.argv = argv;
+    }
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+
+  it('clears what a call left in the bridge inbox, and keeps the turn numbers', async () => {
+    installFixture();
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    for (const name of ['call', 'blocked', 'agent-waiting', 'later-5', 'part-3-1', 'answer-3', 'taken-3']) {
+      writeFileSync(join(inbox, name), '1');
+    }
+    writeFileSync(join(inbox, 'turn-3'), 'the owner spoke');
+    nextSpawnRuns(SLEEPER);
+
+    await startVoice();
+
+    for (const name of ['call', 'blocked', 'agent-waiting', 'later-5', 'part-3-1', 'answer-3']) {
+      expect(existsSync(join(inbox, name))).toBe(false);
+    }
+    expect(readFileSync(join(inbox, 'turn-3'), 'utf8')).toBe('');
+    expect(existsSync(join(inbox, 'taken-3'))).toBe(true);
+  });
+
+  it('clears the incoming marker the session driver leaves before a start', async () => {
+    installFixture();
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming'), '');
+    nextSpawnRuns(SLEEPER);
+
+    await startVoice();
+
+    expect(existsSync(join(inbox, 'incoming'))).toBe(false);
+  });
+
+  it('leaves the bridge inbox alone while a voice process runs', async () => {
+    installFixture();
+    const child = sleeper();
+    writePidRecord(child.pid as number, null);
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'blocked'), 'blocked\n');
+
+    expect(await startVoice()).toEqual({ pid: child.pid, alreadyRunning: true });
+    expect(readFileSync(join(inbox, 'blocked'), 'utf8')).toBe('blocked\n');
+  });
+});
+
+describe('voiceVersionDir', () => {
+  it('is the folder the running voice process records', () => {
+    installFixture();
+    const older = installedVersion('1.0.0-older');
+    const child = sleeper();
+    writePidRecord(child.pid as number, null, older);
+
+    expect(voiceVersionDir()).toBe(older);
+  });
+
+  it('is this package folder when it has a finished install', () => {
+    installedVersion('1.0.0-older');
+    const own = installFixture();
+
+    expect(voiceVersionDir()).toBe(own);
+  });
+
+  it('is the newest finished install when this package is not installed, and skips an unfinished one', async () => {
+    installedVersion('1.0.0-older');
+    await sleep(20);
+    const newer = installedVersion('1.0.0-newer');
+    await sleep(20);
+    mkdirSync(join(phonePaths().versionsDir, '1.0.0-unfinished', 'venv', 'bin'), { recursive: true });
+    writeFileSync(venvPythonOf(join(phonePaths().versionsDir, '1.0.0-unfinished')), '');
+
+    expect(voiceVersionDir()).toBe(newer);
+  });
+
+  it('throws the refusal when only an unfinished install exists', () => {
+    mkdirSync(join(ownDir(), 'venv', 'bin'), { recursive: true });
+    writeFileSync(venvPythonOf(ownDir()), '');
+
+    expect(() => voiceVersionDir()).toThrow('not installed');
   });
 });
 
@@ -192,7 +322,28 @@ describe('stopVoice', () => {
   });
 });
 
+describe('bridge inbox', () => {
+  it('stays under the state root, whatever XDG_RUNTIME_DIR names', () => {
+    expect(process.env.XDG_RUNTIME_DIR).toBeTruthy();
+    expect(phonePaths().bridgeDir).toBe(join(phonePaths().runDir, 'bridge'));
+  });
+});
+
 describe('callActive', () => {
+  it('is false for a pid of another user, which exists but cannot be signalled', () => {
+    const child = sleeper();
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().bridgeDir, 'call'), String(child.pid));
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    });
+    try {
+      expect(callActive()).toBe(false);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it('is true while the bridge call file names a live process', () => {
     const child = sleeper();
     mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
@@ -239,6 +390,7 @@ function supervisorOptions(overrides: Partial<SupervisorOptions>): SupervisorOpt
     callActive: () => false,
     statusOf: async (): Promise<SessionStatus> => 'working',
     markBlocked: () => {},
+    clearBlocked: () => {},
     restartDelayMs: 10,
     statusPollMs: 5,
     stopWaitMs: 50,
@@ -325,6 +477,31 @@ describe('superviseVoice', () => {
     await waitFor(() => markBlocked.mock.calls.length > 0);
     stop.abort();
     await run;
+  });
+
+  it('removes the blocked mark once the session is no longer blocked', async () => {
+    const states: SessionStatus[] = ['blocked'];
+    const statusOf = vi.fn(async (): Promise<SessionStatus> => states.shift() ?? 'working');
+    const markBlocked = vi.fn();
+    const clearBlocked = vi.fn();
+    const stop = new AbortController();
+    const run = superviseVoice(
+      supervisorOptions({
+        spawnVoice: () => asChild(new FakeChild()),
+        callActive: () => true,
+        statusOf,
+        markBlocked,
+        clearBlocked,
+      }),
+      stop.signal,
+    );
+
+    await waitFor(() => clearBlocked.mock.calls.length > 0);
+    stop.abort();
+    await run;
+
+    expect(markBlocked).toHaveBeenCalledTimes(1);
+    expect(markBlocked.mock.invocationCallOrder[0]).toBeLessThan(clearBlocked.mock.invocationCallOrder[0]);
   });
 
   it('counts a failed session check as absent, so the bridge is not marked', async () => {

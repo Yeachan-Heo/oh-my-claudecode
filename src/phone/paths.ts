@@ -1,13 +1,15 @@
 /**
- * Where the phone keeps its files. They sit under the global OMC state directory, except the bridge inbox, which moves
- * to the runtime directory when XDG_RUNTIME_DIR names an absolute path. Nothing here creates a directory; the writers do.
+ * Where the phone keeps its files. They all sit under the global OMC state directory. Nothing here creates a directory;
+ * the writers do.
  */
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 
 export interface PhonePaths {
   /** Phone state directory, mode 0700. */
   root: string;
+  /** Installed versions: one folder per package version, each a copy of scripts/phone with its venv. */
+  versionsDir: string;
   /** One installed version: a copy of scripts/phone and its venv. Set only when a version is passed. */
   versionDir?: string;
   /** Stable executable that runs bridge.py of the installed version. */
@@ -28,7 +30,7 @@ export interface PhonePaths {
   callLockFile: string;
   /** Calls placed by a session agent and accepted missed calls, counted per hour. Survives a restart. */
   hourlyCountFile: string;
-  /** Bridge inbox, mode 0700: $XDG_RUNTIME_DIR/omc-phone/bridge, or run/bridge when that variable is unset or relative. */
+  /** Bridge inbox, mode 0700: run/bridge. Fixed, so every process computes the same folder. */
   bridgeDir: string;
 }
 
@@ -40,9 +42,9 @@ export function phonePaths(version?: string): PhonePaths {
   }
   const root = getGlobalOmcStatePath('phone');
   const runDir = join(root, 'run');
-  const runtime = process.env.XDG_RUNTIME_DIR?.trim();
   const paths: PhonePaths = {
     root,
+    versionsDir: join(root, 'versions'),
     bridgeLauncher: join(root, 'bin', 'omc-phone-bridge'),
     sessionDir: join(root, 'session'),
     runtimeFile: join(root, 'runtime.json'),
@@ -52,8 +54,8 @@ export function phonePaths(version?: string): PhonePaths {
     pidFile: join(runDir, 'voice.pid'),
     callLockFile: join(runDir, 'call.lock'),
     hourlyCountFile: join(runDir, 'hourly-calls.json'),
-    bridgeDir: runtime && isAbsolute(runtime) ? join(runtime, 'omc-phone', 'bridge') : join(runDir, 'bridge'),
+    bridgeDir: join(runDir, 'bridge'),
   };
-  if (version !== undefined) paths.versionDir = join(root, 'versions', version);
+  if (version !== undefined) paths.versionDir = join(paths.versionsDir, version);
   return paths;
 }

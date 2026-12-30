@@ -1,17 +1,25 @@
 /**
- * The loop around `agent.py start`, run as the detached process startVoice starts. The voice process is restarted
- * after RESTART_DELAY_MS, also after exit code 0 (the worker exits 0 when it gives up on LiveKit). A stop passes SIGTERM
- * to the voice process, which finishes the call in progress; after stopWaitMs it is killed. During a call the session
- * is asked every STATUS_POLL_MS, and a blocked session marks the bridge, so the next turn says why it cannot answer.
+ * The loop around `agent.py start`, run as the detached process startVoice starts (`phone supervise` of this CLI). The
+ * voice process is restarted after RESTART_DELAY_MS, also after exit code 0 (the worker exits 0 when it gives up on
+ * LiveKit). A stop passes SIGTERM to the voice process, which finishes the call in progress; after stopWaitMs it is
+ * killed. During a call the session is asked every STATUS_POLL_MS: a blocked session marks the bridge, so the next turn
+ * says why it cannot answer; any other state removes that mark.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { readPhoneConfig } from './config.js';
 import { phonePaths } from './paths.js';
-import { STOP_WAIT_MS, callActive, callDriverContext, installedVersionDir, venvPythonOf, voiceEnvironment } from './process.js';
+import {
+  STOP_WAIT_MS,
+  callActive,
+  callDriverContext,
+  venvPythonOf,
+  voiceEnvironment,
+  voiceVersionDir,
+} from './process.js';
 import { readSecrets } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
 
@@ -29,6 +37,8 @@ export interface SupervisorOptions {
   statusOf(): Promise<SessionStatus>;
   /** Marks the bridge blocked, so the next turn says the reason instead of waiting. */
   markBlocked(): void;
+  /** Removes the blocked mark once the session is no longer blocked. */
+  clearBlocked(): void;
   restartDelayMs: number;
   statusPollMs: number;
   /** How long a stop lets the voice process finish its call before it is killed. */
@@ -84,20 +94,17 @@ async function pollStatus(options: SupervisorOptions, ended: AbortSignal): Promi
     if (!options.callActive()) continue;
     const status = await options.statusOf().catch((): SessionStatus => 'absent');
     if (status === 'blocked') options.markBlocked();
+    else options.clearBlocked();
   }
-}
-
-/**
- * The one place the session driver is connected to the voice supervisor. Until the driver is connected this throws, so
- * the supervisor never runs without the session check. Replace the body with the real driver; nothing else changes.
- */
-export function connectDriver(): SessionDriver {
-  throw new Error('no session driver is connected to the voice supervisor');
 }
 
 function markBlocked(bridgeDir: string): void {
   mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
   atomicWriteFileSync(join(bridgeDir, 'blocked'), 'blocked\n');
+}
+
+function clearBlocked(bridgeDir: string): void {
+  rmSync(join(bridgeDir, 'blocked'), { force: true });
 }
 
 /**
@@ -108,7 +115,7 @@ export async function runVoiceSupervisor(options: { driver: SessionDriver }): Pr
   const { driver } = options;
   const paths = phonePaths();
   const config = readPhoneConfig();
-  const dir = installedVersionDir();
+  const dir = voiceVersionDir();
   const env = voiceEnvironment(config, readSecrets(), paths, process.env);
   const context = callDriverContext(config);
   const stop = new AbortController();
@@ -123,6 +130,7 @@ export async function runVoiceSupervisor(options: { driver: SessionDriver }): Pr
       callActive,
       statusOf: async () => driver.status(context),
       markBlocked: () => markBlocked(paths.bridgeDir),
+      clearBlocked: () => clearBlocked(paths.bridgeDir),
       restartDelayMs: RESTART_DELAY_MS,
       statusPollMs: STATUS_POLL_MS,
       stopWaitMs: STOP_WAIT_MS,

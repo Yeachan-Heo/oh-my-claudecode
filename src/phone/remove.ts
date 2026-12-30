@@ -9,7 +9,7 @@ import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { callsConfigPath } from '../voice/calls/config.js';
 import { readPhoneConfig, type PhoneConfig } from './config.js';
 import { phonePaths } from './paths.js';
-import { callActive, callDriverContext, childBaseEnvironment, installedVersionDir, stopVoice, venvPythonOf } from './process.js';
+import { callActive, callDriverContext, childBaseEnvironment, stopVoice, venvPythonOf, voiceVersionDir } from './process.js';
 import { readSecrets } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
 import type { SetupIo } from './setup.js';
@@ -90,10 +90,10 @@ async function removeTrunks(io: SetupIo): Promise<string | null> {
   return `Removing the trunks failed (${detail}). The settings are kept; run omc phone remove again.`;
 }
 
-/** The directory of the installed version, or null when setup has not built its venv. */
+/** The folder of the version the phone uses now, or null when no install finished. */
 function installedDirOrNull(): string | null {
   try {
-    return installedVersionDir();
+    return voiceVersionDir();
   } catch {
     return null;
   }

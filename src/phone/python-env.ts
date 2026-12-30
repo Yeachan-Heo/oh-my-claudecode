@@ -3,8 +3,9 @@
  * bridge.py of that version, and runtime.json. A new version gets a new directory, so a call that runs on the old one
  * keeps its files; the next start uses the new one.
  */
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
@@ -34,6 +35,30 @@ const CANDIDATES = ['python3.14', 'python3.13', 'python3.12', 'python3'];
 const VERSION_QUERY = "import sys; print('%d.%d' % sys.version_info[:2])";
 /** Written after a successful install; holds the sha256 of requirements.lock it was made from. */
 const INSTALLED_MARK = '.installed';
+
+/** Runs a program with execFile and resolves with its exit code and output; a program that cannot start gets code 1. */
+export function runProgram(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<CommandResult> {
+  return new Promise((resolve) => {
+    execFile(command, args, { cwd: options.cwd, env: options.env, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+      const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
+      resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+
+/**
+ * When the install of a version folder finished (its mark and the venv's Python exist), as the mark's time in ms;
+ * null for a folder that is missing or unfinished.
+ */
+export function installedAt(dir: string): number | null {
+  if (!existsSync(venvPython(dir))) return null;
+  const mark = join(dir, INSTALLED_MARK);
+  return existsSync(mark) ? statSync(mark).mtimeMs : null;
+}
 
 /** The first Python of the range that runs here, or the versions that were found outside it. */
 export async function findPython(run: RunCommand): Promise<PythonFound> {

@@ -43,7 +43,7 @@ Setup asks for what it cannot find. A value from the environment is used without
 | Your own phone number, in the international form (`+48...`) | none |
 | Language of the spoken answers (`pl-PL` or `en-US`) | none |
 | Fish Audio voice id | none |
-| Project folders the session may read and change, separated by commas, as absolute paths | none |
+| Working folders of the session, separated by commas, as absolute paths. They are not a barrier, see "What the session may do" | none |
 | Save the text of calls, yes or no | none |
 
 Then setup does the following, in this order:
@@ -71,6 +71,20 @@ omc phone call
 `start` starts the voice process in the background and checks the session. If the session cannot answer, `start` prints
 the reason and exits with code 3 (see "Why a call does not start" below). The voice process keeps running until you stop
 it, so you do not start it again for each call.
+
+## Changing settings and updating
+
+The settings are the `phone` object of `calls.json`. Change them there, or run setup again for the values it asks for.
+The voice process reads them as follows:
+
+- The owner number, `storeText`, the language, the voice and the other settings of the phone object: the next call uses
+  the new value. `omc phone call` writes them to the phone folder before it dials, and `omc phone start` does the same
+  when the voice process runs already.
+- The port, the LiveKit address and the keys in `secrets.env`: the voice process reads them when it starts. After a change,
+  run `omc phone stop`, then `omc phone start`.
+
+The voice process keeps the version of OMC it started with. After an update of OMC, run `omc phone stop`, then
+`omc phone start`; the new version runs from then on. `stop` ends a call in progress first.
 
 ## Your first call
 
@@ -103,8 +117,9 @@ Prices are list prices from the providers' websites in USD, not checked against 
 ## Limits
 
 - **One call at a time.** A second call is refused while one is in progress.
-- **Calls started by a session agent are limited to 10 an hour.** The count survives a restart. Calls you start yourself
-  with `omc phone call` are not counted against this limit.
+- **Calls started by a session agent are limited to 10 an hour.** A shell under Claude Code, where `CLAUDECODE` or
+  `CLAUDE_PID` is set, counts as an agent. The count survives a restart. Calls you start from your own shell are not
+  counted against this limit.
 - **Only the Claude Code session answers.** Every answer, tool call and file change happens in that session.
 - **Language.** Polish is the checked language. English is not checked on a real call yet, so listen to the first call.
 - **Delay.** Silence is the time from the end of your speech to the first sound of the answer. The aim is a median of
@@ -156,13 +171,12 @@ Other refusals exit with code 1 and print the reason:
 | `omc phone stop` | Stops the voice process. A call in progress ends first. |
 | `omc phone status` | Shows the switch, whether the phone is installed, the voice process, the call and the session. Shows no numbers and no keys. |
 | `omc phone status --latency` | Also shows the silence before the answers, from the saved turns. |
-| `omc phone call` | Calls your own number. Needs `OMC_PHONE=1`. |
+| `omc phone call` | Calls your own number. Needs `OMC_PHONE=1`. An agent runs it only when you asked for a call in this conversation. |
 | `omc phone remove` | Ends the call and the session, deletes the trunks and the files. |
 
 ## What is stored, and how to switch it off
 
-Everything the phone writes is in one folder for the phone under the OMC state directory, except the bridge inbox, which
-is in `XDG_RUNTIME_DIR` when that variable is set.
+Everything the phone writes is in one folder for the phone under the OMC state directory, the bridge inbox included.
 
 | What | Where | Notes |
 |---|---|---|
@@ -173,19 +187,22 @@ is in `XDG_RUNTIME_DIR` when that variable is set.
 | Session folder | `session/` in the phone folder | Holds `CLAUDE.md` and the trust Claude Code gave the folder. |
 | Installed code | `versions/` in the phone folder | A copy of the phone code and its virtual environment. |
 | Run files | `run/` in the phone folder | Lock files, the pid of the voice process and the hourly counter. |
-| Bridge inbox | `$XDG_RUNTIME_DIR/omc-phone/bridge`, or `run/bridge` when `XDG_RUNTIME_DIR` is not set | Short messages between the call and the session. The fallback folder is cleared when the voice process starts. |
+| Bridge inbox | `run/bridge` in the phone folder | Short messages between the call and the session. The folder is cleared when the voice process starts. |
 
 **Text of calls.** Setup asks whether to save the text of calls. To stop saving it, set `"storeText": false` in the
 `phone` object of `calls.json`. The timings are still saved. To remove the text already saved, delete
 `calls/turns.jsonl`, or run `omc phone remove`.
+
+**LiveKit recording.** The phone turns off LiveKit's own recording of the call for its sessions, so LiveKit does not keep the sound or the transcript.
 
 **Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. To delete all
 of it, run `omc phone remove`.
 
 ## What the session may do, and what it refuses
 
-The session runs in Claude Code's auto permission mode. Ordinary tools run without a question. It can read and change files in the
-project folders you gave at setup, and in no other folder. It runs with your Claude Code login. It does not receive the
+The session runs in Claude Code's auto permission mode. Ordinary tools run without a question. The project folders you gave at
+setup are the working folders of the session, not a barrier: it can reach other files as a session at the computer can. It runs
+with your Claude Code login. It does not receive the
 Twilio, Fish Audio, OpenAI, LiveKit or SIP keys.
 
 Some actions are irreversible. The session refuses them in this version, and says on the call that it did not do them and that
@@ -209,9 +226,8 @@ on the phone. The session runs with OMC hooks off (`DISABLE_OMC=1`) so that they
 The session starts a call only when you ask for one in words such as "dzwoń" (call). Say "poczekaj" (wait) to keep it
 waiting.
 
-**Trust.** The session can do what your Claude Code account can do in the folders listed at setup. Treat a call as
-you would treat a session at the computer, and use the project folders list to keep the session away from what you do
-not want it to touch.
+**Trust.** The session can do what your Claude Code account can do on this computer. Treat a call as you would treat a
+session at the computer.
 
 ## Removing the phone
 
@@ -225,7 +241,7 @@ Remove does this, in order:
 2. Ends the session.
 3. Deletes the Twilio and LiveKit trunks named `omc-phone`. It asks for the Twilio Auth Token unless
    `OMC_TWILIO_AUTH_TOKEN` is set, and does not store it.
-4. Deletes the phone folder, the bridge inbox and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
+4. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
 
 If Twilio or LiveKit refuses, or a step fails, remove stops there and keeps the settings. The message says so. Run
 `omc phone remove` again to finish.

@@ -17,8 +17,9 @@ import {
   writeSettings,
   type BackgroundCommandResult,
 } from '../../../scripts/lib/bg-session.mjs';
-import { CLAUDE_MINIMUM } from '../setup.js';
+import { CLAUDE_MINIMUM, compareVersions } from '../setup.js';
 import type { DriverContext, NotReadyReason, Readiness, SessionDriver } from '../session-driver.js';
+import { bridgeCommandText } from './bridge-access.js';
 import {
   buildSessionSettings,
   renderInstructions,
@@ -41,8 +42,8 @@ const VERSION = /(\d+)\.(\d+)\.(\d+)/;
 export interface ClaudeDriverDeps {
   /** The claude command. */
   starter: string;
-  /** How the session reaches the bridge; the variant is chosen by the caller, not here. */
-  access: BridgeAccess;
+  /** How the session reaches the bridge, for a context; the variant is chosen by the caller, not here. */
+  access: (ctx: DriverContext) => BridgeAccess;
 }
 
 /** The state of the phone's session in run/: the short id of its newest copy and the settings file it starts with. */
@@ -59,15 +60,6 @@ export function classifyStartFailure(output: string, status: number | null): Not
 /** Why a blocked session is blocked, from the text of its log: a usage limit or anything else. */
 export function classifyBlocked(log: string): 'limit' | 'blocked' {
   return LIMIT_TEXT.test(log) ? 'limit' : 'blocked';
-}
-
-/** Whether a version (its three numbers) is at least the minimum, compared part by part. */
-function atLeast(found: RegExpExecArray, minimum: readonly number[]): boolean {
-  for (let i = 0; i < minimum.length; i++) {
-    const have = Number(found[i + 1]);
-    if (have !== minimum[i]) return have > minimum[i];
-  }
-  return true;
 }
 
 const READY: Readiness = { ok: true };
@@ -125,7 +117,7 @@ function isFresh(ctx: DriverContext): boolean {
 }
 
 function waitPrompt(ctx: DriverContext): string {
-  return `Return to the phone line and run ${ctx.bridgeCommand} wait.`;
+  return `Return to the phone line and run ${bridgeCommandText(ctx.bridgeCommand)} wait.`;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -138,7 +130,7 @@ function errorText(error: unknown): string {
 
 /** The driver of the phone's session: it starts and wakes `claude --bg` with the given bridge access. */
 export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
-  const { starter, access } = deps;
+  const { starter } = deps;
 
   const run = (ctx: DriverContext, argv: string[]): BackgroundCommandResult =>
     runBackgroundCommand({ starter, argv, cwd: ctx.sessionDir, env: ctx.env });
@@ -152,6 +144,7 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
 
   /** Writes the instruction, the access files and the settings file of the session; the settings file is saved in run/. */
   async function prepare(ctx: DriverContext): Promise<void> {
+    const access = deps.access(ctx);
     mkdirSync(ctx.sessionDir, { recursive: true, mode: 0o700 });
     atomicWriteFileSync(join(ctx.sessionDir, 'CLAUDE.md'), renderInstructions(ctx, access));
     atomicWriteBatchSync(
@@ -182,8 +175,9 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
     return fail(ctx, classifyBlocked(log));
   }
 
-  /** A new session under the phone's name. Its id is saved; it must wait within startMs. */
+  /** A new session under the phone's name, with the settings as they are now. Its id is saved; it must wait within startMs. */
   async function startNew(ctx: DriverContext, waits: { liveMs: number; startMs: number }): Promise<Readiness> {
+    await prepare(ctx);
     const started = startBackgroundSession({
       starter,
       cwd: ctx.sessionDir,
@@ -203,6 +197,8 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
 
   /** A finished session gets a new turn through its full id; the id of the copy it answers with is saved. */
   async function wake(ctx: DriverContext, row: HostAgent, waits: { liveMs: number; startMs: number }): Promise<Readiness> {
+    // The woken session keeps the settings it started with; only a session without a settings file gets new ones.
+    if (readState(ctx).settingsFile === undefined) await prepare(ctx);
     const state = readState(ctx);
     if (typeof row.sessionId !== 'string') return fail(ctx, 'start_failed');
     const sent = resumeBackgroundSession({
@@ -223,10 +219,9 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
     const version = run(ctx, ['--version']);
     const found = VERSION.exec(version.output);
     if (version.error || version.status !== 0 || found === null) return fail(ctx, 'start_failed');
-    if (!atLeast(found, CLAUDE_MINIMUM)) return fail(ctx, 'claude_too_old');
+    if (compareVersions(found.slice(1, 4).map(Number), CLAUDE_MINIMUM) < 0) return fail(ctx, 'claude_too_old');
     if (checkTrust(ctx.sessionDir, ctx.env).verdict === 'untrusted') return fail(ctx, 'untrusted');
     if (isFresh(ctx)) return READY;
-    if (readState(ctx).settingsFile === undefined) await prepare(ctx);
 
     const row = phoneRow(ctx, hostRows(ctx));
     if (row?.state === 'blocked') return blockedReadiness(ctx);

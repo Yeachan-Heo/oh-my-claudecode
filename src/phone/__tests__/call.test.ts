@@ -9,7 +9,7 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { placeCall } from '../call.js';
 import { writePhoneConfig } from '../config.js';
 import { phonePaths } from '../paths.js';
-import { callActive, venvPythonOf, voiceRunning } from '../process.js';
+import { callActive, venvPythonOf, voiceRunning, voiceVersionDir } from '../process.js';
 import { writeSecrets } from '../secrets.js';
 import type { Readiness, SessionDriver } from '../session-driver.js';
 
@@ -38,13 +38,19 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 vi.mock('../../lib/security-config.js', () => ({ isExternalLLMDisabled: vi.fn(() => false) }));
-vi.mock('../process.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../process.js')>()),
-  callActive: vi.fn(() => false),
-  voiceRunning: vi.fn(() => true),
-}));
+vi.mock('../process.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../process.js')>();
+  return {
+    ...actual,
+    callActive: vi.fn(() => false),
+    voiceRunning: vi.fn(() => true),
+    voiceVersionDir: vi.fn(actual.voiceVersionDir),
+  };
+});
 
 const LIVEKIT_URL = 'wss://livekit.test.invalid';
+const OWNER = '+48500100200';
+const OTHER_OWNER = '+48600300400';
 const LIVEKIT_KEY = 'lk-test-key-0001';
 const LIVEKIT_SECRET = 'lk-test-secret-0001';
 const OPENAI_KEY = 'sk-test-openai-0001';
@@ -64,17 +70,21 @@ function fakeDriver(readiness: Readiness = { ok: true }) {
   return { driver, ensureWaiting };
 }
 
-/** The installed version with a venv Python; dial.py itself is never run, the tests capture the call. */
-function installFixture(): string {
-  const dir = phonePaths(getRuntimePackageVersion()).versionDir as string;
+/** The installed version with a venv Python and its install mark; dial.py itself is never run, the tests capture the call. */
+function installFixture(dir: string = phonePaths(getRuntimePackageVersion()).versionDir as string): string {
   mkdirSync(join(dir, 'venv', 'bin'), { recursive: true });
   writeFileSync(venvPythonOf(dir), '');
+  writeFileSync(join(dir, '.installed'), 'digest\n');
   return dir;
 }
 
 function writeHourly(times: number[]): void {
   mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
   writeFileSync(phonePaths().hourlyCountFile, JSON.stringify(times));
+}
+
+function runtimeOf(): Record<string, unknown> {
+  return JSON.parse(readFileSync(phonePaths().runtimeFile, 'utf8')) as Record<string, unknown>;
 }
 
 function hourlyCount(): number {
@@ -169,6 +179,30 @@ describe('placeCall', () => {
     expect(call.env).not.toHaveProperty('OPENAI_API_KEY');
     expect(JSON.stringify(call.args)).not.toContain(LIVEKIT_KEY);
     expect(hourlyCount()).toBe(1);
+  });
+
+  it('writes the settings file from calls.json before each dial, so the next call uses a changed owner number', async () => {
+    const { driver } = fakeDriver();
+    writePhoneConfig({ ownerNumber: OWNER, storeText: true });
+    expect(await placeCall(driver, { source: 'cli' })).toEqual({ ok: true });
+    expect(runtimeOf()).toMatchObject({ ownerNumber: OWNER, storeText: true, livekitUrl: LIVEKIT_URL });
+
+    writePhoneConfig({ ownerNumber: OTHER_OWNER, storeText: false });
+    expect(await placeCall(driver, { source: 'cli' })).toEqual({ ok: true });
+    expect(runtimeOf()).toMatchObject({ ownerNumber: OTHER_OWNER, storeText: false });
+    expect(dial.calls).toHaveLength(2);
+  });
+
+  it('dials with the venv of the version the voice process uses, not of this package', async () => {
+    const running = installFixture(phonePaths('0.0.1-test').versionDir as string);
+    vi.mocked(voiceVersionDir).mockReturnValueOnce(running);
+    const { driver } = fakeDriver();
+
+    expect(await placeCall(driver, { source: 'cli' })).toEqual({ ok: true });
+
+    expect(dial.calls).toHaveLength(1);
+    expect(dial.calls[0].file).toBe(venvPythonOf(running));
+    expect(dial.calls[0].args[0]).toBe(join(running, 'dial.py'));
   });
 
   it('does not count a call from the command line', async () => {

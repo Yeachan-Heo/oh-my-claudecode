@@ -9,35 +9,52 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callsConfigPath } from '../../../voice/calls/config.js';
 import { placeCall, type CallResult } from '../../../phone/call.js';
-import { writePhoneConfig } from '../../../phone/config.js';
+import { readPhoneConfig, writePhoneConfig } from '../../../phone/config.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
 import { phonePaths } from '../../../phone/paths.js';
-import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning } from '../../../phone/process.js';
+import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../../../phone/process.js';
 import type { CommandResult, RunCommand } from '../../../phone/python-env.js';
 import type { SessionDriver } from '../../../phone/session-driver.js';
 import { writeSecrets } from '../../../phone/secrets.js';
 import type { SetupIo } from '../../../phone/setup.js';
+import { runVoiceSupervisor } from '../../../phone/supervisor.js';
 import { phoneCommand } from '../phone.js';
 
-vi.mock('../../../phone/process.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../phone/process.js')>()),
-  callActive: vi.fn(() => false),
-  voiceRunning: vi.fn(() => false),
-  startVoice: vi.fn(async () => ({ pid: 4242, alreadyRunning: false })),
-  stopVoice: vi.fn(async () => undefined),
+vi.mock('../../../phone/process.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../phone/process.js')>();
+  return {
+    ...actual,
+    callActive: vi.fn(() => false),
+    voiceRunning: vi.fn(() => false),
+    startVoice: vi.fn(async () => ({ pid: 4242, alreadyRunning: false })),
+    stopVoice: vi.fn(async () => undefined),
+    voiceVersionDir: vi.fn(actual.voiceVersionDir),
+  };
+});
+vi.mock('../../../phone/config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../phone/config.js')>();
+  return { ...actual, readPhoneConfig: vi.fn(actual.readPhoneConfig) };
+});
+vi.mock('../../../phone/supervisor.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../phone/supervisor.js')>()),
+  runVoiceSupervisor: vi.fn(async () => undefined),
 }));
 vi.mock('../../../phone/call.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../phone/call.js')>()),
   placeCall: vi.fn(),
 }));
-vi.mock('../../../lib/security-config.js', () => ({ isExternalLLMDisabled: vi.fn(() => false) }));
+vi.mock('../../../lib/security-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../lib/security-config.js')>()),
+  isExternalLLMDisabled: vi.fn(() => false),
+}));
 
 // Made-up numbers and values: none of them may appear in any output.
 const OWNER = '+48500100200';
 const STRANGER = '+48600300400';
 const ACCOUNT_SID = `AC${'a'.repeat(32)}`;
 const SECRET_VALUES = ['twilio-test-token-0001', 'lk-test-key-0001', 'lk-test-secret-0001', 'sk-test-openai-0001', 'fish-test-0001'];
-const ENV_KEYS = ['OMC_HOME', 'OMC_PHONE', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'OMC_TWILIO_AUTH_TOKEN'] as const;
+const NEW_OWNER = '+48700500600';
+const ENV_KEYS = ['OMC_HOME', 'OMC_PHONE', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'OMC_TWILIO_AUTH_TOKEN', 'CLAUDECODE', 'CLAUDE_PID'] as const;
 
 const ok = (stdout: string): CommandResult => ({ code: 0, stdout, stderr: '' });
 
@@ -111,8 +128,14 @@ function installPhone(): void {
   mkdirSync(paths.sessionDir, { recursive: true });
   writeFileSync(join(paths.sessionDir, 'CLAUDE.md'), '# session\n');
   mkdirSync(paths.bridgeDir, { recursive: true });
-  mkdirSync(join(versionDir(), 'venv', 'bin'), { recursive: true });
-  writeFileSync(venvPythonOf(versionDir()), '');
+  installVenv(versionDir());
+}
+
+/** A finished install: the venv's Python and the mark setup writes last. */
+function installVenv(dir: string): void {
+  mkdirSync(join(dir, 'venv', 'bin'), { recursive: true });
+  writeFileSync(venvPythonOf(dir), '');
+  writeFileSync(join(dir, '.installed'), 'digest\n');
 }
 
 let root: string;
@@ -131,6 +154,8 @@ beforeEach(() => {
   process.env.XDG_RUNTIME_DIR = join(root, 'xdg');
   process.env.OMC_PHONE = '1';
   process.env.OMC_TWILIO_AUTH_TOKEN = 'twilio-test-token-0001';
+  delete process.env.CLAUDECODE;
+  delete process.env.CLAUDE_PID;
   logs = [];
   errors = [];
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -171,15 +196,10 @@ function allText(): string {
 }
 
 describe('omc phone: command surface', () => {
-  it('has the six commands', () => {
-    expect(phoneCommand({ driver, io }).commands.map((command) => command.name())).toEqual([
-      'setup',
-      'start',
-      'stop',
-      'status',
-      'call',
-      'remove',
-    ]);
+  it('has the six commands, and supervise is hidden from the help', () => {
+    const command = phoneCommand({ driver, io });
+    expect(command.commands.map((item) => item.name())).toEqual(['setup', 'start', 'stop', 'status', 'call', 'remove', 'supervise']);
+    expect(command.helpInformation()).not.toContain('supervise');
   });
 });
 
@@ -223,6 +243,20 @@ describe('omc phone call', () => {
     expect(logs.join('\n')).toContain('The call is placed.');
   });
 
+  it('passes the agent source when the shell runs under Claude Code', async () => {
+    process.env.CLAUDECODE = '1';
+    vi.mocked(placeCall).mockResolvedValueOnce({ ok: true });
+    expect(await run('call')).toBe(0);
+    expect(placeCall).toHaveBeenCalledWith(driver, { source: 'agent' });
+  });
+
+  it('passes the agent source when only CLAUDE_PID is set', async () => {
+    process.env.CLAUDE_PID = '4242';
+    vi.mocked(placeCall).mockResolvedValueOnce({ ok: true });
+    expect(await run('call')).toBe(0);
+    expect(placeCall).toHaveBeenCalledWith(driver, { source: 'agent' });
+  });
+
   it.each([
     ['untrusted', 3],
     ['limit', 3],
@@ -243,7 +277,30 @@ describe('omc phone call', () => {
   });
 });
 
+describe('omc phone supervise', () => {
+  it('runs the voice supervisor with the session driver', async () => {
+    expect(await run('supervise')).toBe(0);
+    expect(runVoiceSupervisor).toHaveBeenCalledWith({ driver });
+  });
+
+  it('refuses without OMC_PHONE=1 and runs no supervisor', async () => {
+    delete process.env.OMC_PHONE;
+    expect(await run('supervise')).toBe(1);
+    expect(errors.join('\n')).toContain('OMC_PHONE=1');
+    expect(runVoiceSupervisor).not.toHaveBeenCalled();
+  });
+});
+
 describe('omc phone start', () => {
+  it('writes the settings file from calls.json when the voice process runs already', async () => {
+    installPhone();
+    vi.mocked(startVoice).mockResolvedValueOnce({ pid: 4242, alreadyRunning: true });
+    writePhoneConfig({ ownerNumber: NEW_OWNER });
+    expect(await run('start')).toBe(0);
+    expect(readFileSync(phonePaths().runtimeFile, 'utf8')).toContain(NEW_OWNER);
+    expect(driver.ensureWaiting).toHaveBeenCalledTimes(1);
+  });
+
   it('starts the voice process and exits 0 when the session answers', async () => {
     expect(await run('start')).toBe(0);
     expect(startVoice).toHaveBeenCalledTimes(1);
@@ -315,11 +372,44 @@ describe('omc phone status', () => {
     expect(text).toContain('Silence max: 1500 ms');
   });
 
+  it('reads the latency through the venv of the version the voice process uses', async () => {
+    installPhone();
+    const running = phonePaths('0.0.1-test').versionDir as string;
+    installVenv(running);
+    vi.mocked(voiceVersionDir).mockReturnValueOnce(running);
+    io = new FakeIo([], (args) =>
+      args[0] === '-c' ? ok(JSON.stringify({ turns: 0, silence_median_ms: null, silence_p90_ms: null, silence_max_ms: null })) : ok(''),
+    );
+    expect(await run('status', '--latency')).toBe(0);
+    expect(io.commands.find((command) => command.args[0] === '-c')?.command).toBe(venvPythonOf(running));
+  });
+
   it('refuses --latency when the phone is not installed', async () => {
     expect(await run('status', '--latency')).toBe(1);
     expect(errors.join('\n')).toContain('omc phone setup');
     expect(io.commands).toHaveLength(0);
   });
+});
+
+describe('registration in the CLI', () => {
+  it('is registered under omc with its subcommands; loading the CLI reads no settings and starts nothing', async () => {
+    const skip = process.env.OMC_CLI_SKIP_PARSE;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    try {
+      const { buildProgram } = await import('../../index.js');
+      const phone = buildProgram().commands.find((command) => command.name() === 'phone');
+      expect(phone?.commands.map((command) => command.name())).toEqual(['setup', 'start', 'stop', 'status', 'call', 'remove', 'supervise']);
+    } finally {
+      if (skip === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = skip;
+    }
+    expect(readPhoneConfig).not.toHaveBeenCalled();
+    expect(startVoice).not.toHaveBeenCalled();
+    expect(runVoiceSupervisor).not.toHaveBeenCalled();
+    expect(placeCall).not.toHaveBeenCalled();
+    expect(existsSync(phonePaths().root)).toBe(false);
+    expect(existsSync(callsConfigPath())).toBe(false);
+  }, 60_000);
 });
 
 describe('omc phone remove', () => {
@@ -342,6 +432,17 @@ describe('omc phone remove', () => {
     const text = allText();
     for (const value of SECRET_VALUES) expect(text).not.toContain(value);
     expect(text).not.toContain(OWNER);
+  });
+
+  it('removes the trunks through the venv of the version the voice process uses', async () => {
+    installPhone();
+    const running = phonePaths('0.0.1-test').versionDir as string;
+    installVenv(running);
+    vi.mocked(voiceVersionDir).mockReturnValueOnce(running);
+    io = new FakeIo([], () => ok(''));
+    expect(await run('remove')).toBe(0);
+    const trunk = io.commands.find((command) => command.args[1]?.includes('twilio_trunk.remove'));
+    expect(trunk?.command).toBe(venvPythonOf(running));
   });
 
   it('keeps the settings and says so when Twilio or LiveKit refuses to remove the trunks', async () => {

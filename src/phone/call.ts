@@ -16,10 +16,11 @@ import {
   callActive,
   callDriverContext,
   childBaseEnvironment,
-  installedVersionDir,
   venvPythonOf,
   voiceRunning,
+  voiceVersionDir,
 } from './process.js';
+import { writeRuntimeFile } from './python-env.js';
 import { readSecrets } from './secrets.js';
 import type { NotReadyReason, SessionDriver } from './session-driver.js';
 
@@ -74,6 +75,8 @@ async function placeLocked(driver: SessionDriver, source: CallSource): Promise<C
   if (!config.livekitUrl || !keys.LIVEKIT_API_KEY || !keys.LIVEKIT_API_SECRET) {
     return refuse('dial_failed', 'LiveKit is not set up. Run omc phone setup.');
   }
+  // The runtime file is written from calls.json before any dial below, so a changed setting reaches the next call.
+  writeRuntimeFile(config);
   const readiness = await driver.ensureWaiting(callDriverContext(config), SESSION_WAITS);
   if (!readiness.ok) {
     if (source === 'missed-call') await dial(config, keys, readiness.reason);
@@ -106,7 +109,7 @@ function recordCall(now: number): void {
  * conversation. Errors show the last line of its output with the keys removed.
  */
 function dial(config: PhoneConfig, keys: Record<string, string>, notice?: NotReadyReason): Promise<CallResult> {
-  const dir = installedVersionDir();
+  const dir = voiceVersionDir();
   const env = {
     ...childBaseEnvironment(process.env),
     LIVEKIT_URL: config.livekitUrl,

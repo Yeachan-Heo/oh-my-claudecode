@@ -1,22 +1,29 @@
 /**
  * The voice process of the phone and the checks the rest of the phone makes on it. startVoice starts a detached
- * supervisor (supervisor.ts) that runs `agent.py start`. The supervisor's pid and start identity live in run/voice.pid,
- * so a pid that was reused never counts as running. callActive reads the bridge's `call` file the way the bridge does.
+ * supervisor (supervisor.ts), which is this CLI run as `phone supervise`; the supervisor runs `agent.py start`. The pid
+ * file holds the supervisor's pid, its start identity and the version folder it runs, so a pid that was reused never
+ * counts as running. callActive reads the bridge's `call` file the way the bridge does.
  * Provider keys reach a child only through its environment, never through its arguments.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
-import { dirname, extname, join } from 'node:path';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../lib/file-lock.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../platform/index.js';
 import { readPhoneConfig, type PhoneConfig } from './config.js';
 import { phonePaths, type PhonePaths } from './paths.js';
-import { writeRuntimeFile } from './python-env.js';
+import {
+  ensurePythonEnv,
+  installedAt,
+  runProgram,
+  type RunCommand,
+  writeBridgeLauncher,
+  writeRuntimeFile,
+} from './python-env.js';
 import { readSecrets } from './secrets.js';
 import type { DriverContext } from './session-driver.js';
 
@@ -36,13 +43,35 @@ interface PidRecord {
   pid: number;
   /** Start identity of the process when it was recorded; null when the platform could not read it. */
   start: string | null;
+  /** The version folder the supervisor runs. */
+  dir: string;
 }
 
-/** The installed version of this package: its copy of scripts/phone with the venv. Throws when setup has not run. */
-export function installedVersionDir(): string {
-  const dir = phonePaths(getRuntimePackageVersion()).versionDir;
-  if (dir === undefined || !existsSync(venvPythonOf(dir))) throw new Error(NOT_INSTALLED);
-  return dir;
+/**
+ * The version folder to run now: the one the running voice process records, else this package's, else the newest finished
+ * install. Only a folder with a finished install counts. Throws the refusal when none is installed.
+ */
+export function voiceVersionDir(): string {
+  const running = runningRecord();
+  if (running !== null && installedAt(running.dir) !== null) return running.dir;
+  const own = phonePaths(getRuntimePackageVersion()).versionDir as string;
+  if (installedAt(own) !== null) return own;
+  const newest = newestFinishedInstall();
+  if (newest === null) throw new Error(NOT_INSTALLED);
+  return newest;
+}
+
+/** The finished install with the newest mark, or null when no version is installed. */
+function newestFinishedInstall(): string | null {
+  const { versionsDir } = phonePaths();
+  if (!existsSync(versionsDir)) return null;
+  let newest: { dir: string; at: number } | null = null;
+  for (const name of readdirSync(versionsDir)) {
+    const dir = join(versionsDir, name);
+    const at = installedAt(dir);
+    if (at !== null && (newest === null || at > newest.at)) newest = { dir, at };
+  }
+  return newest?.dir ?? null;
 }
 
 export function venvPythonOf(dir: string): string {
@@ -90,8 +119,13 @@ export function callDriverContext(config: PhoneConfig): DriverContext {
 
 function isPidRecord(value: unknown): value is PidRecord {
   if (typeof value !== 'object' || value === null) return false;
-  const { pid, start } = value as Record<string, unknown>;
-  return Number.isInteger(pid) && (pid as number) > 0 && (start === null || typeof start === 'string');
+  const { pid, start, dir } = value as Record<string, unknown>;
+  return (
+    Number.isInteger(pid) &&
+    (pid as number) > 0 &&
+    (start === null || typeof start === 'string') &&
+    typeof dir === 'string'
+  );
 }
 
 function readPidRecord(): PidRecord | null {
@@ -127,10 +161,10 @@ function runningRecord(): PidRecord | null {
   return record;
 }
 
-function recordPid(pid: number): void {
+function recordPid(pid: number, dir: string): void {
   const paths = phonePaths();
   mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
-  atomicWriteJsonSync(paths.pidFile, { pid, start: getProcessStartIdentitySync(pid) }, undefined, undefined, true);
+  atomicWriteJsonSync(paths.pidFile, { pid, start: getProcessStartIdentitySync(pid), dir }, undefined, undefined, true);
 }
 
 /** Resolves true when the child is still running after the start window, false when it exited inside it. */
@@ -149,18 +183,22 @@ function survivesStart(child: ChildProcess): Promise<boolean> {
   });
 }
 
+/** The program this CLI runs as, which the supervisor is started from. Refused when the runtime does not name it. */
+function supervisorProgram(): string {
+  const program = process.argv[1];
+  if (program === undefined || program === '') {
+    throw new Error('The voice supervisor cannot start: the program path is missing from the process arguments.');
+  }
+  return program;
+}
+
 /** Starts the supervisor as a detached process, in its own session, with its output in run/voice.log. */
-function spawnSupervisor(dir: string): ChildProcess {
-  const here = fileURLToPath(import.meta.url);
-  const module = join(dirname(here), extname(here) === '.ts' ? 'supervisor.ts' : 'supervisor.js');
-  const script = `import(${JSON.stringify(pathToFileURL(module).href)})`
-    + '.then(m => m.runVoiceSupervisor({ driver: m.connectDriver() }))'
-    + ".catch(error => { console.error('[phone] the voice supervisor failed:', error instanceof Error ? error.message : 'unknown error'); process.exit(1); });";
+function spawnSupervisor(dir: string, program: string): ChildProcess {
   const paths = phonePaths();
   mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
   const log = openSync(join(paths.runDir, 'voice.log'), 'a', 0o600);
   try {
-    return spawn(process.execPath, ['--input-type=module', '-e', script], {
+    return spawn(process.execPath, [program, 'phone', 'supervise'], {
       cwd: dir,
       detached: true,
       stdio: ['ignore', log, log],
@@ -172,11 +210,42 @@ function spawnSupervisor(dir: string): ChildProcess {
   }
 }
 
+/** This package's version folder, installed first when only an older version is installed. Refused when none is. */
+async function installOwnVersion(run: RunCommand): Promise<string> {
+  const version = getRuntimePackageVersion();
+  const own = phonePaths(version).versionDir as string;
+  if (installedAt(own) !== null) return own;
+  if (newestFinishedInstall() === null) throw new Error(NOT_INSTALLED);
+  await ensurePythonEnv(version, run);
+  writeBridgeLauncher();
+  return own;
+}
+
+/** Files a call leaves in the bridge inbox: bridge.py writes them, and the session driver writes `incoming`. */
+const CALL_FILES = /^(call|blocked|agent-waiting|incoming|later-.+|part-.+|answer-.+)$/;
+const TURN_FILE = /^turn-\d+$/;
+
 /**
- * Starts the voice process unless one runs. Writes runtime.json first, so the process reads the settings as they are now.
- * Refused when external models are disabled. Rejects when the supervisor exits inside the start window.
+ * Clears the bridge inbox after a call that ended. The call's own files are removed; turn files are emptied, not
+ * removed, because bridge.py counts the next turn from the highest turn number it finds.
  */
-export async function startVoice(): Promise<{ pid: number; alreadyRunning: boolean }> {
+function clearBridgeInbox(dir: string): void {
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    if (CALL_FILES.test(name)) rmSync(path, { force: true });
+    else if (TURN_FILE.test(name)) atomicWriteFileSync(path, '');
+  }
+}
+
+/**
+ * Starts the voice process unless one runs. Installs this package's version first when only an older one is installed.
+ * Writes runtime.json first, so the process reads the settings as they are now. Refused when external models are
+ * disabled. Rejects when the supervisor exits inside the start window.
+ */
+export async function startVoice(
+  options: { run?: RunCommand } = {},
+): Promise<{ pid: number; alreadyRunning: boolean }> {
   if (isExternalLLMDisabled()) throw new Error(EXTERNAL_REFUSED);
   const running = runningRecord();
   if (running !== null) return { pid: running.pid, alreadyRunning: true };
@@ -188,16 +257,19 @@ export async function startVoice(): Promise<{ pid: number; alreadyRunning: boole
   try {
     const again = runningRecord();
     if (again !== null) return { pid: again.pid, alreadyRunning: true };
-    const dir = installedVersionDir();
+    const program = supervisorProgram();
+    const dir = await installOwnVersion(options.run ?? runProgram);
+    // No supervisor runs, so no call does: what a call left behind is cleared before the next one.
+    clearBridgeInbox(paths.bridgeDir);
     writeRuntimeFile(readPhoneConfig());
-    const child = spawnSupervisor(dir);
+    const child = spawnSupervisor(dir, program);
     if (child.pid === undefined || !(await survivesStart(child))) {
       throw new Error('The voice process did not start.');
     }
     // A failed child is not an error the parent can act on any more; keep it from crashing the command.
     child.on('error', () => {});
     child.unref();
-    recordPid(child.pid);
+    recordPid(child.pid, dir);
     return { pid: child.pid, alreadyRunning: false };
   } finally {
     releaseFileLockSync(lock);
@@ -232,7 +304,10 @@ export function voiceRunning(): boolean {
   return runningRecord() !== null;
 }
 
-/** True while the bridge's `call` file names a live process: a call is in progress. */
+/**
+ * True while the bridge's `call` file names a process that can be signalled: a call is in progress. A pid of another
+ * user (EPERM) is not a call, as in bridge.py.
+ */
 export function callActive(): boolean {
   let text: string;
   try {
@@ -241,5 +316,15 @@ export function callActive(): boolean {
     return false;
   }
   const pid = Number(text.trim());
-  return Number.isInteger(pid) && pid > 0 && isProcessAlive(pid);
+  return Number.isInteger(pid) && pid > 0 && signalable(pid);
+}
+
+/** Signal 0 only checks that the process exists and can be signalled by this user. */
+function signalable(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }

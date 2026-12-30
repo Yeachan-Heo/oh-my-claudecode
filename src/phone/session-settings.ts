@@ -7,6 +7,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { phonePaths } from './paths.js';
 import type { DriverContext } from './session-driver.js';
 
 /** How the session reaches the bridge: its permission rules, environment, how to call the commands, and files it needs. */
@@ -53,7 +54,7 @@ export interface SessionSettings {
   extraEnv: Record<string, string>;
   model: string;
   hooks: Record<string, Array<{ matcher: string; hooks: PhoneHook[] }>>;
-  permissions: { allow: string[]; additionalDirectories: string[]; denyInsteadOfPrompting: true };
+  permissions: { allow: string[]; deny: string[]; additionalDirectories: string[]; denyInsteadOfPrompting: true };
   autoMode: { environment: string[] };
 }
 
@@ -78,6 +79,7 @@ function phoneHook(gate: string, args: string[]): PhoneHook {
 export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): SessionSettings {
   const gate = packageFile('scripts', 'phone-gate.mjs');
   const { config } = ctx;
+  const { secretsFile } = phonePaths();
   return {
     name: ctx.sessionName,
     extraEnv: {
@@ -86,6 +88,8 @@ export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): 
       DISABLE_OMC: '1',
       OMC_PHONE_BRIDGE_DIR: ctx.bridgeDir,
       ...access.env,
+      // The gate refuses a command that names this file; set after the bridge access, which cannot move it.
+      OMC_PHONE_SECRETS_FILE: secretsFile,
       // Last, so no bridge access can hand a secret to the session.
       ...Object.fromEntries(WITHHELD_ENV_KEYS.map((key) => [key, ''])),
     },
@@ -96,6 +100,8 @@ export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): 
     },
     permissions: {
       allow: access.allow,
+      // A `//` rule names an absolute path; the secrets file's path starts with `/`.
+      deny: [`Read(/${secretsFile})`],
       additionalDirectories: config.directories,
       denyInsteadOfPrompting: true,
     },

@@ -3,7 +3,6 @@
  * the first change to disk and to a Twilio account, or the install is rolled back: a refused setup leaves the files and
  * the trunk as they were. Keys come from the environment or are asked for hidden; no key or token is printed.
  */
-import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -20,9 +19,9 @@ import { phonePaths } from './paths.js';
 import {
   ensurePythonEnv,
   findPython,
+  runProgram,
   writeBridgeLauncher,
   writeRuntimeFile,
-  type CommandResult,
   type RunCommand,
 } from './python-env.js';
 import { readSecrets, writeSecrets } from './secrets.js';
@@ -123,15 +122,6 @@ function askTerminal(question: string, options: AskOptions = {}): Promise<string
   });
 }
 
-function runProgram(command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<CommandResult> {
-  return new Promise((resolve) => {
-    execFile(command, args, { cwd: options.cwd, env: options.env, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
-      const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
-      resolve({ code, stdout: String(stdout), stderr: String(stderr) });
-    });
-  });
-}
-
 async function preflight(io: SetupIo): Promise<void> {
   if (!phoneEnabled()) refuse('The phone is off. Set OMC_PHONE=1 and run setup again.');
   if (process.platform === 'win32') refuse('Windows is not supported. The phone needs Linux, macOS or WSL2.');
@@ -153,7 +143,8 @@ async function checkClaude(io: SetupIo): Promise<void> {
   }
 }
 
-function compareVersions(found: number[], minimum: readonly number[]): number {
+/** Compares a version's numbers with a minimum, part by part: below 0, equal 0, above 0. */
+export function compareVersions(found: number[], minimum: readonly number[]): number {
   for (let i = 0; i < minimum.length; i++) {
     if (found[i] !== minimum[i]) return (found[i] ?? 0) - minimum[i];
   }

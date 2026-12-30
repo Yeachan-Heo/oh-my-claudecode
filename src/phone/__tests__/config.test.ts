@@ -188,6 +188,7 @@ describe('phone paths', () => {
     const root = join(state, 'state', 'phone');
     expect(phonePaths()).toEqual({
       root,
+      versionsDir: join(root, 'versions'),
       bridgeLauncher: join(root, 'bin', 'omc-phone-bridge'),
       sessionDir: join(root, 'session'),
       runtimeFile: join(root, 'runtime.json'),
@@ -207,11 +208,12 @@ describe('phone paths', () => {
     expect(() => phonePaths('../escape')).toThrow(RangeError);
   });
 
-  it('puts the bridge in the runtime directory when XDG_RUNTIME_DIR is absolute, and keeps it under run/ otherwise', () => {
-    const runtime = join(state, 'xdg');
-    process.env.XDG_RUNTIME_DIR = runtime;
-    expect(phonePaths().bridgeDir).toBe(join(runtime, 'omc-phone', 'bridge'));
+  it('keeps the bridge in run/bridge in every case: XDG_RUNTIME_DIR unset, absolute or relative', () => {
+    const bridge = join(state, 'state', 'phone', 'run', 'bridge');
+    expect(phonePaths().bridgeDir).toBe(bridge);
+    process.env.XDG_RUNTIME_DIR = join(state, 'xdg');
+    expect(phonePaths().bridgeDir).toBe(bridge);
     process.env.XDG_RUNTIME_DIR = 'relative/runtime';
-    expect(phonePaths().bridgeDir).toBe(join(state, 'state', 'phone', 'run', 'bridge'));
+    expect(phonePaths().bridgeDir).toBe(bridge);
   });
 });

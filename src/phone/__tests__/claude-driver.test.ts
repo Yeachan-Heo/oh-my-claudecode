@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PhoneConfig } from '../config.js';
 import { bridgeAccess } from '../drivers/bridge-access.js';
 import { classifyBlocked, classifyStartFailure, createClaudeDriver } from '../drivers/claude.js';
@@ -178,8 +178,8 @@ function ctxOf(f: Fixture, sessionName = 'omc-phone'): DriverContext {
   };
 }
 
-function driverOf(f: Fixture, ctx: DriverContext) {
-  return createClaudeDriver({ starter: f.starter, access: bridgeAccess(ctx) });
+function driverOf(f: Fixture) {
+  return createClaudeDriver({ starter: f.starter, access: bridgeAccess });
 }
 
 /** Short waits: the driver's logic is the same, only the time it waits is smaller. */
@@ -192,7 +192,7 @@ describe('ensureWaiting', () => {
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'done')] });
     writeRecord(f, { id: 'aaaaaaaa' });
     writeFileSync(join(f.bridgeDir, 'agent-waiting'), '');
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
     expect(calls(f).some((argv) => argv.includes('--bg'))).toBe(false);
   });
 
@@ -201,7 +201,7 @@ describe('ensureWaiting', () => {
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'done'), row('bbbbbbbb', 'omc-phone', 'done')] });
     writeRecord(f, { id: 'bbbbbbbb' });
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
     const resume = calls(f).find((argv) => argv.includes('--resume')) ?? [];
     expect(resume[resume.indexOf('--resume') + 1]).toBe('bbbbbbbb-full');
     expect(readRecord(f).id).toBe('cccccccc');
@@ -213,7 +213,7 @@ describe('ensureWaiting', () => {
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'working')] });
     writeRecord(f, { id: 'aaaaaaaa' });
     const began = Date.now();
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'busy' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'busy' });
     expect(existsSync(join(f.bridgeDir, 'incoming'))).toBe(true);
     expect(Date.now() - began).toBeGreaterThanOrEqual(WAITS.liveMs - 10);
   });
@@ -223,7 +223,7 @@ describe('ensureWaiting', () => {
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'blocked')], logs: 'Error: usage limit reached' });
     writeRecord(f, { id: 'aaaaaaaa' });
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'limit' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'limit' });
     expect(calls(f)).toContainEqual(['logs', 'aaaaaaaa']);
   });
 
@@ -232,7 +232,7 @@ describe('ensureWaiting', () => {
     const ctx = ctxOf(f);
     setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'blocked')], logs: 'waiting for a permission answer' });
     writeRecord(f, { id: 'aaaaaaaa' });
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'blocked' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'blocked' });
   });
 
   it('finds a limit that shows after the start, before the start window is over', async () => {
@@ -240,7 +240,7 @@ describe('ensureWaiting', () => {
     const ctx = ctxOf(f);
     setFake(f, { start: { status: 0, id: 'dddddddd', rowState: 'blocked' }, logs: 'usage limit reached' });
     const began = Date.now();
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, { liveMs: 300, startMs: 10_000 })).toMatchObject({
+    expect(await driverOf(f).ensureWaiting(ctx, { liveMs: 300, startMs: 10_000 })).toMatchObject({
       ok: false,
       reason: 'limit',
     });
@@ -252,20 +252,20 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { start: { status: 0, id: 'eeeeeeee', rowState: 'done' } });
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'start_failed' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'start_failed' });
   });
 
   it('gives untrusted for exit 1 with the trust text at the start', async () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { start: { status: 1, output: 'Workspace not trusted' } });
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'untrusted' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'untrusted' });
   });
 
   it('gives untrusted before any start when the folder is not trusted', async () => {
     const f = fixture(false);
     const ctx = ctxOf(f);
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'untrusted' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'untrusted' });
     expect(calls(f).some((argv) => argv.includes('--bg'))).toBe(false);
   });
 
@@ -273,7 +273,7 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { version: '2.1.344' });
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'claude_too_old' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'claude_too_old' });
     expect(calls(f).some((argv) => argv.includes('--bg'))).toBe(false);
   });
 
@@ -281,7 +281,7 @@ describe('ensureWaiting', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     setFake(f, { start: { status: 0, output: 'started without an id' } });
-    expect(await driverOf(f, ctx).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'start_failed' });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'start_failed' });
   });
 });
 
@@ -293,9 +293,36 @@ describe('stop', () => {
       rows: [row('aaaaaaaa', 'omc-phone', 'done'), row('eeeeeeee', 'other-session', 'done'), row('ffffffff', 'omc-phone-try', 'done')],
     });
     writeRecord(f, { id: 'aaaaaaaa' });
-    await driverOf(f, ctx).stop(ctx);
+    await driverOf(f).stop(ctx);
     expect(calls(f).filter((argv) => argv[0] === 'stop')).toEqual([['stop', 'aaaaaaaa']]);
     expect(readRecord(f).id).toBeUndefined();
+  });
+});
+
+describe('settings of a start and of a wake', () => {
+  it('gives a new start the settings as they are now, and a woken session the settings it started with', async () => {
+    const f = fixture();
+    const sonnet = ctxOf(f);
+    const opus = { ...sonnet, config: { ...CONFIG, session: { ...CONFIG.session, model: 'opus' } } };
+    const modelOf = (file: unknown) => (JSON.parse(readFileSync(file as string, 'utf8')) as { model?: string }).model;
+
+    await driverOf(f).prepare(sonnet);
+    expect(modelOf(readRecord(f).settingsFile)).toBe('sonnet');
+
+    // No session of the phone lives: the start is new, and takes the settings as they are now.
+    setFake(f, { rows: [] });
+    expect(await driverOf(f).ensureWaiting(opus, WAITS)).toMatchObject({ ok: true });
+    const started = readRecord(f).settingsFile;
+    expect(modelOf(started)).toBe('opus');
+
+    // The session is finished: the wake resumes it with the settings it started with, not the ones now.
+    rmSync(join(f.bridgeDir, 'agent-waiting'), { force: true });
+    setFake(f, { rows: [row('aaaaaaaa', 'omc-phone', 'done')] });
+    writeRecord(f, { id: 'aaaaaaaa', settingsFile: started });
+    expect(await driverOf(f).ensureWaiting(sonnet, WAITS)).toMatchObject({ ok: true });
+    expect(calls(f).some((argv) => argv.includes('--resume'))).toBe(true);
+    expect(readRecord(f).settingsFile).toBe(started);
+    expect(modelOf(started)).toBe('opus');
   });
 });
 
@@ -304,7 +331,7 @@ describe('prepare', () => {
     const f = fixture();
     const ctx = ctxOf(f);
     const access = bridgeAccess(ctx);
-    await driverOf(f, ctx).prepare(ctx);
+    await driverOf(f).prepare(ctx);
     expect(readFileSync(join(f.sessionDir, 'CLAUDE.md'), 'utf8')).toContain(access.howTo);
     const settings = JSON.parse(readFileSync(readRecord(f).settingsFile as string, 'utf8')) as {
       permissions: { allow: string[] };
@@ -317,6 +344,17 @@ describe('prepare', () => {
   });
 });
 
+describe('prepare with an access function', () => {
+  it('asks the access for the context it prepares the session with, and writes the files it names', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    const access = vi.fn((c: DriverContext) => ({ ...bridgeAccess(c), files: { 'probe.txt': 'from the access' } }));
+    await createClaudeDriver({ starter: f.starter, access }).prepare(ctx);
+    expect(access).toHaveBeenCalledWith(ctx);
+    expect(readFileSync(join(f.sessionDir, 'probe.txt'), 'utf8')).toBe('from the access');
+  });
+});
+
 describe('bridgeAccess', () => {
   it('gives four rules for the launcher, no environment of its own and no file', () => {
     const f = fixture();
@@ -325,6 +363,18 @@ describe('bridgeAccess', () => {
     expect(access.allow).toEqual(['wait', 'say', 'answer', 'later'].map((name) => `Bash(${ctx.bridgeCommand} ${name} *)`));
     expect(access.env).toEqual({});
     expect(access.files).toEqual({});
+  });
+
+  it('writes a launcher path with a space the same quoted way in the rules, the instruction and the wait prompt', async () => {
+    const f = fixture();
+    const ctx = { ...ctxOf(f), bridgeCommand: join(f.root, 'phone bin', "it's", 'omc-phone-bridge') };
+    const quoted = `'${join(f.root, 'phone bin', "it'\\''s", 'omc-phone-bridge')}'`;
+    const access = bridgeAccess(ctx);
+    expect(access.allow).toEqual(['wait', 'say', 'answer', 'later'].map((name) => `Bash(${quoted} ${name} *)`));
+    expect(access.howTo).toContain(quoted);
+    setFake(f, { start: { status: 0, id: 'aaaaaaaa', rowState: 'done', wait: true } });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: true });
+    expect(calls(f).find((argv) => argv.includes('--bg'))).toContain(`Return to the phone line and run ${quoted} wait.`);
   });
 
   it('tells the session the four commands with the launcher path', () => {
