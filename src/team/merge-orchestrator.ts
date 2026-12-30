@@ -155,6 +155,8 @@ interface WorkerEntry {
   withdrawnReported?: boolean;
   /** Leader tip remembered while this worker is held for undone work, for recovery onto it. */
   withdrawnBaseSha?: string;
+  /** Base given at registration when it was no longer on the leader. Used only for the message, never to merge. */
+  reportBaseSha?: string;
   /** Former base the leader was already told about after the leader was rewritten. */
   rewrittenBaseReported?: string;
   /** A worker commit that makes the same edit as an undone one, but between other lines. */
@@ -644,7 +646,7 @@ function formatWorkerBaseRewrittenMessage(input: {
     '',
     ...steps.map((step, index) => `${index + 1}. ${step}`),
     '',
-    `If \`${input.leaderBranch}\` lost those commits by mistake, restore them there instead.`,
+    `If \`${input.leaderBranch}\` lost those commits by mistake, bring the original commits back there instead (a reset or a merge, not a cherry-pick).`,
   ].join('\n');
 }
 
@@ -659,8 +661,8 @@ function formatWorkerLookalikeMessage(input: {
     '',
     `Commit ${input.lookalike.workerCommit} on \`${input.workerBranch}\` makes the same edit as ${input.lookalike.undoneCommit}, which was merged and then undone on \`${input.leaderBranch}\`. The lines around it differ, so it can be a rebased copy or a separate change.`,
     '',
-    `- A copy: remove that commit from \`${input.workerBranch}\`.`,
-    `- A separate change, or the edit is wanted again: run \`git merge ${input.workerBranch}\` in the leader's worktree. Automatic merging of ${input.workerName} resumes after that.`,
+    `1. If it is an unwanted copy, remove that commit from \`${input.workerBranch}\`. Keep it if it is a separate change or the edit is wanted again.`,
+    `2. In the leader's worktree, run \`git merge ${input.workerBranch}\`. Automatic merging of ${input.workerName} resumes after that, not after step 1 alone.`,
   ].join('\n');
 }
 
@@ -751,11 +753,14 @@ export async function startMergeOrchestrator(
   }
 
   /** Tells the leader once why a worker without a usable base is not merged. */
-  async function reportUnknownBase(entry: WorkerEntry, tips: WorkerTips, baseSha: string | undefined): Promise<void> {
+  async function reportUnknownBase(entry: WorkerEntry, tips: WorkerTips): Promise<void> {
     const { lookalike } = entry;
+    const baseSha = entry.baseSha ?? entry.reportBaseSha;
     if (lookalike) {
       if (entry.lookalikeReported === lookalike.workerCommit) return;
       entry.lookalikeReported = lookalike.workerCommit;
+      // Both messages end in the same manual merge, so removing the copy must not send the other one.
+      entry.rewrittenBaseReported = baseSha;
       await appendToLeaderInbox(config.teamName, formatWorkerLookalikeMessage({
         workerName: entry.workerName,
         workerBranch: entry.workerBranch,
@@ -765,7 +770,8 @@ export async function startMergeOrchestrator(
       await logEvent({ type: 'worker_withdrawn', worker: entry.workerName, reason: 'same_edit_other_context' });
       return;
     }
-    if (!baseSha || entry.rewrittenBaseReported === baseSha) return;
+    // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
+    if (!baseSha || entry.rewrittenBaseReported === baseSha || mergedTips.has(tips.workerSha)) return;
     let staleBaseSha: string | undefined;
     try {
       if (isAncestor(baseSha, tips.leaderSha)) return;
@@ -790,7 +796,6 @@ export async function startMergeOrchestrator(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
     tips: WorkerTips,
-    baseSha = entry.baseSha,
   ): Promise<void> {
     if (status !== 'unknown') {
       entry.rewrittenBaseReported = undefined;
@@ -799,7 +804,7 @@ export async function startMergeOrchestrator(
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       entry.withdrawnBaseSha = undefined;
-      if (status === 'unknown') await reportUnknownBase(entry, tips, baseSha);
+      if (status === 'unknown') await reportUnknownBase(entry, tips);
       return;
     }
     entry.withdrawnBaseSha = tips.leaderSha;
@@ -1549,7 +1554,8 @@ export async function startMergeOrchestrator(
             // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
             if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
           }
-          await applyWithdrawnStatus(entry, status, tips, entry.baseSha ?? freshWorktreeBaseSha);
+          if (status === 'unknown') entry.reportBaseSha = freshWorktreeBaseSha;
+          await applyWithdrawnStatus(entry, status, tips);
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable.

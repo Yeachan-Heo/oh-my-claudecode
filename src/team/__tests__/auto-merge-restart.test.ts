@@ -2012,6 +2012,41 @@ describe('M6: restart recovery', () => {
     });
   });
 
+  it('tells the leader about a worker that was idle at registration once it commits', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    await handle.pollOnce();
+    expect(events().filter((event) => event.type === 'worker_base_rewritten')).toHaveLength(0);
+
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    await handle.pollOnce();
+    expect(leaderInbox()).toContain(`git rebase --onto ${config.leaderBranch} ${base} ${worker.branch}`);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+  });
+
+  it('sends no message for an idle merged worker after the leader rebases its work', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    commit(config.repoRoot, 'leader.txt', 'leader work\n');
+    const merged = await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(merged)).toBe(0);
+
+    git(config.repoRoot, 'reset', '--hard', base);
+    commit(config.repoRoot, 'newer.txt', 'newer base\n');
+    git(config.repoRoot, 'cherry-pick', merged);
+    await handle.pollOnce();
+    expect(events().filter((event) => event.type === 'worker_base_rewritten')).toHaveLength(0);
+  });
+
   it('names the newest dropped leader commit after a restart with an older creation base', async () => {
     const worker = fixture.workers[0];
     commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
