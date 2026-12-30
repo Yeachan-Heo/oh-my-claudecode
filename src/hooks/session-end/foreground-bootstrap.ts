@@ -1,4 +1,4 @@
-import { prepareSessionEndManifest, sessionEndKeyAvailable } from './cleanup-manifest.js';
+import { prepareSessionEndManifest } from './cleanup-manifest.js';
 import { planChainEnqueue, recordChainDecision } from './chain-enqueuer.js';
 import { resolveToWorktreeRoot, validateSessionId } from '../../lib/worktree-paths.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
@@ -29,7 +29,7 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
     ? { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [], chain }
     : { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [] };
   const prepared = prepareSessionEndManifest(directory, input.session_id, payload);
-  if (!prepared) {
+  if (!prepared || prepared === 'busy') {
     // The enqueuer already recorded 'enqueued'; without a manifest (another
     // writer holds the lease) nothing will ever execute that chain. Record the
     // stall so the audit trail names it instead of showing a phantom enqueue.
@@ -40,9 +40,9 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
         intentId: chain.intentId,
       });
     }
-    // Without the key no process runs the job, but the local cleanup and the summary do not need it. With the key,
-    // another process holds the job and does them; it can still need the state that the cleanup removes.
-    if (!sessionEndKeyAvailable(directory)) try {
+    // Without a job nobody else does the local cleanup and the summary, and they do not need one. A process that holds
+    // the job does them itself, and can still need the state that the cleanup removes.
+    if (!prepared) try {
       const { recordSessionMetrics, exportSessionSummary, runForegroundSessionEndCleanup } = await import('./index.js');
       const metrics = recordSessionMetrics(directory, input);
       await runForegroundSessionEndCleanup(directory, input.session_id, false);

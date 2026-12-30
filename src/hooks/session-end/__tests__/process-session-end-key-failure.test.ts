@@ -150,6 +150,26 @@ describe('session end when the job key is unavailable', () => {
   it.each([
     ['session end', processSessionEnd],
     ['plugin bootstrap', publishSessionEndBootstrap],
+  ])('runs local cleanup and summary export on the %s path when the job cannot be written', async (_name, end) => {
+    const sessionId = 'job-unwritable';
+    const seeded = seedEndingSession(sessionId);
+    const jobs = sessionEndJobsDirectory(tmpDir);
+    fs.mkdirSync(path.dirname(jobs), { recursive: true });
+    // A file in place of the jobs folder fails to take a job for root as well.
+    fs.writeFileSync(jobs, 'not-a-directory');
+
+    await expect(end(input(sessionId))).resolves.toEqual({ continue: true });
+
+    expect(fs.existsSync(seeded.modeState)).toBe(false);
+    expect(fs.existsSync(seeded.marker)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, '.omc', 'sessions', `${sessionId}.json`))).toBe(true);
+    expect(claimsModule.releaseOwnerClaims).toHaveBeenCalledTimes(1);
+    expect(workerModule.spawnSessionEndWorker).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['session end', processSessionEnd],
+    ['plugin bootstrap', publishSessionEndBootstrap],
   ])('leaves the state to the process that holds the job on the %s path', async (_name, end) => {
     const sessionId = 'key-busy';
     const seeded = seedEndingSession(sessionId);
