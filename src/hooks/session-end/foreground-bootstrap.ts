@@ -29,7 +29,7 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
     ? { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [], chain }
     : { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [] };
   const prepared = prepareSessionEndManifest(directory, input.session_id, payload);
-  if (!prepared) {
+  if (!prepared || prepared === 'busy') {
     // The enqueuer already recorded 'enqueued'; without a manifest (another
     // writer holds the lease) nothing will ever execute that chain. Record the
     // stall so the audit trail names it instead of showing a phantom enqueue.
@@ -40,10 +40,11 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
         intentId: chain.intentId,
       });
     }
-    // The job is signed with the machine-local key; local cleanup and the summary do not need it.
+    // Without a job nobody else does the local cleanup and the summary, and they do not need one. A process that holds
+    // the job does them itself, and can still need the state that the cleanup removes.
     // Metrics are read before cleanup removes the state they come from. The summary is written
     // first, so a cleanup that fails or is killed keeps it.
-    await withProjectIdentifierScope(async () => {
+    if (!prepared) await withProjectIdentifierScope(async () => {
       const local = await import('./index.js').catch(() => null);
       if (!local) return;
       try {

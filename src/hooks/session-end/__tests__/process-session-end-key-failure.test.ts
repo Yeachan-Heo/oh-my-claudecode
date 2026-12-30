@@ -27,7 +27,7 @@ vi.mock('../../../lib/worktree-paths.js', async () => {
 
 import { processSessionEnd } from '../index.js';
 import { publishSessionEndBootstrap } from '../foreground-bootstrap.js';
-import { sessionEndJobsDirectory } from '../cleanup-manifest.js';
+import { sessionEndJobPath, sessionEndJobsDirectory } from '../cleanup-manifest.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 
 type KeyFailure = 'unreadable' | 'parent-is-a-file';
@@ -145,6 +145,45 @@ describe('session end when the job key is unavailable', () => {
     expect(claimsModule.releaseOwnerClaims).toHaveBeenCalledTimes(1);
     expect(workerModule.spawnSessionEndWorker).not.toHaveBeenCalled();
     expectKeyReported(keyPath, stderrSpy);
+  });
+
+  it.each([
+    ['session end', processSessionEnd],
+    ['plugin bootstrap', publishSessionEndBootstrap],
+  ])('runs local cleanup and summary export on the %s path when the job cannot be written', async (_name, end) => {
+    const sessionId = 'job-unwritable';
+    const seeded = seedEndingSession(sessionId);
+    const jobs = sessionEndJobsDirectory(tmpDir);
+    fs.mkdirSync(path.dirname(jobs), { recursive: true });
+    // A file in place of the jobs folder fails to take a job for root as well.
+    fs.writeFileSync(jobs, 'not-a-directory');
+
+    await expect(end(input(sessionId))).resolves.toEqual({ continue: true });
+
+    expect(fs.existsSync(seeded.modeState)).toBe(false);
+    expect(fs.existsSync(seeded.marker)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, '.omc', 'sessions', `${sessionId}.json`))).toBe(true);
+    expect(claimsModule.releaseOwnerClaims).toHaveBeenCalledTimes(1);
+    expect(workerModule.spawnSessionEndWorker).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['session end', processSessionEnd],
+    ['plugin bootstrap', publishSessionEndBootstrap],
+  ])('leaves the state to the process that holds the job on the %s path', async (_name, end) => {
+    const sessionId = 'key-busy';
+    const seeded = seedEndingSession(sessionId);
+    const lock = `${sessionEndJobPath(tmpDir, sessionId)}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    const holder = { pid: process.pid, processStartIdentity: null, nonce: 'other', createdAt: new Date().toISOString() };
+    fs.writeFileSync(lock, JSON.stringify(holder));
+
+    await expect(end(input(sessionId))).resolves.toEqual({ continue: true });
+
+    expect(fs.existsSync(seeded.modeState)).toBe(true);
+    expect(fs.existsSync(seeded.marker)).toBe(true);
+    expect(claimsModule.releaseOwnerClaims).not.toHaveBeenCalled();
+    expect(workerModule.spawnSessionEndWorker).not.toHaveBeenCalled();
   });
 
   it('runs cleanup and writes the summary on a normal session end', async () => {

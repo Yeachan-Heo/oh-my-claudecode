@@ -93,6 +93,10 @@ function lockIsReclaimable(lock: string): boolean {
     return Date.now() - Date.parse(parsed.createdAt) > 30_000;
   } catch { try { return Date.now() - fs.statSync(lock).mtimeMs > 30_000; } catch { return false; } }
 }
+/** Another process held the lock of `file` until the wait ended. */
+class ManifestLockTimeout extends Error {
+  constructor(readonly file: string) { super('session-end-manifest-lock-timeout'); }
+}
 function withLock<T>(file: string, body: () => T): T {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lock = lockPath(file); const reclaim = `${lock}.reclaim`; let fd: number | undefined; const nonce = randomUUID();
@@ -116,7 +120,7 @@ function withLock<T>(file: string, body: () => T): T {
       Atomics.wait(LOCK_WAIT, 0, 0, Math.min(20, attempt + 1));
     }
   }
-  if (fd === undefined) throw new Error('session-end-manifest-lock-timeout');
+  if (fd === undefined) throw new ManifestLockTimeout(file);
   try { return body(); } finally { fs.closeSync(fd); try { const holder = JSON.parse(fs.readFileSync(lock, 'utf8')) as ManifestLock; if (holder.nonce === nonce) fs.unlinkSync(lock); } catch { /* missing or replaced lock is not ours to remove */ } }
 }
 const PROVENANCE_KEY_FILE = 'session-end-job.key';
@@ -346,10 +350,17 @@ function mutateLatest(directory: string, sessionId: string, mutate: (job: Sessio
  * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of the same round gets that round's job
  * back, completed or not. A resumed session gets a new job when its job completed, and otherwise its unfinished job is refreshed; either way
  * the flag of this end is written to the egress actions when it differs.
+ * 'busy' means that another process holds the job and does the cleanup; null means that there is no job, so nobody else does it.
  */
-export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
+export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | 'busy' | null {
   const offRecord = isOffRecordEgress({ sessionId });
-  const manifest = prepareCoreManifest(directory, sessionId, offRecord ? { ...payload, offRecord: true } : payload);
+  let manifest: SessionEndJobV1 | null;
+  try {
+    manifest = prepareCoreManifest(directory, sessionId, offRecord ? { ...payload, offRecord: true } : payload);
+  } catch (error) {
+    if (error instanceof ManifestLockTimeout) return 'busy';
+    throw error;
+  }
   if (manifest && (manifest.actions.callback.payload?.offRecord === true) !== offRecord) setSessionEndOffRecord(directory, sessionId, offRecord);
   return manifest;
 }
@@ -392,7 +403,10 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
     });
     if (result && written) updateTicket(directory, sessionId, true);
     return result;
-  } catch { return null; }
+  } catch (error) {
+    if (error instanceof ManifestLockTimeout && error.file === jobPath) throw error;
+    return null;
+  }
 }
 /** Foreground cleanup is idempotent local work; its durable result is the prerequisite for producer-grace sealing. */
 export function completeForegroundCleanup(directory: string, sessionId: string, outcome: Record<string, unknown>): SessionEndJobV1 | null {
