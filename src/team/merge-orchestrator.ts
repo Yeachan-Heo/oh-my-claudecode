@@ -3058,10 +3058,41 @@ export async function startMergeOrchestrator(
     return { recovered: commonBase };
   }
 
+  /** Record a worker's withdrawn tip; an exempt record keeps its owner's own fence lifecycle. */
+  function applyWithdrawalFence(
+    entry: WorkerEntry,
+    workerSha: string,
+    published: string,
+    ownerExempt: boolean,
+    pendingWorkerSha?: string,
+  ): boolean {
+    const withdrawn = withdrawnTips.get(entry.workerName);
+    let changed = false;
+    // A repeated check of the receivers keeps the fence it started with.
+    const repeated = pendingWorkerSha === workerSha && withdrawn?.tip === workerSha;
+    if (!repeated && (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published)) {
+      withdrawnTips.set(entry.workerName, {
+        tip: workerSha,
+        base: published,
+        ...(ownerExempt ? { ownerExempt: true } : {}),
+      });
+      changed = true;
+    } else if (ownerExempt && withdrawn && !withdrawn.ownerExempt) {
+      withdrawnTips.set(entry.workerName, { ...withdrawn, ownerExempt: true });
+      changed = true;
+    }
+    if (ownerExempt && withdrawnTipOwners.get(workerSha) !== entry.workerName) {
+      withdrawnTipOwners.set(workerSha, entry.workerName);
+      changed = true;
+    }
+    return changed;
+  }
+
   // A publication the leader lost invalidates every saved base for this worker so an older pending
   // fan-out or a later registration cannot make the withdrawn commits eligible again.
   function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string, ownerExempt = false): void {
     const pending = pendingFanOut.get(entry.workerName);
+    const pendingWorkerSha = pending?.workerSha;
     let changed = pendingFanOut.delete(entry.workerName);
     // The fence below ends once the leader has what the worker kept of this tip. The worker may also hold the leader side
     // of the publication, so both sides are remembered on their own.
@@ -3089,21 +3120,7 @@ export async function startMergeOrchestrator(
     if (pending && Object.keys(unverified).length) pendingFanOut.set(entry.workerName, { ...pending, receiverBases: unverified });
     if (settled && retireReceiver(entry.workerName)) changed = true;
     if (workerBaseShas.delete(entry.workerName)) changed = true;
-    const withdrawn = withdrawnTips.get(entry.workerName);
-    // A repeated check of the receivers keeps the fence it started with.
-    const repeated = pending?.workerSha === workerSha && withdrawn?.tip === workerSha;
-    if (!repeated && (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published)) {
-      withdrawnTips.set(entry.workerName, {
-        tip: workerSha,
-        base: published,
-        ...(ownerExempt ? { ownerExempt: true } : {}),
-      });
-      changed = true;
-    } else if (ownerExempt && withdrawn && !withdrawn.ownerExempt) {
-      withdrawnTips.set(entry.workerName, { ...withdrawn, ownerExempt: true });
-      changed = true;
-    }
-    if (ownerExempt) withdrawnTipOwners.set(workerSha, entry.workerName);
+    if (applyWithdrawalFence(entry, workerSha, published, ownerExempt, pendingWorkerSha)) changed = true;
     entry.baseSha = undefined;
     if (changed) persistState();
   }
@@ -3195,19 +3212,26 @@ export async function startMergeOrchestrator(
    * the durable record; the in-memory set stays an ancestry antichain: an existing tip is
    * dropped when the new tip contains it, and a missing object drops only its record.
    */
-  function recordMergedTip(tip: string, settled: boolean, existed: boolean): void {
+  function recordMergedTip(tip: string, settled: boolean, existed: boolean, exemptOwner?: string): void {
     let keepTip = true;
     let pruneError: unknown;
     const superseded: string[] = [];
     const missing: string[] = [];
     for (const existing of Array.from(mergedTips)) {
       if (existing === tip) continue;
+      const existingExemptOwner = withdrawnTipOwners.get(existing);
       try {
         if (isAncestor(existing, tip)) {
-          superseded.push(existing);
-          continue;
+          // An owner-exempt record cannot replace a record that is not exempt for that owner.
+          if (exemptOwner === undefined || existingExemptOwner === exemptOwner) {
+            superseded.push(existing);
+            continue;
+          }
         }
-        if (keepTip && isAncestor(tip, existing)) keepTip = false;
+        if (keepTip && isAncestor(tip, existing)
+          && (existingExemptOwner === undefined || existingExemptOwner === exemptOwner)) {
+          keepTip = false;
+        }
       } catch (err) {
         if (!isMissingObject(existing)) {
           pruneError = err;
@@ -3686,14 +3710,20 @@ export async function startMergeOrchestrator(
     const published = gitRevParseHead(config.repoRoot, leaderBranchName);
     const integrated = (published === candidate && !pendingFanOut.has(entry.workerName))
       || (isAncestor(tips.leaderSha, published) && isAncestor(tips.workerSha, published));
-    const record = (): void => {
-      recordMergedTip(tips.workerSha, publication?.recordSettled ?? false, publication?.recordExisted ?? false);
+    const record = (exemptOwner?: string): void => {
+      recordMergedTip(tips.workerSha, publication?.recordSettled ?? false, publication?.recordExisted ?? false, exemptOwner);
     };
     if (!integrated) {
+      const ownerExempt = publication !== undefined;
+      // Know the exemption before pruning refs, and persist it before refs change so a crash between
+      // this step and recordMergedTip leaves the saved exemption with the pinned records.
+      const pending = pendingFanOut.get(entry.workerName);
+      const fenceChanged = applyWithdrawalFence(entry, tips.workerSha, published, ownerExempt, pending?.workerSha);
+      if (fenceChanged) persistState();
       // The merge landed and a hook or reset undid it. Record the tip before the pending
       // state is retired so other workers carrying the same change stay withdrawn.
-      record();
-      withdrawPublication(entry, tips.workerSha, published, publication !== undefined);
+      record(ownerExempt ? entry.workerName : undefined);
+      withdrawPublication(entry, tips.workerSha, published, ownerExempt);
       return 'worker-base-unknown';
     }
     record();

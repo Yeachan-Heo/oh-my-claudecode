@@ -878,4 +878,105 @@ describe('auto-merge reset after a receiver publication', () => {
       unmerged: [{ workerName: receiver.name, reason: 'worker-base-unknown' }],
     });
   });
+
+  async function undoPublicationContainingEarlierTip() {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-m', 'leader before the worker');
+    const leaderBeforeEarlier = fixture.getBranchSha(leaderBranch);
+    const earlier = await fixture.commitFile(worker.name, 'a.txt', 'A\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(earlier)).toBe(0);
+    const leaderAfterEarlier = fixture.getBranchSha(leaderBranch);
+
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${leaderAfterEarlier}`);
+    const later = await fixture.commitFile(worker.name, 'b.txt', 'B\n');
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderAfterEarlier);
+    rmSync(hook, { force: true });
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${earlier}`))).toBe(true);
+    return { handle, worker, base, earlier, later, leaderBeforeEarlier };
+  }
+
+  it('keeps an earlier merged tip recorded when an exempt publication containing it is undone', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, earlier, later, leaderBeforeEarlier } = await undoPublicationContainingEarlierTip();
+
+    git(repoRoot, 'reset', '--hard', leaderBeforeEarlier);
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    expect(copied).not.toBe(later);
+    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderBeforeEarlier);
+    expect(existsSync(join(repoRoot, 'a.txt'))).toBe(false);
+    expect(existsSync(join(repoRoot, 'b.txt'))).toBe(false);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${earlier}`))).toBe(true);
+  }, 30_000);
+
+  it('keeps an earlier merged tip recorded when an exempt publication containing it is undone after a restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, base, earlier, later, leaderBeforeEarlier } = await undoPublicationContainingEarlierTip();
+    await drain(handle);
+
+    git(repoRoot, 'reset', '--hard', leaderBeforeEarlier);
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    expect(copied).not.toBe(later);
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 4; poll += 1) await restarted.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderBeforeEarlier);
+    expect(existsSync(join(repoRoot, 'a.txt'))).toBe(false);
+    expect(existsSync(join(repoRoot, 'b.txt'))).toBe(false);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${earlier}`))).toBe(true);
+  }, 30_000);
+
+  it('keeps a recorded tip that is an ancestor of an owner-exempt record', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-m', 'leader before exempt');
+    const leaderSha = fixture.getBranchSha(leaderBranch);
+    const ancestor = await fixture.commitFile(worker.name, 'a.txt', 'A\n');
+    await fixture.commitFile(worker.name, 'b.txt', 'B\n');
+
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${leaderSha}`);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderSha);
+    rmSync(hook, { force: true });
+
+    // Clear the withdrawal fences and publish the ancestor as non-exempt work.
+    await handle.unregisterWorker(worker.name);
+    git(worker.worktreePath, 'reset', '--hard', ancestor);
+    await handle.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(ancestor)).toBe(0);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').some((ref) => ref.endsWith(`/${ancestor}`))).toBe(true);
+
+    // A later reset and rewrite must keep the ancestor out.
+    git(repoRoot, 'reset', '--hard', leaderSha);
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    expect(copied).not.toBe(ancestor);
+    await handle.unregisterWorker(worker.name);
+    await handle.registerWorker(worker.name, leaderSha);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderSha);
+    expect(existsSync(join(repoRoot, 'a.txt'))).toBe(false);
+  }, 30_000);
 });
