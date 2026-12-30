@@ -1644,7 +1644,6 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
     // parent-directory replacements match the conversion pass that follows.
     execFileSync('git', [
       ...conversions,
-      `--attr-source=${tree}`,
       '--literal-pathspecs',
       'checkout',
       tree,
@@ -1655,6 +1654,8 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
       stdio: 'pipe',
       windowsHide: true,
       maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+      // Read .gitattributes from the target tree. Git before 2.41 ignores the variable but rejects --attr-source.
+      env: { ...process.env, GIT_ATTR_SOURCE: tree },
     });
   }
 }
