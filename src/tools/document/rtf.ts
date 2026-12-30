@@ -252,8 +252,9 @@ const CHARSET_CODEPAGES: ReadonlyMap<number, number> = new Map([
 /**
  * One entry of a font table: a font number, then its charset number in the same entry. An entry may be in its own group
  * or directly in the table, where a semicolon ends it. A word may come before the number, such as \flominor in Word.
+ * A match stops at the next font number and takes all digits of its own, so a crafted table is read in linear time.
  */
-const FONT_ENTRY = /\\f(\d+)[^{};]*?\\fcharset(\d+)/g;
+const FONT_ENTRY = /\\f(\d+)(?!\d)(?:(?!\\f\d)[^{};])*?\\fcharset(\d+)/g;
 
 /** The charset number that names no charset: the font uses the code page of the file. */
 const DEFAULT_CHARSET = 1;

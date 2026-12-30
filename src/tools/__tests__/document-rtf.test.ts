@@ -185,6 +185,21 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
   it('keeps Western text as it is', () => {
     expect(rtfText("{\\rtf1\\ansi\\ansicpg1252 caf\\'e9s \\'83R}")).toBe('cafés ƒR');
   });
+
+  it('gives a charset to the nearest font number before it', () => {
+    const fonts = '{\\fonttbl\\f0\\f1\\fcharset128 Mincho;}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}\\f0 \\'e9s\\f1 \\'83R}`)).toBe('ésコ');
+  });
+
+  it.each([
+    ['many font numbers without a charset', '\\f0'.repeat(100_000)],
+    ['one very long font number', `\\f${'1'.repeat(300_000)}`],
+  ])('reads a font table with %s in linear time', (_name, entries) => {
+    // Quadratic matching takes many seconds here; linear matching takes milliseconds.
+    const start = performance.now();
+    expect(rtfText(`{\\rtf1\\ansi{\\fonttbl${entries}}text}`)).toBe('text');
+    expect(performance.now() - start).toBeLessThan(2_000);
+  }, 120_000);
 });
 
 describe('pageOf with a table header larger than a page', () => {
