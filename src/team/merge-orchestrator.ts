@@ -1622,7 +1622,7 @@ export async function startMergeOrchestrator(
    * returned to another branch, or one of a detached HEAD that was left for the worker branch,
    * does not count unless its target was brought into the worker branch. A target the worker had
    * before the attempt brought nothing new, so it need not be in the leader. Undefined unless the
-   * HEAD reflog reaches back to originalSha, has no ambiguous entry after it, and a missing start
+   * HEAD reflog reaches back to originalSha, has no gap and no ambiguous entry after it, and a missing start
    * entry leaves originalSha in the worker tip (a rewrite without a matched start entry stays
    * unknown). `fromLeader` holds the targets that the current leader or a recorded former leader
    * tip contains; one that was removed from the leader since then proves no base. `ownRewrite` means that the worker
@@ -1639,6 +1639,9 @@ export async function startMergeOrchestrator(
     if (entries.length === 0) return undefined;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
+    // `git reflog expire --expire-unreachable` drops single entries, such as a rebase start whose target the leader dropped.
+    if (entries.slice(boundary + 1).some((entry, index) => entry.oldSha !== entries[boundary + index]!.newSha)
+      || entries[entries.length - 1]!.newSha !== workerSha) return undefined;
     // When a rebase start is what first checked out originalSha, that commit is the target and not the worker's earlier tip.
     const first = entries[boundary]!;
     const originalWasFirst = first.oldSha === originalSha || parseRebaseReflogPhase(first.message) !== 'start';
@@ -1696,7 +1699,11 @@ export async function startMergeOrchestrator(
       const current = isAncestor(target, leaderSha);
       const removed = !current && formerLeaderShas.some((sha) => isAncestor(target, sha));
       if (current || removed) fromLeader.push(target);
-      if (!current && (removed || !originalWasFirst || !isAncestor(target, originalSha))) allProven = false;
+      if (current) continue;
+      // A commit the worker itself made after originalSha is its own as well.
+      const own = isAncestor(target, originalSha) || (allProven && isAncestor(target, startedFrom)
+        && provenAmendOnlyChain(entries.slice(0, startIndex), boundary, originalSha, startedFrom, true));
+      if (removed || !originalWasFirst || !own) allProven = false;
     }
     if (counted === 0 && !isAncestor(originalSha, workerSha)) {
       if (!provenAmendOnlyChain(entries, boundary, originalSha, workerSha)) return undefined;
@@ -1739,7 +1746,9 @@ export async function startMergeOrchestrator(
     for (; index < entries.length; index += 1) {
       const entry = entries[index]!;
       if (entry.oldSha !== cursor) return false;
-      const rebased = rebasesChecked && !['none', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message));
+      // `git stash` records a reset that leaves HEAD where it was.
+      if (rebasesChecked && entry.oldSha === entry.newSha) continue;
+      const rebased = rebasesChecked && !['none', 'ambiguous', 'reset'].includes(parseRebaseReflogPhase(entry.message));
       if (!rebased && !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
       if (entry.message.startsWith('commit (amend):') && isMergeCommit(entry.oldSha)) return false;
       cursor = entry.newSha;
