@@ -2047,6 +2047,24 @@ describe('M6: restart recovery', () => {
     });
   });
 
+  it('does not repeat the rewrite notices of several held workers after a restart', async () => {
+    const [first, second] = fixture.workers;
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    for (const worker of [first, second]) git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    for (const worker of [first, second]) await fixture.commitFile(worker.name, `${worker.name}.txt`, 'worker work\n');
+    const notified = () => events().filter((event) => event.type === 'worker_base_rewritten').map((event) => event.worker);
+
+    for (let owner = 0; owner < 3; owner += 1) {
+      const handle = await start();
+      for (const worker of [first, second]) await handle.registerWorker(worker.name, reset);
+      await handle.pollOnce();
+      expect(notified()).toEqual([first.name, second.name]);
+      await drain(handle);
+    }
+  });
+
   it('tells the leader about a worker that was idle at registration once it commits', async () => {
     const worker = fixture.workers[0];
     commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
