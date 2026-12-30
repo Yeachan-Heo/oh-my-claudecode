@@ -1,7 +1,34 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+
+const fsHooks = vi.hoisted(() => ({
+  onInboxRead: null as ((filePath: string) => Promise<void> | void) | null,
+  failInboxReadWith: null as NodeJS.ErrnoException | null,
+}));
+
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  return {
+    ...actual,
+    readFile: vi.fn(async (filePath: Parameters<typeof actual.readFile>[0], options?: Parameters<typeof actual.readFile>[1]) => {
+      const pathStr = String(filePath);
+      if (pathStr.endsWith('inbox.md')) {
+        if (fsHooks.failInboxReadWith) {
+          throw fsHooks.failInboxReadWith;
+        }
+        const content = await actual.readFile(filePath, options as never);
+        if (fsHooks.onInboxRead) {
+          await fsHooks.onInboxRead(pathStr);
+        }
+        return content;
+      }
+      return actual.readFile(filePath, options as never);
+    }),
+  };
+});
+
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { formatRebaseConflictForWorker } from '../conflict-mailbox.js';
 import { writeWorkerInbox } from '../monitor.js';
@@ -45,6 +72,8 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
   }
 
   beforeEach(() => {
+    fsHooks.onInboxRead = null;
+    fsHooks.failInboxReadWith = null;
     cwd = mkdtempSync(join(tmpdir(), 'omc-inbox-notices-'));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
@@ -56,6 +85,8 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
   });
 
   afterEach(() => {
+    fsHooks.onInboxRead = null;
+    fsHooks.failInboxReadWith = null;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -78,9 +109,8 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(inbox).toContain(conflictNotice);
   });
 
-  it('preserves rebase conflict, auto-commit audit, and restart recovery notices across writeWorkerInbox without duplicating them', async () => {
+  it('preserves persistent rebase conflict and restart recovery notices across writeWorkerInbox without duplicating them', async () => {
     await appendToInbox(teamName, workerName, conflictNotice, cwd);
-    await appendToInbox(teamName, workerName, auditNotice, cwd);
     await appendToInbox(teamName, workerName, restartNotice, cwd);
 
     await writeWorkerInbox(teamName, workerName, '# Shutdown Request\n\nWrap up.', cwd);
@@ -90,7 +120,6 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(inbox).toContain('# Second Assignment');
     expect(inbox).not.toContain('# Shutdown Request');
     expect(inbox.split('### Rebase conflict: ')).toHaveLength(2);
-    expect(inbox.split('## Auto-commit audit: ')).toHaveLength(2);
     expect(inbox.split('### Runtime restart recovery — your branch is mid-rebase')).toHaveLength(2);
   });
 
@@ -117,7 +146,7 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Replacement task');
   });
 
-  it('drops the notices of a finished rebase and keeps the ones that came after it', async () => {
+  it('drops the notices of a finished rebase, delivers the auto-commit audit once, and retires it on later rewrites', async () => {
     await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
     await appendToInbox(teamName, workerName, conflictNotice, cwd);
     await appendToInbox(teamName, workerName, restartNotice, cwd);
@@ -125,11 +154,54 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     await appendToInbox(teamName, workerName, auditNotice, cwd);
 
     await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
-
     expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}`);
+
+    await teamWriteWorkerInbox(teamName, workerName, '# Later assignment', cwd);
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Later assignment');
   });
 
-  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not replace an inbox it cannot read', async () => {
+  it.each([
+    ['writeWorkerInbox', (content: string) => writeWorkerInbox(teamName, workerName, content, cwd)],
+    ['teamWriteWorkerInbox', (content: string) => teamWriteWorkerInbox(teamName, workerName, content, cwd)],
+    ['composeInitialInbox', (content: string) => composeInitialInbox(teamName, workerName, content, cwd)],
+  ])('serializes appendToInbox racing between %s read and write so notices are never lost', async (_label, writeFn) => {
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+
+    let pendingAppend: Promise<void> | undefined;
+    let appendCompletedDuringWrite = false;
+    fsHooks.onInboxRead = async () => {
+      fsHooks.onInboxRead = null;
+      pendingAppend = appendToInbox(teamName, workerName, conflictNotice, cwd).then(() => {
+        appendCompletedDuringWrite = true;
+      });
+      // Give the concurrent append ample time to attempt entering while the rewrite holds the lock.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+
+    await writeFn('# New assignment');
+    expect(appendCompletedDuringWrite).toBe(false);
+    expect(pendingAppend).toBeDefined();
+    await pendingAppend;
+
+    const inbox = readFileSync(inboxPath(), 'utf-8');
+    expect(inbox).toContain('# New assignment');
+    expect(inbox).toContain(conflictNotice);
+  });
+
+  it('rejects writes and preserves the existing inbox on non-ENOENT read errors', async () => {
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+    await appendToInbox(teamName, workerName, conflictNotice, cwd);
+    const before = readFileSync(inboxPath(), 'utf-8');
+    fsHooks.failInboxReadWith = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+
+    await expect(writeWorkerInbox(teamName, workerName, '# New', cwd)).rejects.toMatchObject({ code: 'EACCES' });
+    await expect(teamWriteWorkerInbox(teamName, workerName, '# New', cwd)).rejects.toMatchObject({ code: 'EACCES' });
+    await expect(composeInitialInbox(teamName, workerName, '# New', cwd)).rejects.toMatchObject({ code: 'EACCES' });
+
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not replace an inbox it cannot read on disk', async () => {
     await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
     await appendToInbox(teamName, workerName, conflictNotice, cwd);
     const before = readFileSync(inboxPath(), 'utf-8');

@@ -31,7 +31,7 @@ import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
-import { mergeWorkerInboxPreservingNotices, readExistingInbox } from './worker-bootstrap.js';
+import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-bootstrap.js';
 import type { CliAgentType } from './model-contract.js';
 import {
   isTerminalTeamTaskStatus,
@@ -513,8 +513,10 @@ export async function teamWriteWorkerInbox(
   cwd: string,
 ): Promise<void> {
   const p = absPath(cwd, TeamPaths.inbox(teamName, workerName));
-  const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(p), prompt);
-  await writeAtomic(p, merged);
+  await withWorkerInboxLock(p, async () => {
+    const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(p), prompt);
+    await writeAtomic(p, merged);
+  });
 }
 
 // ---------------------------------------------------------------------------

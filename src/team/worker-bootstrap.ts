@@ -5,6 +5,7 @@ import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import type { CliAgentType } from './model-contract.js';
 import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
+import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { teamStateRoot } from './state-paths.js';
 
 export interface WorkerBootstrapParams {
@@ -450,18 +451,37 @@ ${bootstrapInstructions ? `## Role Context\n${bootstrapInstructions}\n` : ''}`;
 
 export const INBOX_SECTION_DELIMITER = '\n\n---\n';
 
-const PRESERVED_INBOX_NOTICE_PREFIXES = [
+const PERSISTENT_INBOX_NOTICE_PREFIXES = [
   '### Rebase conflict: ',
-  '## Auto-commit audit: ',
   '### Runtime restart recovery — your branch is mid-rebase',
+] as const;
+
+const ONCE_AFTER_RESOLVED_NOTICE_PREFIXES = [
+  '## Auto-commit audit: ',
 ] as const;
 
 /** Appended once a rebase is over. Notices before it are not carried over when the inbox is rewritten. */
 export const REBASE_RESOLVED_NOTICE = '### Rebase resolved\n\nThe rebase notices above no longer apply.';
 
-function isPreservedInboxNotice(section: string): boolean {
+function isPersistentInboxNotice(section: string): boolean {
   const trimmed = section.trimStart();
-  return PRESERVED_INBOX_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  return PERSISTENT_INBOX_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+function isOnceAfterResolvedInboxNotice(section: string): boolean {
+  const trimmed = section.trimStart();
+  return ONCE_AFTER_RESOLVED_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+export function workerInboxLockPath(inboxPath: string): string {
+  return `${inboxPath}.lock`;
+}
+
+export async function withWorkerInboxLock<T>(
+  inboxPath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return withProcessIdentityFileLock(workerInboxLockPath(inboxPath), fn);
 }
 
 /**
@@ -479,7 +499,8 @@ export async function readExistingInbox(inboxPath: string): Promise<string> {
 /**
  * Carry over merge-orchestrator notices appended via `appendToInbox` when a
  * caller replaces a worker's `inbox.md`. Ordinary assignment sections and
- * notices of a finished rebase are dropped, and notices already present in
+ * notices of a finished rebase are dropped, one-shot post-rebase audits are
+ * carried over once and then retired, and notices already present in
  * `nextContent` are not duplicated.
  */
 export function mergeWorkerInboxPreservingNotices(
@@ -492,9 +513,14 @@ export function mergeWorkerInboxPreservingNotices(
     .split(INBOX_SECTION_DELIMITER)
     .slice(1)
     .map((section) => section.trim());
+  const resolvedIdx = appended.lastIndexOf(REBASE_RESOLVED_NOTICE);
   const preserved = appended
-    .slice(appended.lastIndexOf(REBASE_RESOLVED_NOTICE) + 1)
-    .filter(isPreservedInboxNotice);
+    .slice(resolvedIdx + 1)
+    .filter(
+      (section) =>
+        isPersistentInboxNotice(section) ||
+        (resolvedIdx >= 0 && isOnceAfterResolvedInboxNotice(section)),
+    );
   if (preserved.length === 0) return nextContent;
 
   const additions: string[] = [];
@@ -525,8 +551,10 @@ export async function composeInitialInbox(
   const finalContent = cliOutputContract && !content.includes(cliOutputContract)
     ? `${content}\n${cliOutputContract}`
     : content;
-  const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(inboxPath), finalContent);
-  await writeFile(inboxPath, merged, 'utf-8');
+  await withWorkerInboxLock(inboxPath, async () => {
+    const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(inboxPath), finalContent);
+    await writeFile(inboxPath, merged, 'utf-8');
+  });
 }
 
 /**
@@ -547,7 +575,9 @@ export async function appendToInbox(
   const inboxPath = join(teamStateRoot(cwd, safeTeam), 'workers', safeWorker, 'inbox.md');
   validateResolvedPath(inboxPath, teamStateRoot(cwd, safeTeam));
   await mkdir(dirname(inboxPath), { recursive: true });
-  await appendFile(inboxPath, `${INBOX_SECTION_DELIMITER}${message}`, 'utf-8');
+  await withWorkerInboxLock(inboxPath, async () => {
+    await appendFile(inboxPath, `${INBOX_SECTION_DELIMITER}${message}`, 'utf-8');
+  });
 }
 
 // Re-export from model-contract (single source of truth)
