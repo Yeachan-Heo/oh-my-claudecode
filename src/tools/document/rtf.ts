@@ -59,14 +59,32 @@ export function readRtf(bytes: Buffer): Document {
   let codepage: number | undefined;
   let fallbackUnits = 1;
   // \uc and the font are scoped to their group, as in the RTF specification: each open group saves them.
-  const saved: Array<{ fallbackUnits: number; fontCodepage: number | undefined }> = [];
-  let fontCodepage: number | undefined;
-  const fontCodepages = new Map<number, number>();
+  const saved: Array<{ fallbackUnits: number; fontCodepage: number | null | undefined }> = [];
+  let fontCodepage: number | null | undefined;
+  let defaultFont: number | undefined;
+  const fontCodepages = new Map<number, number | null>();
 
   const flush = (): void => {
     if (pending.length === 0) return;
     text += decodeBytes(pending, fontCodepage ?? codepage ?? DEFAULT_CODEPAGE);
     pending = [];
+  };
+
+  // An ASCII character is text, or the second byte of a double-byte character whose first byte is pending. A pair that
+  // is not in the code page is not joined, so the ASCII character is not lost.
+  const addAscii = (char: string): void => {
+    const pairCodepage = fontCodepage === undefined ? codepage : fontCodepage;
+    if (pairCodepage != null && endsInLeadByte(pending, pairCodepage)) {
+      const pair = decodeBytes([pending[pending.length - 1], char.charCodeAt(0)], pairCodepage);
+      if (!pair.includes('\ufffd')) {
+        pending.pop();
+        flush();
+        text += pair;
+        return;
+      }
+    }
+    flush();
+    text += char;
   };
 
   let i = 0;
@@ -77,7 +95,11 @@ export function readRtf(bytes: Buffer): Document {
       if (SKIPPED_GROUP.test(src)) {
         flush();
         const end = endOfGroup(src, i);
-        if (src.startsWith('{\\fonttbl', i)) fontCodepagesOf(src.slice(i, end), fontCodepages);
+        if (src.startsWith('{\\fonttbl', i)) {
+          fontCodepagesOf(src.slice(i, end), fontCodepages);
+          // \deff names the default font before the font table that holds it is read.
+          if (defaultFont !== undefined) fontCodepage = fontCodepages.get(defaultFont);
+        }
         i = end;
       } else {
         flush();
@@ -105,8 +127,7 @@ export function readRtf(bytes: Buffer): Document {
         continue;
       }
       if (next === '\\' || next === '{' || next === '}') {
-        flush();
-        text += next;
+        addAscii(next);
         i += 2;
         continue;
       }
@@ -137,9 +158,16 @@ export function readRtf(bytes: Buffer): Document {
       const value = match[2] === undefined ? undefined : Number(match[2]);
       if (name === 'ansicpg' && value !== undefined) {
         codepage = value;
+      } else if (name === 'deff' && value !== undefined) {
+        flush();
+        defaultFont = value;
+        fontCodepage = fontCodepages.get(value);
       } else if (name === 'f' && value !== undefined) {
         flush();
         fontCodepage = fontCodepages.get(value);
+      } else if (name === 'plain') {
+        flush();
+        fontCodepage = defaultFont === undefined ? undefined : fontCodepages.get(defaultFont);
       } else if (name === 'uc' && value !== undefined) {
         fallbackUnits = Math.max(0, value);
       } else if (name === 'u' && value !== undefined) {
@@ -159,8 +187,7 @@ export function readRtf(bytes: Buffer): Document {
       continue;
     }
     if (c.charCodeAt(0) < 0x80) {
-      flush();
-      text += c;
+      addAscii(c);
     } else {
       pending.push(c.charCodeAt(0));
     }
@@ -222,19 +249,42 @@ const CHARSET_CODEPAGES: ReadonlyMap<number, number> = new Map([
   [238, 1250],
 ]);
 
-/** One entry of a font table: a font number, then its charset number in the same entry. */
-const FONT_ENTRY = /\{\\f(\d+)[^{}]*?\\fcharset(\d+)/g;
+/**
+ * One entry of a font table: a font number, then its charset number in the same entry. An entry may be in its own group
+ * or directly in the table, where a semicolon ends it. A word may come before the number, such as \flominor in Word.
+ * A match stops at the next font number and takes all digits of its own, so a crafted table is read in linear time.
+ */
+const FONT_ENTRY = /\\f(\d+)(?!\d)(?:(?!\\f\d)[^{};])*?\\fcharset(\d+)/g;
 
-/** Adds the code page of each font of a font table whose charset has one. */
-function fontCodepagesOf(table: string, into: Map<number, number>): void {
+/** The charset number that names no charset: the font uses the code page of the file. */
+const DEFAULT_CHARSET = 1;
+
+/**
+ * Adds the code page of each font of a font table. A font whose charset has none (0 is Western) gets null: its bytes are
+ * read through the code page of the file, but they are not joined into double-byte characters.
+ */
+function fontCodepagesOf(table: string, into: Map<number, number | null>): void {
   for (const entry of table.matchAll(FONT_ENTRY)) {
-    const codepage = CHARSET_CODEPAGES.get(Number(entry[2]));
-    if (codepage !== undefined) into.set(Number(entry[1]), codepage);
+    const charset = Number(entry[2]);
+    if (charset !== DEFAULT_CHARSET) into.set(Number(entry[1]), CHARSET_CODEPAGES.get(charset) ?? null);
   }
+}
+
+/** Whether the last byte is the first byte of a double-byte character. It is not when it is the second byte of one. */
+function endsInLeadByte(bytes: number[], codepage: number): boolean {
+  if (codepage !== 932 && codepage !== 936 && codepage !== 949 && codepage !== 950) return false;
+  let lead = false;
+  for (const byte of bytes) {
+    // In Shift-JIS, 0xA0 to 0xDF are half-width kana, which are single bytes.
+    lead = !lead && byte > 0x80 && byte < 0xff && !(codepage === 932 && ((byte >= 0xa0 && byte < 0xe0) || byte > 0xfc));
+  }
+  return lead;
 }
 
 /** A code page that is not in CODEPAGE_LABELS is read as Windows-1252, so the rest of the text is still shown. */
 function decodeBytes(bytes: number[], codepage: number): string {
   const label = CODEPAGE_LABELS.get(codepage) ?? 'windows-1252';
-  return new TextDecoder(label).decode(Uint8Array.from(bytes));
+  const decoder = new TextDecoder(label);
+  // Some Node versions decode Windows-1252 as Latin-1, which loses 0x80 to 0x9f, unless the text is decoded as a stream.
+  return decoder.decode(Uint8Array.from(bytes), { stream: true }) + decoder.decode();
 }
