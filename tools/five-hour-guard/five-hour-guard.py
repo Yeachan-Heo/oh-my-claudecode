@@ -2887,7 +2887,7 @@ def weekly_tick(state, usage):
                 st['percent'] = pct
                 log(f'weekly reset slipped: weekly still {pct:g} %, new resume time {ts(st["resume_at"])}{read}')
             else:
-                weekly_leave(state, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)'), read)
+                weekly_leave(state, 'reset time reached' + stale_note(usage, fresh), read)
             return
         return   # in force and not over yet: nothing else happens at this tick, the pause is not entered again
     if not fresh or pct is None:
@@ -2948,7 +2948,7 @@ def model_weekly_tick(state, usage):
                 st['percent'] = current['percent']
                 log(f'model bucket {st["family"]} reset slipped: still {current["percent"]:g} %, new resume time {ts(st["resume_at"])}{read}')
             else:
-                leaves.append((bid, st, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)')))
+                leaves.append((bid, st, 'reset time reached' + stale_note(usage, fresh)))
         elif fresh and current and current['percent'] < MODEL_WEEKLY_RESUME_BELOW:
             leaves.append((bid, st, f'week reset seen early: {current["percent"]:g} %'))
     ending = {bid for bid, _st, _why in leaves}
@@ -3031,10 +3031,8 @@ def tick(state):
     if any_active(state) and (LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every):
         hook_check('pause')
     usage = read_usage()
-    other_account = False
     if any_active(state):
-        other_account = foreign_account(state, usage)
-        if other_account:
+        if foreign_account(state, usage):
             warn_data('account-other', 'the usage cache shows another account than the one the pause in force stands on: its reading neither extends nor ends the pause, and while this pause lasts no new pause starts for that other account')
             usage = not_acted_on(usage)
     else:
@@ -3074,8 +3072,7 @@ def tick(state):
                     warn_data('pause-beyond-timeout', f'the pause now lasts {state["resume_at"] - state["since"]:.0f} s, longer than the {ENTRY.MIN_TIMEOUT_S} s minimum timeout of the hook entry: '
                               f'Claude Code releases a call that has been waiting longer than the timeout of the entry, calls that arrive later are still held. Raise the timeout with five-hour-guard-settings.py add --timeout')
             else:
-                note = ' (usage cache of another account, fail-open)' if other_account else ('' if fresh else ' (cache stale, fail-open)')
-                leave_pause(state, 'reset time reached' + note)
+                leave_pause(state, 'reset time reached' + stale_note(usage, fresh))
                 return
     weekly_tick(state, usage)
     model_weekly_tick(state, usage)
@@ -3110,8 +3107,16 @@ def warn_pause_without_account(state):
 
 def not_acted_on(usage):
     """The reading with nothing the pauses may act on: the values of another account neither extend nor end a pause in force, and the
-    time-based end of each pause stays (it is the stored resume time, not a reading)."""
-    return {**usage, 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'fresh': False}
+    time-based end of each pause stays (it is the stored resume time, not a reading). other_account marks the reading for stale_note."""
+    return {**usage, 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'fresh': False, 'other_account': True}
+
+
+def stale_note(usage, fresh):
+    """The note of a pause that ends on its resume time: the reading is of another account (not_acted_on marks it), or it is not `fresh`
+    for that pause (a five-hour reading without a percentage is not). Empty when the pause could act on the reading."""
+    if usage.get('other_account'):
+        return ' (usage cache of another account, fail-open)'
+    return '' if fresh else ' (cache stale, fail-open)'
 
 
 def safe_tick(state):

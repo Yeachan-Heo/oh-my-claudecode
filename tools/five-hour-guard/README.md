@@ -341,12 +341,12 @@ judged by this. A pause that began on a reading with no identity has no `account
 
 The hook works out the account of its session and holds a call only when that account is the `account` of the pause:
 
-- the UUID of the account is `CLAUDE_CODE_ACCOUNT_UUID` when it is set;
-- otherwise, when none of `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` is set, it is `oauthAccount.accountUuid`
+- when `CLAUDE_CODE_OAUTH_TOKEN` is set, the account is the one OMC names for that token: the hash of the token, which matches a usage reading
+  written by a session with the same token. `CLAUDE_CODE_ACCOUNT_UUID` is not read then, even when it is set;
+- otherwise, when `CLAUDE_CODE_ACCOUNT_UUID` is set, the account is that UUID;
+- otherwise, when none of `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` is set, it is `oauthAccount.accountUuid`
   of the `.claude.json` that Claude Code uses: `<CLAUDE_CONFIG_DIR>/.claude.json` when `CLAUDE_CONFIG_DIR` is set, else `~/.claude.json`.
   The hook reads no other file. A `.claude.json` with no account in it means an unknown account, and the call passes;
-- a session with `CLAUDE_CODE_OAUTH_TOKEN` is recognized by that token when the usage cache was written by a session with the same token,
-  and by `CLAUDE_CODE_ACCOUNT_UUID` when that variable is set;
 - otherwise the account is unknown, and so is the account of a session with an API key. A session with `apiKeyHelper` may be taken for
   the account in `.claude.json`. An account that OMC knows only by e-mail or id is not held.
 
@@ -358,10 +358,12 @@ The hook passes a call when the pause file has no `account`, the account of the 
 the file cannot be read or is not valid JSON. It asks again at every poll, so a switch of account while a call waits releases
 that call.
 
-Two cases in which a session of the exhausted account is not held:
+A session of the exhausted account is not held when:
 
 - the reading was written by a session on `CLAUDE_CODE_OAUTH_TOKEN`: only sessions with that token wait, not the ones logged in to the same
   account in another way;
+- the reading was written by a session logged in another way: a session on `CLAUDE_CODE_OAUTH_TOKEN` does not wait, even on the same account;
+- the reading was written by a session with `ANTHROPIC_BASE_URL` set: a session without that variable does not wait;
 - OMC took the account of the reading from another `.claude.json`. It looks in the configuration directory first and then in its parent, so an
   old `~/.claude/.claude.json` with another account can name the reading when the stored login has no account of its own. Remove the old file.
 

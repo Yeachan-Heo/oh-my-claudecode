@@ -155,7 +155,7 @@ def probe_hook(with_log=True):
     log is set), where the hold cannot be seen in a log and the process must simply keep running. Nothing is added to the command (the
     hook polls every 2 s, so the release can take that long), and only the paths of the pause and the log are the probe's own."""
     import tempfile
-    env = {k: v for k, v in os.environ.items() if k not in ENTRY.PROVIDER_ENV_KEYS and k != 'CLAUDE_CODE_ACCOUNT_UUID'}   # a session of another provider is never held: the probe must not look like one
+    env = {k: v for k, v in os.environ.items() if k not in ENTRY.PROVIDER_ENV_KEYS and k not in ('CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_OAUTH_TOKEN')}   # a session of another provider is never held, and a token would name its own account: the probe must have neither
     env['CLAUDE_CODE_ACCOUNT_UUID'] = PROBE_ACCOUNT_UUID   # the probe session is on the account that the probe pause names: the hook holds only the sessions of that account
     with tempfile.TemporaryDirectory(prefix='five-hour-guard-probe-') as d:
         pause, log = os.path.join(d, 'pause.json'), os.path.join(d, 'hook.log')
