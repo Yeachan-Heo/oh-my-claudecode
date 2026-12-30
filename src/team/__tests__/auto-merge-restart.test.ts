@@ -1495,6 +1495,29 @@ describe('M6: restart recovery', () => {
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
+  it('tells the leader about undone work once the inbox can be written again', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'merged.txt', 'merged work\n');
+    await handle.pollOnce();
+    git(config.repoRoot, 'reset', '--hard', reset);
+
+    // A directory in place of the inbox makes the write fail.
+    const inboxPath = leaderInboxPath(config.teamName, config.cwd);
+    rmSync(inboxPath, { force: true });
+    mkdirSync(inboxPath, { recursive: true });
+    const withdrawn = () => events().filter((event) => event.type === 'worker_withdrawn' && event.worker === worker.name);
+    await handle.pollOnce();
+    expect(withdrawn()).toHaveLength(0);
+
+    rmSync(inboxPath, { recursive: true });
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(withdrawnNoticeCount()).toBe(1);
+    expect(withdrawn()).toHaveLength(1);
+  });
+
   it('tells the leader once when a worker is held for undone work and not again for new commits', async () => {
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);
