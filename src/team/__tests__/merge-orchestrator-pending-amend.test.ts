@@ -269,5 +269,30 @@ describe('pending registration bases after worker amendments', () => {
     expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
     expect(pendingBases(repoRoot, teamName)[worker.name]?.baseSha).toBe(base);
   }, 30_000);
-});
 
+  it('keeps an amended saved tip held when the leader dropped a commit the worker had taken in', async () => {
+    const teamName = `pending-amend-rewound-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    writeFileSync(join(repoRoot, 'removed.txt'), 'leader work\n');
+    git(repoRoot, 'add', 'removed.txt');
+    git(repoRoot, 'commit', '-qm', 'leader commit later removed');
+    const removedLeader = fixture.getBranchSha(fixture.leaderBranch);
+    git(worker.worktreePath, 'merge', '-q', '--ff-only', removedLeader);
+    await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
+    await saveUnmergedTip(config, worker.name, base);
+    const amended = amendsWorkerTip(worker, 'amended on removed leader work');
+    git(repoRoot, 'reset', '-q', '--hard', base);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 2; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(isAncestorOfLeader(amended)).toBe(false);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+  }, 30_000);
+});
