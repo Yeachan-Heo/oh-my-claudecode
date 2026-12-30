@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 
 import {
   activateTeamInstanceUnderLock,
@@ -23,6 +23,7 @@ import {
   TeamPaths,
 } from '../state-paths.js';
 import { externalWorkerPushGuardEnv } from '../external-push-guard.js';
+import { mergedTipRef } from '../merge-tip-refs.js';
 import type { TeamInstanceBinding, TeamInstanceDisposalAuthorization } from '../types.js';
 
 const AUTHORIZATION: TeamInstanceDisposalAuthorization = {
@@ -200,6 +201,175 @@ describe('team instance reservation and cleanup contract', () => {
 
     await expect(disposeTeamInstance(reservation, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
     expect(existsSync(reservation.state_root)).toBe(false);
+  });
+
+  it('removes private merged-tip refs when the team state root is disposed', async () => {
+    execFileSync('git', ['init', '-q'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd });
+    writeFileSync(join(cwd, 'work.txt'), 'work\n');
+    execFileSync('git', ['add', 'work.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd });
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    const ref = mergedTipRef(cwd, 'dispose-refs', sha);
+    execFileSync('git', ['update-ref', ref, sha], { cwd });
+    const binding = await reserveTeamInstance({ teamName: 'dispose-refs', cwd, instanceId: id('e') });
+    writeBoundConfig(binding);
+    await activate(binding);
+
+    await expect(disposeTeamInstance(binding, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+    expect(existsSync(binding.state_root)).toBe(false);
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', mergedTipRef(cwd, 'dispose-refs', '')], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe('');
+  });
+
+  it('keeps the team name reserved when merged-tip ref removal fails and retries once the lock is gone', async () => {
+    execFileSync('git', ['init', '-q', '-b', 'lead'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd });
+    writeFileSync(join(cwd, 'work.txt'), 'work\n');
+    execFileSync('git', ['add', 'work.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd });
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    const ref = mergedTipRef(cwd, 'locked-refs', sha);
+    execFileSync('git', ['update-ref', ref, sha], { cwd });
+    const binding = await reserveTeamInstance({ teamName: 'locked-refs', cwd, instanceId: id('1') });
+    writeBoundConfig(binding);
+    await activate(binding);
+
+    const gitPath = execFileSync('git', ['rev-parse', '--git-path', ref], { cwd, encoding: 'utf-8' }).trim();
+    const refPath = isAbsolute(gitPath) ? gitPath : join(cwd, gitPath);
+    mkdirSync(dirname(refPath), { recursive: true });
+    writeFileSync(`${refPath}.lock`, '');
+    await expect(disposeTeamInstance(binding, AUTHORIZATION))
+      .rejects.toMatchObject({ code: 'team_instance_remove_failed' });
+    expect(existsSync(binding.reservation_path)).toBe(true);
+    expect(execFileSync('git', ['rev-parse', ref], { cwd, encoding: 'utf-8' }).trim()).toBe(sha);
+    await expect(reserveTeamInstance({ teamName: binding.team_name, cwd, instanceId: id('2') }))
+      .rejects.toMatchObject({ code: 'team_instance_reservation_conflict' });
+
+    unlinkSync(`${refPath}.lock`);
+    await expect(retryTeamInstanceDisposal(binding, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+    expect(existsSync(binding.reservation_path)).toBe(false);
+    expect(existsSync(binding.state_root)).toBe(false);
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', mergedTipRef(cwd, 'locked-refs', '')], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe('');
+  });
+
+  it('keeps a failed-startup reservation when merged-tip ref removal fails and retries later', async () => {
+    execFileSync('git', ['init', '-q', '-b', 'lead'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd });
+    writeFileSync(join(cwd, 'work.txt'), 'work\n');
+    execFileSync('git', ['add', 'work.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd });
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    const ref = mergedTipRef(cwd, 'startup-locked-refs', sha);
+    execFileSync('git', ['update-ref', ref, sha], { cwd });
+    const binding = await reserveTeamInstance({ teamName: 'startup-locked-refs', cwd, instanceId: id('3') });
+
+    const gitPath = execFileSync('git', ['rev-parse', '--git-path', ref], { cwd, encoding: 'utf-8' }).trim();
+    const refPath = isAbsolute(gitPath) ? gitPath : join(cwd, gitPath);
+    mkdirSync(dirname(refPath), { recursive: true });
+    writeFileSync(`${refPath}.lock`, '');
+    await expect(withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, () =>
+      releaseFailedStartupReservationUnderLock(binding),
+    )).rejects.toMatchObject({ code: 'team_instance_remove_failed' });
+    expect(existsSync(binding.reservation_path)).toBe(true);
+
+    unlinkSync(`${refPath}.lock`);
+    await expect(withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, () =>
+      releaseFailedStartupReservationUnderLock(binding),
+    )).resolves.toBeUndefined();
+    expect(existsSync(binding.reservation_path)).toBe(false);
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', mergedTipRef(cwd, 'startup-locked-refs', '')], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe('');
+  });
+
+  it('disposes a team instance in a non-Git workspace', async () => {
+    const binding = await reserveTeamInstance({ teamName: 'non-git-team', cwd, instanceId: id('4') });
+    writeBoundConfig(binding);
+    await activate(binding);
+    await expect(disposeTeamInstance(binding, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+    expect(existsSync(binding.state_root)).toBe(false);
+  });
+
+  it('keeps merged-tip refs of a same-name team in another linked worktree', async () => {
+    execFileSync('git', ['init', '-q', '-b', 'lead'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd });
+    writeFileSync(join(cwd, 'work.txt'), 'work\n');
+    execFileSync('git', ['add', 'work.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd });
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    const linkedRoot = mkdtempSync(join(realpathSync(tmpdir()), 'omc-team-instance-linked-'));
+    const linked = join(linkedRoot, 'worktree');
+    try {
+      execFileSync('git', ['worktree', 'add', '-q', '-b', 'linked-lead', linked, 'HEAD'], { cwd });
+      const mainRef = mergedTipRef(cwd, 'linked-team', sha);
+      const linkedRef = mergedTipRef(linked, 'linked-team', sha);
+      expect(mainRef).not.toBe(linkedRef);
+      execFileSync('git', ['update-ref', mainRef, sha], { cwd });
+      execFileSync('git', ['update-ref', linkedRef, sha], { cwd });
+
+      const binding = await reserveTeamInstance({ teamName: 'linked-team', cwd, instanceId: id('f') });
+      writeBoundConfig(binding);
+      await activate(binding);
+      await expect(disposeTeamInstance(binding, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+
+      expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', mainRef], {
+        cwd, encoding: 'utf-8',
+      }).trim()).toBe('');
+      expect(execFileSync('git', ['rev-parse', linkedRef], {
+        cwd, encoding: 'utf-8',
+      }).trim()).toBe(sha);
+    } finally {
+      rmSync(linkedRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('removes old merged-tip refs before a same-name replacement instance starts', async () => {
+    execFileSync('git', ['init', '-q'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd });
+    writeFileSync(join(cwd, 'work.txt'), 'work\n');
+    execFileSync('git', ['add', 'work.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd });
+    const oldSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    writeFileSync(join(cwd, 'more.txt'), 'more\n');
+    execFileSync('git', ['add', 'more.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'second'], { cwd });
+    const newSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+
+    const prefix = mergedTipRef(cwd, 'replaced-refs', '');
+    const oldRef = `${prefix}${oldSha}`;
+    const newRef = `${prefix}${newSha}`;
+    execFileSync('git', ['update-ref', oldRef, oldSha], { cwd });
+    const old = await reserveTeamInstance({ teamName: 'replaced-refs', cwd, instanceId: id('a') });
+    writeBoundConfig(old);
+    await activate(old);
+
+    const failRemoval: TeamInstanceIo = {
+      removeTree: async () => { throw new Error('injected_partial_remove'); },
+    };
+    await expect(disposeTeamInstance(old, AUTHORIZATION, { io: failRemoval }))
+      .rejects.toMatchObject({ code: 'team_instance_remove_failed' });
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', prefix], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe('');
+
+    const replacement = await reserveTeamInstance({ teamName: 'replaced-refs', cwd, instanceId: id('b') });
+    writeBoundConfig(replacement);
+    await activate(replacement);
+    execFileSync('git', ['update-ref', newRef, newSha], { cwd });
+    await expect(retryTeamInstanceDisposal(old, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+    expect(existsSync(replacement.state_root)).toBe(true);
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', prefix], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe(newRef);
   });
 
   it('preserves a newer same-name instance when retrying stale detached cleanup', async () => {
