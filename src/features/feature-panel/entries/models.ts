@@ -257,7 +257,7 @@ const features: FeatureEntry[] = [
     // scripts/provider/lib/settings.cjs: roles are written only while accountPool.enabled is true.
     needs: [
       // provider-accounts-launch.cjs, which starts an account-pool session, records no roles.
-      { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-launch.cjs' },
+      { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-launch.cjs --settings <settings.json>' },
       { kind: 'feature', anyOf: ['provider-proxy'] },
     ],
     docs: 'docs/PROVIDER-WORKERS.md',
@@ -288,7 +288,11 @@ const features: FeatureEntry[] = [
         of: [
           { kind: 'feature', anyOf: ['account-pool'] },
           { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-accounts-launch.cjs' },
-          { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-launch.cjs' },
+          // This launcher does not start the proxy, and without the proxy no fallback runs.
+          {
+            kind: 'command',
+            run: 'node <plugin dir>/scripts/provider/provider-proxy.mjs start --profile <profile> && OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-launch.cjs --settings <settings.json>',
+          },
         ],
       },
     ],

@@ -243,7 +243,7 @@ describe('part 5: kind of a gap (missing, unchecked, switch)', () => {
   it('the accounts of helper agents name the launcher that records roles, also in an account-pool session', () => {
     for (const deps of [noPrograms(), depsWith({ OMC_ACCOUNT_POOL: '1' })]) {
       const text = JSON.stringify(featureOf(loadPanelWith(deps), 'provider-agent-roles').gaps);
-      expect(text).toContain('provider-launch.cjs');
+      expect(text).toContain('provider-launch.cjs --settings');
       expect(text).not.toContain('provider-accounts-launch.cjs');
     }
   });

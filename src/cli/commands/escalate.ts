@@ -191,7 +191,11 @@ Examples:
       parent.error(`omc escalate: -s raises a new escalation, but "${sub.name()}" is a subcommand name; describe the escalation with more than one word`);
     }
     if (parent.opts().dryRun) {
-      parent.error(`omc escalate: put --dry-run after the subcommand: omc escalate ${sub.name()} --dry-run`);
+      parent.error(
+        sub.name() === "stale"
+          ? "omc escalate: put --dry-run after the subcommand: omc escalate stale --dry-run"
+          : `omc escalate: "${sub.name()}" has no --dry-run`,
+      );
     }
   });
 
