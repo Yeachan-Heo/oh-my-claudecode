@@ -173,6 +173,16 @@ describe('remerge', () => {
     expect(undone(work)).toBe(false);
   });
 
+  it('does not let a default merge driver of the user hide a conflict', () => {
+    const home = join(repo, '.git', 'home');
+    mkdirSync(home);
+    writeFileSync(join(home, '.gitconfig'), '[merge]\n\tdefault = keep\n[merge "keep"]\n\tdriver = true\n');
+    for (const name of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME']) vi.stubEnv(name, home);
+    const work = commit({ 'src/a.txt': text({ 14: 'WORKER' }) });
+    const partly = commit({ 'src/a.txt': text({ 14: 'WORKER 2' }) });
+    expect(remerge(repo, work, base, partly)).not.toBe('same');
+  });
+
   it('ignores merge drivers of the checkout and writes nothing to the repository', () => {
     const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
     revert();
