@@ -128,7 +128,7 @@ export interface OrchestratorHandle {
 
 /**
  * What the leader was already told about a held worker: the base that was rewritten and the commit that looks undone.
- * `tipSha` is the held worker tip, or the base in use after the leader accepted it.
+ * `tipSha` is the worker tip at that time.
  */
 interface HeldNotice {
   baseSha?: string;
@@ -177,7 +177,7 @@ interface WorkerEntry {
   lookalikeReported?: string;
   /**
    * Worker tip at the time the leader was told about the hold. Once the leader contains it, the leader accepted it by
-   * hand. From then on it follows the base in use, so a restart does not fall back to the creation base.
+   * hand and it becomes the base. It is dropped then: an accepted tip kept across restarts could release later work.
    */
   heldTipSha?: string;
   /** The last message about this held worker could not be written and is still owed to the leader. */
@@ -857,12 +857,12 @@ export async function startMergeOrchestrator(
     tips: WorkerTips,
   ): Promise<void> {
     if (status !== 'unknown') {
-      const heldTipSha = entry.heldTipSha && status !== 'withdrawn' ? entry.baseSha : undefined;
       const changed = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined
-        || entry.heldTipSha !== heldTipSha;
+        || entry.heldTipSha !== undefined;
+      if (entry.noticeOwed) entry.consecutiveFailures = 0;
       entry.rewrittenBaseReported = undefined;
       entry.lookalikeReported = undefined;
-      entry.heldTipSha = heldTipSha;
+      entry.heldTipSha = undefined;
       entry.noticeOwed = false;
       if (changed) persistState();
     }
@@ -1172,8 +1172,7 @@ export async function startMergeOrchestrator(
     const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha];
     if (entry.heldTipSha) {
       // The worker may have picked up a later leader commit that the leader dropped since.
-      const dropped = formerLeaderCommit(tips);
-      if (!dropped || isAncestor(dropped, entry.heldTipSha)) baseCandidates.push(entry.heldTipSha);
+      if (!formerLeaderCommit(tips)) baseCandidates.push(entry.heldTipSha);
     }
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
