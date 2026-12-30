@@ -71,6 +71,10 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText("{\\rtf1\\ansi\\ansicpg932 \\'83\\\\\\'83\\{\\'83\\}}")).toBe('ソボマ');
   });
 
+  it('keeps the characters before a joined one in order', () => {
+    expect(rtfText("{\\rtf1\\ansi\\ansicpg932 \\'83\\'52\\'83s \\'b1\\'83R}")).toBe('コピ ｱコ');
+  });
+
   it('keeps the letters after a complete character, a half-width kana and an invalid pair', () => {
     expect(rtfText("{\\rtf1\\ansi\\ansicpg932 \\'83\\'52R \\'b1R \\'82@}")).toBe('コR ｱR \ufffd@');
   });
@@ -110,6 +114,11 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
   it('returns to the code page of the file at \\plain when no default font is named', () => {
     const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}\\f1\\'83R\\plain  caf\\'e9s}`)).toBe('コ cafés');
+  });
+
+  it.each(['\\plain', '\\deff1'])('reads the bytes before %s through the font they were written in', (word) => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset128 Mincho;}{\\f1\\fcharset0 Arial;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}\\f0\\'83\\'52${word}  caf\\'e9s}`)).toBe('コ cafés');
   });
 
   it('keeps the letter after a byte of a Western theme font of Word', () => {
