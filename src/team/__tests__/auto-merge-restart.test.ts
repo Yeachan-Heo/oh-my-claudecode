@@ -1495,6 +1495,87 @@ describe('M6: restart recovery', () => {
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
+  it('keeps holding undone work that was copied back to the leader and reverted again', async () => {
+    const worker = fixture.workers[0];
+    const reset = commit(config.repoRoot, 'shared.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n');
+    git(worker.worktreePath, 'reset', '--hard', reset);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const undone = commit(worker.worktreePath, 'shared.txt', 'one\nWORKER\nthree\nfour\nfive\nsix\nseven\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(undone)).toBe(0);
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await handle.pollOnce();
+    commit(config.repoRoot, 'leader.txt', 'leader work\n');
+    git(config.repoRoot, 'cherry-pick', undone);
+    git(config.repoRoot, 'revert', '--no-edit', 'HEAD');
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(newer)).toBe(1);
+    expect(readFileSync(join(config.repoRoot, 'shared.txt'), 'utf-8')).not.toContain('WORKER');
+  });
+
+  it('keeps holding undone work whose copy was removed by hand next to other leader edits', async () => {
+    const worker = fixture.workers[0];
+    const reset = commit(config.repoRoot, 'shared.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n');
+    git(worker.worktreePath, 'reset', '--hard', reset);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const undone = commit(worker.worktreePath, 'shared.txt', 'one\nWORKER\nthree\nfour\nfive\nsix\nseven\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(undone)).toBe(0);
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await handle.pollOnce();
+    commit(config.repoRoot, 'leader.txt', 'leader work\n');
+    git(config.repoRoot, 'cherry-pick', undone);
+    commit(config.repoRoot, 'shared.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nLEADER\n');
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(newer)).toBe(1);
+    expect(readFileSync(join(config.repoRoot, 'shared.txt'), 'utf-8')).not.toContain('WORKER');
+  });
+
+  it('merges a worker again after its undone work was copied back and the leader edited the file elsewhere', async () => {
+    const worker = fixture.workers[0];
+    const reset = commit(config.repoRoot, 'shared.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n');
+    git(worker.worktreePath, 'reset', '--hard', reset);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const undone = commit(worker.worktreePath, 'shared.txt', 'one\nWORKER\nthree\nfour\nfive\nsix\nseven\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(undone)).toBe(0);
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await handle.pollOnce();
+    commit(config.repoRoot, 'leader.txt', 'leader work\n');
+    git(config.repoRoot, 'cherry-pick', undone);
+    commit(config.repoRoot, 'shared.txt', 'one\nWORKER\nthree\nfour\nfive\nsix\nLEADER\n');
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(newer)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('merges a worker again when all of its undone commits were copied back, one of which reverts another', async () => {
+    const worker = fixture.workers[0];
+    const reset = commit(config.repoRoot, 'shared.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n');
+    git(worker.worktreePath, 'reset', '--hard', reset);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const first = commit(worker.worktreePath, 'shared.txt', 'one\nWORKER\nthree\nfour\nfive\nsix\nseven\n');
+    commit(worker.worktreePath, 'shared.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n');
+    const last = commit(worker.worktreePath, 'other.txt', 'other work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(last)).toBe(0);
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await handle.pollOnce();
+    commit(config.repoRoot, 'leader.txt', 'leader work\n');
+    git(config.repoRoot, 'cherry-pick', `${first}^..${last}`);
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(newer)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
   it('tells the leader about undone work once the inbox can be written again', async () => {
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);
