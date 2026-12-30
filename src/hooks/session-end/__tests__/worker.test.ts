@@ -971,7 +971,7 @@ describe('SessionEnd durable worker', () => {
     expect(getNotificationConfig).toHaveBeenCalledWith('');
   });
 
-  it('runs no foreground, team, python or reply cleanup for a job whose session started again, and still completes it', async () => {
+  it('runs no foreground, team, python or reply cleanup and writes no session summary for a job whose session started again, and still completes it', async () => {
     const directory = project();
     const sessionId = 'resumed-job-cleanup';
     const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
@@ -988,11 +988,11 @@ describe('SessionEnd durable worker', () => {
     expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
     expect(actions.cleanupSessionPython).not.toHaveBeenCalled();
     expect(actions.cleanupSessionReplies).not.toHaveBeenCalled();
-    expect(actions.exportSessionSummary).toHaveBeenCalledTimes(1);
+    expect(actions.exportSessionSummary).not.toHaveBeenCalled();
     expect(readSessionEndJob(directory, sessionId)).toMatchObject({ phase: 'complete', owner: null });
   });
 
-  it('runs every cleanup for a job whose session did not start again', async () => {
+  it('control: runs every cleanup and writes the session summary for a job whose session did not start again', async () => {
     const directory = project();
     const sessionId = 'not-resumed-job-cleanup';
     const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };

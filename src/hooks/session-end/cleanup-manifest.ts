@@ -25,6 +25,8 @@ export interface SessionEndJobV1 {
   actions: Record<SessionEndActionName, SessionEndActionState>; owner: WorkerOwner | null;
   phase: 'collecting' | 'ready' | 'processing' | 'recoverable-failure' | 'complete';
   completion?: { completedAt: string; terminalDigest: string; terminalRevision: number };
+  /** The started_at of last-start.json the job was created after, normalized to ISO. Absent when no valid record existed then, and in jobs of older builds. */
+  sessionStartedAt?: string;
   /** The job's one presence reading, recorded by its owner before the callback or notification action; absent when no switch needed it. */
   presence?: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string };
   /**
@@ -265,11 +267,15 @@ export function setSessionEndOffRecord(directory: string, sessionId: string, off
 const LAST_START_FILE = 'last-start.json';
 /**
  * True when SessionStart ran after the job was created, i.e. the session was resumed and this end is a new end.
+ * A job that stores the start it was created after is resumed by a valid start that differs from it, so a start written ahead of the
+ * clock stays comparable. A job without a stored start (an older build, or no record then) is resumed by a start later than its createdAt.
  * A missing record means no start after the job: a repeated end reuses the job, completed or not.
  */
 export function sessionStartedAfterJob(directory: string, sessionId: string, job: SessionEndJobV1): boolean {
   const started = lastStartedAt(directory, sessionId);
-  return started !== undefined && started > Date.parse(job.createdAt);
+  if (started === undefined) return false;
+  if (job.sessionStartedAt !== undefined) return started !== Date.parse(job.sessionStartedAt);
+  return started > Date.parse(job.createdAt);
 }
 
 /** The started_at of last-start.json in epoch milliseconds; undefined when the record is missing, unreadable or has no valid time. */
@@ -283,14 +289,34 @@ function lastStartedAt(directory: string, sessionId: string): number | undefined
   }
 }
 
-/**
- * createdAt of a new job: the later of now and the last start. A start written ahead of the clock (a clock stepped back, or a test)
- * would otherwise give the new job a createdAt before that start, so the job would count as resumed again and be replaced on every end.
- */
-function newJobCreatedAt(directory: string, sessionId: string): string {
-  const now = Date.now();
+/** The start a new job is created after, as the job's sessionStartedAt; left out when the record is missing or has no valid time. */
+function startedAtField(directory: string, sessionId: string): { sessionStartedAt?: string } {
   const started = lastStartedAt(directory, sessionId);
-  return new Date(started !== undefined && started > now ? started : now).toISOString();
+  return started === undefined ? {} : { sessionStartedAt: new Date(started).toISOString() };
+}
+
+/**
+ * Carries an unfinished job of a resumed session into the job that replaces it, so the new job does not wait for work the old end already
+ * did: a wiki producer that is sealed or no-op, with its capture action, and a pending or retryable chain that the new end does not set.
+ * A chain of the new end wins. A wiki capture still claimed by the worker of the old job is not copied: its claimant and runner belong to a job
+ * that is replaced, so the new job takes a fresh action with the old payload. The key of a carried or fresh action is computed over its final payload, as newAction does.
+ */
+function carryUnfinishedJob(previous: SessionEndJobV1, next: SessionEndJobV1, sessionId: string): void {
+  const rekey = (name: SessionEndActionName, action: SessionEndActionState): void => { action.idempotencyKey = digest([name, sessionId, action.payload, next.jobId]); };
+  if (['sealed', 'no-op'].includes(previous.producers.wiki.state)) {
+    next.producers.wiki = previous.producers.wiki;
+    const oldCapture = previous.actions['wiki-capture'];
+    if (oldCapture.status === 'claimed') {
+      next.actions['wiki-capture'].payload = oldCapture.payload;
+      rekey('wiki-capture', next.actions['wiki-capture']);
+    } else next.actions['wiki-capture'] = oldCapture;
+  }
+  const oldChain = previous.actions['spawn-next'];
+  const spawn = next.actions['spawn-next'];
+  if (['pending', 'retryable'].includes(oldChain.status) && oldChain.payload.chain !== undefined && spawn.payload.chain === undefined) {
+    spawn.payload = { ...spawn.payload, chain: oldChain.payload.chain };
+    rekey('spawn-next', spawn);
+  }
 }
 
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
@@ -319,7 +345,8 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
       // A repeated end of the same round reuses its job, completed or not: a completed one sends nothing twice, an unfinished one keeps its actions.
-      // A session that started again after the job was created (a resume) is a new end, so it gets a new job, completed or not.
+      // A session that started again after the job was created (a resume) is a new end, so it gets a new job, completed or not;
+      // an unfinished job of a resumed session hands its wiki intent and pending chain to that new job.
       const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
       if (existing?.phase === 'complete' && !resumed) return existing;
       if (existing && existing.phase !== 'complete' && !resumed) {
@@ -342,7 +369,9 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];
-      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: newJobCreatedAt(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
+      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
+      // Only an unfinished job of a resumed session reaches this point with an existing job; a completed one is replaced without carry-over.
+      if (existing && existing.phase !== 'complete') carryUnfinishedJob(existing, job, sessionId);
       writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
@@ -385,16 +414,16 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
     let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // Same rule as prepareCoreManifest: a repeated end reuses its job, completed or not; a session that started again after the job
-      // was created (a resume) seals its wiki intent into a new job.
+      // Same rule as prepareCoreManifest: a repeated end reuses its job, completed or not. A session that started again after a completed
+      // job (a resume) seals its wiki intent into a new job; an unfinished job is sealed into, and prepareCoreManifest replaces it when resumed.
       const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
       if (existing?.phase === 'complete' && !resumed) return existing;
-      if (!existing || resumed || existing.phase === 'complete') {
+      if (!existing || existing.phase === 'complete') {
         const now = nowIso();
         const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId, jobId)])) as SessionEndJobV1['actions'];
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
         if (payload) actions['wiki-capture'].payload = payload; else { actions['wiki-capture'].status = 'completed'; actions['wiki-capture'].completedAt = now; }
-        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: newJobCreatedAt(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
+        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
         writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
       }
       if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;

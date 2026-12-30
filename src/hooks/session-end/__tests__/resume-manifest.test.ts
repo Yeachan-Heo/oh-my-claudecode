@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -19,6 +20,11 @@ function tmp(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   roots.push(dir);
   return dir;
+}
+
+/** Same digest as cleanup-manifest.ts, to check the idempotency key of an action. */
+function digest(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
 function sessionDir(directory: string, sessionId: string): string {
@@ -211,18 +217,49 @@ describe('session-end manifest: resumed session', () => {
     expect(second!.producers.core.state).toBe('prepared');
   });
 
-  it('a wiki intent sealed after a resume and the core manifest after it share one new job', () => {
+  it('a wiki intent sealed after a resume stays in the unfinished job, and the core manifest moves it to one new job', () => {
     const directory = tmp('s5970-project-');
     const sessionId = 'resumed-unfinished-wiki-s5970';
     const first = prepareCoreManifest(directory, sessionId, {})!;
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
-    // The production order: the wiki intent is sealed first; it starts the new job, and the core manifest merges into it.
+    // The production order: the wiki intent is sealed first, into the unfinished job; the core manifest then replaces that job.
     const wiki = sealWikiManifest(directory, sessionId, { captured: true })!;
-    expect(wiki.jobId).not.toBe(first.jobId);
+    expect(wiki.jobId).toBe(first.jobId);
+    expect(wiki.producers.wiki.state).toBe('sealed');
     const core = prepareCoreManifest(directory, sessionId, {})!;
-    expect(core.jobId).toBe(wiki.jobId);
+    expect(core.jobId).not.toBe(first.jobId);
+    expect(readSessionEndJob(directory, sessionId)?.jobId).toBe(core.jobId);
     expect(core.producers).toMatchObject({ core: { state: 'prepared' }, wiki: { state: 'sealed' } });
+    expect(core.actions['wiki-capture']).toMatchObject({ status: 'pending', payload: { captured: true } });
+  });
+
+  it('a wiki capture the old worker still holds is not carried as claimed; the new job gets a pending one with the same payload', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'resumed-claimed-wiki-s5970';
+    const first = prepareCoreManifest(directory, sessionId, {})!;
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+    expect(sealWikiManifest(directory, sessionId, { captured: true })).not.toBeNull();
+    // The worker of the old job claims the capture, then the session resumes before it reports a result.
+    const now = new Date().toISOString();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner = { nonce: 'worker-old', pid: 1, processStartIdentity: 'start-old', claimedAt: now, heartbeatAt: now, leaseExpiresAt: now, runDeadlineAt: now, leaseGeneration: 1, claimedFromRevision: job.revision };
+      const capture = job.actions['wiki-capture'];
+      capture.status = 'claimed';
+      capture.attempts = 1;
+      capture.claimantNonce = 'worker-old';
+      capture.claimedAt = now;
+      capture.runner = { attempt: 1, runnerNonce: 'runner-old', phase: 'started', deadlineAt: now };
+    })).not.toBeNull();
+
+    const core = prepareCoreManifest(directory, sessionId, {})!;
+    expect(core.jobId).not.toBe(first.jobId);
+    expect(core.producers.wiki.state).toBe('sealed');
+    const capture = core.actions['wiki-capture'];
+    expect(capture).toMatchObject({ status: 'pending', attempts: 0, payload: { captured: true } });
+    expect(capture.claimantNonce).toBeUndefined();
+    expect(capture.runner).toBeUndefined();
+    expect(capture.idempotencyKey).toBe(digest(['wiki-capture', sessionId, capture.payload, core.jobId]));
   });
 
   it('a start written ahead of the clock does not make the job of the next end count as resumed again', () => {
@@ -244,5 +281,70 @@ describe('session-end manifest: resumed session', () => {
 
     expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId: first.jobId });
     expect(sealWikiManifest(directory, sessionId)).toMatchObject({ jobId: first.jobId });
+  });
+
+  it('a pending chain of the unfinished job is in the spawn-next payload of the new job, under a key of that job', () => {
+    const directory = tmp('resume-project-');
+    const sessionId = 'resumed-chain';
+    const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+
+    const second = prepareCoreManifest(directory, sessionId, {})!;
+    expect(second.jobId).not.toBe(first.jobId);
+    const spawn = second.actions['spawn-next'];
+    expect(spawn.payload).toEqual({ chain: { intentId: 'i-old' } });
+    expect(spawn.idempotencyKey).toBe(digest(['spawn-next', sessionId, spawn.payload, second.jobId]));
+  });
+
+  it('still: a chain of the new end wins over the pending chain of the unfinished job', () => {
+    const directory = tmp('resume-project-');
+    const sessionId = 'resumed-chain-wins';
+    const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+
+    const second = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-new' } })!;
+    expect(second.jobId).not.toBe(first.jobId);
+    expect(second.actions['spawn-next'].payload).toEqual({ chain: { intentId: 'i-new' } });
+  });
+
+  it('still: a chain whose action is completed is not carried into the new job', () => {
+    const directory = tmp('resume-project-');
+    const sessionId = 'resumed-chain-done';
+    const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.actions['spawn-next'].status = 'completed';
+      job.actions['spawn-next'].completedAt = new Date().toISOString();
+    })).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+
+    const second = prepareCoreManifest(directory, sessionId, {})!;
+    expect(second.jobId).not.toBe(first.jobId);
+    expect(second.actions['spawn-next'].payload).not.toHaveProperty('chain');
+  });
+
+  it('a session whose first start was written ahead of the clock counts as resumed by an earlier start with the correct time', () => {
+    const directory = tmp('resume-project-');
+    const sessionId = 'resumed-ahead-first';
+    markSessionStarted(directory, sessionId, new Date(Date.now() + 60_000));
+    const first = completeEnd(directory, sessionId);
+    // The resume carries the true clock, which is earlier than the start that was written ahead.
+    markSessionStarted(directory, sessionId, new Date(Date.now() + 1_000));
+
+    const next = prepareCoreManifest(directory, sessionId, {})!;
+    expect(next.jobId).not.toBe(first.jobId);
+    expect(next.phase).not.toBe('complete');
+    expect(sessionStartedAfterJob(directory, sessionId, next)).toBe(false);
+  });
+
+  it('still: a job without the stored start follows the createdAt rule', () => {
+    const directory = tmp('resume-project-');
+    const sessionId = 'no-stored-start';
+    const { jobId, createdAt } = completeEnd(directory, sessionId);
+    expect(readSessionEndJob(directory, sessionId)).not.toHaveProperty('sessionStartedAt');
+
+    markSessionStarted(directory, sessionId, new Date(Date.parse(createdAt) - 1_000));
+    expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId, phase: 'complete' });
+    markSessionStarted(directory, sessionId, new Date(Date.parse(createdAt) + 1_000));
+    expect(prepareCoreManifest(directory, sessionId, {})!.jobId).not.toBe(jobId);
   });
 });

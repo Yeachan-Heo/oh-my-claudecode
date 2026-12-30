@@ -40,8 +40,8 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
   } catch { return false; }
 }
 /**
- * A session that started again after its job was created is live: its state, teams, Python bridge and replies belong to it now,
- * so the cleanups of that job must not touch them. Read right before each destructive call, since a resume can land during a run.
+ * A session that started again after its job was created is live: its state, teams, Python bridge, replies and session summary belong to it
+ * now, so the cleanups and the summary of that job must not touch them. Read right before each destructive call, since a resume can land during a run.
  */
 function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
   const job = readSessionEndJob(directory, sessionId);
@@ -59,8 +59,12 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
       const recorded = manifest?.actions['foreground-cleanup'].payload.metrics;
       const durable = recorded && typeof recorded === 'object' ? { ...prepared, metrics: recorded } : prepared;
       if (!updateSessionEndActionPayload(payload.directory, payload.sessionId, authority, ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'callback', 'notification', 'openclaw'], durable)) throw new Error('foreground-payload-not-durable');
-      if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
-      legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
+      // The summary carries an ended_at of now; written for a resumed session it would mark a live session as ended.
+      const resumed = sessionResumedAfterJob(payload.directory, payload.sessionId);
+      if (!resumed) {
+        await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
+        legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
+      }
     } else if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) {
       await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
     }
