@@ -107,6 +107,11 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg932\\deff0${fonts}\\f1\\'83R\\plain  caf\\'e9s}`)).toBe('コ caf\ufffds');
   });
 
+  it('returns to the code page of the file at \\plain when no default font is named', () => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}\\f1\\'83R\\plain  caf\\'e9s}`)).toBe('コ cafés');
+  });
+
   it('keeps the letter after a byte of a Western theme font of Word', () => {
     const western = '{\\fonttbl{\\flominor\\f31506\\fbidi \\froman\\fcharset0\\fprq2 Century;}}';
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${western}\\f31506 caf\\'e9s}`)).toBe('caf\ufffds');
