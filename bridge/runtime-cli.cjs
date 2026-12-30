@@ -25138,7 +25138,7 @@ var init_conflict_mailbox = __esm({
   }
 });
 
-// src/team/undone-change.ts
+// src/team/restored-changes.ts
 function git2(cwd, ...args) {
   return (0, import_node_child_process12.execFileSync)("git", args, { cwd, stdio: "pipe", windowsHide: true, maxBuffer: MAX_BUFFER });
 }
@@ -25162,27 +25162,94 @@ function changedPaths(repoRoot, from, to) {
   }
   return changes;
 }
-function remergeFile(repoRoot, leader, base, changed) {
-  const dir = (0, import_node_fs16.mkdtempSync)((0, import_node_path18.join)((0, import_node_os4.tmpdir)(), "omc-undone-"));
+function mergeText(repoRoot, ours, base, theirs) {
+  const dir = (0, import_node_fs16.mkdtempSync)((0, import_node_path18.join)((0, import_node_os4.tmpdir)(), "omc-restored-"));
   try {
-    const ours = git2(repoRoot, "cat-file", "blob", leader);
     (0, import_node_fs16.writeFileSync)((0, import_node_path18.join)(dir, "ours"), ours);
     (0, import_node_fs16.writeFileSync)((0, import_node_path18.join)(dir, "base"), git2(repoRoot, "cat-file", "blob", base));
-    (0, import_node_fs16.writeFileSync)((0, import_node_path18.join)(dir, "theirs"), git2(repoRoot, "cat-file", "blob", changed));
+    (0, import_node_fs16.writeFileSync)((0, import_node_path18.join)(dir, "theirs"), git2(repoRoot, "cat-file", "blob", theirs));
     try {
-      return git2(dir, "merge-file", "-p", "ours", "base", "theirs").equals(ours) ? "same" : "altered";
+      return git2(dir, "merge-file", "-p", "ours", "base", "theirs");
     } catch (err) {
-      if (typeof err.status === "number") return "conflict";
+      if (typeof err.status === "number") return void 0;
       throw err;
     }
   } finally {
     (0, import_node_fs16.rmSync)(dir, { recursive: true, force: true });
   }
 }
+function leaderHasChangesOf(repoRoot, droppedSha, bases, leaderSha) {
+  if (bases.length === 0) return false;
+  const missing = changedPaths(repoRoot, leaderSha, droppedSha);
+  return bases.every((base) => {
+    for (const [path5, change] of changedPaths(repoRoot, base, droppedSha)) {
+      const leader = missing.get(path5)?.from;
+      if (!leader) continue;
+      const modes = [change.from.mode, change.to.mode, leader.mode];
+      if (!modes.every((mode) => mode === modes[0] && mode.startsWith("100"))) return false;
+      const ours = git2(repoRoot, "cat-file", "blob", leader.sha);
+      if (!mergeText(repoRoot, ours, change.from.sha, change.to.sha)?.equals(ours)) return false;
+    }
+    return true;
+  });
+}
+var import_node_child_process12, import_node_fs16, import_node_os4, import_node_path18, MAX_BUFFER;
+var init_restored_changes = __esm({
+  "src/team/restored-changes.ts"() {
+    "use strict";
+    import_node_child_process12 = require("node:child_process");
+    import_node_fs16 = require("node:fs");
+    import_node_os4 = require("node:os");
+    import_node_path18 = require("node:path");
+    MAX_BUFFER = 256 * 1024 * 1024;
+  }
+});
+
+// src/team/undone-change.ts
+function git3(cwd, ...args) {
+  return (0, import_node_child_process13.execFileSync)("git", args, { cwd, stdio: "pipe", windowsHide: true, maxBuffer: MAX_BUFFER2 });
+}
+function changedPaths2(repoRoot, from, to) {
+  const fields = git3(
+    repoRoot,
+    "diff-tree",
+    "-r",
+    "-z",
+    "--raw",
+    "--no-abbrev",
+    "--no-renames",
+    "--ignore-submodules=none",
+    from,
+    to
+  ).toString("utf-8").split("\0");
+  const changes = /* @__PURE__ */ new Map();
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const [fromMode, toMode, fromSha, toSha] = fields[i].slice(1).split(" ");
+    changes.set(fields[i + 1], { from: { mode: fromMode, sha: fromSha }, to: { mode: toMode, sha: toSha } });
+  }
+  return changes;
+}
+function remergeFile(repoRoot, leader, base, changed) {
+  const dir = (0, import_node_fs17.mkdtempSync)((0, import_node_path19.join)((0, import_node_os5.tmpdir)(), "omc-undone-"));
+  try {
+    const ours = git3(repoRoot, "cat-file", "blob", leader);
+    (0, import_node_fs17.writeFileSync)((0, import_node_path19.join)(dir, "ours"), ours);
+    (0, import_node_fs17.writeFileSync)((0, import_node_path19.join)(dir, "base"), git3(repoRoot, "cat-file", "blob", base));
+    (0, import_node_fs17.writeFileSync)((0, import_node_path19.join)(dir, "theirs"), git3(repoRoot, "cat-file", "blob", changed));
+    try {
+      return git3(dir, "merge-file", "-p", "ours", "base", "theirs").equals(ours) ? "same" : "altered";
+    } catch (err) {
+      if (typeof err.status === "number") return "conflict";
+      throw err;
+    }
+  } finally {
+    (0, import_node_fs17.rmSync)(dir, { recursive: true, force: true });
+  }
+}
 function remergePaths(repoRoot, base, commit, leaderSha) {
   const conflicts = [];
-  const missing = changedPaths(repoRoot, leaderSha, commit);
-  for (const [path5, change] of changedPaths(repoRoot, base, commit)) {
+  const missing = changedPaths2(repoRoot, leaderSha, commit);
+  for (const [path5, change] of changedPaths2(repoRoot, base, commit)) {
     const leader = missing.get(path5)?.from;
     if (!leader) continue;
     if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode && change.to.mode !== "000000")) return { altered: true, conflicts };
@@ -25194,8 +25261,8 @@ function remergePaths(repoRoot, base, commit, leaderSha) {
   return { altered: false, conflicts };
 }
 function remergeTree(repoRoot, base, commit, leaderSha) {
-  const objects = (0, import_node_path18.resolve)(repoRoot, git2(repoRoot, "rev-parse", "--git-path", "objects").toString("utf-8").replace(/\r?\n$/, ""));
-  const dir = (0, import_node_fs16.mkdtempSync)((0, import_node_path18.join)((0, import_node_os4.tmpdir)(), "omc-undone-"));
+  const objects = (0, import_node_path19.resolve)(repoRoot, git3(repoRoot, "rev-parse", "--git-path", "objects").toString("utf-8").replace(/\r?\n$/, ""));
+  const dir = (0, import_node_fs17.mkdtempSync)((0, import_node_path19.join)((0, import_node_os5.tmpdir)(), "omc-undone-"));
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
   for (const role of ["AUTHOR", "COMMITTER"]) {
     env[`GIT_${role}_NAME`] = "omc";
@@ -25205,17 +25272,17 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
   env.GIT_CONFIG_GLOBAL = "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_ATTR_NOSYSTEM = "1";
-  const run = (...args) => (0, import_node_child_process12.execFileSync)("git", args, {
+  const run = (...args) => (0, import_node_child_process13.execFileSync)("git", args, {
     cwd: dir,
     env,
     stdio: "pipe",
     windowsHide: true,
-    maxBuffer: MAX_BUFFER
+    maxBuffer: MAX_BUFFER2
   }).toString("utf-8");
   try {
     run("init", "-q", "--bare", "--template=", `--object-format=${leaderSha.length === 64 ? "sha256" : "sha1"}`, ".");
-    (0, import_node_fs16.mkdirSync)((0, import_node_path18.join)(dir, "objects", "info"), { recursive: true });
-    (0, import_node_fs16.writeFileSync)((0, import_node_path18.join)(dir, "objects", "info", "alternates"), `${objects}
+    (0, import_node_fs17.mkdirSync)((0, import_node_path19.join)(dir, "objects", "info"), { recursive: true });
+    (0, import_node_fs17.writeFileSync)((0, import_node_path19.join)(dir, "objects", "info", "alternates"), `${objects}
 `);
     const snapshot = (tree2, ...parents) => run("commit-tree", `${tree2}^{tree}`, ...parents.flatMap((parent) => ["-p", parent]), "-m", "omc").trim();
     const from = snapshot(run("rev-parse", "--verify", `${base}^{commit}`).trim());
@@ -25249,18 +25316,18 @@ function remergeTree(repoRoot, base, commit, leaderSha) {
     const altered = run("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", ours, tree).split("\0").some((path5) => path5 !== "" && !conflicted.has(path5));
     return { altered, conflicts: [...conflicted] };
   } finally {
-    (0, import_node_fs16.rmSync)(dir, { recursive: true, force: true });
+    (0, import_node_fs17.rmSync)(dir, { recursive: true, force: true });
   }
 }
 function driverSettles(repoRoot, paths, leaderSha) {
-  const dir = (0, import_node_fs16.mkdtempSync)((0, import_node_path18.join)((0, import_node_os4.tmpdir)(), "omc-undone-"));
-  const run = (args, input) => (0, import_node_child_process12.execFileSync)("git", ["-c", "core.splitIndex=false", ...args], {
+  const dir = (0, import_node_fs17.mkdtempSync)((0, import_node_path19.join)((0, import_node_os5.tmpdir)(), "omc-undone-"));
+  const run = (args, input) => (0, import_node_child_process13.execFileSync)("git", ["-c", "core.splitIndex=false", ...args], {
     cwd: repoRoot,
-    env: { ...process.env, GIT_INDEX_FILE: (0, import_node_path18.join)(dir, "index") },
+    env: { ...process.env, GIT_INDEX_FILE: (0, import_node_path19.join)(dir, "index") },
     input,
     stdio: "pipe",
     windowsHide: true,
-    maxBuffer: MAX_BUFFER
+    maxBuffer: MAX_BUFFER2
   }).toString("utf-8");
   try {
     run(["read-tree", leaderSha]);
@@ -25277,7 +25344,7 @@ function driverSettles(repoRoot, paths, leaderSha) {
     }
     return false;
   } finally {
-    (0, import_node_fs16.rmSync)(dir, { recursive: true, force: true });
+    (0, import_node_fs17.rmSync)(dir, { recursive: true, force: true });
   }
 }
 function remerge(repoRoot, base, commit, ontoSha) {
@@ -25289,7 +25356,7 @@ function remerge(repoRoot, base, commit, ontoSha) {
 function addedLines(repoRoot, from, to, gap = 0) {
   const files = [];
   let inHunk = false;
-  for (const line of git2(
+  for (const line of git3(
     repoRoot,
     "diff-tree",
     "-r",
@@ -25326,7 +25393,7 @@ function hasLine(repoRoot, commit, line) {
   const part = line.split(/[\0\uFFFD]/).reduce((longest, next) => next.length > longest.length ? next : longest).slice(0, SEARCH_TEXT_LENGTH).replace(/[\uD800-\uDBFF]$/, "");
   if (part === "") return false;
   try {
-    return git2(
+    return git3(
       repoRoot,
       "-c",
       "grep.lineNumber=false",
@@ -25360,15 +25427,15 @@ function movesLinesOf(repoRoot, commit, base, tip) {
     return length === MOVED_RUN_LENGTH && counts === isTelling || lines.some((line) => !hasLine(repoRoot, `${commit}^`, line));
   });
 }
-var import_node_child_process12, import_node_fs16, import_node_os4, import_node_path18, MAX_BUFFER, TELLING_LINE_LENGTH, isTelling, MOVED_RUN_LENGTH, MOVED_BLOCK_GAP, SEARCH_TEXT_LENGTH;
+var import_node_child_process13, import_node_fs17, import_node_os5, import_node_path19, MAX_BUFFER2, TELLING_LINE_LENGTH, isTelling, MOVED_RUN_LENGTH, MOVED_BLOCK_GAP, SEARCH_TEXT_LENGTH;
 var init_undone_change = __esm({
   "src/team/undone-change.ts"() {
     "use strict";
-    import_node_child_process12 = require("node:child_process");
-    import_node_fs16 = require("node:fs");
-    import_node_os4 = require("node:os");
-    import_node_path18 = require("node:path");
-    MAX_BUFFER = 256 * 1024 * 1024;
+    import_node_child_process13 = require("node:child_process");
+    import_node_fs17 = require("node:fs");
+    import_node_os5 = require("node:os");
+    import_node_path19 = require("node:path");
+    MAX_BUFFER2 = 256 * 1024 * 1024;
     TELLING_LINE_LENGTH = 8;
     isTelling = (line) => line.length >= TELLING_LINE_LENGTH;
     MOVED_RUN_LENGTH = 3;
@@ -25379,10 +25446,10 @@ var init_undone_change = __esm({
 
 // src/team/merge-orchestrator.ts
 function mergerWorktreePathFor(repoRoot, teamName) {
-  return (0, import_node_path19.join)(teamOmcRoot(repoRoot), "team", sanitizeName(teamName), "merger");
+  return (0, import_node_path20.join)(teamOmcRoot(repoRoot), "team", sanitizeName(teamName), "merger");
 }
 function persistedStatePath(repoRoot, teamName) {
-  return (0, import_node_path19.join)(
+  return (0, import_node_path20.join)(
     teamOmcRoot(repoRoot),
     "state",
     "team",
@@ -25391,7 +25458,7 @@ function persistedStatePath(repoRoot, teamName) {
   );
 }
 function teardownAuditPath(repoRoot, teamName) {
-  return (0, import_node_path19.join)(
+  return (0, import_node_path20.join)(
     teamOmcRoot(repoRoot),
     "state",
     "team",
@@ -25400,7 +25467,7 @@ function teardownAuditPath(repoRoot, teamName) {
   );
 }
 function orchestratorEventLogPath(repoRoot, teamName) {
-  return (0, import_node_path19.join)(
+  return (0, import_node_path20.join)(
     teamOmcRoot(repoRoot),
     "state",
     "team",
@@ -25421,7 +25488,7 @@ function assertRuntimeV2Gate() {
 }
 async function appendEvent(repoRoot, teamName, event) {
   const path5 = orchestratorEventLogPath(repoRoot, teamName);
-  await (0, import_promises18.mkdir)((0, import_node_path19.dirname)(path5), { recursive: true });
+  await (0, import_promises18.mkdir)((0, import_node_path20.dirname)(path5), { recursive: true });
   const full = {
     ts: (/* @__PURE__ */ new Date()).toISOString(),
     team: teamName,
@@ -25439,7 +25506,7 @@ function createMutex() {
   };
 }
 function gitOutput2(cwd, ...args) {
-  return (0, import_node_child_process13.execFileSync)("git", args, {
+  return (0, import_node_child_process14.execFileSync)("git", args, {
     cwd,
     encoding: "utf-8",
     stdio: "pipe",
@@ -25453,7 +25520,7 @@ function computePatchSet(cwd, include, exclude, contextLines) {
   return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
 }
 function readPatchSet(cwd, args) {
-  const diff = (0, import_node_child_process13.execFileSync)("git", ["log", ...PATCH_LOG_OPTIONS, ...args], {
+  const diff = (0, import_node_child_process14.execFileSync)("git", ["log", ...PATCH_LOG_OPTIONS, ...args], {
     cwd,
     encoding: "utf-8",
     stdio: "pipe",
@@ -25463,7 +25530,7 @@ function readPatchSet(cwd, args) {
   const byCommit = /* @__PURE__ */ new Map();
   const ids = /* @__PURE__ */ new Set();
   if (!diff.trim()) return { byCommit, ids };
-  const patchIds = (0, import_node_child_process13.execFileSync)("git", ["patch-id", "--stable"], {
+  const patchIds = (0, import_node_child_process14.execFileSync)("git", ["patch-id", "--stable"], {
     cwd,
     input: diff,
     encoding: "utf-8",
@@ -25491,14 +25558,14 @@ function gitRevParseHead(repoRoot, branch) {
 function rebaseStateDir(worktreePath) {
   const gitDir = gitOutput2(worktreePath, "rev-parse", "--absolute-git-dir");
   if (!gitDir) throw new Error("Could not resolve worktree Git directory");
-  const mergeDir = (0, import_node_path19.join)(gitDir, "rebase-merge");
-  if ((0, import_node_fs17.statSync)(mergeDir, { throwIfNoEntry: false })?.isDirectory()) return mergeDir;
-  const applyDir = (0, import_node_path19.join)(gitDir, "rebase-apply");
-  return (0, import_node_fs17.statSync)((0, import_node_path19.join)(applyDir, "rebasing"), { throwIfNoEntry: false }) ? applyDir : void 0;
+  const mergeDir = (0, import_node_path20.join)(gitDir, "rebase-merge");
+  if ((0, import_node_fs18.statSync)(mergeDir, { throwIfNoEntry: false })?.isDirectory()) return mergeDir;
+  const applyDir = (0, import_node_path20.join)(gitDir, "rebase-apply");
+  return (0, import_node_fs18.statSync)((0, import_node_path20.join)(applyDir, "rebasing"), { throwIfNoEntry: false }) ? applyDir : void 0;
 }
 function isWorktreeRegistered(repoRoot, wtPath) {
   try {
-    const out = (0, import_node_child_process13.execFileSync)("git", ["worktree", "list", "--porcelain"], {
+    const out = (0, import_node_child_process14.execFileSync)("git", ["worktree", "list", "--porcelain"], {
       cwd: repoRoot,
       encoding: "utf-8",
       stdio: "pipe",
@@ -25515,8 +25582,8 @@ function isWorktreeRegistered(repoRoot, wtPath) {
   return false;
 }
 function ensureMergerWorktree(repoRoot, mergerPath, leaderBranch) {
-  ensureDirWithMode((0, import_node_path19.dirname)(mergerPath));
-  if ((0, import_node_fs17.existsSync)(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) {
+  ensureDirWithMode((0, import_node_path20.dirname)(mergerPath));
+  if ((0, import_node_fs18.existsSync)(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) {
     let attached = true;
     try {
       gitOutput2(mergerPath, "symbolic-ref", "--quiet", "HEAD");
@@ -25525,7 +25592,7 @@ function ensureMergerWorktree(repoRoot, mergerPath, leaderBranch) {
     }
     if (attached) {
       try {
-        (0, import_node_child_process13.execFileSync)("git", ["checkout", "--force", "--detach"], {
+        (0, import_node_child_process14.execFileSync)("git", ["checkout", "--force", "--detach"], {
           cwd: mergerPath,
           stdio: "pipe",
           windowsHide: true
@@ -25537,7 +25604,7 @@ function ensureMergerWorktree(repoRoot, mergerPath, leaderBranch) {
     }
     return;
   }
-  (0, import_node_child_process13.execFileSync)("git", ["worktree", "add", "--force", "--detach", mergerPath, leaderBranch], {
+  (0, import_node_child_process14.execFileSync)("git", ["worktree", "add", "--force", "--detach", mergerPath, leaderBranch], {
     cwd: repoRoot,
     stdio: "pipe",
     windowsHide: true
@@ -25552,13 +25619,13 @@ function listCheckouts(repoRoot) {
       checkouts[checkouts.length - 1].branch = line.slice("branch ".length).trim();
     }
   }
-  return checkouts.filter((checkout) => (0, import_node_fs17.existsSync)(checkout.path) && !MERGER_CHECKOUT.test(checkout.path));
+  return checkouts.filter((checkout) => (0, import_node_fs18.existsSync)(checkout.path) && !MERGER_CHECKOUT.test(checkout.path));
 }
 function rebaseBranch(worktreePath) {
   const stateDir = rebaseStateDir(worktreePath);
   if (!stateDir) return void 0;
   try {
-    return (0, import_node_fs17.readFileSync)((0, import_node_path19.join)(stateDir, "head-name"), "utf-8").trim();
+    return (0, import_node_fs18.readFileSync)((0, import_node_path20.join)(stateDir, "head-name"), "utf-8").trim();
   } catch {
     return void 0;
   }
@@ -25596,7 +25663,7 @@ function advanceLeader(repoRoot, leaderBranch, leaderSha, mergeCommit, record) {
     if (leaderWt) {
       gitOutput2(leaderWt, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--quiet", mergeCommit);
     } else if (record) {
-      (0, import_node_child_process13.execFileSync)("git", ["update-ref", "--stdin"], {
+      (0, import_node_child_process14.execFileSync)("git", ["update-ref", "--stdin"], {
         cwd: repoRoot,
         input: [
           `update refs/heads/${leaderBranch} ${mergeCommit} ${leaderSha}`,
@@ -25705,7 +25772,7 @@ async function startMergeOrchestrator(config) {
   const drainTimeoutMs = config.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const mergerPath = mergerWorktreePathFor(config.repoRoot, config.teamName);
   const leaderBranchName = config.leaderBranch.replace(/^refs\/heads\//, "");
-  validateResolvedPath(mergerPath, (0, import_node_path19.join)(teamOmcRoot(config.repoRoot), "team"));
+  validateResolvedPath(mergerPath, (0, import_node_path20.join)(teamOmcRoot(config.repoRoot), "team"));
   ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
   await ensureLeaderInbox(config.teamName, config.cwd);
   const mergedTips = new Set(loadMergedTips(config.repoRoot, config.teamName, leaderBranchName));
@@ -25726,7 +25793,7 @@ async function startMergeOrchestrator(config) {
   let paused = false;
   const savedNotices = /* @__PURE__ */ new Map();
   try {
-    const { heldNotices } = JSON.parse((0, import_node_fs17.readFileSync)(persistedPath, "utf-8"));
+    const { heldNotices } = JSON.parse((0, import_node_fs18.readFileSync)(persistedPath, "utf-8"));
     for (const [name, notice] of Object.entries(heldNotices ?? {})) {
       if (notice && typeof notice === "object") savedNotices.set(name, notice);
     }
@@ -25863,8 +25930,8 @@ async function startMergeOrchestrator(config) {
     let originalSha = entry.lastObservedSha;
     let onto;
     try {
-      originalSha = (0, import_node_fs17.readFileSync)((0, import_node_path19.join)(rebaseDir, "orig-head"), "utf-8").trim() || originalSha;
-      const candidate = (0, import_node_fs17.readFileSync)((0, import_node_path19.join)(rebaseDir, "onto"), "utf-8").trim();
+      originalSha = (0, import_node_fs18.readFileSync)((0, import_node_path20.join)(rebaseDir, "orig-head"), "utf-8").trim() || originalSha;
+      const candidate = (0, import_node_fs18.readFileSync)((0, import_node_path20.join)(rebaseDir, "onto"), "utf-8").trim();
       if (candidate && isAncestor2(candidate, gitRevParseHead(config.repoRoot, leaderBranchName))) onto = candidate;
     } catch {
     }
@@ -25897,7 +25964,7 @@ async function startMergeOrchestrator(config) {
     return true;
   }
   function isMissingObject(sha) {
-    return (0, import_node_child_process13.execFileSync)("git", ["cat-file", "--batch-check"], {
+    return (0, import_node_child_process14.execFileSync)("git", ["cat-file", "--batch-check"], {
       cwd: config.repoRoot,
       input: sha + "\n",
       encoding: "utf-8",
@@ -26102,7 +26169,8 @@ async function startMergeOrchestrator(config) {
       const baseSha = baseCandidates[i];
       if (!baseSha) continue;
       if (isAncestor2(baseSha, workerSha) && isAncestor2(baseSha, leaderSha)) {
-        if ((i === 0 || baseSha === entry.heldTipSha) && formerLeaderCommit(tips)) continue;
+        const droppedSha = formerLeaderCommit(tips);
+        if (droppedSha && (i === 0 || baseSha === entry.heldTipSha || !leaderHasChangesOf(config.repoRoot, droppedSha, mergeBases(droppedSha, leaderSha), leaderSha))) continue;
         entry.baseSha = baseSha;
         entry.withdrawnBaseSha = void 0;
         return "eligible";
@@ -26163,8 +26231,8 @@ async function startMergeOrchestrator(config) {
           if (stateDir) {
             other.rebase = { originalSha: tips.workerSha };
             try {
-              onto = (0, import_node_fs17.readFileSync)((0, import_node_path19.join)(stateDir, "onto"), "utf-8").trim();
-              const originalSha = (0, import_node_fs17.readFileSync)((0, import_node_path19.join)(stateDir, "orig-head"), "utf-8").trim();
+              onto = (0, import_node_fs18.readFileSync)((0, import_node_path20.join)(stateDir, "onto"), "utf-8").trim();
+              const originalSha = (0, import_node_fs18.readFileSync)((0, import_node_path20.join)(stateDir, "orig-head"), "utf-8").trim();
               if (onto === tips.leaderSha && originalSha === tips.workerSha) {
                 other.rebase.onto = onto;
               }
@@ -26556,7 +26624,7 @@ ${dirtyFiles.map((f) => `- \`${f}\``).join("\n")}`;
         } catch {
         }
         const auditPath = teardownAuditPath(config.repoRoot, config.teamName);
-        await (0, import_promises18.mkdir)((0, import_node_path19.dirname)(auditPath), { recursive: true }).catch(() => void 0);
+        await (0, import_promises18.mkdir)((0, import_node_path20.dirname)(auditPath), { recursive: true }).catch(() => void 0);
         for (const u of unmerged) {
           if (!ownsService()) break;
           const row = JSON.stringify({
@@ -26596,9 +26664,9 @@ ${unmerged.map((u) => `- ${u.workerName}: ${u.reason}`).join("\n")}`;
 async function recoverFromRestart(config) {
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   let persistedShasLoaded = 0;
-  if ((0, import_node_fs17.existsSync)(persistedPath)) {
+  if ((0, import_node_fs18.existsSync)(persistedPath)) {
     try {
-      const persisted = JSON.parse((0, import_node_fs17.readFileSync)(persistedPath, "utf-8"));
+      const persisted = JSON.parse((0, import_node_fs18.readFileSync)(persistedPath, "utf-8"));
       const lastShas = persisted?.lastShas;
       if (lastShas && typeof lastShas === "object" && !Array.isArray(lastShas)) {
         persistedShasLoaded = Object.values(lastShas).filter((sha) => typeof sha === "string").length;
@@ -26648,14 +26716,14 @@ Cadence resumes once the git rebase state is gone.`;
   }
   return { orphanedRebases, persistedShasLoaded };
 }
-var import_node_child_process13, import_node_fs17, import_promises18, import_node_path19, OBJECT_SHA, HEX_SHA, liveServiceOwners, DEFAULT_POLL_INTERVAL_MS2, DEFAULT_DRAIN_TIMEOUT_MS, PATCH_LOG_OPTIONS, PATCH_BUFFER_SIZE, MERGER_CHECKOUT, UNMERGED_STATUS;
+var import_node_child_process14, import_node_fs18, import_promises18, import_node_path20, OBJECT_SHA, HEX_SHA, liveServiceOwners, DEFAULT_POLL_INTERVAL_MS2, DEFAULT_DRAIN_TIMEOUT_MS, PATCH_LOG_OPTIONS, PATCH_BUFFER_SIZE, MERGER_CHECKOUT, UNMERGED_STATUS;
 var init_merge_orchestrator = __esm({
   "src/team/merge-orchestrator.ts"() {
     "use strict";
-    import_node_child_process13 = require("node:child_process");
-    import_node_fs17 = require("node:fs");
+    import_node_child_process14 = require("node:child_process");
+    import_node_fs18 = require("node:fs");
     import_promises18 = require("node:fs/promises");
-    import_node_path19 = require("node:path");
+    import_node_path20 = require("node:path");
     init_fs_utils();
     init_safe_realpath();
     init_runtime_flags();
@@ -26668,6 +26736,7 @@ var init_merge_orchestrator = __esm({
     init_conflict_mailbox();
     init_worker_commit_cadence();
     init_merge_tip_refs();
+    init_restored_changes();
     init_undone_change();
     OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
     HEX_SHA = /^[0-9a-f]+$/;
@@ -27106,7 +27175,7 @@ var init_host_load_gate = __esm({
 
 // src/team/worker-activation-gate.ts
 async function writeAtomic3(path5, value) {
-  await (0, import_promises20.mkdir)((0, import_node_path20.dirname)(path5), { recursive: true });
+  await (0, import_promises20.mkdir)((0, import_node_path21.dirname)(path5), { recursive: true });
   const temporary = `${path5}.tmp.${process.pid}.${Date.now()}`;
   await (0, import_promises20.writeFile)(temporary, JSON.stringify(value), "utf8");
   await (0, import_promises20.rename)(temporary, path5);
@@ -27193,7 +27262,7 @@ async function runWorkerActivationGate(gate) {
         return { outcome: "binary_attestation_failed", error: message };
       }
     }
-    const child = (0, import_node_child_process14.spawn)(invocation.command, invocation.args, {
+    const child = (0, import_node_child_process15.spawn)(invocation.command, invocation.args, {
       cwd: gate.cwd,
       env: buildProviderSpawnEnvironment(providerEnv, invocation),
       stdio: "inherit",
@@ -27395,13 +27464,13 @@ async function runWorkerActivationGate(gate) {
   }
   return fenced.value;
 }
-var import_node_child_process14, import_promises20, import_node_path20;
+var import_node_child_process15, import_promises20, import_node_path21;
 var init_worker_activation_gate = __esm({
   "src/team/worker-activation-gate.ts"() {
     "use strict";
-    import_node_child_process14 = require("node:child_process");
+    import_node_child_process15 = require("node:child_process");
     import_promises20 = require("node:fs/promises");
-    import_node_path20 = require("node:path");
+    import_node_path21 = require("node:path");
     init_worker_launch_ack();
     init_process_utils();
     init_binary_attestation();
@@ -27421,26 +27490,26 @@ __export(usage_ledger_exports, {
   writeBudgetPlanOf: () => writeBudgetPlanOf
 });
 function packageFile(relative11) {
-  let dir = (0, import_node_path21.dirname)((0, import_node_url2.fileURLToPath)(importMetaUrl));
+  let dir = (0, import_node_path22.dirname)((0, import_node_url2.fileURLToPath)(importMetaUrl));
   for (let depth = 0; depth < 8; depth += 1) {
-    const candidate = (0, import_node_path21.join)(dir, relative11);
-    if ((0, import_node_fs18.existsSync)(candidate)) return candidate;
-    const parent = (0, import_node_path21.dirname)(dir);
+    const candidate = (0, import_node_path22.join)(dir, relative11);
+    if ((0, import_node_fs19.existsSync)(candidate)) return candidate;
+    const parent = (0, import_node_path22.dirname)(dir);
     if (parent === dir) break;
     dir = parent;
   }
   throw new Error(`OMC file not found in the package: ${relative11}`);
 }
 function usageLedger() {
-  ledgerModule ??= import((0, import_node_url2.pathToFileURL)(packageFile((0, import_node_path21.join)("scripts", "lib", "usage-ledger.mjs"))).href);
+  ledgerModule ??= import((0, import_node_url2.pathToFileURL)(packageFile((0, import_node_path22.join)("scripts", "lib", "usage-ledger.mjs"))).href);
   return ledgerModule;
 }
 function budgetPlan() {
-  planModule ??= import((0, import_node_url2.pathToFileURL)(packageFile((0, import_node_path21.join)("scripts", "lib", "budget-plan.mjs"))).href);
+  planModule ??= import((0, import_node_url2.pathToFileURL)(packageFile((0, import_node_path22.join)("scripts", "lib", "budget-plan.mjs"))).href);
   return planModule;
 }
 function spendLaunch() {
-  spendModule ??= import((0, import_node_url2.pathToFileURL)(packageFile((0, import_node_path21.join)("scripts", "lib", "spend-launch.mjs"))).href);
+  spendModule ??= import((0, import_node_url2.pathToFileURL)(packageFile((0, import_node_path22.join)("scripts", "lib", "spend-launch.mjs"))).href);
   return spendModule;
 }
 async function usageSummaryOf(stateRoot, options = {}) {
@@ -27471,12 +27540,12 @@ async function admitTeamStartOf(stateRoot, input) {
 async function releaseTeamStartOf(stateRoot, input) {
   (await spendLaunch()).releaseTeamStart({ stateRoot, env: process.env, ...input });
 }
-var import_node_fs18, import_node_path21, import_node_url2, ledgerModule, planModule, spendModule;
+var import_node_fs19, import_node_path22, import_node_url2, ledgerModule, planModule, spendModule;
 var init_usage_ledger = __esm({
   "src/features/usage-ledger/index.ts"() {
     "use strict";
-    import_node_fs18 = require("node:fs");
-    import_node_path21 = require("node:path");
+    import_node_fs19 = require("node:fs");
+    import_node_path22 = require("node:path");
     import_node_url2 = require("node:url");
   }
 });
