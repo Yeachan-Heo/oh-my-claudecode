@@ -75,6 +75,11 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText("{\\rtf1\\ansi\\ansicpg932 \\'83\\'52R \\'b1R \\'82@}")).toBe('コR ｱR \ufffd@');
   });
 
+  it.each([936, 950])('keeps the letter after a complete character whose second byte could start one (code page %i)', (codepage) => {
+    const bytes = codepage === 936 ? "\\'d6\\'d0" : "\\'a4\\'a4";
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg${codepage} ${bytes}A}`)).toBe('中A');
+  });
+
   it('does not join the bytes of two fonts, and joins only in the double-byte one', () => {
     const fonts = '{\\fonttbl{\\f0\\fcharset128 Mincho;}{\\f1\\fcharset238 Calibri;}}';
     const body = "\\f0\\'83R\\f1\\'b3R\\f0\\'83\\f1 R";
