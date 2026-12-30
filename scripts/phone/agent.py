@@ -478,7 +478,7 @@ async def _dial(ctx: agents.JobContext, cfg: config.PhoneConfig) -> None:
     )
     request.ringing_timeout.seconds = RINGING_S
     # LiveKit ends the call by itself when this process is gone; one minute more leaves time for the farewell.
-    request.max_call_duration.seconds = CALL_LIMIT_S + 60
+    request.max_call_duration.seconds = int(CALL_LIMIT_S) + 60
     await ctx.api.sip.create_sip_participant(request)
 
 
