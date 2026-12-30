@@ -20,6 +20,9 @@
 > **OmC가 마음에 들지만 조금 과하다고 느꼈다면 [gajae-code](https://github.com/Yeachan-Heo/gajae-code)를 써 보세요.**
 > Claude OAuth는 그대로 쓰면서 더 빠르고, 저렴하고, 단순하고, 강력합니다. OpenClaw, Hermes, Grokbot 같은 에이전트 런타임을 위한 SDK 기반 연동 방식도 제공합니다.
 
+> **OMC와 [gajae-way](https://github.com/Yeachan-Heo/gajae-way)를 같이 쓰세요.**
+> 터미널에서는 OMC를, 팀 Slack·Discord·Telegram에서는 gajae-way를 쓰면 됩니다. gajae-way는 현재 Antigravity CLI와 gajae-code로 동작하며, Claude Code 지원은 예정되어 있습니다.
+
 **Claude Code를 위한 멀티 에이전트 오케스트레이션. 학습 곡선 제로.**
 
 *Claude Code를 배우지 마세요. 그냥 OMC를 쓰세요.*

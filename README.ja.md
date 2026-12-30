@@ -17,6 +17,9 @@
 
 > **Codex ユーザーの方へ:** [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) をチェックしてください — OpenAI Codex CLI 向けの同じオーケストレーション体験を提供します。
 
+> **OMC は [gajae-way](https://github.com/Yeachan-Heo/gajae-way) と一緒に使えます。**
+> ターミナルでは OMC、チームの Slack・Discord・Telegram では gajae-way を使ってください。gajae-way は現在 Antigravity CLI と gajae-code で動作し、Claude Code への対応は予定されています。
+
 **Claude Code のためのマルチエージェント・オーケストレーション。学習コストゼロ。**
 
 *Claude Code を学ぶ必要はありません。OMC を使うだけ。*
