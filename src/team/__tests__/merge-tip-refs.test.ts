@@ -71,7 +71,7 @@ describe('merged tip ref records', () => {
     // A merge commit that was prepared but never reached the leader.
     const pendingTree = git(repo, 'merge-tree', '--write-tree', 'lead', 'worker').split('\n')[0]!.trim();
     const pendingMerge = git(repo, 'commit-tree', pendingTree, '-p', base, '-p', tip, '-m', 'pending merge');
-    expect(pinPendingMergedTip(repo, 'team-x', tip, pendingMerge)).toBe('pending');
+    expect(pinPendingMergedTip(repo, 'team-x', tip, pendingMerge, 'lead')).toBe('pending');
     expect(loadMergedTips(repo, 'team-x', 'lead')).toEqual([]);
     expect(git(repo, 'for-each-ref', '--format=%(refname)', mergedTipRef(repo, 'team-x', ''))).toBe('');
 
@@ -79,13 +79,67 @@ describe('merged tip ref records', () => {
     git(repo, 'merge', '--no-ff', '-q', '-m', 'merge worker', 'worker');
     const mergeCommit = git(repo, 'rev-parse', 'HEAD');
     git(repo, 'reset', '-q', '--hard', base);
-    expect(pinPendingMergedTip(repo, 'team-x', tip, mergeCommit)).toBe('pending');
+    expect(pinPendingMergedTip(repo, 'team-x', tip, mergeCommit, 'lead')).toBe('pending');
     expect(loadMergedTips(repo, 'team-x', 'lead')).toEqual([tip]);
     expect(git(repo, 'rev-parse', mergedTipRef(repo, 'team-x', tip))).toBe(tip);
 
     // A settled record is not downgraded to pending before another attempt.
-    expect(pinPendingMergedTip(repo, 'team-x', tip, pendingMerge)).toBe('settled');
+    expect(pinPendingMergedTip(repo, 'team-x', tip, pendingMerge, 'lead')).toBe('settled');
     expect(git(repo, 'rev-parse', mergedTipRef(repo, 'team-x', tip))).toBe(tip);
+  });
+
+  it('replaces an unlanded pending target and settles a landed pending record instead', () => {
+    const base = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'checkout', '-q', '-b', 'worker');
+    writeFileSync(join(repo, 'worker.txt'), 'worker\n');
+    git(repo, 'add', 'worker.txt');
+    git(repo, 'commit', '-q', '-m', 'worker work');
+    const tip = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'checkout', '-q', 'lead');
+    const tree = git(repo, 'merge-tree', '--write-tree', 'lead', 'worker').split('\n')[0]!.trim();
+    const firstPending = git(repo, 'commit-tree', tree, '-p', base, '-p', tip, '-m', 'first pending merge');
+    const secondPending = git(repo, 'commit-tree', tree, '-p', base, '-p', tip, '-m', 'second pending merge');
+    expect(secondPending).not.toBe(firstPending);
+
+    expect(pinPendingMergedTip(repo, 'team-x', tip, firstPending, 'lead')).toBe('pending');
+    expect(pinPendingMergedTip(repo, 'team-x', tip, secondPending, 'lead')).toBe('pending');
+    expect(git(repo, 'rev-parse', mergedTipRef(repo, 'team-x', tip))).toBe(secondPending);
+
+    // The merge lands and is reset; its reflog evidence keeps the record protected.
+    git(repo, 'merge', '--no-ff', '-q', '-m', 'merge worker', 'worker');
+    const landedMerge = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'reset', '-q', '--hard', base);
+    git(repo, 'update-ref', mergedTipRef(repo, 'team-x', tip), landedMerge);
+    const thirdPending = git(repo, 'commit-tree', tree, '-p', base, '-p', tip, '-m', 'third pending merge');
+
+    expect(pinPendingMergedTip(repo, 'team-x', tip, thirdPending, 'lead')).toBe('settled');
+    expect(git(repo, 'rev-parse', mergedTipRef(repo, 'team-x', tip))).toBe(tip);
+    expect(loadMergedTips(repo, 'team-x', 'lead')).toEqual([tip]);
+  });
+
+  it('reports merged-tip removal failures and succeeds once a ref lock is gone', () => {
+    const sha = git(repo, 'rev-parse', 'HEAD');
+    expect(pinMergedTip(repo, 'team-x', sha)).toBe(true);
+    const ref = mergedTipRef(repo, 'team-x', sha);
+    const gitPath = git(repo, 'rev-parse', '--git-path', ref);
+    const refPath = gitPath.startsWith('/') ? gitPath : join(repo, gitPath);
+    mkdirSync(join(refPath, '..'), { recursive: true });
+    writeFileSync(`${refPath}.lock`, '');
+
+    const failed = removeMergedTipRefs(repo, 'team-x');
+    expect(failed.ok).toBe(false);
+    expect(git(repo, 'rev-parse', ref)).toBe(sha);
+
+    rmSync(`${refPath}.lock`, { force: true });
+    expect(removeMergedTipRefs(repo, 'team-x')).toEqual({ ok: true });
+    expect(git(repo, 'for-each-ref', '--format=%(refname)', mergedTipRef(repo, 'team-x', ''))).toBe('');
+    // A ref that is already absent is also a successful cleanup.
+    expect(removeMergedTipRefs(repo, 'team-x')).toEqual({ ok: true });
+  });
+
+  it('treats a non-Git or missing workspace as having no merged-tip refs to remove', () => {
+    expect(removeMergedTipRefs(nonRepo, 'team-x')).toEqual({ ok: true });
+    expect(removeMergedTipRefs(join(nonRepo, 'missing-workspace'), 'team-x')).toEqual({ ok: true });
   });
 
   it('throws when merged tip refs cannot be listed', () => {

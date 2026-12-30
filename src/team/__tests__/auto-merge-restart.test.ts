@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 
 import {
@@ -709,6 +709,21 @@ describe('M6: restart recovery', () => {
     return path;
   }
 
+  function mergedTipLockPath(sha: string): string {
+    const ref = mergedTipRef(sha);
+    const gitPath = git(config.repoRoot, 'rev-parse', '--git-path', ref);
+    const path = isAbsolute(gitPath) ? gitPath : join(config.repoRoot, gitPath);
+    mkdirSync(dirname(path), { recursive: true });
+    return `${path}.lock`;
+  }
+
+  function stalePendingMerge(sha: string, message: string): string {
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const tree = git(config.repoRoot, 'merge-tree', '--write-tree', config.leaderBranch, fixture.workers[0]!.branch)
+      .split('\n')[0]!.trim();
+    return git(config.repoRoot, 'commit-tree', tree, '-p', reset, '-p', sha, '-m', message);
+  }
+
   // Git keeps objects reachable from each worktree's HEAD and reflog. The merger stays detached at the leader
   // commit it checked out, and a merge moves it to the leader before merging; the prune starts from that state.
   function pruneSuperseded(repoRoot: string, leaderSha: string): void {
@@ -1316,6 +1331,47 @@ describe('M6: restart recovery', () => {
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(ancestryStatus(sha)).toBe(0);
     expect(git(config.repoRoot, 'rev-parse', mergedTipRef(sha))).toBe(sha);
+  });
+
+  it('merges after startup could not delete an unlanded pending ref once the lock is gone', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const sha = await fixture.commitFile(worker.name, 'stale-start.txt', 'unlanded pending work\n');
+    const staleMerge = stalePendingMerge(sha, 'startup stale pending merge');
+    git(config.repoRoot, 'update-ref', mergedTipRef(sha), staleMerge);
+    const lockPath = mergedTipLockPath(sha);
+    writeFileSync(lockPath, '');
+
+    const handle = await start();
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(sha))).toBe(staleMerge);
+    unlinkSync(lockPath);
+    await handle.registerWorker(worker.name, reset);
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(sha))).toBe(sha);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('merges after an in-process unlanded pending ref could not be removed until the lock is gone', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    const sha = await fixture.commitFile(worker.name, 'stale-live.txt', 'unlanded live pending work\n');
+    const staleMerge = stalePendingMerge(sha, 'in-process stale pending merge');
+    // Simulate a pending record left behind when dropPending() could not delete it.
+    git(config.repoRoot, 'update-ref', mergedTipRef(sha), staleMerge);
+    const lockPath = mergedTipLockPath(sha);
+    writeFileSync(lockPath, '');
+
+    await handle.registerWorker(worker.name, reset);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(sha))).toBe(staleMerge);
+    unlinkSync(lockPath);
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(sha))).toBe(sha);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
   it('fails closed at start when merged tip refs cannot be listed', async () => {

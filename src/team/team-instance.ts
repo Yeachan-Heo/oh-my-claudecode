@@ -110,6 +110,13 @@ function fail(code: TeamInstanceErrorCode, message: string = code): never {
   throw new TeamInstanceError(code, message);
 }
 
+function assertMergedTipRefsRemoved(binding: TeamInstanceBinding): void {
+  const result = removeMergedTipRefs(binding.cwd, binding.team_name);
+  if (!result.ok) {
+    throw new TeamInstanceError('team_instance_remove_failed', `merged_tip_refs_remove_failed:${result.reason}`);
+  }
+}
+
 function stableJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
@@ -755,7 +762,7 @@ export async function releaseFailedStartupReservationUnderLock(
     }
   }
   if (await pathKind(binding.state_root) === 'missing') {
-    removeMergedTipRefs(binding.cwd, binding.team_name);
+    assertMergedTipRefsRemoved(binding);
   }
   try {
     await unlink(reservation.reservation_path);
@@ -896,9 +903,10 @@ async function resumeCleanupUnderLock(
 
   // The team state root holding auto-merge state has been removed for good. Remove its
   // merged-tip refs before releasing the shared name; a replacement same-name instance
-  // keeping its own state root keeps its own refs.
+  // keeping its own state root keeps its own refs. A failed removal keeps the reservation
+  // so a later retry completes cleanup before the name can be reused.
   if (await pathKind(binding.state_root) === 'missing') {
-    removeMergedTipRefs(binding.cwd, binding.team_name);
+    assertMergedTipRefsRemoved(binding);
   }
 
   // Once the original root is durably detached, the shared name is safe for a

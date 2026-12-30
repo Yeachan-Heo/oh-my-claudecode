@@ -29,6 +29,17 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+function gitFailureDetail(error: unknown): string {
+  const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
+  return stderr || (error instanceof Error ? error.message : String(error));
+}
+
+function isMissingWorkspace(error: unknown): boolean {
+  const code = (error as { code?: unknown }).code;
+  if (code === 'ENOENT' || code === 'ENOTDIR') return true;
+  return /not a git repository/i.test(gitFailureDetail(error));
+}
+
 function mergedTipRefPrefix(cwd: string, teamName: string): string {
   return `${MERGED_TIP_REF_PREFIX}${teamWorkspaceHash(cwd, teamName)}/${sanitizeName(teamName)}/`;
 }
@@ -54,6 +65,33 @@ function leaderReflogContains(cwd: string, leaderBranch: string, commit: string)
   // failure throws so the caller fails closed instead of treating it as no record.
   const entries = gitOutput(cwd, 'reflog', 'show', '--format=%H', `refs/heads/${branch}`);
   return entries.split('\n').some((line) => line.trim() === commit);
+}
+
+/** True when Git evidence shows a pending merge reached the leader branch. */
+function pendingMergeLanded(
+  cwd: string,
+  leaderBranch: string,
+  leaderSha: string,
+  tip: string,
+  target: string,
+): boolean {
+  return isAncestor(cwd, tip, leaderSha)
+    || isAncestor(cwd, target, leaderSha)
+    || leaderReflogContains(cwd, leaderBranch, target);
+}
+
+function leaderBranchSha(cwd: string, leaderBranch: string): string {
+  const branch = leaderBranch.replace(/^refs\/heads\//, '');
+  return gitOutput(cwd, 'rev-parse', `refs/heads/${branch}`);
+}
+
+function updateRefConditional(cwd: string, ref: string, target: string, previous: string): boolean {
+  try {
+    gitOutput(cwd, 'update-ref', ref, target, previous);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 interface TipRef {
@@ -121,10 +159,9 @@ export function loadMergedTips(cwd: string, teamName: string, leaderBranch: stri
   if (refs.length === 0) return [];
   const missing = missingObjects(cwd, refs.flatMap((entry) => [entry.tip, entry.target]));
   const present: string[] = [];
-  const leaderRef = `refs/heads/${leaderBranch.replace(/^refs\/heads\//, '')}`;
   let leaderSha: string | undefined;
   const currentLeader = (): string => {
-    leaderSha ??= gitOutput(cwd, 'rev-parse', leaderRef);
+    leaderSha ??= leaderBranchSha(cwd, leaderBranch);
     return leaderSha;
   };
   for (const entry of refs) {
@@ -136,10 +173,7 @@ export function loadMergedTips(cwd: string, teamName: string, leaderBranch: stri
       present.push(entry.tip);
       continue;
     }
-    const leader = currentLeader();
-    const landed = isAncestor(cwd, entry.tip, leader)
-      || isAncestor(cwd, entry.target, leader)
-      || leaderReflogContains(cwd, leaderBranch, entry.target);
+    const landed = pendingMergeLanded(cwd, leaderBranch, currentLeader(), entry.tip, entry.target);
     if (!landed) {
       unpinMergedTip(cwd, teamName, entry.tip);
       continue;
@@ -182,7 +216,10 @@ export type PendingMergedTipResult = 'pending' | 'settled' | 'failed';
 /**
  * Records a pending merge before the leader branch can move: the ref is named by
  * the worker tip and points at the merge commit. A tip that is already settled
- * keeps its existing record. Returns 'failed' when Git refuses the ref, in which
+ * keeps its existing record. An existing pending record from an earlier attempt
+ * is replaced with a compare-and-swap update only when Git evidence shows that
+ * attempt never landed; a landed record is settled to the tip instead so it is
+ * never overwritten or lost. Returns 'failed' when Git refuses the ref, in which
  * case the caller must not land the merge.
  */
 export function pinPendingMergedTip(
@@ -190,6 +227,7 @@ export function pinPendingMergedTip(
   teamName: string,
   tip: string,
   mergeCommit: string,
+  leaderBranch: string,
 ): PendingMergedTipResult {
   const ref = mergedTipRef(cwd, teamName, tip);
   // The common case is a new record: create it in one Git call. A failure
@@ -206,11 +244,19 @@ export function pinPendingMergedTip(
   } catch {
     // classify below
   }
+  const classify = (target: string | undefined): PendingMergedTipResult => {
+    if (target === tip) return 'settled';
+    if (target === mergeCommit) return 'pending';
+    return 'failed';
+  };
   try {
     const existing = readRefTarget(cwd, ref);
-    if (existing === tip) return 'settled';
-    if (existing === mergeCommit) return 'pending';
-    return 'failed';
+    if (existing === undefined) return 'failed';
+    if (existing === tip || existing === mergeCommit) return classify(existing);
+    const landed = pendingMergeLanded(cwd, leaderBranch, leaderBranchSha(cwd, leaderBranch), tip, existing);
+    const next = landed ? tip : mergeCommit;
+    if (updateRefConditional(cwd, ref, next, existing)) return landed ? 'settled' : 'pending';
+    return classify(readRefTarget(cwd, ref));
   } catch {
     return 'failed';
   }
@@ -224,21 +270,33 @@ export function unpinMergedTip(cwd: string, teamName: string, sha: string): void
   }
 }
 
-/** Remove every private merged-tip ref for a team once its auto-merge state is removed for good. */
-export function removeMergedTipRefs(cwd: string, teamName: string): void {
+export type RemoveMergedTipRefsResult =
+  | { ok: true }
+  | { ok: false; reason: string };
+
+/**
+ * Remove every private merged-tip ref for a team once its auto-merge state is
+ * removed for good. A non-Git or missing workspace has no records to remove.
+ * Listing or deletion failures are reported so disposal can keep the team name
+ * reserved and retry cleanup later.
+ */
+export function removeMergedTipRefs(cwd: string, teamName: string): RemoveMergedTipRefsResult {
   let refs: string[];
   try {
     refs = gitOutput(cwd, 'for-each-ref', '--format=%(refname)', mergedTipRefPrefix(cwd, teamName))
       .split('\n')
       .filter(Boolean);
-  } catch {
-    return;
+  } catch (error) {
+    if (isMissingWorkspace(error)) return { ok: true };
+    return { ok: false, reason: `list_failed:${gitFailureDetail(error)}` };
   }
   for (const ref of refs) {
     try {
       gitOutput(cwd, 'update-ref', '-d', ref);
-    } catch {
-      // Best effort: an undeletable ref pins objects but cannot change merge eligibility.
+    } catch (error) {
+      if (isMissingWorkspace(error)) return { ok: true };
+      return { ok: false, reason: `delete_failed:${ref}:${gitFailureDetail(error)}` };
     }
   }
+  return { ok: true };
 }

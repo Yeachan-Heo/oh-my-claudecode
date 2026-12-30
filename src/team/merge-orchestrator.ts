@@ -1228,7 +1228,7 @@ export async function startMergeOrchestrator(
         if (!result.mergeCommit) return 'worker-base-unknown';
         // Make the record durable before the leader can move. If Git refuses it,
         // report a Git failure like any other and retry on the next poll.
-        const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, result.mergeCommit);
+        const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, result.mergeCommit, leaderBranchName);
         if (pendingRecord === 'failed') throw new Error('merged_tip_ref_failed');
         const dropPending = (): void => {
           if (pendingRecord === 'pending') unpinMergedTip(config.repoRoot, config.teamName, workerSha);
