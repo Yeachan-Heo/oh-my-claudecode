@@ -265,6 +265,51 @@ describe('worker registration when the rebase-state probe fails', () => {
     expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
+  it.each([
+    ['stays blocked when the leader then removes the rebased-onto work', true],
+    ['merges when the leader keeps that work', false],
+  ])('a rebase finished while no owner was running %s', async (_name, rewind) => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `register-down-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const first = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
+    active = first;
+    await first.registerWorker(worker.name, base);
+    await first.drainAndStop();
+    active = undefined;
+
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    const leaderWork = fixture.getBranchSha(fixture.leaderBranch);
+    git(worker.worktreePath, 'rebase', fixture.leaderBranch);
+    const rewritten = fixture.getBranchSha(worker.branch);
+    if (rewind) git(repoRoot, 'reset', '--hard', base);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(leaderWork)).toBe(!rewind);
+    expect(isAncestorOfLeader(rewritten)).toBe(!rewind);
+    expect(drained.unmerged).toEqual(rewind ? [{ workerName: worker.name, reason: 'worker-base-unknown' }] : []);
+  }, 30_000);
+
   it('merges a new worker after one failed read of its branch', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);

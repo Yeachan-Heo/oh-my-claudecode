@@ -2074,9 +2074,16 @@ export async function startMergeOrchestrator(
       if (savedPendingBase) entry.pendingBase = savedPendingBase;
       const known = savedBaseSha !== undefined || savedPendingBase !== undefined || savedShas.has(workerName);
       const initialBaseSha = persistedRetired ? undefined : known ? savedBaseSha : freshWorktreeBaseSha;
+      const lastSavedSha = savedShas.get(workerName);
+      const savedTip = lastSavedSha !== undefined && OBJECT_SHA.test(lastSavedSha) ? lastSavedSha : undefined;
       let rebaseStateProbed = false;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
+        if (initialBaseSha && savedTip && savedTip !== entry.lastObservedSha) {
+          // The branch moved while no owner watched it. A finished rebase can have landed on work the leader has since
+          // removed, so the saved base stays fenced until the reflog from the saved tip proves it.
+          entry.pendingBase = { baseSha: initialBaseSha, originalSha: savedTip };
+        }
         const rebaseDir = rebaseStateDir(workerWorktreePath);
         rebaseStateProbed = true;
         if (rebaseDir) {
@@ -2094,7 +2101,7 @@ export async function startMergeOrchestrator(
           const status = workerStatus(
             entry,
             { workerSha: entry.lastObservedSha, leaderSha },
-            initialBaseSha ?? savedBaseSha,
+            entry.pendingBase ? undefined : initialBaseSha ?? savedBaseSha,
           );
           // Leave any eligible work observed during registration for the first poll.
           if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
@@ -2109,13 +2116,12 @@ export async function startMergeOrchestrator(
           // No worker tip was read, so a paused rebase cannot be ruled out. Keep the base fenced too; a later poll
           // checks the reflog from the last saved tip, or from the base itself, where a new branch starts.
           if (!entry.pendingBase && initialBaseSha) {
-            const savedTip = savedShas.get(workerName);
             entry.pendingBase = {
               baseSha: initialBaseSha,
-              originalSha: savedTip !== undefined && OBJECT_SHA.test(savedTip) ? savedTip : initialBaseSha,
+              originalSha: savedTip ?? initialBaseSha,
             };
           }
-        } else if (!entry.retiredBase) {
+        } else if (!entry.retiredBase && !entry.pendingBase) {
           // A live tip can be reconciled on a later poll or drain when Git is readable.
           entry.baseSha = initialBaseSha;
         }
