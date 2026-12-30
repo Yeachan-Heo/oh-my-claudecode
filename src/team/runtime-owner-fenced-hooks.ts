@@ -13,6 +13,8 @@ export interface OwnerGroupMember {
   startTicks: number;
   /** Present on a Git hook that left the owner's session; holds the environment marker it was fenced by. */
   hookMarker?: string;
+  /** Git started this process or one of its ancestors. */
+  startedByGit?: boolean;
 }
 
 export interface FencedOwnerHookContext {
@@ -52,7 +54,10 @@ export function inspectorProcessPids(): Set<number> {
   return pids;
 }
 
-/** Every ancestor of a process that has a terminal. A tmux server is such an ancestor, not a hook. */
+/**
+ * Every ancestor of a process that has a terminal. A tmux server the owner started is such an ancestor, not a hook.
+ * A hook that runs a command in a terminal is one too, so an ancestor that Git started is not ruled out by this.
+ */
 export function terminalAncestorPids(terminalPids: readonly number[]): Set<number> | 'unknown' {
   const ancestors = new Set<number>();
   for (const terminalPid of terminalPids) {
@@ -218,7 +223,11 @@ export function classifyFencedOwnerHook(
   if (current.startTicks !== stat.startTicks) return { status: 'exited' };
   return {
     status: 'hook',
-    member: { pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker },
+    member: {
+      pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker,
+      // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
+      startedByGit: environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX=')),
+    },
   };
 }
 

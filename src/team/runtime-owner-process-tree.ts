@@ -88,6 +88,7 @@ function scanLinuxOwnerGroup(
   let skippedOwn = false;
   let exited = false;
   let inconclusive = false;
+  let hookOrDaemon = false;
   for (const entry of entries) {
     // A process seen outside the session stays outside: no process can join an existing session of another one.
     if (!/^\d+$/.test(entry) || settled.has(entry)) continue;
@@ -153,12 +154,16 @@ function scanLinuxOwnerGroup(
       scanState.ownUnreadable = true;
     } else {
       for (const hook of pendingHooks) {
-        if (terminalAncestors.has(hook.pid)) settled.add(String(hook.pid));
-        else members.push(hook);
+        if (!terminalAncestors.has(hook.pid)) members.push(hook);
+        else if (hook.startedByGit) hookOrDaemon = true;
+        else settled.add(String(hook.pid));
       }
     }
   }
   if (members.length > 0) return { status: 'alive', members };
+  // A hook with a terminal below it can still change the repository, but a tmux server that a hook started looks the
+  // same and holds a user's sessions: block cleanup until it exits, and never kill it.
+  if (hookOrDaemon) return { status: 'unknown' };
   // An inconclusive entry is retried in the next pass; once the passes end it stays unknown.
   if (inconclusive) return null;
   // An entry of our own user might still be in the session, so an empty group is not proof of a stopped session.

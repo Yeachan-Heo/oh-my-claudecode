@@ -1,8 +1,8 @@
 // Regression: a detached owner's Git hook can leave the owner's session with setsid while keeping
 // the runtime instance marker. Such a hook must fence cleanup until it exits or is killed.
 
-import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -243,10 +243,12 @@ describe.skipIf(process.platform !== 'linux')('fenced owner hooks that left the 
       });
       setInterval(() => {}, 1000);
     `;
-    const daemonEnv = {
+    const daemonEnv: NodeJS.ProcessEnv = {
       ...process.env,
       [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId,
     };
+    // The owner starts this daemon itself, even if the test suite runs inside a Git hook.
+    delete daemonEnv.GIT_PREFIX;
     const daemon = spawnSetsidProcess(
       root, daemonEnv, [process.execPath, '-e', daemonScript],
     );
@@ -283,6 +285,74 @@ describe.skipIf(process.platform !== 'linux')('fenced owner hooks that left the 
     expect(readLinuxProcStat(daemon.pid)?.state).not.toMatch(/^[ZX]$/);
     expect(() => process.kill(daemon.pid, 0)).not.toThrow();
     expect(readLinuxProcStat(terminalPid)?.tty).not.toBe(0);
+  }, 20_000);
+
+  it('blocks on a Git hook that runs a command in a terminal, ends other hooks, and never kills it', async () => {
+    const root = tempDir('omc-fenced-pty-hook-');
+    const instanceId = 'fenced-instance-pty-hook';
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const hookPidFile = join(root, 'hook.pid');
+    const terminalPidFile = join(root, 'terminal.pid');
+    const hookScript = join(root, 'hook.cjs');
+    writeFileSync(hookScript, `
+      const { spawn } = require('node:child_process');
+      require('node:fs').writeFileSync(${JSON.stringify(hookPidFile)}, String(process.pid));
+      spawn('script', ['-qec', 'echo $$ > ${terminalPidFile}; exec sleep 60', '/dev/null'], { stdio: 'ignore' });
+      setInterval(() => {}, 1000);
+    `);
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId };
+    delete env.GIT_PREFIX;
+    const git = (...args: string[]) => execFileSync(
+      'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env, stdio: 'ignore' },
+    );
+    git('init');
+    git('commit', '--allow-empty', '-m', 'base');
+    const hook = join(root, '.git', 'hooks', 'post-checkout');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hook, `#!/bin/sh\nsetsid '${process.execPath}' '${hookScript}' </dev/null >/dev/null 2>&1 &\n`);
+    chmodSync(hook, 0o755);
+    git('checkout', '-b', 'next');
+    const readPid = (file: string): number => {
+      try {
+        return Number(readFileSync(file, 'utf8').trim());
+      } catch {
+        return 0;
+      }
+    };
+    await waitFor(() => readPid(hookPidFile) > 0);
+    const hookPid = readPid(hookPidFile);
+    try {
+      await waitFor(() => {
+        const terminalPid = readPid(terminalPidFile);
+        const stat = terminalPid > 0 ? readLinuxProcStat(terminalPid) : null;
+        return stat !== null && stat.tty !== 0;
+      });
+      const inspect = () => inspectServiceOwnerGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+      );
+      const terminate = () => terminateServiceOwnerProcessGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+      );
+      expect(inspect().status).toBe('unknown');
+
+      const other = spawnSetsidHook(root, env, instanceId);
+      await waitForSessionLeader(other.pid);
+      await waitForHookMarker(other.pid, instanceId);
+      expect(inspect()).toMatchObject({ status: 'ours-running', pids: [other.pid] });
+      await expect(terminate()).resolves.toBe('unknown');
+      await other.exit;
+      expect(readLinuxProcStat(hookPid)?.state).not.toMatch(/^[ZX]$/);
+
+      process.kill(-hookPid, 'SIGKILL');
+      await waitFor(() => inspect().status === 'stopped');
+      await expect(terminate()).resolves.toBe('already-dead');
+    } finally {
+      try {
+        process.kill(-hookPid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
   }, 20_000);
 
   it('finds and kills a surviving marked hook when the owner PID was reused, leaving the replacement group alive', async () => {
