@@ -165,6 +165,9 @@ export function readRtf(bytes: Buffer): Document {
       } else if (name === 'f' && value !== undefined) {
         flush();
         fontCodepage = fontCodepages.get(value);
+      } else if (name === 'plain') {
+        flush();
+        fontCodepage = defaultFont === undefined ? undefined : fontCodepages.get(defaultFont);
       } else if (name === 'uc' && value !== undefined) {
         fallbackUnits = Math.max(0, value);
       } else if (name === 'u' && value !== undefined) {
