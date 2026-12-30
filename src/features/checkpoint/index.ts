@@ -1453,10 +1453,36 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
 }
 
 /**
- * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone stays out:
- * it would come back as a staged empty file. Each flag has its own try, so a failure of one does not skip the other.
+ * Sets intent-to-add entries for files that git cannot reach, for example under a directory without search permission. `git add -N`
+ * needs a file only for its name and mode, so it runs in a temporary work tree that holds an empty file for each record.
  */
-function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags): void {
+function addUnreachable(repo: Repo, records: readonly Buffer[], nameOf: (record: Buffer) => string): void {
+  const workTree = mkdtempSync(join(tmpdir(), "omc-git-"));
+  try {
+    const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"], { detached: false });
+    for (const mode of ["100644", "100755"]) {
+      const names = records.filter((record) => record.toString("latin1", 0, 6) === mode).map(nameOf);
+      if (names.length === 0) continue;
+      for (const name of names) {
+        mkdirSync(dirname(join(workTree, name)), { recursive: true });
+        writeFileSync(join(workTree, name), "");
+      }
+      const options = ["-N", "-f", ...(isSparseCheckout(repo) ? ["--sparse"] : []), mode === "100755" ? "--chmod=+x" : "--chmod=-x"];
+      gitBytes(repo, [`--git-dir=${gitDir}`, `--work-tree=${workTree}`, "add", ...options, "--", ...names.map((name) => `:(literal)${name}`)], {
+        detached: false,
+      });
+    }
+  } finally {
+    rmSync(workTree, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone (ENOENT,
+ * ENOTDIR, or in `removed`, the files this rollback deleted) stays out: it would come back as a staged empty file. Each step after the
+ * first has its own try, so a failure of one does not skip the others.
+ */
+function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): void {
   const put = (records: readonly Buffer[]): void => {
     if (records.length === 0) return;
     gitBytes(repo, ["update-index", "-z", "--index-info"], {
@@ -1468,19 +1494,27 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
   put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
   // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
   const intentToAdd = new Map<string, Buffer[]>();
+  const unreachable: Buffer[] = [];
   for (const record of dropped) {
-    if (!flags.intentToAdd.has(nameOf(record))) continue;
-    // A file that cannot be stat'ed (EACCES, ENOTDIR, ...) is treated like a missing one, so the other entries still restore.
+    if (!flags.intentToAdd.has(nameOf(record)) || removed.has(nameOf(record))) continue;
     let stats: Stats | undefined;
     try {
       stats = lstatSync(join(repo.cwd, nameOf(record)), { throwIfNoEntry: false });
-    } catch {
+    } catch (error) {
+      // ENOENT and ENOTDIR mean the file is gone. After any other failure, such as EACCES, it may still be there.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") unreachable.push(record);
       continue;
     }
     if (stats === undefined || !(stats.isFile() || stats.isSymbolicLink())) continue;
     const mode = record.toString("latin1", 0, 6);
     const chmod = !stats.isFile() ? "" : mode === "100755" ? "--chmod=+x" : mode === "100644" ? "--chmod=-x" : "";
     intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
+  }
+  try {
+    if (unreachable.length > 0) addUnreachable(repo, unreachable, nameOf);
+  } catch {
+    /* the first error is the one to report */
   }
   for (const [chmod, records] of intentToAdd) {
     try {
@@ -1517,6 +1551,7 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
   const dropFromIndex = [...plan.remove, ...plan.kept];
   let dropped: Buffer[] = [];
   let flags: IndexFlags = { intentToAdd: new Set(), skipWorktree: [] };
+  const removed = new Set<string>();
   if (dropFromIndex.length > 0) {
     // The kept files leave the index too, with the removed ones: a staged or committed kept file would otherwise be deleted by the restore,
     // which takes the index to the checkpoint's tree and, without overlay, deletes what that tree lacks. Only the index entry goes; the
@@ -1540,6 +1575,7 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
       }
       // unlink never follows a link: a symlink is removed itself and its target stays.
       if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })) unlinkSync(join(repo.cwd, file));
+      removed.add(file);
       for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) dirs.add(dir);
     }
     // Deepest first, so a directory is empty by the time its turn comes; one that still holds something is kept.
@@ -1558,7 +1594,7 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
     // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back, with their flags.
     if (dropped.length > 0) {
       try {
-        restoreIndexEntries(repo, dropped, flags);
+        restoreIndexEntries(repo, dropped, flags, removed);
       } catch {
         /* the first error is the one to report */
       }
