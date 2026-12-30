@@ -1816,9 +1816,19 @@ describe('M6: restart recovery', () => {
     const leaderFile = git(config.repoRoot, 'show', `${config.leaderBranch}:lines.txt`);
     expect(leaderFile).toContain('leader line 6');
     expect(leaderFile).not.toContain('worker line 4');
-    expect(await drain(handle)).toEqual({
-      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
-    });
+    const copy = fixture.getBranchSha(worker.branch);
+    expect(leaderInbox()).toContain(`Commit ${copy} on`);
+    expect(leaderInbox()).toContain(`makes the same edit as ${merged}`);
+    await handle.pollOnce();
+    expect(leaderInbox().split('makes the same edit as').length - 1).toBe(1);
+
+    // The leader accepts the edit by hand, and automatic merging resumes.
+    git(config.repoRoot, 'merge', '--no-edit', worker.branch);
+    await handle.pollOnce();
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
   it('tells the leader once when a rewritten leader leaves the worker on its old base', async () => {
@@ -1947,6 +1957,35 @@ describe('M6: restart recovery', () => {
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
     });
+  });
+
+  it('does not bring a dropped leader commit back when a similar undone edit is restored', async () => {
+    const [first, second] = fixture.workers;
+    const filler = Array.from({ length: 8 }, (_, i) => `filler ${i + 1}\n`).join('');
+    const sections = (one: number, two: number): string => `[first]\nretries: ${one}\n${filler}[second]\nretries: ${two}\n`;
+    commit(config.repoRoot, 'sections.txt', sections(1, 1));
+    const start0 = fixture.getBranchSha(config.leaderBranch);
+    for (const worker of [first, second]) git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const undone = await fixture.commitFile(first.name, 'sections.txt', sections(3, 1));
+    const dropped = commit(config.repoRoot, 'dropped.txt', 'dropped leader work\n');
+    git(second.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+
+    const handle = await start();
+    await handle.registerWorker(first.name, start0);
+    await handle.pollOnce();
+    expect(ancestryStatus(undone)).toBe(0);
+    await handle.registerWorker(second.name, dropped);
+
+    git(config.repoRoot, 'reset', '--hard', start0);
+    commit(config.repoRoot, 'leader.txt', 'leader work after reset\n');
+    await fixture.commitFile(second.name, 'sections.txt', sections(1, 3));
+    await handle.pollOnce();
+    git(config.repoRoot, 'cherry-pick', undone);
+    const restored = fixture.getBranchSha(config.leaderBranch);
+    await handle.pollOnce();
+    expect(refHasFile(config.leaderBranch, 'dropped.txt')).toBe(false);
+    expect(ancestryStatus(restored, fixture.getBranchSha(config.leaderBranch))).toBe(0);
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: second.name, reason: 'worker-base-unknown' });
   });
 
   it('tells the leader once when the leader amends its commit while the service is down', async () => {

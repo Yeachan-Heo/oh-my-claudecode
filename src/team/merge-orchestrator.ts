@@ -157,7 +157,16 @@ interface WorkerEntry {
   withdrawnBaseSha?: string;
   /** Former base the leader was already told about after the leader was rewritten. */
   rewrittenBaseReported?: string;
+  /** A worker commit that makes the same edit as an undone one, but between other lines. */
+  lookalike?: Lookalike;
+  /** Worker commit of the last lookalike reported to the leader. */
+  lookalikeReported?: string;
   consecutiveFailures: number;
+}
+
+interface Lookalike {
+  workerCommit: string;
+  undoneCommit: string;
 }
 
 interface WorkerTips {
@@ -327,8 +336,8 @@ interface PatchSet {
   ids: Set<string>;
 }
 
-// Context lines change when a rebase edits neighbouring lines, so they must not enter the patch id.
-// Context 0 keeps the id stable; context 3 is only used to confirm a restore.
+// Context lines change when a rebase passes an edited neighbouring line. Context 0 keeps the id stable and is only
+// used to find such copies. Context 3 decides everything that can release a worker.
 function computePatchSet(cwd: string, include: string, exclude: string, contextLines: 0 | 3): PatchSet {
   const diff = execFileSync('git', [
     'log',
@@ -623,9 +632,9 @@ function formatWorkerBaseRewrittenMessage(input: {
   const steps = [
     ...(input.staleBaseSha
       ? [`In the worker's worktree, run \`git rebase --onto ${input.leaderBranch} ${input.staleBaseSha} ${input.workerBranch}\`. It keeps only the commits made after the old leader commit. A plain \`git rebase\` can copy commits the leader dropped.`]
-      : []),
+      : ['Remove commits the leader dropped on purpose from the worker branch, if it has any.']),
     `Check \`git log ${input.leaderBranch}..${input.workerBranch}\`: it must not list commits dropped from \`${input.leaderBranch}\` on purpose.`,
-    `In the leader's worktree, run \`git merge ${input.workerBranch}\`. Automatic merging of ${input.workerName} resumes after that.`,
+    `In the leader's worktree, run \`git merge ${input.workerBranch}\`. Automatic merging of ${input.workerName} resumes after that; until then the worker should not commit.`,
   ];
   return [
     `## Auto-merge held: ${input.workerName} is based on a commit the leader no longer has`,
@@ -636,6 +645,22 @@ function formatWorkerBaseRewrittenMessage(input: {
     ...steps.map((step, index) => `${index + 1}. ${step}`),
     '',
     `If \`${input.leaderBranch}\` lost those commits by mistake, restore them there instead.`,
+  ].join('\n');
+}
+
+function formatWorkerLookalikeMessage(input: {
+  workerName: string;
+  workerBranch: string;
+  leaderBranch: string;
+  lookalike: Lookalike;
+}): string {
+  return [
+    `## Auto-merge held: ${input.workerName} may carry work that was undone on the leader`,
+    '',
+    `Commit ${input.lookalike.workerCommit} on \`${input.workerBranch}\` makes the same edit as ${input.lookalike.undoneCommit}, which was merged and then undone on \`${input.leaderBranch}\`. The lines around it differ, so it can be a rebased copy or a separate change.`,
+    '',
+    `- A copy: remove that commit from \`${input.workerBranch}\`.`,
+    `- A separate change, or the edit is wanted again: run \`git merge ${input.workerBranch}\` in the leader's worktree. Automatic merging of ${input.workerName} resumes after that.`,
   ].join('\n');
 }
 
@@ -725,35 +750,56 @@ export async function startMergeOrchestrator(
     return appendEvent(config.repoRoot, config.teamName, event).catch(() => undefined);
   }
 
+  /** Tells the leader once why a worker without a usable base is not merged. */
+  async function reportUnknownBase(entry: WorkerEntry, tips: WorkerTips, baseSha: string | undefined): Promise<void> {
+    const { lookalike } = entry;
+    if (lookalike) {
+      if (entry.lookalikeReported === lookalike.workerCommit) return;
+      entry.lookalikeReported = lookalike.workerCommit;
+      await appendToLeaderInbox(config.teamName, formatWorkerLookalikeMessage({
+        workerName: entry.workerName,
+        workerBranch: entry.workerBranch,
+        leaderBranch: config.leaderBranch,
+        lookalike,
+      }), config.cwd).catch(() => undefined);
+      await logEvent({ type: 'worker_withdrawn', worker: entry.workerName, reason: 'same_edit_other_context' });
+      return;
+    }
+    if (!baseSha || entry.rewrittenBaseReported === baseSha) return;
+    let staleBaseSha: string | undefined;
+    try {
+      if (isAncestor(baseSha, tips.leaderSha)) return;
+      staleBaseSha = formerLeaderCommit(tips);
+    } catch {
+      // Git could not tell; the next check of this worker tries again.
+      return;
+    }
+    // The branch still ends at a former leader commit: there is no worker commit to hold yet.
+    if (staleBaseSha === tips.workerSha) return;
+    entry.rewrittenBaseReported = baseSha;
+    await appendToLeaderInbox(config.teamName, formatWorkerBaseRewrittenMessage({
+      workerName: entry.workerName,
+      workerBranch: entry.workerBranch,
+      leaderBranch: config.leaderBranch,
+      staleBaseSha,
+    }), config.cwd).catch(() => undefined);
+    await logEvent({ type: 'worker_base_rewritten', worker: entry.workerName });
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
     tips: WorkerTips,
+    baseSha = entry.baseSha,
   ): Promise<void> {
-    if (status !== 'unknown') entry.rewrittenBaseReported = undefined;
+    if (status !== 'unknown') {
+      entry.rewrittenBaseReported = undefined;
+      entry.lookalikeReported = undefined;
+    }
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       entry.withdrawnBaseSha = undefined;
-      if (status === 'unknown' && entry.baseSha && entry.rewrittenBaseReported !== entry.baseSha) {
-        let baseRewritten = false;
-        let staleBaseSha: string | undefined;
-        try {
-          baseRewritten = !isAncestor(entry.baseSha, tips.leaderSha);
-          if (baseRewritten) staleBaseSha = formerLeaderCommit(entry.baseSha, tips);
-        } catch {
-          // A Git error here must not stop the status update; the leader is simply not told.
-        }
-        if (baseRewritten) {
-          entry.rewrittenBaseReported = entry.baseSha;
-          await appendToLeaderInbox(config.teamName, formatWorkerBaseRewrittenMessage({
-            workerName: entry.workerName,
-            workerBranch: entry.workerBranch,
-            leaderBranch: config.leaderBranch,
-            staleBaseSha,
-          }), config.cwd).catch(() => undefined);
-          await logEvent({ type: 'worker_base_rewritten', worker: entry.workerName });
-        }
-      }
+      if (status === 'unknown') await reportUnknownBase(entry, tips, baseSha);
       return;
     }
     entry.withdrawnBaseSha = tips.leaderSha;
@@ -861,22 +907,22 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * The newest commit the leader branch no longer has but the worker still contains. The leader's reflog knows
-   * former tips the worker picked up later than its recorded base; without it the recorded base is used.
+   * The newest commit the leader branch no longer has but the worker still contains, from the leader's reflog.
+   * Undefined when Git finds none or more than one.
    */
-  function formerLeaderCommit(baseSha: string, tips: WorkerTips): string | undefined {
-    let candidate = baseSha;
+  function formerLeaderCommit(tips: WorkerTips): string | undefined {
     try {
-      candidate = gitOutput(config.repoRoot, 'merge-base', '--fork-point', `refs/heads/${leaderBranchName}`, tips.workerSha);
+      const sha = gitOutput(config.repoRoot, 'merge-base', '--fork-point', `refs/heads/${leaderBranchName}`, tips.workerSha);
+      return isAncestor(sha, tips.leaderSha) ? undefined : sha;
     } catch (err) {
-      if ((err as { status?: number }).status !== 1) throw err;
+      if ((err as { status?: number }).status === 1) return undefined;
+      throw err;
     }
-    return isAncestor(candidate, tips.workerSha) && !isAncestor(candidate, tips.leaderSha) ? candidate : undefined;
   }
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
   const patchSets = new Map<string, PatchSet>();
-  function patchSetNotIn(include: string, exclude: string, contextLines: 0 | 3 = 0): PatchSet {
+  function patchSetNotIn(include: string, exclude: string, contextLines: 0 | 3 = 3): PatchSet {
     const key = `${include}:${exclude}:${contextLines}`;
     const cached = patchSets.get(key);
     if (cached) return cached;
@@ -905,17 +951,11 @@ export async function startMergeOrchestrator(
       const recordedPatches = patchSetNotIn(mergedSha, leaderSha);
       if (recordedPatches.ids.size > 0) {
         workerPatches ??= patchSetNotIn(workerSha, leaderSha);
-        let contextual: { recorded: PatchSet; leader: PatchSet } | undefined;
-        for (const [commit, patchId] of recordedPatches.byCommit) {
+        let leaderPatches: PatchSet | undefined;
+        for (const patchId of recordedPatches.ids) {
           if (!workerPatches.ids.has(patchId)) continue;
-          // The same edit elsewhere in a file has the same id without context, so it can hold a worker,
-          // but it never counts as restored.
-          contextual ??= {
-            recorded: patchSetNotIn(mergedSha, leaderSha, 3),
-            leader: patchSetNotIn(leaderSha, mergedSha, 3),
-          };
-          const contextualId = contextual.recorded.byCommit.get(commit);
-          if (!contextualId || !contextual.leader.ids.has(contextualId)) return true;
+          leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
+          if (!leaderPatches.ids.has(patchId)) return true;
         }
       }
       // Merge and empty commits have no patch id; keep the id-based hold for them.
@@ -980,6 +1020,28 @@ export async function startMergeOrchestrator(
     unpinMergedTip(config.repoRoot, config.teamName, sha);
   }
 
+  /**
+   * Finds a worker commit that makes the same edit as an undone commit between other lines: a rebase past an edited
+   * neighbouring line leaves such a copy, but a separate change can look the same. It only ever holds the worker.
+   */
+  function findLookalike(undoneTips: string[], workerSha: string, leaderSha: string): Lookalike | undefined {
+    for (const undoneTip of undoneTips) {
+      const undone = patchSetNotIn(undoneTip, leaderSha, 0);
+      if (undone.byCommit.size === 0) continue;
+      const workerCommits = new Map(
+        Array.from(patchSetNotIn(workerSha, leaderSha, 0).byCommit, ([commit, patchId]) => [patchId, commit]),
+      );
+      for (const [undoneCommit, patchId] of undone.byCommit) {
+        const workerCommit = workerCommits.get(patchId);
+        if (!workerCommit) continue;
+        const exactId = patchSetNotIn(undoneTip, leaderSha).byCommit.get(undoneCommit);
+        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId)) continue;
+        return { workerCommit, undoneCommit };
+      }
+    }
+    return undefined;
+  }
+
   function workerStatus(
     entry: WorkerEntry,
     tips: WorkerTips,
@@ -1020,7 +1082,12 @@ export async function startMergeOrchestrator(
     if (outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) {
       return 'withdrawn';
     }
-    if (isInheritedTip(entry, workerSha)) return 'inherited';
+    if (isInheritedTip(entry, workerSha)) {
+      entry.lookalike = undefined;
+      return 'inherited';
+    }
+    entry.lookalike = findLookalike(outsideLeader.map(({ sha }) => sha), workerSha, leaderSha);
+    if (entry.lookalike) return 'unknown';
     const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha];
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
@@ -1479,10 +1546,10 @@ export async function startMergeOrchestrator(
           // Leave any eligible work observed during registration for the first poll.
           if (status !== 'eligible') {
             entry.lastCheckedLeaderSha = leaderSha;
-            // Keep the creation base for when a withdraw-before-restart is later restored to the leader, and to report a rewritten leader.
-            if ((status === 'withdrawn' || status === 'unknown') && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
+            // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
+            if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
           }
-          await applyWithdrawnStatus(entry, status, tips);
+          await applyWithdrawnStatus(entry, status, tips, entry.baseSha ?? freshWorktreeBaseSha);
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable.
