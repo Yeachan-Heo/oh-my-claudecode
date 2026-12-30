@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getMemoryPath, loadProjectMemory } from '../../../hooks/project-memory/storage.js';
@@ -26,7 +25,7 @@ describe('import refused by the memory blacklist', () => {
   beforeEach(() => {
     previous = process.env.OMC_MEMORY_GUARD;
     process.env.OMC_MEMORY_GUARD = '1';
-    project = mkdtempSync(join(tmpdir(), 'omc-blacklist-import-'));
+    project = tempDir('omc-blacklist-import-');
     addBlacklistEntry(project, { pattern: 'forbidden-phrase', kind: 'substring', reason: 'test' });
   });
 

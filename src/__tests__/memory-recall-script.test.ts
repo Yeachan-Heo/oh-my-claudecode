@@ -14,6 +14,8 @@ const tempDirs: string[] = [];
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
+  // A git repository gives each fixture its own .omc wiki and session state instead of the shared non-git HOME/.omc.
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   tempDirs.push(dir);
   return dir;
 }
