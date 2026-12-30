@@ -47,6 +47,7 @@ import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mj
 const root = process.cwd();
 const KEYWORD_DETECTOR = join(root, 'scripts', 'keyword-detector.mjs');
 const PRE_TOOL_ENFORCER = join(root, 'scripts', 'pre-tool-enforcer.mjs');
+const GIT_GUARDRAILS = join(root, 'scripts', 'git-guardrails.mjs');
 const SWITCHES = [
   'OMC_AUTO_CHECKPOINT',
   'OMC_AUTO_CHECKPOINT_KEEP',
@@ -54,6 +55,8 @@ const SWITCHES = [
   'OMC_AUTO_COMMIT',
   'OMC_AUTO_COMMIT_DIRTY',
   'OMC_PRESERVE_DIRTY',
+  // The hooks look for a run in this project too, and the session that runs the tests can have one.
+  'CLAUDE_PROJECT_DIR',
 ];
 
 const dirs: string[] = [];
@@ -95,6 +98,7 @@ function hookEnv(home: string, extra: Record<string, string> = {}): NodeJS.Proce
   for (const name of SWITCHES) if (!(name in extra)) delete env[name];
   delete env.DISABLE_OMC;
   delete env.OMC_TEAM_WORKER;
+  delete env.OMX_TEAM_WORKER;
   return env;
 }
 
@@ -247,6 +251,177 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
 
       expect(labels(dir)).toEqual([`work s1/ag1 in ${basename(linked)}: before Bash`]);
       expect(git(dir, ['show', `${listCheckpoints(dir)[0].id}:a.txt`])).toBe('subagent');
+    });
+  });
+
+  describe('with OMC_PRESERVE_DIRTY unset, the work before a program call', () => {
+    const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+    const bash = (command: string) => ({ tool_name: 'Bash', tool_input: { command } });
+
+    function dirtyRepo(): string {
+      const dir = gitRepo();
+      writeFileSync(join(dir, 'a.txt'), 'later work\n');
+      return dir;
+    }
+
+    function writeState(dir: string, file: string, state: Record<string, unknown>): void {
+      const path = join(dir, '.omc', 'state', file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify(state));
+    }
+
+    /** A repository with uncommitted work, in which session s1 runs ralph. */
+    function repoInRun(): string {
+      const dir = dirtyRepo();
+      writeState(dir, 'sessions/s1/ralph-state.json', { active: true, session_id: 's1', started_at: hoursAgo(0) });
+      return dir;
+    }
+
+    interface ProgramCall {
+      cwd?: string;
+      env?: Record<string, string>;
+      tool?: Record<string, unknown>;
+    }
+
+    /** What the work points of a repository hold in a.txt after session s1 called a program. */
+    async function savedIn(dir: string, { cwd = dir, env = {}, tool = bash('make') }: ProgramCall = {}): Promise<string[]> {
+      const hook = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd, ...tool }, cwd, { ...hookEnv(tempDir('omc-auto-home-'), env), ...env });
+      expect(hook.code).toBe(0);
+      const points = listCheckpoints(dir).filter((entry) => entry.label.startsWith('work s1/'));
+      return points.map((entry) => git(dir, ['show', `${entry.id}:a.txt`]));
+    }
+
+    it.each([
+      ['a ralph run', 'sessions/s1/ralph-state.json', { session_id: 's1', started_at: hoursAgo(0) }],
+      ['an autopilot run', 'sessions/s1/autopilot-state.json', { session_id: 's1', started_at: hoursAgo(0) }],
+      ['an ultragoal run', 'sessions/s1/ultragoal-state.json', { session_id: 's1', started_at: hoursAgo(0) }],
+      ['a team run', 'sessions/s1/team-state.json', { _meta: { sessionId: 's1' } }],
+      ['a graph run', 'graph-runs/r1.json', { pid: process.pid, started_at: hoursAgo(0) }],
+      ['a run of this session whose state is three days old', 'sessions/s1/ralph-state.json', { session_id: 's1', started_at: hoursAgo(72) }],
+      ['a run whose old state names this session the way state_write does', 'sessions/s1/autopilot-state.json', { last_checked_at: hoursAgo(3), _meta: { sessionId: 's1' } }],
+      ['a run an hour old that names no session', 'ralph-state.json', { started_at: hoursAgo(1) }],
+      ['a run state_write recorded an hour ago without a session', 'autopilot-state.json', { _meta: { updatedAt: hoursAgo(1) } }],
+    ])('is saved in %s', async (_name, file, state) => {
+      const dir = dirtyRepo();
+      writeState(dir, file, { active: true, ...state });
+      expect(await savedIn(dir)).toEqual(['later work']);
+    });
+
+    it.each([
+      ['a run of another session', 'sessions/s2/ralph-state.json', { active: true, session_id: 's2', started_at: hoursAgo(0) }],
+      ['a run of another session in the shared state file', 'ralph-state.json', { active: true, session_id: 's2', started_at: hoursAgo(0) }],
+      ['a finished run of this session', 'sessions/s1/ralph-state.json', { active: false, session_id: 's1', started_at: hoursAgo(0) }],
+      ['a run three hours old that names no session', 'ralph-state.json', { active: true, started_at: hoursAgo(3) }],
+      ['a run state_write recorded three hours ago without a session', 'autopilot-state.json', { active: true, _meta: { updatedAt: hoursAgo(3) } }],
+      ['a run that names neither a session nor a time', 'team-state.json', { active: true }],
+    ])('is not saved for %s', async (_name, file, state) => {
+      const dir = dirtyRepo();
+      writeState(dir, file, state);
+      expect(await savedIn(dir)).toEqual([]);
+    });
+
+    it('is saved in the session that leads a team of `omc team`, which writes no team-state.json', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'team/a-other/config.json', { leader_session_id: 's2' });
+      writeState(dir, 'team/b-own/config.json', { leader_session_id: 's1' });
+      writeState(dir, 'ralph-state.json', { active: true, updated_at: { toString: null } });
+      expect(await savedIn(dir)).toEqual(['later work']);
+    });
+
+    it('is not saved for a team that another session leads, nor for one that stopped and kept its files', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'team/a-other/config.json', { leader_session_id: 's2' });
+      writeState(dir, 'team/b-stopped/config.json', { leader_session_id: 's1', lifecycle_state: 'stopped' });
+      expect(await savedIn(dir)).toEqual([]);
+    });
+
+    it('is saved after a cd to a repository whose team directory cannot be read', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'team', {});
+      expect(await savedIn(dir, { env: { CLAUDE_PROJECT_DIR: repoInRun() } })).toEqual(['later work']);
+    });
+
+    it('is saved in a fresh run that names no session, also after a run of the same mode ended in this session', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'sessions/s1/ralph-state.json', { active: false, session_id: 's1', started_at: hoursAgo(1) });
+      writeState(dir, 'ralph-state.json', { active: true, started_at: hoursAgo(0) });
+      expect(await savedIn(dir)).toEqual(['later work']);
+    });
+
+    it('is not saved after the run ended when an old copy in the shared state file still names this session', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'sessions/s1/ralph-state.json', { active: false, session_id: 's1', started_at: hoursAgo(1) });
+      writeState(dir, 'ralph-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1) });
+      expect(await savedIn(dir)).toEqual([]);
+    });
+
+    it('is saved without a run with OMC_PRESERVE_DIRTY=require, unless OMC_AUTO_CHECKPOINT=0', async () => {
+      expect(await savedIn(dirtyRepo(), { env: { OMC_PRESERVE_DIRTY: 'require' } })).toEqual(['later work']);
+      expect(await savedIn(dirtyRepo(), { env: { OMC_PRESERVE_DIRTY: 'require', OMC_AUTO_CHECKPOINT: '0' } })).toEqual([]);
+    });
+
+    it('is not saved without a run', async () => {
+      expect(await savedIn(dirtyRepo())).toEqual([]);
+    });
+
+    it.each(['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER'])('is saved in a team worker (%s), whose session has no state of the run', async (name) => {
+      expect(await savedIn(dirtyRepo(), { env: { [name]: 't/worker-1' } })).toEqual(['later work']);
+    });
+
+    it('is saved during a run when the variable is empty', async () => {
+      expect(await savedIn(repoInRun(), { env: { OMC_PRESERVE_DIRTY: '' } })).toEqual(['later work']);
+    });
+
+    it.each([
+      ['OMC_PRESERVE_DIRTY', '0'],
+      ['OMC_PRESERVE_DIRTY', 'off'],
+      ['OMC_AUTO_CHECKPOINT', '0'],
+    ])('is not saved during a run, nor in a team worker, with %s=%s', async (name, value) => {
+      expect(await savedIn(repoInRun(), { env: { [name]: value } })).toEqual([]);
+      expect(await savedIn(dirtyRepo(), { env: { [name]: value, OMC_TEAM_WORKER: 't/worker-1' } })).toEqual([]);
+    });
+
+    it('is saved after a cd to another repository, where the state of the run is not found', async () => {
+      const env = { CLAUDE_PROJECT_DIR: repoInRun() };
+      expect(await savedIn(dirtyRepo(), { env })).toEqual(['later work']);
+    });
+
+    it('is saved in the project when the tool server runs the program and the shell is outside git', async () => {
+      const project = repoInRun();
+      const tool = { tool_name: 'mcp__t__sandbox_run', tool_input: {} };
+      expect(await savedIn(project, { cwd: tempDir('omc-auto-plain-'), env: { CLAUDE_PROJECT_DIR: project }, tool })).toEqual(['later work']);
+    });
+
+    it('is saved in the project and in the repository the shell moved to when the tool server runs the program', async () => {
+      const project = repoInRun();
+      const shell = dirtyRepo();
+      const tool = { tool_name: 'mcp__t__sandbox_run', tool_input: {} };
+      expect(await savedIn(project, { cwd: shell, env: { CLAUDE_PROJECT_DIR: project }, tool })).toEqual(['later work']);
+      expect(listCheckpoints(shell).map((entry) => entry.label)).toEqual([`work s1/main in ${basename(shell)}: before sandbox_run`]);
+    });
+
+    it('is saved as a work point only: the git guard makes no copy of its own', async () => {
+      const dir = repoInRun();
+      const tool = bash('git reset --hard');
+      const env = { OMC_GIT_GUARDRAILS: '0' };
+      expect(await savedIn(dir, { env, tool })).toEqual(['later work']);
+
+      const guard = await runHook(GIT_GUARDRAILS, { session_id: 's1', cwd: dir, ...tool }, dir, hookEnv(tempDir('omc-auto-home-'), env));
+
+      expect(guard.code).toBe(0);
+      expect(existsSync(join(dir, '.git', 'omc-preserve'))).toBe(false);
+      expect(git(dir, ['for-each-ref', 'refs/omc/preserve'])).toBe('');
+    });
+
+    it('does not stop the call or the point of its turn when the state of the run cannot be read', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'sessions/s1/ralph-state.json/not-a-file', {});
+      writeState(dir, 'graph-runs', {});
+      const env = { CLAUDE_PROJECT_DIR: join(tempDir('omc-auto-plain-'), 'gone') };
+
+      await userTurn(dir, tempDir('omc-auto-home-'), env, 'fix bug', [bash('make')]);
+
+      expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['auto t1 s1/main: fix bug']);
     });
   });
 
@@ -1421,6 +1596,32 @@ describe('auto checkpoints outside git (shadow repository)', () => {
     expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_killed'))).toBe(false);
   }, 30_000);
 
+  it.skipIf(process.platform === 'win32')('preserves a pre-existing temporary pack when a timed-out gc has cleaned up', () => {
+    const home = tempDir('omc-auto-home-');
+    vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
+    const dir = tempDir('omc-auto-gc-dir-');
+    writeFileSync(join(dir, 'f.txt'), 'one\n');
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 60_000 });
+    // A pack another gc wrote before this one started is not this gc's to remove.
+    const gitDir = join(getGlobalOmcStateRoot(), 'checkpoints', `${createHash('sha256').update(dir).digest('hex').slice(0, 32)}.git`);
+    const preExisting = join(gitDir, 'objects', 'pack', 'tmp_pack_preexisting');
+    writeFileSync(preExisting, 'pre-existing\n');
+    writeFileSync(join(dir, 'f.txt'), 'two\n');
+    const { bin, log } = gcWrapper([
+      `  echo "$$ ${hostname()}" > "$GIT_DIR/gc.pid"`,
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_this_gc"`,
+      `  trap 'rm -f "$GIT_DIR/gc.pid"; exit 143' TERM`,
+      `  sleep 30 & wait $!`,
+    ].join('\n'));
+    vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 1500 });
+    expect(readFileSync(log, 'utf8').trim()).toBe(gitDir);
+    expect(existsSync(join(gitDir, 'gc.pid'))).toBe(false);
+    expect(existsSync(preExisting)).toBe(true);
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_this_gc'))).toBe(false);
+  }, 30_000);
+
   it('keeps the temporary packs of a gc that failed for another reason, when no lock was left', async () => {
     const home = tempDir('omc-auto-home-');
     vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
@@ -1438,6 +1639,32 @@ describe('auto checkpoints outside git (shadow repository)', () => {
     const gitDir = readFileSync(log, 'utf8').trim();
     expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_failed'))).toBe(true);
   });
+
+  it.skipIf(process.platform === 'win32')('removes the temporary packs of a timed-out gc whose file times lie outside its wall-clock window', () => {
+    const home = tempDir('omc-auto-home-');
+    vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
+    const dir = tempDir('omc-auto-gc-dir-');
+    writeFileSync(join(dir, 'f.txt'), 'one\n');
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 60_000 });
+    writeFileSync(join(dir, 'f.txt'), 'two\n');
+    // The filesystem can stamp a new pack with a coarser clock than Date.now: here one is far older and one far newer than the gc.
+    const { bin, log } = gcWrapper([
+      `  echo "$$ ${hostname()}" > "$GIT_DIR/gc.pid"`,
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_ancient"`,
+      `  touch -t 200001010000 "$GIT_DIR/objects/pack/tmp_pack_ancient"`,
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_future"`,
+      `  touch -t 209901010000 "$GIT_DIR/objects/pack/tmp_pack_future"`,
+      `  trap 'rm -f "$GIT_DIR/gc.pid"; exit 143' TERM`,
+      `  sleep 30 & wait $!`,
+    ].join('\n'));
+    vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 1500 });
+    const gitDir = readFileSync(log, 'utf8').trim();
+    expect(existsSync(join(gitDir, 'gc.pid'))).toBe(false);
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_ancient'))).toBe(false);
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_future'))).toBe(false);
+  }, 30_000);
 
   it('creates nothing outside git while the switch is off', async () => {
     const dir = tempDir('omc-auto-nogit-');

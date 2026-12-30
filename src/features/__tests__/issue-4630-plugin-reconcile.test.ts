@@ -234,6 +234,7 @@ describe("issue #4630 plugin payload reconciliation", () => {
       "bridge",
       "hooks",
       "scripts",
+      "native",
       "skills",
       "agents",
       "commands",

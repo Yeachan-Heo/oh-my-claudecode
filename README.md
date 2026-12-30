@@ -615,6 +615,10 @@ OMC can optionally orchestrate external AI providers for cross-validation and de
 
 ---
 
+## Contact
+
+Questions, partnerships or press: [contact@layofflabs.com](mailto:contact@layofflabs.com)
+
 ## License
 
 MIT

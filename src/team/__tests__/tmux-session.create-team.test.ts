@@ -6,6 +6,8 @@ type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) =>
 const mockedCalls = vi.hoisted(() => ({
   strictIdentityUnavailable: false,
   forceWindowsStrictIdentity: false,
+  addonEnsureCalls: [] as Array<{ packageRoot: string }>,
+  strictIdentityCallsAfterAddonEnsure: [] as number[],
   omitGuardMarkerForCreationOutput: false,
   execFileArgs: [] as string[][],
   identitySocketPath: '/tmp/omc-create-team.sock',
@@ -31,6 +33,7 @@ vi.mock('../team-owner-epoch.js', async importOriginal => {
   return {
     ...actual,
     currentStrictProcessStartIdentity: (pid?: number) => {
+      mockedCalls.strictIdentityCallsAfterAddonEnsure.push(mockedCalls.addonEnsureCalls.length);
       if (mockedCalls.strictIdentityUnavailable) return null;
       if (mockedCalls.forceWindowsStrictIdentity) return 'win32:638878752000000000';
       return actual.currentStrictProcessStartIdentity(pid);
@@ -39,6 +42,12 @@ vi.mock('../team-owner-epoch.js', async importOriginal => {
       mockedCalls.forceWindowsStrictIdentity ? 'matching' : actual.observeProcessIdentity(record),
   };
 });
+
+vi.mock('../../installer/contained-fs-addon.js', () => ({
+  ensureContainedFsAddon: (packageRoot: string) => {
+    mockedCalls.addonEnsureCalls.push({ packageRoot });
+  },
+}));
 
 const strictProcessStartedAt = currentStrictProcessStartIdentity();
 const supportsStrictTmuxFixture = (process.platform === 'darwin' || process.platform === 'linux')
@@ -308,6 +317,8 @@ describe('createTeamSession context resolution', () => {
   beforeEach(() => {
     mockedCalls.strictIdentityUnavailable = false;
     mockedCalls.forceWindowsStrictIdentity = false;
+    mockedCalls.addonEnsureCalls = [];
+    mockedCalls.strictIdentityCallsAfterAddonEnsure = [];
     mockedCalls.keepaliveError = '';
     mockedCalls.failExplicitSocketIdentityQuery = false;
     mockedCalls.omitGuardMarkerForCreationOutput = false;
@@ -850,6 +861,33 @@ describe('createTeamSession context resolution', () => {
     expect(mockedCalls.execFileArgs.some((args) =>
       /\bnew-session\b/.test(args.join(' ')),
     )).toBe(true);
+  });
+
+  it('repairs the macOS contained-fs addon before the strict identity check can refuse', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    mockedCalls.strictIdentityUnavailable = true;
+    vi.stubEnv('TMUX', '/tmp/tmux-1000/default,1,1');
+    vi.stubEnv('TMUX_PANE', '%732');
+    vi.stubEnv('CMUX_SURFACE_ID', '');
+
+    await expect(createTeamSession('race-team', 0, '/tmp'))
+      .rejects.toThrow('tmux_server_identity_probe_unavailable');
+    expect(mockedCalls.addonEnsureCalls).toHaveLength(1);
+    expect(mockedCalls.addonEnsureCalls[0].packageRoot).toBeTruthy();
+    // The repair runs before the strict identity probe, not after its refusal.
+    expect(mockedCalls.strictIdentityCallsAfterAddonEnsure).toEqual([1]);
+  });
+
+  it('runs no addon repair when cmux provides its own identity', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    vi.stubEnv('TMUX', '');
+    vi.stubEnv('TMUX_PANE', '');
+    vi.stubEnv('CMUX_SURFACE_ID', 'cmux-leader');
+    vi.stubEnv('CMUX_WORKSPACE_ID', 'workspace-1');
+    mockedCalls.newSplitStdouts = ['\n'];
+
+    await expect(createTeamSession('race-team', 1, '/tmp')).rejects.toThrow();
+    expect(mockedCalls.addonEnsureCalls).toEqual([]);
   });
 
   it('rejects native Windows psmux detached team sessions when strict identity is unavailable', async () => {

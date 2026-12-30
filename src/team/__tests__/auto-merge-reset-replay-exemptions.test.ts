@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { createResetReplayHelpers } from './helpers/reset-replay-fixture.js';
+import { leaderInboxPath } from '../leader-inbox.js';
 
 describe('auto-merge reset after a receiver publication', () => {
   const context = useMergeFixture();
@@ -376,4 +377,99 @@ describe('auto-merge reset after a receiver publication', () => {
     rmSync(lock, { force: true });
     expect(savedOwner()).toBeUndefined();
   }, 30_000);
+  it('republishes an exempt owner\'s work that resembles its own undone commit', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const lines = Array.from({ length: 8 }, (_, i) => `line ${i + 1}\n`).join('');
+    writeFileSync(join(repoRoot, 'lines.txt'), lines);
+    git(repoRoot, 'add', 'lines.txt');
+    git(repoRoot, 'commit', '-m', 'lines');
+    const base = fixture.getBranchSha(leaderBranch);
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const undone = await fixture.commitFile(worker.name, 'lines.txt', lines.replace('line 4\n', 'worker line 4\n'));
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${base}`);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    rmSync(hook, { force: true });
+
+    // The leader moves a neighbouring line, so the copied commit shares only the context-0 patch id.
+    writeFileSync(join(repoRoot, 'lines.txt'), lines.replace('line 6\n', 'leader line 6\n'));
+    git(repoRoot, 'add', 'lines.txt');
+    git(repoRoot, 'commit', '-m', 'leader edits neighbouring line');
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    expect(copied).not.toBe(undone);
+    expect(ancestryStatus(undone, copied)).toBe(1);
+
+    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(0);
+    const merged = git(repoRoot, 'show', `${leaderBranch}:lines.txt`);
+    expect(merged).toContain('worker line 4');
+    expect(merged).toContain('leader line 6');
+    const inbox = leaderInboxPath(config.teamName, config.cwd);
+    expect(readFileSync(inbox, 'utf-8')).not.toContain('makes the same edit as');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  }, 30_000);
+
+  it('keeps held notices and withdrawn records together across a restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [first, second] = fixture.workers;
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(first.name, base);
+    await handle.registerWorker(second.name, base);
+
+    writeFileSync(join(repoRoot, 'leader-own.txt'), 'leader own work\n');
+    git(repoRoot, 'add', 'leader-own.txt');
+    git(repoRoot, 'commit', '-m', 'leader own work');
+    const dropped = fixture.getBranchSha(leaderBranch);
+    git(first.worktreePath, 'merge', '--ff-only', leaderBranch);
+    writeFileSync(join(repoRoot, 'leader-own.txt'), 'leader own work, edited before amend\n');
+    git(repoRoot, 'add', 'leader-own.txt');
+    git(repoRoot, 'commit', '--amend', '--no-edit');
+    const amended = fixture.getBranchSha(leaderBranch);
+    expect(amended).not.toBe(dropped);
+    await fixture.commitFile(first.name, 'first-work.txt', 'first work\n');
+    await handle.pollOnce();
+
+    const inboxPath = leaderInboxPath(config.teamName, config.cwd);
+    const firstCommand = `git rebase --onto ${leaderBranch} ${dropped} ${first.branch}`;
+    expect(readFileSync(inboxPath, 'utf-8').split(firstCommand).length - 1).toBe(1);
+
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${amended}`);
+    const secondSha = await fixture.commitFile(second.name, 'second-work.txt', 'second work\n');
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(amended);
+    rmSync(hook, { force: true });
+
+    const saved = JSON.parse(readFileSync(statePath, 'utf-8')) as {
+      heldNotices?: Record<string, unknown>;
+      withdrawnShas?: { workers?: Record<string, unknown> };
+    };
+    expect(saved.heldNotices?.[first.name]).toBeTruthy();
+    expect(saved.withdrawnShas?.workers?.[second.name]).toBeTruthy();
+
+    await drain(handle);
+    const restarted = await start();
+    await restarted.registerWorker(first.name, base);
+    await restarted.registerWorker(second.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+
+    expect(readFileSync(inboxPath, 'utf-8').split(firstCommand).length - 1).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(amended);
+    expect(ancestryStatus(secondSha)).toBe(1);
+    const afterRestart = JSON.parse(readFileSync(statePath, 'utf-8')) as {
+      heldNotices?: Record<string, unknown>;
+      withdrawnShas?: { workers?: Record<string, unknown> };
+    };
+    expect(afterRestart.heldNotices?.[first.name]).toBeTruthy();
+    expect(afterRestart.withdrawnShas?.workers?.[second.name]).toBeTruthy();
+    expect((await drain(restarted)).unmerged.map((entry) => entry.workerName).sort())
+      .toEqual([first.name, second.name].sort());
+  }, 30_000);
+
 });

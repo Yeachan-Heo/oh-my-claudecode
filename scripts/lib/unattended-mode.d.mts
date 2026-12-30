@@ -18,6 +18,8 @@ export declare function clearToolActivity(stateRoot: string, sessionId: string |
 
 export declare function unattendedRuns(stateRoot: string, sessionId: string | null | undefined, now?: number): UnattendedRun[];
 
+export declare function inUnattendedRun(stateRoot: string, sessionId: string | null | undefined, now?: number): boolean;
+
 export declare function activeUnattendedRun(
   stateRoot: string,
   sessionId: string | null | undefined,
