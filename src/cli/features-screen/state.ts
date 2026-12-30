@@ -6,8 +6,8 @@
  * `y` key of the confirmation, once its last line has been on the screen.
  */
 
+import { conflictsAfter } from '../../features/feature-panel/bundle-plan-assembly.js';
 import {
-  conflictsAfter,
   planBundle,
   type BundlePlan,
   type ConsentKind,
