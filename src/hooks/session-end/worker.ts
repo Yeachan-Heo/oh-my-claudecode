@@ -62,8 +62,11 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
       // The summary carries an ended_at of now; written for a resumed session it would mark a live session as ended.
       if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) {
         await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
-        // The cleanup can take a while, so the resume check is read again right before the summary.
-        if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
+        // The cleanup can take a while. A resume, or a new end that refreshed this job while it ran (its claim is marked refreshed), makes the
+        // summary of this run belong to another end: the manifest is read once right before the write for both checks, and the next run writes the new end's summary.
+        const latest = readSessionEndJob(payload.directory, payload.sessionId);
+        const superseded = latest !== null && (sessionStartedAfterJob(payload.directory, payload.sessionId, latest) || latest.actions['foreground-cleanup'].refreshed === true);
+        if (!superseded) legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
       }
     } else if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) {
       await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);

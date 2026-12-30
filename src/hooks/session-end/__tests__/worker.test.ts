@@ -75,7 +75,7 @@ vi.mock('../spawn-next.js', async (importOriginal) => {
   return { ...actual, executeSpawnNext: vi.fn(() => undefined) };
 });
 
-import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage } from '../cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage, updateSessionEndActionPayload } from '../cleanup-manifest.js';
 import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } from '../worker.js';
 import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
@@ -1124,6 +1124,49 @@ describe('SessionEnd durable worker', () => {
     expect(actions.runForegroundSessionEndCleanup).toHaveBeenCalledTimes(1);
     expect(actions.exportSessionSummary).not.toHaveBeenCalled();
     expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
+  });
+
+  it('a foreground cleanup of a prepared core, refreshed while it runs: its late write is refused and it writes no summary, the next run runs the new end once and writes its summary', async () => {
+    vi.useFakeTimers();
+    const directory = project();
+    const sessionId = 'refreshed-foreground-prepared';
+    const oldInput = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
+    const newInput = { ...oldInput, reason: 'clear' };
+    const first = prepareCoreManifest(directory, sessionId, { input: oldInput, initialTeamNames: ['old-team'], chain: { intentId: 'i-first' } })!;
+    // The core stays prepared and its producer grace has passed, so the worker runs the foreground cleanup first.
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.producerGraceExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    })).not.toBeNull();
+    let lateWrite: unknown = undefined;
+    actions.runForegroundSessionEndCleanup.mockImplementationOnce(async () => {
+      const running = readSessionEndJob(directory, sessionId)!;
+      const claim = running.actions['foreground-cleanup'];
+      markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+      prepareCoreManifest(directory, sessionId, { input: newInput, initialTeamNames: ['new-team'] });
+      // The run that is still going writes with its old authority after the refresh: the refreshed claim refuses it.
+      lateWrite = updateSessionEndActionPayload(directory, sessionId, { jobId: running.jobId, actionName: 'foreground-cleanup', attempt: claim.attempts, ownerNonce: running.owner!.nonce, runnerNonce: claim.runner!.runnerNonce }, ['foreground-cleanup'], { input: oldInput, metrics: { reason: 'other' } });
+    });
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(lateWrite).toBeNull();
+    expect(actions.runForegroundSessionEndCleanup).toHaveBeenCalledTimes(1);
+    expect(actions.exportSessionSummary).not.toHaveBeenCalled();
+    expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)!.actions['foreground-cleanup']).toMatchObject({ status: 'pending', attempts: 0, payload: { input: newInput, initialTeamNames: ['new-team'] } });
+
+    await vi.runAllTimersAsync();
+
+    expect(actions.runForegroundSessionEndCleanup).toHaveBeenCalledTimes(2);
+    expect(actions.exportSessionSummary).toHaveBeenCalledTimes(1);
+    expect(actions.exportSessionSummary).toHaveBeenCalledWith(directory, expect.objectContaining({ reason: 'clear' }));
+    // The team list and reason come from the foreground run of the new end (prepareSessionEndWorkerInput), not from the prepared core payload.
+    expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledTimes(1);
+    expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledWith(directory, sessionId, [], 'clear');
+    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
+    expect(executeSpawnNext).toHaveBeenCalledWith({ intentId: 'i-first' }, directory);
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
   });
 
   describe('workerEnvironment()', () => {

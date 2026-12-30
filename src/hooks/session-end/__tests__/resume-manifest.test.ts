@@ -13,6 +13,7 @@ import {
   prepareCoreManifest,
   readSessionEndJob,
   reapStaleSessionEndOwner,
+  releaseSessionEndJob,
   sealCoreManifest,
   sealWikiManifest,
   sessionEndJobPath,
@@ -350,7 +351,7 @@ describe('session-end manifest: resumed session', () => {
       expect(next.actions[name].payload).toEqual(newPayload);
       expect(next.actions[name].idempotencyKey).toBe(digest([name, sessionId, newPayload, first.jobId]));
     }
-    expect(next.actions['team-cleanup']).toMatchObject({ status: 'claimed', attempts: 1, claimantNonce: 'worker-old', payload: newPayload });
+    expect(next.actions['team-cleanup']).toMatchObject({ status: 'claimed', attempts: 0, claimantNonce: 'worker-old', payload: newPayload, refreshed: true });
     expect(next.actions['team-cleanup'].runner).toMatchObject({ runnerNonce: 'runner-old' });
     expect(next.owner?.nonce).toBe('worker-old');
   });
@@ -411,15 +412,15 @@ describe('session-end manifest: resumed session', () => {
 });
 
 describe('session-end manifest: refreshed claim', () => {
-  /** worker-old claims and arms team-cleanup; a resumed end then refreshes the job with the payload `newPayload`. */
-  function refreshedClaim(directory: string, sessionId: string): { jobId: string; newPayload: Record<string, unknown> } {
+  /** worker-old claims team-cleanup (armed unless `phase` says otherwise); a resumed end then refreshes the job with the payload `newPayload`. */
+  function refreshedClaim(directory: string, sessionId: string, { attempts = 1, phase = 'armed' }: { attempts?: number; phase?: 'armed' | 'reserved' } = {}): { jobId: string; newPayload: Record<string, unknown> } {
     const first = prepareCoreManifest(directory, sessionId, { initialTeamNames: ['old-team'] })!;
     expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
     expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
     const now = new Date().toISOString();
     expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
       job.owner = { nonce: 'worker-old', pid: 1, processStartIdentity: 'start-old', claimedAt: now, heartbeatAt: now, leaseExpiresAt: now, runDeadlineAt: now, leaseGeneration: 1, claimedFromRevision: job.revision };
-      Object.assign(job.actions['team-cleanup'], { status: 'claimed', attempts: 1, claimantNonce: 'worker-old', claimedAt: now, runner: { attempt: 1, runnerNonce: 'runner-old', phase: 'armed', deadlineAt: now } });
+      Object.assign(job.actions['team-cleanup'], { status: 'claimed', attempts, claimantNonce: 'worker-old', claimedAt: now, runner: { attempt: attempts, runnerNonce: 'runner-old', phase, deadlineAt: now } });
     })).not.toBeNull();
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
     const newPayload = { initialTeamNames: ['new-team'] };
@@ -488,5 +489,27 @@ describe('session-end manifest: refreshed claim', () => {
 
     const done = finishSessionEndAction(directory, sessionId, 'worker-new', 'team-cleanup', runnerNonce, true, 'completed');
     expect(done!.actions['team-cleanup']).toMatchObject({ status: 'completed', payload: newPayload, lastOutcomeCode: 'completed' });
+  });
+
+  it('a cleanup claimed for the third time and refreshed gets its attempts back when its worker dies, so the next claim works with attempt 1', () => {
+    const directory = tmp('resume-claimed-refresh-');
+    const sessionId = 'refreshed-claim-third-attempt';
+    refreshedClaim(directory, sessionId, { attempts: 3 });
+    expect(reapStaleSessionEndOwner(directory, sessionId, 'worker-old', 1, 'dead')).toMatchObject({ owner: null });
+    expect(readSessionEndJob(directory, sessionId)!.actions['team-cleanup']).toMatchObject({ status: 'retryable', attempts: 0 });
+
+    expect(claimSessionEndJob(directory, sessionId, 'worker-new', 'start-new', Date.now() + 5_000)).toMatchObject({ owner: { nonce: 'worker-new' } });
+    expect(claimSessionEndAction(directory, sessionId, 'worker-new', 'team-cleanup', Date.now() + 5_000)!.actions['team-cleanup']).toMatchObject({ status: 'claimed', attempts: 1, claimantNonce: 'worker-new' });
+  });
+
+  it('releasing a reserved claim of a refreshed cleanup never takes its attempts below zero, and the next claim works with attempt 1', () => {
+    const directory = tmp('resume-claimed-refresh-');
+    const sessionId = 'refreshed-claim-released';
+    refreshedClaim(directory, sessionId, { attempts: 3, phase: 'reserved' });
+    expect(releaseSessionEndJob(directory, sessionId, 'worker-old', 1)).toMatchObject({ owner: null });
+    expect(readSessionEndJob(directory, sessionId)!.actions['team-cleanup']).toMatchObject({ status: 'pending', attempts: 0 });
+
+    expect(claimSessionEndJob(directory, sessionId, 'worker-new', 'start-new', Date.now() + 5_000)).toMatchObject({ owner: { nonce: 'worker-new' } });
+    expect(claimSessionEndAction(directory, sessionId, 'worker-new', 'team-cleanup', Date.now() + 5_000)!.actions['team-cleanup']).toMatchObject({ status: 'claimed', attempts: 1 });
   });
 });

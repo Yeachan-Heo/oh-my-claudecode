@@ -305,6 +305,7 @@ const RESUME_CLEANUP_ACTIONS: readonly SessionEndActionName[] = ['foreground-cle
  * (wiki capture, chain, callback, notification, openclaw), so the chain and the wiki intent still run once. Its start is the start recorded now, so it
  * no longer counts as resumed, and its deadlines are set anew, so its pending actions can run. Each cleanup action takes the payload of the new end.
  * A claimed cleanup action keeps its claim but is marked refreshed: the result its worker reports does not count, and finishSessionEndAction puts it back to pending.
+ * Its attempts restart at 0 as well, so the new end gets all of them whichever way that claim ends.
  */
 function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Record<string, unknown>): void {
   Object.assign(job, { ...initialDeadlines(), ...startedAtField(directory, job.sessionId) });
@@ -313,6 +314,9 @@ function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Rec
     if (action.status === 'claimed') {
       action.payload = payload;
       action.refreshed = true;
+      // A reaped or released claim hands the action back with these attempts, and the old runner, which is not armed yet,
+      // compares them and does not start.
+      action.attempts = 0;
       continue;
     }
     resetCleanupAction(job, name, payload);
@@ -456,7 +460,7 @@ export function reapStaleSessionEndOwner(directory: string, sessionId: string, e
  * Releasing ownership without reaching `complete` is the one path that leaves a
  * job non-terminal, so the caller's reason is persisted with it (issue #4076).
  */
-export function releaseSessionEndJob(directory: string, sessionId: string, nonce: string, generation: number, reason = 'worker-released'): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (!job.owner || job.owner.nonce !== nonce || job.owner.leaseGeneration !== generation) throw new Error('release-conflict'); for (const action of Object.values(job.actions)) { if (action.status !== 'claimed' || !action.runner || action.runner.phase !== 'reserved') continue; action.status = 'pending'; action.attempts--; action.claimantNonce = undefined; action.runner = undefined; } job.owner = null; if (job.phase !== 'complete') { job.phase = 'recoverable-failure'; job.recoverableFailure = { reason, releasedAt: nowIso(), ownerNonce: nonce }; } }); }
+export function releaseSessionEndJob(directory: string, sessionId: string, nonce: string, generation: number, reason = 'worker-released'): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (!job.owner || job.owner.nonce !== nonce || job.owner.leaseGeneration !== generation) throw new Error('release-conflict'); for (const action of Object.values(job.actions)) { if (action.status !== 'claimed' || !action.runner || action.runner.phase !== 'reserved') continue; action.status = 'pending'; action.attempts = Math.max(0, action.attempts - 1); action.claimantNonce = undefined; action.runner = undefined; } job.owner = null; if (job.phase !== 'complete') { job.phase = 'recoverable-failure'; job.recoverableFailure = { reason, releasedAt: nowIso(), ownerNonce: nonce }; } }); }
 /** Evidence for a worker that exits still owning its job: it cannot be written to the manifest it failed to release (#4844). */
 function appendWorkerRecord(jobsDirectory: string, entry: Record<string, unknown>): void { try { fs.mkdirSync(jobsDirectory, { recursive: true }); fs.appendFileSync(path.join(jobsDirectory, WORKER_EXITS_FILE), `${JSON.stringify({ at: nowIso(), ...entry })}\n`); } catch { /* best effort evidence only */ } }
 export function recordSessionEndWorkerExit(directory: string, entry: Record<string, unknown>): void { try { appendWorkerRecord(sessionEndJobsDirectory(directory), entry); } catch { /* best effort evidence only */ } }
