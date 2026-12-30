@@ -213,9 +213,10 @@ function endOfGroup(src: string, start: number): number {
 }
 
 /**
- * The index after the `count` characters that a \u escape replaces: each is one character, one \'hh escape, or one
- * escaped \\, \{ or \} (two source characters). Line breaks are not text in RTF, so a generator may put one between the
- * escape and its fallback; they are skipped uncounted.
+ * The index after the `count` characters that a \u escape replaces. Each is one character, one \'hh escape, one control
+ * word with its parameter and delimiting space, or one control symbol (\\, \{, \}, \~, \_, \-, ...). A group brace ends
+ * the skipping. Line breaks are not text in RTF, so a generator may put one between the escape and its fallback; they are
+ * skipped uncounted.
  */
 function skipFallback(src: string, start: number, count: number): number {
   let i = start;
@@ -223,15 +224,21 @@ function skipFallback(src: string, start: number, count: number): number {
   while (units < count && i < src.length) {
     const c = src[i];
     if (c === '\r' || c === '\n') i++;
-    else if (c === '\\' && src[i + 1] === "'") {
+    // The next \u escape is text, never a fallback: some generators leave the fallback out.
+    else if (c === '{' || c === '}' || /^\\u-?\d/.test(src.slice(i, i + 4))) break;
+    else if (c !== '\\') {
+      i++;
+      units++;
+    } else if (src[i + 1] === "'") {
       i += 4;
       units++;
-    } else if (c === '\\' && (src[i + 1] === '\\' || src[i + 1] === '{' || src[i + 1] === '}')) {
-      i += 2;
+    } else if (/[a-zA-Z]/.test(src[i + 1] ?? '')) {
+      CONTROL_WORD.lastIndex = i;
+      CONTROL_WORD.exec(src);
+      i = CONTROL_WORD.lastIndex;
       units++;
-    } else if (c === '\\' || c === '{' || c === '}') break;
-    else {
-      i++;
+    } else {
+      i += 2;
       units++;
     }
   }

@@ -211,7 +211,7 @@ Rules:
 
   7.6 **Regression Re-verification**:
 
-- After the deslop pass and its record, call `omc ralph verify --session <sessionId>` once more. If it refuses unapproved repository-supplied `feedbackCommands`, follow the approval rule in the Precondition: run the exact approval command printed by the refusal (including any shell-quoted `--session <id>`) only when this session wrote those exact commands into the PRD for the user's task; otherwise show the user the commands and the PRD file and approve only after the user agrees. Never approve unseen commands.
+- After the deslop pass and its record, call `omc ralph verify --session <sessionId>` once more. If it refuses unapproved repository-supplied `feedbackCommands`, follow the approval rule in the Precondition: run the exact approval command printed by the refusal (including `--session <id>` when it is printed) only when this session wrote those exact commands into the PRD for the user's task; otherwise show the user the commands and the PRD file and approve only after the user agrees. Never approve unseen commands.
 - Exit 0 confirms the post-deslop regression state matches the baseline (baseline-only failures are recorded warnings, not a reason to loop here forever). Exit 1 means NEW failures — roll back the cleaner changes or fix the regression, then re-verify until it exits 0.
 - Only proceed to completion after the verify call exits 0 (or `--no-deslop` was explicitly specified).
 
