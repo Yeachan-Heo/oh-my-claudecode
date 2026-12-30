@@ -16,6 +16,7 @@ import base64
 import json
 import os
 import secrets
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,10 +93,11 @@ def _livekit_client(api: Any, config: PhoneConfig) -> Any:
     )
 
 
-async def _delete_own_livekit_trunks(api: Any, lk: Any) -> None:
+async def _delete_own_livekit_trunks(api: Any, lk: Any, keep: str | None = None) -> None:
+    """Deletes the LiveKit trunks named LIVEKIT_NAME, except the one whose id is keep."""
     listed = await lk.sip.list_outbound_trunk(api.ListSIPOutboundTrunkRequest())
     for trunk in listed.items:
-        if trunk.name == LIVEKIT_NAME:
+        if trunk.name == LIVEKIT_NAME and trunk.sip_trunk_id != keep:
             await lk.sip.delete_trunk(api.DeleteSIPTrunkRequest(sip_trunk_id=trunk.sip_trunk_id))
 
 
@@ -145,8 +147,9 @@ def _setup_twilio(config: PhoneConfig, password: str) -> tuple[str, str]:
 async def ensure(config: PhoneConfig, password: str) -> str:
     """Sets up both trunks with this password. Returns the LiveKit trunk id.
 
-    Repeating the call reuses the Twilio resources and replaces the LiveKit trunk, so there is
-    still one of each.
+    Repeating the call reuses the Twilio resources. The new LiveKit trunk is created first; only then
+    are the older LiveKit trunks with the same name deleted. A failed creation deletes nothing, and a
+    failed deletion leaves an older trunk behind while the new one still counts.
     """
     domain, number = await asyncio.to_thread(_setup_twilio, config, password)
     api = _livekit_api()
@@ -156,7 +159,6 @@ async def ensure(config: PhoneConfig, password: str) -> str:
         extra["destination_country"] = config.destination_country
     try:
         async with _livekit_client(api, config) as lk:
-            await _delete_own_livekit_trunks(api, lk)
             created = await lk.sip.create_outbound_trunk(
                 api.CreateSIPOutboundTrunkRequest(
                     trunk=api.SIPOutboundTrunkInfo(
@@ -170,6 +172,11 @@ async def ensure(config: PhoneConfig, password: str) -> str:
                     )
                 )
             )
+            try:
+                await _delete_own_livekit_trunks(api, lk, keep=created.sip_trunk_id)
+            except Exception as exc:
+                # The older trunk is left for the next setup to delete. Only the error type is printed, as below.
+                print(f"could not delete an older LiveKit trunk ({type(exc).__name__})", file=sys.stderr)
     except Exception as exc:
         # The exception may hold the request, which holds the password: its text is not kept.
         raise TrunkError(f"LiveKit refused the SIP trunk ({type(exc).__name__})") from None

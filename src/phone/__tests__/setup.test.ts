@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PhoneConfig } from '../config.js';
+import { readPhoneConfig, type PhoneConfig } from '../config.js';
 import { callActive } from '../process.js';
 import { phonePaths } from '../paths.js';
 import { ensurePythonEnv, writeRuntimeFile, type CommandResult, type RunCommand } from '../python-env.js';
@@ -339,6 +339,50 @@ describe('phone setup', () => {
     expect(script).toMatch(/exec '.*\/venv\/bin\/python' '.*\/bridge\.py' "\$@"/);
     expect(io.trunkEnvs[0].OMC_TWILIO_AUTH_TOKEN).toBe('twilio-test-token-0001');
     expect(io.trunkEnvs[0].OMC_PHONE_RUNTIME).toBe(stateFile('runtime.json'));
+  });
+
+  it('a second run whose LiveKit trunk is refused keeps the old trunk id in both files', async () => {
+    trust();
+    expect(await runSetup(new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS)), fakeDriver())).toBe(0);
+
+    const second = new FakeIo([], { trunkCode: 1, trunkStderr: 'LiveKit refused the request' });
+    expect(await runSetup(second, fakeDriver())).toBe(1);
+    expect(second.printed.join('\n')).toContain('Creating the Twilio trunk failed');
+    expect(readPhoneConfig().trunkId).toBe('ST_testtrunk1');
+    expect(JSON.parse(readFileSync(stateFile('runtime.json'), 'utf8'))).toHaveProperty('trunkId', 'ST_testtrunk1');
+  });
+
+  it('the session is prepared before the trunk is created', async () => {
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+    const trunkCallsSeenByPrepare: number[] = [];
+    const driver: SessionDriver = {
+      ...fakeDriver(),
+      prepare: async () => {
+        trunkCallsSeenByPrepare.push(io.trunkEnvs.length);
+      },
+    };
+    expect(await runSetup(io, driver)).toBe(0);
+    expect(trunkCallsSeenByPrepare).toEqual([0]);
+    expect(io.trunkEnvs).toHaveLength(1);
+  });
+
+  it('a prepare error on a second run stops before any trunk call and keeps the old trunk id', async () => {
+    trust();
+    expect(await runSetup(new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS)), fakeDriver())).toBe(0);
+
+    const second = new FakeIo([]);
+    const failing: SessionDriver = {
+      ...fakeDriver(),
+      prepare: async () => {
+        throw new Error('prepare failed');
+      },
+    };
+    expect(await runSetup(second, failing)).toBe(1);
+    expect(second.printed.join('\n')).toContain('Preparing the session failed');
+    expect(second.trunkEnvs).toHaveLength(0);
+    expect(readPhoneConfig().trunkId).toBe('ST_testtrunk1');
+    expect(JSON.parse(readFileSync(stateFile('runtime.json'), 'utf8'))).toHaveProperty('trunkId', 'ST_testtrunk1');
   });
 
   it('a trusted parent folder is enough: no trust question is asked', async () => {

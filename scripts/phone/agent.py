@@ -458,7 +458,9 @@ async def _outgoing(ctx: agents.JobContext, cfg: config.PhoneConfig) -> None:
         metrics.TurnMetrics(ctx.job.id, _turns_path(), cfg.store_text).attach(session)
         session.on("close", _on_close(ctx, closed))
         assistant = Assistant(ctx, pack)
-        await session.start(room=ctx.room, agent=assistant)
+        # record=False: without it LiveKit Cloud keeps the audio and transcript of the call when observability is on,
+        # although the owner said the calls are not saved.
+        await session.start(room=ctx.room, agent=assistant, record=False)
         # The model process starts before the number is dialed, so the first turn does not wait for it.
         models.warm_up(session.llm, instruction=CALL_INSTRUCTION, tools=assistant.tools)
         # Until he answers, the phone hears nothing: no ringing or operator's announcement reaches transcription.
@@ -489,7 +491,8 @@ async def _notice(ctx: agents.JobContext, cfg: config.PhoneConfig, reason: str) 
             tts=_tts(cfg),
             tts_text_transforms=[*DEFAULT_TTS_TEXT_TRANSFORMS, _pronounce(cfg.pronunciation)],
         )
-        await session.start(room=ctx.room, agent=Agent(instructions=CALL_INSTRUCTION))
+        # record=False: same as in _outgoing, LiveKit must not record this call either.
+        await session.start(room=ctx.room, agent=Agent(instructions=CALL_INSTRUCTION), record=False)
         session.input.set_audio_enabled(False)
         await _dial(ctx, cfg)
         await session.say(sentence, allow_interruptions=False).wait_for_playout()

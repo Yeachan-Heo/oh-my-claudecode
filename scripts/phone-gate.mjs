@@ -10,7 +10,7 @@
  * It always exits 0. Without a decision it prints nothing.
  */
 import { Buffer } from 'node:buffer';
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,6 +26,10 @@ const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--name
 const SHELL_KEYWORDS = new Set(['if', 'elif', 'then', 'do', 'else', 'while', 'until', '!', '{']);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// A here-document leaves a reference in its place: `<<` + HEREDOC_MARK + its index in the list of the text's here-documents.
+const HEREDOC_MARK = '\uE000';
+const HEREDOC_REF = /^<<\uE000(\d+)$/;
+const HEREDOC_END = ' \t\r\n;&|()<>';
 
 // The options of a wrapper that take a value (`values`), and the operands it takes before its command (`operands`).
 const WRAPPERS = {
@@ -239,53 +243,217 @@ function commandOf(argv) {
 }
 
 // The commands of `find ... -exec CMD ;` (also -execdir, -ok, -okdir), ended by `;` or by `+` after `{}`, each read as a command.
-function findExecKind(rest, depth) {
+function findExecKind(rest, depth, state) {
   for (let i = 0; i < rest.length; i++) {
     if (!FIND_EXEC.has(rest[i])) continue;
     let end = i + 1;
     while (end < rest.length && rest[end] !== ';' && !(rest[end] === '+' && rest[end - 1] === '{}')) end++;
-    const kind = classifyArgv(rest.slice(i + 1, end), depth);
+    const kind = classifyArgv(rest.slice(i + 1, end), depth, state);
     if (kind) return kind;
   }
   return null;
 }
 
-function classifyArgv(argv, depth) {
+// The state of a text that a shell runs: the here-document bodies in it may be the commands that run.
+const executed = (state) => ({ docs: state.docs, dynamic: true });
+
+function classifyArgv(argv, depth, state) {
   const command = commandOf(argv);
   if (!command) return null;
   const { program, rest } = command;
   if (SHELLS.has(program)) {
     const flag = rest.findIndex((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
-    return flag >= 0 && rest[flag + 1] !== undefined ? classifyText(rest[flag + 1], depth + 1) : null;
+    return flag >= 0 && rest[flag + 1] !== undefined ? classifyText(rest[flag + 1], depth + 1, executed(state)) : null;
   }
-  if (program === 'eval') return classifyText(rest.join(' '), depth + 1);
+  if (program === 'eval') return classifyText(rest.join(' '), depth + 1, executed(state));
   if (DB_CLIENTS.has(program)) return DESTRUCTIVE_SQL.test(rest.join(' ')) ? 'delete' : null;
-  if (program === 'find') return PROGRAMS.find(rest) ?? findExecKind(rest, depth);
+  if (program === 'find') return PROGRAMS.find(rest) ?? findExecKind(rest, depth, state);
   return Object.hasOwn(PROGRAMS, program) ? PROGRAMS[program](rest) : null;
 }
 
-// A database client that a pipe or a here-document feeds: DROP TABLE and TRUNCATE count when an earlier command of the pipeline
-// names them, or when the here-document of the text names them.
-function feedsSql(pipeline, text) {
-  const heredoc = pipeline.some((argv) => argv.some((word) => word.startsWith('<<')));
-  return pipeline.some((argv, k) => {
-    const command = commandOf(argv);
-    if (!command || !DB_CLIENTS.has(command.program)) return false;
-    return pipeline.slice(0, k).some((earlier) => DESTRUCTIVE_SQL.test(earlier.join(' '))) || (heredoc && DESTRUCTIVE_SQL.test(text));
-  });
+function isDbClient(argv) {
+  const command = commandOf(argv);
+  return command !== null && DB_CLIENTS.has(command.program);
 }
 
-function classifyText(text, depth) {
-  if (depth > MAX_DEPTH) return null;
-  for (const pipeline of splitCommands(text) ?? splitLoose(text)) {
-    if (feedsSql(pipeline, text)) return 'delete';
-    for (const argv of pipeline) {
-      const kind = classifyArgv(argv, depth);
+// A database client that an earlier command of the pipeline feeds with DROP TABLE, TRUNCATE or the like.
+function feedsSql(pipeline) {
+  return pipeline.some((argv, k) => isDbClient(argv) && pipeline.slice(0, k).some((earlier) => DESTRUCTIVE_SQL.test(earlier.join(' '))));
+}
+
+// Sets the body of a here-document whose lines start at `start`: up to its delimiter line, or the rest of the text when there is none.
+// Returns the index after the delimiter line.
+function takeBody(text, start, doc) {
+  let pos = start;
+  while (pos < text.length) {
+    const eol = text.indexOf('\n', pos);
+    const stop = eol < 0 ? text.length : eol;
+    const line = text.slice(pos, stop);
+    if ((doc.dash ? line.replace(/^\t+/, '') : line) === doc.delim) {
+      doc.body = text.slice(start, pos);
+      return Math.min(stop + 1, text.length);
+    }
+    pos = stop + 1;
+  }
+  doc.body = text.slice(start);
+  return text.length;
+}
+
+// The delimiter word after `<<` or `<<-` at `at`: its text, whether any part of it is quoted, and where it ends.
+function heredocWord(text, at) {
+  let delim = '';
+  let quoted = false;
+  let i = at;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "'" || c === '"') {
+      const close = text.indexOf(c, i + 1);
+      if (close < 0) break;
+      delim += text.slice(i + 1, close);
+      quoted = true;
+      i = close + 1;
+    } else if (c === '\\') {
+      delim += text[i + 1] ?? '';
+      quoted = true;
+      i += 2;
+    } else if (HEREDOC_END.includes(c)) break;
+    else {
+      delim += c;
+      i++;
+    }
+  }
+  return { delim, quoted, end: Math.min(i, text.length) };
+}
+
+// Takes the here-documents out of a command text, in place. Each `<<WORD` in code (not in single or double quotes, but in a
+// `$(...)` inside double quotes too) keeps a reference to its body, which goes to `state.docs`; the body lines are removed.
+function extractHeredocs(text, state) {
+  const open = []; // per open double quote ('dq'), and per open `$(` the count of its unclosed parentheses
+  const pending = [];
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    const top = open.at(-1);
+    if (c === '\\') {
+      out += text.slice(i, i + 2);
+      i += 2;
+    } else if (c === '"') {
+      if (top === 'dq') open.pop();
+      else open.push('dq');
+      out += c;
+      i++;
+    } else if (c === '$' && text[i + 1] === '(') {
+      open.push(0);
+      out += '$(';
+      i += 2;
+    } else if (top === 'dq') {
+      out += c;
+      i++;
+    } else if (c === '$' && text[i + 1] === "'") {
+      let end = i + 2;
+      while (end < text.length && text[end] !== "'") end += text[end] === '\\' ? 2 : 1;
+      out += text.slice(i, end + 1);
+      i = end + 1;
+    } else if (c === "'") {
+      const close = text.indexOf("'", i + 1);
+      const end = close < 0 ? text.length : close + 1;
+      out += text.slice(i, end);
+      i = end;
+    } else if (c === '(' && typeof top === 'number') {
+      open[open.length - 1]++;
+      out += c;
+      i++;
+    } else if (c === ')' && typeof top === 'number') {
+      if (top === 0) open.pop();
+      else open[open.length - 1]--;
+      out += c;
+      i++;
+    } else if (text.startsWith('<<<', i)) {
+      out += '<<<';
+      i += 3;
+    } else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== HEREDOC_MARK) {
+      const dash = text[i + 2] === '-';
+      let at = i + (dash ? 3 : 2);
+      while (text[at] === ' ' || text[at] === '\t') at++;
+      const word = heredocWord(text, at);
+      if (word.delim === '') {
+        out += '<<';
+        i += 2;
+      } else {
+        const doc = { delim: word.delim, quoted: word.quoted, dash, body: '' };
+        out += `<<${HEREDOC_MARK}${state.docs.push(doc) - 1}`;
+        pending.push(doc);
+        i = word.end;
+      }
+    } else if (c === '\n') {
+      out += c;
+      i++;
+      for (const doc of pending) i = takeBody(text, i, doc);
+      pending.length = 0;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+// A shell that reads its input as commands: no -c, and no script file (an operand that is not an option or a here-document).
+function shellReads(argv) {
+  const command = commandOf(argv);
+  if (!command || !SHELLS.has(command.program)) return false;
+  const { rest } = command;
+  if (rest.some((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg))) return false;
+  for (let k = 0; k < rest.length; k++) {
+    const arg = rest[k];
+    if (arg === '-o' || arg === '+o' || arg === '-O' || arg === '+O') k++;
+    else if (!arg.startsWith('-') && !arg.startsWith('+') && !HEREDOC_REF.test(arg)) return false;
+  }
+  return true;
+}
+
+// What a here-document's body means, by the program that reads it: a shell runs it as commands, a database client takes its
+// DROP and TRUNCATE, and any other program reads only the `$(...)` and backticks of an unquoted body.
+function heredocKind(pipeline, doc, depth, state) {
+  if (pipeline.some(isDbClient) && DESTRUCTIVE_SQL.test(doc.body)) return 'delete';
+  if (state.dynamic || pipeline.some(shellReads)) return classifyText(doc.body, depth + 1, state);
+  if (doc.quoted) return null;
+  for (const inner of substitutions(doc.body)) {
+    const kind = classifyText(inner, depth + 1, state);
+    if (kind) return kind;
+  }
+  return null;
+}
+
+// A pipeline: the SQL that an earlier command feeds, the bodies of its here-documents, then its simple commands.
+function classifyPipeline(pipeline, depth, state) {
+  if (feedsSql(pipeline)) return 'delete';
+  for (const argv of pipeline) {
+    for (const word of argv) {
+      const reference = HEREDOC_REF.exec(word);
+      const doc = reference ? state.docs[Number(reference[1])] : undefined;
+      const kind = doc ? heredocKind(pipeline, doc, depth, state) : null;
       if (kind) return kind;
     }
   }
-  for (const inner of substitutions(text)) {
-    const kind = classifyText(inner, depth + 1);
+  for (const argv of pipeline) {
+    const kind = classifyArgv(argv, depth, state);
+    if (kind) return kind;
+  }
+  return null;
+}
+
+// `state` holds the here-documents of the top text (`docs`); a text inside a substitution or a shell's -c shares it.
+function classifyText(text, depth, state) {
+  if (depth > MAX_DEPTH) return null;
+  const source = extractHeredocs(text, state);
+  for (const pipeline of splitCommands(source) ?? splitLoose(source)) {
+    const kind = classifyPipeline(pipeline, depth, state);
+    if (kind) return kind;
+  }
+  for (const inner of substitutions(source)) {
+    const kind = classifyText(inner, depth + 1, state);
     if (kind) return kind;
   }
   return null;
@@ -299,7 +467,7 @@ function classifyText(text, depth) {
 export function classifyIrreversible({ toolName, toolInput } = {}) {
   const name = typeof toolName === 'string' ? toolName : '';
   if (name.startsWith('mcp__')) return mcpKind(name);
-  if (name === 'Bash' && typeof toolInput?.command === 'string') return classifyText(toolInput.command, 0);
+  if (name === 'Bash' && typeof toolInput?.command === 'string') return classifyText(toolInput.command, 0, { docs: [], dynamic: false });
   return null;
 }
 
@@ -312,6 +480,8 @@ export function runPhoneGate(args, input, env = process.env) {
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: REFUSAL } };
   }
   if (mode === 'incoming') {
+    // A tool call of a subagent is not the main session's: the call's signal stays in the file for the main session.
+    if (input?.agent_id) return null;
     const bridgeDir = env.OMC_PHONE_BRIDGE_DIR;
     if (!bridgeDir) return null;
     const path = join(bridgeDir, 'incoming');
@@ -349,8 +519,18 @@ async function main() {
   return 0;
 }
 
+// The real path of a file, or the path itself when it cannot be resolved. A run through a link (an old plugin folder that links to the
+// new one) names the link in argv[1], while import.meta.url is the real path.
+function realPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 // exitCode, not process.exit: a process.exit after a write to a pipe can cut the hook output short.
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && realPath(fileURLToPath(import.meta.url)) === realPath(process.argv[1])) {
   main().then((code) => {
     process.exitCode = code;
   }, () => {

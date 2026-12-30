@@ -104,6 +104,10 @@ class OutgoingCallTest(unittest.IsolatedAsyncioTestCase):
             await self._start(make_config(greeting="Halo, tu OMC."))
         session.say.assert_any_call("Halo, tu OMC.", allow_interruptions=False)
 
+    async def test_nagrywanie_livekit_wylaczone(self):
+        await self._start()
+        self.assertIs(self.session.start.call_args.kwargs["record"], False)
+
     async def test_nieodebrane_jeden_wpis_z_kodem_i_rozlaczenie(self):
         self.ctx.api.sip.create_sip_participant.side_effect = _sip_error("486", "Busy Here")
         with self.assertLogs("omc.phone", level="ERROR") as logs:
@@ -207,6 +211,7 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.sip_call_to, OWNER)
         ctx.api.room.delete_room.assert_awaited_once()
         self.session.aclose.assert_awaited_once()
+        self.assertIs(self.session.start.call_args.kwargs["record"], False)
 
     async def test_nieznany_powod_nikogo_nie_dzwoni(self):
         ctx = make_context({"call": True, "notice": "nieznany"})

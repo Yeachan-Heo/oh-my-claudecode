@@ -154,15 +154,21 @@ class FakeSip:
         self.trunks: list[SimpleNamespace] = []
         self.client_args: dict = {}
         self.fail_create = False
+        self.fail_delete = False
+        self.log: list[str] = []  # "create" and "delete <id>", in the order they were asked
         self.seq = 0
 
     async def list_outbound_trunk(self, request) -> SimpleNamespace:
         return SimpleNamespace(items=list(self.trunks))
 
     async def delete_trunk(self, request) -> None:
+        self.log.append(f"delete {request.sip_trunk_id}")
+        if self.fail_delete:
+            raise RuntimeError(f"refused {PASSWORD}")
         self.trunks = [t for t in self.trunks if t.sip_trunk_id != request.sip_trunk_id]
 
     async def create_outbound_trunk(self, request) -> SimpleNamespace:
+        self.log.append("create")
         if self.fail_create:
             raise RuntimeError(f"rejected {PASSWORD}")
         self.seq += 1
@@ -278,6 +284,37 @@ class TrunkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t.sip_trunk_id for t in self.sip.trunks], [second])
         self.assertNotEqual(first, second)
         self.assertEqual(self.sip.trunks[0].auth_password, PASSWORD)
+
+    async def test_new_livekit_trunk_is_created_before_the_old_one_is_deleted(self):
+        first = await twilio_trunk.ensure(make_config(), "first-" + PASSWORD)
+        self.sip.log.clear()
+
+        second = await twilio_trunk.ensure(make_config(), PASSWORD)
+
+        self.assertEqual(self.sip.log, ["create", f"delete {first}"])
+        self.assertEqual([t.sip_trunk_id for t in self.sip.trunks], [second])
+
+    async def test_failed_create_keeps_the_old_livekit_trunk(self):
+        first = await twilio_trunk.ensure(make_config(), "first-" + PASSWORD)
+        self.sip.fail_create = True
+        self.sip.log.clear()
+
+        with self.assertRaises(twilio_trunk.TrunkError):
+            await twilio_trunk.ensure(make_config(), PASSWORD)
+
+        self.assertEqual(self.sip.log, ["create"])
+        self.assertEqual([t.sip_trunk_id for t in self.sip.trunks], [first])
+
+    async def test_failed_delete_keeps_the_new_trunk_and_returns_its_id(self):
+        first = await twilio_trunk.ensure(make_config(), "first-" + PASSWORD)
+        self.sip.fail_delete = True
+        self.sip.log.clear()
+
+        second = await twilio_trunk.ensure(make_config(), PASSWORD)
+
+        self.assertNotEqual(first, second)
+        self.assertEqual(sorted(t.sip_trunk_id for t in self.sip.trunks), sorted([first, second]))
+        self.assertEqual(self.sip.log, ["create", f"delete {first}"])
 
     async def test_other_names_survive_ensure_and_remove(self):
         self.seed_foreign()

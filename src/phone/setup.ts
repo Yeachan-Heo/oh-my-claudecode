@@ -311,7 +311,8 @@ async function secretValue(
 
 /**
  * Changes the machine: the session folder (trust first, so a refusal here costs nothing), the venv, the launcher, the
- * settings and keys, then the trunk, then the session. Every step registers its undo before it writes.
+ * settings and keys, the session, then the trunk, and last the trunk id in the files. Every step registers its undo
+ * before it writes.
  */
 async function install(io: SetupIo, driver: SessionDriver, answers: Answers, undo: Undo): Promise<PhoneConfig> {
   const version = getRuntimePackageVersion();
@@ -339,12 +340,15 @@ async function install(io: SetupIo, driver: SessionDriver, answers: Answers, und
   writePhoneConfig(answers.patch);
   writeRuntimeFile(readPhoneConfig());
 
+  // Before the trunk: the driver does not need the trunk id, and a failure here leaves no trunk behind.
+  await prepareSession(driver, readPhoneConfig(), paths);
+
+  // The trunk is created after every step that can refuse. The files take its id last, so no rollback can put back
+  // an old trunk id after LiveKit has been given a new trunk.
   const trunkId = await createTrunk(io, python, versionDir, paths.runtimeFile, answers);
   writePhoneConfig({ trunkId });
   const config = readPhoneConfig();
   writeRuntimeFile(config);
-
-  await prepareSession(driver, config, paths);
   return config;
 }
 
@@ -421,7 +425,7 @@ function errorName(error: unknown): string {
 
 const COST_LINES = [
   'Cost per minute, USD, list prices from the web, not checked against a bill:',
-  '  Twilio SIP, number from the EOG region: 0.0675',
+  '  Twilio SIP, number from the EEA region: 0.0675',
   '  Twilio SIP, other numbers: 0.2162',
   '  gpt-live-transcribe: 0.017',
   '  Fish s3-pro: about 0.01',
