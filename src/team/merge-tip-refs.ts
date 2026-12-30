@@ -1,12 +1,21 @@
 // src/team/merge-tip-refs.ts
 //
 // Private refs that keep recorded merged worker tips reachable from Git GC.
-// They live under refs/omc/team-merge/<team>/<sha>, outside refs/heads and
-// refs/tags, so branches, tags, and normal pushes do not include them.
+// They live under refs/omc/team-merge/<workspace-hash>/<team>/<sha>, outside
+// refs/heads and refs/tags, so branches, tags, and normal pushes do not include
+// them. The workspace hash is the canonical team state-root identity, so
+// same-name teams in linked worktrees keep separate records even though Git
+// refs are shared between worktrees.
+//
+// Before a merge lands on the leader, the same ref records the merge commit:
+// the ref name still names the worker tip while its target is the merge commit.
+// After the leader contains the merge it is settled to point at the worker tip.
+// A pending ref whose merge never reached the leader is removed on settlement.
 
 import { execFileSync } from 'node:child_process';
 
 import { sanitizeName } from './team-name.js';
+import { teamWorkspaceHash } from './state-paths.js';
 
 const MERGED_TIP_REF_PREFIX = 'refs/omc/team-merge/';
 const MERGED_TIP_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -20,75 +29,193 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-function mergedTipRefPrefix(teamName: string): string {
-  return `${MERGED_TIP_REF_PREFIX}${sanitizeName(teamName)}/`;
+function mergedTipRefPrefix(cwd: string, teamName: string): string {
+  return `${MERGED_TIP_REF_PREFIX}${teamWorkspaceHash(cwd, teamName)}/${sanitizeName(teamName)}/`;
 }
 
-export function mergedTipRef(teamName: string, sha: string): string {
-  return `${mergedTipRefPrefix(teamName)}${sha}`;
+export function mergedTipRef(cwd: string, teamName: string, sha: string): string {
+  return `${mergedTipRefPrefix(cwd, teamName)}${sha}`;
 }
 
-/**
- * Lists recorded merged tip SHAs from their private refs. Throws when Git cannot list
- * or inspect them, so callers fail closed. A ref whose object is missing drops only that record.
- */
-export function listMergedTips(repoRoot: string, teamName: string): string[] {
-  const prefix = mergedTipRefPrefix(teamName);
-  const refs = gitOutput(repoRoot, 'for-each-ref', '--format=%(refname)', prefix)
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const shas: string[] = [];
-  for (const ref of refs) {
-    if (!ref.startsWith(prefix)) continue;
-    const sha = ref.slice(prefix.length);
-    if (MERGED_TIP_SHA.test(sha)) shas.push(sha);
+function isAncestor(cwd: string, ancestor: string, descendant: string): boolean {
+  try {
+    gitOutput(cwd, 'merge-base', '--is-ancestor', '--', ancestor, descendant);
+    return true;
+  } catch (err) {
+    if ((err as { status?: number }).status === 1) return false;
+    throw err;
   }
-  if (shas.length === 0) return [];
+}
+
+/** True when the leader branch's reflog records a head at `commit`. */
+function leaderReflogContains(cwd: string, leaderBranch: string, commit: string): boolean {
+  const branch = leaderBranch.replace(/^refs\/heads\//, '');
+  // An expired or never-written reflog prints nothing and exits 0; a real Git
+  // failure throws so the caller fails closed instead of treating it as no record.
+  const entries = gitOutput(cwd, 'reflog', 'show', '--format=%H', `refs/heads/${branch}`);
+  return entries.split('\n').some((line) => line.trim() === commit);
+}
+
+interface TipRef {
+  ref: string;
+  tip: string;
+  target: string;
+}
+
+function listTipRefs(cwd: string, teamName: string): TipRef[] {
+  const prefix = mergedTipRefPrefix(cwd, teamName);
+  const refs: TipRef[] = [];
+  for (const line of gitOutput(cwd, 'for-each-ref', '--format=%(refname) %(objectname)', prefix).split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const space = trimmed.lastIndexOf(' ');
+    if (space <= 0) continue;
+    const ref = trimmed.slice(0, space);
+    const target = trimmed.slice(space + 1);
+    if (!ref.startsWith(prefix)) continue;
+    const tip = ref.slice(prefix.length);
+    if (!MERGED_TIP_SHA.test(tip) || !MERGED_TIP_SHA.test(target)) continue;
+    refs.push({ ref, tip, target });
+  }
+  return refs;
+}
+
+function missingObjects(cwd: string, shas: string[]): Set<string> {
+  if (shas.length === 0) return new Set();
+  const unique = Array.from(new Set(shas));
   const checked = execFileSync('git', ['cat-file', '--batch-check'], {
-    cwd: repoRoot,
-    input: shas.map((sha) => `${sha}\n`).join(''),
+    cwd,
+    input: unique.map((sha) => `${sha}\n`).join(''),
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
   }).trim().split('\n');
-  const present: string[] = [];
-  for (let i = 0; i < shas.length; i += 1) {
-    const sha = shas[i]!;
+  const missing = new Set<string>();
+  for (let i = 0; i < unique.length; i += 1) {
+    const sha = unique[i]!;
     const parts = (checked[i] ?? '').split(' ');
     if (parts[0] !== sha) throw new Error(`merged_tip_object_check_failed:${sha}`);
-    if (parts[1] === 'missing') {
-      unpinMergedTip(repoRoot, teamName, sha);
+    if (parts[1] === 'missing') missing.add(sha);
+  }
+  return missing;
+}
+
+/**
+ * Loads the recorded merged tips for a team and settles pending records left by
+ * a crash or a failed merge.
+ *
+ * A ref whose target is its own tip is a settled record. A ref whose target is
+ * different is pending: it was written before the leader could move, pointing
+ * at the merge commit. If the leader contains the tip or the merge commit, or
+ * the leader's reflog shows the merge commit once reached the branch, the record
+ * is settled to the tip. Otherwise the merge never landed and the pending ref is
+ * removed, so never-merged work is not held as undone. If a landed merge was
+ * reset and the leader reflog expired before settlement, the evidence is gone
+ * and the pending ref is treated as not landed.
+ *
+ * Throws when Git cannot list or inspect refs, so callers fail closed. A ref
+ * whose object is missing drops only that record.
+ */
+export function loadMergedTips(cwd: string, teamName: string, leaderBranch: string): string[] {
+  const refs = listTipRefs(cwd, teamName);
+  if (refs.length === 0) return [];
+  const missing = missingObjects(cwd, refs.flatMap((entry) => [entry.tip, entry.target]));
+  const present: string[] = [];
+  const leaderRef = `refs/heads/${leaderBranch.replace(/^refs\/heads\//, '')}`;
+  let leaderSha: string | undefined;
+  const currentLeader = (): string => {
+    leaderSha ??= gitOutput(cwd, 'rev-parse', leaderRef);
+    return leaderSha;
+  };
+  for (const entry of refs) {
+    if (missing.has(entry.tip) || missing.has(entry.target)) {
+      unpinMergedTip(cwd, teamName, entry.tip);
       continue;
     }
-    present.push(sha);
+    if (entry.target === entry.tip) {
+      present.push(entry.tip);
+      continue;
+    }
+    const leader = currentLeader();
+    const landed = isAncestor(cwd, entry.tip, leader)
+      || isAncestor(cwd, entry.target, leader)
+      || leaderReflogContains(cwd, leaderBranch, entry.target);
+    if (!landed) {
+      unpinMergedTip(cwd, teamName, entry.tip);
+      continue;
+    }
+    // If settling fails, the pending ref still pins the merge commit; keep the
+    // tip loaded so it guards now, and the next start retries settlement.
+    pinMergedTip(cwd, teamName, entry.tip);
+    present.push(entry.tip);
   }
   return present;
 }
 
-/** Returns false when Git refuses the ref; the caller keeps the record rather than dropping protection. */
-export function pinMergedTip(repoRoot: string, teamName: string, sha: string): boolean {
+/**
+ * Marks a worker tip as merged once the leader has received it, updating a
+ * pending record to point at the worker tip. Returns false when Git refuses the
+ * ref so the caller keeps the pending record and retries settlement at start.
+ */
+export function pinMergedTip(cwd: string, teamName: string, sha: string): boolean {
   try {
-    gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge merged tip', mergedTipRef(teamName, sha), sha);
+    gitOutput(cwd, 'update-ref', '-m', 'omc auto-merge merged tip', mergedTipRef(cwd, teamName, sha), sha);
     return true;
   } catch {
     return false;
   }
 }
 
-export function unpinMergedTip(repoRoot: string, teamName: string, sha: string): void {
+function readRefTarget(cwd: string, ref: string): string | undefined {
+  for (const line of gitOutput(cwd, 'for-each-ref', '--format=%(refname) %(objectname)', ref).split('\n')) {
+    const trimmed = line.trim();
+    const space = trimmed.lastIndexOf(' ');
+    if (space <= 0 || trimmed.slice(0, space) !== ref) continue;
+    const target = trimmed.slice(space + 1);
+    if (MERGED_TIP_SHA.test(target)) return target;
+  }
+  return undefined;
+}
+
+export type PendingMergedTipResult = 'pending' | 'settled' | 'failed';
+
+/**
+ * Records a pending merge before the leader branch can move: the ref is named by
+ * the worker tip and points at the merge commit. A tip that is already settled
+ * keeps its existing record. Returns 'failed' when Git refuses the ref, in which
+ * case the caller must not land the merge.
+ */
+export function pinPendingMergedTip(
+  cwd: string,
+  teamName: string,
+  tip: string,
+  mergeCommit: string,
+): PendingMergedTipResult {
+  const ref = mergedTipRef(cwd, teamName, tip);
   try {
-    gitOutput(repoRoot, 'update-ref', '-d', mergedTipRef(teamName, sha));
+    const existing = readRefTarget(cwd, ref);
+    if (existing === tip) return 'settled';
+    if (existing !== undefined && existing !== mergeCommit) return 'failed';
+    gitOutput(cwd, 'update-ref', '-m', 'omc auto-merge pending merged tip', ref, mergeCommit);
+    return 'pending';
+  } catch {
+    return 'failed';
+  }
+}
+
+export function unpinMergedTip(cwd: string, teamName: string, sha: string): void {
+  try {
+    gitOutput(cwd, 'update-ref', '-d', mergedTipRef(cwd, teamName, sha));
   } catch {
     // Best effort: an already absent ref is left alone.
   }
 }
 
 /** Remove every private merged-tip ref for a team once its auto-merge state is removed for good. */
-export function removeMergedTipRefs(repoRoot: string, teamName: string): void {
+export function removeMergedTipRefs(cwd: string, teamName: string): void {
   let refs: string[];
   try {
-    refs = gitOutput(repoRoot, 'for-each-ref', '--format=%(refname)', mergedTipRefPrefix(teamName))
+    refs = gitOutput(cwd, 'for-each-ref', '--format=%(refname)', mergedTipRefPrefix(cwd, teamName))
       .split('\n')
       .filter(Boolean);
   } catch {
@@ -96,7 +223,7 @@ export function removeMergedTipRefs(repoRoot: string, teamName: string): void {
   }
   for (const ref of refs) {
     try {
-      gitOutput(repoRoot, 'update-ref', '-d', ref);
+      gitOutput(cwd, 'update-ref', '-d', ref);
     } catch {
       // Best effort: an undeletable ref pins objects but cannot change merge eligibility.
     }

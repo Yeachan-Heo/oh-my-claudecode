@@ -80,7 +80,7 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
-import { listMergedTips, pinMergedTip, unpinMergedTip } from './merge-tip-refs.js';
+import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -516,6 +516,7 @@ function advanceLeader(
   leaderBranch: string,
   leaderSha: string,
   mergeCommit: string,
+  record?: { tip: string; ref: string; oldTarget: string },
 ): LeaderAdvance {
   let leaderWt: string | undefined;
   try {
@@ -528,11 +529,30 @@ function advanceLeader(
   try {
     if (leaderWt) {
       gitOutput(leaderWt, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--quiet', mergeCommit);
+    } else if (record) {
+      // Without a leader worktree the branch moves by a ref update, so move it and
+      // settle the pending merged-tip record in one atomic ref transaction.
+      execFileSync('git', ['update-ref', '--stdin'], {
+        cwd: repoRoot,
+        input: [
+          `update refs/heads/${leaderBranch} ${mergeCommit} ${leaderSha}`,
+          `update ${record.ref} ${record.tip} ${record.oldTarget}`,
+          '',
+        ].join('\n'),
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+      });
     } else {
       gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, mergeCommit, leaderSha);
     }
   } catch (err) {
-    if (!leaderWt) return { status: 'moved' };
+    if (!leaderWt) {
+      // A failed transaction may have lost the compare-and-swap race; a failure
+      // while the branch still points at `leaderSha` is a real Git failure.
+      if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
+      throw err;
+    }
     return { status: 'blocked', worktreePath: leaderWt, detail: gitErrorText(err) };
   }
   return { status: 'advanced' };
@@ -633,9 +653,8 @@ export async function startMergeOrchestrator(
   ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
   await ensureLeaderInbox(config.teamName, config.cwd);
 
-  // Merged tips are recorded only as private refs; load them before taking service ownership.
-  const mergedTips = new Set<string>(listMergedTips(config.repoRoot, config.teamName));
-  const unpinnedMergedTips = new Set<string>();
+  // Merged tips are recorded only as private refs; settle and load them before taking service ownership.
+  const mergedTips = new Set<string>(loadMergedTips(config.repoRoot, config.teamName, leaderBranchName));
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
@@ -832,9 +851,9 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Record a tip that reached the leader. Its private ref is the only durable record; the
-   * in-memory set stays an ancestry antichain: an existing tip is dropped when the new tip
-   * contains it, and a missing object drops only its record.
+   * Settle a tip that reached the leader. The private ref written before the merge landed is
+   * the durable record; the in-memory set stays an ancestry antichain: an existing tip is
+   * dropped when the new tip contains it, and a missing object drops only its record.
    */
   function recordMergedTip(tip: string): void {
     let keepTip = true;
@@ -857,54 +876,31 @@ export async function startMergeOrchestrator(
         missing.push(existing);
       }
     }
+    // The pending ref written before the leader moved is already durable. Settling
+    // it to the tip can fail; it then stays pending with the same protection and a
+    // later start settles it from Git's evidence.
     if (pruneError !== undefined) {
-      addMergedTip(tip);
+      mergedTips.add(tip);
+      pinMergedTip(config.repoRoot, config.teamName, tip);
       throw pruneError;
     }
     if (!keepTip) {
+      unpinMergedTip(config.repoRoot, config.teamName, tip);
       for (const sha of missing) dropMergedTip(sha);
       return;
     }
     if (!pinMergedTip(config.repoRoot, config.teamName, tip)) {
-      // The new tip is not protected from GC, so keep the older records it would replace.
+      // The pending ref (pointing at the merge commit) still pins this merge.
       mergedTips.add(tip);
-      unpinnedMergedTips.add(tip);
       return;
     }
-    unpinnedMergedTips.delete(tip);
     for (const sha of [...superseded, ...missing]) dropMergedTip(sha);
     mergedTips.add(tip);
   }
 
-  function addMergedTip(tip: string): void {
-    mergedTips.add(tip);
-    if (!pinMergedTip(config.repoRoot, config.teamName, tip)) unpinnedMergedTips.add(tip);
-    else unpinnedMergedTips.delete(tip);
-  }
-
   function dropMergedTip(sha: string): void {
     mergedTips.delete(sha);
-    unpinnedMergedTips.delete(sha);
     unpinMergedTip(config.repoRoot, config.teamName, sha);
-  }
-
-  function retryUnpinnedMergedTips(): void {
-    for (const sha of Array.from(unpinnedMergedTips)) {
-      if (!mergedTips.has(sha)) {
-        unpinnedMergedTips.delete(sha);
-        continue;
-      }
-      if (!pinMergedTip(config.repoRoot, config.teamName, sha)) continue;
-      unpinnedMergedTips.delete(sha);
-      for (const existing of Array.from(mergedTips)) {
-        if (existing === sha) continue;
-        try {
-          if (isAncestor(existing, sha)) dropMergedTip(existing);
-        } catch {
-          // Keep records whose ancestry cannot be checked for the normal status check.
-        }
-      }
-    }
   }
 
   function workerStatus(
@@ -1225,9 +1221,36 @@ export async function startMergeOrchestrator(
         }
 
         if (!result.mergeCommit) return 'worker-base-unknown';
-        const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, result.mergeCommit);
-        if (landed.status === 'moved') return 'worker-base-unknown';
+        // Make the record durable before the leader can move. If Git refuses it,
+        // report a Git failure like any other and retry on the next poll.
+        const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, result.mergeCommit);
+        if (pendingRecord === 'failed') throw new Error('merged_tip_ref_failed');
+        const dropPending = (): void => {
+          if (pendingRecord === 'pending') unpinMergedTip(config.repoRoot, config.teamName, workerSha);
+        };
+        let landed: LeaderAdvance;
+        try {
+          landed = advanceLeader(
+            config.repoRoot,
+            leaderBranchName,
+            tips.leaderSha,
+            result.mergeCommit,
+            {
+              tip: workerSha,
+              ref: mergedTipRef(config.repoRoot, config.teamName, workerSha),
+              oldTarget: pendingRecord === 'settled' ? workerSha : result.mergeCommit,
+            },
+          );
+        } catch (err) {
+          dropPending();
+          throw err;
+        }
+        if (landed.status === 'moved') {
+          dropPending();
+          return 'worker-base-unknown';
+        }
         if (landed.status === 'blocked') {
+          dropPending();
           // Count it as a failure so the poll interval backs off while the leader stays blocked.
           entry.consecutiveFailures += 1;
           const key = `${tips.leaderSha}:${workerSha}`;
@@ -1317,7 +1340,6 @@ export async function startMergeOrchestrator(
     if (stopped || paused || polling || !ownsService()) return;
     polling = true;
     try {
-      retryUnpinnedMergedTips();
       for (const entry of workers.values()) {
         if (stopped || !ownsService()) break;
         // Cap per-worker exponential backoff so failures never starve a worker.
@@ -1410,7 +1432,6 @@ export async function startMergeOrchestrator(
       clearInterval(interval);
       if (!ownsService()) return { unmerged: [] };
 
-      retryUnpinnedMergedTips();
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
       for (const entry of workers.values()) {
