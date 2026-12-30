@@ -1064,10 +1064,13 @@ describe('scaleUp duplicate worker guard', () => {
     expect(tmuxUtilsMocks.tmuxSpawn.mock.calls.some(([args]) => args[0] === 'split-window')).toBe(false);
   });
 
-  it('normalizes an effects-fence CAS exception and clears the exact reservation before effects', async () => {
+  it('normalizes repeated effects-fence CAS exceptions and clears the exact reservation before effects', async () => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
     monitorMocks.saveTeamConfigAtRevision
       .mockImplementationOnce(async (nextConfig: TeamConfig) => { config = nextConfig; return true; })
+      // Every attempt to move the reservation to the effects phase loses the revision.
+      .mockRejectedValueOnce(new Error('stale_state_revision'))
+      .mockRejectedValueOnce(new Error('stale_state_revision'))
       .mockRejectedValueOnce(new Error('stale_state_revision'))
       .mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
         if ((config.state_revision ?? 0) !== expectedRevision) return false;
