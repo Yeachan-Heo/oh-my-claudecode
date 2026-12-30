@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -247,5 +247,31 @@ describe('omc checkpoint rollback', () => {
     // new.txt was removed before the restore failed. Its entry would come back as a staged empty file.
     expect(existsSync(join(dir, 'new.txt'))).toBe(false);
     expect(git(dir, ['ls-files', '--', 'new.txt'])).toBe('');
+  });
+
+  it('keeps the skip-worktree flag of a sparse-checkout path when the restore fails', async () => {
+    const dir = makeRepo();
+    await runCheckpoint(dir, ['create', '--label', 'v1']);
+    const [entry] = listCheckpoints(dir);
+    // A tracked path outside the sparse cone, created after the checkpoint: the rollback drops its index entry.
+    mkdirSync(join(dir, 'other'), { recursive: true });
+    writeFileSync(join(dir, 'other', 'tracked.txt'), 'out\n');
+    git(dir, ['add', 'other/tracked.txt']);
+    commitAll(dir, 'add other');
+    git(dir, ['sparse-checkout', 'init', '--cone']);
+    expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
+    // A failing smudge filter stops `git restore` after the rollback has dropped the index entry.
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
   });
 });
