@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { leaderUndid } from '../undone-change.js';
+import { remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
   LINES.map((line, index) => edits[index + 1] ?? line).join('\n') + '\n'
 );
 
-describe('leaderUndid', () => {
+describe('remerge', () => {
   let repo: string;
   let base: string;
 
@@ -42,7 +42,7 @@ describe('leaderUndid', () => {
   /** Compares the answer with a real merge, which must succeed. */
   const undone = (work: string): boolean => {
     const leader = git('rev-parse', 'lead');
-    const answer = leaderUndid(repo, base, work, leader);
+    const answer = remerge(repo, base, work, leader) === 'altered';
     git('checkout', '-q', '--detach', leader);
     git('merge', '-q', '--no-edit', work);
     expect(git('diff', '--name-only', leader, 'HEAD') !== '').toBe(answer);
@@ -99,18 +99,18 @@ describe('leaderUndid', () => {
     const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
     revert();
     commit({ 'src/a.txt': text({ 14: 'LEADER' }) });
-    expect(leaderUndid(repo, base, work, git('rev-parse', 'lead'))).toBe(false);
+    expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe('conflict');
 
     git('checkout', '-q', 'worker');
     const more = commit({ 'src/new.txt': 'new\n' });
-    expect(leaderUndid(repo, base, more, git('rev-parse', 'lead'))).toBe(true);
+    expect(remerge(repo, base, more, git('rev-parse', 'lead'))).toBe('altered');
   });
 
   it('reports undone binary content and accepts a binary conflict', () => {
     const work = copied(() => commit({ 'src/image': Buffer.from([0, 1, 2]) }));
     expect(undone(work)).toBe(false);
     commit({ 'src/image': Buffer.from([0, 9, 9]) });
-    expect(leaderUndid(repo, base, work, git('rev-parse', 'lead'))).toBe(false);
+    expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe('conflict');
     git('rm', '-q', 'src/image');
     git('commit', '-q', '-m', 'remove');
     expect(undone(work)).toBe(true);
@@ -122,7 +122,7 @@ describe('leaderUndid', () => {
     commit({ '.gitattributes': '*.txt merge=keep\n', 'src/a.txt': text({ 2: 'LEADER' }) });
     git('config', 'merge.keep.driver', 'true');
     const objects = git('count-objects', '-v');
-    expect(leaderUndid(repo, base, work, git('rev-parse', 'lead'))).toBe(true);
+    expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe('altered');
     expect(git('count-objects', '-v')).toBe(objects);
   });
 });

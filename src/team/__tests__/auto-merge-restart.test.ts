@@ -1539,6 +1539,71 @@ describe('M6: restart recovery', () => {
     expect(readFileSync(join(config.repoRoot, 'renamed.txt'), 'utf-8')).not.toContain('WORKER');
   });
 
+  /** Undone work whose copy the leader reverted. Lines are far enough apart that edits near line 14 only shift its context. */
+  async function revertedCopy() {
+    const worker = fixture.workers[0];
+    const text = (edits: Record<number, string> = {}) => (
+      Array.from({ length: 30 }, (_, index) => edits[index + 1] ?? `line ${index + 1}`).join('\n') + '\n'
+    );
+    const reset = commit(config.repoRoot, 'shared.txt', text());
+    git(worker.worktreePath, 'reset', '--hard', reset);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const undone = commit(worker.worktreePath, 'shared.txt', text({ 14: 'WORKER' }));
+    await handle.pollOnce();
+    expect(ancestryStatus(undone)).toBe(0);
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await handle.pollOnce();
+    commit(config.repoRoot, 'leader.txt', 'leader work\n');
+    git(config.repoRoot, 'cherry-pick', undone);
+    git(config.repoRoot, 'revert', '--no-edit', 'HEAD');
+    return { worker, handle, text, undone };
+  }
+
+  it.each([['two lines away', 12], ['on the next line', 13]])(
+    'keeps holding undone work after the leader reverts its copy, edits %s and the worker rebases',
+    async (_name, line) => {
+      const { worker, handle, text } = await revertedCopy();
+      commit(config.repoRoot, 'shared.txt', text({ [line]: 'LEADER' }));
+      const leaderTip = fixture.getBranchSha(config.leaderBranch);
+      // The worker keeps its edit on top of the leader's, as a rebase with a resolved conflict does.
+      git(worker.worktreePath, 'reset', '--hard', leaderTip);
+      commit(worker.worktreePath, 'shared.txt', text({ [line]: 'LEADER', 14: 'WORKER' }));
+      const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+      await handle.pollOnce();
+      await handle.pollOnce();
+      expect(ancestryStatus(newer)).toBe(1);
+      expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderTip);
+    },
+  );
+
+  it.each([['as it is', false], ['after a rebase that shifts its context', true]])(
+    'merges a worker that reverted the undone change itself, %s',
+    async (_name, rebased) => {
+      const { worker, handle, text, undone } = await revertedCopy();
+      if (rebased) {
+        commit(config.repoRoot, 'shared.txt', text({ 12: 'LEADER' }));
+        git(worker.worktreePath, 'reset', '--hard', config.leaderBranch);
+        git(worker.worktreePath, 'cherry-pick', undone);
+      }
+      git(worker.worktreePath, 'revert', '--no-edit', 'HEAD');
+      const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+      await handle.pollOnce();
+      expect(ancestryStatus(newer)).toBe(0);
+      expect(git(config.repoRoot, 'show', `${config.leaderBranch}:shared.txt`)).not.toContain('WORKER');
+      expect(await drain(handle)).toEqual({ unmerged: [] });
+    },
+  );
+
+  it('keeps holding a worker that reverted only a part of the undone work', async () => {
+    const { worker, handle } = await revertedCopy();
+    const partly = git(worker.worktreePath, 'show', 'HEAD:shared.txt').replace('WORKER', 'WORKER 2') + '\n';
+    commit(worker.worktreePath, 'shared.txt', partly);
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(newer)).toBe(1);
+  });
+
   it('merges a worker again after its undone work was copied back and the leader renamed the file', async () => {
     const worker = fixture.workers[0];
     const lines = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
