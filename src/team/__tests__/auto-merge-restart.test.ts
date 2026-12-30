@@ -1178,11 +1178,15 @@ describe('M6: restart recovery', () => {
 
   describe('a worker that reverted the withdrawn commit itself', () => {
     const withdrawn = 'function withdrawn() {\n  return null;\n}\n';
+    const limits = ['const alphaLimit = 11;', 'const betaLimit = 22;', 'const gammaLimit = 33;', 'const deltaLimit = 44;'];
+    const some = (count: number): string => `own start\n${limits.slice(0, count).join('\n')}\nown end\n`;
 
     it.each([
       ['merges its own work that shares no line with the commit', 'function own() {\n  return undefined;\n}\n', true, true],
-      ['merges its own work that shares one line with the commit', 'function own() {\n  return null;\n}\n', true, true],
+      ['holds its own work that shares one line with the commit', 'function own() {\n  return null;\n}\n', true, false],
       ['holds the block of the commit in another file', withdrawn, true, false],
+      ['holds one of four neighbouring lines in another file', some(1), true, false],
+      ['holds two of four neighbouring lines in another file', some(2), true, false],
       ['holds one line of the commit when the worker only moved it, without a revert', 'function own() {\n  return null;\n}\n', false, false],
     ])('%s', async (_name, own, reverts, merged) => {
       const [sender, receiver] = fixture.workers;
@@ -1193,7 +1197,7 @@ describe('M6: restart recovery', () => {
       const handle = await start();
       await handle.registerWorker(sender.name, reset);
       await handle.registerWorker(receiver.name, reset);
-      const work = commit(sender.worktreePath, 'a.txt', lines + withdrawn);
+      const work = commit(sender.worktreePath, 'a.txt', `${lines}${withdrawn}${lines}${limits.join('\n')}\n`);
       await handle.pollOnce();
       git(receiver.worktreePath, 'reset', '--hard', work);
       git(repoRoot, 'reset', '--hard', reset);
@@ -1207,6 +1211,7 @@ describe('M6: restart recovery', () => {
       await handle.pollOnce();
       expect(refHasFile(config.leaderBranch, 'own.txt')).toBe(merged);
       expect(git(repoRoot, 'show', `${config.leaderBranch}:a.txt`)).not.toContain('withdrawn');
+      expect(git(repoRoot, 'grep', '-c', '', config.leaderBranch, '--', 'a.txt')).toBe(`${config.leaderBranch}:a.txt:20`);
       expect((await drain(handle)).unmerged.some(({ workerName }) => workerName === receiver.name)).toBe(!merged);
     });
   });
