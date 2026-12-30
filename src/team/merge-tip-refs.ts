@@ -192,12 +192,25 @@ export function pinPendingMergedTip(
   mergeCommit: string,
 ): PendingMergedTipResult {
   const ref = mergedTipRef(cwd, teamName, tip);
+  // The common case is a new record: create it in one Git call. A failure
+  // (existing ref or a blocked path) is classified with a read before refusing.
+  try {
+    execFileSync('git', ['update-ref', '--stdin'], {
+      cwd,
+      input: `create ${ref} ${mergeCommit}\n`,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    return 'pending';
+  } catch {
+    // classify below
+  }
   try {
     const existing = readRefTarget(cwd, ref);
     if (existing === tip) return 'settled';
-    if (existing !== undefined && existing !== mergeCommit) return 'failed';
-    gitOutput(cwd, 'update-ref', '-m', 'omc auto-merge pending merged tip', ref, mergeCommit);
-    return 'pending';
+    if (existing === mergeCommit) return 'pending';
+    return 'failed';
   } catch {
     return 'failed';
   }

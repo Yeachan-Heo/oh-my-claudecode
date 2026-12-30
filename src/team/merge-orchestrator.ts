@@ -493,7 +493,7 @@ function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | un
 
 /** Outcome of moving the leader branch. Only `advanced` moves it. */
 type LeaderAdvance =
-  | { status: 'advanced' }
+  | { status: 'advanced'; recordSettled: boolean }
   | { status: 'moved' }
   | { status: 'blocked'; worktreePath?: string; detail: string };
 
@@ -526,6 +526,7 @@ function advanceLeader(
   }
   // Read the ref again right before the update: a reset during the merge must not be carried forward.
   if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
+  const recordAlreadySettled = record !== undefined && record.oldTarget === record.tip;
   try {
     if (leaderWt) {
       gitOutput(leaderWt, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--quiet', mergeCommit);
@@ -555,7 +556,10 @@ function advanceLeader(
     }
     return { status: 'blocked', worktreePath: leaderWt, detail: gitErrorText(err) };
   }
-  return { status: 'advanced' };
+  return {
+    status: 'advanced',
+    recordSettled: recordAlreadySettled || (!leaderWt && record !== undefined),
+  };
 }
 
 function formatLeaderBlockedMessage(input: {
@@ -855,7 +859,7 @@ export async function startMergeOrchestrator(
    * the durable record; the in-memory set stays an ancestry antichain: an existing tip is
    * dropped when the new tip contains it, and a missing object drops only its record.
    */
-  function recordMergedTip(tip: string): void {
+  function recordMergedTip(tip: string, settled: boolean, existed: boolean): void {
     let keepTip = true;
     let pruneError: unknown;
     const superseded: string[] = [];
@@ -881,15 +885,16 @@ export async function startMergeOrchestrator(
     // later start settles it from Git's evidence.
     if (pruneError !== undefined) {
       mergedTips.add(tip);
-      pinMergedTip(config.repoRoot, config.teamName, tip);
+      if (!settled) pinMergedTip(config.repoRoot, config.teamName, tip);
       throw pruneError;
     }
     if (!keepTip) {
-      unpinMergedTip(config.repoRoot, config.teamName, tip);
+      // A record that already existed for this tip stays as it was before this attempt.
+      if (!existed) unpinMergedTip(config.repoRoot, config.teamName, tip);
       for (const sha of missing) dropMergedTip(sha);
       return;
     }
-    if (!pinMergedTip(config.repoRoot, config.teamName, tip)) {
+    if (!settled && !pinMergedTip(config.repoRoot, config.teamName, tip)) {
       // The pending ref (pointing at the merge commit) still pins this merge.
       mergedTips.add(tip);
       return;
@@ -1269,7 +1274,7 @@ export async function startMergeOrchestrator(
         }
         entry.leaderBlockedKey = undefined;
         // The merge reached the leader. Record the worker tip even if a post-merge hook resets it now.
-        recordMergedTip(workerSha);
+        recordMergedTip(workerSha, landed.recordSettled, pendingRecord === 'settled');
 
         // A post-merge hook can undo the merge before Git returns.
         entry.baseSha = undefined;
