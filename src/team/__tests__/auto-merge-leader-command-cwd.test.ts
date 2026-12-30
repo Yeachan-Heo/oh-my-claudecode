@@ -378,6 +378,32 @@ describe('auto-merge leader command working directory', () => {
     expect(args[5]).toBe('%');
   });
 
+  it.each([
+    ['escaped', 'cat \\%B > \\%A'],
+    ['escaped inside a quoted script', "sh -c 'cat \\%B > \\%A'"],
+  ])('runs a merge driver with %s placeholders from the leader checkout', async (_name, driver) => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.gitattributes'), 'conflict.txt merge=escaped\n');
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'conflict.txt');
+    git(repoRoot, 'commit', '-m', 'base conflict');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'omc.autoMergeCommandDirectory', 'leader');
+    git(repoRoot, 'config', 'merge.escaped.driver', driver);
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'leader\n');
+    git(repoRoot, 'commit', '-am', 'leader change');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'conflict.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'conflict.txt'), 'utf8')).toBe('worker\n');
+  });
+
   it('runs a filter that reads the Git directory of a leader linked worktree', async () => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
@@ -494,6 +520,7 @@ describe('auto-merge leader command working directory', () => {
     ['a quoted name with brackets', "cat; cat '.git/filter[1]' >/dev/null"],
     ['a name with escaped brackets', 'cat; cat .git/filter\\[1\\] >/dev/null'],
     ['a name with an equals sign', 'cat; cat .git/a=b >/dev/null'],
+    ['a parent segment before .git', 'cat; cat 0-tools/../.git/extra >/dev/null'],
     ['a path split by a line continuation', 'cat; cat .git/\\\nextra >/dev/null'],
     ...(process.platform === 'win32' ? [] : [
       ['a quoted name with shell operators', 'cat; cat ".git/a;b|c(d)&<e>" >/dev/null'],
@@ -504,9 +531,11 @@ describe('auto-merge leader command working directory', () => {
     writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
     const names = process.platform === 'win32' ? ['filter[1]', 'a=b'] : ['filter[1]', 'a=b', 'a;b|c(d)&<e>', 'a$b`c`{d}'];
     for (const name of names) writeFileSync(join(repoRoot, '.git', name), 'private\n');
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.md'), 'keep\n');
     writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=literalpath\n');
     writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.md', 'data.txt');
     git(repoRoot, 'commit', '-m', 'base data');
     const policy = leaderPolicy();
     git(repoRoot, 'config', '--file', policy, 'filter.literalpath.clean', 'cat');

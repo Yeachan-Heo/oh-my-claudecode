@@ -724,7 +724,7 @@ function isLeaderOnlyCommandPath(cwd: string, word: string, incomingTree?: strin
   }
   let path = word;
   while (path.startsWith('./')) path = path.slice(2);
-  if (!path || path === '.git' || path.endsWith('/.git') || path.includes('/.git/')) return false;
+  if (!path || path === '.git' || path.endsWith('/.git')) return false;
   if (path.startsWith('.git/')) {
     return !/[*?\[]/.test(path) || existsSync(join(cwd, path));
   }
@@ -876,6 +876,13 @@ function prefixMergeDriverTemporaries(command: string, relativeMerger: string): 
     if (char === '\\' && index + 1 < command.length) {
       const next = command[index + 1]!;
       if (next === '%') {
+        // The escape applies to what Git puts in place of the placeholder, so the prefix goes before both.
+        const marker = command[index + 2];
+        if (marker === 'O' || marker === 'A' || marker === 'B') {
+          output += `${shellQuotePath(relativeMerger)}\\%${marker}`;
+          index += 2;
+          continue;
+        }
         output += char;
         continue;
       }
