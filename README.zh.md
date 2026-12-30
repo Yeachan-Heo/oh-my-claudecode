@@ -17,6 +17,9 @@
 
 > **Codex 用户：** 查看 [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) — 为 OpenAI Codex CLI 提供同样的编排体验。
 
+> **OMC 与 [gajae-way](https://github.com/Yeachan-Heo/gajae-way) 搭配使用。**
+> 终端里用 OMC，团队的 Slack、Discord 或 Telegram 里用 gajae-way。gajae-way 目前运行在 Antigravity CLI 或 gajae-code 上，Claude Code 支持已在计划中。
+
 **Claude Code 的多智能体编排系统。零学习曲线。**
 
 *无需学习 Claude Code，直接使用 OMC。*
