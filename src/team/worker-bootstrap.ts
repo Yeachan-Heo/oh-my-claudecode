@@ -6,6 +6,7 @@ import type { CliAgentType } from './model-contract.js';
 import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
 import { teamStateRoot } from './state-paths.js';
+import { INBOX_SECTION_DELIMITER, mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 
 export interface WorkerBootstrapParams {
   teamName: string;
@@ -449,7 +450,8 @@ ${bootstrapInstructions ? `## Role Context\n${bootstrapInstructions}\n` : ''}`;
 }
 
 /**
- * Write the initial inbox file for a worker.
+ * Write the initial inbox file for a worker, preserving any unread
+ * merge-orchestrator notices if the inbox already exists (e.g. during recovery).
  */
 export async function composeInitialInbox(
   teamName: string,
@@ -463,7 +465,10 @@ export async function composeInitialInbox(
   const finalContent = cliOutputContract && !content.includes(cliOutputContract)
     ? `${content}\n${cliOutputContract}`
     : content;
-  await writeFile(inboxPath, finalContent, 'utf-8');
+  await withWorkerInboxLock(inboxPath, async () => {
+    const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(inboxPath), finalContent, { cwd, teamName, workerName });
+    await writeFile(inboxPath, merged, 'utf-8');
+  });
 }
 
 /**
@@ -484,7 +489,9 @@ export async function appendToInbox(
   const inboxPath = join(teamStateRoot(cwd, safeTeam), 'workers', safeWorker, 'inbox.md');
   validateResolvedPath(inboxPath, teamStateRoot(cwd, safeTeam));
   await mkdir(dirname(inboxPath), { recursive: true });
-  await appendFile(inboxPath, `\n\n---\n${message}`, 'utf-8');
+  await withWorkerInboxLock(inboxPath, async () => {
+    await appendFile(inboxPath, `${INBOX_SECTION_DELIMITER}${message}`, 'utf-8');
+  });
 }
 
 // Re-export from model-contract (single source of truth)

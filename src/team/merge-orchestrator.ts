@@ -70,6 +70,7 @@ import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
+import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
   formatMergeConflictForLeader,
@@ -1584,17 +1585,21 @@ export async function startMergeOrchestrator(
       }
     }
     entry.rebase = undefined;
-    // Audit dirty files before cadence can include them in an auto-commit.
+    // Audit dirty files before cadence can include them in an auto-commit, and append the
+    // resolution marker + optional audit in one locked append so a concurrent inbox rewrite
+    // cannot land between them.
+    let resolvedMessage = REBASE_RESOLVED_NOTICE;
     try {
       const status = gitOutput(entry.workerWorktreePath, 'status', '--porcelain');
       const dirtyFiles = status.split('\n').map((line) => line.trim().replace(/^\S+\s+/, '')).filter(Boolean);
       if (dirtyFiles.length > 0) {
         const audit = `## Auto-commit audit: the following files were modified during rebase pause and will be folded into the next auto-commit:\n${dirtyFiles.map((f) => `- \`${f}\``).join('\n')}`;
-        await appendToInbox(config.teamName, entry.workerName, audit, config.cwd).catch(() => undefined);
+        resolvedMessage = `${REBASE_RESOLVED_NOTICE}${INBOX_SECTION_DELIMITER}${audit}`;
       }
     } catch {
       // Status failed. Resume cadence if Git confirms there is no active rebase.
     }
+    await appendToInbox(config.teamName, entry.workerName, resolvedMessage, config.cwd).catch(() => undefined);
     if (!canProcess(entry, deadline) || rebaseStateDir(entry.workerWorktreePath)) return;
     await resumeHookViaSentinel(entry.workerWorktreePath);
     await logEvent({ type: 'rebase_resolved', worker: entry.workerName });

@@ -1,6 +1,6 @@
 import { prepareSessionEndManifest } from './cleanup-manifest.js';
 import { planChainEnqueue, recordChainDecision } from './chain-enqueuer.js';
-import { resolveToWorktreeRoot, validateSessionId } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, validateSessionId, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 
 // The SessionEnd hook (scripts/session-end.mjs) imports the marker writer through this tracked module.
@@ -40,6 +40,18 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
         intentId: chain.intentId,
       });
     }
+    // The job is signed with the machine-local key; local cleanup and the summary do not need it.
+    // Metrics are read before cleanup removes the state they come from. The summary is written
+    // first, so a cleanup that fails or is killed keeps it.
+    await withProjectIdentifierScope(async () => {
+      const local = await import('./index.js').catch(() => null);
+      if (!local) return;
+      try {
+        const metrics = local.recordSessionMetrics(directory, input);
+        local.exportSessionSummary(directory, metrics);
+      } catch { /* the summary never blocks session end */ }
+      try { await local.runForegroundSessionEndCleanup(directory, input.session_id, false); } catch { /* local cleanup never blocks session end */ }
+    });
     return { continue: true };
   }
   const { spawnSessionEndWorker } = await import('./worker.js');
