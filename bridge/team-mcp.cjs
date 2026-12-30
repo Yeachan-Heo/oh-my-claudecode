@@ -25329,6 +25329,15 @@ var init_conflict_mailbox = __esm({
   }
 });
 
+// src/team/undone-change.ts
+var MAX_BUFFER;
+var init_undone_change = __esm({
+  "src/team/undone-change.ts"() {
+    "use strict";
+    MAX_BUFFER = 256 * 1024 * 1024;
+  }
+});
+
 // src/team/merge-orchestrator.ts
 var PATCH_BUFFER_SIZE;
 var init_merge_orchestrator = __esm({
@@ -25346,6 +25355,7 @@ var init_merge_orchestrator = __esm({
     init_conflict_mailbox();
     init_worker_commit_cadence();
     init_merge_tip_refs();
+    init_undone_change();
     PATCH_BUFFER_SIZE = 64 * 1024 * 1024;
   }
 });
