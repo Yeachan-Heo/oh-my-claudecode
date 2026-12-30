@@ -42,7 +42,7 @@ export interface WorkerInboxMergeContext {
 /**
  * Every worktree path saved for the worker. A legacy team's config and manifest can
  * disagree, and the runtime may pick either row, so all of them count. The runtime
- * ignores the manifest once the config has a `state_revision`.
+ * ignores the manifest once the config has a `state_revision`, even if that names no path.
  */
 function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string[] {
   const paths = new Set<string>();
@@ -50,8 +50,12 @@ function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string
     try {
       const parsed: unknown = JSON.parse(readFileSync(absPath(context.cwd, relativePath), 'utf-8'));
       if (!parsed || typeof parsed !== 'object') continue;
+      const revisioned = Object.hasOwn(parsed, 'state_revision');
       const workers = (parsed as { workers?: unknown }).workers;
-      if (!Array.isArray(workers)) continue;
+      if (!Array.isArray(workers)) {
+        if (revisioned) break;
+        continue;
+      }
       for (const worker of workers) {
         if (!worker || typeof worker !== 'object') continue;
         const entry = worker as { name?: unknown; worktree_path?: unknown };
@@ -60,7 +64,7 @@ function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string
           paths.add(entry.worktree_path);
         }
       }
-      if (paths.size > 0 && Object.hasOwn(parsed, 'state_revision')) break;
+      if (revisioned) break;
     } catch {
       // Missing or unreadable state file: try the next source.
     }
@@ -195,10 +199,11 @@ export function mergeWorkerInboxPreservingNotices(
   if (preserved.length === 0) return nextContent;
 
   const additions: string[] = [];
-  const seen = new Set<string>();
+  // Only a delimited section is still a notice for the next rewrite, so other copies in the new content do not count.
+  const seen = new Set(nextContent.split(INBOX_SECTION_DELIMITER).slice(1).map((section) => section.trim()));
   for (const notice of preserved) {
     const trimmedNotice = notice.trimEnd();
-    if (seen.has(trimmedNotice) || nextContent.includes(trimmedNotice)) continue;
+    if (seen.has(trimmedNotice)) continue;
     seen.add(trimmedNotice);
     additions.push(trimmedNotice);
   }

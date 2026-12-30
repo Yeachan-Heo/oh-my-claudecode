@@ -314,6 +314,34 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(await keptByEveryWriter()).toEqual([false, false, false]);
   });
 
+  it('checks the default worktree, not the manifest one, when a config with a state revision names no path', async () => {
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({ state_revision: 3, workers: [{ name: workerName }] }));
+    writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    const active = createWorkerWorktree(true);
+    createWorkerWorktree(false, elsewhere());
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+
+    rmSync(join(active, 'rebase-merge'), { recursive: true });
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
+  it.each([
+    ['is the notice', (notice: string): string => notice],
+    ['quotes the notice without a section delimiter', (notice: string): string => `# Fix this first\n\n${notice}`],
+  ])('keeps the notice for later rewrites when the replacement content %s', async (_name, contentWith) => {
+    for (const write of [composeInitialInbox, teamWriteWorkerInbox, writeWorkerInbox]) {
+      rmSync(inboxPath(), { force: true });
+      await appendToInbox(teamName, workerName, conflictNotice, cwd);
+      await write(teamName, workerName, contentWith(conflictNotice), cwd);
+      await write(teamName, workerName, '# Next assignment', cwd);
+      const inbox = readFileSync(inboxPath(), 'utf-8');
+      expect(inbox).toContain('# Next assignment');
+      expect(inbox.split('### Rebase conflict: ')).toHaveLength(2);
+    }
+  });
+
   it('replaces ordinary inbox content verbatim when no orchestrator notices are present', async () => {
     await composeInitialInbox(
       teamName,
