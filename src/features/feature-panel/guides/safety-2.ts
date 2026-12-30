@@ -60,7 +60,7 @@ export const guide: GuideFile = {
       does: "Right before Claude runs a shell command or another program, OMC stores the state of your files in the project's .git folder. If a script, make or a wrong rm destroys something, you take the files back from the last copy.",
       when: 'Claude runs build scripts or other commands, and you cannot tell in advance which files they change.',
       example: 'make clean deletes a new file of yours. Find the copy with omc checkpoint list, then run omc checkpoint rollback <id> --path <file>.',
-      after: 'Read-only commands make no copy. The newest 200 stay 7 days. Ignored and secret-named files stay out. So do new files over OMC_PRESERVE_MAX_BYTES (100 MB), which are named. git reset --hard and clean get a fuller 14-day copy; require refuses them if it fails. A failed copy pauses copying 5 min. Plugin install only.',
+      after: 'Without this switch only OMC\'s unattended modes make these copies; 0 stops those too. The newest 200 stay 7 days. Ignored, secret-named and new files over OMC_PRESERVE_MAX_BYTES (100 MB) stay out. git reset --hard and clean get a fuller 14-day copy; require refuses them if it fails. A failure pauses 5 min. Plugin only.',
       with: [
         { feature: 'auto-checkpoint', why: 'Stores these copies; if you turn it off, none are made before programs.' },
         { feature: 'git-guardrails', why: 'Refuses the git commands it knows to be destructive.' },

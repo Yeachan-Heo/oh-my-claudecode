@@ -162,7 +162,7 @@ export const bundles: readonly BundleEntry[] = [
           {
             feature: 'preserve-dirty',
             mode: '1',
-            without: 'You can go back only to the start of a turn, not to changes made later in it.',
+            without: 'You can go back only to the start of a turn, except in OMC\'s unattended modes.',
             onBecause: 'It only makes copies. Refusing commands needs the separate mode require.',
           },
         ],
