@@ -236,7 +236,7 @@ def config_file():
     """The one .claude.json this hook reads, the one Claude Code reads for the session: <CLAUDE_CONFIG_DIR>/.claude.json when that is set,
     else ~/.claude.json. No other file is looked at."""
     directory = os.environ.get('CLAUDE_CONFIG_DIR', '').strip()
-    return os.path.join(directory, '.claude.json') if directory else os.path.join(os.path.expanduser('~'), '.claude.json')
+    return os.path.join(os.path.expanduser(directory or '~'), '.claude.json')
 
 
 def read_config_account(path):
