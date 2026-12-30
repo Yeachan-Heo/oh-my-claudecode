@@ -1,0 +1,230 @@
+// Regression: registration fences a base when the worker branch moved while no owner watched.
+// A partially expired HEAD reflog or a rebase paused during successor registration must not lose
+// that pending evidence before its outcome is proven.
+
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
+import {
+  startMergeOrchestrator,
+  type OrchestratorConfig,
+  type OrchestratorHandle,
+} from '../merge-orchestrator.js';
+
+describe('pending registration bases across reflog expiry and active rebases', () => {
+  let fixture: GitFixture;
+  let active: OrchestratorHandle | undefined;
+
+  afterEach(async () => {
+    try {
+      await active?.drainAndStop();
+    } finally {
+      active = undefined;
+      vi.unstubAllEnvs();
+      await fixture?.cleanup();
+    }
+  });
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', args, {
+      cwd, encoding: 'utf-8', stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' },
+    }).trim();
+  }
+
+  function isAncestorOfLeader(ancestor: string): boolean {
+    try {
+      execFileSync('git', ['merge-base', '--is-ancestor', ancestor, `refs/heads/${fixture.leaderBranch}`], {
+        cwd: fixture.repoRoot, stdio: 'pipe',
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function setup(teamName: string) {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    return { repoRoot, base, worker, config };
+  }
+
+  async function registerAndStop(
+    config: OrchestratorConfig,
+    workerName: string,
+    base: string,
+  ): Promise<void> {
+    const first = await startMergeOrchestrator(config);
+    active = first;
+    await first.registerWorker(workerName, base);
+    await first.drainAndStop();
+    active = undefined;
+  }
+
+  function headReflogPath(cwd: string): string {
+    const reported = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+    return isAbsolute(reported) ? reported : join(cwd, reported);
+  }
+
+  function pendingBases(repoRoot: string, teamName: string): Record<string, { baseSha: string }> {
+    const path = join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json');
+    const state = JSON.parse(readFileSync(path, 'utf-8')) as {
+      verified?: { pendingBases?: Record<string, { baseSha: string }> };
+    };
+    return state.verified?.pendingBases ?? {};
+  }
+
+  function createConflictingForeignBranch(repoRoot: string, base: string): void {
+    git(repoRoot, 'checkout', '-q', '-b', 'foreign', base);
+    writeFileSync(join(repoRoot, 'shared.txt'), 'foreign\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-qm', 'foreign work');
+    git(repoRoot, 'checkout', '-q', fixture.leaderBranch);
+  }
+
+  it('merges append-only commits when a partially expired reflog no longer reaches the saved tip', async () => {
+    const teamName = `pending-expired-${randomUUID().slice(0, 12)}`;
+    const { base, worker, config } = await setup(teamName);
+    await registerAndStop(config, worker.name, base);
+    await fixture.commitFile(worker.name, 'one.txt', 'one\n');
+    const tip = await fixture.commitFile(worker.name, 'two.txt', 'two\n');
+
+    // Expire every reflog entry that names the saved tip but keep the newer commit entries.
+    const log = headReflogPath(worker.worktreePath);
+    const kept = readFileSync(log, 'utf-8').split('\n').filter((line) => line.trim() && !line.includes(base));
+    expect(kept.length).toBeGreaterThan(0);
+    writeFileSync(log, `${kept.join('\n')}\n`);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(tip)).toBe(true);
+    expect(drained.unmerged).toEqual([]);
+  }, 30_000);
+
+  it('keeps the worker held when the surviving expired reflog shows a rebase after the saved tip', async () => {
+    const teamName = `pending-expired-rebase-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await registerAndStop(config, worker.name, base);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    const leaderWork = fixture.getBranchSha(fixture.leaderBranch);
+    git(worker.worktreePath, 'rebase', fixture.leaderBranch);
+
+    const log = headReflogPath(worker.worktreePath);
+    const kept = readFileSync(log, 'utf-8').split('\n').filter((line) => line.trim() && !line.includes(base));
+    expect(kept.some((line) => line.includes('rebase ('))).toBe(true);
+    writeFileSync(log, `${kept.join('\n')}\n`);
+    git(repoRoot, 'reset', '--hard', base);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(leaderWork)).toBe(false);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
+  it('keeps the pending base through an active conflicting rebase so an abort still merges', async () => {
+    const teamName = `pending-abort-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await registerAndStop(config, worker.name, base);
+    const saved = await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+    createConflictingForeignBranch(repoRoot, base);
+    expect(() => git(worker.worktreePath, 'rebase', 'foreign')).toThrow();
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 2; poll += 1) await successor.pollOnce();
+    expect(pendingBases(repoRoot, teamName)[worker.name]?.baseSha).toBe(base);
+
+    git(worker.worktreePath, 'rebase', '--abort');
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(saved)).toBe(true);
+    expect(drained.unmerged).toEqual([]);
+  }, 30_000);
+
+  it('merges a rebase that lands on the leader after a pending base was kept through the conflict', async () => {
+    const teamName = `pending-lands-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await registerAndStop(config, worker.name, base);
+    await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'shared.txt'), 'leader\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    expect(() => git(worker.worktreePath, 'rebase', fixture.leaderBranch)).toThrow();
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    await successor.pollOnce();
+    expect(pendingBases(repoRoot, teamName)[worker.name]?.baseSha).toBe(base);
+
+    writeFileSync(join(worker.worktreePath, 'shared.txt'), 'resolved\n');
+    git(worker.worktreePath, 'add', 'shared.txt');
+    git(worker.worktreePath, 'rebase', '--continue');
+    const resolved = fixture.getBranchSha(worker.branch);
+    for (let poll = 0; poll < 4; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(resolved)).toBe(true);
+    expect(drained.unmerged).toEqual([]);
+  }, 30_000);
+
+  it('keeps the pending base across an owner restart while the rebase stays active', async () => {
+    const teamName = `pending-restart-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await registerAndStop(config, worker.name, base);
+    const saved = await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+    createConflictingForeignBranch(repoRoot, base);
+    expect(() => git(worker.worktreePath, 'rebase', 'foreign')).toThrow();
+
+    const middle = await startMergeOrchestrator(config);
+    active = middle;
+    await middle.registerWorker(worker.name, base);
+    await middle.pollOnce();
+    expect(pendingBases(repoRoot, teamName)[worker.name]?.baseSha).toBe(base);
+    await middle.drainAndStop({ handOff: true });
+    active = undefined;
+
+    const last = await startMergeOrchestrator(config);
+    active = last;
+    await last.registerWorker(worker.name, base);
+    await last.pollOnce();
+    git(worker.worktreePath, 'rebase', '--abort');
+    for (let poll = 0; poll < 3; poll += 1) await last.pollOnce();
+    const drained = await last.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(saved)).toBe(true);
+    expect(drained.unmerged).toEqual([]);
+  }, 30_000);
+});

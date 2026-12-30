@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -308,5 +308,60 @@ describe('retired rebase base evidence survives a transient metadata read failur
     await handle.pollOnce();
     expect(isAncestorOfLeader(workerSha)).toBe(true);
     expect(isAncestorOfLeader(leader)).toBe(true);
+  }, 30_000);
+
+  it('keeps merge retirement evidence when the leader reflog cannot prove publication', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `retired-reflog-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = fixture.repoRoot;
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const workerSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+    git(repoRoot, 'reflog', 'expire', '--expire=now', '--all');
+    for (const cwd of [repoRoot, worker.worktreePath]) {
+      const logged = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+      rmSync(isAbsolute(logged) ? logged : join(cwd, logged), { force: true });
+    }
+    const instanceId = randomUUID();
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);
+    mkdirSync(stateDir, { recursive: true });
+    const retired = { baseSha: base, originalSha: workerSha, ontoSha: base, kind: 'merge' as const };
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: workerSha },
+      verified: {
+        instanceId,
+        leaderBranch: fixture.leaderBranch,
+        bases: {},
+        retiredBases: { [worker.name]: retired },
+      },
+    }));
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    const persisted = JSON.parse(readFileSync(
+      join(stateDir, 'auto-merge-state.json'), 'utf-8',
+    )) as { verified?: { retiredBases?: Record<string, unknown> } };
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(persisted.verified?.retiredBases?.[worker.name]).toEqual(retired);
   }, 30_000);
 });

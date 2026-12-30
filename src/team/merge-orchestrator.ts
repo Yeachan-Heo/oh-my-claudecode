@@ -1312,6 +1312,17 @@ export async function startMergeOrchestrator(
     return 'unknown';
   }
 
+  /** Whether surviving HEAD reflog entries show a commit rewrite or a rebase of the worker branch. */
+  function reflogEntriesShowRewrite(entries: HeadReflogEntry[]): boolean {
+    for (const entry of entries) {
+      if (parseRebaseReflogPhase(entry.message) !== 'none') return true;
+      if (/^0+$/.test(entry.oldSha)) continue;
+      if (/^0+$/.test(entry.newSha)) return true;
+      if (!isAncestor(entry.oldSha, entry.newSha)) return true;
+    }
+    return false;
+  }
+
   /** Whether one of these reflog entries had `sha` in its history. Commits Git has pruned since then are skipped. */
   function wasInEarlierHead(sha: string, entries: HeadReflogEntry[]): boolean {
     const heads = new Set(entries.flatMap((entry) => [entry.oldSha, entry.newSha]).filter((head) => !/^0+$/.test(head)));
@@ -1476,6 +1487,17 @@ export async function startMergeOrchestrator(
       if (!observed || !isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
       return { landedOnto: observed, base: observed };
     }
+    if (!entries.some((entry) => entry.oldSha === evidence.originalSha || entry.newSha === evidence.originalSha)) {
+      // A partially expired reflog may still have entries after the saved tip without reaching it. An append-only
+      // handoff is still proven by the saved tip and leader witness while the surviving entries show no rewrite.
+      if (reflogEntriesShowRewrite(entries)) return {};
+      const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
+      if (!savedLeaderSha || !baseSha) return {};
+      return isAncestor(originalSha, workerSha) && isAncestor(savedLeaderSha, leaderSha)
+        && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
+        ? { base: baseSha }
+        : {};
+    }
     const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
     if (!proof) return {};
@@ -1515,11 +1537,14 @@ export async function startMergeOrchestrator(
   ): void {
     const pending = entry.pendingBase;
     if (!pending) return;
-    if (rebaseDir && tips.workerSha === pending.originalSha) {
-      // The branch has not moved since registration, so the active rebase is the first possible rewrite. A branch
-      // that did move is checked below: an earlier rebase can already have landed on work the leader removed.
-      entry.baseSha = pending.baseSha;
-      entry.pendingBase = undefined;
+    if (rebaseDir) {
+      if (tips.workerSha === pending.originalSha) {
+        // The branch has not moved since registration, so the active rebase is the first possible rewrite.
+        entry.baseSha = pending.baseSha;
+        entry.pendingBase = undefined;
+      }
+      // A branch that moved while no owner watched keeps the pending evidence until the active rebase resolves:
+      // the rebase can abort back to the saved work, land on it, or fail entirely.
       return;
     }
     try {
@@ -1534,10 +1559,12 @@ export async function startMergeOrchestrator(
       if (resolved.malformedReflog) return;
       if (resolved.base) {
         entry.baseSha = resolved.base;
+        entry.pendingBase = undefined;
+        entry.retiredBase = undefined;
         if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
+        if (config.instanceId) persistState();
       }
-      entry.pendingBase = undefined;
-      if (config.instanceId) persistState();
+      // Without a proven base, keep the pending evidence fenced for the next poll, drain or owner.
     } catch {
       // Transient Git read failure: keep the fenced base for the next poll or drain.
     }
@@ -1653,7 +1680,11 @@ export async function startMergeOrchestrator(
       `refs/heads/${leaderBranchName}`,
     ).split('\n').filter(Boolean);
     const ontoIndex = entries.lastIndexOf(evidence.ontoSha);
-    if (ontoIndex < 0) return true;
+    if (ontoIndex < 0) {
+      // The reflog cannot prove whether the worker was published and removed. Throw so the caller keeps the
+      // retirement evidence instead of dropping it while the proof is missing.
+      throw new Error('leader reflog cannot prove the worker was not published');
+    }
     for (let index = 0; index < entries.length; index += 1) {
       const sha = entries[index];
       if (sha === leaderSha) continue;
@@ -2063,8 +2094,8 @@ export async function startMergeOrchestrator(
 
         if (entry.retiredBase) reconcileRetiredBase(entry, wtPath);
         const rebaseDir = rebaseStateDir(wtPath);
-        if (entry.pendingBase) resolvePendingRegistrationBase(entry, tips, rebaseDir);
         if (rebaseDir) {
+          if (entry.pendingBase) resolvePendingRegistrationBase(entry, tips, rebaseDir);
           adoptRebase(entry, rebaseDir);
           if (isAncestor(workerSha, tips.leaderSha) || isInheritedTip(entry, workerSha)) {
             entry.withdrawnReported = false;
@@ -2073,6 +2104,7 @@ export async function startMergeOrchestrator(
           }
           return 'rebase-in-progress';
         }
+        if (!wasPaused && entry.pendingBase) resolvePendingRegistrationBase(entry, tips, undefined);
         if (wasPaused) {
           await handleRebaseResolution(entry, workerSha, deadline);
           const gate = processGate(entry, deadline);
@@ -2080,6 +2112,8 @@ export async function startMergeOrchestrator(
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
           if (isHookPaused(wtPath) || rebaseStateDir(wtPath)) return 'rebase-in-progress';
           if (entry.retiredBase) reconcileRetiredBase(entry, wtPath);
+          // Resolve the registration fence after the finished rebase has settled its own base evidence.
+          if (entry.pendingBase) resolvePendingRegistrationBase(entry, tips, rebaseStateDir(wtPath));
         }
 
         const status = workerStatus(entry, tips);
