@@ -2493,10 +2493,20 @@ export async function startMergeOrchestrator(
           await applyWithdrawnStatus(entry, status, tips);
         }
       } catch {
+        // Without a HEAD reflog the next owner needs a leader tip to check a fenced base against. A worker no owner saved
+        // before has none, so the tip read now stands in. If that fails as well, the base stays unproven.
+        let leaderEvidence: { leaderSha?: string } = savedLeader;
+        if (!savedTip && !rebaseStateProbed) {
+          try {
+            leaderEvidence = { leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
+          } catch {
+            // Keep the base without leader evidence.
+          }
+        }
         if (entry.lastObservedSha && !rebaseStateProbed) {
           // A rebase may be paused; keep the base fenced until the state probe succeeds on a later poll.
           if (!entry.pendingBase && initialBaseSha) {
-            entry.pendingBase = { baseSha: initialBaseSha, originalSha: entry.lastObservedSha, ...savedLeader };
+            entry.pendingBase = { baseSha: initialBaseSha, originalSha: entry.lastObservedSha, ...leaderEvidence };
           }
         } else if (!rebaseStateProbed) {
           // No worker tip was read, so a paused rebase cannot be ruled out. Keep the base fenced too; a later poll
@@ -2505,7 +2515,7 @@ export async function startMergeOrchestrator(
             entry.pendingBase = {
               baseSha: initialBaseSha,
               originalSha: savedTip ?? initialBaseSha,
-              ...(savedTip ? savedLeader : { leaderSha: initialBaseSha }),
+              ...leaderEvidence,
             };
           }
         } else if (!entry.retiredBase && !entry.pendingBase) {

@@ -3,8 +3,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fault = vi.hoisted(() => ({
@@ -222,7 +222,9 @@ describe('worker registration when the rebase-state probe fails', () => {
       };
     };
     expect(persisted.verified?.bases?.[worker.name]).toBeUndefined();
-    expect(persisted.verified?.pendingBases?.[worker.name]).toEqual({ baseSha: base, originalSha: workerSha });
+    expect(persisted.verified?.pendingBases?.[worker.name]).toEqual({
+      baseSha: base, originalSha: workerSha, leaderSha: fixture.getBranchSha(fixture.leaderBranch),
+    });
 
     // Stop the first owner without processing the worker, leaving the saved snapshot as after a crash.
     await first.drainAndStop();
@@ -365,5 +367,66 @@ describe('worker registration when the rebase-state probe fails', () => {
     active = undefined;
     expect(drained.unmerged).toEqual([]);
     expect(isAncestorOfLeader(workerSha)).toBe(true);
+  }, 30_000);
+
+  it.each([
+    ['merges a worker', 'rebase-state', false],
+    ['merges a worker', 'worker-tip', false],
+    ['holds removed leader work', 'rebase-state', true],
+    ['holds removed leader work', 'worker-tip', true],
+  ])('%s without HEAD reflogs when the first %s read failed and the owner then exited (leader moved back: %s)', async (_name, failure, rewind) => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `register-noreflog-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    const leaderWork = fixture.getBranchSha(fixture.leaderBranch);
+    git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+    for (const cwd of [repoRoot, worker.worktreePath]) {
+      const log = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+      rmSync(isAbsolute(log) ? log : join(cwd, log), { force: true });
+    }
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const first = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
+    active = first;
+    if (failure === 'rebase-state') {
+      fault.path = join(git(worker.worktreePath, 'rev-parse', '--absolute-git-dir'), 'rebase-merge');
+      fault.armed = true;
+    } else {
+      fault.tipRef = `refs/heads/${worker.branch}`;
+      fault.tipArmed = true;
+    }
+    await first.registerWorker(worker.name, base);
+    expect(fault.triggered + fault.tipTriggered).toBe(1);
+    await first.drainAndStop();
+    active = undefined;
+
+    if (rewind) {
+      // The worker takes the leader's work without a rewrite, and the leader then drops it.
+      git(worker.worktreePath, 'merge', '--ff-only', leaderWork);
+      git(repoRoot, 'reset', '--hard', base);
+    }
+    const workerSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(workerSha)).toBe(!rewind);
+    expect(isAncestorOfLeader(leaderWork)).toBe(!rewind);
+    expect(drained.unmerged).toEqual(rewind ? [{ workerName: worker.name, reason: 'worker-base-unknown' }] : []);
   }, 30_000);
 });
