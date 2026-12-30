@@ -3,6 +3,8 @@ name: project-session-manager
 description: Worktree-first dev environment manager for issues, PRs, and features with optional tmux sessions
 aliases: [psm]
 level: 2
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Project Session Manager (PSM) Skill

@@ -25,8 +25,9 @@
 // Output: findings JSON on stdout, human summary on stderr.
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 
@@ -370,5 +371,6 @@ async function main() {
   process.exit(clean ? 0 : 1);
 }
 
-const invoked = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].replace(/\\/g, '/')}`).href;
+// The module URL is the real path, so a script started through a symlinked plugin directory is compared by real path too.
+const invoked = process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
 if (invoked) await main();

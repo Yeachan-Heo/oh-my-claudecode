@@ -204,6 +204,10 @@ describe('noulAnswerIsYes', () => {
     expect(noulAnswerIsYes({ type: 'noul', noul: false })).toBe(false);
   });
 
+  it('reads 0.4 as no: the TypeScript side keeps the shared 0.5 threshold', () => {
+    expect(noulAnswerIsYes({ type: 'noul', noul: 0.4 })).toBe(false);
+  });
+
   it('reads a missing or non-finite value as no', () => {
     expect(noulAnswerIsYes(undefined)).toBe(false);
     expect(noulAnswerIsYes({ type: 'noul' })).toBe(false);

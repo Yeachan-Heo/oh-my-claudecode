@@ -6,8 +6,8 @@ const group: GroupFile = {
     {
       id: 'allow-bash',
       group: 'safety',
-      title: 'Bash without approval',
-      summary: 'Pre-approves Bash in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
+      title: 'Commands without asking in SDK sessions',
+      summary: 'Let SDK sessions run shell commands without an approval. Claude Code ignores this switch.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowBash', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -24,8 +24,8 @@ const group: GroupFile = {
     {
       id: 'allow-edit',
       group: 'safety',
-      title: 'Edit without approval',
-      summary: 'Pre-approves Edit in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
+      title: 'Edit without asking in SDK sessions',
+      summary: 'Let SDK sessions change parts of files without an approval. Claude Code ignores this switch.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowEdit', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -42,8 +42,8 @@ const group: GroupFile = {
     {
       id: 'allow-write',
       group: 'safety',
-      title: 'Write without approval',
-      summary: 'Pre-approves Write in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
+      title: 'Write without asking in SDK sessions',
+      summary: 'Let SDK sessions create and overwrite files without an approval. Claude Code ignores this switch.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowWrite', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -61,7 +61,7 @@ const group: GroupFile = {
       id: 'skill-scan',
       group: 'safety',
       title: 'Scan a downloaded skill before import',
-      summary: 'In /skill setup, the model scans a skill from a URL with omc skills scan before you decide.',
+      summary: 'When you import a skill from a web address, scan the file first and show you the result.',
       switch: { kind: 'env', env: 'OMC_SKILL_SCAN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -78,8 +78,8 @@ const group: GroupFile = {
     {
       id: 'git-guardrails',
       group: 'safety',
-      title: 'Block destructive git commands',
-      summary: 'Plugin only: refuse git commands that discard uncommitted work. Unset, only unattended modes are guarded.',
+      title: 'Block git push and destructive commands',
+      summary: 'Refuse git commands from Claude that discard work, overwrite branches, push or skip commit hooks.',
       switch: { kind: 'env', env: 'OMC_GIT_GUARDRAILS', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Refuses destructive git commands only while an unattended mode is active.' },
       effects: [
@@ -102,8 +102,8 @@ const group: GroupFile = {
     {
       id: 'preserve-dirty',
       group: 'safety',
-      title: 'Save dirty work before programs run',
-      summary: 'Plugin only: save dirty work in the git dir before each program; require refuses a git reset it cannot copy.',
+      title: 'Copy uncommitted work before programs',
+      summary: 'Before Claude runs a program, save your uncommitted changes so that you can restore them.',
       switch: {
         kind: 'env',
         env: 'OMC_PRESERVE_DIRTY',
@@ -114,7 +114,7 @@ const group: GroupFile = {
           { value: 'require', label: 'Refuse the command when its snapshot is incomplete' },
         ],
       },
-      whenUnset: { state: 'off' },
+      whenUnset: { state: 'depends', note: 'On only in an unattended run or a team worker, and only the save before each program. 0 turns it off.' },
       effects: [
         {
           kind: 'git-or-github',
@@ -124,7 +124,7 @@ const group: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days.',
+          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days; with OMC_PRESERVE_DIRTY=1 or require, pre-tool-enforcer also saves the dirty tree, untracked files included, as a checkpoint before each program runs, unless automatic checkpoints are off.',
         },
         {
           kind: 'blocks',
@@ -135,19 +135,21 @@ const group: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Destructive git commands run without a copy of the uncommitted work.',
+          text: 'Programs and destructive git commands run without a copy of the uncommitted work, also in an unattended run.',
         },
       ],
-      surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['git'] }],
+      surface: 'both',
+      needs: [
+        { kind: 'program', anyOf: ['git'] },
+      ],
       docs: 'docs/HOOKS.md#git-guardrails-git-guardrailsmjs',
-      hooks: ['git-guardrails'],
+      hooks: ['git-guardrails', 'pre-tool-use'],
     },
     {
       id: 'guard-set',
       group: 'safety',
       title: 'Enable the standard guard rules',
-      summary: 'Plugin only: 5 rules logged until enforce: kubectl delete, Terraform destroy, cloud delete, curl|sh, .env.',
+      summary: 'Log five kinds of risky commands: cluster, Terraform and cloud deletion, piped scripts and .env access.',
       switch: { kind: 'command', adapter: 'guard-set' },
       whenUnset: { state: 'off' },
       effects: [
@@ -174,8 +176,8 @@ const group: GroupFile = {
     {
       id: 'tool-policies',
       group: 'safety',
-      title: 'Tool policy rules for Bash and writes',
-      summary: 'Checks Bash and file writes against enabled rules. With no rule enabled, switching it on changes nothing.',
+      title: 'Check commands against your rules',
+      summary: 'Check shell commands and file edits against the rules you enabled. Without a rule nothing is checked.',
       switch: { kind: 'env', env: 'OMC_TOOL_POLICIES', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Rules run while the variable is not 0 and a settings file enables them.' },
       effects: [
@@ -195,7 +197,7 @@ const group: GroupFile = {
           text: 'Every rule stops checking Bash and file-write calls, including the guard-set rules.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [{ kind: 'command', run: 'omc tool-policy enable <rule>' }],
       docs: 'docs/HOOKS.md#tool-policy-catalog-pre-tool-enforcermjs-omc-tool-policy',
     },
@@ -203,7 +205,7 @@ const group: GroupFile = {
       id: 'security',
       group: 'safety',
       title: 'Strict security mode',
-      summary: 'Strict mode turns on the security switches and caps persistent loops at 200 iterations.',
+      summary: 'Turn on all six security limits at once, and end Ralph loops after 200 rounds.',
       switch: { kind: 'env', env: 'OMC_SECURITY', on: 'strict', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
@@ -218,15 +220,15 @@ const group: GroupFile = {
           text: 'Those limits stop applying, and persistent loops may run up to 500 iterations.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [],
       docs: 'SECURITY.md',
     },
     {
       id: 'redact-tool-output',
       group: 'safety',
-      title: 'Mask credential patterns in results',
-      summary: 'Also mask credential patterns in tool results and subagent questions; stored secret values are always masked.',
+      title: 'Mask passwords and keys in tool output',
+      summary: 'Show Claude *** in place of keys and passwords in files it reads and in command output.',
       switch: { kind: 'env', env: 'OMC_REDACT_TOOL_OUTPUT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -254,7 +256,7 @@ const group: GroupFile = {
       id: 'secret-hint',
       group: 'safety',
       title: 'Hint when no secret scanner is set up',
-      summary: 'Print a hint when a repository has no secret scanner in its pre-commit, git hook or baseline files.',
+      summary: 'When OMC checks or documents a project, suggest a secret scanner if it finds none there.',
       switch: { kind: 'env', env: 'OMC_SECRET_HINT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -265,8 +267,8 @@ const group: GroupFile = {
     {
       id: 'secrets-probe',
       group: 'safety',
-      title: 'Record client support for secret forms',
-      summary: 'Record which prompt forms the client accepts for secret requests, for the owner to check.',
+      title: 'Record support for secret input forms',
+      summary: 'For OMC developers: note which input forms your Claude Code says it can show.',
       switch: { kind: 'env', env: 'OMC_SECRETS_PROBE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -283,8 +285,8 @@ const group: GroupFile = {
     {
       id: 'secrets-op',
       group: 'safety',
-      title: 'Read secrets from 1Password references',
-      summary: 'Load secret values for the notifications from 1Password references in the secrets setting of the config file.',
+      title: 'Tokens from 1Password',
+      summary: 'Read chat tokens from 1Password when a notice is sent, instead of keeping them in settings.',
       switch: { kind: 'env', env: 'OMC_SECRETS_OP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -309,8 +311,8 @@ const group: GroupFile = {
     {
       id: 'secrets-helper',
       group: 'safety',
-      title: 'Load secrets from a helper command',
-      summary: 'Run the command in the secrets setting of the config file and load the values it prints for the notifications.',
+      title: 'Tokens from your own command',
+      summary: 'Run a command of yours that prints chat tokens, so they need not stand in the settings.',
       switch: { kind: 'env', env: 'OMC_SECRETS_HELPER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -327,8 +329,8 @@ const group: GroupFile = {
     {
       id: 'sandbox',
       group: 'safety',
-      title: 'Sandbox worktrees for trial changes',
-      summary: 'Take snapshots and fork, merge or drop git worktrees with omc sandbox, to try changes separately.',
+      title: 'Trial copies from your terminal',
+      summary: 'Make copies of the project with omc sandbox, try a change there, and merge it back or drop it.',
       switch: { kind: 'env', env: 'OMC_SANDBOX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -355,8 +357,8 @@ const group: GroupFile = {
     {
       id: 'policy-file',
       group: 'safety',
-      title: 'Policy file in omc doctor conflicts',
-      summary: 'Add the findings of the policy file to omc doctor conflicts, where a finding counts as a conflict.',
+      title: 'Policy file in the conflict check',
+      summary: 'Add the results of your policy file to omc doctor conflicts, the command that checks your setup.',
       switch: { kind: 'env', env: 'OMC_POLICY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -367,8 +369,8 @@ const group: GroupFile = {
     {
       id: 'public-boundary',
       group: 'safety',
-      title: 'Keep private text off public GitHub',
-      summary: 'Plugin only: refuse gh, git push and GitHub MCP writes holding credentials, local paths or org markers.',
+      title: 'Keep private text off GitHub',
+      summary: 'Refuse a push, issue, comment or pull request that holds a key, a password or a path on your computer.',
       switch: { kind: 'env', env: 'OMC_PUBLIC_BOUNDARY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -390,8 +392,8 @@ const group: GroupFile = {
     {
       id: 'effect-accept',
       group: 'safety',
-      title: 'Send protected effects to a provider',
-      summary: 'Let effect_commit send protected actions to your provider command; rules block them even when off.',
+      title: 'Let actions go to your approver',
+      summary: 'Allow the tool effect_commit to pass protected actions to the approval program you wrote.',
       switch: { kind: 'env', env: 'OMC_EFFECT_ACCEPT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -421,8 +423,8 @@ const group: GroupFile = {
     {
       id: 'egress-tunnel',
       group: 'safety',
-      title: "Lend this machine's HTTPS to an SSH host",
-      summary: 'Let a remote SSH host reach HTTPS through this machine: loopback proxy plus an SSH reverse forward.',
+      title: "Share your internet over SSH",
+      summary: 'Let another computer reach https sites through this one when its own connection fails.',
       switch: { kind: 'env', env: 'OMC_EGRESS_TUNNEL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -445,7 +447,7 @@ const group: GroupFile = {
       id: 'private-tags',
       group: 'safety',
       title: 'Drop <private> text before OMC stores it',
-      summary: 'Remove text inside <private> tags from prompts, memory, learning and imports before OMC stores or sends it.',
+      summary: 'Leave text between <private> tags out of the notes and memory that OMC writes by itself.',
       switch: { kind: 'env', env: 'OMC_PRIVATE_TAGS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -462,8 +464,8 @@ const group: GroupFile = {
     {
       id: 'off-record',
       group: 'safety',
-      title: 'Keep marked sessions off the record',
-      summary: 'Plugin only: with OMC_OFF_RECORD=1, an off-record session stops OMC sends; Bash, web and SSH still send.',
+      title: 'Keep a session off the record',
+      summary: 'Mark a session with omc: off-record, and OMC sends nothing from it and learns nothing from it.',
       switch: { kind: 'env', env: 'OMC_OFF_RECORD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -485,8 +487,8 @@ const group: GroupFile = {
     {
       id: 'content-rules',
       group: 'safety',
-      title: 'Content rules at stop and tool calls',
-      summary: 'Plugin only: match tool calls, tool results and the final reply against your rules; deny, remind or block.',
+      title: 'Your own text rules',
+      summary: 'Check Claude\'s calls, their results and its final answer against rules you write; remind or refuse.',
       switch: { kind: 'env', env: 'OMC_CONTENT_RULES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -509,7 +511,7 @@ const group: GroupFile = {
       id: 'generated-file-guard',
       group: 'safety',
       title: 'Block edits to generated files',
-      summary: 'Plugin only: refuse writes to files with a generated-file marker. Plain deletes are not checked.',
+      summary: 'Refuse changes to files that a program generates, so that the fix goes into their source.',
       switch: { kind: 'env', env: 'OMC_GENERATED_FILE_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -531,8 +533,8 @@ const group: GroupFile = {
     {
       id: 'root-search-guard',
       group: 'safety',
-      title: 'Refuse searches from the filesystem root',
-      summary: 'Refuse recursive searches of the filesystem root or the home directory, which can take days.',
+      title: 'Refuse searches of the whole disk',
+      summary: 'Refuse a search through the whole disk or your whole home folder, which can take hours.',
       switch: { kind: 'env', env: 'OMC_ROOT_SEARCH_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -554,8 +556,8 @@ const group: GroupFile = {
     {
       id: 'text-toolcall-guard',
       group: 'safety',
-      title: 'Block tool calls written as plain text',
-      summary: 'Plugin only: block a turn end when the reply writes a tool call as text, outside code blocks and inline code.',
+      title: 'Retry tool calls written as plain text',
+      summary: 'When the final answer holds a tool call written as text, make the model do the real call.',
       switch: { kind: 'env', env: 'OMC_TEXT_TOOLCALL_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -577,8 +579,8 @@ const group: GroupFile = {
     {
       id: 'cli-redirection-guard',
       group: 'safety',
-      title: 'Redirected omc cancel gets no exemption',
-      summary: 'Plugin only: omc cancel, state and ultragoal calls with < or > redirects lose their guard exemption.',
+      title: 'No exception for redirected omc commands',
+      summary: 'In an ultragoal run without its /goal, also refuse omc cancel, state and ultragoal commands with > or <.',
       switch: { kind: 'env', env: 'OMC_CLI_REDIRECTION_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -601,7 +603,7 @@ const group: GroupFile = {
       id: 'shell-checks',
       group: 'safety',
       title: 'Check Bash commands before they run',
-      summary: 'Plugin only: refuse Bash syntax errors, long Windows commands, writes under /dev (Bash, Write, Edit).',
+      summary: 'Refuse Bash commands with a syntax error, and commands or edits that delete or replace files under /dev.',
       switch: { kind: 'env', env: 'OMC_SHELL_CHECKS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -628,8 +630,8 @@ const group: GroupFile = {
     {
       id: 'session-guard',
       group: 'safety',
-      title: 'Freeze writes to one directory',
-      summary: 'Refuse Write and Edit outside a folder frozen with the guard skill; Bash can still write.',
+      title: 'Freeze writes to one folder',
+      summary: 'Limit Claude\'s edits in this session to one folder that you name with the guard skill.',
       switch: { kind: 'env', env: 'OMC_SESSION_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -651,12 +653,13 @@ const group: GroupFile = {
     {
       id: 'spend-ceiling',
       group: 'cost',
-      title: 'Spend ceiling for tokens or dollars',
-      summary: 'Set a ceiling on tokens or dollars per window, and refuse agent launches that would go over it.',
+      title: 'Refuse new agents over a limit',
+      summary: 'Refuse to start new agents once the project has used up your limit for 24 hours or 7 days.',
       switch: {
         kind: 'manual',
         env: 'OMC_SPEND_CEILING_TOKENS',
-        howTo: 'Set OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD to a positive number in the shell or the settings file.',
+        readByOmc: true,
+        howTo: 'Set OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD to a positive number, in your shell or in settings.json; a shell value wins. omc team reads both. A dollar ceiling also needs OMC_PRICING_FILE, or every team start is refused (spend_price_unknown).',
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -683,8 +686,8 @@ const group: GroupFile = {
     {
       id: 'start-fingerprint',
       group: 'sessions',
-      title: 'Record session-start fingerprints',
-      summary: 'Write one line per session start with a hash of each section sent. It measures only and changes no output.',
+      title: 'Compare what each session start adds',
+      summary: 'For developers: note the size and a checksum of each text OMC adds when a session starts.',
       switch: { kind: 'env', env: 'OMC_START_FINGERPRINT', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
       whenUnset: { state: 'off' },
       effects: [
@@ -701,8 +704,8 @@ const group: GroupFile = {
     {
       id: 'skip-hooks',
       group: 'safety',
-      title: 'Skip named hooks',
-      summary: 'Stop named hooks, listed by script name in OMC_SKIP_HOOKS. Hooks that do not read it keep running.',
+      title: 'Turn off single OMC hooks',
+      summary: 'Name the OMC hooks that should not run. Their checks and their other work stop.',
       switch: {
         kind: 'manual',
         env: 'OMC_SKIP_HOOKS',
@@ -723,8 +726,8 @@ const group: GroupFile = {
     {
       id: 'security-patterns',
       group: 'safety',
-      title: 'Block risky code patterns in writes',
-      summary: 'Refuse Write, Edit or MultiEdit calls whose new text or path matches a security pattern. Bash is not checked.',
+      title: 'Block risky code in file edits',
+      summary: 'Refuse an edit whose new text contains risky code, such as eval( or turned-off certificate checks.',
       switch: { kind: 'env', env: 'OMC_SECURITY_PATTERNS', on: 'block', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
@@ -747,7 +750,7 @@ const group: GroupFile = {
       id: 'state-dir',
       group: 'sessions',
       title: 'Keep OMC state in one directory',
-      summary: 'Keep all project state in one directory you set. Old .omc state is not moved.',
+      summary: 'Keep the OMC files of all projects in one folder you choose. Files already in .omc are not moved.',
       switch: {
         kind: 'manual',
         env: 'OMC_STATE_DIR',
@@ -769,7 +772,7 @@ const group: GroupFile = {
       id: 'mcp-registry',
       group: 'browser',
       title: 'Find MCP servers in Smithery',
-      summary: 'Search the Smithery registry for MCP servers and add one to Claude with omc mcp.',
+      summary: 'Search Smithery, a public list of MCP servers (extra tools for Claude), and add one with omc mcp.',
       switch: {
         kind: 'manual',
         howTo: 'No switch. Run omc mcp search <words> or omc mcp add <owner/server>. Set OMC_SMITHERY_API_KEY to send a key with the requests.',
@@ -794,8 +797,8 @@ const group: GroupFile = {
     {
       id: 'session-start-context',
       group: 'cost',
-      title: 'Limit the context sent at session start',
-      summary: 'Cap what session start adds to the context: 6000 characters by default. Extra sections are left out.',
+      title: 'Limit on text at session start',
+      summary: 'By default OMC adds at most 6,000 characters to a new session. The limit is always on.',
       switch: {
         kind: 'manual',
         howTo: 'No switch. Set OMC_SESSION_START_CONTEXT_BUDGET to a positive number of characters to change the cap. Any other value uses the default.',
@@ -816,7 +819,7 @@ const group: GroupFile = {
       id: 'stale-run-watchdog',
       group: 'long-running',
       title: 'Report runs left active after a crash',
-      summary: 'Plugin only: at session start, tell Claude about unattended runs left active for hours.',
+      summary: 'Plugin only: at session start, tell Claude about long runs that have not moved for two hours.',
       switch: {
         kind: 'manual',
         howTo: 'No switch: the plugin runs it at every session start. Set OMC_STALE_RUN_HOURS to a positive number of hours to change how long a run may stay idle before it is reported. The default is 2.',
@@ -839,8 +842,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
-      title: 'Mask key-shaped text in notifications',
-      summary: 'Mask key-like tokens in Discord, Telegram, Slack, Lark and webhook messages, not in other channels.',
+      title: 'Mask more keys in notifications',
+      summary: 'Mask key-like text in Discord, Telegram, Slack, Lark and webhook messages, Claude\'s reply and some logs.',
       switch: { kind: 'env', env: 'OMC_REDACT_KEY_SHAPES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -856,7 +859,7 @@ const group: GroupFile = {
       name: 'OMC_CONTENT_RULES_WHEN',
       feature: 'content-rules',
       title: 'Rule conditions and judges',
-      summary: 'Reads rule conditions; OMC_JEV=content-rule-judge sends call or reply text. Needs OMC_CONTENT_RULES=1.',
+      summary: 'Let a rule also depend on the file, the command or its size, or on the answer of a judge model.',
       switch: { kind: 'env', env: 'OMC_CONTENT_RULES_WHEN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -876,8 +879,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_PUBLIC_BOUNDARY_LOCK',
       feature: 'public-boundary',
-      title: 'Lock the boundary rules',
-      summary: 'Plugin only: needs OMC_PUBLIC_BOUNDARY=1; locks rules and refuses edits or commands naming .omc-config.json.',
+      title: 'Lock the GitHub text rules',
+      summary: 'Keep the rules that check text sent to GitHub as they were when the session started.',
       switch: { kind: 'env', env: 'OMC_PUBLIC_BOUNDARY_LOCK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -897,8 +900,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_POLICY_SESSION_CHECK',
       feature: 'policy-file',
-      title: 'Warn at session start on policy drift',
-      summary: 'Plugin only: at session start, tell you when config differs from the state saved by omc policy accept.',
+      title: 'Warn when the setup has changed',
+      summary: 'At session start, tell you that your setup differs from the one saved by omc policy accept.',
       switch: { kind: 'env', env: 'OMC_POLICY_SESSION_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -907,8 +910,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_START_STABLE_FIRST',
       feature: 'start-fingerprint',
-      title: 'Put stable sections first',
-      summary: 'Put sections whose hash held in the last 5 starts first. Needs OMC_START_FINGERPRINT=1 history.',
+      title: 'Put unchanged parts first',
+      summary: 'At session start, place texts that stayed the same in the last five starts before the others.',
       switch: { kind: 'env', env: 'OMC_START_STABLE_FIRST', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
       whenUnset: { state: 'off' },
       effects: [],
@@ -917,8 +920,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_SPEND_MODE',
       feature: 'spend-ceiling',
-      title: 'Hard mode for the spend ceiling',
-      summary: 'Needs a ceiling. Refuse launches with no bound or a dollar ceiling; a subagent at its bound stops.',
+      title: 'Strict mode for the agent limit',
+      summary: 'Stop an agent that reaches its own token limit, and refuse agents that have no such limit.',
       switch: { kind: 'env', env: 'OMC_SPEND_MODE', on: 'hard', off: 'soft' },
       whenUnset: { state: 'off' },
       effects: [
@@ -933,8 +936,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_TOOL_POLICY_NO_DOWNLOAD',
       feature: 'tool-policies',
-      title: 'No policy pack downloads',
-      summary: 'Refuse to download policy packs, so they can only come from a directory or a local archive.',
+      title: 'No downloads of rule packs',
+      summary: 'Refuse a rule pack given as a web address. A folder or an archive on your computer still works.',
       switch: { kind: 'env', env: 'OMC_TOOL_POLICY_NO_DOWNLOAD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -949,8 +952,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_SMS_INSECURE_NO_SIGNATURE',
       feature: 'sms',
-      title: 'Accept SMS webhooks without signature',
-      summary: 'Accept SMS webhook calls without a signature check, only with a loopback webhook host.',
+      title: 'Accept SMS replies without signature',
+      summary: 'For local tests only: do not check that an incoming SMS really comes from Twilio.',
       switch: { kind: 'env', env: 'OMC_SMS_INSECURE_NO_SIGNATURE', on: 'true', off: 'false' },
       whenUnset: { state: 'off' },
       effects: [
@@ -965,8 +968,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_SIGNAL_SELF_CHAT',
       feature: 'signal',
-      title: 'Signal self-chat',
-      summary: 'Needs OMC_SIGNAL_RECIPIENT equal to OMC_SIGNAL_ACCOUNT, else sends fail. Receive only notes to self.',
+      title: 'Signal notes to self',
+      summary: 'Use the Note to Self chat of your own Signal number for notices and replies.',
       switch: { kind: 'env', env: 'OMC_SIGNAL_SELF_CHAT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -980,10 +983,11 @@ const group: GroupFile = {
     { kind: 'value', name: 'OMC_SHELL_CHECKS_LOG_DIR', feature: 'shell-checks' },
     { kind: 'value', name: 'OMC_SHELL_SYNTAX_TIMEOUT_MS', feature: 'shell-checks' },
     { kind: 'value', name: 'OMC_TOOL_POLICY_TIMEOUT_MS', feature: 'tool-policies' },
-    { kind: 'value', name: 'OMC_SPEND_CEILING_USD', feature: 'spend-ceiling' },
-    { kind: 'value', name: 'OMC_SPEND_WINDOW', feature: 'spend-ceiling' },
-    { kind: 'value', name: 'OMC_SPEND_RESPONSE_MARGIN_TOKENS', feature: 'spend-ceiling' },
-    { kind: 'value', name: 'OMC_SPEND_LAUNCH_BOUND_TOKENS', feature: 'spend-ceiling' },
+    { kind: 'value', name: 'OMC_SPEND_CEILING_USD', feature: 'spend-ceiling', readByOmc: true },
+    { kind: 'value', name: 'OMC_SPEND_WINDOW', feature: 'spend-ceiling', readByOmc: true },
+    { kind: 'value', name: 'OMC_SPEND_RESPONSE_MARGIN_TOKENS', feature: 'spend-ceiling', readByOmc: true },
+    { kind: 'value', name: 'OMC_SPEND_LAUNCH_BOUND_TOKENS', feature: 'spend-ceiling', readByOmc: true },
+    { kind: 'value', name: 'OMC_PRICING_FILE', feature: 'spend-ceiling', readByOmc: true },
     { kind: 'value', name: 'OMC_SESSION_START_CONTEXT_BUDGET', feature: 'session-start-context' },
     { kind: 'value', name: 'OMC_STALE_RUN_HOURS', feature: 'stale-run-watchdog' },
     { kind: 'value', name: 'OMC_SMITHERY_API_KEY', feature: 'mcp-registry' },

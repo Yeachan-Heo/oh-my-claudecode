@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 // @ts-expect-error the script module has no type declarations
-import { commandLabels, deliveryTargets, destructiveCommandTargets, parsedDeliveryStages } from '../../scripts/git-guardrails.mjs';
+import { commandLabels, deliveryTargets, destructiveCommandTargets, guardrailsVerdict, parsedDeliveryStages } from '../../scripts/git-guardrails.mjs';
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
@@ -207,6 +207,21 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
   });
 
   it.each([
+    ['U+0085 (next line)', '\u0085'],
+    ['U+001C (file separator)', '\u001c'],
+    ['U+001F (unit separator)', '\u001f'],
+    ['U+FEFF (byte order mark)', '\ufeff'],
+  ])('sees a function defined with %s that sources a here-document of an EXIT action', (_name, separator) => {
+    const command = `export X=status\nfunction${separator}f { . /dev/stdin; }\ntrap 'f <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
+    expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git alias to inspect');
+  });
+
+  it('sees a function defined right after a case pattern', () => {
+    const command = `export X=status\ncase x in x)function f { . /dev/stdin; };; esac\ntrap 'f <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
+    expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git alias to inspect');
+  });
+
+  it.each([
     "trap 'eval source /dev/stdin <<E\nX=reset\nE\n' DEBUG",
     "trap 'eval . /dev/stdin <<E\nX=reset\nE\n' EXIT",
   ])('refuses an alias from a here-document an eval of a trap action sources: %s', (trap) => {
@@ -253,6 +268,24 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(Date.now() - started).toBeLessThan(15_000);
   }, 60_000);
 
+  it('keeps the targets found before the time limit beside its label', () => {
+    // A clock that passes the deadline after n reads: for some n the reset is found before the limit, and its target must stay in the result.
+    const real = Date.now;
+    const command = `git reset --hard; ${'x'.repeat(200_000)}`;
+    const readings: string[] = [];
+    try {
+      for (let reads = 0; reads <= 60; reads += 1) {
+        let count = 0;
+        const start = real();
+        Date.now = () => (++count > reads ? start + 1e9 : start);
+        readings.push(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label).join('|'));
+      }
+    } finally {
+      Date.now = real;
+    }
+    expect(readings).toContain('text that takes too long to inspect|git reset --hard');
+  }, 60_000);
+
   it('refuses a reset in time after 11 evals of a long word without an assignment', () => {
     const command = `${'eval '.repeat(11)}${'a'.repeat(200_000)}; git reset --hard`;
     const started = Date.now();
@@ -260,13 +293,13 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 60_000);
 
-  it('refuses many values of one variable before the hook times out', () => {
+  it('refuses many values of one variable at the size limit, and still lists the reset', () => {
     const values = Array.from({ length: 19_000 }, (_, i) => `X=${i.toString(36)}`).join(' ');
     const alias = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.z GIT_CONFIG_VALUE_0='!${'X=zzz sg; '.repeat(120)}'; sg(){ :; }`;
-    const started = Date.now();
     const command = `trap '${values}' EXIT; ${alias}; ${'git z; '.repeat(1_000)}git reset --hard`;
-    expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git reset --hard');
-    expect(Date.now() - started).toBeLessThan(15_000);
+    const labels = destructiveCommandTargets(command, root).map((target: { label: string }) => target.label);
+    expect(labels).toContain('git reset --hard');
+    expect(labels).toContain('shell text too large to inspect');
   }, 60_000);
 
   // The text of an eval runs in this shell, so what it assigns reaches the commands after it.
@@ -448,6 +481,37 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
         clock.mockRestore();
       }
     });
+
+    // Runs the verdict with the clock past the limit only inside a branch check (git branch -f), where a reading that has found targets is cut short.
+    const verdictAtBranchCheck = async (command: string, cwd: string, env: Record<string, string | undefined>) => {
+      const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
+      const real = Date.now;
+      for (const [key, value] of Object.entries(env)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      Date.now = () => (new Error().stack?.includes('branchMayExist') ? real() + 1e9 : real());
+      try {
+        return await guardrailsVerdict({ tool_name: 'Bash', tool_input: { command }, cwd });
+      } finally {
+        Date.now = real;
+        for (const [key, value] of saved) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    };
+
+    it('keeps the targets read before a branch check runs past the limit', async () => {
+      // The reset is read before the check of git branch -f. Its snapshot is still taken, and a guard that is on still refuses with the limit's label.
+      const other = dirtyRepo();
+      const cwd = mkdtempSync(join(root, 'cwd-'));
+      const command = `git -C ${other} reset --hard; git -C ${other} branch -f b`;
+      const noted = await verdictAtBranchCheck(command, cwd, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' });
+      expect(noted?.note).toContain(`${other}/.git/omc-preserve/`);
+      const refused = await verdictAtBranchCheck(command, cwd, { OMC_GIT_GUARDRAILS: '1', OMC_PRESERVE_DIRTY: undefined });
+      expect(refused?.deny).toContain(slow);
+    }, 30_000);
   });
 
   it('never hides a discard label the same line gives without the trap', () => {

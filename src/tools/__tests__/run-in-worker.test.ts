@@ -86,11 +86,13 @@ describe('runInChildProcess', () => {
     const pidFile = join(dir, 'parent-exit.pid');
     const moduleUrl = pathToFileURL(join(REPO_ROOT, 'src', 'tools', 'run-in-worker.ts')).href;
     const script = `
-      import { existsSync } from 'node:fs';
+      import { existsSync, readFileSync } from 'node:fs';
       import { runInChildProcess } from ${JSON.stringify(moduleUrl)};
       void runInChildProcess('busy', { ms: 60_000, pidFile: ${JSON.stringify(pidFile)} }, 60_000);
       const timer = setInterval(() => {
-        if (existsSync(${JSON.stringify(pidFile)})) {
+        // A file that exists but is still empty is the child between creating and writing its pid: leaving then
+        // would kill it before the pid is readable, and the test would read 0 instead of the child's id.
+        if (existsSync(${JSON.stringify(pidFile)}) && readFileSync(${JSON.stringify(pidFile)}, 'utf8') !== '') {
           clearInterval(timer);
           process.exit(0);
         }
@@ -104,6 +106,7 @@ describe('runInChildProcess', () => {
     const parentExited = new Promise<void>((resolve) => parent.once('exit', () => resolve()));
     await waitForFile(pidFile);
     const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(pid).toBeGreaterThan(0);
     await parentExited;
     for (let attempt = 0; attempt < 100 && !isGone(pid); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -111,8 +114,59 @@ describe('runInChildProcess', () => {
     expect(isGone(pid)).toBe(true);
   }, 30_000);
 
+  it('kills its child at the abort of its signal, and rejects at once when the signal is already aborted', async () => {
+    const pidFile = join(dir, 'aborted.pid');
+    const controller = new AbortController();
+    const outcome = expect(runInChildProcess('busy', { ms: 60_000, pidFile }, 30_000, controller.signal)).rejects.toThrow(
+      /was aborted/,
+    );
+    await waitForFile(pidFile);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    controller.abort();
+    await outcome;
+    expect(isGone(pid)).toBe(true);
+    await expect(runInChildProcess('echo', {}, 10_000, controller.signal)).rejects.toThrow(/was aborted/);
+  }, 40_000);
+
   it('rejects an unknown task', async () => {
     await expect(runInChildProcess('nosuchtask', {}, 10_000)).rejects.toThrow(/Unknown tool task/);
+  }, 20_000);
+
+  it('reports a child killed before its reply as a crash of the child', async () => {
+    const script = join(dir, 'killed-child.cjs');
+    writeFileSync(script, `process.kill(process.pid, 'SIGKILL');\n`);
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
+    try {
+      await expect(runInChildProcess('echo', {}, 10_000)).rejects.toThrow(
+        'Tool task echo ended with code null (signal SIGKILL) before it returned a result',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 20_000);
+
+  it('reports an error that the child replies with as that error, not as a crash', async () => {
+    const script = join(dir, 'replies-error-child.cjs');
+    writeFileSync(
+      script,
+      `process.stdin.resume();\nprocess.stdin.on('end', () => process.stdout.write(JSON.stringify({ ok: false, error: 'bundle broken' })));\n`,
+    );
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
+    try {
+      await expect(runInChildProcess('echo', {}, 10_000)).rejects.toThrow('bundle broken');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 20_000);
+
+  it('reports a child that cannot start with its spawn error', async () => {
+    const execPath = Object.getOwnPropertyDescriptor(process, 'execPath')!;
+    Object.defineProperty(process, 'execPath', { ...execPath, value: join(dir, 'no-such-node') });
+    try {
+      await expect(runInChildProcess('echo', {}, 10_000)).rejects.toThrow('ENOENT');
+    } finally {
+      Object.defineProperty(process, 'execPath', execPath);
+    }
   }, 20_000);
 
   it('ends a child at its own deadline, with no parent timer running, while its task is stuck', async () => {

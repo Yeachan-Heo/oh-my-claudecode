@@ -78,7 +78,11 @@ async function create(message: string | undefined, options: CreateOptions): Prom
   });
   let delivery: string | null = null;
   if (!options.dryRun) {
-    appendEscalation(escalationStorePath(), record);
+    try {
+      appendEscalation(escalationStorePath(), record);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
     const routePlatforms = escalationPlatforms(getEscalationSettings().routes[record.severity]);
     delivery = deliveryLine(routePlatforms, await routeEscalation(record));
   }
@@ -132,10 +136,14 @@ Examples:
     .option("--stale", "only unacknowledged entries not raised within the stale threshold")
     .option("--json", "output as JSON")
     .action((options: { unacked?: boolean; stale?: boolean } & JsonFlag) => {
-      const records = listEscalations(escalationStorePath(), { unacked: options.unacked, stale: options.stale });
-      if (options.json) return printJson(records);
-      if (records.length === 0) return console.log("No open escalations.");
-      for (const record of records) console.log(formatLine(record));
+      try {
+        const records = listEscalations(escalationStorePath(), { unacked: options.unacked, stale: options.stale });
+        if (options.json) return printJson(records);
+        if (records.length === 0) return console.log("No open escalations.");
+        for (const record of records) console.log(formatLine(record));
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
+      }
     });
 
   command
@@ -144,16 +152,20 @@ Examples:
     .option("--dry-run", "show the planned changes without writing or sending")
     .option("--json", "output as JSON")
     .action(async (options: { dryRun?: boolean } & JsonFlag) => {
-      const changes = await reescalateStale(escalationStorePath(), { dryRun: options.dryRun });
-      if (options.json) return printJson(changes);
-      if (changes.length === 0) return console.log("No stale escalations.");
-      const prefix = options.dryRun ? "Would raise" : "Raised";
-      for (const change of changes) {
-        if (change.delivered === false) {
-          console.log(`${change.record.id}: ${change.from} -> ${change.to} raised, not delivered; kept at ${change.from}`);
-          continue;
+      try {
+        const changes = await reescalateStale(escalationStorePath(), { dryRun: options.dryRun });
+        if (options.json) return printJson(changes);
+        if (changes.length === 0) return console.log("No stale escalations.");
+        const prefix = options.dryRun ? "Would raise" : "Raised";
+        for (const change of changes) {
+          if (change.delivered === false) {
+            console.log(`${change.record.id}: ${change.from} -> ${change.to} raised, not delivered; kept at ${change.from}`);
+            continue;
+          }
+          console.log(`${prefix} ${change.record.id}: ${change.from} -> ${change.to} (re-escalation ${change.record.reescalation_count})`);
         }
-        console.log(`${prefix} ${change.record.id}: ${change.from} -> ${change.to} (re-escalation ${change.record.reescalation_count})`);
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
       }
     });
 
@@ -171,6 +183,21 @@ Examples:
         fail(error instanceof Error ? error.message : String(error));
       }
     });
+
+  // The parent's options stop at the first subcommand name: without these checks `-s high list` would drop -s, and
+  // `--dry-run stale` would raise and send for real.
+  command.hook("preSubcommand", (parent, sub) => {
+    if (parent.opts().severity !== undefined) {
+      parent.error(`omc escalate: -s raises a new escalation, but "${sub.name()}" is a subcommand name; describe the escalation with more than one word`);
+    }
+    if (parent.opts().dryRun) {
+      parent.error(
+        sub.name() === "stale"
+          ? "omc escalate: put --dry-run after the subcommand: omc escalate stale --dry-run"
+          : `omc escalate: "${sub.name()}" has no --dry-run`,
+      );
+    }
+  });
 
   return command;
 }

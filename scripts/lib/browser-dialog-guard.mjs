@@ -3,8 +3,8 @@
  * Dialog guard for the controlled browser.
  *
  * Holds a second CDP connection to the browser and watches Page.javascriptDialogOpening on every page.
- * Under `must_respond` a dialog that the model has not answered (Page.javascriptDialogClosed, sent after
- * browser_handle_dialog) is rejected after DIALOG_TIMEOUT_MS, so a page cannot block the browser forever.
+ * Under `must_respond` a dialog that the model has not answered (Page.javascriptDialogClosed, sent after the server's dialog
+ * tool: handle_dialog for chrome-devtools-mcp, browser_handle_dialog for Playwright MCP) is rejected after DIALOG_TIMEOUT_MS, so a page cannot block the browser forever.
  * `auto_dismiss` and `auto_accept` answer at once.
  */
 export const DIALOG_TIMEOUT_MS = 300_000;

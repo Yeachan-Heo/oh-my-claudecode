@@ -86,6 +86,26 @@ describe('emitWatchEvent delivery', () => {
     expect(calls).toBe(1);
   });
 
+  it('logs a repeated undelivered event once per event name, and again after a delivery', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const notDeliveredLines = (): number => errors.mock.calls.filter(([line]) => String(line).includes('not delivered')).length;
+      const failing = async (): Promise<unknown> => ({ anySuccess: false });
+      const succeeding = async (): Promise<unknown> => ({ anySuccess: true });
+
+      expect(await emitWatchEvent(watchEvent(uniqueId('log-reset')), succeeding as never)).toBe('sent');
+      expect(await emitWatchEvent(watchEvent(uniqueId('log-once-a')), failing as never)).toBe('undelivered');
+      expect(await emitWatchEvent(watchEvent(uniqueId('log-once-b')), failing as never)).toBe('undelivered');
+      expect(notDeliveredLines()).toBe(1);
+
+      expect(await emitWatchEvent(watchEvent(uniqueId('log-reset-again')), succeeding as never)).toBe('sent');
+      expect(await emitWatchEvent(watchEvent(uniqueId('log-after-delivery')), failing as never)).toBe('undelivered');
+      expect(notDeliveredLines()).toBe(2);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it('masks NAME=value secrets in the text it sends', async () => {
     const id = uniqueId('keyshape');
     let sentText = '';

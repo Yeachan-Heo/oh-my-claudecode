@@ -1093,7 +1093,7 @@ describe('missingNeeds', () => {
     ]);
   });
 
-  it('checks only OMC_RUN_BUDGET_TOKENS for budget-enforce in active mode, and the USD limit in the other modes', () => {
+  it('checks only OMC_RUN_BUDGET_TOKENS for budget-enforce in active mode, either limit in hard mode, and nothing with the mode unset', () => {
     const budget = REGISTRY.features.find((feature) => feature.id === 'budget-enforce')?.needs ?? [];
     const env = (values: Record<string, string>) => context({ envValue: (name) => values[name] });
     expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_USD: '5' }))).toEqual([
@@ -1104,7 +1104,14 @@ describe('missingNeeds', () => {
     expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'hard' }))).toEqual([
       expect.stringContaining('Or: Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.'),
     ]);
-    expect(missingNeeds(budget, env({}))).toEqual([expect.stringContaining('Or: Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.')]);
+    expect(missingNeeds(budget, env({}))).toEqual([]);
+  });
+
+  it('a need with values holds only for the value it names: OMC_OBSERVATIONS=0 does not meet read-gate-history', () => {
+    const history = REGISTRY.features.find((feature) => feature.id === 'read-gate-history')?.needs ?? [];
+    const env = (values: Record<string, string>) => context({ envValue: (name) => values[name] });
+    expect(missingNeeds(history, env({ OMC_OBSERVATIONS: '0' }))).toEqual(['Set OMC_OBSERVATIONS=1.']);
+    expect(missingNeeds(history, env({ OMC_OBSERVATIONS: '1' }))).toEqual([]);
   });
 
   it('does not check a need whose condition does not hold', () => {
@@ -1170,7 +1177,7 @@ describe('missingNeeds', () => {
       config: (_file, path) =>
         path === 'notifications' ? { ok: true, present: true, value: { telegram: { enabled: true } } } : { ok: true, present: false },
     });
-    expect(missingNeeds(need, blockWithoutEnabled)).toEqual(['Set notifications.enabled in the config file.']);
+    expect(missingNeeds(need, blockWithoutEnabled)).toEqual(['Set notifications.enabled to true in the config file.']);
   });
 
   it('counts reply listening on through OMC_REPLY_ENABLED or the reply section, and off otherwise', () => {

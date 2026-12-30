@@ -25,6 +25,17 @@ export class ToolTaskTimeoutError extends Error {
 }
 
 /**
+ * A child process that ended without a reply: it was killed by a signal, or it exited with no result on its output. Its
+ * task may have stopped the child (a crash of the native code it runs); a child that could not start is another error.
+ */
+export class ChildCrashedError extends Error {
+  constructor(task: string, code: number | null, signal: NodeJS.Signals | null) {
+    super(`Tool task ${task} ended with code ${code}${signal === null ? '' : ` (signal ${signal})`} before it returned a result`);
+    this.name = 'ChildCrashedError';
+  }
+}
+
+/**
  * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
  * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`. OMC_TOOL_WORKER_SCRIPT
  * names another bundle built elsewhere; the tests use it for a worker built into a temporary directory.
@@ -106,16 +117,23 @@ export async function runInWorker(task: string, payload: unknown, timeoutMs: num
  * Runs `task` with `payload` in a child process of the tool worker bundle and resolves with its result. The payload and
  * the result travel as JSON. A run still going after `timeoutMs` is killed (SIGKILL), and the promise rejects only once
  * the child has exited, so a task that cannot be interrupted in-process (a synchronous native call) cannot outlive its
- * limit. The next call starts a new child.
+ * limit. An abort of `signal` kills the child the same way and rejects with the abort. The next call starts a new child.
  */
-export async function runInChildProcess(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
+export async function runInChildProcess(task: string, payload: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   const script = toolWorkerScriptPath();
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error(`Tool task ${task} was aborted`));
     const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     let stdout = '';
     let timedOut = false;
+    let aborted = false;
     let overflow = false;
     let settled = false;
+    const onAbort = (): void => {
+      aborted = true;
+      child.kill('SIGKILL');
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     // A child still running when this process exits (the MCP server closes) is killed, so it cannot outlive its parent.
     const killOnExit = (): void => {
       child.kill('SIGKILL');
@@ -139,17 +157,20 @@ export async function runInChildProcess(task: string, payload: unknown, timeoutM
     child.stdin.end(JSON.stringify({ task, payload, deadlineMs: timeoutMs }));
     child.once('error', (error) => {
       process.off('exit', killOnExit);
+      signal?.removeEventListener('abort', onAbort);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       reject(error);
     });
-    child.once('close', (code) => {
+    child.once('close', (code, exitSignal) => {
       process.off('exit', killOnExit);
+      signal?.removeEventListener('abort', onAbort);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (timedOut) return reject(new Error(`Tool task ${task} timed out after ${timeoutMs} ms`));
+      if (aborted) return reject(new Error(`Tool task ${task} was aborted`));
+      if (timedOut) return reject(new ToolTaskTimeoutError(task, timeoutMs));
       if (overflow) return reject(new Error(`Tool task ${task} replied with more than ${CHILD_REPLY_MAX_CHARS} characters`));
       let message: WorkerMessage | null = null;
       try {
@@ -158,7 +179,7 @@ export async function runInChildProcess(task: string, payload: unknown, timeoutM
         message = null;
       }
       if (message === null || typeof message !== 'object') {
-        return reject(new Error(`Tool task ${task} ended with code ${code} before it returned a result`));
+        return reject(new ChildCrashedError(task, code, exitSignal));
       }
       if (message.ok) resolve(message.value);
       else reject(new Error(message.error));

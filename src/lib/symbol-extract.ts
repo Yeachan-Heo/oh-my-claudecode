@@ -1,7 +1,9 @@
 /**
  * Definitions and identifier references of one source file, read with the native ast-grep runtime.
  *
- * The walk is table driven per language family: a node kind that is not in the table is skipped.
+ * The definitions are walked table driven per language family: a node kind that is not in the table is skipped. The
+ * references are found with one findAll per file over the identifier kinds of each language (IDENTIFIER_KINDS): the walk
+ * over every node object of a file is what the native runtime cannot release (see collectRefs).
  * The module keeps no cache; callers decide when to parse again.
  */
 
@@ -145,6 +147,38 @@ const RULES_BY_LANG: Record<string, LangRules> = {
 /** Languages that extractSymbols indexes. */
 export const SYMBOL_LANGUAGES: readonly string[] = Object.keys(RULES_BY_LANG);
 
+/**
+ * The node kinds of the grammar that end in `identifier`, per language: the references of a file. The list is the one the
+ * grammar of @ast-grep/napi 0.31.1 has (kind names checked with sg.kind), and a test checks that every one of them is a kind
+ * of its language. A kind that the grammar has and this list does not will not be a reference.
+ */
+export const IDENTIFIER_KINDS: Record<string, readonly string[]> = {
+  javascript: ['identifier', 'private_property_identifier', 'property_identifier', 'shorthand_property_identifier', 'statement_identifier'],
+  typescript: [
+    'identifier',
+    'nested_identifier',
+    'nested_type_identifier',
+    'private_property_identifier',
+    'property_identifier',
+    'shorthand_property_identifier',
+    'statement_identifier',
+    'type_identifier',
+  ],
+  tsx: [
+    'identifier',
+    'nested_identifier',
+    'nested_type_identifier',
+    'private_property_identifier',
+    'property_identifier',
+    'shorthand_property_identifier',
+    'statement_identifier',
+    'type_identifier',
+  ],
+  python: ['identifier'],
+  go: ['blank_identifier', 'field_identifier', 'identifier', 'package_identifier', 'type_identifier'],
+  rust: ['field_identifier', 'identifier', 'scoped_identifier', 'scoped_type_identifier', 'shorthand_field_identifier', 'type_identifier'],
+};
+
 /** `(s *Store)` and `(s *Store[T])` name the type Store. */
 function goReceiverType(node: SgNode): string | undefined {
   const receiver = node.field("receiver")?.text();
@@ -178,13 +212,40 @@ function declarationNode(node: SgNode): SgNode {
   return parent?.kind() === "export_statement" ? parent : node;
 }
 
+/** The names a destructuring pattern binds; default values and renamed keys are not among them. */
+function boundNames(pattern: SgNode | null | undefined): string[] {
+  switch (pattern?.kind()) {
+    case "identifier":
+    case "shorthand_property_identifier_pattern":
+      return [pattern.text()];
+    case "object_pattern":
+    case "array_pattern":
+    case "rest_pattern":
+      return pattern.children().flatMap(boundNames);
+    case "pair_pattern":
+      return boundNames(pattern.field("value"));
+    case "assignment_pattern":
+    case "object_assignment_pattern":
+      return boundNames(pattern.field("left"));
+    default:
+      return [];
+  }
+}
+
 // `const f = () => ...` is a function; any other top-level `const` is a constant.
 function collectConsts(declaration: SgNode, out: SymbolDef[]): void {
   if (declaration.children()[0]?.text() !== "const") return;
   for (const declarator of declaration.children()) {
     if (declarator.kind() !== "variable_declarator") continue;
-    const name = declarator.field("name")?.text();
-    if (!name) continue;
+    const id = declarator.field("name");
+    if (id?.kind() !== "identifier") {
+      // Exported names are definitions. Unexported ones are mostly `require` imports, defined elsewhere.
+      if (declaration.parent()?.kind() === "export_statement") {
+        for (const bound of boundNames(id)) out.push(makeDef(declarationNode(declaration), bound, "const", undefined));
+      }
+      continue;
+    }
+    const name = id.text();
     const valueKind = declarator.field("value")?.kind();
     const isFunction = valueKind === "arrow_function" || valueKind === "function_expression" || valueKind === "function";
     out.push(makeDef(declarationNode(declaration), name, isFunction ? "function" : "const", undefined));
@@ -218,15 +279,28 @@ function collectDefs(node: SgNode, rules: LangRules, owner: string | undefined, 
   }
 }
 
-function collectRefs(node: SgNode, out: SymbolRef[]): void {
-  for (const child of node.children()) {
-    if (child.kind().endsWith("identifier")) {
-      const name = child.text();
-      if (name.length >= REF_MIN_LENGTH) out.push({ name, line: child.range().start.line + 1 });
-    } else {
-      collectRefs(child, out);
-    }
+/**
+ * The identifiers of a file, in document order. One findAll per file returns only the matching nodes, so the runtime creates an
+ * object for each reference, not for each node of the tree. The walk through children() made one object per node (about 110
+ * thousand for a 400 KB file); @ast-grep/napi 0.31.1 does not release those objects, and the process ends with a segfault
+ * (Linux x64, Node 20 and 22, clean install). The kinds are those of IDENTIFIER_KINDS.
+ *
+ * A match inside an earlier match is not a reference of its own: the walk did not look inside a match (a nested_type_identifier
+ * such as `NodeJS.ProcessEnv` is one reference), and findAll returns the inner nodes too, so they are left out here.
+ */
+function collectRefs(root: SgNode, identifiers: readonly string[], out: SymbolRef[]): void {
+  let end: { line: number; column: number } | undefined;
+  for (const node of root.findAll({ rule: { any: identifiers.map((kind) => ({ kind })) } })) {
+    const range = node.range();
+    if (end !== undefined && comparePosition(range.start, end) < 0) continue;
+    end = range.end;
+    const name = node.text();
+    if (name.length >= REF_MIN_LENGTH) out.push({ name, line: range.start.line + 1 });
   }
+}
+
+function comparePosition(a: { line: number; column: number }, b: { line: number; column: number }): number {
+  return a.line - b.line || a.column - b.column;
 }
 
 /**
@@ -253,7 +327,7 @@ export async function extractSymbols(
   const defs: SymbolDef[] = [];
   collectDefs(root, rules, undefined, defs);
   const refs: SymbolRef[] = [];
-  collectRefs(root, refs);
+  collectRefs(root, IDENTIFIER_KINDS[lang], refs);
 
   return {
     path: filePath,

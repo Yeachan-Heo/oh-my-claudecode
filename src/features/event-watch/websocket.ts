@@ -150,6 +150,17 @@ export function runAdapter(argv: readonly string[], input: unknown): Promise<Ada
   });
 }
 
+/** The recorded states; a missing or damaged file counts as empty, so the next write repairs it. */
+function recordedStates(file: string): Record<string, SubscriptionState> {
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, SubscriptionState>) : {};
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Writes one subscription's state into the file that `status` reads. A failed write is logged and does not stop
  * the subscription: the file is for display only.
@@ -157,9 +168,7 @@ export function runAdapter(argv: readonly string[], input: unknown): Promise<Ada
 function publishState(name: string, state: SubscriptionState, log: (line: string) => void): void {
   try {
     const file = subscriptionStateFile();
-    const states: Record<string, SubscriptionState> = existsSync(file)
-      ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, SubscriptionState>)
-      : {};
+    const states = recordedStates(file);
     states[name] = state;
     mkdirSync(dirname(file), { recursive: true });
     atomicWriteFileSync(file, `${JSON.stringify(states)}\n`);

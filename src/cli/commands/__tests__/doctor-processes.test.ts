@@ -263,6 +263,7 @@ describe('omc doctor processes', () => {
     const code = await doctorProcessesCommand({ stop: String(pid) });
 
     expect(code).toBe(1);
+    expect(logged.join('\n')).toContain('is gone');
     expect(endedNow(pid)).toBe(false);
     expect(recordFiles(home)).toHaveLength(1);
   });
@@ -327,8 +328,9 @@ describe('omc doctor processes', () => {
   });
 
   it.skipIf(process.platform !== 'linux')('signals nothing when the orphan leader has ended unreaped, and drops its record', async () => {
-    // The shell starts a child that exits at once; the shell is replaced by sleep, which never reaps it, so the child stays a zombie.
-    const shell = spawn('sh', ['-c', 'sh -c "exit 0" & echo $!; exec sleep 1000'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    // The shell starts a child that exits once the shell has been replaced by sleep; sleep never reaps it, so the child stays a zombie.
+    // The child waits for the leader's comm to become sleep: exiting earlier can race with the shell reaping it before exec.
+    const shell = spawn('sh', ['-c', `sh -c 'while [ "$(cat /proc/$PPID/comm 2>/dev/null)" != sleep ]; do sleep 0.01; done' & echo $!; exec sleep 1000`], { stdio: ['ignore', 'pipe', 'ignore'] });
     started.push(shell);
     const zombie = Number(await new Promise<string>((resolve) => shell.stdout!.once('data', (chunk: Buffer) => resolve(String(chunk)))));
     expect(await waitEnded(zombie)).toBe(true);

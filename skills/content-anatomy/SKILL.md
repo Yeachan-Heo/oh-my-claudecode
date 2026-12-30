@@ -13,7 +13,7 @@ metadata:
 
 Turn one to five HTTPS pages into a recreatable anatomy: the structure, persuasion and mechanics that make them work, a guide with reusable hooks, and the questions needed to write a new piece on the owner's own topic.
 
-This skill analyzes patterns. It does not summarize a single URL and does not verify facts. For documentation that answers a question, use `external-context`.
+This skill analyzes patterns. It does not summarize a single URL and does not verify facts. For documentation that answers a question, load and use `external-context` through `skill-router`.
 
 ## When to use
 

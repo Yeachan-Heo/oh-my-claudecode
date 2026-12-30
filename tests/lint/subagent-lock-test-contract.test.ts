@@ -194,9 +194,8 @@ describe("subagent-lock test contract", () => {
       /^        if: matrix\.shard == 1$/m,
     );
     assertWorkflowCommands(ci, "release", FUNCTIONAL_RUN, true);
-    expect(extractJob(ci, "build")).toMatch(
-      /^    needs: \[[^\]]*\btest\b[^\]]*\]$/m,
-    );
+    // Build reports its own failures early. "Test" is a required check of its own on dev, so failed tests still block a merge there.
+    expect(extractJob(ci, "build")).toMatch(/^    needs: lint-and-typecheck$/m);
     const required = extractJob(ci, "test");
     expect(required).toMatch(/^    name: Test$/m);
     expect(required).toMatch(/^    needs: \[test-shard, sqlite-fallback\]$/m);

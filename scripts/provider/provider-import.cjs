@@ -24,6 +24,7 @@ const readline = require('node:readline');
 const { pathToFileURL } = require('node:url');
 const { expandHome, LOOPBACK_HOSTS, loadProfile, profilesFilePath } = require('./lib/profile.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 
 hardenWindowsExeSearch();
 
@@ -679,6 +680,8 @@ async function main(argv, deps = {}) {
 module.exports = { main, writeProfile };
 
 if (require.main === module) {
+  // The switches of the user's settings.json go into the environment before main reads it.
+  loadUserSwitches(process.env);
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

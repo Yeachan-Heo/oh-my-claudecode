@@ -374,6 +374,7 @@ function listPanesAt(socket: string | undefined, withServer: boolean): TmuxPane[
       + '#{session_name}:#{window_index}.#{pane_index} #{pane_id} #{pane_active} #{window_name} #{pane_title}';
     const result = tmuxExec(onSocket(socket, ['list-panes', '-a', '-F', format]), {
       stripTmux: true,
+      stdio: 'pipe',
       timeout: 5000,
     });
 

@@ -15,7 +15,7 @@ Use this skill to review a visible change before calling it done. The result is 
 </Use_When>
 
 <Do_Not_Use_When>
-- The question is one screenshot against one reference: use `visual-verdict`.
+- The question is one screenshot against one reference: load and use `visual-verdict` through `skill-router`.
 - The change has no visible surface.
 </Do_Not_Use_When>
 

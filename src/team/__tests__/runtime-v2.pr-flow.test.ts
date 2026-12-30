@@ -274,6 +274,29 @@ describe('runtime-v2 PR flow wiring', () => {
     expect(manifest).not.toHaveProperty('stack_base');
   });
 
+  // scripts/lib/unattended-mode.mjs finds the leader by the files a started team leaves, and the worker's hooks read the opt-out from the pane env.
+  it('is an unattended run of the session that started it only, and passes the opt-out of saved work to the worker', async () => {
+    vi.stubEnv('CLAUDE_SESSION_ID', 'leader-session');
+    vi.stubEnv('OMC_PRESERVE_DIRTY', '0');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { inUnattendedRun } = await import('../../../scripts/lib/unattended-mode.mjs');
+    expect(inUnattendedRun(join(cwd, '.omc'), 'leader-session')).toBe(false);
+
+    await startTeamV2({
+      teamName: 'leader-run',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(inUnattendedRun(join(cwd, '.omc'), 'leader-session')).toBe(true);
+    expect(inUnattendedRun(join(cwd, '.omc'), 'other-session')).toBe(false);
+    const paneConfig = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { envVars: Record<string, string | undefined> } | undefined;
+    expect(paneConfig?.envVars.OMC_PRESERVE_DIRTY).toBe('0');
+  });
+
   // The worker's start: the pane env, the overlay on disk and the startup instruction follow the team's stored decision.
   it.each([
     ['on', '1', true],

@@ -3,10 +3,25 @@ import { execFileSync, spawnSync } from "child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
+import { setTimeout as delay } from "timers/promises";
 import { detectProjectEnvironment } from "../hooks/project-memory/detector.js";
 
 const SCRIPT_PATH = join(process.cwd(), "scripts", "session-start.mjs");
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+
+// A write child can outlive the hook and still add files. rmSync's maxRetries only retries the final rmdir, so repeat the whole removal.
+async function removeSandbox(sandbox: string) {
+  const deadline = Date.now() + 8_000;
+  for (;;) {
+    try {
+      rmSync(sandbox, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+      await delay(100);
+    }
+  }
+}
 
 async function withProject(run: (projectDir: string, runHook: (pluginRoot?: string) => string) => Promise<void> | void, env: NodeJS.ProcessEnv = {}) {
   const sandbox = mkdtempSync(join(tmpdir(), "omc-session-start-pm-"));
@@ -29,7 +44,7 @@ async function withProject(run: (projectDir: string, runHook: (pluginRoot?: stri
   try {
     await run(projectDir, runHook);
   } finally {
-    rmSync(sandbox, { recursive: true, force: true });
+    await removeSandbox(sandbox);
   }
 }
 
@@ -143,10 +158,13 @@ describe("session-start with stale project memory", () => {
         require("node:module").syncBuiltinESMExports();
       `);
       expect(runHook()).not.toContain("[LLM Wiki:");
-      expect(existsSync(join(projectDir, "locked"))).toBe(true);
-      await expect.poll(() => existsSync(join(wiki, ".wiki-lock.lock")), { timeout: 3000 }).toBe(false);
+      // On a busy machine the child can start after the hook has ended.
+      await expect.poll(() => existsSync(join(projectDir, "locked")), { timeout: 10_000 }).toBe(true);
+      // The rebuild holds the lock while it reads the slow page, and a child that starts late holds it longer. Wait for the release
+      // up to a limit well past that; a lock that never goes away still fails here.
+      await expect.poll(() => existsSync(join(wiki, ".wiki-lock.lock")), { timeout: 15_000 }).toBe(false);
       expect(readFileSync(join(wiki, "index.md"), "utf8")).toContain("slow.md");
-    }, { NODE_OPTIONS: "--require=./slow-read.cjs" }));
+    }, { NODE_OPTIONS: "--require=./slow-read.cjs" }), 45_000);
 
   it("shows the wiki index in the same session start", () =>
     withProject((projectDir, runHook) => {

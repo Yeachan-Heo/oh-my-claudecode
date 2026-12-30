@@ -456,6 +456,19 @@ describe('security switches that OMC_SECURITY=strict forces on', () => {
     expect(viewWith(id, {})).toMatchObject({ state: 'off' });
     expect(viewWith(id, { OMC_SECURITY: 'off' })).toMatchObject({ state: 'off' });
   });
+
+  it.each(ids)('%s says that OMC_SECURITY decides it, wherever strict is set', (id) => {
+    const sentence = (place: string): string => `OMC_SECURITY=strict in ${place} forces this on; change OMC_SECURITY there.`;
+    expect(viewWith(id, { OMC_SECURITY: 'strict' })).toMatchObject({ held: sentence('the shell') });
+    const project = join(home, 'project');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+    expect(loadPanelWith({ registry, env: {}, cwd: project, home, adapters: ADAPTERS }).features.find((candidate) => candidate.id === id)).toMatchObject({
+      held: sentence('.claude/settings.json'),
+    });
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+    expect(viewWith(id, {})).toMatchObject({ held: sentence('settings.json') });
+  });
 });
 
 describe('a project settings file that cannot be read', () => {

@@ -91,8 +91,14 @@ async function stopRecord(text: string): Promise<StopResult> {
   if (!PID_TEXT.test(text)) return refusal(text, '--stop takes one pid; stopping several processes is not offered');
   const pid = Number(text);
 
-  const matches = listOwned().processes.filter((p) => p.pid === pid && p.state !== 'gone');
-  if (matches.length === 0) return refusal(text, 'no recorded process has this pid');
+  const records = listOwned().processes.filter((p) => p.pid === pid);
+  const matches = records.filter((p) => p.state !== 'gone');
+  if (matches.length === 0) {
+    const reason = records.length > 0
+      ? 'the record with this pid is gone: the process it names has ended, so nothing is signalled'
+      : 'no recorded process has this pid';
+    return refusal(text, reason);
+  }
   if (matches.length > 1) return refusal(text, 'more than one record has this pid; refusing to choose');
   const [record] = matches;
   if (record.state !== 'orphan') {

@@ -2,7 +2,7 @@
  * Switches that the user sets in settings.json for the `omc` commands.
  *
  * Claude Code passes the `env` of settings.json to sessions and hooks, not to `omc`. At start this module reads the
- * user's settings.json and sets each `cli` or `both` switch that the shell does not set. Project files are never read,
+ * user's settings.json and sets each `cli` or `both` switch, and each `readByOmc` value, that the shell does not set. Project files are never read,
  * so a project cannot switch a command on. The module is the first import of the CLI, so it loads no command module.
  */
 

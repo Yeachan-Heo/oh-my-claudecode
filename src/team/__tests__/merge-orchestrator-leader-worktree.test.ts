@@ -21,6 +21,7 @@ import {
   type OrchestratorHandle,
 } from '../merge-orchestrator.js';
 import { leaderInboxPath } from '../leader-inbox.js';
+import { mergedTipRef } from '../merge-tip-refs.js';
 
 describe('auto-merge into a leader worktree', () => {
   let fixture: GitFixture;
@@ -304,6 +305,25 @@ describe('auto-merge into a leader worktree', () => {
     await handle.pollOnce();
 
     expect(isAncestorOfLeader(workerSha)).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('moves nothing when the merged tip ref is blocked while moving the leader ref alone', async () => {
+    await setup(false);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const leaderBefore = git(config.repoRoot, 'rev-parse', `refs/heads/${fixture.leaderBranch}`);
+    const workerSha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    git(config.repoRoot, 'update-ref', `${mergedTipRef(config.repoRoot, fixture.teamName, workerSha)}/blocker`, leaderBefore);
+
+    await handle.pollOnce();
+    expect(git(config.repoRoot, 'rev-parse', `refs/heads/${fixture.leaderBranch}`)).toBe(leaderBefore);
+    expect(isAncestorOfLeader(workerSha)).toBe(false);
+
+    git(config.repoRoot, 'update-ref', '-d', `${mergedTipRef(config.repoRoot, fixture.teamName, workerSha)}/blocker`);
+    await handle.pollOnce();
+    expect(isAncestorOfLeader(workerSha)).toBe(true);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(config.repoRoot, fixture.teamName, workerSha))).toBe(workerSha);
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 });

@@ -349,6 +349,15 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(runArgs.filter((arg, index) => arg === 'OMC_TEAM_IN_CONTAINER=1' && runArgs[index - 1] === '-e')).toHaveLength(1);
     });
 
+    it('forwards an opt-out of saved work only when it is set, because a bare -e NAME would unset the one of the image', () => {
+      const argsWith = (env: Record<string, string>) => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], { PATH: process.env.PATH, ...CONTAINER_ENV, ...env }).args;
+      for (const name of ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT']) {
+        expect(argsWith({ [name]: '0' }).filter((arg) => arg === name)).toHaveLength(1);
+        expect(argsWith({ [name]: '1' })).not.toContain(name);
+        expect(argsWith({})).not.toContain(name);
+      }
+    });
+
     it('writes the git directory read-write at the same path so workers can commit', () => {
       const repo = join(ROOT, 'repo');
       mkdirSync(repo, { recursive: true });

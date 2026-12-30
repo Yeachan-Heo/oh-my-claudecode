@@ -137,6 +137,52 @@ export function clearToolActivity(stateRoot, sessionId) {
  */
 export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
   const activity = activityOf(stateRoot, sessionId);
+  return activeRuns(stateRoot, sessionId, (state, mode) => isLive(state, mode, sessionId, now, activity));
+}
+
+/**
+ * Whether the session is in an unattended run, for a guard that must not end before the run does. A state that names the
+ * session counts however old it is, because a long turn does not touch it. A state that names no session would count in every
+ * session, so it counts for STALE_STATE_THRESHOLD_MS after its last known time, and not at all without one. For autopilot and
+ * team, state_write names the session and the time in `_meta` only (see getStateSessionOwner in src/lib/mode-state-io.ts).
+ */
+export function inUnattendedRun(stateRoot, sessionId, now = Date.now()) {
+  const ownerOf = (state) => state._meta?.sessionId || state.session_id;
+  const isRecent = (state) => {
+    const times = [state.last_checked_at, state.updated_at, state.started_at, state._meta?.updatedAt, state._meta?.written_at]
+      .map((value) => (typeof value === 'string' ? Date.parse(value) : NaN))
+      .filter(Number.isFinite);
+    return times.length > 0 && now - Math.max(...times) <= STALE_STATE_THRESHOLD_MS;
+  };
+  if (activeRuns(stateRoot, sessionId, (state) => (ownerOf(state) ? ownerOf(state) === sessionId : isRecent(state))).length > 0) return true;
+  // activeRuns reads the shared state of a mode only when the session has none of its own, and a run that ended leaves one.
+  const inSharedRun = GUARDED_MODES.some((mode) => {
+    if (mode === 'graph') return false;
+    const state = readJson(join(stateRoot, 'state', `${mode}-state.json`));
+    return state?.active === true && !ownerOf(state) && isRecent(state);
+  });
+  return inSharedRun || leadsTeam(stateRoot, sessionId);
+}
+
+/**
+ * Whether the session leads a team of `omc team`, which writes no team-state.json. The config of the team names the session, also after
+ * a /clear or /resume. A shutdown removes it, or marks it stopped when it keeps worktrees. The tasks are not read: the leader still merges
+ * the work when they end.
+ */
+function leadsTeam(stateRoot, sessionId) {
+  const teams = join(stateRoot, 'state', 'team');
+  try {
+    return Boolean(sessionId) && readdirSync(teams).some((name) => {
+      const team = readJson(join(teams, name, 'config.json'));
+      return team?.leader_session_id === sessionId && team.lifecycle_state !== 'stopped';
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** The active runs one session can count, earliest start first. `live(state, mode)` judges the age of a state file; a graph run has a pid instead. */
+function activeRuns(stateRoot, sessionId, live) {
   const runs = [];
   for (const mode of GUARDED_MODES) {
     try {
@@ -152,7 +198,7 @@ export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
       const state = readJson(modeStatePath(stateRoot, mode, sessionId));
       if (!state || state.active !== true) continue;
       if (typeof state.session_id === 'string' && sessionId && state.session_id !== sessionId) continue;
-      if (!isLive(state, mode, sessionId, now, activity)) continue;
+      if (!live(state, mode)) continue;
       runs.push({ mode, startedAt: startedOf(state) });
     } catch {
       // unreadable state files never trigger the guard

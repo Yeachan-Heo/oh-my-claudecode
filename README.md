@@ -128,7 +128,7 @@ The deep interview uses Socratic questioning to clarify your thinking before any
 | Role            | Name        | GitHub                                                   |
 | --------------- | ----------- | -------------------------------------------------------- |
 | Creator & Lead  | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo)           |
-| Core Maintainer | Malric      | [@maciejdrazkowski](https://github.com/maciejdrazkowski) |
+| Core Maintainer | Maciekod    | [@maciekod](https://github.com/maciekod)                 |
 
 ## Ambassadors
 
@@ -617,6 +617,10 @@ OMC can optionally orchestrate external AI providers for cross-validation and de
 **Cost:** 3 Pro plans (Claude + Antigravity/Gemini + ChatGPT) cover everything for ~$60/month.
 
 ---
+
+## Contact
+
+Questions, partnerships or press: [contact@layofflabs.com](mailto:contact@layofflabs.com)
 
 ## License
 

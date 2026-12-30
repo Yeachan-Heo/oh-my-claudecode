@@ -11,15 +11,19 @@ import {
   defaultDeps,
   defaultStateOf,
   keepersOf,
+  loadBundlePanelWith,
   loadPanelWith,
   type Keeper,
   type PanelDeps,
+  withoutOldSessionValues,
 } from '../../features/feature-panel/panel.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import type {
+  Catalog,
   Change,
   ChangeResult,
   Effect,
+  FeatureGuide,
   FeatureView,
   Finding,
   Mode,
@@ -34,6 +38,7 @@ import type {
 } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
+import { bundleCommand, conflictsOfFeature, type FeaturePlace, placesOfFeature } from './features-bundle.js';
 
 /** `on` and `off` are the state; `not set` leaves the code default; `other` is a value the registry does not know. */
 type StateWord = 'on' | 'off' | 'not set' | 'other';
@@ -102,9 +107,11 @@ function stateWord(view: SwitchView): StateWord {
   return view.state;
 }
 
-/** The state word, with a star when the feature is on but something it needs is missing. */
+/** The state word, for `not set` with what the default gives, and with a star when the feature is on but something it needs is missing. */
 function listedState(view: FeatureView): string {
-  return view.state === 'on' && view.missing.length > 0 ? `${stateWord(view)}*` : stateWord(view);
+  const word = stateWord(view);
+  const state = word === 'not set' ? `${word} (${view.state})` : word;
+  return view.state === 'on' && view.missing.length > 0 ? `${state}*` : state;
 }
 
 function switchLabel(sw: Switch): string {
@@ -199,7 +206,7 @@ function list(options: ListOptions): void {
     .filter((view) => options.on !== true || view.state === 'on');
 
   if (options.json === true) {
-    const features = views.map((view) => ({ id: view.id, title: view.title, state: stateWord(view), missing: view.missing }));
+    const features = views.map((view) => ({ id: view.id, title: view.title, state: stateWord(view), effective: view.state, missing: view.missing }));
     say(JSON.stringify({ features }, null, 2));
     return;
   }
@@ -215,7 +222,7 @@ function list(options: ListOptions): void {
   lines.push(
     '',
     'Details, effects and needs: omc features show <id>. Turn on or off: omc features enable|disable <id>.',
-    '"not set" leaves the default of the code. * means on, but something it needs is missing.',
+    '"not set" leaves the default of the code, given in brackets. * means on, but something it needs is missing.',
   );
   say(lines.join('\n'));
 }
@@ -242,6 +249,8 @@ interface SettingDetails {
   isSet: boolean;
   title?: string;
   summary?: string;
+  /** The description of the setting in the guides. */
+  description?: string;
   control?: Control;
 }
 
@@ -255,6 +264,11 @@ interface FeatureDetails extends Control {
   missing: string[];
   searchNames: string[];
   settings: SettingDetails[];
+  /** The guide of the feature; null when it has none. */
+  guide: FeatureGuide | null;
+  /** The places of the feature in the bundles; empty when it is in no bundle. */
+  bundle: FeaturePlace[];
+  conflicts: Array<{ feature: string; other: string; text: string }>;
 }
 
 /**
@@ -279,19 +293,23 @@ function controlOf(view: SwitchView): Control {
   };
 }
 
-function settingDetails(setting: SettingView): SettingDetails {
-  if (setting.kind === 'value') return { name: setting.name, kind: 'value', isSet: setting.isSet };
+function settingDetails(setting: SettingView, description: string | undefined): SettingDetails {
+  const described = description === undefined ? {} : { description };
+  if (setting.kind === 'value') return { name: setting.name, kind: 'value', isSet: setting.isSet, ...described };
   return {
     name: setting.name,
     kind: 'option',
     isSet: setting.isSet,
     ...(setting.title === undefined ? {} : { title: setting.title }),
     ...(setting.summary === undefined ? {} : { summary: setting.summary }),
+    ...described,
     ...(setting.control === undefined ? {} : { control: controlOf(setting.control) }),
   };
 }
 
-function detailsOf(view: FeatureView): FeatureDetails {
+/** The details of one feature, with its guide, its places in the bundles and the pairs that get in its way from the catalog. */
+function detailsOf(view: FeatureView, catalog: Catalog): FeatureDetails {
+  const guide: FeatureGuide | undefined = catalog.guides.features[view.id];
   return {
     ...controlOf(view),
     id: view.id,
@@ -302,7 +320,10 @@ function detailsOf(view: FeatureView): FeatureDetails {
     appliesAfter: view.appliesAfter,
     missing: view.missing,
     searchNames: view.searchNames,
-    settings: view.settings.map(settingDetails),
+    settings: view.settings.map((setting) => settingDetails(setting, catalog.guides.options[setting.name])),
+    guide: guide ?? null,
+    bundle: placesOfFeature(catalog, view.id),
+    conflicts: conflictsOfFeature(catalog, view.id).map((row) => ({ feature: view.id, ...row })),
   };
 }
 
@@ -343,8 +364,36 @@ function settingLines(featureId: string, setting: SettingDetails): string[] {
   return lines;
 }
 
-function showLines(details: FeatureDetails): string[] {
+/** The title of a feature, or its id when the model has no such feature. */
+function titleOf(model: PanelModel, id: string): string {
+  return model.features.find((view) => view.id === id)?.title ?? id;
+}
+
+function placeText(place: FeaturePlace): string {
+  if (place.role === 'core') return 'core';
+  if (place.role === 'route') return `a route of ${place.choice ?? ''}`.trimEnd();
+  if (place.role === 'part') return `a part of ${place.choice ?? ''}`.trimEnd();
+  if (place.role === 'addon') return 'an add-on';
+  return 'listed under Also needs';
+}
+
+function showLines(details: FeatureDetails, model: PanelModel): string[] {
   const lines = [details.title, `${details.id} (group ${details.group})`, details.summary, '', ...controlLines(details)];
+  const guide = details.guide;
+  if (guide !== null) {
+    lines.push('', `Does: ${guide.does}`, `When: ${guide.when}`);
+    if (guide.example !== undefined) lines.push(`Example: ${guide.example}`);
+    lines.push(`After: ${guide.after}`);
+    if (guide.with.length > 0) {
+      lines.push('Works with:', ...guide.with.map((item) => `  ${titleOf(model, item.feature)}: ${item.why}`));
+    }
+  }
+  if (details.bundle.length > 0) {
+    lines.push('', 'Bundles:', ...details.bundle.map((place) => `  ${place.title} (${place.id}): ${placeText(place)}`));
+  }
+  if (details.conflicts.length > 0) {
+    lines.push('', 'Conflicts:', ...details.conflicts.map((row) => `  Gets in the way of ${titleOf(model, row.other)}: ${row.text}`));
+  }
   if (details.canToggle) lines.push(`Turn on or off: omc features enable|disable ${details.id}`);
   lines.push(`Applies: ${APPLY_NOTE[details.appliesAfter]}`, ...missingLines(details.missing));
   if (details.settings.length > 0) {
@@ -355,13 +404,15 @@ function showLines(details: FeatureDetails): string[] {
   return lines;
 }
 
-function show(id: string, options: { json?: boolean }): void {
+async function show(id: string, options: { json?: boolean }): Promise<void> {
   const model = loadModel();
   if (model === undefined) return;
   const view = featureOf(model, id);
   if (view === undefined) return;
-  const details = detailsOf(view);
-  say(options.json === true ? JSON.stringify(details, null, 2) : showLines(details).join('\n'));
+  // The catalog and the guides are read only here: the other commands never load them.
+  const { catalog } = await import('../../features/feature-panel/catalog.js');
+  const details = detailsOf(view, catalog);
+  say(options.json === true ? JSON.stringify(details, null, 2) : showLines(details, model).join('\n'));
 }
 
 // ---- changes
@@ -561,20 +612,33 @@ interface FeatureChangeOptions {
   force?: boolean;
 }
 
+/**
+ * The mode that the user's settings.json already holds for a switch, so that a repeated enable (or `set … on`) does not turn a stricter
+ * mode into the first one. A mode from the shell or a project file is not taken: it can be older than the file, and the write is for every project.
+ */
+function savedModeOf(view: SwitchView, sw: Switch | undefined): string | undefined {
+  const saved = savedValueOf(variableOfSwitch(sw));
+  // A switch can list its off value as a mode; that is not a mode to keep.
+  const off = sw?.kind === 'env' ? sw.off : undefined;
+  return view.modes?.find((mode) => mode.value === saved && mode.value !== off)?.value;
+}
+
 async function switchFeature(id: string, to: Change['to'], options: FeatureChangeOptions): Promise<void> {
   const model = loadModel();
   if (model === undefined) return;
   const view = featureOf(model, id);
   if (view === undefined || !modeKnown(view, id, options.mode)) return;
+  const sw = REGISTRY.features.find((candidate) => candidate.id === id)?.switch;
+  const mode = options.mode ?? (to === 'on' ? savedModeOf(view, sw) : undefined);
   await change({
     label: id,
-    sw: REGISTRY.features.find((candidate) => candidate.id === id)?.switch,
+    sw,
     target: { feature: id },
     view,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
     to,
-    ...(options.mode === undefined ? {} : { mode: options.mode }),
+    ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
   });
 }
@@ -615,14 +679,17 @@ async function setSetting(id: string, name: string, value: string, options: { fo
     fail(`${name} takes one of: ${choices.join(', ')}`, 2);
     return;
   }
-  const mode = value === 'on' || value === 'off' ? undefined : value;
+  const sw = optionSwitchOf(name);
+  let mode: string | undefined;
+  if (value === 'on') mode = savedModeOf(control, sw);
+  else if (value !== 'off') mode = value;
   await change({
     label: name,
     target: { option: name },
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
-    sw: optionSwitchOf(name),
+    sw,
     to: value === 'off' ? 'off' : 'on',
     ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
@@ -650,6 +717,12 @@ async function unsetSetting(id: string, name: string, options: { force?: boolean
 
 // ---- doctor
 
+/** An unmet need of a feature that only the code default turns on is no problem: nobody asked for it, and it waits until the need is met. */
+function waitingByDefault(finding: Finding, view: FeatureView): Finding {
+  if (finding.status !== 'problem' || !view.missing.includes(finding.message)) return finding;
+  return { ...finding, status: 'unknown', message: `On by default, but it does nothing yet. ${finding.message}` };
+}
+
 async function doctor(id: string | undefined, options: { json?: boolean }): Promise<void> {
   const model = loadModel();
   if (model === undefined) return;
@@ -663,7 +736,9 @@ async function doctor(id: string | undefined, options: { json?: boolean }): Prom
 
   const reports: Array<{ id: string; findings: Finding[] }> = [];
   for (const featureId of ids) {
-    reports.push({ id: featureId, findings: await diagnoseFeature(featureId, { loadedFromSettings }) });
+    const findings = await diagnoseFeature(featureId, { loadedFromSettings });
+    const view = model.features.find((feature) => feature.id === featureId);
+    reports.push({ id: featureId, findings: id === undefined && view?.source === 'default' ? findings.map((finding) => waitingByDefault(finding, view)) : findings });
   }
   if (reports.some((report) => report.findings.some((finding) => finding.status === 'problem'))) {
     process.exitCode = 1;
@@ -692,12 +767,14 @@ async function doctor(id: string | undefined, options: { json?: boolean }): Prom
 // ---- screen
 
 /** The deps of the screen. Each save and each diagnosis goes through the functions that the commands above use. */
-function screenDeps(): ScreenDeps {
+function screenDeps(catalog: Catalog): ScreenDeps {
   return {
-    model: loadPanelWith(commandDeps()),
-    reload: () => loadPanelWith(commandDeps()),
+    model: loadBundlePanelWith(commandDeps()),
+    catalog,
+    reload: () => loadBundlePanelWith(commandDeps()),
     // `shouldStop` is asked by the panel before each command, so a stop of the screen keeps the commands that did not start.
-    apply: (changes, onResult, shouldStop) => applyChangesWith(commandDeps(), changes, onResult, shouldStop),
+    apply: (changes, onResult, shouldStop) =>
+      applyChangesWith(withoutOldSessionValues(commandDeps()).deps, changes, onResult, shouldStop),
     diagnose: (id) => diagnoseFeature(id, { loadedFromSettings }),
   };
 }
@@ -716,7 +793,9 @@ async function features(options: ListOptions): Promise<void> {
     list(options);
     return;
   }
-  process.exitCode = await runFeaturesScreen(screenDeps());
+  // The catalog is loaded here, not at import: the bundle data is read only when the screen opens.
+  const { catalog } = await import('../../features/feature-panel/catalog.js');
+  process.exitCode = await runFeaturesScreen(screenDeps(catalog));
 }
 
 // ---- commands
@@ -777,6 +856,19 @@ export function featuresCommand(): Command {
     .description('Check a feature, or every feature that is on, and say what to do about a problem')
     .option('--json', 'Output as JSON')
     .action((id: string | undefined, options: { json?: boolean }) => run(() => doctor(id, options)));
+
+  cmd.addCommand(
+    bundleCommand({
+      commandDeps,
+      say,
+      warn,
+      fail,
+      exit: (code) => {
+        process.exitCode = code;
+      },
+      run,
+    }),
+  );
 
   // Set after the subcommands, which keep the defaults. The options of `omc features` stop at a subcommand name, so
   // `omc features list --json` reaches list. An operand that is no subcommand is refused, and does not open the screen.

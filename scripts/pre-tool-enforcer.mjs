@@ -464,6 +464,31 @@ function parseSkillFrontmatterIdentifiers(content) {
   return { aliases, primary };
 }
 
+/** Read whether a bundled skill is manual-only or on-demand adaptive. */
+function skillExecutionFlags(primary) {
+  for (const skillsDir of getPluginSkillsDirs()) {
+    let entries = [];
+    try {
+      entries = readdirSync(skillsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const entry = entries.find((candidate) => candidate.isDirectory() && candidate.name.toLowerCase() === primary.toLowerCase());
+    if (!entry) continue;
+    const directPath = join(skillsDir, entry.name, 'SKILL.md');
+    if (!existsSync(directPath)) continue;
+    try {
+      const fmMatch = stripLeadingUtf8Bom(readFileSync(directPath, 'utf-8')).match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
+      if (!fmMatch) return { manual: false, onDemand: false };
+      const flag = (key) => new RegExp(`^${key}:\\s*(?:true|["']true["'])\\s*(?:#.*)?$`, 'm').test(fmMatch[1]);
+      return { manual: flag('disable-model-invocation'), onDemand: flag('omc-on-demand') };
+    } catch {
+      return { manual: false, onDemand: false };
+    }
+  }
+  return { manual: false, onDemand: false };
+}
+
 /**
  * Claude Code native command names that must not be shadowed by OMC skill
  * short names. Mirrors src/features/builtin-skills/skills.ts:CC_NATIVE_COMMANDS
@@ -701,11 +726,17 @@ function evaluateSkillAsAgentCall(toolName, toolInput, directory) {
   const queriedName = isPrimaryMatch
     ? `"${subagentType}"`
     : `"${subagentType}" (alias of "${skill.primary}")`;
+  const flags = skillExecutionFlags(skill.primary);
+  const recovery = flags.manual
+    ? flags.onDemand
+      ? `Use the user command /oh-my-claudecode:${skill.primary}, or load it through the skill-router skill: Skill(skill="oh-my-claudecode:skill-router") with args "--load ${skill.primary}". `
+      : `Use the user command /oh-my-claudecode:${skill.primary}. `
+    : `Use the Skill tool instead: Skill(skill="${skillIdentifier}"). `;
   const reason =
     `[SKILL vs AGENT] ${queriedName} is a Skill, not an agent. ` +
     `Do NOT call it via ${toolName}(subagent_type=...) — that subagent type does not exist, ` +
     `and Claude Code will fail the call with a generic "Agent type not found". ` +
-    `Use the Skill tool instead: Skill(skill="${skillIdentifier}"). ` +
+    recovery +
     `Do NOT substitute a similarly-named agent as a "closest match".`;
   return {
     continue: true,
@@ -1055,12 +1086,27 @@ function findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOn
 function searchOwnAgentDefinitionFile(subagentType, directory, frontmatterNameOnly) {
   const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null, frontmatterNameOnly };
   for (const agentsDir of agentDirsOwnDefinitionScope(directory)) {
-    const direct = join(agentsDir, `${subagentType}.md`);
-    if (isRegularFile(direct)) return direct;
+    const direct = directAgentDefinitionFile(agentsDir, subagentType);
+    if (direct !== null) return direct;
     const declaring = agentDeclaringFile(agentsDir, subagentType, walk);
     if (declaring !== null) return declaring;
   }
   return null;
+}
+
+// The file <name>.md directly in agentsDir, or null. On a case-insensitive file system a stat of executor.md also finds Executor.md, so the
+// name is compared with the entry names of the directory: only the exact name is that agent's definition.
+function directAgentDefinitionFile(agentsDir, subagentType) {
+  const name = `${subagentType}.md`;
+  let entries;
+  try {
+    entries = readdirSync(agentsDir);
+  } catch {
+    return null;
+  }
+  if (!entries.includes(name)) return null;
+  const path = join(agentsDir, name);
+  return isRegularFile(path) ? path : null;
 }
 
 // The agents directories that count for a bare name: <dir>/.claude/agents in the working directory and in each ancestor up to the
@@ -1221,13 +1267,17 @@ function frontmatterNameOf(text) {
   return value.replace(/^(['"])(.*)\1$/, '$2');
 }
 
-// routing.forceInherit as omc.jsonc sets it: the project file first, then the user file (config.jsonc), and the first file
-// that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
-function omcJsoncForceInherit(directory) {
+// The omc config files in lookup order: the project file first, then the user file (config.jsonc).
+function omcJsoncFiles(directory) {
   const userFile = join(process.platform === 'win32'
     ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
     : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config')), 'claude-omc', 'config.jsonc');
-  for (const path of [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile]) {
+  return [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile];
+}
+
+// routing.forceInherit as omc.jsonc sets it: the first file that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
+function omcJsoncForceInherit(directory) {
+  for (const path of omcJsoncFiles(directory)) {
     const value = readJsoncObject(path)?.routing?.forceInherit;
     if (typeof value === 'boolean') return value;
   }
@@ -4533,7 +4583,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
 
 // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1). While ralplan, or deep-interview in its deep-interview phase,
 // is live for the session, a call without agent_type (the main session) may write only inside the OMC state root, the plan
-// directories of planDirectories and the project memory directories under the Claude config directory. Live means active,
+// directories of planDirectories, the planOutput.directory copy target inside the project (planOutputRoots) and the project memory directories under the Claude config directory. Live means active,
 // not stale (see isStaleModeState) and not awaiting confirmation. A live state of any other mode in MODE_STATE_FILES or of
 // autoresearch silences the guard: that mode is the work the planning hands to. Only the write tools (isWriteTool) are checked.
 const PLAN_PHASE_MODES = [
@@ -4576,24 +4626,58 @@ function claudeMemoryDirectories() {
 }
 
 // acp_run (the MCP tool of the acp group) runs an external agent with that agent's own permissions. It is refused in plan
-// mode, and for an agent type whose definition disallows both Write and Edit, so such an agent cannot write through ACP.
+// mode, for an agent type whose definition disallows both Write and Edit, and for an agent type whose definition has no readable header, so
+// such an agent cannot write through ACP.
 const ACP_RUN_TOOL_RE = /(?:^|__)acp_run$/;
 
+// The disallowedTools of an agent type: [] when it has no definition file, null when the definition exists but its frontmatter cannot be
+// read (a FIFO, an unreadable file, a file with no header block, or a header that does not close within FRONTMATTER_READ_LIMIT).
+// readAgentFrontmatter reads only a regular file, so a FIFO in place of the definition cannot block the hook.
 function agentDisallowedTools(subagentType) {
   const agentType = String(subagentType ?? '').trim().replace(/^oh-my-claudecode:/, '');
   if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
   const agentFile = getPluginAgentDirs().map((dir) => join(dir, `${agentType}.md`)).find((file) => existsSync(file));
   if (!agentFile) return [];
-  // readAgentFrontmatter reads only a regular file, so a FIFO in place of the definition cannot block the hook.
-  const frontmatter = readAgentFrontmatter(agentFile) ?? '';
+  const frontmatter = readAgentFrontmatter(agentFile);
+  if (frontmatter === null) return null;
   const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
   return line.split(',').map((name) => name.trim()).filter(Boolean);
 }
 
+// planOutput.directory as the config loader (src/config/loader.ts) merges the files: the project layer overrides the user
+// layer. A planOutput section that is not an object replaces the whole section, and the first layer that sets directory
+// decides its value even when it is blank or not a string. A lower layer's value then never applies.
+function effectivePlanOutputDirectory(cwd) {
+  for (const path of omcJsoncFiles(cwd)) {
+    const config = readJsoncObject(path);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+    if (!Object.hasOwn(config, 'planOutput')) continue;
+    const planOutput = config.planOutput;
+    if (planOutput === null || typeof planOutput !== 'object' || Array.isArray(planOutput)) return undefined;
+    if (!Object.hasOwn(planOutput, 'directory')) continue;
+    return planOutput.directory;
+  }
+  return undefined;
+}
+
+// The planOutput.directory copy target (src/config/plan-output.ts): a value that is not text or that getPlanOutputDirectory
+// rejects (absolute, `~`, or with `..`) gives no root. The root is the real path of the directory, and it is a root only when
+// it lies strictly inside the project: a link that leads out of the project, or the project itself, gives none.
+function planOutputRoots(cwd) {
+  const directory = effectivePlanOutputDirectory(cwd);
+  if (typeof directory !== 'string') return [];
+  const value = directory.trim();
+  if (value === '' || value.includes('..') || value.startsWith('~') || isAbsolute(value)) return [];
+  const project = walkKernelPath(cwd, cwd);
+  const real = walkKernelPath(resolve(cwd, value), cwd);
+  return project !== null && real !== null && insideRoot(real, project) ? [real] : [];
+}
+
 function planPhaseWriteRoots(stateDir, cwd) {
-  return [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
+  const roots = [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
     .map((root) => walkKernelPath(root, cwd))
     .filter((root) => root !== null);
+  return [...roots, ...planOutputRoots(cwd)];
 }
 
 function insideRoot(path, root) {
@@ -4664,9 +4748,12 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   if (data?.permission_mode === 'plan') {
     reason = 'plan mode';
   } else {
-    const disallowed = agentDisallowedTools(data?.agent_type ?? data?.agentType);
-    if (disallowed.includes('Write') && disallowed.includes('Edit')) {
-      reason = `agent type "${data.agent_type ?? data.agentType}" disallows Write and Edit`;
+    const agentType = data?.agent_type ?? data?.agentType;
+    const disallowed = agentDisallowedTools(agentType);
+    if (disallowed === null) {
+      reason = `the definition of agent type "${agentType}" has no readable header`;
+    } else if (disallowed.includes('Write') && disallowed.includes('Edit')) {
+      reason = `agent type "${agentType}" disallows Write and Edit`;
     }
   }
   if (!reason) return null;
@@ -5369,17 +5456,18 @@ async function main() {
 
     // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and first-write turn saves (OMC_AUTO_COMMIT=1). Only calls that
     // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
-    const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
-    // A program tool can name another directory than the session's, so with OMC_PRESERVE_DIRTY saveWork makes that test itself.
-    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1' || ['1', 'require'].includes(process.env.OMC_PRESERVE_DIRTY)) {
+    const { autoCheckpointsOn, workPointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
+    // A program tool can name another directory than the session's, so with work points on saveWork makes that test itself.
+    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1' || await workPointsOn({ sessionId, cwd: directory, stateDir })) {
       try {
         const { onPreTool, saveWork } = await import('./lib/auto-checkpoint.mjs');
-        const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
         const input = data.tool_input || data.toolInput || {};
         const call = { sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: input.command, input, cwd: directory, stateDir };
-        checkpointNotice = await saveWork(call) ?? '';
+        // The work point's notice is kept before the turn point runs: if the turn point throws, its notice still reaches the user.
+        checkpointNotice = (await saveWork(call)) ?? '';
         const notice = await onPreTool(call);
-        if (notice) checkpointNotice ||= notice;
+        // Both notices stay: each on its own line, and a line that repeats an earlier one is shown once.
+        if (notice) checkpointNotice = [...new Set([checkpointNotice, notice].filter(Boolean).flatMap((text) => text.split('\n')))].join('\n');
       } catch { /* fail-open */ }
     }
 
@@ -5990,7 +6078,7 @@ async function main() {
         const options = { omcRoot: dirname(stateDir) };
         const { sessionScopedPath: prerequisitesPath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', sessionId, options);
         if (existsSync(prerequisitesPath)) {
-          const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId), sessionId, options);
+          const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId || basename(downscale.updatedInput.file_path)), sessionId, options);
           rememberDownscaledSource(sessionScopedPath, downscale.updatedInput.file_path, downscale.source);
         }
       } catch {
