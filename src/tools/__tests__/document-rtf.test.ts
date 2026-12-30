@@ -59,7 +59,7 @@ describe('readRtf line breaks and groups', () => {
 });
 
 describe('readRtf fallback characters after a \\u escape', () => {
-  // Each row has one fallback character of the kind it names, then the visible Y, which must be the next text shown.
+  // The visible Y after the fallback must be the next text shown.
   it.each([
     { name: 'a control word without a parameter', rtf: 'Za\\u322\\lquote Y', text: 'ZałY' },
     { name: 'a control word with a negative parameter', rtf: 'Za\\u322\\fs-24 Y', text: 'ZałY' },
@@ -72,6 +72,7 @@ describe('readRtf fallback characters after a \\u escape', () => {
     { name: 'an escaped right brace', rtf: 'Za\\u322\\}Y', text: 'ZałY' },
     { name: 'a byte \\\'hh', rtf: "Za\\u322\\'b3Y", text: 'ZałY' },
     { name: 'a next \\u escape, because the fallback was left out', rtf: 'Za\\u322\\u347?Y', text: 'ZałśY' },
+    { name: 'a next \\u escape with a negative number', rtf: 'Za\\u322\\u-10179?\\u-8704?Y', text: 'Zał😀Y' },
     { name: '\\uc0 skips nothing', rtf: '\\uc0 Za\\u322Y', text: 'ZałY' },
     { name: '\\uc2 with a control word as the first fallback', rtf: '\\uc2 Za\\u322\\lquote XY', text: 'ZałY' },
     { name: '\\uc2 with a control symbol as the first fallback', rtf: '\\uc2 Za\\u322\\-XY', text: 'ZałY' },
