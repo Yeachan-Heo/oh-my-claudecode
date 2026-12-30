@@ -1466,22 +1466,28 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
   };
   const nameOf = (record: Buffer): string => record.subarray(record.indexOf(0x09) + 1).toString("utf8");
   put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
-  const intentToAdd = dropped.filter((record) => {
-    if (!flags.intentToAdd.has(nameOf(record))) return false;
+  // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
+  const intentToAdd = new Map<string, Buffer[]>();
+  for (const record of dropped) {
+    if (!flags.intentToAdd.has(nameOf(record))) continue;
     const stats = lstatSync(join(repo.cwd, nameOf(record)), { throwIfNoEntry: false });
-    return stats !== undefined && (stats.isFile() || stats.isSymbolicLink());
-  });
-  try {
-    // -f: the file may be ignored.
-    if (intentToAdd.length > 0) {
-      gitBytes(repo, ["add", "-N", "-f", "--", ...intentToAdd.map((record) => `:(literal)${nameOf(record)}`)], { detached: false });
-    }
-  } catch {
-    // An entry without the flag is better than none.
+    if (stats === undefined || !(stats.isFile() || stats.isSymbolicLink())) continue;
+    const mode = record.toString("latin1", 0, 6);
+    const chmod = !stats.isFile() ? "" : mode === "100755" ? "--chmod=+x" : mode === "100644" ? "--chmod=-x" : "";
+    intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
+  }
+  for (const [chmod, records] of intentToAdd) {
     try {
-      put(intentToAdd);
+      // -f: the file may be ignored. --sparse: it may lie outside the sparse cone.
+      const options = ["-N", "-f", ...(isSparseCheckout(repo) ? ["--sparse"] : []), ...(chmod ? [chmod] : [])];
+      gitBytes(repo, ["add", ...options, "--", ...records.map((record) => `:(literal)${nameOf(record)}`)], { detached: false });
     } catch {
-      /* the first error is the one to report */
+      // An entry without the flag is better than none.
+      try {
+        put(records);
+      } catch {
+        /* the first error is the one to report */
+      }
     }
   }
   try {
