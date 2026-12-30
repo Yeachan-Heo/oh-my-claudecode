@@ -1009,9 +1009,15 @@ const SHELL_EXPANSION = `\\$(?:(${SHELL_VARIABLE})|\\{(${SHELL_BRACED_VARIABLE})
  */
 const LEADER_DIRECTORY_MARKER = 'omc_leader_directory_root';
 const LEADER_DIRECTORY_ROOT = `/__${LEADER_DIRECTORY_MARKER}__`;
+/** Stands for a `for` loop word whose value is unknown, so a path built from it is an unresolved dependency. */
+const UNRESOLVED_LOOP_WORD = '<omc:unresolved-loop-word>';
 
 function containsLeaderDirectoryMarker(value: string): boolean {
   return value.includes(LEADER_DIRECTORY_MARKER);
+}
+
+function containsUnresolvedLoopWord(value: string): boolean {
+  return value.includes(UNRESOLVED_LOOP_WORD);
 }
 
 function isLeaderDirectoryPath(value: string): boolean {
@@ -1032,10 +1038,35 @@ function directoryValue(directory: string): string {
   return isAbsolute(directory) ? directory : leaderDirectoryValue(directory);
 }
 
+/** Removes `.` and folds `..` before any symlink is resolved, as `cd -L` does. */
+function logicalPathText(path: string): string {
+  const absolute = isAbsolute(path);
+  const root = absolute ? parse(path).root : '';
+  const parts: string[] = [];
+  for (const part of path.slice(root.length).split(process.platform === 'win32' ? /[\\/]+/ : /\/+/)) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length > 0 && parts.at(-1) !== '..') parts.pop();
+      else if (!absolute) parts.push('..');
+    } else {
+      parts.push(part);
+    }
+  }
+  const joined = parts.join('/');
+  return absolute ? `${root}${joined}` : joined || '.';
+}
+
 /** The working directory relative to the checkout root, with symlinks followed before `..`. */
 function shellRelativePath(cwd: string, path: string): string {
   const absolute = cleanCheckoutPath(cwd, path).absolute;
   return relative(resolve(cwd), absolute).split(sep).join('/') || '.';
+}
+
+/** The physical directory of a path, with every symlink resolved, relative to the checkout root. */
+function physicalCheckoutPath(cwd: string, path: string): string {
+  const absolute = safeRealpath(cleanCheckoutPath(cwd, path).absolute);
+  const relativePath = relative(safeRealpath(cwd), absolute).split(sep).join('/');
+  return relativePath || '.';
 }
 
 /** A path name relative to the shell working directory as a path relative to the checkout root. */
@@ -1069,6 +1100,7 @@ function leaderPathNameMention(cwd: string, name: string, directory: string | un
   if (containsLeaderDirectoryMarker(name) || isAbsolute(name)) return false;
   if (directory === undefined) return hasPathSeparator(name);
   if (isAbsolute(directory)) return false;
+  if (containsUnresolvedLoopWord(name)) return hasPathSeparator(name);
   const path = shellPathName(cwd, directory, name);
   if (path === undefined) return false;
   return (hasPathSeparator(name) || existsSync(join(cwd, path)))
@@ -1101,6 +1133,11 @@ function shellDirectoryCommandValue(cwd: string, command: string, directory: str
     }
   }
   if (/--show-toplevel/.test(command)) return leaderDirectoryValue('.');
+  if (/^\s*pwd\s+-P(?:\s|$)/.test(command)) {
+    if (isAbsolute(directory)) return safeRealpath(directory);
+    const physical = physicalCheckoutPath(cwd, directory);
+    return isAbsolute(physical) ? physical : leaderDirectoryValue(physical);
+  }
   return isAbsolute(directory) ? directory : leaderDirectoryValue(directory);
 }
 
@@ -1231,6 +1268,20 @@ interface ShellState {
   previousDirectory: string | undefined;
 }
 
+/** A `for NAME in WORDS` command whose words are being read. */
+interface ShellForHeader {
+  name: string;
+  words: string[];
+  stage: 'name' | 'after-name' | 'words' | 'do';
+  hasIn: boolean;
+}
+
+/** A loop whose body is being read, with the value its variable has afterwards. */
+interface ShellForLoop {
+  name: string;
+  last: string | undefined;
+}
+
 /** Variables and functions when a group, its current list of commands and its current command started, and what decides if they run. */
 interface ShellScope {
   entry: ShellState;
@@ -1247,6 +1298,10 @@ interface ShellScope {
   outcomes: ShellState[];
   inBranch: boolean;
   complete: boolean;
+  /** The loop variable this `done` closes. */
+  forLoop?: ShellForLoop;
+  /** A loop with no words, whose body never runs. */
+  skipBody?: boolean;
 }
 
 /** How many combinations of branches that change variables are read in one command. */
@@ -1490,7 +1545,7 @@ function commandMentionsLeaderPath(
   }
   // Too many combinations or calls to read them all, so any value that a variable can have counts as if the command opened it.
   for (const [, value] of commandText.matchAll(/\$\{\w+:?[-=+]([^}]*)\}/g)) values.add(value!);
-  return [...values].some(value => leaderPathWords(cwd, value, incomingTree).length > 0);
+  return [...values].some(value => containsUnresolvedLoopWord(value) || leaderPathWords(cwd, value, incomingTree).length > 0);
 }
 
 /** The positions of the words of a text that name a path in the leader checkout only. */
@@ -1567,6 +1622,7 @@ function shellRunMentionsLeaderPath(
   let cdOperand: string | undefined;
   let cdSeen = false;
   let cdOptionsDone = false;
+  let cdPhysical = false;
   let position = 0;
   let flow = shellFlow(command);
   if (functions.size > 0 || flow.functions.size > 0) {
@@ -1600,8 +1656,12 @@ function shellRunMentionsLeaderPath(
   const commandEnvironment = new Map<string, string>();
   // Variables that `env -u`, `env -i` or `exec -c` keep from the current command.
   const removedFromEnvironment = new Set<string>();
-  let unsetsFunctions = false;
+  let unsetFunctions = false;
+  let unsetVariables = false;
+  let unsetOperandsSeen = false;
   let inlineCodeNext = false;
+  let forHeader: ShellForHeader | undefined;
+  let unresolvedWord = false;
   /** Picks an outcome for a scope that `scopes` may no longer hold. */
   const choose = (count: number, chosen: ShellScope): number => search.choose(count, () => {
     const changes = (values: ReadonlyMap<string, string>): unknown => [
@@ -1629,7 +1689,8 @@ function shellRunMentionsLeaderPath(
       scope.result = undefined;
     }
     scope.operator = operator;
-    scope.skipped = (operator === 'and' && scope.result === 'failed') || (operator === 'or' && scope.result === 'ok');
+    scope.skipped = scope.skipBody === true
+      || (operator === 'and' && scope.result === 'failed') || (operator === 'or' && scope.result === 'ok');
     scope.piped = false;
   };
   const finishBranches = (scope: ShellScope): void => {
@@ -1658,6 +1719,11 @@ function shellRunMentionsLeaderPath(
       scopes.pop();
       if (change === 'leave') restoreState(scope.entry);
       else finishBranches(scope);
+      if (change === 'close' && scope.forLoop) {
+        const { name, last } = scope.forLoop;
+        if (last === undefined) variables.delete(name);
+        else variables.set(name, last);
+      }
       return;
     }
     if (change === 'background') restoreState(scope.listStart);
@@ -1760,6 +1826,7 @@ function shellRunMentionsLeaderPath(
     if (containsLeaderDirectoryMarker(name) || isAbsolute(name)) return false;
     if (directory === undefined) return hasPathSeparator(name) || isOperand;
     if (isAbsolute(directory)) return false;
+    if (containsUnresolvedLoopWord(name)) return hasPathSeparator(name) || isOperand;
     const path = shellPathName(cwd, directory, name);
     if (path === undefined) return false;
     return !trackedNames.has(path)
@@ -1840,10 +1907,11 @@ function shellRunMentionsLeaderPath(
     return command.slice(position, end);
   };
   /**
-   * If the word calls a function, puts the body in front of the call and reads on from there. The body may not run, and
-   * the arguments still count as operands of an unknown program.
+   * If the word calls a function, puts the body in front of the call and reads on from there. The body runs in the
+   * calling shell, and the arguments still count as operands of an unknown program.
    */
   const readCall = (): boolean => {
+    if (scopes.some(scope => scope.skipBody)) return false;
     if (!started || program !== undefined || runner !== undefined || inputRedirection || flow.isCompared(position)) return false;
     const called = functions.get(word);
     if (!called || /^\s*\(\s*\)/.test(command.slice(position))) return false;
@@ -1861,7 +1929,7 @@ function shellRunMentionsLeaderPath(
     // An assignment in front of the call holds for the body only.
     const restored = [...replacedValues].map(([name, value]) => (value === undefined ? `unset ${name}\n` : `${name}=${shellQuotePath(value)}\n`));
     replacedValues.clear();
-    command = `${command.slice(0, wordStart)}set --${argumentsText}\nif :\nthen\n${called.body}\nfi\n${restorePositional}${restored.join('')}called_function${command.slice(position)}`;
+    command = `${command.slice(0, wordStart)}set --${argumentsText}\n${called.body}\n${restorePositional}${restored.join('')}called_function${command.slice(position)}`;
     documents.splice(nextDocument, 0, ...called.documents);
     flow = shellFlow(command);
     word = '';
@@ -1897,7 +1965,10 @@ function shellRunMentionsLeaderPath(
     };
     if (cdKind === 'previous') {
       if (previousDirectory === undefined) return;
-      remember(previousDirectory, directory);
+      const next = cdPhysical && !isAbsolute(previousDirectory)
+        ? physicalCheckoutPath(cwd, previousDirectory)
+        : previousDirectory;
+      remember(next, directory);
       return;
     }
     if (cdKind === 'unknown') {
@@ -1916,15 +1987,17 @@ function shellRunMentionsLeaderPath(
     let path: string | undefined;
     if (isLeaderDirectoryPath(text)) {
       const marked = leaderDirectoryPath(text);
-      path = containsLeaderDirectoryMarker(marked) ? undefined : shellRelativePath(cwd, marked);
+      if (containsLeaderDirectoryMarker(marked)) path = undefined;
+      else path = cdPhysical ? physicalCheckoutPath(cwd, marked) : logicalPathText(marked);
     } else if (isAbsolute(text)) {
-      path = resolve(cwd, text);
+      path = cdPhysical ? safeRealpath(resolve(cwd, text)) : resolve(cwd, text);
     } else if (directory === undefined) {
       path = undefined;
     } else if (isAbsolute(directory)) {
-      path = resolve(directory, text);
+      path = cdPhysical ? safeRealpath(resolve(directory, text)) : resolve(directory, text);
     } else {
-      path = shellRelativePath(cwd, directory === '.' ? text : `${directory}/${text}`);
+      const combined = directory === '.' ? text : `${directory}/${text}`;
+      path = cdPhysical ? physicalCheckoutPath(cwd, combined) : logicalPathText(combined);
     }
     if (path === undefined) {
       remember(undefined, directory);
@@ -1939,6 +2012,80 @@ function shellRunMentionsLeaderPath(
     if (!isDirectory) return;
     remember(path, directory);
   };
+  const positionalWordList = (): string[] => [...variables]
+    .filter(([name]) => /^[1-9][0-9]*$/.test(name))
+    .sort(([first], [second]) => Number(first) - Number(second))
+    .map(([, value]) => value);
+  const beginForBody = (name: string, entries: string[]): void => {
+    const scope = scopes.at(-1);
+    if (entries.length > 0) {
+      let index = 0;
+      if (entries.length > 1) {
+        index = search.choose(entries.length, () => JSON.stringify(
+          [position, command, 'for', name, entries, snapshot(), ...scopes],
+          (_key, value: unknown) => (
+            value instanceof Map ? [...value].sort(([first], [second]) => (first < second ? -1 : 1)) : value
+          ),
+        ));
+      }
+      const chosen = entries[index] ?? entries[0]!;
+      variables.set(name, chosen);
+      search.values.add(chosen);
+      if (scope) scope.complete = true;
+    } else {
+      variables.delete(name);
+      if (scope) {
+        scope.skipBody = true;
+        scope.skipped = true;
+        scope.complete = true;
+      }
+    }
+    if (scope) scope.forLoop = { name, last: entries.length > 0 ? entries[entries.length - 1] : undefined };
+  };
+  const handleForHeaderWord = (): boolean => {
+    if (!forHeader) {
+      if (program === undefined && runner === undefined && !inputRedirection && word === 'for') {
+        forHeader = { name: '', words: [], stage: 'name', hasIn: false };
+        return true;
+      }
+      return false;
+    }
+    const header = forHeader;
+    if (header.stage === 'name') {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
+        forHeader = undefined;
+        return false;
+      }
+      header.name = word;
+      header.stage = 'after-name';
+      return true;
+    }
+    if (header.stage === 'after-name') {
+      if (word === 'in') {
+        header.hasIn = true;
+        header.stage = 'words';
+        return true;
+      }
+      if (word === 'do') {
+        forHeader = undefined;
+        beginForBody(header.name, positionalWordList());
+        return true;
+      }
+      forHeader = undefined;
+      return false;
+    }
+    if (header.stage === 'words') {
+      header.words.push(unresolvedWord ? UNRESOLVED_LOOP_WORD : word);
+      return true;
+    }
+    if (word === 'do') {
+      forHeader = undefined;
+      beginForBody(header.name, header.hasIn ? header.words : positionalWordList());
+      return true;
+    }
+    forHeader = undefined;
+    return false;
+  };
   const check = (): void => {
     if (!started) return;
     // The shell only compares the subject and the patterns of `case`, so they open no file.
@@ -1952,8 +2099,11 @@ function shellRunMentionsLeaderPath(
     word = '';
     pattern = '';
     started = false;
+    unresolvedWord = false;
   };
   const checkWord = (): void => {
+    if (scopes.some(scope => scope.skipBody)) return;
+    if (handleForHeaderWord()) return;
     const callable = program === 'eval' && depth < SHELL_CALL_DEPTH ? { known: functions, depth: depth + 1 } : undefined;
     if (isShellCommandText()
       && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), startedShellVariables(), callable, directory)) opensPath = true;
@@ -1973,8 +2123,18 @@ function shellRunMentionsLeaderPath(
     } else if (SHELL_ASSIGNING_BUILTINS.has(program)) {
       rememberAssignment();
     } else if (program === 'unset') {
-      if (word.startsWith('-')) unsetsFunctions = word.includes('f');
-      else if (!unsetsFunctions) variables.delete(word);
+      if (!unsetOperandsSeen && word.startsWith('-') && word.length > 1) {
+        unsetFunctions = word.includes('f');
+        unsetVariables = word.includes('v');
+      } else {
+        unsetOperandsSeen = true;
+        if (unsetFunctions && !unsetVariables) functions.delete(word);
+        else if (unsetVariables && !unsetFunctions) variables.delete(word);
+        else if (unsetFunctions && unsetVariables) {
+          functions.delete(word);
+          variables.delete(word);
+        } else variables.delete(word);
+      }
     } else if (program === 'read') {
       // The value comes from the input, so it is not known here.
       variables.delete(word);
@@ -1999,6 +2159,10 @@ function shellRunMentionsLeaderPath(
         if (!/^-[LPe]+$/.test(word)) {
           cdKind = 'unknown';
           cdSeen = true;
+        } else {
+          const mode = [...word.slice(1)].filter(letter => letter === 'L' || letter === 'P').at(-1);
+          if (mode === 'L') cdPhysical = false;
+          else if (mode === 'P') cdPhysical = true;
         }
       } else {
         cdKind = 'operand';
@@ -2049,7 +2213,9 @@ function shellRunMentionsLeaderPath(
     const defined = quote || started ? undefined : flow.functions.get(index);
     if (defined) {
       const count = defined.body.split(HERE_DOCUMENT_MARK).length - 1;
-      functions.set(defined.name, { body: defined.body, documents: documents.slice(nextDocument, nextDocument + count) });
+      if (!scopes.some(scope => scope.skipBody)) {
+        functions.set(defined.name, { body: defined.body, documents: documents.slice(nextDocument, nextDocument + count) });
+      }
       nextDocument += count;
       index = defined.end - 1;
       continue;
@@ -2070,6 +2236,7 @@ function shellRunMentionsLeaderPath(
       expansion.lastIndex = index;
       const match = expansion.exec(command);
       const value = match ? shellExpansionValue(cwd, match, variables, directory) : undefined;
+      if (match && value === undefined) unresolvedWord = true;
       if (match && value !== undefined) {
         // Outside quotes the shell splits a value into words, except in an assignment.
         const splits = !quote && !assigns;
@@ -2084,6 +2251,7 @@ function shellRunMentionsLeaderPath(
       const substitution = substitutionAt(command, index);
       if (substitution) {
         const { body, end } = substitution;
+        unresolvedWord = true;
         // Arithmetic runs only the substitutions inside it.
         const script = body.startsWith('(') && body.endsWith(')') ? `: "${body}"` : body;
         const callable = depth < SHELL_CALL_DEPTH ? { known: functions, depth: depth + 1 } : undefined;
@@ -2133,11 +2301,17 @@ function shellRunMentionsLeaderPath(
         inputRedirection = true;
       } else if (!isGitSpace(char) || char === '\n') {
         if (mentionsFile()) return true;
-        changeDirectory();
+        if (!scopes.some(scope => scope.skipBody)) changeDirectory();
+        if (forHeader && (char === ';' || char === '\n') && (forHeader.stage === 'words' || forHeader.stage === 'after-name')) {
+          forHeader.stage = 'do';
+        }
         replacedValues.clear();
         commandEnvironment.clear();
         removedFromEnvironment.clear();
-        unsetsFunctions = false;
+        unsetFunctions = false;
+        unsetVariables = false;
+        unsetOperandsSeen = false;
+        cdPhysical = false;
         inlineCodeNext = false;
         changeScope(flow.scopeChanges.get(index));
         if (search.stopped) return false;
