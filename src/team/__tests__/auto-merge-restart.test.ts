@@ -2111,6 +2111,33 @@ describe('M6: restart recovery', () => {
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
+  it.each([true, false])('keeps a leader commit out that the leader dropped before a restart (creation base known: %s)', async (known) => {
+    const worker = fixture.workers[0];
+    const created = fixture.getBranchSha(config.leaderBranch);
+    commit(config.repoRoot, 'dropped.txt', 'dropped by the leader\n');
+    const dropped = fixture.getBranchSha(config.leaderBranch);
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    git(config.repoRoot, 'reset', '--hard', created);
+    commit(config.repoRoot, 'other.txt', 'other leader work\n');
+
+    const handle = await start();
+    await handle.registerWorker(worker.name, known ? created : undefined);
+    await handle.pollOnce();
+    expect(refHasFile(config.leaderBranch, 'dropped.txt')).toBe(false);
+    const command = `git rebase --onto ${config.leaderBranch} ${dropped} ${worker.branch}`;
+    expect(leaderInbox().split(command).length - 1).toBe(1);
+
+    git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, dropped);
+    git(config.repoRoot, 'merge', '--no-edit', worker.branch);
+    await handle.pollOnce();
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
+    expect(refHasFile(config.leaderBranch, 'dropped.txt')).toBe(false);
+    expect(leaderInbox().split(command).length - 1).toBe(1);
+  });
+
   it('sends the rewrite notice later when the leader inbox could not be written', async () => {
     const worker = fixture.workers[0];
     commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');

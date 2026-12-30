@@ -824,13 +824,13 @@ export async function startMergeOrchestrator(
       persistState();
       return;
     }
-    if (!baseSha || entry.rewrittenBaseReported === baseSha) return;
+    if (baseSha && entry.rewrittenBaseReported === baseSha) return;
     let staleBaseSha: string | undefined;
     try {
-      if (isAncestor(baseSha, tips.leaderSha)) return;
       // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
       if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
       staleBaseSha = formerLeaderCommit(tips);
+      if (!staleBaseSha && (!baseSha || isAncestor(baseSha, tips.leaderSha))) return;
     } catch {
       // Git could not tell; the message is owed until a later check can.
       entry.noticeOwed = true;
@@ -839,6 +839,8 @@ export async function startMergeOrchestrator(
     }
     // The branch still ends at a former leader commit: there is no worker commit to hold yet.
     if (staleBaseSha === tips.workerSha) return;
+    const reported = baseSha ?? staleBaseSha;
+    if (entry.rewrittenBaseReported === reported) return;
     const told = await tellLeader(entry, formatWorkerBaseRewrittenMessage({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
@@ -846,7 +848,7 @@ export async function startMergeOrchestrator(
       staleBaseSha,
     }));
     if (!told) return;
-    entry.rewrittenBaseReported = baseSha;
+    entry.rewrittenBaseReported = reported;
     await logEvent({ type: 'worker_base_rewritten', worker: entry.workerName });
     persistState();
   }
@@ -1170,10 +1172,7 @@ export async function startMergeOrchestrator(
     if (entry.lookalike) return 'unknown';
     if (entry.heldTipSha && isMissingObject(entry.heldTipSha)) entry.heldTipSha = undefined;
     const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha];
-    if (entry.heldTipSha) {
-      // The worker may have picked up a later leader commit that the leader dropped since.
-      if (!formerLeaderCommit(tips)) baseCandidates.push(entry.heldTipSha);
-    }
+    if (entry.heldTipSha) baseCandidates.push(entry.heldTipSha);
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
     if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
@@ -1181,6 +1180,9 @@ export async function startMergeOrchestrator(
       const baseSha = baseCandidates[i];
       if (!baseSha || (i > 0 && baseSha === baseCandidates[0])) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
+        // The worker may have picked up a later leader commit that the leader dropped since. Only a worker released
+        // by a restored change still contains such commits rightly.
+        if ((i === 0 || baseSha === entry.heldTipSha) && formerLeaderCommit(tips)) continue;
         entry.baseSha = baseSha;
         entry.withdrawnBaseSha = undefined;
         return 'eligible';
