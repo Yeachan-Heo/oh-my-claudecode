@@ -141,8 +141,8 @@ function pathIsWithinRoot(candidate: string, root: string): boolean {
  * process can be that subreaper, so its children count too. Only its parents, which wait for it, are ruled out.
  *
  * A hook can also start a new session (`setsid`), leaving both the marker and the recorded groups. A process that
- * starts such a session and works in one of `processRoots`, or is an orphan from a hook worktree or with an empty
- * environment, is unknown while it started after the operation; unrelated processes and older ones stay ruled out.
+ * starts such a session and works in one of `processRoots`, or is an orphan with an empty environment, is unknown
+ * while it started after the operation; unrelated processes and older ones stay ruled out so cleanup still finishes.
  *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
  * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
@@ -308,10 +308,10 @@ function scanScaleUpDescendants(
         unknown.push({ pid, reason: `proc_unmarked_in_operation_root:${pid}` });
         continue;
       }
-      // An orphaned session from a Git hook worktree or with an empty environment fits a hook that
-      // called `setsid env -i` after its Git parent died. Keep it fenced even without a recorded root.
-      if (current.ppid <= 1 && (raw === '' || (cwd !== null && (cwd.includes(`${sep}.omc${sep}`) || cwd.includes(`${sep}worktrees${sep}`))))) {
-        unknown.push({ pid, reason: `proc_unmarked_orphan_session:${pid}` });
+      // An orphaned session with an empty environment fits a hook that called `setsid env -i` after its
+      // Git parent died. Keep it fenced even without a recorded root; other processes stay unrelated.
+      if (current.ppid <= 1 && raw === '') {
+        unknown.push({ pid, reason: `proc_unmarked_orphan_empty_environment:${pid}` });
         continue;
       }
     }
