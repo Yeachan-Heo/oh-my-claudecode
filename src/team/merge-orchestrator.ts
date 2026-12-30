@@ -57,8 +57,10 @@
 //      trust boundary owned by the worker process. A worker that forges or
 //      deletes the sentinel is already inside the trust boundary.
 
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -835,123 +837,57 @@ function leaderShellCommandPrefix(cwd: string): string | undefined {
   return `${shellQuotePath(shell)} -c "${script.replace(/[\\\"]/g, '\\$&')}" sh`;
 }
 
-function mergerPathRelativeToLeader(leaderRoot: string, mergerRoot: string): string | undefined {
-  const rel = relative(safeRealpath(leaderRoot), safeRealpath(mergerRoot));
-  if (!rel || rel === '.') return undefined;
-  return `${rel.split(sep).join('/')}/`;
-}
+/** A path that every shell reads as one plain word, however many of them parse the command, and that Git leaves alone. */
+const PLAIN_SHELL_PATH = /^(?!-)[\w./:@+,-]+$/;
 
-function shellSingleQuotedContent(value: string): string {
-  return value.replace(/'/g, "'\\''");
-}
+const temporaryMergerLinks = new Map<string, string>();
 
-function shellDoubleQuotedContent(value: string): string {
-  return value.replace(/[\\"$`]/g, '\\$&');
+/** A directory outside the leader checkout whose name is plain, for a leader that has no plain path to its Git directory. */
+function temporaryMergerLink(mergerRoot: string): string {
+  const known = temporaryMergerLinks.get(mergerRoot);
+  if (known !== undefined && existsSync(dirname(known))) return known;
+  const parent = [tmpdir(), '/tmp'].map(leaderCommandDirectory).find((path) => PLAIN_SHELL_PATH.test(path) && existsSync(path));
+  if (parent === undefined) {
+    throw new Error('A merge driver that runs in the leader checkout needs a temporary directory without spaces or shell characters in its path');
+  }
+  const dir = mkdtempSync(`${parent}/omc-merger-`);
+  process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
+  const link = `${dir}/merger`;
+  temporaryMergerLinks.set(mergerRoot, link);
+  return link;
 }
 
 /**
- * Prefix %O, %A and %B with the merger path relative to the leader, keeping
- * the surrounding quoting of the configured driver. Git substitutes those
- * placeholders raw (ll-merge.c), while %%, %L, %P, %S, %X and %Y keep their
- * own expansion, so only the temporary-file placeholders change.
+ * The merger directory as a merge driver in the leader checkout names it, always a plain shell word: a driver can hand
+ * its placeholders to another shell (`sh -c '...%A'`), so no quoting fits every place. When the direct path is not plain,
+ * a link to the merger stands in for it.
  */
-function prefixMergeDriverTemporaries(command: string, relativeMerger: string): string {
-  let output = '';
-  let quote = '';
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index]!;
-    if (quote === "'") {
-      if (char === "'") {
-        quote = '';
-        output += char;
-        continue;
-      }
-      if (char === '%' && index + 1 < command.length) {
-        const next = command[index + 1]!;
-        if (next === '%') {
-          output += '%%';
-          index += 1;
-          continue;
-        }
-        if (next === 'O' || next === 'A' || next === 'B') {
-          output += shellSingleQuotedContent(relativeMerger) + '%' + next;
-          index += 1;
-          continue;
-        }
-      }
-      output += char;
-      continue;
-    }
-    if (quote === '"') {
-      if (char === '"') {
-        quote = '';
-        output += char;
-        continue;
-      }
-      if (char === '\\' && index + 1 < command.length) {
-        const next = command[index + 1]!;
-        if (next !== '%') {
-          output += char + next;
-          index += 1;
-          continue;
-        }
-        output += char;
-        continue;
-      }
-      if (char === '%' && index + 1 < command.length) {
-        const next = command[index + 1]!;
-        if (next === '%') {
-          output += '%%';
-          index += 1;
-          continue;
-        }
-        if (next === 'O' || next === 'A' || next === 'B') {
-          output += shellDoubleQuotedContent(relativeMerger) + '%' + next;
-          index += 1;
-          continue;
-        }
-      }
-      output += char;
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      output += char;
-      continue;
-    }
-    if (char === '\\' && index + 1 < command.length) {
-      const next = command[index + 1]!;
-      if (next === '%') {
-        // The escape applies to what Git puts in place of the placeholder, so the prefix goes before both.
-        const marker = command[index + 2];
-        if (marker === 'O' || marker === 'A' || marker === 'B') {
-          output += `${shellQuotePath(relativeMerger)}\\%${marker}`;
-          index += 2;
-          continue;
-        }
-        output += char;
-        continue;
-      }
-      output += char + next;
-      index += 1;
-      continue;
-    }
-    if (char === '%' && index + 1 < command.length) {
-      const next = command[index + 1]!;
-      if (next === '%') {
-        output += '%%';
-        index += 1;
-        continue;
-      }
-      if (next === 'O' || next === 'A' || next === 'B') {
-        output += shellQuotePath(relativeMerger) + '%' + next;
-        index += 1;
-        continue;
-      }
-    }
-    output += char;
+function plainMergerPath(leaderRoot: string, mergerRoot: string): string | undefined {
+  const leader = safeRealpath(leaderRoot);
+  const merger = safeRealpath(mergerRoot);
+  const fromLeader = (path: string): string => relative(leader, path).split(sep).join('/');
+  const direct = fromLeader(merger);
+  if (!direct) return undefined;
+  if (PLAIN_SHELL_PATH.test(direct)) return `${direct}/`;
+  const name = createHash('sha256').update(merger).digest('hex').slice(0, 16);
+  const inGitDir = join(safeRealpath(gitOutput(leaderRoot, 'rev-parse', '--absolute-git-dir')), 'omc-auto-merge', name);
+  const viaGitDir = fromLeader(inGitDir);
+  const plain = PLAIN_SHELL_PATH.test(viaGitDir);
+  const link = plain ? inGitDir : temporaryMergerLink(merger);
+  if (safeRealpath(link) !== merger) {
+    mkdirSync(dirname(link), { recursive: true });
+    rmSync(link, { force: true });
+    symlinkSync(merger, link, process.platform === 'win32' ? 'junction' : 'dir');
   }
-  return output;
+  return `${plain ? viaGitDir : link}/`;
+}
+
+/**
+ * Put the merger path in front of %O, %A and %B, which Git replaces with bare file names (ll-merge.c). An escape in
+ * `\%A` applies to what Git puts there, so the path goes before it. %% and the other placeholders stay as they are.
+ */
+function prefixMergeDriverTemporaries(command: string, merger: string): string {
+  return command.replace(/%%|\\\\|\\?%[OAB]/g, (match) => (/[OAB]$/.test(match) ? `${merger}${match}` : match));
 }
 
 /** Values Git expands itself without consulting the checkout directory. */
@@ -997,9 +933,9 @@ function leaderConfigPath(
     }
     let command = value;
     if (kind === 'merge-driver') {
-      const relativeMerger = mergerPathRelativeToLeader(cwd, mergerRoot);
-      if (relativeMerger === undefined) return undefined;
-      command = prefixMergeDriverTemporaries(value, relativeMerger);
+      const merger = plainMergerPath(cwd, mergerRoot);
+      if (merger === undefined) return undefined;
+      command = prefixMergeDriverTemporaries(value, merger);
     }
     return `${enterLeaderCommandPrefix(cwd)}${command}`;
   }
@@ -1589,22 +1525,36 @@ function computePatchSet(cwd: string, include: string, exclude: string, contextL
   return { byCommit, ids, counts, commitCount };
 }
 
+/** The attributes file can choose its own filter, and its converted text can name rules again. Few passes settle that. */
+const MAX_ATTRIBUTES_PASSES = 5;
+
 /**
  * Prepare a merge checkout whose core.attributesFile is one of its own files. Git reads that file while it converts
  * the others, so a single checkout can convert files before their rules, or a filter program the rules need, exist.
- * The first pass writes the tree without that file's rules. The second writes every file again with them: an empty
- * index makes Git treat no file as up to date. Neither pass runs checkout hooks; the caller's checkout follows.
+ * The first pass writes the tree without that file's rules. Later passes write every file again with them, because an
+ * empty index makes Git treat no file as up to date, until a pass starts with the same rules it leaves behind.
+ * No pass runs checkout hooks; the caller's checkout follows.
  */
 function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
-  const readsOwnFile = settings.some((setting) => {
+  let attributesFile: string | undefined;
+  for (const setting of settings) {
     const separator = setting.indexOf('=');
-    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'core.attributesfile') return false;
+    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'core.attributesfile') continue;
     const value = setting.slice(separator + 1);
     const path = value.startsWith(OPTIONAL_PATH_PREFIX) ? value.slice(OPTIONAL_PATH_PREFIX.length) : value;
-    return Boolean(path) && !isAbsolute(path) && !gitExpandsConfigPath(path)
+    const own = Boolean(path) && !isAbsolute(path) && !gitExpandsConfigPath(path)
       && unresolvedCheckoutPath(worktreePath, path) !== undefined;
-  });
-  if (!readsOwnFile) return;
+    attributesFile = own ? join(worktreePath, path) : undefined;
+  }
+  if (attributesFile === undefined) return;
+  const source = attributesFile;
+  const rules = (): string | undefined => {
+    try {
+      return readFileSync(source, 'latin1');
+    } catch {
+      return undefined; // Git ignores a file it cannot read, too.
+    }
+  };
   const conversions = conversionArgs(worktreePath, settings);
   const run = (...args: string[]): void => {
     execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
@@ -1622,8 +1572,12 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
   }
   const checkout = ['read-tree', '--reset', '-u', '--no-recurse-submodules', tree];
   run(...conversions, '-c', 'core.attributesFile=', ...checkout);
-  run('read-tree', '--empty');
-  run(...conversions, ...checkout);
+  for (let pass = 0; pass < MAX_ATTRIBUTES_PASSES; pass += 1) {
+    const before = rules();
+    run('read-tree', '--empty');
+    run(...conversions, ...checkout);
+    if (rules() === before) return;
+  }
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {

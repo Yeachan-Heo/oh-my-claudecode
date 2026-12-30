@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { getWorktreePath } from '../git-worktree.js';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { createCommandCwdHelpers, nativeRoundTrip, writeProcessFilterScript } from './helpers/leader-command-cwd-fixture.js';
 
@@ -12,6 +13,10 @@ describe('auto-merge leader command working directory', () => {
 
   beforeEach(() => {
     ({ fixture, config } = context);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   const { mergeWorkerData, mergeWithCwdRecorder, mergeWithComputedFilter } = createCommandCwdHelpers({
@@ -319,6 +324,53 @@ describe('auto-merge leader command working directory', () => {
 
     expect(ancestryStatus(sha)).toBe(0);
     expect(readFileSync(join(repoRoot, 'conflict.txt'), 'utf8')).toBe('worker\n');
+  });
+
+  it.each([
+    ['in a single-quoted script', "sh -c 'cat %B > %A'", false],
+    ['in a double-quoted script', 'sh -c "cat %B > %A"', false],
+    ['two shells deep', `sh -c 'sh -c "cat %B > %A"'`, false],
+    ['escaped in a script', "sh -c 'cat \\%B > \\%A'", false],
+    ['without another shell', 'cat %B > %A', false],
+    ['from a linked worktree', "sh -c 'cat %B > %A'", true],
+  ])('gives a merge driver %s a merger path with special characters', async (_name, driver, linked) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const victim = join(repoRoot, '..', 'central');
+    vi.stubEnv('OMC_STATE_DIR', join(repoRoot, '..', "central state's $(x) %A"));
+    // Team worktrees live under the state directory, so they move with it.
+    for (const member of fixture.workers) {
+      const path = getWorktreePath(repoRoot, config.teamName, member.name);
+      mkdirSync(dirname(path), { recursive: true });
+      git(repoRoot, 'worktree', 'move', member.worktreePath, path);
+      member.worktreePath = path;
+    }
+    writeFileSync(victim, 'keep\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), 'conflict.txt merge=nested\n');
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'conflict.txt');
+    git(repoRoot, 'commit', '-m', 'base conflict');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'omc.autoMergeCommandDirectory', 'leader');
+    git(repoRoot, 'config', 'merge.nested.driver', driver);
+    let leader = repoRoot;
+    if (linked) {
+      git(repoRoot, 'checkout', '--detach');
+      leader = join(repoRoot, '..', 'leader worktree');
+      git(repoRoot, 'worktree', 'add', '-q', '--force', leader, leaderBranch);
+    }
+    writeFileSync(join(leader, 'conflict.txt'), 'leader\n');
+    git(leader, 'commit', '-am', 'leader change');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'conflict.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(readFileSync(victim, 'utf8')).toBe('keep\n');
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:conflict.txt`)).toBe('worker');
+    expect(git(leader, 'status', '--porcelain', '--untracked-files=no')).toBe('');
   });
 
   it('runs a filter that reads the Git directory of a leader linked worktree', async () => {

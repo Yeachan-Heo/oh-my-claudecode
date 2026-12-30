@@ -618,6 +618,33 @@ describe('auto-merge leader path settings', () => {
     expect(ancestryStatus(second)).toBe(0);
   });
 
+  it.skipIf(process.platform === 'win32')('applies the rules an attributes file has after its own filter ran', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'zzz-attrs'), 'zzz-attrs filter=attrs\nTOKEN\n');
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    git(repoRoot, 'add', '--', 'zzz-attrs', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'attributes file that filters itself');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.attrs.smudge', "sed 's|TOKEN|0-data.txt filter=content|'");
+    git(repoRoot, 'config', 'filter.attrs.clean', "sed 's|0-data.txt filter=content|TOKEN|'");
+    git(repoRoot, 'config', 'filter.content.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.content.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:$(git show HEAD:0-data.txt)" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'worker\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+
+    context.commit(repoRoot, '0-data.txt', 'leader\n');
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'worker\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+  });
+
   it.skipIf(process.platform === 'win32')('runs no extra checkout hook for a tracked attributes file', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
