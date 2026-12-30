@@ -632,11 +632,12 @@ function checkPrdFeedbackApproval(
   approve: boolean | string | undefined,
   now: Date,
   sessionId?: string,
+  retryWith: (approvalCode: string, sessionId?: string) => string = approvalCommand,
 ): { ok: true } | { ok: false; message: string } {
   const approvalCode = feedbackApprovalCode(commands, directory);
   const approval = readFeedbackApproval(directory);
   const approved = approval !== null && approval.code === approvalCode && sameCommands(approval.commands, commands);
-  const retry = approvalCommand(approvalCode, sessionId);
+  const retry = retryWith(approvalCode, sessionId);
   const approveProvided = approve !== undefined && approve !== false;
   if (approveProvided) {
     const supplied = typeof approve === 'string' ? approve.trim() : '';
@@ -671,12 +672,12 @@ function displayAndCheckPrdFeedbackApproval(
   commands: readonly string[],
   directory: string,
   source: FeedbackCommandSource | undefined,
-  options: { approve?: boolean | string; sessionId?: string; now?: Date; label?: string; stream?: 'stdout' | 'stderr' } = {},
+  options: { approve?: boolean | string; sessionId?: string; now?: Date; label?: string; stream?: 'stdout' | 'stderr'; retryWith?: (approvalCode: string) => string } = {},
 ): string | null {
   if (source?.kind !== 'prd' || commands.length === 0) return null;
   const approvalCode = feedbackApprovalCode(commands, directory);
   printFeedbackPlan(commands, source, options.stream ?? 'stderr', approvalCode, options.label);
-  const outcome = checkPrdFeedbackApproval(commands, directory, source, options.approve, options.now ?? new Date(), options.sessionId);
+  const outcome = checkPrdFeedbackApproval(commands, directory, source, options.approve, options.now ?? new Date(), options.sessionId, options.retryWith);
   return outcome.ok ? null : outcome.message;
 }
 
@@ -738,6 +739,8 @@ export function loopGateCommands(directory: string, options: { approve?: boolean
     now: options.now,
     label: 'ralph loop',
     stream: 'stderr',
+    // Without a session, `ralph verify` can select the PRD of a recorded session instead of the one the loop reads.
+    retryWith: (code) => `the same omc ralph loop command again with --approve ${code}`,
   });
   if (approvalRefusal !== null) {
     return { commands: [], prd: prd ?? null, error: approvalRefusal };

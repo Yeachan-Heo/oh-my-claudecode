@@ -594,7 +594,7 @@ describe('omc ralph loop', () => {
     expect(output).toContain('node --version');
     expect(output).toContain(getPrdPath(project));
     expect(approvalCodeFrom(output)).toMatch(/^[0-9a-f]{12}$/i);
-    expect(output).toMatch(/omc ralph verify --approve [0-9a-f]{12}/i);
+    expect(output).toMatch(/run the same omc ralph loop command again with --approve [0-9a-f]{12}/i);
   }, 20_000);
 
   it('runs the loop once the PRD feedbackCommands are approved, and refuses them again when the list changes', async () => {
