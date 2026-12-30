@@ -135,7 +135,7 @@ export type View =
   | ({ name: 'menu'; title: string; text: string[]; options: MenuOption[]; leaving: boolean } & Reading)
   | ({ name: 'confirm'; read: boolean } & Reading)
   | ({ name: 'saving'; changes: PendingChange[]; results: ChangeResult[]; stopping: boolean } & Reading)
-  | ({ name: 'results'; entries: LogEntry[] } & Reading)
+  | ({ name: 'results'; entries: LogEntry[]; plans: ReadonlyMap<string, BundlePlan> } & Reading)
   | ({ name: 'diagnosis'; id: string; ticket: number; findings?: Finding[]; failed: boolean } & Reading)
   | ({ name: 'help' } & Reading);
 
@@ -601,9 +601,7 @@ function goBack(state: ScreenState): ScreenState {
     read.name === 'bundle' && read.at !== undefined
       ? { ...read, cursor: cursorOnRow(bundleRowsOf(state, read.id, read.expanded), read.at, read.cursor) }
       : read;
-  // The results of a save are shown until they are closed; then their plans are forgotten.
-  const plans = state.view.name === 'results' ? new Map<string, BundlePlan>() : state.plans;
-  return { ...state, view, back: state.back.slice(0, -1), plans };
+  return { ...state, view, back: state.back.slice(0, -1) };
 }
 
 function openMenu(
@@ -1021,8 +1019,10 @@ function saved(state: ScreenState, results: ChangeResult[], model: PanelModel | 
     ...state,
     model: model ?? { ...state.model, problem: 'The state could not be read again after the save. Start omc features again.' },
     pending: new Map(),
+    // The results show the plans of this save; the screen keeps none after it.
+    plans: new Map(),
     log: [...state.log, ...entries],
-    view: { name: 'results', entries, scroll: 0, cursor: -1 },
+    view: { name: 'results', entries, plans: state.plans, scroll: 0, cursor: -1 },
   };
   return view.stopping ? { state: next, command: { kind: 'quit' } } : { state: next };
 }

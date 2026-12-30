@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
+import { eventWatchDaemonFile, subscriptionStateFile } from '../../features/event-watch/paths.js';
 import { startSubscription } from '../../features/event-watch/websocket.js';
 import { runEventWatch, type EventWatchOptions } from '../commands/event-watch.js';
 import type { NotificationConfig } from '../../notifications/types.js';
@@ -123,6 +123,16 @@ describe('omc event-watch command', () => {
   it('status lists the websocket subscription states of the running daemon', async () => {
     process.env.OMC_EVENT_WATCH = '1';
     expect(await runEventWatch('start', baseOptions(), { spawn: () => process.pid })).toBe(0);
+    startUnsupportedSubscription('gate');
+    expect(await statusLines()).toContain('  subscription gate: unsupported');
+  });
+
+  it('status exits 0 and lists no subscriptions when the state file is not valid JSON', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    expect(await runEventWatch('start', baseOptions(), { spawn: () => process.pid })).toBe(0);
+    mkdirSync(dirname(subscriptionStateFile()), { recursive: true });
+    writeFileSync(subscriptionStateFile(), '{ broken');
+    expect((await statusLines()).some((line) => line.includes('subscription'))).toBe(false);
     startUnsupportedSubscription('gate');
     expect(await statusLines()).toContain('  subscription gate: unsupported');
   });

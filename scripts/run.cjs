@@ -1425,9 +1425,9 @@ function hookIntegrityOutcome(entryPath) {
   const name = basename(entryPath);
   if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity): ${verdict.tampered}\n` };
   if (verdict.event === 'PreToolUse') {
-    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); run omc hook-integrity verify` } })}\n` };
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} refused (${verdict.tampered} differs from its baseline). The user must run omc hook-integrity verify in a terminal, then restore the file or run omc hook-integrity store` } })}\n` };
   }
-  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline)` })}\n` };
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline); run omc hook-integrity verify, then restore the file or run omc hook-integrity store` })}\n` };
 }
 
 if (require.main === module) {

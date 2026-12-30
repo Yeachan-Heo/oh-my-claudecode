@@ -165,6 +165,7 @@ describe('shipyard skills — behavior & packaging contract', () => {
   it('ask-navigator defers un-laid-yard sediment instead of skipping it', () => {
     expect(NAVIGATOR).toContain('report-only mode');
     expect(NAVIGATOR).toContain('Deferred sediment');
+    expect(NAVIGATOR).toContain('${CLAUDE_PLUGIN_ROOT}/scripts/shipyard-audit.mjs');
     expect(DRYDOCK).toContain('report-only mode');
   });
 

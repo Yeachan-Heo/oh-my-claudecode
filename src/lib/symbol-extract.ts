@@ -212,13 +212,40 @@ function declarationNode(node: SgNode): SgNode {
   return parent?.kind() === "export_statement" ? parent : node;
 }
 
+/** The names a destructuring pattern binds; default values and renamed keys are not among them. */
+function boundNames(pattern: SgNode | null | undefined): string[] {
+  switch (pattern?.kind()) {
+    case "identifier":
+    case "shorthand_property_identifier_pattern":
+      return [pattern.text()];
+    case "object_pattern":
+    case "array_pattern":
+    case "rest_pattern":
+      return pattern.children().flatMap(boundNames);
+    case "pair_pattern":
+      return boundNames(pattern.field("value"));
+    case "assignment_pattern":
+    case "object_assignment_pattern":
+      return boundNames(pattern.field("left"));
+    default:
+      return [];
+  }
+}
+
 // `const f = () => ...` is a function; any other top-level `const` is a constant.
 function collectConsts(declaration: SgNode, out: SymbolDef[]): void {
   if (declaration.children()[0]?.text() !== "const") return;
   for (const declarator of declaration.children()) {
     if (declarator.kind() !== "variable_declarator") continue;
-    const name = declarator.field("name")?.text();
-    if (!name) continue;
+    const id = declarator.field("name");
+    if (id?.kind() !== "identifier") {
+      // Exported names are definitions. Unexported ones are mostly `require` imports, defined elsewhere.
+      if (declaration.parent()?.kind() === "export_statement") {
+        for (const bound of boundNames(id)) out.push(makeDef(declarationNode(declaration), bound, "const", undefined));
+      }
+      continue;
+    }
+    const name = id.text();
     const valueKind = declarator.field("value")?.kind();
     const isFunction = valueKind === "arrow_function" || valueKind === "function_expression" || valueKind === "function";
     out.push(makeDef(declarationNode(declaration), name, isFunction ? "function" : "const", undefined));

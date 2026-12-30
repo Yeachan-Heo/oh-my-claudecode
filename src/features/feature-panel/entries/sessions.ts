@@ -43,7 +43,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'No restore point is saved before a turn.',
+        text: 'No restore point is saved before a turn, and preserve-dirty copies work only before destructive git commands.',
       },
     ],
     surface: 'both',

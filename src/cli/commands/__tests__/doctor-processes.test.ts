@@ -263,6 +263,7 @@ describe('omc doctor processes', () => {
     const code = await doctorProcessesCommand({ stop: String(pid) });
 
     expect(code).toBe(1);
+    expect(logged.join('\n')).toContain('is gone');
     expect(endedNow(pid)).toBe(false);
     expect(recordFiles(home)).toHaveLength(1);
   });

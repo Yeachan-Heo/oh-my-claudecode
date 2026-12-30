@@ -17,7 +17,7 @@
  */
 
 import { colors } from '../utils/formatting.js';
-import { endpointProfileText, parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
+import { endpointProfileText, isJevEnabled, parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
@@ -113,6 +113,9 @@ function pointsCheck(config: JevConfig, enabled: number, active: number, ignored
   }
   const ignoredNote = ignored.length > 0 ? `; ignored, unknown points: ${ignored.join(', ')}` : '';
   if (enabled === 0) {
+    if ((config.points.size > 0 || config.allPoints) && !isJevEnabled(config)) {
+      return { id: 'points', status: 'warn', message: `no point is enabled: the key or the endpoint cannot be used (see the key check)${ignoredNote}` };
+    }
     return { id: 'points', status: 'warn', message: `no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)${ignoredNote}` };
   }
   return { id: 'points', status: 'ok', message: `${enabled} enabled (${active} active, ${enabled - active} shadow)${ignoredNote}` };

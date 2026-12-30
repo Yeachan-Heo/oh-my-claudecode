@@ -1083,7 +1083,7 @@ function readingBody(state: ScreenState, view: ReadingView, width: number, heigh
       break;
     case 'results':
       resultLines(page, view.entries);
-      planSections(page, state, new Set(view.entries.map((entry) => entry.key)), false);
+      planSections(page, { ...state, plans: view.plans }, new Set(view.entries.map((entry) => entry.key)), false);
       break;
     case 'bundle-details':
       bundleDetailsPage(page, state, view.id);

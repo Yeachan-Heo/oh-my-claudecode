@@ -337,6 +337,12 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     expect(loadRegistry({}, blank).has(name)).toBe(false);
   });
 
+  it('loads the engaged pane recheck limit of team-runtime from settings.json', () => {
+    const name = 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS';
+    const dir = configDir('engaged-pane-recheck', { env: { [name]: '45000' } });
+    expect(loadRegistry({}, dir).get(name)).toBe('45000');
+  });
+
   it('does not load a value without readByOmc', () => {
     const dir = configDir('value-without-flag', { env: { OMC_TEAM_ROLE_OVERRIDES: '{}' } });
     expect(loadRegistry({}, dir).has('OMC_TEAM_ROLE_OVERRIDES')).toBe(false);

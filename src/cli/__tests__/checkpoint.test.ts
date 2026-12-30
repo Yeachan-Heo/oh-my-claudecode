@@ -4,11 +4,11 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { listCheckpoints, recordTurnPoint } from '../../features/checkpoint/index.js';
+import { listCheckpoints, recordTurnPoint, recordWorkPoint } from '../../features/checkpoint/index.js';
 import { checkpointCommand } from '../checkpoint.js';
 
 const tempDirs: string[] = [];
@@ -146,6 +146,20 @@ describe('omc checkpoint rollback', () => {
 
     expect(process.exitCode).toBe(1);
     expect(output(error)).toContain('unknown checkpoint "deadbeefdead"');
+  });
+
+  it('says that a file the rollback left in place is no longer in the index', async () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, 'big.bin'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    git(dir, ['add', 'big.bin']);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', listCheckpoints(dir)[0].id, '--force']);
+
+    expect(output(log)).toContain('no longer in the index');
+    expect(git(dir, ['ls-files', 'big.bin'])).toBe('');
+    expect(existsSync(join(dir, 'big.bin'))).toBe(true);
   });
 
   it('restores only the given --path and leaves the other files as they are', async () => {

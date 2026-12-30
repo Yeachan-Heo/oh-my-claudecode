@@ -51,7 +51,13 @@ function writeDaemonRecord(record: DaemonRecord): void {
 export function subscriptionStates(): Record<string, SubscriptionState> {
   const file = subscriptionStateFile();
   if (!existsSync(file)) return {};
-  return JSON.parse(readFileSync(file, 'utf8')) as Record<string, SubscriptionState>;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as Record<string, SubscriptionState>;
+  } catch {
+    return {};
+  }
 }
 
 /** The record for a pid, with its start identity so a reused pid is never taken for the daemon. */

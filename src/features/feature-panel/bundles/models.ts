@@ -92,7 +92,7 @@ export const bundles: readonly BundleEntry[] = [
       {
         feature: 'provider-agent-roles',
         without: 'In provider-launch.cjs sessions, no helper agent is sent to an account kept for its role.',
-        startsOff: 'Sessions started with the account launcher do not use it yet; only provider sessions do.',
+        startsOff: 'Needs Local proxy for provider requests and a provider session; account launcher sessions do not use it.',
       },
       {
         feature: 'provider-outage-fallback',

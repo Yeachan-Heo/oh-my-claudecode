@@ -1407,6 +1407,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'value',

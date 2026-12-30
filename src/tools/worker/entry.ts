@@ -51,13 +51,13 @@ const TASKS: Record<string, Task> = {
   },
   // Reads one page of a document file (see document/read-page.ts). Resolves to the page text.
   document: async (payload) => (await import('../document/read-page.js')).readDocumentPage(payload as DocumentPageRequest),
-  // Parses a batch of code index files, or with `probe` the fixed fragment of that extension (src/lib/code-index/parse.ts).
+  // Parses a batch of code index files, or with `probe` the fixed fragment of that extension, written into root (src/lib/code-index/parse.ts).
   // Imported on the first batch, so the bundle loads it lazily.
   'code-index-parse': async (payload) => {
     const { root, paths, probe } = payload as { root: string; paths: string[]; probe?: string };
     const { parseFileBatch, probeFile } = await import('../../lib/code-index/parse.js');
     if (probe !== undefined) {
-      await probeFile(probe);
+      await probeFile(root, probe);
       return [];
     }
     return parseFileBatch(root, paths);
