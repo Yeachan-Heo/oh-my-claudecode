@@ -4,9 +4,9 @@ import * as path from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import type { OpenClawRoutingSnapshot, SessionEndActionName, SessionEndActionState, SessionEndJobV1 } from './cleanup-manifest.js';
+import type { SessionEndActionName, SessionEndActionState, SessionEndJobV1 } from './cleanup-manifest.js';
 import { getProcessStartIdentitySync, terminateOwnedProcessTree } from '../../platform/process-utils.js';
-import { markSessionEndActionRunner, readSessionEndJob } from './cleanup-manifest.js';
+import { markSessionEndActionRunner, OPENCLAW_ENVIRONMENT_KEYS, readSessionEndJob } from './cleanup-manifest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { chatAdapterEnvironment, chatAdapterSwitches } from '../../notifications/platforms/registry.js';
 import { presenceEnvironmentKeys } from '../../lib/presence.js';
@@ -16,19 +16,16 @@ const RUNNER_ARG = '--omc-session-end-action-runner';
 export interface ActionRunContext { directory: string; sessionId: string; job: SessionEndJobV1; actionName: SessionEndActionName; action: SessionEndActionState; ownerNonce: string; runnerNonce: string; deadlineAt: number; }
 export interface ActionRunResult { code: string; completed: boolean; }
 function runDirectory(context: ActionRunContext): string { return path.join(getOmcRoot(context.directory), 'state', 'session-end-jobs', 'runs', context.job.jobId, context.actionName, String(context.action.attempts), context.runnerNonce); }
-function openClawRoutingEnvironment(payload: Record<string, unknown>): NodeJS.ProcessEnv {
-  const routing = payload.openClawRouting;
-  if (!routing || typeof routing !== 'object' || Array.isArray(routing)) return {};
-  const snapshot = routing as OpenClawRoutingSnapshot;
-  const values: Array<[keyof OpenClawRoutingSnapshot, string]> = [
-    ['openClawConfig', 'OMC_OPENCLAW_CONFIG'],
-    ['replyChannel', 'OPENCLAW_REPLY_CHANNEL'],
-    ['replyTarget', 'OPENCLAW_REPLY_TARGET'],
-    ['replyThread', 'OPENCLAW_REPLY_THREAD'],
-    ['tmux', 'TMUX'],
-    ['tmuxPane', 'TMUX_PANE'],
-  ];
-  return Object.fromEntries(values.flatMap(([property, environment]) => typeof snapshot[property] === 'string' ? [[environment, snapshot[property]]] : []));
+
+/**
+ * The OpenClaw switch and routing that the ended session recorded in its job. The worker may have been started by another session, so
+ * its own values are never used, not even for a missing one. Only a job signed on this machine gets here (#6350).
+ */
+function openClawEnvironment(payload: Record<string, unknown>): NodeJS.ProcessEnv {
+  const recorded = payload.openClawEnvironment;
+  if (!recorded || typeof recorded !== 'object') return {};
+  const values = recorded as Record<string, unknown>;
+  return Object.fromEntries(OPENCLAW_ENVIRONMENT_KEYS.flatMap((key) => typeof values[key] === 'string' ? [[key, values[key]]] : []));
 }
 
 export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv {
@@ -63,8 +60,7 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
   // only gets the switches: it decides which platforms notify() already covers from the same configuration, so it must see the same switches.
   const adapters = context.actionName === 'notification' ? chatAdapterEnvironment() : context.actionName === 'callback' ? chatAdapterSwitches() : {};
   if (context.actionName !== 'openclaw') return { ...exact, ...adapters };
-  const enabled = context.action.payload.openClawEnabled === true ? { OMC_OPENCLAW: '1' } : {};
-  return { ...exact, ...enabled, ...openClawRoutingEnvironment(context.action.payload) };
+  return { ...exact, ...openClawEnvironment(context.action.payload) };
 }
 
 const POST_KILL_SETTLE_MS = 250;
