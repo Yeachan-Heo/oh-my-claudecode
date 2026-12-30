@@ -68,14 +68,14 @@ describe('durable SessionEnd cleanup manifest', () => {
     // prepared-core manifest written before spawn-next existed
     expect(prepareCoreManifest(directory, sessionId, { source: 'core' })).not.toBeNull();
     expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
-      delete job.actions['spawn-next'];
+      delete (job.actions as Partial<typeof job.actions>)['spawn-next'];
     })).not.toBeNull();
     expect(prepareCoreManifest(directory, sessionId, { source: 'core', chain: { intentId: 'i-1', includeUserSettings: true } })).not.toBeNull();
     expect(readSessionEndJob(directory, sessionId)?.actions['spawn-next']?.payload).toMatchObject({ chain: { intentId: 'i-1', includeUserSettings: true } });
 
     // absent-core manifest: seed + durable payload merge
     expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
-      delete job.actions['spawn-next'];
+      delete (job.actions as Partial<typeof job.actions>)['spawn-next'];
       job.producers.core.state = 'absent';
     })).not.toBeNull();
     expect(prepareCoreManifest(directory, sessionId, { source: 'core-2', chain: { intentId: 'i-2' } })).not.toBeNull();
