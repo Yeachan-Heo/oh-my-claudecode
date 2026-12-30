@@ -35,7 +35,7 @@ import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { assertTeamInstanceUnderLock } from './team-instance.js';
 import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
-import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-bootstrap.js';
+import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 
 // ---------------------------------------------------------------------------
 // State I/O helpers (self-contained, no external deps beyond fs)

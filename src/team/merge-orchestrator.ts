@@ -69,7 +69,8 @@ import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
-import { appendToInbox, INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-bootstrap.js';
+import { appendToInbox } from './worker-bootstrap.js';
+import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
   formatMergeConflictForLeader,

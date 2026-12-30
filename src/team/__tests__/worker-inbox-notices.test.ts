@@ -34,7 +34,8 @@ import { formatRebaseConflictForWorker } from '../conflict-mailbox.js';
 import { writeWorkerInbox } from '../monitor.js';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { teamWriteWorkerInbox } from '../team-ops.js';
-import { appendToInbox, composeInitialInbox, REBASE_RESOLVED_NOTICE } from '../worker-bootstrap.js';
+import { appendToInbox, composeInitialInbox } from '../worker-bootstrap.js';
+import { REBASE_RESOLVED_NOTICE } from '../worker-inbox.js';
 
 describe('worker inbox preserves merge-orchestrator notices across overwrites', () => {
   let cwd: string;

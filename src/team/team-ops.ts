@@ -31,7 +31,7 @@ import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
-import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-bootstrap.js';
+import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 import type { CliAgentType } from './model-contract.js';
 import {
   isTerminalTeamTaskStatus,
