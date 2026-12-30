@@ -1425,11 +1425,7 @@ function publicationSignatureRejected(
   return policy.verify && !verifyWorkerSignature(context, policy.gpg, workerSha);
 }
 
-/**
- * Checkout whose effective configuration belongs to the target leader branch.
- * A detached HEAD skips onbranch includes, so never read from whichever branch
- * happens to occupy repoRoot when no worktree holds the leader.
- */
+/** The leader is being rebased or several worktrees hold it, as opposed to a failed read. */
 class NoSingleLeaderCheckoutError extends Error {
   constructor(message: string) {
     super(message);
@@ -1437,6 +1433,11 @@ class NoSingleLeaderCheckoutError extends Error {
   }
 }
 
+/**
+ * Checkout whose effective configuration belongs to the target leader branch.
+ * A detached HEAD skips onbranch includes, so never read from whichever branch
+ * happens to occupy repoRoot when no worktree holds the leader.
+ */
 function leaderConfigContext(repoRoot: string, leaderBranch: string, detachedFallback?: string): string {
   try {
     const leaderWt = leaderWorktreePath(repoRoot, leaderBranch);
@@ -1569,17 +1570,13 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
       // The file is absent in the new --no-checkout worktree.
     }
     if (existing && !existing.isFile()) continue;
-    let listing: string;
-    try {
-      listing = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', tree, '--', repoPath], {
-        cwd: worktreePath,
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-      });
-    } catch {
-      continue;
-    }
+    // An unreadable tree must stop here: a checkout without the attributes would silently skip the filters.
+    const listing = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', tree, '--', repoPath], {
+      cwd: worktreePath,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
     const record = listing.split('\0').find(Boolean);
     if (!record) continue;
     const tab = record.indexOf('\t');
@@ -3835,7 +3832,14 @@ export async function startMergeOrchestrator(
             },
           );
         } catch (err) {
-          dropPending();
+          // Git can report a failure after the update landed. Drop the record only when the leader is known not to hold it.
+          let mayHoldMerge = true;
+          try {
+            mayHoldMerge = isAncestor(candidate, gitRevParseHead(config.repoRoot, leaderBranchName));
+          } catch {
+            // Unreadable: a later start settles the record from Git's evidence.
+          }
+          if (!mayHoldMerge) dropPending();
           throw err;
         }
         if (landed.status === 'moved') {
