@@ -126,10 +126,14 @@ export interface OrchestratorHandle {
 // Internal types & state
 // ---------------------------------------------------------------------------
 
-/** What the leader was already told about a held worker: the base that was rewritten and the commit that looks undone. */
+/**
+ * What the leader was already told about a held worker: the base that was rewritten and the commit that looks undone.
+ * `tipSha` is the last worker tip seen while it was held.
+ */
 interface HeldNotice {
   baseSha?: string;
   lookalikeSha?: string;
+  tipSha?: string;
 }
 
 interface PersistedState {
@@ -171,6 +175,10 @@ interface WorkerEntry {
   lookalike?: Lookalike;
   /** Worker commit of the last lookalike reported to the leader. */
   lookalikeReported?: string;
+  /** Last worker tip without a usable base. Once the leader contains it, the leader accepted it by hand. */
+  heldTipSha?: string;
+  /** The last message about this held worker could not be written and is still owed to the leader. */
+  noticeOwed?: boolean;
   consecutiveFailures: number;
 }
 
@@ -757,8 +765,9 @@ export async function startMergeOrchestrator(
 
   function persistState(): void {
     const heldNotices: Record<string, HeldNotice> = Object.fromEntries(savedNotices);
-    for (const { workerName, rewrittenBaseReported: baseSha, lookalikeReported: lookalikeSha } of workers.values()) {
-      if (baseSha || lookalikeSha) heldNotices[workerName] = { baseSha, lookalikeSha };
+    for (const worker of workers.values()) {
+      const { rewrittenBaseReported: baseSha, lookalikeReported: lookalikeSha, heldTipSha: tipSha } = worker;
+      if (baseSha || lookalikeSha || tipSha) heldNotices[worker.workerName] = { baseSha, lookalikeSha, tipSha };
     }
     const payload: PersistedState = {
       lastShas: Object.fromEntries(
@@ -778,21 +787,39 @@ export async function startMergeOrchestrator(
     return appendEvent(config.repoRoot, config.teamName, event).catch(() => undefined);
   }
 
+  /** Writes a message about a held worker. A failed write is owed, so the next poll tries again. */
+  async function tellLeader(entry: WorkerEntry, message: string): Promise<boolean> {
+    try {
+      await appendToLeaderInbox(config.teamName, message, config.cwd);
+      entry.noticeOwed = false;
+      return true;
+    } catch {
+      entry.noticeOwed = true;
+      entry.consecutiveFailures += 1; // back off while the inbox cannot be written
+      return false;
+    }
+  }
+
   /** Tells the leader once why a worker without a usable base is not merged. */
   async function reportUnknownBase(entry: WorkerEntry, tips: WorkerTips): Promise<void> {
+    if (entry.noticeOwed) {
+      entry.noticeOwed = false;
+      entry.consecutiveFailures = 0;
+    }
     const { lookalike } = entry;
     const baseSha = entry.baseSha ?? entry.reportBaseSha;
     if (lookalike) {
       if (entry.lookalikeReported === lookalike.workerCommit) return;
-      entry.lookalikeReported = lookalike.workerCommit;
-      // Both messages end in the same manual merge, so removing the copy must not send the other one.
-      entry.rewrittenBaseReported = baseSha;
-      await appendToLeaderInbox(config.teamName, formatWorkerLookalikeMessage({
+      const told = await tellLeader(entry, formatWorkerLookalikeMessage({
         workerName: entry.workerName,
         workerBranch: entry.workerBranch,
         leaderBranch: config.leaderBranch,
         lookalike,
-      }), config.cwd).catch(() => undefined);
+      }));
+      if (!told) return;
+      entry.lookalikeReported = lookalike.workerCommit;
+      // Both messages end in the same manual merge, so removing the copy must not send the other one.
+      entry.rewrittenBaseReported = baseSha;
       await logEvent({ type: 'worker_withdrawn', worker: entry.workerName, reason: 'same_edit_other_context' });
       persistState();
       return;
@@ -810,13 +837,14 @@ export async function startMergeOrchestrator(
     }
     // The branch still ends at a former leader commit: there is no worker commit to hold yet.
     if (staleBaseSha === tips.workerSha) return;
-    entry.rewrittenBaseReported = baseSha;
-    await appendToLeaderInbox(config.teamName, formatWorkerBaseRewrittenMessage({
+    const told = await tellLeader(entry, formatWorkerBaseRewrittenMessage({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
       leaderBranch: config.leaderBranch,
       staleBaseSha,
-    }), config.cwd).catch(() => undefined);
+    }));
+    if (!told) return;
+    entry.rewrittenBaseReported = baseSha;
     await logEvent({ type: 'worker_base_rewritten', worker: entry.workerName });
     persistState();
   }
@@ -827,15 +855,24 @@ export async function startMergeOrchestrator(
     tips: WorkerTips,
   ): Promise<void> {
     if (status !== 'unknown') {
-      const hadReport = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined;
+      const hadReport = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined
+        || entry.heldTipSha !== undefined;
       entry.rewrittenBaseReported = undefined;
       entry.lookalikeReported = undefined;
+      entry.heldTipSha = undefined;
+      entry.noticeOwed = false;
       if (hadReport) persistState();
     }
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       entry.withdrawnBaseSha = undefined;
-      if (status === 'unknown') await reportUnknownBase(entry, tips);
+      if (status === 'unknown') {
+        if (entry.heldTipSha !== tips.workerSha) {
+          entry.heldTipSha = tips.workerSha;
+          persistState();
+        }
+        await reportUnknownBase(entry, tips);
+      }
       return;
     }
     entry.withdrawnBaseSha = tips.leaderSha;
@@ -1124,7 +1161,8 @@ export async function startMergeOrchestrator(
     }
     entry.lookalike = findLookalike(outsideLeader.map(({ sha }) => sha), workerSha, leaderSha);
     if (entry.lookalike) return 'unknown';
-    const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha];
+    if (entry.heldTipSha && isMissingObject(entry.heldTipSha)) entry.heldTipSha = undefined;
+    const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha, entry.heldTipSha];
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
     if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
@@ -1316,7 +1354,7 @@ export async function startMergeOrchestrator(
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused;
       try {
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
-        if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
+        if (idle && !entry.noticeOwed && tips.leaderSha === entry.lastCheckedLeaderSha) return;
 
         if (observeTip(entry, workerSha)) {
           await logEvent({ type: 'commit_observed', worker: entry.workerName, data: { sha: workerSha } });
@@ -1567,6 +1605,7 @@ export async function startMergeOrchestrator(
         lastObservedSha: '',
         rewrittenBaseReported: savedNotices.get(workerName)?.baseSha,
         lookalikeReported: savedNotices.get(workerName)?.lookalikeSha,
+        heldTipSha: savedNotices.get(workerName)?.tipSha,
         consecutiveFailures: 0,
       };
       try {

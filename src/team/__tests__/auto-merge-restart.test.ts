@@ -2065,6 +2065,55 @@ describe('M6: restart recovery', () => {
     }
   });
 
+  it.each([false, true])('resumes merging when the worker commits right after the manual merge (restart: %s)', async (restart) => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
+    await handle.pollOnce();
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+
+    git(config.repoRoot, 'merge', '--no-edit', worker.branch);
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(worker.name, reset);
+    }
+    await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('sends the rewrite notice later when the leader inbox could not be written', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+
+    const inboxPath = leaderInboxPath(config.teamName, config.cwd);
+    rmSync(inboxPath, { force: true });
+    mkdirSync(inboxPath); // a directory in its place makes every write fail
+    await handle.pollOnce();
+    expect(events().filter((event) => event.type === 'worker_base_rewritten')).toHaveLength(0);
+
+    rmSync(inboxPath, { recursive: true });
+    await handle.pollOnce();
+    const command = `git rebase --onto ${config.leaderBranch} ${reset} ${worker.branch}`;
+    expect(leaderInbox().split(command).length - 1).toBe(1);
+    await handle.pollOnce();
+    expect(leaderInbox().split(command).length - 1).toBe(1);
+  });
+
   it('tells the leader about a worker that was idle at registration once it commits', async () => {
     const worker = fixture.workers[0];
     commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
