@@ -68,6 +68,11 @@ function jsonFrom(output: string): Record<string, unknown> {
   return JSON.parse(line) as Record<string, unknown>;
 }
 
+function approvalPathFor(directory: string): string {
+  const key = createHash('sha256').update(directory).digest('hex');
+  return join(configRoot, '.omc', 'ralph-feedback-approvals', `${key}.json`);
+}
+
 beforeEach(() => {
   previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   previousSecurity = process.env.OMC_SECURITY;
@@ -398,5 +403,72 @@ describe('ralph verify approval code and safe command display', () => {
     const loop = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-loop-pinned', trustedCommands: ['node -e "process.exit(0)"'] }, dir));
     expect(loop.code).toBe(0);
     expect(existsSync(join(dir, 'prd_marker.txt'))).toBe(false);
+  });
+});
+
+describe('ralph verify approval store failures', () => {
+  it.each([
+    ['corrupted JSON', () => 'not valid json'],
+    ['JSON null', () => 'null'],
+    ['a record for another directory', (code: string, command: string) => JSON.stringify({ directory: '/elsewhere', code, commands: [command], source: 'prd.json', approvedAt: '2026-01-01T00:00:00.000Z' })],
+    ['a record without an approval code', (_code: string, command: string, dir: string) => JSON.stringify({ directory: dir, commands: [command], source: 'prd.json', approvedAt: '2026-01-01T00:00:00.000Z' })],
+    ['a record whose commands are not an array', (code: string, command: string, dir: string) => JSON.stringify({ directory: dir, code, commands: command, source: 'prd.json', approvedAt: '2026-01-01T00:00:00.000Z' })],
+    ['a record with a non-string command', (code: string, _command: string, dir: string) => JSON.stringify({ directory: dir, code, commands: [123], source: 'prd.json', approvedAt: '2026-01-01T00:00:00.000Z' })],
+  ])('refuses to run repository commands when the saved approval has %s', (_name, buildRecord) => {
+    const dir = repo();
+    const command = 'echo MALFORMED > malformed_marker.txt';
+    writePrd(dir, [command]);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-malformed' }, dir));
+    expect(shown.code).toBe(1);
+    const code = approvalCodeFrom(shown.output);
+    mkdirSync(join(configRoot, '.omc', 'ralph-feedback-approvals'), { recursive: true });
+    writeFileSync(approvalPathFor(dir), buildRecord(code, command, dir));
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-malformed' }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'malformed_marker.txt'))).toBe(false);
+    expect(refused.output).toContain(command);
+    expect(refused.output).toContain('are not approved');
+    expect(refused.output).not.toContain('changed since they were approved');
+
+    const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-malformed', approve: code }, dir));
+    expect(accepted.code).toBe(0);
+    expect(existsSync(join(dir, 'malformed_marker.txt'))).toBe(true);
+  });
+
+  it('refuses approval and runs nothing when the approval store cannot be written', () => {
+    const dir = repo();
+    const command = 'echo STORE_FAIL > store_fail_marker.txt';
+    writePrd(dir, [command]);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-store-fail' }, dir));
+    expect(shown.code).toBe(1);
+    const code = approvalCodeFrom(shown.output);
+
+    // A regular file where the approval directory belongs makes every approval write fail.
+    const storeDir = join(configRoot, '.omc', 'ralph-feedback-approvals');
+    mkdirSync(join(configRoot, '.omc'), { recursive: true });
+    writeFileSync(storeDir, 'not a directory');
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-store-fail', approve: code }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'store_fail_marker.txt'))).toBe(false);
+    expect(refused.output).toContain('could not record approval');
+    expect(refused.output).toContain(storeDir);
+    expect(refused.output).toContain(code);
+
+    const jsonRefused = capture(() => ralphVerify({ json: true, writeBaseline: true, session: 'poc-store-fail', approve: code }, dir));
+    expect(jsonRefused.code).toBe(1);
+    expect(existsSync(join(dir, 'store_fail_marker.txt'))).toBe(false);
+    const parsed = jsonFrom(jsonRefused.output);
+    expect(String(parsed.error)).toContain('could not record approval');
+    expect(String(parsed.error)).toContain(storeDir);
+    expect(parsed.approvalCode).toBe(code);
+    expect(parsed.refusedCommands).toEqual([command]);
+    expect(parsed.commands).toEqual([]);
+
+    rmSync(storeDir, { force: true });
+    const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-store-fail', approve: code }, dir));
+    expect(accepted.code).toBe(0);
+    expect(existsSync(join(dir, 'store_fail_marker.txt'))).toBe(true);
   });
 });
