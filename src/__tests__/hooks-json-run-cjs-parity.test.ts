@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -315,9 +315,9 @@ function readText(path: string): string | undefined {
 // equivalent runs. Compare the database's presence only; the lock row lifecycle is
 // covered by the state-lock tests.
 const isSqliteLockArtifact = (path: string) => path.includes('.state-mutation-locks.db');
-// Atomic write temp files and lock files of the detached session-end worker can exist while the snapshot walks the sandbox.
+// Atomic write temp files, rollback links and lock files of the detached session-end worker can exist while the snapshot walks the sandbox.
 // The job manifest and discovery index themselves stay compared.
-const isSessionEndTransientArtifact = (path: string) => path.includes('/state/session-end-jobs/') && (path.endsWith('.lock') || path.includes('.json.tmp.'));
+const isSessionEndTransientArtifact = (path: string) => path.includes('/state/session-end-jobs/') && (path.endsWith('.lock') || path.includes('.json.tmp.') || path.includes('.json.rollback.'));
 
 // The usage cursor records the inode and the mtime of the transcript it has read. The file system hands out the inode of each file
 // written for a sandbox, and the mtime is the time the run wrote its own transcript, so two equivalent runs differ in both. The path,
@@ -575,6 +575,22 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
 });
 
 const errnoError = (code: string): NodeJS.ErrnoException => Object.assign(new Error(code), { code });
+
+describe('snapshot', () => {
+  it('skips the files an atomic write of a session-end job leaves for a moment, but keeps the job', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-parity-snapshot-'));
+    try {
+      const jobs = join(root, 'proj', '.omc', 'state', 'session-end-jobs');
+      mkdirSync(jobs, { recursive: true });
+      for (const name of ['job.json', 'job.json.rollback.0f0e0d0c-1111-4222-8333-444444444444', '.job.json.tmp.1', 'job.json.lock']) {
+        writeFileSync(join(jobs, name), '{}');
+      }
+      expect([...snapshot(root).keys()]).toEqual(['proj/.omc/state/session-end-jobs/job.json']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('removeSandbox cleanup retries', () => {
   it.each([...TRANSIENT_REMOVE_CODES])('retries %s until removal succeeds', (code) => {
