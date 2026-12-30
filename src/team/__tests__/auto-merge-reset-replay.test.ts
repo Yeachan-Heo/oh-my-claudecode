@@ -309,11 +309,22 @@ describe('auto-merge reset after a receiver publication', () => {
     for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
     expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
     git(receiver.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(receiver.branch);
     const after = await fixture.commitFile(receiver.name, 'after-rebase.txt', 'work after withdrawal\n');
     for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
 
-    expect(ancestryStatus(after)).toBe(0);
+    // The rebase kept a copy of the withdrawn publication, so the new work waits with it.
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(ancestryStatus(after)).toBe(1);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+
+    // Dropping the copied commit lets the new work through.
+    git(receiver.worktreePath, 'rebase', '--onto', leaderBranch, copied);
+    const moved = fixture.getBranchSha(receiver.branch);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(moved)).toBe(0);
     expect(existsSync(join(repoRoot, 'after-rebase.txt'))).toBe(true);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
   });
 
   it('ignores a withdrawal fence saved by a different team instance', async () => {
@@ -581,9 +592,19 @@ describe('auto-merge reset after a receiver publication', () => {
     const { leaderBranch } = config;
     const { handle, receiver, receiverSha, leader } = await withdrawReceiverPublication();
     git(receiver.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(receiver.branch);
     const leader2 = advanceLeader('leader-2.txt', 'leader advanced\n');
-    const after = await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
+    const pendingAfter = await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
 
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    // The copied withdrawn commit still holds the replacement work.
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader2);
+    expect(ancestryStatus(pendingAfter)).toBe(1);
+    expect(existsSync(join(config.repoRoot, 'receiver.txt'))).toBe(false);
+
+    git(receiver.worktreePath, 'rebase', '--onto', leaderBranch, copied);
+    const after = fixture.getBranchSha(receiver.branch);
     for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
 
     expect(fixture.getBranchSha(leaderBranch)).not.toBe(leader2);
@@ -600,8 +621,11 @@ describe('auto-merge reset after a receiver publication', () => {
     const { handle, receiver, receiverSha, base } = await withdrawReceiverPublication();
     await drain(handle);
     git(receiver.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(receiver.branch);
     const leader2 = advanceLeader('leader-2.txt', 'leader advanced\n');
-    const after = await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
+    await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
+    git(receiver.worktreePath, 'rebase', '--onto', leaderBranch, copied);
+    const after = fixture.getBranchSha(receiver.branch);
 
     const restarted = await start();
     await restarted.registerWorker(receiver.name, base);

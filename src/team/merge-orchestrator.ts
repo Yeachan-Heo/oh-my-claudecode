@@ -1610,7 +1610,7 @@ function resolveTrackedAttributesBlob(
   worktreePath: string,
   tree: string,
   repoPath: string,
-): { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }> } | undefined {
+) : { path: string; mode: string; oid: string; links: Array<{ path: string; target: string }> } | undefined {
   const pending = repoPath.split('/');
   const followed: string[] = [];
   const links: Array<{ path: string; target: string }> = [];
@@ -2802,7 +2802,9 @@ export async function startMergeOrchestrator(
   function holdsLostPart(part: string, workerSha: string, leaderSha: string): boolean {
     if (isLostEvidence(part)) return !isAncestor(workerSha, leaderSha);
     const sharedBases = sharedTips(part, workerSha).filter((sha) => !isAncestor(sha, leaderSha));
-    if (sharedBases.length === 0) return false;
+    // A missing part cannot be compared by patch id; the isLostEvidence case above is the conservative one.
+    if (sharedBases.length === 0 && isMissingObject(part)) return false;
+    // A rewritten worker shares no commit with the part but can still hold a cherry-picked copy of it.
     return carriesWithdrawnWork([{ sha: part, sharedBases }], workerSha, leaderSha);
   }
 
@@ -3025,16 +3027,15 @@ export async function startMergeOrchestrator(
     } catch {
       return 'unreadable';
     }
-    if (sharedOutsideLeader.length > 0) {
-      try {
-        if (carriesWithdrawnWork([{ sha: withdrawn.tip, sharedBases: sharedOutsideLeader }], tips.workerSha, tips.leaderSha)) {
-          return 'blocked';
-        }
-      } catch {
-        return 'unreadable';
+    try {
+      if (!isMissingObject(withdrawn.tip)
+        && carriesWithdrawnWork([{ sha: withdrawn.tip, sharedBases: sharedOutsideLeader }], tips.workerSha, tips.leaderSha)) {
+        return 'blocked';
       }
-      restoredCopy = true;
+    } catch {
+      return 'unreadable';
     }
+    if (sharedOutsideLeader.length > 0) restoredCopy = true;
     if (!withdrawnGone) return 'blocked';
     if (!restoredCopy) {
       try {
