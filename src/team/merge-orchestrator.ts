@@ -1673,19 +1673,23 @@ export async function startMergeOrchestrator(
     leaderSha: string,
     worktreePath: string,
     workerBranch: string,
+    options?: { skipPublicationCheck?: boolean; missingReflogUnproven?: boolean },
   ): { base?: string; landedOnto?: string; unproven?: true } {
     const merged = evidence.mergeRetired;
     if (merged && isAncestor(merged.originalSha, leaderSha)) {
       // The merge retired before this rebase is still in the leader, so an unchanged worker continues from its tip:
       // the older base could bring that work back after a later leader reset.
       if (isAncestor(merged.originalSha, workerSha)) evidence = { ...evidence, baseSha: merged.originalSha };
-    } else if (merged && workerWasPublishedAndRemoved(merged, leaderSha)) {
+    } else if (merged && !options?.skipPublicationCheck && workerWasPublishedAndRemoved(merged, leaderSha)) {
       // Work that merge published and the leader then removed must not come back through this rewrite.
       return {};
     }
     const entries = readHeadReflog(worktreePath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) {
+      // A rewritten worker without a HEAD reflog has no proof for the rewrite; plain append-only work was
+      // already proven by ancestry before reaching here.
+      if (options?.missingReflogUnproven && !isAncestor(evidence.originalSha, workerSha)) return { unproven: true };
       // Without a reflog, a worker tip that still contains the original commit, but nothing the rebase target
       // would have added, shows that the rebase was refused, aborted or quit and rewrote nothing. The worker may
       // have committed since. The retired base then still holds while it reaches both tips and the leader keeps
@@ -1820,9 +1824,10 @@ export async function startMergeOrchestrator(
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       if (pending.kind === 'merge') {
-        const base = resolveMergeRetiredBase(pending, workerSha, leaderSha);
-        if (base) {
-          entry.baseSha = base;
+        const resolved = resolveMergeRetiredBase(pending, workerSha, leaderSha, wtPath, entry.workerBranch);
+        if (resolved.unproven) return false;
+        if (resolved.base) {
+          entry.baseSha = resolved.base;
           entry.retiredBase = undefined;
           entry.pendingBase = undefined;
           if (config.instanceId) persistState();
@@ -1868,26 +1873,83 @@ export async function startMergeOrchestrator(
 
   /**
    * A base retired before a scratch merge may be reused only while the leader did not rewind,
-   * the base still reaches both tips, and the worker was not published and then removed.
+   * the base still reaches both tips, the worker was not published and then removed, and a worker
+   * that changed since retirement did not rewrite or gain commits the leader later removed.
    */
   function resolveMergeRetiredBase(
     evidence: RetiredBaseEvidence,
     workerSha: string,
     leaderSha: string,
+    wtPath: string,
+    workerBranch: string,
     publishedInProcess?: boolean,
-  ): string | undefined {
-    if (!isAncestor(evidence.ontoSha, leaderSha)) return undefined;
-    if (!isAncestor(evidence.baseSha, workerSha) || !isAncestor(evidence.baseSha, leaderSha)) return undefined;
+  ): { base?: string; unproven?: true } {
+    if (!isAncestor(evidence.ontoSha, leaderSha)) return {};
+    if (!isAncestor(evidence.baseSha, workerSha) || !isAncestor(evidence.baseSha, leaderSha)) return {};
     if (isAncestor(evidence.originalSha, leaderSha)) {
       // The leader already contains the worker tip this base was retired for: the merge
       // was published. Never restore the older base; anchor the worker at the published
       // tip so a later leader rewind cannot bring deliberately removed work back.
-      return isAncestor(evidence.originalSha, workerSha) ? evidence.originalSha : undefined;
+      return isAncestor(evidence.originalSha, workerSha) ? { base: evidence.originalSha } : {};
     }
     if (publishedInProcess !== false && workerWasPublishedAndRemoved(evidence, leaderSha)) {
-      return undefined;
+      return {};
     }
-    return evidence.baseSha;
+    if (workerSha === evidence.originalSha) return { base: evidence.baseSha };
+    // The worker tip changed while no owner watched. A worker that gained a commit the leader has since
+    // removed must not restore the base; merging it would bring that removed work back.
+    if (formerLeaderCommit({ workerSha, leaderSha }) || workerMergedOutsideLeader(evidence.originalSha, workerSha, leaderSha)) {
+      return {};
+    }
+    if (isAncestor(evidence.originalSha, workerSha)) {
+      const plain = workerOnlyPlainCommits(evidence.originalSha, wtPath);
+      if (plain) return { base: evidence.baseSha };
+      if (plain === false) return { unproven: true };
+    }
+    // A rewritten worker needs the HEAD reflog rewrite proof instead of inherited ancestry.
+    const resolved = resolveRewrittenBase(
+      {
+        baseSha: evidence.baseSha,
+        originalSha: evidence.originalSha,
+        ontoSha: evidence.ontoSha,
+        leaderSha: evidence.ontoSha,
+        mergeRetired: { originalSha: evidence.originalSha, ontoSha: evidence.ontoSha },
+      },
+      workerSha,
+      leaderSha,
+      wtPath,
+      workerBranch,
+      { skipPublicationCheck: publishedInProcess === false, missingReflogUnproven: true },
+    );
+    if (resolved.base) return { base: resolved.base };
+    // Missing or inconclusive rewrite proof keeps the evidence and holds the worker.
+    return { unproven: true };
+  }
+
+  /**
+   * Whether every entry after originalSha in the worker HEAD reflog is a commit or amendment made on this branch.
+   * Undefined when the reflog cannot reach originalSha, so the normal rewrite proof decides.
+   */
+  function workerOnlyPlainCommits(originalSha: string, wtPath: string): boolean | undefined {
+    const entries = readHeadReflog(wtPath);
+    if (!entries) return false;
+    if (entries.length === 0) return true;
+    const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
+    if (boundary < 0) return undefined;
+    return entries.slice(boundary + 1).every((entry) => /^commit(?::| \((?:initial|amend)\):)/.test(entry.message));
+  }
+
+  /** True when a merge on the worker branch brought in commits the leader no longer contains. */
+  function workerMergedOutsideLeader(originalSha: string, workerSha: string, leaderSha: string): boolean {
+    const merges = gitOutput(config.repoRoot, 'rev-list', '--merges', '--parents', `${originalSha}..${workerSha}`);
+    if (!merges) return false;
+    for (const line of merges.split('\n')) {
+      const parents = line.trim().split(/\s+/).slice(1);
+      for (const parent of parents) {
+        if (!isAncestor(originalSha, parent) && !isAncestor(parent, leaderSha)) return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1965,8 +2027,15 @@ export async function startMergeOrchestrator(
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       // This attempt did not commit or publish its merge: do not lose the base when reflogs are off.
-      const base = resolveMergeRetiredBase(evidence, workerSha, leaderSha, false);
-      entry.baseSha = base;
+      const resolved = resolveMergeRetiredBase(
+        evidence, workerSha, leaderSha, entry.workerWorktreePath, entry.workerBranch, false,
+      );
+      if (resolved.unproven) {
+        entry.baseSha = undefined;
+        entry.retiredBase = evidence;
+        return;
+      }
+      entry.baseSha = resolved.base;
       entry.retiredBase = undefined;
       entry.pendingBase = undefined;
     } catch {
