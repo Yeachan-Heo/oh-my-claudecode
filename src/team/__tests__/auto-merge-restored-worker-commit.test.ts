@@ -12,7 +12,7 @@ describe('a leader commit that was dropped together with restored worker work', 
 
   beforeEach(async () => {
     process.env.OMC_RUNTIME_V2 = '1';
-    fixture = await createGitFixture({ workerCount: 1 });
+    fixture = await createGitFixture({ workerCount: 2 });
     config = {
       teamName: fixture.teamName, repoRoot: fixture.repoRoot, leaderBranch: fixture.leaderBranch, cwd: fixture.repoRoot,
       pollIntervalMs: 60_000, drainTimeoutMs: 15_000,
@@ -88,5 +88,33 @@ describe('a leader commit that was dropped together with restored worker work', 
 
     expect(leaderHasFile('newer.txt')).toBe(true);
     expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
+
+  it.each(['copied', 'original'] as const)('stays out when the restored commit (%s) was still waiting for another worker', async (restored) => {
+    const [worker, receiver] = fixture.workers;
+    commit(config.repoRoot, 'worker.txt', 'start\n');
+    const base = git(config.repoRoot, 'rev-parse', 'HEAD');
+    for (const { worktreePath } of [worker, receiver]) git(worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    await handle.registerWorker(receiver.name, base);
+    // The other worker cannot take the merge while it has its own unsaved edit of the file.
+    writeFileSync(join(receiver.worktreePath, 'worker.txt'), 'unsaved\n');
+    const merged = commit(worker.worktreePath, 'worker.txt', 'worker work\n');
+    await handle.pollOnce();
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:worker.txt`)).toBe('worker work');
+    const landed = git(config.repoRoot, 'rev-parse', 'HEAD');
+
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    commit(worker.worktreePath, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', restored === 'original' ? landed : base);
+    if (restored === 'copied') git(config.repoRoot, 'cherry-pick', merged);
+    await handle.pollOnce();
+    await handle.pollOnce();
+
+    expect(leaderHasFile('leader-own.txt')).toBe(false);
+    expect(leaderHasFile('newer.txt')).toBe(false);
+    expect((await handle.drainAndStop()).unmerged).toContainEqual({ workerName: worker.name, reason: 'worker-base-unknown' });
   });
 });

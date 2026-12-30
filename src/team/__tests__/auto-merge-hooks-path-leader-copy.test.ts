@@ -421,4 +421,33 @@ describe('auto-merge absolute leader hooks path', () => {
       expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     },
   );
+
+  it.each(['driver.sh', '.husky/pre-merge-commit'])('runs a merge driver for %s outside the leader checkout only', async (path) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, '.husky'), { recursive: true });
+    writeFileSync(join(repoRoot, '.husky', 'pre-merge-commit'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(repoRoot, 'driver.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.gitattributes'), `${path} merge=custom\n`);
+    git(repoRoot, 'add', '--', '.husky', 'driver.sh', '.gitattributes');
+    git(repoRoot, 'commit', '-m', 'track hook and driver file');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    const sha = await fixture.commitFile(worker.name, path, '#!/bin/sh\n# worker\nexit 0\n');
+    writeFileSync(join(repoRoot, path), '#!/bin/sh\n# leader\nexit 0\n');
+    git(repoRoot, 'commit', '-am', 'leader edit');
+    git(repoRoot, 'config', 'core.hooksPath', join(repoRoot, '.husky'));
+    git(repoRoot, 'config', 'omc.autoMergeCommandDirectory', 'merge');
+    git(repoRoot, 'config', 'merge.custom.driver', 'echo from-driver > local-output; exit 0');
+    // Only the leader has this file, and nothing in Git could bring it back.
+    writeFileSync(join(repoRoot, '.git', 'info', 'exclude'), 'local-output\n');
+    writeFileSync(join(repoRoot, 'local-output'), 'leader data\n');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(readFileSync(join(repoRoot, 'local-output'), 'utf8')).toBe('leader data\n');
+    expect(ancestryStatus(sha)).toBe(0);
+  });
 });

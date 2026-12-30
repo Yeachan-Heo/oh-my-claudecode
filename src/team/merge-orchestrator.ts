@@ -703,15 +703,54 @@ function absoluteLeaderRelativePath(cwd: string, path: string): string | undefin
   return roots.includes(trimmed) ? '.' : undefined;
 }
 
-/** The tree of the merge result of HEAD and `incomingTree`, or undefined when Git cannot compute it. */
-function mergedResultTree(cwd: string, incomingTree: string): string | undefined {
+/** Output of the placeholder that stands in for a merge driver, so a file that a driver decides counts as changed. */
+const PLACEHOLDER_MERGE_DRIVER = 'echo omc-merge-driver > %A';
+
+/** The settings of a trial merge that must not run any command of the checkout. */
+function trialMergeSettings(cwd: string): Array<[string, string]> {
+  const settings: Array<[string, string]> = [['merge.renormalize', 'false']]; // Renormalizing runs filter commands.
+  let output = '';
   try {
-    return gitOutput(cwd, 'merge-tree', '--write-tree', '--no-messages', 'HEAD', incomingTree).split('\n')[0]?.trim() || undefined;
+    output = gitOutputRaw(cwd, 'config', '--null', '--get-regexp', '^(core\\.attributesfile|merge\\..+\\.driver)$');
+  } catch (err) {
+    if ((err as { status?: number }).status !== 1) throw err; // 1 means no matching keys.
+  }
+  for (const setting of output.split('\0').filter(Boolean)) {
+    const separator = setting.indexOf('\n');
+    const key = separator < 0 ? setting : setting.slice(0, separator);
+    const value = separator < 0 ? '' : setting.slice(separator + 1);
+    if (key.toLowerCase() !== 'core.attributesfile') settings.push([key, PLACEHOLDER_MERGE_DRIVER]);
+    else if (value && !isAbsolute(value) && !gitExpandsConfigPath(value)) settings.push([key, cleanCheckoutPath(cwd, value).absolute]);
+  }
+  return settings;
+}
+
+/**
+ * The tree of the merge result of HEAD and `incomingTree`, or undefined when Git cannot compute it. Git runs merge
+ * drivers for this too, and puts their temporary files in its directory, so it runs in an empty one with placeholders.
+ */
+function mergedResultTree(cwd: string, incomingTree: string): string | undefined {
+  const scratch = mkdtempSync(join(tmpdir(), 'omc-trial-merge-'));
+  try {
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: gitOutput(cwd, 'rev-parse', '--absolute-git-dir'), GIT_WORK_TREE: scratch };
+    let count = Number(env.GIT_CONFIG_COUNT) || 0;
+    for (const [key, value] of trialMergeSettings(cwd)) {
+      env[`GIT_CONFIG_KEY_${count}`] = key;
+      env[`GIT_CONFIG_VALUE_${count}`] = value;
+      count += 1;
+    }
+    env.GIT_CONFIG_COUNT = String(count);
+    const output = execFileSync('git', ['merge-tree', '--write-tree', '--no-messages', 'HEAD', incomingTree], {
+      cwd: scratch, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
+    });
+    return output.split('\n')[0]?.trim() || undefined;
   } catch (err) {
     const failure = err as { status?: unknown; stdout?: unknown };
     if (failure.status !== 1 || !failure.stdout) return undefined;
     const tree = String(failure.stdout).split('\n')[0]?.trim();
     return tree && OBJECT_SHA.test(tree) ? tree : undefined;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
@@ -3159,6 +3198,7 @@ export async function startMergeOrchestrator(
     if (!withdrawn) return 'none';
     try {
       if (isAncestor(withdrawn.tip, tips.leaderSha)) {
+        if (holdsDroppedLeaderCommit(tips)) return 'blocked';
         withdrawnTips.delete(entry.workerName);
         persistState();
         return { accepted: withdrawn.tip };
@@ -3209,6 +3249,11 @@ export async function startMergeOrchestrator(
       } catch {
         return 'unreadable';
       }
+    }
+    try {
+      if (holdsDroppedLeaderCommit(tips)) return 'blocked';
+    } catch {
+      return 'unreadable';
     }
     withdrawnTips.delete(entry.workerName);
     persistState();
@@ -3365,6 +3410,12 @@ export async function startMergeOrchestrator(
    */
   function formerLeaderCommitRestored(staleBaseSha: string, leaderSha: string): boolean {
     return leaderHasChangesOf(config.repoRoot, staleBaseSha, mergeBases(staleBaseSha, leaderSha), leaderSha);
+  }
+
+  /** Whether the worker has leader commits that the leader dropped and does not have all the changes of again. */
+  function holdsDroppedLeaderCommit(tips: WorkerTips): boolean {
+    const staleBaseSha = formerLeaderCommit(tips);
+    return staleBaseSha !== undefined && !formerLeaderCommitRestored(staleBaseSha, tips.leaderSha);
   }
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
@@ -3693,8 +3744,7 @@ export async function startMergeOrchestrator(
         if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
           // The worker may have picked up a later leader commit that the leader dropped since. It contains such commits
           // rightly only if the leader has all of their changes again.
-          const staleBaseSha = formerLeaderCommit(tips);
-          if (staleBaseSha && !formerLeaderCommitRestored(staleBaseSha, leaderSha)) continue;
+          if (holdsDroppedLeaderCommit(tips)) continue;
           setWorkerBase(entry, baseSha);
           entry.withdrawnBaseSha = undefined;
           return 'eligible';
