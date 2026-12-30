@@ -53514,6 +53514,47 @@ function listTipRefs(cwd, teamName) {
   }
   return refs;
 }
+function withdrawnRefPrefix(cwd, teamName) {
+  return `${mergedTipRefPrefix(cwd, teamName)}withdrawn/`;
+}
+function loadWithdrawnCommits(cwd, teamName) {
+  const prefix = withdrawnRefPrefix(cwd, teamName);
+  const shas = gitOutput(cwd, "for-each-ref", "--format=%(refname)", prefix).split("\n").map((ref) => ref.trim().slice(prefix.length)).filter((sha) => MERGED_TIP_SHA.test(sha));
+  const missing = missingObjects(cwd, shas);
+  return shas.filter((sha) => !missing.has(sha));
+}
+function pinWithdrawnCommits(cwd, teamName, shas) {
+  const prefix = withdrawnRefPrefix(cwd, teamName);
+  (0, import_node_child_process8.execFileSync)("git", ["update-ref", "--stdin"], {
+    cwd,
+    input: shas.map((sha) => `update ${prefix}${sha} ${sha}
+`).join(""),
+    encoding: "utf-8",
+    stdio: "pipe",
+    windowsHide: true
+  });
+}
+function heldWorkerRefPrefix(cwd, teamName) {
+  return `${mergedTipRefPrefix(cwd, teamName)}held/`;
+}
+function loadHeldWorkers(cwd, teamName) {
+  const prefix = heldWorkerRefPrefix(cwd, teamName);
+  return gitOutput(cwd, "for-each-ref", "--format=%(refname)", prefix).split("\n").map((ref) => ref.trim().slice(prefix.length)).filter(Boolean);
+}
+function pinHeldWorker(cwd, teamName, workerName, workerSha) {
+  try {
+    gitOutput(cwd, "update-ref", `${heldWorkerRefPrefix(cwd, teamName)}${sanitizeName(workerName)}`, workerSha);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function unpinHeldWorker(cwd, teamName, workerName) {
+  try {
+    gitOutput(cwd, "update-ref", "-d", `${heldWorkerRefPrefix(cwd, teamName)}${sanitizeName(workerName)}`);
+  } catch {
+  }
+}
 function missingObjects(cwd, shas) {
   if (shas.length === 0) return /* @__PURE__ */ new Set();
   const unique3 = Array.from(new Set(shas));
@@ -291520,8 +291561,8 @@ function remerge(repoRoot5, base, commit, ontoSha) {
   if (conflicts2.length === 0) return "same";
   return driverSettles(repoRoot5, conflicts2, ontoSha) ? "altered" : "conflict";
 }
-function addedLines(repoRoot5, from, to) {
-  const lines2 = /* @__PURE__ */ new Set();
+function addedLines(repoRoot5, from, to, gap = 0) {
+  const files = [];
   let inHunk = false;
   for (const line of git13(
     repoRoot5,
@@ -291530,6 +291571,7 @@ function addedLines(repoRoot5, from, to) {
     "-p",
     "--text",
     "--unified=0",
+    `--inter-hunk-context=${gap}`,
     "--no-renames",
     "--no-ext-diff",
     "--no-textconv",
@@ -291538,21 +291580,62 @@ function addedLines(repoRoot5, from, to) {
     from,
     to
   ).toString("utf-8").split("\n")) {
-    if (line.startsWith("@@")) inHunk = true;
-    else if (line.startsWith("diff ")) inHunk = false;
-    else if (inHunk && line.startsWith("+") && line.trim() !== "+") lines2.add(line.slice(1).trim());
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      files.at(-1).push([]);
+    } else if (line.startsWith("diff ")) {
+      inHunk = false;
+      files.push([]);
+    } else if (inHunk && line.startsWith("+") && line.trim() !== "+") files.at(-1).at(-1).push(line.slice(1).trim());
   }
-  return lines2;
+  return files;
 }
 function addsLinesOf(repoRoot5, commits, base, tip) {
-  const added = addedLines(repoRoot5, base, tip);
+  const added = new Set(addedLines(repoRoot5, base, tip).flat(2));
   return commits.some((commit) => {
-    const lines2 = Array.from(addedLines(repoRoot5, `${commit}^`, commit));
-    const telling = lines2.filter((line) => line.length >= TELLING_LINE_LENGTH);
-    return (telling.length > 0 ? telling : lines2).some((line) => added.has(line));
+    const lines2 = addedLines(repoRoot5, `${commit}^`, commit).flat(2);
+    return (lines2.some(isTelling) ? lines2.filter(isTelling) : lines2).some((line) => added.has(line));
   });
 }
-var import_node_child_process82, import_node_fs228, import_node_os49, import_node_path237, MAX_BUFFER, TELLING_LINE_LENGTH;
+function hasLine(repoRoot5, commit, line) {
+  const part = line.split(/[\0\uFFFD]/).reduce((longest, next) => next.length > longest.length ? next : longest).slice(0, SEARCH_TEXT_LENGTH).replace(/[\uD800-\uDBFF]$/, "");
+  if (part === "") return false;
+  try {
+    return git13(
+      repoRoot5,
+      "-c",
+      "grep.lineNumber=false",
+      "-c",
+      "grep.column=false",
+      "-c",
+      "color.grep=false",
+      "grep",
+      "-h",
+      "-a",
+      "-F",
+      "-e",
+      part,
+      commit
+    ).toString("utf-8").split("\n").some((found) => found.trim() === line);
+  } catch (err) {
+    if (err.status === 1) return false;
+    throw err;
+  }
+}
+function movesLinesOf(repoRoot5, commit, base, tip) {
+  const added = addedLines(repoRoot5, base, tip, MOVED_BLOCK_GAP).flat();
+  return addedLines(repoRoot5, `${commit}^`, commit).flat().some((hunk) => {
+    const counts = hunk.some(isTelling) ? isTelling : () => true;
+    const lines2 = hunk.filter(counts);
+    const length = Math.min(MOVED_RUN_LENGTH, lines2.length);
+    if (length === 0) return false;
+    const runs2 = (from) => from.slice(length - 1).map((_, index) => from.slice(index, index + length).join("\n"));
+    const known = new Set(runs2(lines2));
+    if (!added.some((block2) => runs2(block2.filter(counts)).some((run13) => known.has(run13)))) return false;
+    return length === MOVED_RUN_LENGTH && counts === isTelling || lines2.some((line) => !hasLine(repoRoot5, `${commit}^`, line));
+  });
+}
+var import_node_child_process82, import_node_fs228, import_node_os49, import_node_path237, MAX_BUFFER, TELLING_LINE_LENGTH, isTelling, MOVED_RUN_LENGTH, MOVED_BLOCK_GAP, SEARCH_TEXT_LENGTH;
 var init_undone_change = __esm({
   "src/team/undone-change.ts"() {
     "use strict";
@@ -291562,6 +291645,10 @@ var init_undone_change = __esm({
     import_node_path237 = require("node:path");
     MAX_BUFFER = 256 * 1024 * 1024;
     TELLING_LINE_LENGTH = 8;
+    isTelling = (line) => line.length >= TELLING_LINE_LENGTH;
+    MOVED_RUN_LENGTH = 3;
+    MOVED_BLOCK_GAP = 3;
+    SEARCH_TEXT_LENGTH = 1e3;
   }
 });
 
@@ -291638,13 +291725,10 @@ function commitsWithPatch(patches, patchId) {
   return Array.from(patches.byCommit).filter(([, id]) => id === patchId).map(([sha]) => sha);
 }
 function computePatchSet(cwd, include, exclude, contextLines) {
-  const diff = (0, import_node_child_process83.execFileSync)("git", [
-    "log",
-    ...PATCH_LOG_OPTIONS,
-    `--unified=${contextLines}`,
-    include,
-    `^${exclude}`
-  ], {
+  return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
+}
+function readPatchSet(cwd, args) {
+  const diff = (0, import_node_child_process83.execFileSync)("git", ["log", ...PATCH_LOG_OPTIONS, ...args], {
     cwd,
     encoding: "utf-8",
     stdio: "pipe",
@@ -291900,6 +291984,8 @@ async function startMergeOrchestrator(config5) {
   ensureMergerWorktree(config5.repoRoot, mergerPath, leaderBranchName);
   await ensureLeaderInbox(config5.teamName, config5.cwd);
   const mergedTips = new Set(loadMergedTips(config5.repoRoot, config5.teamName, leaderBranchName));
+  const withdrawnCommits = new Set(loadWithdrawnCommits(config5.repoRoot, config5.teamName));
+  const heldWorkers = new Map(loadHeldWorkers(config5.repoRoot, config5.teamName).map((name) => [name, true]));
   const persistedPath = persistedStatePath(config5.repoRoot, config5.teamName);
   const service = config5.serviceGeneration === void 0 || config5.serviceAttemptId === void 0 ? void 0 : { generation: config5.serviceGeneration, attemptId: config5.serviceAttemptId };
   const live = liveServiceOwners.get(config5.teamName);
@@ -292010,6 +292096,9 @@ async function startMergeOrchestrator(config5) {
     if (status2 !== "withdrawn") {
       entry2.withdrawnReported = false;
       entry2.withdrawnBaseSha = void 0;
+      if (status2 !== "unknown" && heldWorkers.delete(sanitizeName(entry2.workerName))) {
+        unpinHeldWorker(config5.repoRoot, config5.teamName, entry2.workerName);
+      }
       if (status2 === "unknown") {
         const told2 = entry2.rewrittenBaseReported !== void 0 || entry2.lookalikeReported !== void 0;
         if (!told2 || !entry2.heldTipSha || !isAncestor6(entry2.heldTipSha, tips.workerSha)) {
@@ -292022,6 +292111,12 @@ async function startMergeOrchestrator(config5) {
       return;
     }
     entry2.withdrawnBaseSha = tips.leaderSha;
+    const heldName = sanitizeName(entry2.workerName);
+    if (!heldWorkers.get(heldName)) {
+      const saved2 = pinHeldWorker(config5.repoRoot, config5.teamName, entry2.workerName, tips.workerSha);
+      heldWorkers.set(heldName, saved2);
+      if (!saved2) entry2.noticeOwed = true;
+    }
     if (entry2.withdrawnReported) return;
     const told = await tellLeader(entry2, formatWorkerWithdrawnMessage({
       workerName: entry2.workerName,
@@ -292133,7 +292228,8 @@ async function startMergeOrchestrator(config5) {
   function stillInWorker(commits, { workerSha, leaderSha }) {
     if (commits.some((sha) => remerge(config5.repoRoot, sha, `${sha}^`, workerSha) !== "same")) return true;
     const bases = mergeBases(workerSha, leaderSha);
-    return bases.length === 0 || bases.some((base) => addsLinesOf(config5.repoRoot, commits, base, workerSha));
+    if (bases.length === 0) return true;
+    return bases.some((base) => addsLinesOf(config5.repoRoot, commits, base, workerSha));
   }
   function carriesWithdrawnWork(outsideLeader, workerSha, leaderSha) {
     let workerPatches;
@@ -292152,6 +292248,27 @@ async function startMergeOrchestrator(config5) {
       for (const base of sharedBases) {
         if (!recordedPatches.byCommit.has(base)) return true;
       }
+    }
+    return false;
+  }
+  function withdrawnCommitsMergedWithoutChange(workerSha, leaderSha, mergeCommit) {
+    const commits = /* @__PURE__ */ new Set();
+    for (const mergedSha of mergedTips) {
+      if (isAncestor6(mergedSha, leaderSha)) continue;
+      const workerPatches = patchSetNotIn(workerSha, leaderSha);
+      for (const patchId of patchSetNotIn(mergedSha, leaderSha).ids) {
+        for (const sha of commitsWithPatch(workerPatches, patchId)) commits.add(sha);
+      }
+    }
+    return Array.from(commits).filter((sha) => remerge(config5.repoRoot, `${sha}^`, sha, mergeCommit) !== "same");
+  }
+  function movesWithdrawnLines(entry2, { workerSha, leaderSha }) {
+    let bases;
+    for (const sha of withdrawnCommits) {
+      if (!isAncestor6(sha, leaderSha) || remerge(config5.repoRoot, `${sha}^`, sha, leaderSha) === "same") continue;
+      bases ??= mergeBases(workerSha, leaderSha);
+      const carried = bases.some((base) => (heldWorkers.has(sanitizeName(entry2.workerName)) || isAncestor6(sha, base) && remerge(config5.repoRoot, `${sha}^`, sha, base) === "same") && movesLinesOf(config5.repoRoot, sha, base, workerSha));
+      if (carried && movesLinesOf(config5.repoRoot, sha, leaderSha, workerSha)) return true;
     }
     return false;
   }
@@ -292243,7 +292360,7 @@ async function startMergeOrchestrator(config5) {
       const sharedBases = bases.filter((base) => !isAncestor6(base, leaderSha));
       outsideLeader.push({ sha: mergedSha, sharedBases });
     }
-    if (outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) {
+    if (outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha) || movesWithdrawnLines(entry2, tips)) {
       return "withdrawn";
     }
     if (isInheritedTip(entry2, workerSha)) {
@@ -292494,6 +292611,11 @@ async function startMergeOrchestrator(config5) {
           return draining && !tipsMatch(entry2, tips) ? "worker-base-unknown" : "merge-conflict";
         }
         if (!result.mergeCommit) return "worker-base-unknown";
+        const withdrawn = withdrawnCommitsMergedWithoutChange(workerSha, tips.leaderSha, result.mergeCommit).filter((sha) => !withdrawnCommits.has(sha));
+        if (withdrawn.length > 0) {
+          pinWithdrawnCommits(config5.repoRoot, config5.teamName, withdrawn);
+          for (const sha of withdrawn) withdrawnCommits.add(sha);
+        }
         const pendingRecord = pinPendingMergedTip(config5.repoRoot, config5.teamName, workerSha, result.mergeCommit, leaderBranchName);
         if (pendingRecord === "failed") throw new Error("merged_tip_ref_failed");
         const dropPending = () => {

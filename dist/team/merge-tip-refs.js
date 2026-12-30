@@ -11,6 +11,11 @@
 // the ref name still names the worker tip while its target is the merge commit.
 // After the leader contains the merge it is settled to point at the worker tip.
 // A pending ref whose merge never reached the leader is removed on settlement.
+//
+// <team>/withdrawn/<sha> records a commit that the leader had withdrawn and that a merge brought back into its history
+// without its change, because the merged worker had reverted it.
+//
+// <team>/held/<worker> records that a worker is held for withdrawn work. Its history can stop showing that after a rebase.
 import { execFileSync } from 'node:child_process';
 import { sanitizeName } from './team-name.js';
 import { teamWorkspaceHash } from './state-paths.js';
@@ -98,6 +103,56 @@ function listTipRefs(cwd, teamName) {
         refs.push({ ref, tip, target });
     }
     return refs;
+}
+function withdrawnRefPrefix(cwd, teamName) {
+    return `${mergedTipRefPrefix(cwd, teamName)}withdrawn/`;
+}
+/** Withdrawn commits that a merge brought back into the leader's history without their change. Throws when Git cannot list them. */
+export function loadWithdrawnCommits(cwd, teamName) {
+    const prefix = withdrawnRefPrefix(cwd, teamName);
+    const shas = gitOutput(cwd, 'for-each-ref', '--format=%(refname)', prefix).split('\n')
+        .map((ref) => ref.trim().slice(prefix.length)).filter((sha) => MERGED_TIP_SHA.test(sha));
+    const missing = missingObjects(cwd, shas);
+    return shas.filter((sha) => !missing.has(sha));
+}
+/** Records withdrawn commits before the merge that contains them can land. Throws when Git refuses, so the merge must not land. */
+export function pinWithdrawnCommits(cwd, teamName, shas) {
+    const prefix = withdrawnRefPrefix(cwd, teamName);
+    execFileSync('git', ['update-ref', '--stdin'], {
+        cwd,
+        input: shas.map((sha) => `update ${prefix}${sha} ${sha}\n`).join(''),
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+    });
+}
+function heldWorkerRefPrefix(cwd, teamName) {
+    return `${mergedTipRefPrefix(cwd, teamName)}held/`;
+}
+/** Sanitized names of the workers recorded as held for withdrawn work. Throws when Git cannot list them. */
+export function loadHeldWorkers(cwd, teamName) {
+    const prefix = heldWorkerRefPrefix(cwd, teamName);
+    return gitOutput(cwd, 'for-each-ref', '--format=%(refname)', prefix).split('\n')
+        .map((ref) => ref.trim().slice(prefix.length)).filter(Boolean);
+}
+/** Records that a worker is held. Returns false when Git refuses the ref, so the caller can try again. */
+export function pinHeldWorker(cwd, teamName, workerName, workerSha) {
+    try {
+        gitOutput(cwd, 'update-ref', `${heldWorkerRefPrefix(cwd, teamName)}${sanitizeName(workerName)}`, workerSha);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** Best effort: a record that stays can only hold a worker that adds withdrawn lines again. */
+export function unpinHeldWorker(cwd, teamName, workerName) {
+    try {
+        gitOutput(cwd, 'update-ref', '-d', `${heldWorkerRefPrefix(cwd, teamName)}${sanitizeName(workerName)}`);
+    }
+    catch {
+        // Left in place.
+    }
 }
 function missingObjects(cwd, shas) {
     if (shas.length === 0)

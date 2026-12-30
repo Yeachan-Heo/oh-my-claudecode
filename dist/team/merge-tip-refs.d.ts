@@ -1,4 +1,14 @@
 export declare function mergedTipRef(cwd: string, teamName: string, sha: string): string;
+/** Withdrawn commits that a merge brought back into the leader's history without their change. Throws when Git cannot list them. */
+export declare function loadWithdrawnCommits(cwd: string, teamName: string): string[];
+/** Records withdrawn commits before the merge that contains them can land. Throws when Git refuses, so the merge must not land. */
+export declare function pinWithdrawnCommits(cwd: string, teamName: string, shas: string[]): void;
+/** Sanitized names of the workers recorded as held for withdrawn work. Throws when Git cannot list them. */
+export declare function loadHeldWorkers(cwd: string, teamName: string): string[];
+/** Records that a worker is held. Returns false when Git refuses the ref, so the caller can try again. */
+export declare function pinHeldWorker(cwd: string, teamName: string, workerName: string, workerSha: string): boolean;
+/** Best effort: a record that stays can only hold a worker that adds withdrawn lines again. */
+export declare function unpinHeldWorker(cwd: string, teamName: string, workerName: string): void;
 /**
  * Loads the recorded merged tips for a team and settles pending records left by
  * a crash or a failed merge.
