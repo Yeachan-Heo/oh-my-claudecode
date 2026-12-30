@@ -646,7 +646,7 @@ function formatWorkerBaseRewrittenMessage(input: {
     '',
     ...steps.map((step, index) => `${index + 1}. ${step}`),
     '',
-    `If \`${input.leaderBranch}\` lost those commits by mistake, bring the original commits back there instead (a reset or a merge, not a cherry-pick).`,
+    `If \`${input.leaderBranch}\` lost those commits by mistake, bring the original commits back there instead (a merge, or a reset only if the branch has no newer commits; not a cherry-pick).`,
   ].join('\n');
 }
 
@@ -662,7 +662,8 @@ function formatWorkerLookalikeMessage(input: {
     `Commit ${input.lookalike.workerCommit} on \`${input.workerBranch}\` makes the same edit as ${input.lookalike.undoneCommit}, which was merged and then undone on \`${input.leaderBranch}\`. The lines around it differ, so it can be a rebased copy or a separate change.`,
     '',
     `1. If it is an unwanted copy, remove that commit from \`${input.workerBranch}\`. Keep it if it is a separate change or the edit is wanted again.`,
-    `2. In the leader's worktree, run \`git merge ${input.workerBranch}\`. Automatic merging of ${input.workerName} resumes after that, not after step 1 alone.`,
+    `2. Check \`git log ${input.leaderBranch}..${input.workerBranch}\`: it must not list other commits dropped from \`${input.leaderBranch}\` on purpose.`,
+    `3. If ${input.workerName} is still not merged, run \`git merge ${input.workerBranch}\` in the leader's worktree. Automatic merging resumes after that.`,
   ].join('\n');
 }
 
@@ -770,11 +771,12 @@ export async function startMergeOrchestrator(
       await logEvent({ type: 'worker_withdrawn', worker: entry.workerName, reason: 'same_edit_other_context' });
       return;
     }
-    // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
-    if (!baseSha || entry.rewrittenBaseReported === baseSha || mergedTips.has(tips.workerSha)) return;
+    if (!baseSha || entry.rewrittenBaseReported === baseSha) return;
     let staleBaseSha: string | undefined;
     try {
       if (isAncestor(baseSha, tips.leaderSha)) return;
+      // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
+      if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
       staleBaseSha = formerLeaderCommit(tips);
     } catch {
       // Git could not tell; the next check of this worker tries again.

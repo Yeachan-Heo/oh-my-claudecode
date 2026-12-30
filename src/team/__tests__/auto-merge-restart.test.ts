@@ -1821,6 +1821,8 @@ describe('M6: restart recovery', () => {
     expect(leaderInbox()).toContain(`makes the same edit as ${merged}`);
     await handle.pollOnce();
     expect(leaderInbox().split('makes the same edit as').length - 1).toBe(1);
+    expect(leaderInbox()).toContain(`git merge ${worker.branch}`);
+    expect(events().filter((event) => event.type === 'worker_base_rewritten')).toHaveLength(0);
 
     // The leader accepts the edit by hand, and automatic merging resumes.
     git(config.repoRoot, 'merge', '--no-edit', worker.branch);
