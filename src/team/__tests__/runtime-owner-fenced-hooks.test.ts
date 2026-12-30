@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup,
 } from '../runtime-owner-process-tree.js';
-import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxBootId, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
 const DEAD_OWNER_PID = 2_147_483_647;
@@ -92,6 +92,63 @@ async function waitForSessionLeader(pid: number): Promise<void> {
     const stat = readLinuxProcStat(pid);
     return stat !== null && stat.session === pid && stat.state !== 'Z' && stat.state !== 'X';
   });
+}
+
+
+async function waitForHookMarker(pid: number, instanceId: string): Promise<void> {
+  await waitFor(() => {
+    try {
+      return readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
+        .includes(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId}`);
+    } catch {
+      return false;
+    }
+  });
+}
+
+interface ReplacementFixture {
+  child: ChildProcess;
+  pid: number;
+  childPid: number;
+}
+
+async function spawnMarkedReplacement(cwd: string, instanceId: string): Promise<ReplacementFixture> {
+  const script = `
+    const { spawn } = require('node:child_process');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    process.stdout.write(String(child.pid) + '\\n');
+    setInterval(() => {}, 1000);
+  `;
+  const child = track(spawn(process.execPath, ['-e', script], {
+    cwd,
+    detached: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId },
+  }));
+  const pid = child.pid!;
+  let output = '';
+  const childPid = await new Promise<number>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('replacement did not report child')), 5_000);
+    child.once('error', error => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      output += chunk;
+      const match = /^(\d+)\s*\n/.exec(output);
+      if (!match) return;
+      clearTimeout(timer);
+      resolve(Number(match[1]));
+    });
+  });
+  await waitFor(() => {
+    const stat = readLinuxProcStat(pid);
+    const childStat = readLinuxProcStat(childPid);
+    return stat !== null && stat.session === pid && childStat !== null
+      && childStat.pgid === pid && childStat.session === pid;
+  });
+  return { child, pid, childPid };
 }
 
 describe.skipIf(process.platform !== 'linux')('fenced owner hooks that left the owner session', () => {
@@ -226,5 +283,107 @@ describe.skipIf(process.platform !== 'linux')('fenced owner hooks that left the 
     expect(readLinuxProcStat(daemon.pid)?.state).not.toMatch(/^[ZX]$/);
     expect(() => process.kill(daemon.pid, 0)).not.toThrow();
     expect(readLinuxProcStat(terminalPid)?.tty).not.toBe(0);
+  }, 20_000);
+
+  it('finds and kills a surviving marked hook when the owner PID was reused, leaving the replacement group alive', async () => {
+    const root = tempDir('omc-reused-owner-hook-');
+    const instanceId = 'reused-owner-hook';
+    const bootId = readLinuxBootId();
+    if (!bootId) throw new Error('linux boot id unavailable');
+    const hook = spawnSetsidHook(root, process.env, instanceId);
+    await waitForSessionLeader(hook.pid);
+    await waitForHookMarker(hook.pid, instanceId);
+    const replacement = await spawnMarkedReplacement(root, instanceId);
+
+    const processStartedAt = 'linux:1';
+    const strictStartedAt = `linux:${bootId}:1`;
+    const state = inspectServiceOwnerGroup(
+      replacement.pid, processStartedAt, strictStartedAt, [root], instanceId,
+    );
+    expect(state).toMatchObject({ status: 'ours-running', pids: expect.arrayContaining([hook.pid]) });
+    const pids = 'pids' in state ? state.pids ?? [] : [];
+    expect(pids).not.toContain(replacement.pid);
+    expect(pids).not.toContain(replacement.childPid);
+    expect(isServiceOwnerGroupConfirmedStopped(
+      replacement.pid, processStartedAt, strictStartedAt, [root], instanceId,
+    )).toBe(false);
+
+    await expect(terminateServiceOwnerProcessGroup(
+      replacement.pid, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+    )).resolves.toBe('terminated');
+    await hook.exit;
+    await waitFor(() => readLinuxProcStat(hook.pid) === null);
+    expect(readLinuxProcStat(replacement.pid)?.state).not.toMatch(/^[ZX]$/);
+    expect(readLinuxProcStat(replacement.childPid)?.state).not.toMatch(/^[ZX]$/);
+    expect(() => process.kill(replacement.pid, 0)).not.toThrow();
+    expect(() => process.kill(replacement.childPid, 0)).not.toThrow();
+    expect(inspectServiceOwnerGroup(
+      replacement.pid, processStartedAt, strictStartedAt, [root], instanceId,
+    )).toEqual({ status: 'stopped' });
+  }, 20_000);
+
+  it('scans for surviving marked hooks when the owner PID was reused without a strict identity', async () => {
+    const root = tempDir('omc-reused-owner-nostrict-');
+    const instanceId = 'reused-owner-nostrict';
+    const hook = spawnSetsidHook(root, process.env, instanceId);
+    await waitForSessionLeader(hook.pid);
+    await waitForHookMarker(hook.pid, instanceId);
+    const replacement = await spawnMarkedReplacement(root, instanceId);
+
+    const processStartedAt = 'linux:1';
+    const state = inspectServiceOwnerGroup(
+      replacement.pid, processStartedAt, undefined, [root], instanceId,
+    );
+    expect(state).toMatchObject({ status: 'ours-running', pids: expect.arrayContaining([hook.pid]) });
+    const pids = 'pids' in state ? state.pids ?? [] : [];
+    expect(pids).not.toContain(replacement.pid);
+    expect(pids).not.toContain(replacement.childPid);
+
+    await expect(terminateServiceOwnerProcessGroup(
+      replacement.pid, processStartedAt, undefined, 5_000, [root], instanceId,
+    )).resolves.toBe('terminated');
+    await hook.exit;
+    await waitFor(() => readLinuxProcStat(hook.pid) === null);
+    expect(() => process.kill(replacement.pid, 0)).not.toThrow();
+    expect(() => process.kill(replacement.childPid, 0)).not.toThrow();
+    expect(inspectServiceOwnerGroup(
+      replacement.pid, processStartedAt, undefined, [root], instanceId,
+    )).toEqual({ status: 'stopped' });
+  }, 20_000);
+
+  it('reports stopped for a reused owner PID with no surviving marked hook and leaves the replacement alive', async () => {
+    const root = tempDir('omc-reused-owner-clean-');
+    const instanceId = 'reused-owner-clean';
+    const bootId = readLinuxBootId();
+    if (!bootId) throw new Error('linux boot id unavailable');
+    const replacement = await spawnMarkedReplacement(root, instanceId);
+
+    const processStartedAt = 'linux:1';
+    const strictStartedAt = `linux:${bootId}:1`;
+    expect(inspectServiceOwnerGroup(
+      replacement.pid, processStartedAt, strictStartedAt, [root], instanceId,
+    )).toEqual({ status: 'stopped' });
+    await expect(terminateServiceOwnerProcessGroup(
+      replacement.pid, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+    )).resolves.toBe('already-dead');
+    expect(() => process.kill(replacement.pid, 0)).not.toThrow();
+    expect(() => process.kill(replacement.childPid, 0)).not.toThrow();
+  }, 20_000);
+
+  it('scans for marked hooks when the owner PID was reused by this process', async () => {
+    const root = tempDir('omc-reused-self-hook-');
+    const instanceId = 'reused-self-hook';
+    const bootId = readLinuxBootId();
+    if (!bootId) throw new Error('linux boot id unavailable');
+    const hook = spawnSetsidHook(root, process.env, instanceId);
+    await waitForSessionLeader(hook.pid);
+    await waitForHookMarker(hook.pid, instanceId);
+
+    const state = inspectServiceOwnerGroup(
+      process.pid, 'linux:1', `linux:${bootId}:1`, [root], instanceId,
+    );
+    expect(state).toMatchObject({ status: 'ours-running', pids: expect.arrayContaining([hook.pid]) });
+    const pids = 'pids' in state ? state.pids ?? [] : [];
+    expect(pids).not.toContain(process.pid);
   }, 20_000);
 });
