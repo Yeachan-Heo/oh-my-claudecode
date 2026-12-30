@@ -169,7 +169,7 @@ Examples:
       }
       const rejectedVerify = (options.verify ?? []).filter((command) => afkFeedbackCommands([command]).length === 0);
       if (rejectedVerify.length > 0) {
-        console.error(`ralph afk refused: --verify command(s) not accepted by the gate (start with a letter, use only letters, digits, spaces and _.:/=%@-, at most ${MAX_VERIFY_COMMAND_LENGTH} characters): ${rejectedVerify.map(terminalText).join('; ')}`);
+        console.error(`ralph afk refused: --verify command(s) not accepted by the gate (start with a letter, use only letters, digits, spaces and _.:/=%@-, at most ${MAX_VERIFY_COMMAND_LENGTH} characters): ${rejectedVerify.map(commandText).join('; ')}`);
         process.exitCode = 1;
         return;
       }
@@ -201,7 +201,7 @@ Examples:
         return;
       }
       console.log(`ralph afk launched (session ${sessionId})`);
-      console.log(`cwd ${process.cwd()}; verify: ${(options.verify ?? []).length > 0 ? options.verify.map(terminalText).join(', ') : '(none declared)'}`);
+      console.log(`cwd ${process.cwd()}; verify: ${(options.verify ?? []).length > 0 ? options.verify.map(commandText).join(', ') : '(none declared)'}`);
       if (materialized?.status === 'created') console.log(`ralph skill materialized: ${materialized.path} (consider gitignoring .claude/)`);
     });
 
@@ -416,7 +416,7 @@ Examples:
       }
       const rejectedFeedback = declaredFeedback.filter((command) => afkFeedbackCommands([command]).length === 0);
       if (rejectedFeedback.length > 0) {
-        report(`launch refused — feedback command(s) not accepted by the gate: ${rejectedFeedback.map(terminalText).join('; ')}`);
+        report(`launch refused — feedback command(s) not accepted by the gate: ${rejectedFeedback.map(commandText).join('; ')}`);
         process.exitCode = 1;
         return;
       }
@@ -524,6 +524,16 @@ interface FeedbackApprovalRecord {
   approvedAt: string;
 }
 
+/**
+ * A command as the user must see it before approving: every character that is invisible or reorders text is shown as an
+ * escape. Stricter than `terminalText`, which other commands use for prose, where joiners belong to words and emoji.
+ */
+function commandText(value: string): string {
+  return terminalText(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, (character) => (
+    `\\u{${character.codePointAt(0)!.toString(16)}}`
+  ));
+}
+
 /** Approval state lives in the user config dir, never in the repository it is meant to protect. */
 function feedbackApprovalPath(directory: string): string {
   const root = resolve(directory);
@@ -585,8 +595,8 @@ function describeFeedbackSource(source: FeedbackCommandSource | undefined): stri
 function printFeedbackPlan(commands: readonly string[], source: FeedbackCommandSource | undefined, stream: 'stdout' | 'stderr', approvalCode?: string): void {
   if (commands.length === 0) return;
   const write = stream === 'stderr' ? (line: string) => console.error(line) : (line: string) => console.log(line);
-  write(`ralph verify: ${commands.length} feedback command(s) from ${terminalText(describeFeedbackSource(source))}:`);
-  for (const command of commands) write(`  ${terminalText(command)}`);
+  write(`ralph verify: ${commands.length} feedback command(s) from ${commandText(describeFeedbackSource(source))}:`);
+  for (const command of commands) write(`  ${commandText(command)}`);
   if (approvalCode) write(`  approval code: ${approvalCode}`);
 }
 
@@ -631,7 +641,7 @@ export function loopGateCommands(directory: string): LoopGate {
   if (commands.length !== declared.length) {
     // A command the gate would not run is an error, not a silent drop: the loop never passes with fewer checks than the PRD declares.
     const rejected = declared.filter((command) => afkFeedbackCommands([command]).length === 0);
-    const reason = rejected.length > 0 ? rejected.map(terminalText).join('; ') : `more than ${MAX_VERIFY_COMMANDS} commands`;
+    const reason = rejected.length > 0 ? rejected.map(commandText).join('; ') : `more than ${MAX_VERIFY_COMMANDS} commands`;
     return { commands: [], prd: prd ?? null, error: `the PRD's feedbackCommands are not all accepted by the loop gate (${reason})` };
   }
   return { commands, prd: prd ?? null };
@@ -855,7 +865,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
   if (requiresApproval && approvalCode) {
     const approval = readFeedbackApproval(directory);
     const approved = approval !== null && approval.code === approvalCode && sameCommands(approval.commands, commands);
-    const safeCommands = commands.map(terminalText);
+    const safeCommands = commands.map(commandText);
     const refuse = (message: string): number => {
       console.error(`omc ralph verify refused: ${message}`);
       if (options.json) {
@@ -871,7 +881,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         return refuse(`--approve requires the approval code printed with the current repository-supplied feedback commands (approval code: ${approvalCode})`);
       }
       if (supplied !== approvalCode) {
-        return refuse(`the approval code does not match the current repository-supplied feedback commands (approval code: ${approvalCode}); review the commands and their source (${terminalText(describeFeedbackSource(resolution.source))}) and run omc ralph verify --approve ${approvalCode}`);
+        return refuse(`the approval code does not match the current repository-supplied feedback commands (approval code: ${approvalCode}); review the commands and their source (${commandText(describeFeedbackSource(resolution.source))}) and run omc ralph verify --approve ${approvalCode}`);
       }
       if (!writeFeedbackApproval(directory, approvalCode, commands, describeFeedbackSource(resolution.source), now)) {
         return refuse(`could not record approval for the repository-supplied feedback commands (${feedbackApprovalPath(directory)})`);
@@ -884,7 +894,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       const strictNote = process.env.OMC_SECURITY === 'strict'
         ? '; OMC_SECURITY=strict refuses unapproved repository-supplied commands'
         : '';
-      const message = `${reason}${strictNote}; review the commands and their source (${terminalText(describeFeedbackSource(resolution.source))}), then run omc ralph verify --approve ${approvalCode}`;
+      const message = `${reason}${strictNote}; review the commands and their source (${commandText(describeFeedbackSource(resolution.source))}), then run omc ralph verify --approve ${approvalCode}`;
       return refuse(message);
     }
   }
@@ -940,7 +950,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       for (const command of failing) {
         const entry = current[command];
         const state = entry.timedOut ? 'timed out' : entry.unrunnable ? 'could not run' : entry.exitCode !== undefined ? `exit ${entry.exitCode}` : 'no exit code';
-        console.log(`  failed (${state}): ${terminalText(command)}`);
+        console.log(`  failed (${state}): ${commandText(command)}`);
         for (const signature of entry.signatures) console.log(`    ${signature}`);
       }
       return 1;
@@ -949,7 +959,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       const result = path ? recordBaseline(path, current, now) : { written: false, added: 0, removed: 0 };
       const { written, previousPath } = result;
       const transitionNote = result.becameUnrunnable?.length
-        ? `, ${result.becameUnrunnable.length} command${result.becameUnrunnable.length === 1 ? '' : 's'} became unrunnable (${result.becameUnrunnable.map(terminalText).join(', ')})`
+        ? `, ${result.becameUnrunnable.length} command${result.becameUnrunnable.length === 1 ? '' : 's'} became unrunnable (${result.becameUnrunnable.map(commandText).join(', ')})`
         : '';
       const note = written
         ? previousPath
@@ -958,7 +968,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         : path
           ? 'could not write a baseline'
           : 'could not write a baseline (no session id; pass --session)';
-      if (options.json) console.log(JSON.stringify({ sessionId: sessionId || null, baselineWritten: written, previousPath: previousPath ?? null, added: result.added, removed: result.removed, becameUnrunnable: (result.becameUnrunnable ?? []).map(terminalText), commands: commands.map(terminalText), signatures: Object.fromEntries(Object.entries(current).map(([c, e]) => [terminalText(c), e.signatures.length])), unrunnableCommands: unrunnableCommands.map(terminalText) }));
+      if (options.json) console.log(JSON.stringify({ sessionId: sessionId || null, baselineWritten: written, previousPath: previousPath ?? null, added: result.added, removed: result.removed, becameUnrunnable: (result.becameUnrunnable ?? []).map(commandText), commands: commands.map(commandText), signatures: Object.fromEntries(Object.entries(current).map(([c, e]) => [commandText(c), e.signatures.length])), unrunnableCommands: unrunnableCommands.map(commandText) }));
       else console.log(`ralph verify: ${note}`);
       return written ? 0 : 1;
     }
@@ -982,12 +992,12 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     // When no feedback commands exist, still emit JSON with closeout judgment.
     if (options.json) {
       const noCommandsNote = commands.length === 0 ? 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts' : null;
-      console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands: commands.map(terminalText), newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands: unrunnableCommands.map(terminalText), timedOutCommands: timedOutCommands.map(terminalText), reusedCommands: reusedCommands.map(terminalText), closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
+      console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands: commands.map(commandText), newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands: unrunnableCommands.map(commandText), timedOutCommands: timedOutCommands.map(commandText), reusedCommands: reusedCommands.map(commandText), closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
       const failed = diff.newSignatures.length > 0 || timedOutCommands.length > 0 || closeoutBlocked;
       if (!failed) deactivateAfterSuccessfulVerification();
       return failed ? 1 : 0;
     }
-    for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${terminalText(command)}" from ${cachePath} (same HEAD and tree)`);
+    for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${commandText(command)}" from ${cachePath} (same HEAD and tree)`);
     // Report no commands case only when not outputting JSON (JSON case is above).
     if (commands.length === 0) {
       const message = 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts';
@@ -1005,7 +1015,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     if (timedOutCommands.length > 0) {
       const budgetSeconds = Math.round((options.timeoutMs ?? DEFAULT_FEEDBACK_TIMEOUT_MS) / 1000);
       console.log(`ralph verify: ${timedOutCommands.length} feedback command(s) timed out after ${budgetSeconds}s; the gate could not complete`);
-      for (const command of timedOutCommands) console.log(`  timed out: ${terminalText(command)}`);
+      for (const command of timedOutCommands) console.log(`  timed out: ${commandText(command)}`);
       console.log('  raise the budget with --timeout <seconds> or OMC_RALPH_VERIFY_TIMEOUT_SECONDS');
       const otherNew = diff.newSignatures.filter((signature) => !signature.endsWith(': <command timed out>'));
       if (otherNew.length > 0 && gateBaseline) {
@@ -1040,7 +1050,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const stillUnrunnable = unrunnableCommands.filter((command) => gateBaseline.commands[command]?.unrunnable);
     if (stillUnrunnable.length > 0) {
       console.log(`ralph verify: ${stillUnrunnable.length} feedback command(s) remain unrunnable; no comparison was possible`);
-      for (const command of stillUnrunnable) console.log(`  unavailable: ${terminalText(command)}`);
+      for (const command of stillUnrunnable) console.log(`  unavailable: ${commandText(command)}`);
       if (closeoutNote) console.log(`ralph verify: ${closeoutNote}`);
       if (!closeoutBlocked) deactivateAfterSuccessfulVerification();
       return closeoutBlocked ? 1 : 0;

@@ -286,7 +286,7 @@ describe('ralph verify approval code and safe command display', () => {
     const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-escape' }, dir));
     expect(refused.code).toBe(1);
     expect(refused.output).toContain('\\u202e');
-    expect(refused.output).toContain('\\u200b');
+    expect(refused.output).toContain('\\u{200b}');
     expect(refused.output).toContain('\\x1b');
     expect(refused.output).toContain('\\x0d');
     expect(refused.output).toContain('\\x0a');
@@ -302,7 +302,7 @@ describe('ralph verify approval code and safe command display', () => {
     expect(jsonRefused.output).toContain('\\u202e');
     expect(jsonRefused.output).not.toContain('\u202e');
     const parsed = jsonFrom(jsonRefused.output);
-    expect(parsed.refusedCommands).toEqual([command.replace(/\u202e/g, '\\u202e').replace(/\u200b/g, '\\u200b').replace(/\x1b/g, '\\x1b').replace(/\r/g, '\\x0d').replace(/\n/g, '\\x0a')]);
+    expect(parsed.refusedCommands).toEqual([command.replace(/\u202e/g, '\\u202e').replace(/\u200b/g, '\\u{200b}').replace(/\x1b/g, '\\x1b').replace(/\r/g, '\\x0d').replace(/\n/g, '\\x0a')]);
   });
 
   it('includes the approval code in JSON output for a refusal', () => {
@@ -342,6 +342,20 @@ describe('ralph verify approval code and safe command display', () => {
     const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-strict-code', approve: code }, dir));
     expect(accepted.code).toBe(0);
     expect(existsSync(join(dir, 'strict_code_marker.txt'))).toBe(true);
+  });
+
+  it.each([
+    ['zero-width space', '\u200b', '\\u{200b}'],
+    ['line separator', '\u2028', '\\u{2028}'],
+    ['tag character', '\u{e0041}', '\\u{e0041}'],
+    ['variation selector', '\ufe0f', '\\u{fe0f}'],
+  ])('shows a %s in a command as an escape', (_name, hidden, escaped) => {
+    const dir = repo();
+    writePrd(dir, [`echo A${hidden}B`]);
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-invisible' }, dir));
+    expect(refused.code).toBe(1);
+    expect(refused.output).toContain(`echo A${escaped}B`);
+    expect(refused.output).not.toContain(hidden);
   });
 
   it('does not accept an approval supplied by a repository file', () => {
