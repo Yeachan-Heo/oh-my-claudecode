@@ -525,6 +525,83 @@ export async function scaleUpOwned(
           return false;
         }
       };
+      const rebaseScaleUpConfig = (
+        latest: TeamConfig,
+        revision: number,
+        next: TeamConfig,
+      ): TeamConfig => {
+        const rebased = withScaleUpFenceRevision(
+          {
+            ...latest,
+            workers: next.workers,
+            worker_count: next.worker_count,
+            next_worker_index: next.next_worker_index,
+          },
+          revision,
+        );
+        if (next.active_scale_up) {
+          rebased.active_scale_up = {
+            ...next.active_scale_up,
+            state_revision: revision,
+          };
+        }
+        return rebased;
+      };
+      const saveScaleUpConfigWithRebase = async (
+        next: TeamConfig,
+        expectedRevision: number,
+        expectedPhase: TeamScaleUpAttempt["phase"],
+      ): Promise<TeamConfig | null> => {
+        let candidate = next;
+        let expected = expectedRevision;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          let saved = false;
+          try {
+            saved = await saveTeamConfigAtRevision(
+              candidate,
+              expected,
+              leaderCwd,
+            );
+          } catch {
+            return null;
+          }
+          if (saved) return candidate;
+          const latest = await readRevisionedTeamConfig(
+            sanitized,
+            leaderCwd,
+          ).catch(() => null);
+          if (!latest) return null;
+          if ((latest.config.lifecycle_state ?? "active") !== "active")
+            return null;
+          if (
+            !latest.config.instance_id ||
+            latest.config.instance_id.toLowerCase() !==
+              originalInstanceId.toLowerCase()
+          )
+            return null;
+          if (latest.config.active_recovery || latest.config.active_scale_down)
+            return null;
+          const fence = scaleUpAttempt(latest.config);
+          if (
+            !fence ||
+            fence.operation_id !== operationId ||
+            fence.phase !== expectedPhase ||
+            fence.pid !== process.pid ||
+            fence.process_started_at !== processStartedAt ||
+            !fence.instance_id ||
+            fence.instance_id.toLowerCase() !==
+              originalInstanceId.toLowerCase()
+          )
+            return null;
+          expected = latest.stateRevision;
+          candidate = rebaseScaleUpConfig(
+            latest.config,
+            expected + 1,
+            next,
+          );
+        }
+        return null;
+      };
       try {
         config = await withTeamInstanceLifecycleLock(
           leaderCwd,
@@ -1203,11 +1280,16 @@ export async function scaleUpOwned(
             { ...config, next_worker_index: nextIndex },
             configRevision + 1,
           );
-          if (!(await saveScaleUpConfig(advancedConfig, configRevision))) {
+          const savedAdvancedConfig = await saveScaleUpConfigWithRebase(
+            advancedConfig,
+            configRevision,
+            "effects",
+          );
+          if (!savedAdvancedConfig) {
             return { ok: false, error: "team_mutation_busy" };
           }
-          config = advancedConfig;
-          configRevision += 1;
+          config = savedAdvancedConfig;
+          configRevision = savedAdvancedConfig.state_revision ?? configRevision + 1;
           await teamAppendEvent(
             sanitized,
             {
@@ -1523,13 +1605,18 @@ export async function scaleUpOwned(
             },
             configRevision + 1,
           );
-          if (!(await saveScaleUpConfig(reservationConfig, configRevision))) {
+          const savedReservationConfig = await saveScaleUpConfigWithRebase(
+            reservationConfig,
+            configRevision,
+            "effects",
+          );
+          if (!savedReservationConfig) {
             return await rollbackScaleUp(
               "Scale-up reservation lost its revision: stale_state_revision",
             );
           }
-          config = reservationConfig;
-          configRevision += 1;
+          config = savedReservationConfig;
+          configRevision = savedReservationConfig.state_revision ?? configRevision + 1;
           reservedWorkerNames.add(workerName);
           reservedLaunchDescriptors.set(workerName, launchDescriptor);
 
@@ -1845,16 +1932,20 @@ export async function scaleUpOwned(
             return true;
           },
         );
-        if (
-          !commitAuthority ||
-          !(await saveScaleUpConfig(committedConfig, configRevision))
-        ) {
+        const savedCommittedConfig = commitAuthority
+          ? await saveScaleUpConfigWithRebase(
+              committedConfig,
+              configRevision,
+              "effects",
+            )
+          : null;
+        if (!savedCommittedConfig) {
           return await rollbackScaleUp(
             "Scale-up config commit lost its revision: stale_state_revision",
           );
         }
-        config = committedConfig;
-        configRevision += 1;
+        config = savedCommittedConfig;
+        configRevision = savedCommittedConfig.state_revision ?? configRevision + 1;
       } catch (error) {
         return await rollbackScaleUp(
           `Scale-up config commit lost its revision: ${error instanceof Error ? error.message : String(error)}`,
