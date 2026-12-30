@@ -58,7 +58,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -1610,6 +1610,7 @@ function effectiveCoreSymlinks(worktreePath: string, settings: string[]): boolea
  * tracked files normally, so a later merge still uses the candidate tree's copy.
  */
 function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
+  const conversions = conversionArgs(worktreePath, settings);
   let symlinksEnabled: boolean | undefined;
   for (const setting of settings) {
     const separator = setting.indexOf('=');
@@ -1625,21 +1626,36 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
     symlinksEnabled ??= effectiveCoreSymlinks(worktreePath, settings);
     const blob = resolveTrackedAttributesBlob(worktreePath, tree, repoPath, symlinksEnabled);
     if (!blob) continue;
-    for (const directory of blob.directories) {
-      const entry = inspectTrackedAttributesEntry(worktreePath, directory);
-      if (!entry || entry.existing) continue;
-      mkdirSync(entry.destination, { recursive: true });
+    const checkoutPaths = symlinksEnabled ? [blob.path, ...blob.links.map((link) => link.path)] : [blob.path];
+    const auxDirectories = blob.directories.filter(
+      (directory) => !checkoutPaths.some((candidate) => candidate === directory || candidate.startsWith(`${directory}/`)),
+    );
+    if (!checkoutPaths.every((candidate) => trackedAttributesPathReplaceable(worktreePath, candidate))) continue;
+    if (!auxDirectories.every((directory) => trackedAttributesDirectoryReplaceable(worktreePath, directory))) continue;
+    let directoriesReady = true;
+    for (const directory of auxDirectories) {
+      if (!ensureTrackedAttributesDirectory(worktreePath, directory)) {
+        directoriesReady = false;
+        break;
+      }
     }
-    if (symlinksEnabled) {
-      for (const link of blob.links) writeTrackedAttributesSymlink(worktreePath, link.path, link.target);
-    }
-    const content = execFileSync('git', ['cat-file', 'blob', blob.oid], {
+    if (!directoriesReady) continue;
+    // Let Git materialize the symlink chain and attributes source: its filters, line endings, modes and
+    // parent-directory replacements match the conversion pass that follows.
+    execFileSync('git', [
+      ...conversions,
+      `--attr-source=${tree}`,
+      '--literal-pathspecs',
+      'checkout',
+      tree,
+      '--',
+      ...new Set(checkoutPaths),
+    ], {
       cwd: worktreePath,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: 'pipe',
       windowsHide: true,
       maxBuffer: GIT_OUTPUT_MAX_BUFFER,
     });
-    writeTrackedAttributesBlob(worktreePath, blob.path, content, blob.mode === '100755');
   }
 }
 
@@ -1730,28 +1746,6 @@ function resolveTrackedAttributesBlob(
   return undefined;
 }
 
-/** A materialization path whose parent resolves inside the merger worktree, plus its current entry. */
-function inspectTrackedAttributesEntry(
-  worktreePath: string,
-  repoPath: string,
-): { destination: string; existing?: Stats } | undefined {
-  const root = safeRealpath(worktreePath);
-  const destination = join(worktreePath, ...repoPath.split('/'));
-  let resolvedParent: string;
-  try {
-    resolvedParent = safeRealpath(dirname(destination), { strict: true });
-  } catch {
-    return undefined;
-  }
-  if (!isInsidePath(root, resolvedParent)) return undefined;
-  try {
-    return { destination, existing: lstatSync(destination) };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { destination };
-    return undefined;
-  }
-}
-
 /** A real directory holding only tracked entries can be replaced; any untracked entry keeps it. */
 function directoryHasOnlyTrackedEntries(worktreePath: string, repoPath: string, directory: string): boolean {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -1766,65 +1760,82 @@ function directoryHasOnlyTrackedEntries(worktreePath: string, repoPath: string, 
   return true;
 }
 
-/** Refuse to replace an entry that Git does not track or a real directory holding untracked files. */
-function trackedAttributesEntryReplaceable(
-  worktreePath: string,
-  repoPath: string,
-  destination: string,
-  existing: Stats,
-): boolean {
-  if (existing.isDirectory()) {
-    return directoryHasOnlyTrackedEntries(worktreePath, repoPath, destination);
-  }
-  return leaderTracksName(worktreePath, repoPath);
-}
-
-function removeTrackedAttributesEntry(destination: string, existing: Stats): boolean {
-  try {
-    if (existing.isDirectory()) rmSync(destination, { recursive: true, force: false });
-    else unlinkSync(destination);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Write a materialized attributes symlink only inside the worktree. */
-function writeTrackedAttributesSymlink(worktreePath: string, repoPath: string, target: string): void {
-  const entry = inspectTrackedAttributesEntry(worktreePath, repoPath);
-  if (!entry) return;
-  const { destination, existing } = entry;
-  if (existing?.isSymbolicLink()) {
+/** Whether an auxiliary directory can be created without touching untracked entries or escaping symlinks. */
+function trackedAttributesDirectoryReplaceable(worktreePath: string, repoPath: string): boolean {
+  const parts = repoPath.split('/');
+  for (let index = 1; index <= parts.length; index += 1) {
+    const candidate = parts.slice(0, index).join('/');
+    let existing: ReturnType<typeof lstatSync>;
     try {
-      if (readlinkSync(destination) === target) return;
+      existing = lstatSync(join(worktreePath, candidate));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      return false;
+    }
+    if (existing.isDirectory()) continue;
+    if (!leaderTracksName(worktreePath, candidate)) return false;
+    return true;
+  }
+  return true;
+}
+
+/** Create an auxiliary directory, replacing only tracked non-directory entries. */
+function ensureTrackedAttributesDirectory(worktreePath: string, repoPath: string): boolean {
+  const parts = repoPath.split('/');
+  for (let index = 1; index <= parts.length; index += 1) {
+    const candidate = parts.slice(0, index).join('/');
+    const destination = join(worktreePath, candidate);
+    let existing: ReturnType<typeof lstatSync>;
+    try {
+      existing = lstatSync(destination);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      try {
+        mkdirSync(destination);
+      } catch {
+        return false;
+      }
+      continue;
+    }
+    if (existing.isDirectory()) continue;
+    if (!leaderTracksName(worktreePath, candidate)) return false;
+    try {
+      rmSync(destination, { force: false });
+      mkdirSync(destination);
     } catch {
-      // Replace a link that cannot be read if Git tracks it.
+      return false;
     }
   }
-  if (existing) {
-    if (!trackedAttributesEntryReplaceable(worktreePath, repoPath, destination, existing)) return;
-    if (!removeTrackedAttributesEntry(destination, existing)) return;
-  }
-  try {
-    mkdirSync(dirname(destination), { recursive: true });
-    symlinkSync(target, destination);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'ENOSYS') throw err;
-  }
+  return true;
 }
 
-/** Write a materialized attributes file only inside the worktree, never through an escaping symlink. */
-function writeTrackedAttributesBlob(worktreePath: string, repoPath: string, content: Buffer, executable: boolean): void {
-  const entry = inspectTrackedAttributesEntry(worktreePath, repoPath);
-  if (!entry) return;
-  const { destination, existing } = entry;
-  if (existing) {
-    if (!trackedAttributesEntryReplaceable(worktreePath, repoPath, destination, existing)) return;
-    if (!existing.isFile() && !removeTrackedAttributesEntry(destination, existing)) return;
+/**
+ * Whether Git may replace the existing entries above `repoPath` without deleting
+ * untracked files or writing through a symlink outside the worktree.
+ */
+function trackedAttributesPathReplaceable(worktreePath: string, repoPath: string): boolean {
+  const parts = repoPath.split('/');
+  for (let index = 1; index <= parts.length; index += 1) {
+    const candidate = parts.slice(0, index).join('/');
+    const destination = join(worktreePath, candidate);
+    let existing: ReturnType<typeof lstatSync>;
+    try {
+      existing = lstatSync(destination);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      return false;
+    }
+    if (existing.isDirectory()) {
+      if (index === parts.length && !directoryHasOnlyTrackedEntries(worktreePath, candidate, destination)) {
+        return false;
+      }
+      continue;
+    }
+    if (!leaderTracksName(worktreePath, candidate)) return false;
+    // A tracked non-directory parent is replaced by the target tree's directory.
+    return true;
   }
-  mkdirSync(dirname(destination), { recursive: true });
-  writeFileSync(destination, content, executable ? { mode: 0o755 } : undefined);
+  return true;
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {

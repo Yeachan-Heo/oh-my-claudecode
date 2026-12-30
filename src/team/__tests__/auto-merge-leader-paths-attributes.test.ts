@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 
@@ -414,6 +414,170 @@ describe('auto-merge leader path settings', () => {
     installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:base" ] || exit 1');
     const handle = await start();
     await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('replaces a tracked symlink parent with the target tree directory before converting', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    mkdirSync(join(repoRoot, 'old'));
+    writeFileSync(join(repoRoot, 'old', 'attrs'), '0-data.txt filter=oldfilter\n');
+    symlinkSync('old', join(repoRoot, 'zzz-link'));
+    git(repoRoot, 'add', '--', '0-data.txt', 'old/attrs', 'zzz-link');
+    git(repoRoot, 'commit', '-m', 'base data and tracked attributes symlink parent');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.oldfilter.clean', "sed 's/^OLD://'");
+    git(repoRoot, 'config', 'filter.oldfilter.smudge', "sed 's/^/OLD:/'");
+    git(repoRoot, 'config', 'filter.newfilter.clean', "sed 's/^NEW://'");
+    git(repoRoot, 'config', 'filter.newfilter.smudge', "sed 's/^/NEW:/'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-link', 'attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "NEW:leader" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    unlinkSync(join(repoRoot, 'zzz-link'));
+    mkdirSync(join(repoRoot, 'zzz-link'));
+    writeFileSync(join(repoRoot, 'zzz-link', 'attrs'), '0-data.txt filter=newfilter\n');
+    git(repoRoot, 'add', '-A', '--', 'zzz-link');
+    writeFileSync(join(repoRoot, '0-data.txt'), 'leader\n');
+    git(repoRoot, 'add', '--', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'replace symlink parent with directory');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('applies checkout filters to a tracked attributes file before converting', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=oldfilter\n');
+    git(repoRoot, 'add', '--', '0-data.txt', 'zzz-attrs');
+    git(repoRoot, 'commit', '-m', 'base data and tracked attributes file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.oldfilter.clean', "sed 's/^OLD://'");
+    git(repoRoot, 'config', 'filter.oldfilter.smudge', "sed 's/^/OLD:/'");
+    git(repoRoot, 'config', 'filter.expand.clean', 'sed \'s|0-data.txt filter=newfilter|TOKEN|\'');
+    git(repoRoot, 'config', 'filter.expand.smudge', 'sed \'s|TOKEN|0-data.txt filter=newfilter|\'');
+    git(repoRoot, 'config', 'filter.newfilter.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'filter.newfilter.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:leader" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, '.gitattributes'), 'zzz-attrs filter=expand\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), 'TOKEN\n');
+    writeFileSync(join(repoRoot, '0-data.txt'), 'leader\n');
+    git(repoRoot, 'add', '--', '.gitattributes', 'zzz-attrs', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'expand the tracked attributes file');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32').each(['regular file', 'symlink'])('replaces a tracked attributes directory with a %s before converting', async (kind) => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    mkdirSync(join(repoRoot, 'zzz-attrs'));
+    writeFileSync(join(repoRoot, 'zzz-attrs', 'keep.txt'), 'keep\n');
+    git(repoRoot, 'add', '--', '0-data.txt', 'zzz-attrs');
+    git(repoRoot, 'commit', '-m', 'base data and tracked attributes directory');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.oldfilter.clean', "sed 's/^OLD://'");
+    git(repoRoot, 'config', 'filter.oldfilter.smudge', "sed 's/^/OLD:/'");
+    git(repoRoot, 'config', 'filter.newfilter.clean', "sed 's/^NEW://'");
+    git(repoRoot, 'config', 'filter.newfilter.smudge', "sed 's/^/NEW:/'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "NEW:leader" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    git(repoRoot, 'rm', '-r', '-q', '--', 'zzz-attrs');
+    if (kind === 'regular file') {
+      writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=newfilter\n');
+      git(repoRoot, 'add', '--', 'zzz-attrs');
+    } else {
+      writeFileSync(join(repoRoot, 'new-attrs'), '0-data.txt filter=newfilter\n');
+      symlinkSync('new-attrs', join(repoRoot, 'zzz-attrs'));
+      git(repoRoot, 'add', '--', 'new-attrs', 'zzz-attrs');
+    }
+    writeFileSync(join(repoRoot, '0-data.txt'), 'leader\n');
+    git(repoRoot, 'add', '--', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'replace attributes directory');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('applies eol conversion to a tracked attributes file before converting', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=oldfilter\n');
+    git(repoRoot, 'add', '--', '0-data.txt', 'zzz-attrs');
+    git(repoRoot, 'commit', '-m', 'base data and tracked attributes file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.oldfilter.clean', "sed 's/^OLD://'");
+    git(repoRoot, 'config', 'filter.oldfilter.smudge', "sed 's/^/OLD:/'");
+    git(repoRoot, 'config', 'filter.newfilter.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'filter.newfilter.smudge', "od -An -tx1 zzz-attrs | grep -q ' 0d' || exit 1; sed 's/^/S:/'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:leader" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, '.gitattributes'), 'zzz-attrs text eol=crlf\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=newfilter\n');
+    writeFileSync(join(repoRoot, '0-data.txt'), 'leader\n');
+    git(repoRoot, 'add', '--', '.gitattributes', 'zzz-attrs', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'line ending conversion on the attributes file');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('materializes a changed executable mode on a tracked attributes file before converting', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '0-data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=oldfilter\n');
+    git(repoRoot, 'add', '--', '0-data.txt', 'zzz-attrs');
+    git(repoRoot, 'commit', '-m', 'base data and tracked attributes file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.oldfilter.clean', "sed 's/^OLD://'");
+    git(repoRoot, 'config', 'filter.oldfilter.smudge', "sed 's/^/OLD:/'");
+    git(repoRoot, 'config', 'filter.newfilter.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'filter.newfilter.smudge', "[ -x zzz-attrs ] || exit 1; sed 's/^/S:/'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat 0-data.txt)" = "S:leader" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, 'zzz-attrs'), '0-data.txt filter=newfilter\n');
+    chmodSync(join(repoRoot, 'zzz-attrs'), 0o755);
+    writeFileSync(join(repoRoot, '0-data.txt'), 'leader\n');
+    git(repoRoot, 'add', '--', 'zzz-attrs', '0-data.txt');
+    git(repoRoot, 'commit', '-m', 'executable attributes file');
     const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
 
     await handle.pollOnce();
