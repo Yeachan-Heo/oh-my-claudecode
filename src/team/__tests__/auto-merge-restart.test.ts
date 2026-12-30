@@ -1959,6 +1959,31 @@ describe('M6: restart recovery', () => {
     expect(refHasFile(leaderBranch, 'next.txt')).toBe(false);
   });
 
+  it.each([false, true])('keeps a withdrawn sender out when the leader undoes the restored copies again (restart: %s)', async (restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const setup = await withdrawnSenderWithDirtyReceiver(false);
+    const { sender, base, leaderSha, senderSha } = setup;
+    let { handle } = setup;
+    commit(repoRoot, 'after-reset.txt', 'work after reset\n');
+    git(repoRoot, 'cherry-pick', leaderSha);
+    git(repoRoot, 'cherry-pick', senderSha);
+    await handle.pollOnce();
+    await handle.pollOnce();
+
+    git(repoRoot, 'reset', '--hard', base);
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(sender.name, base);
+    }
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(next)).toBe(1);
+    expect(refHasFile(leaderBranch, 'sender.txt')).toBe(false);
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(false);
+  });
+
   it.skipIf(process.platform === 'win32')('keeps the withdrawn fence when the patch-id read fails', async () => {
     const { repoRoot, leaderBranch } = config;
     const { handle, sender, leaderSha, senderSha } = await withdrawnSenderWithDirtyReceiver(false);
