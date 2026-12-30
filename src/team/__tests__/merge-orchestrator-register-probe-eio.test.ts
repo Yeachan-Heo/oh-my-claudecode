@@ -238,6 +238,61 @@ describe('worker registration when the rebase-state probe fails', () => {
     expect(isAncestorOfLeader(workerSha)).toBe(true);
   }, 30_000);
 
+  it('checks a fenced base again when a second rebase starts before the next poll', async () => {
+    const teamName = `register-second-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, rebaseStatePath, removedLeaderTip, config } = await setupPausedRebase(teamName);
+    const handle = await startMergeOrchestrator(config);
+    active = handle;
+    fault.path = rebaseStatePath;
+    fault.armed = true;
+    await handle.registerWorker(worker.name, base);
+    expect(fault.triggered).toBe(1);
+
+    await finishRebaseAndRewindLeader(worker, repoRoot, base);
+    writeFileSync(join(repoRoot, 'shared.txt'), 'new leader\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-qm', 'new leader work');
+    expect(() => git(worker.worktreePath, 'rebase', fixture.leaderBranch)).toThrow();
+    await handle.pollOnce();
+    git(worker.worktreePath, 'rebase', '--abort');
+    // Make the merge clean, so only the base check can stop it.
+    git(repoRoot, 'reset', '--hard', base);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(removedLeaderTip)).toBe(false);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
+  it('merges a new worker after one failed read of its branch', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `register-tipread-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const workerSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    const handle = await startMergeOrchestrator({
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    fault.tipRef = `refs/heads/${worker.branch}`;
+    fault.tipArmed = true;
+    await handle.registerWorker(worker.name, base);
+    expect(fault.tipTriggered).toBe(1);
+
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(workerSha)).toBe(true);
+  }, 30_000);
+
   it('registers and merges a worker with no rebase after a transient probe failure', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);

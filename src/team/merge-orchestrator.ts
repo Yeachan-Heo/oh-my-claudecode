@@ -149,7 +149,7 @@ interface RetiredBaseEvidence {
 
 interface PendingRegistrationBase {
   baseSha: string;
-  originalSha?: string;
+  originalSha: string;
 }
 
 interface PersistedState {
@@ -220,8 +220,7 @@ function isPendingRegistrationBase(value: unknown): value is PendingRegistration
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Partial<PendingRegistrationBase>;
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
-    && (candidate.originalSha === undefined
-      || (typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)));
+    && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha);
 }
 
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
@@ -1179,8 +1178,8 @@ export async function startMergeOrchestrator(
 
   /**
    * Resolve a base fenced while registration could not read the worktree's rebase state.
-   * An active rebase adopts it for the normal rewrite check; otherwise the HEAD reflog must
-   * prove the base still reaches the current tips without a rewrite that dropped leader work.
+   * An active rebase of the unchanged branch adopts it for the normal rewrite check; otherwise the HEAD reflog
+   * must prove the base still reaches the current tips without a rewrite that dropped leader work.
    */
   function resolvePendingRegistrationBase(
     entry: WorkerEntry,
@@ -1189,15 +1188,11 @@ export async function startMergeOrchestrator(
   ): void {
     const pending = entry.pendingBase;
     if (!pending) return;
-    if (rebaseDir) {
+    if (rebaseDir && tips.workerSha === pending.originalSha) {
+      // The branch has not moved since registration, so the active rebase is the first possible rewrite. A branch
+      // that did move is checked below: an earlier rebase can already have landed on work the leader removed.
       entry.baseSha = pending.baseSha;
       entry.pendingBase = undefined;
-      return;
-    }
-    if (!pending.originalSha) {
-      // Without the tip seen at registration, a finished rewrite cannot be ruled out.
-      entry.pendingBase = undefined;
-      if (config.instanceId) persistState();
       return;
     }
     try {
@@ -2088,8 +2083,8 @@ export async function startMergeOrchestrator(
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
           // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
           if (entry.pendingBase) {
-            entry.baseSha = entry.pendingBase.baseSha;
-            entry.pendingBase = undefined;
+            const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+            resolvePendingRegistrationBase(entry, { workerSha: entry.lastObservedSha, leaderSha }, rebaseDir);
           } else if (initialBaseSha) {
             entry.baseSha = initialBaseSha;
           }
@@ -2111,13 +2106,13 @@ export async function startMergeOrchestrator(
             entry.pendingBase = { baseSha: initialBaseSha, originalSha: entry.lastObservedSha };
           }
         } else if (!rebaseStateProbed) {
-          // No worker tip was read, so a paused rebase cannot be ruled out. Keep the base fenced too; the last
-          // saved tip lets a later poll check the reflog once the branch is readable again.
+          // No worker tip was read, so a paused rebase cannot be ruled out. Keep the base fenced too; a later poll
+          // checks the reflog from the last saved tip, or from the base itself, where a new branch starts.
           if (!entry.pendingBase && initialBaseSha) {
             const savedTip = savedShas.get(workerName);
             entry.pendingBase = {
               baseSha: initialBaseSha,
-              ...(savedTip !== undefined && OBJECT_SHA.test(savedTip) ? { originalSha: savedTip } : {}),
+              originalSha: savedTip !== undefined && OBJECT_SHA.test(savedTip) ? savedTip : initialBaseSha,
             };
           }
         } else if (!entry.retiredBase) {
