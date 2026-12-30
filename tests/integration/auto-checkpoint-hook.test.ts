@@ -1596,6 +1596,32 @@ describe('auto checkpoints outside git (shadow repository)', () => {
     expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_killed'))).toBe(false);
   }, 30_000);
 
+  it.skipIf(process.platform === 'win32')('preserves a pre-existing temporary pack when a timed-out gc has cleaned up', () => {
+    const home = tempDir('omc-auto-home-');
+    vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
+    const dir = tempDir('omc-auto-gc-dir-');
+    writeFileSync(join(dir, 'f.txt'), 'one\n');
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 60_000 });
+    // A pack another gc wrote before this one started is not this gc's to remove.
+    const gitDir = join(getGlobalOmcStateRoot(), 'checkpoints', `${createHash('sha256').update(dir).digest('hex').slice(0, 32)}.git`);
+    const preExisting = join(gitDir, 'objects', 'pack', 'tmp_pack_preexisting');
+    writeFileSync(preExisting, 'pre-existing\n');
+    writeFileSync(join(dir, 'f.txt'), 'two\n');
+    const { bin, log } = gcWrapper([
+      `  echo "$$ ${hostname()}" > "$GIT_DIR/gc.pid"`,
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_this_gc"`,
+      `  trap 'rm -f "$GIT_DIR/gc.pid"; exit 143' TERM`,
+      `  sleep 30 & wait $!`,
+    ].join('\n'));
+    vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 1500 });
+    expect(readFileSync(log, 'utf8').trim()).toBe(gitDir);
+    expect(existsSync(join(gitDir, 'gc.pid'))).toBe(false);
+    expect(existsSync(preExisting)).toBe(true);
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_this_gc'))).toBe(false);
+  }, 30_000);
+
   it('keeps the temporary packs of a gc that failed for another reason, when no lock was left', async () => {
     const home = tempDir('omc-auto-home-');
     vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
@@ -1613,6 +1639,32 @@ describe('auto checkpoints outside git (shadow repository)', () => {
     const gitDir = readFileSync(log, 'utf8').trim();
     expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_failed'))).toBe(true);
   });
+
+  it.skipIf(process.platform === 'win32')('removes the temporary packs of a timed-out gc whose file times lie outside its wall-clock window', () => {
+    const home = tempDir('omc-auto-home-');
+    vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
+    const dir = tempDir('omc-auto-gc-dir-');
+    writeFileSync(join(dir, 'f.txt'), 'one\n');
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 60_000 });
+    writeFileSync(join(dir, 'f.txt'), 'two\n');
+    // The filesystem can stamp a new pack with a coarser clock than Date.now: here one is far older and one far newer than the gc.
+    const { bin, log } = gcWrapper([
+      `  echo "$$ ${hostname()}" > "$GIT_DIR/gc.pid"`,
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_ancient"`,
+      `  touch -t 200001010000 "$GIT_DIR/objects/pack/tmp_pack_ancient"`,
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_future"`,
+      `  touch -t 209901010000 "$GIT_DIR/objects/pack/tmp_pack_future"`,
+      `  trap 'rm -f "$GIT_DIR/gc.pid"; exit 143' TERM`,
+      `  sleep 30 & wait $!`,
+    ].join('\n'));
+    vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 1500 });
+    const gitDir = readFileSync(log, 'utf8').trim();
+    expect(existsSync(join(gitDir, 'gc.pid'))).toBe(false);
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_ancient'))).toBe(false);
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_future'))).toBe(false);
+  }, 30_000);
 
   it('creates nothing outside git while the switch is off', async () => {
     const dir = tempDir('omc-auto-nogit-');

@@ -86,11 +86,13 @@ describe('runInChildProcess', () => {
     const pidFile = join(dir, 'parent-exit.pid');
     const moduleUrl = pathToFileURL(join(REPO_ROOT, 'src', 'tools', 'run-in-worker.ts')).href;
     const script = `
-      import { existsSync } from 'node:fs';
+      import { existsSync, readFileSync } from 'node:fs';
       import { runInChildProcess } from ${JSON.stringify(moduleUrl)};
       void runInChildProcess('busy', { ms: 60_000, pidFile: ${JSON.stringify(pidFile)} }, 60_000);
       const timer = setInterval(() => {
-        if (existsSync(${JSON.stringify(pidFile)})) {
+        // A file that exists but is still empty is the child between creating and writing its pid: leaving then
+        // would kill it before the pid is readable, and the test would read 0 instead of the child's id.
+        if (existsSync(${JSON.stringify(pidFile)}) && readFileSync(${JSON.stringify(pidFile)}, 'utf8') !== '') {
           clearInterval(timer);
           process.exit(0);
         }
@@ -104,6 +106,7 @@ describe('runInChildProcess', () => {
     const parentExited = new Promise<void>((resolve) => parent.once('exit', () => resolve()));
     await waitForFile(pidFile);
     const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(pid).toBeGreaterThan(0);
     await parentExited;
     for (let attempt = 0; attempt < 100 && !isGone(pid); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 50));
