@@ -84,7 +84,7 @@ import {
   loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinHeldWorker, pinMergedTip, pinPendingMergedTip,
   pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
-import { addsLinesOf, remerge } from './undone-change.js';
+import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -1122,10 +1122,10 @@ export async function startMergeOrchestrator(
       const carried = bases.some((base) => (
         (heldWorkers.has(sanitizeName(entry.workerName))
           || (isAncestor(sha, base) && remerge(config.repoRoot, `${sha}^`, sha, base) === 'same'))
-        && addsLinesOf(config.repoRoot, [sha], base, workerSha)
+        && movesLinesOf(config.repoRoot, sha, base, workerSha)
       ));
       // The leader can have restored the lines in an edited form, or in the file where the worker has them.
-      if (carried && addsLinesOf(config.repoRoot, [sha], leaderSha, workerSha)) return true;
+      if (carried && movesLinesOf(config.repoRoot, sha, leaderSha, workerSha)) return true;
     }
     return false;
   }

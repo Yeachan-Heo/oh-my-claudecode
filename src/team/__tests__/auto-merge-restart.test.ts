@@ -1098,6 +1098,69 @@ describe('M6: restart recovery', () => {
     });
   });
 
+  describe('a withdrawn commit with one line that the worker moved', () => {
+    const flag = 'const withdrawnFlag = true;';
+    const notes = 'first other line\nsecond other line\nthird other line\nfourth other line\n';
+
+    /** The sender adds `line` to a.txt, the leader withdraws the commit, and the receiver has it and moves the line to c.txt. */
+    async function moveLine(line: string, options: { notes?: boolean; farLines?: boolean; dropNotes?: boolean; reverts?: boolean }) {
+      const [sender, receiver] = fixture.workers;
+      const { repoRoot } = config;
+      const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n';
+      commit(repoRoot, 'a.txt', lines);
+      commit(repoRoot, 'known.txt', 'function known() {\n  return null;\n}\n');
+      const reset = commit(repoRoot, 'c.txt', lines);
+      git(sender.worktreePath, 'reset', '--hard', reset);
+      git(receiver.worktreePath, 'reset', '--hard', reset);
+      const handle = await start();
+      await handle.registerWorker(sender.name, reset);
+      await handle.registerWorker(receiver.name, reset);
+      if (options.notes) {
+        writeFileSync(join(sender.worktreePath, 'notes.txt'), notes);
+        git(sender.worktreePath, 'add', 'notes.txt');
+      }
+      const top = options.farLines ? 'a new first line\na new second line\n' : '';
+      const work = commit(sender.worktreePath, 'a.txt', `${top}${lines}${line}\n`);
+      await handle.pollOnce();
+      expect(ancestryStatus(work)).toBe(0);
+      git(receiver.worktreePath, 'reset', '--hard', work);
+      git(repoRoot, 'reset', '--hard', reset);
+      await handle.pollOnce();
+      writeFileSync(join(receiver.worktreePath, 'a.txt'), lines);
+      writeFileSync(join(receiver.worktreePath, 'c.txt'), `${lines}${line}\n`);
+      if (options.dropNotes) git(receiver.worktreePath, 'rm', '-q', 'notes.txt');
+      git(receiver.worktreePath, 'commit', '-q', '-am', 'move the line');
+      await handle.pollOnce();
+      if (options.reverts) git(sender.worktreePath, 'revert', '--no-edit', work);
+      await handle.pollOnce();
+      await handle.pollOnce();
+      const inLeader = ['a.txt', 'c.txt'].filter((file) => (
+        git(repoRoot, 'show', `${config.leaderBranch}:${file}`).split('\n').includes(line)
+      ));
+      return { inLeader, unmerged: (await drain(handle)).unmerged.map(({ workerName }) => workerName), receiver };
+    }
+
+    it.each([
+      ['alone', {}],
+      ['alone, and the sender reverted it', { reverts: true }],
+      ['with more lines in another file', { notes: true }],
+      ['with more lines in another file that the worker removed', { notes: true, dropNotes: true }],
+      ['with more lines in another file, and the sender reverted it', { notes: true, reverts: true }],
+      ['with more lines in another file that the worker removed, and the sender reverted it', { notes: true, dropNotes: true, reverts: true }],
+      ['with more lines elsewhere in the file, and the sender reverted it', { farLines: true, reverts: true }],
+    ])('stays out of the leader when the commit added it %s', async (_name, options) => {
+      const { inLeader, unmerged, receiver } = await moveLine(flag, options);
+      expect(inLeader).toEqual([]);
+      expect(unmerged).toContain(receiver.name);
+    });
+
+    it('does not hold the worker after the sender reverted it when the repository had the line before', async () => {
+      const { inLeader, unmerged } = await moveLine('  return null;', { notes: true, dropNotes: true, reverts: true });
+      expect(inLeader).toEqual(['c.txt']);
+      expect(unmerged).toEqual([]);
+    });
+  });
+
   it('reports a missing worker ref even when the saved observation is in the leader', async () => {
     const { repoRoot, teamName, leaderBranch } = config;
     const worker = createWorkerWorktree(teamName, 'worker-detached', repoRoot, leaderBranch);
