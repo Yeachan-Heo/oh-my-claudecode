@@ -40,6 +40,13 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
         intentId: chain.intentId,
       });
     }
+    // The job is signed with the machine-local key; local cleanup and the summary do not need it.
+    try {
+      const { recordSessionMetrics, exportSessionSummary, runForegroundSessionEndCleanup } = await import('./index.js');
+      const metrics = recordSessionMetrics(directory, input);
+      await runForegroundSessionEndCleanup(directory, input.session_id, false);
+      exportSessionSummary(directory, metrics);
+    } catch { /* local cleanup never blocks session end */ }
     return { continue: true };
   }
   const { spawnSessionEndWorker } = await import('./worker.js');
