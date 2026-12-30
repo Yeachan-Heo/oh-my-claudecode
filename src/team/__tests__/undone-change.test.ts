@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { remerge } from '../undone-change.js';
+import { movesLinesOf, remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
@@ -191,5 +191,39 @@ describe('remerge', () => {
     const objects = git('count-objects', '-v');
     expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe('altered');
     expect(git('count-objects', '-v')).toBe(objects);
+  });
+
+  describe('movesLinesOf', () => {
+    const block = ['const first = 1;', 'const second = 2;', 'const third = 3;'];
+    /** Whether a worker that adds these lines to src/b.txt, each after a line number, moved lines that a commit added. */
+    const moved = (added: string[], places: Record<number, string>, known = 'other\n'): boolean => {
+      base = commit({ 'src/b.txt': text(), 'src/other.txt': known });
+      const work = commit({ 'src/a.txt': `${text()}${added.join('\n')}\n` });
+      git('checkout', '-q', '--detach', base);
+      const content = LINES.map((line, index) => (places[index + 1] ? `${line}\n${places[index + 1]}` : line)).join('\n');
+      return movesLinesOf(repo, work, base, commit({ 'src/b.txt': `${content}\n` }));
+    };
+
+    it.each([
+      ['next to each other', { 5: block.join('\n') }, true],
+      ['far from each other', { 5: block[0]!, 15: block[1]!, 25: block[2]! }, false],
+      ['around lines the file had before', { 5: block[0]!, 6: block[1]!, 8: block[2]! }, true],
+    ])('compares lines added %s', (_name, places, expected) => {
+      expect(moved(block, places)).toBe(expected);
+    });
+
+    it.each([
+      ['the same line', 'maxRetries: 1', '  maxRetries: 1  \n', false],
+      ['a longer line', 'maxRetries: 1', 'maxRetries: 10\n', true],
+      ['the same line with a NUL byte', 'maxRetries: 1\0', 'maxRetries: 1\0\n', false],
+      ['a line that lacks the NUL byte', 'maxRetries: 1\0', 'maxRetries: 1\n', true],
+      ['nothing of a line with only NUL bytes', '\0'.repeat(9), 'other\n', true],
+      ['the same very long line', 'x'.repeat(300_000), `${'x'.repeat(300_000)}\n`, false],
+      ['a longer very long line', 'x'.repeat(300_000), `${'x'.repeat(300_001)}\n`, true],
+    ])('looks for a single line in a repository that had %s', (_name, line, known, expected) => {
+      git('config', 'grep.lineNumber', 'true');
+      git('config', 'color.grep', 'always');
+      expect(moved([line], { 5: line }, known)).toBe(expected);
+    });
   });
 });

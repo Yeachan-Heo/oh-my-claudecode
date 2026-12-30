@@ -364,6 +364,38 @@ describe('omc checkpoint rollback', () => {
     expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
   });
 
+  it.skipIf(process.platform === 'win32')('keeps an intent-to-add entry when the plain entries cannot be put back', async () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, 'big.bin'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    const [entry] = listCheckpoints(dir);
+    writeFileSync(join(dir, 'plain.txt'), 'plain\n');
+    git(dir, ['add', 'plain.txt']);
+    git(dir, ['add', '-N', 'big.bin']);
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A git, first on PATH, that fails for `update-index --index-info` once `git restore` has run.
+    const bin = mkdtempSync(join(tmpdir(), 'omc-checkpoint-git-'));
+    tempDirs.push(bin);
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do\n  [ "$a" = restore ] && : > "${bin}/restored"\n  [ "$a" = --index-info ] && [ -e "${bin}/restored" ] && { echo "$a" >> "${bin}/refused"; exit 1; }\ndone\nexec "${realGit}" "$@"\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+
+    await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+
+    vi.unstubAllEnvs();
+    expect(existsSync(join(bin, 'refused'))).toBe(true);
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    expect(git(dir, ['ls-files', '--', 'big.bin'])).toBe('big.bin');
+    expect(git(dir, ['ls-files', '--', 'plain.txt'])).toBe('');
+  });
+
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps the intent-to-add flag of a file whose directory loses its permissions during the restore, when the restore fails', async () => {
     const dir = makeRepo();
     mkdirSync(join(dir, 'sub'));

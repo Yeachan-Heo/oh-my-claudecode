@@ -48,6 +48,14 @@ describe('readRtf line breaks and groups', () => {
   it('does not let a \\uc0 inside a group stay in force after the group', () => {
     expect(rtfText('{\\rtf1 {\\uc0 \\u322}\\u380?}')).toBe('łż');
   });
+
+  it('counts an escaped backslash or brace after a \\u escape as one fallback character', () => {
+    // With the default \uc1 each of these two-character escapes is the whole fallback: the text after it stays, and
+    // neither the backslash nor the brace is output.
+    for (const fallback of ['\\\\', '\\{', '\\}']) {
+      expect(rtfText(`{\\rtf1 \\u8364${fallback} tail}`)).toBe('\u20ac tail');
+    }
+  });
 });
 
 describe('readRtf code pages of fonts', () => {

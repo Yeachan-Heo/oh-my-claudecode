@@ -1513,7 +1513,11 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     });
   };
   const nameOf = (record: Buffer): string => record.subarray(record.indexOf(0x09) + 1).toString("utf8");
-  put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
+  try {
+    put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
+  } catch {
+    /* the first error is the one to report; the intent-to-add entries below can still go back */
+  }
   // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
   const intentToAdd = new Map<string, Buffer[]>();
   const unreachable: Buffer[] = [];

@@ -1,7 +1,10 @@
+import { spawn } from 'node:child_process';
+import { buildSync } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   claimSessionEndAction,
   claimSessionEndJob,
@@ -16,10 +19,12 @@ import {
   renewSessionEndLease,
   sealCoreManifest,
   sealWikiManifest,
+  sessionEndJobPath,
   sessionEndJobsDirectory,
   takeSessionEndDiscoveryPage,
   updateSessionEndActionPayload,
 } from '../cleanup-manifest.js';
+import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 
 const directories: string[] = [];
 beforeEach(() => {
@@ -60,25 +65,51 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+describe('job key shared by concurrent processes', () => {
+  it.each([['missing', undefined], ['empty', '']])('agrees on one key when several processes start with a %s one', async (_name, content) => {
+    const directory = project();
+    vi.stubEnv('OMC_HOME', join(directory, 'omc-home'));
+    const keyPath = getGlobalOmcStatePath('session-end-job.key');
+    mkdirSync(dirname(keyPath), { recursive: true });
+    if (content !== undefined) writeFileSync(keyPath, content);
+    const bundle = join(directory, 'manifest.mjs');
+    buildSync({
+      entryPoints: [fileURLToPath(new URL('../cleanup-manifest.ts', import.meta.url))], outfile: bundle, bundle: true, platform: 'node', format: 'esm',
+      banner: { js: "import { createRequire as bannerRequire } from 'node:module'; const require = bannerRequire(import.meta.url);" },
+    });
+    // Every child waits for the same moment, so they all find the key in the same state.
+    const script = `const m = await import(${JSON.stringify(new URL(`file://${bundle}`).href)}); const [directory, sessionId, at] = process.argv.slice(1);
+      while (Date.now() < Number(at)); process.exitCode = m.prepareCoreManifest(directory, sessionId, {}) ? 0 : 3;`;
+    const at = String(Date.now() + 1_500);
+    const sessions = Array.from({ length: 6 }, (_unused, index) => `process-${index}`);
+    const codes = await Promise.all(sessions.map((sessionId) => new Promise((resolve) => {
+      spawn(process.execPath, ['--input-type=module', '-e', script, directory, sessionId, at], { stdio: 'ignore', env: process.env }).once('exit', resolve);
+    })));
+
+    expect(codes).toEqual(sessions.map(() => 0));
+    expect(readFileSync(keyPath, 'utf8')).toMatch(/^[0-9a-f]{64}$/);
+    for (const sessionId of sessions) expect(readSessionEndJob(directory, sessionId)?.sessionId).toBe(sessionId);
+  }, 30_000);
+});
+
 describe('durable SessionEnd cleanup manifest', () => {
   it('seeds actions missing from an older-build manifest (plugin/standalone coexistence)', () => {
     const directory = project();
     const sessionId = 'stale-action-list';
-    const jobPath = join(sessionEndJobsDirectory(directory), `${sessionId}.json`);
 
-    // prepared-core manifest written by an older build that lacks spawn-next
+    // prepared-core manifest written before spawn-next existed
     expect(prepareCoreManifest(directory, sessionId, { source: 'core' })).not.toBeNull();
-    const stale = JSON.parse(readFileSync(jobPath, 'utf8')) as { actions: Record<string, unknown> };
-    delete stale.actions['spawn-next'];
-    writeFileSync(jobPath, JSON.stringify(stale));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      delete (job.actions as Partial<typeof job.actions>)['spawn-next'];
+    })).not.toBeNull();
     expect(prepareCoreManifest(directory, sessionId, { source: 'core', chain: { intentId: 'i-1', includeUserSettings: true } })).not.toBeNull();
     expect(readSessionEndJob(directory, sessionId)?.actions['spawn-next']?.payload).toMatchObject({ chain: { intentId: 'i-1', includeUserSettings: true } });
 
-    // absent-core manifest from an older build: seed + durable payload merge
-    const absent = JSON.parse(readFileSync(jobPath, 'utf8')) as { actions: Record<string, unknown>; producers: { core: { state: string } } };
-    delete absent.actions['spawn-next'];
-    absent.producers.core.state = 'absent';
-    writeFileSync(jobPath, JSON.stringify(absent));
+    // absent-core manifest: seed + durable payload merge
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      delete (job.actions as Partial<typeof job.actions>)['spawn-next'];
+      job.producers.core.state = 'absent';
+    })).not.toBeNull();
     expect(prepareCoreManifest(directory, sessionId, { source: 'core-2', chain: { intentId: 'i-2' } })).not.toBeNull();
     const job = readSessionEndJob(directory, sessionId);
     expect(job?.producers.core.state).toBe('prepared');
@@ -161,10 +192,9 @@ describe('durable SessionEnd cleanup manifest', () => {
     expect(renewed?.owner?.leaseGeneration).toBe(2);
 
     // A live owner is never a legal reap result, even after its lease is expired.
-    const path = join(sessionEndJobsDirectory(directory), `${sessionId}.json`);
-    const expired = JSON.parse(readFileSync(path, 'utf8')) as { owner: { leaseExpiresAt: string } };
-    expired.owner.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
-    writeFileSync(path, JSON.stringify(expired));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner!.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    })).not.toBeNull();
     const reap = reapStaleSessionEndOwner as unknown as (
       directory: string, sessionId: string, nonce: string, generation: number, liveness: string,
     ) => unknown;
@@ -172,9 +202,9 @@ describe('durable SessionEnd cleanup manifest', () => {
     expect(reapStaleSessionEndOwner(directory, sessionId, 'owner', 2, 'dead')?.owner).toBeNull();
 
     const again = claimSessionEndJob(directory, sessionId, 'reused-owner', 'reused-start', Date.now() + 5_000);
-    const expiresAgain = JSON.parse(readFileSync(path, 'utf8')) as { owner: { leaseExpiresAt: string } };
-    expiresAgain.owner.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
-    writeFileSync(path, JSON.stringify(expiresAgain));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner!.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    })).not.toBeNull();
     expect(again?.owner).toBeTruthy();
     expect(reapStaleSessionEndOwner(directory, sessionId, 'reused-owner', 1, 'mismatch')?.owner).toBeNull();
   });
@@ -341,10 +371,9 @@ describe('durable SessionEnd cleanup manifest', () => {
     const sessionId = preparedAndSealed(directory, 'reaped-delivery');
     const owner = claimSessionEndJob(directory, sessionId, 'owner', 'identity', Date.now() + 5_000)!;
     expect(claimSessionEndAction(directory, sessionId, 'owner', 'callback', Date.now() - 1)).not.toBeNull();
-    const manifestPath = join(sessionEndJobsDirectory(directory), `${sessionId}.json`);
-    const expired = JSON.parse(readFileSync(manifestPath, 'utf8')) as { owner: { leaseExpiresAt: string } };
-    expired.owner.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
-    writeFileSync(manifestPath, JSON.stringify(expired));
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner!.leaseExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    })).not.toBeNull();
 
     expect(reapStaleSessionEndOwner(directory, sessionId, 'owner', owner.owner!.leaseGeneration, 'dead')?.actions.callback).toMatchObject({
       status: 'expired', lastOutcomeCode: 'delivery-uncertain-owner-reaped', runner: { phase: 'terminal' },
@@ -373,5 +402,62 @@ describe('durable SessionEnd cleanup manifest', () => {
     const keyB = prepareCoreManifest(directory, 'fresh-b', {})?.actions.callback.idempotencyKey;
     expect(keyA).toBeDefined();
     expect(keyB).not.toBe(keyA);
+  });
+});
+
+describe('OpenClaw environment in the manifest', () => {
+  it('records the switch and routing on the openclaw action only', () => {
+    const directory = project();
+    const sessionId = 'openclaw-routing';
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OPENCLAW_REPLY_CHANNEL', '#room');
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/transcript' })).not.toBeNull();
+    const job = readSessionEndJob(directory, sessionId);
+    expect(job?.actions.openclaw.payload.openClawEnvironment).toMatchObject({ OMC_OPENCLAW: '1', OPENCLAW_REPLY_CHANNEL: '#room' });
+    expect(job?.actions.callback.payload).not.toHaveProperty('openClawEnvironment');
+  });
+
+  it('stores the default config path under the Claude config dir as an absolute path', () => {
+    const directory = project();
+    const configDir = join(directory, 'claude-config');
+    const sessionId = 'openclaw-default-config';
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', undefined);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(readSessionEndJob(directory, sessionId)?.actions.openclaw.payload.openClawEnvironment).toMatchObject({
+      OMC_OPENCLAW_CONFIG: join(configDir, 'omc_config.openclaw.json'),
+    });
+  });
+
+  it('stores a relative config path resolved to an absolute one', () => {
+    const directory = project();
+    const sessionId = 'openclaw-relative-config';
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', 'relative-openclaw.json');
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(readSessionEndJob(directory, sessionId)?.actions.openclaw.payload.openClawEnvironment).toMatchObject({
+      OMC_OPENCLAW_CONFIG: resolve('relative-openclaw.json'),
+    });
+  });
+
+  it('records no config path when OpenClaw is off', () => {
+    const directory = project();
+    const sessionId = 'openclaw-off';
+    vi.stubEnv('OMC_OPENCLAW', undefined);
+    vi.stubEnv('OMC_OPENCLAW_CONFIG', undefined);
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(readSessionEndJob(directory, sessionId)?.actions.openclaw.payload.openClawEnvironment).not.toHaveProperty('OMC_OPENCLAW_CONFIG');
+  });
+
+  it('does not read a signed job copied under another session id', () => {
+    const directory = project();
+    const original = 'job-copy-source';
+    const copied = 'job-copy-target';
+    preparedAndSealed(directory, original);
+    writeFileSync(sessionEndJobPath(directory, copied), readFileSync(sessionEndJobPath(directory, original)));
+    expect(readSessionEndJob(directory, copied)).toBeNull();
+    expect(readSessionEndJob(directory, original)?.sessionId).toBe(original);
   });
 });

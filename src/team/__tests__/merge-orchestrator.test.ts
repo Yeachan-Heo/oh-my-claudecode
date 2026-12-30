@@ -1114,6 +1114,8 @@ describe('M4 dirty-tree audit', () => {
       expect(existsSync(inboxPath)).toBe(true);
       const inboxContent = readFileSync(inboxPath, 'utf-8');
       expect(inboxContent).toContain('Auto-commit audit');
+      expect(inboxContent.indexOf('### Rebase resolved')).toBeGreaterThan(-1);
+      expect(inboxContent.indexOf('### Rebase resolved')).toBeLessThan(inboxContent.indexOf('Auto-commit audit'));
       expect(inboxContent).toMatch(/scratch\.txt|extra\.md/);
 
       await handle.drainAndStop();

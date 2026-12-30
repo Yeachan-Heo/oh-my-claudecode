@@ -325,9 +325,13 @@ const isSessionEndTransientArtifact = (path: string) => path.includes('/state/se
 // It must run before normalize, which rewrites the integer part of mtimeMs to <EPOCH> and would leave this pattern unmatched.
 const withoutVolatileFields = (path: string, text: string) => {
   if (path.endsWith('.cursor.json')) return text.replace(/"(inode|mtimeMs)":[\d.]+/g, '"$1":0');
+  // The per-machine session-end provenance key and HMAC differ between fresh sandboxes; their presence is what is compared.
+  if (path.endsWith('/session-end-job.key')) return '<key>';
   // The detached session-end worker bumps the job revision on claim, release and its final no-op write; compare the hook-written fields.
   if (/\/state\/session-end-jobs\/[^/]+\.json$/.test(path) && !path.endsWith('/discovery.json')) {
-    return text.replace(/"revision":\s*\d+/g, '"revision":<N>');
+    return text
+      .replace(/"revision":\s*\d+/g, '"revision":<N>')
+      .replace(/"provenance":\s*"[0-9a-f]{64}"/g, '"provenance":"<MAC>"');
   }
   return text;
 };
