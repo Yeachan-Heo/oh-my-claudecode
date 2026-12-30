@@ -229,4 +229,33 @@ describe.skipIf(process.platform !== 'linux')('unreadable /proc entries of fence
       DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
     )).toEqual({ status: 'stopped' });
   }, 20_000);
+
+  it.each(['unreadable', 'empty'])('does not block shutdown on a terminal process in a team path whose environment is %s', async (kind) => {
+    const root = tempDir('omc-terminal-environ-');
+    const instanceId = `terminal-environ-${kind}`;
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const env = { ...process.env };
+    delete env[RESIDENT_RUNTIME_INSTANCE_ENV_KEY];
+    const pidFile = join(root, 'terminal.pid');
+    track(spawn('script', ['-qec', `echo $$ > ${pidFile}; exec env -i ${process.execPath} -e 'setInterval(() => {}, 1000)'`, '/dev/null'], {
+      cwd: root, env, stdio: 'ignore',
+    }));
+    let pid = 0;
+    await waitFor(() => {
+      try {
+        pid = Number(readFileSync(pidFile, 'utf8').trim());
+        return pid > 0 && readLinuxProcStat(pid)?.tty !== 0
+          && readFileSync(`/proc/${pid}/cmdline`, 'utf8').startsWith(process.execPath);
+      } catch {
+        return false;
+      }
+    });
+    expect(readFileSync(`/proc/${pid}/environ`, 'utf8')).toBe('');
+    if (kind === 'unreadable') fault.environAlways.add(pid);
+
+    expect(inspectServiceOwnerGroup(
+      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+    )).toEqual({ status: 'stopped' });
+    expect(readLinuxProcStat(pid)?.state).not.toMatch(/^[ZX]$/);
+  }, 20_000);
 });

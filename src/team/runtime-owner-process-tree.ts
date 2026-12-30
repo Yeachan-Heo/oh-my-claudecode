@@ -1,11 +1,21 @@
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
+import { readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
 import {
-  RESIDENT_RUNTIME_INSTANCE_ENV_KEY, belongsToTerminal, linuxAncestors,
-  normalizeProcessRoots, pathIsWithinRoot, readLinuxBootId, readLinuxProcStat, uniquePids,
-} from './scale-up-descendants.js';
+  type OwnerGroupMember,
+  type FencedOwnerHookContext,
+  linuxProcEntryOwner,
+  inspectorProcessPids,
+  terminalAncestorPids,
+  classifyFencedOwnerHook,
+  type HookScanExclusion,
+  hookScanExclusion,
+  isExcludedHookCandidate,
+  linuxFencedHookContextFor,
+  killOwnerFencedHooks,
+} from './runtime-owner-fenced-hooks.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import {
   ownerTeamTreePaths,
@@ -17,24 +27,10 @@ import {
 
 export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
 
-interface OwnerGroupMember {
-  pid: number;
-  session: number;
-  startTicks: number;
-  /** Present on a Git hook that left the owner's session; holds the environment marker it was fenced by. */
-  hookMarker?: string;
-}
-
 type OwnerGroupInspection =
   | { status: 'stopped' }
   | { status: 'alive'; members: OwnerGroupMember[] }
   | { status: 'unknown' };
-
-interface FencedOwnerHookContext {
-  marker: string;
-  ownerStartTicks: number;
-  teamRoots: readonly string[];
-}
 
 type DetailedOwnerGroupState =
   | { status: 'stopped' }
@@ -62,229 +58,8 @@ function isProcessGroupConfirmedEmpty(groupId: number): boolean {
 }
 
 
-/**
- * Whether an unreadable /proc/<pid>/stat entry belongs to this user. A foreign entry cannot be a hook this owner
- * left in its session, and a denied status read (hidepid) also identifies another user's entry. A missing entry
- * means the process exited; any other read error stays inconclusive.
- */
-function linuxProcEntryOwner(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-  if (uid === undefined) return 'unknown';
-  try {
-    const uids = /^Uid:\s+(.+)$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1];
-    if (uids === undefined) return 'unknown';
-    return uids.trim().split(/\s+/).includes(String(uid)) ? 'current' : 'other';
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ESRCH') return 'gone';
-    if (code === 'EACCES' || code === 'EPERM') return 'other';
-    return 'unknown';
-  }
-}
-
 /** Passes after the first are short. A member would have to exit behind each of them to stay unseen. */
 const OWNER_SCAN_PASSES = 25;
-
-/** PIDs of this process and its ancestors; never a hook left behind by the owner. */
-function inspectorProcessPids(): Set<number> {
-  const pids = new Set<number>([process.pid]);
-  try {
-    for (const pid of linuxAncestors(process.pid) ?? []) pids.add(pid);
-  } catch {
-    // Without the parent chain only this process is ruled out.
-  }
-  return pids;
-}
-
-/** Every ancestor of a process that has a terminal. A tmux server is such an ancestor, not a hook. */
-function terminalAncestorPids(terminalPids: readonly number[]): Set<number> | 'unknown' {
-  const ancestors = new Set<number>();
-  for (const terminalPid of terminalPids) {
-    let current = terminalPid;
-    const seen = new Set<number>([terminalPid]);
-    for (;;) {
-      let stat: ReturnType<typeof readLinuxProcStat>;
-      try {
-        stat = readLinuxProcStat(current);
-      } catch {
-        // An unreadable terminal ancestor chain cannot prove a candidate hook is not a daemon behind a terminal.
-        return 'unknown';
-      }
-      if (!stat || stat.ppid <= 1 || seen.has(stat.ppid)) break;
-      seen.add(stat.ppid);
-      ancestors.add(stat.ppid);
-      current = stat.ppid;
-    }
-  }
-  return ancestors;
-}
-
-type HookClassification =
-  | { status: 'hook'; member: OwnerGroupMember }
-  | { status: 'skip' }
-  | { status: 'exited' }
-  | { status: 'inconclusive' };
-
-type ProcRead =
-  | { kind: 'ok'; value: string }
-  | { kind: 'gone' }
-  | { kind: 'denied' }
-  | { kind: 'error' };
-
-function procErrorRead(error: unknown): ProcRead {
-  const code = (error as NodeJS.ErrnoException).code;
-  if (code === 'ENOENT' || code === 'ESRCH') return { kind: 'gone' };
-  if (code === 'EACCES' || code === 'EPERM') return { kind: 'denied' };
-  return { kind: 'error' };
-}
-
-function readLinuxProcCwd(pid: number): ProcRead {
-  try {
-    return { kind: 'ok', value: readlinkSync(`/proc/${pid}/cwd`) };
-  } catch (error) {
-    return procErrorRead(error);
-  }
-}
-
-function readLinuxHookEnvironment(pid: number): ProcRead {
-  try {
-    return { kind: 'ok', value: readFileSync(`/proc/${pid}/environ`, 'utf8') };
-  } catch (error) {
-    return procErrorRead(error);
-  }
-}
-
-type HookProcessRecheck = 'live' | 'exited' | 'inconclusive';
-
-function recheckHookProcess(pid: number, startTicks: number): HookProcessRecheck {
-  let current: ReturnType<typeof readLinuxProcStat>;
-  try {
-    current = readLinuxProcStat(pid);
-  } catch {
-    return 'inconclusive';
-  }
-  if (!current || current.exiting || current.state === 'Z' || current.state === 'X'
-    || current.startTicks !== startTicks) return 'exited';
-  return 'live';
-}
-
-function hookTerminalMembership(pid: number): 'terminal' | 'not-terminal' | 'inconclusive' {
-  try {
-    return belongsToTerminal(pid) ? 'terminal' : 'not-terminal';
-  } catch {
-    return 'inconclusive';
-  }
-}
-
-/** Classifies a non-member process as a fenced owner hook without trusting its name or command line. */
-function classifyFencedOwnerHook(
-  pid: number,
-  stat: NonNullable<ReturnType<typeof readLinuxProcStat>>,
-  context: FencedOwnerHookContext,
-  inspectorPids: ReadonlySet<number>,
-): HookClassification {
-  // Rule for unreadable entries: only a vanished process, a process proven to belong to another user
-  // (denied status under hidepid), a terminal descendant, or a cwd permanently denied by EACCES/EPERM
-  // with nothing tying it to the team may be skipped. Every other read failure is inconclusive: retry
-  // it in the next scan pass, and fail closed as unknown when it stays unreadable; a transient EIO
-  // is never proof that the process is unrelated.
-  if (pid <= 1 || inspectorPids.has(pid) || stat.startTicks < context.ownerStartTicks) return { status: 'skip' };
-  const cwd = readLinuxProcCwd(pid);
-  if (cwd.kind !== 'ok') {
-    if (cwd.kind === 'denied') {
-      const recheck = recheckHookProcess(pid, stat.startTicks);
-      if (recheck === 'exited') return { status: 'exited' };
-      if (recheck === 'inconclusive') return { status: 'inconclusive' };
-      const owner = linuxProcEntryOwner(pid);
-      if (owner === 'gone') return { status: 'exited' };
-      if (owner === 'other') return { status: 'skip' };
-      if (owner === 'unknown') return { status: 'inconclusive' };
-      const terminal = hookTerminalMembership(pid);
-      if (terminal === 'terminal') return { status: 'skip' };
-      if (terminal === 'inconclusive') return { status: 'inconclusive' };
-      // A permanently denied cwd (for example a non-dumpable ssh-agent) of this user is skipped only
-      // when nothing readable ties it to this team. A marker or an empty environment stays inconclusive.
-      const environment = readLinuxHookEnvironment(pid);
-      if (environment.kind === 'ok') {
-        if (environment.value === '' || environment.value.split('\0').includes(context.marker)) {
-          return { status: 'inconclusive' };
-        }
-        return { status: 'skip' };
-      }
-      if (environment.kind === 'gone') return { status: 'exited' };
-      if (environment.kind === 'denied') return { status: 'skip' };
-      return { status: 'inconclusive' };
-    }
-    const recheck = recheckHookProcess(pid, stat.startTicks);
-    if (recheck === 'exited') return { status: 'exited' };
-    // A vanished cwd of a live process or a transient read error such as EIO is not proof of anything.
-    return { status: 'inconclusive' };
-  }
-  if (!context.teamRoots.some((root) => pathIsWithinRoot(cwd.value, root))) return { status: 'skip' };
-  const environment = readLinuxHookEnvironment(pid);
-  if (environment.kind !== 'ok') {
-    if (environment.kind === 'gone') return { status: 'exited' };
-    const owner = linuxProcEntryOwner(pid);
-    if (owner === 'gone') return { status: 'exited' };
-    if (owner === 'other') return { status: 'skip' };
-    // Inside a team path, an unreadable environment of this user may carry the marker: retry, never skip.
-    return { status: 'inconclusive' };
-  }
-  if (!environment.value.split('\0').includes(context.marker)) {
-    if (environment.value === '') {
-      const recheck = recheckHookProcess(pid, stat.startTicks);
-      if (recheck === 'exited') return { status: 'exited' };
-      const owner = linuxProcEntryOwner(pid);
-      if (owner === 'gone') return { status: 'exited' };
-      if (owner === 'other') return { status: 'skip' };
-      // An empty environment can be a transient read during exec and does not prove the marker absent.
-      return { status: 'inconclusive' };
-    }
-    return { status: 'skip' };
-  }
-  const owner = linuxProcEntryOwner(pid);
-  if (owner === 'gone') return { status: 'exited' };
-  if (owner === 'unknown') return { status: 'inconclusive' };
-  if (owner === 'other') return { status: 'skip' };
-  const terminal = hookTerminalMembership(pid);
-  if (terminal === 'terminal') return { status: 'skip' };
-  if (terminal === 'inconclusive') return { status: 'inconclusive' };
-  let current: ReturnType<typeof readLinuxProcStat>;
-  try {
-    current = readLinuxProcStat(pid);
-  } catch {
-    return { status: 'inconclusive' };
-  }
-  if (!current || current.exiting) return { status: 'exited' };
-  if (current.state === 'Z' || current.state === 'X') return { status: 'exited' };
-  if (current.startTicks !== stat.startTicks) return { status: 'exited' };
-  return {
-    status: 'hook',
-    member: { pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker },
-  };
-}
-interface HookScanExclusion {
-  pids: ReadonlySet<number>;
-  processGroups: ReadonlySet<number>;
-  sessions: ReadonlySet<number>;
-}
-
-function hookScanExclusion(replacementPid: number, replacementStat: ReturnType<typeof readLinuxProcStat>): HookScanExclusion {
-  const processGroups = new Set<number>();
-  const sessions = new Set<number>();
-  if (replacementStat) {
-    if (replacementStat.pgid > 1) processGroups.add(replacementStat.pgid);
-    if (replacementStat.session > 1) sessions.add(replacementStat.session);
-  }
-  return { pids: new Set([replacementPid]), processGroups, sessions };
-}
-
-function isExcludedHookCandidate(stat: NonNullable<ReturnType<typeof readLinuxProcStat>>, pid: number, exclusion?: HookScanExclusion): boolean {
-  if (!exclusion) return false;
-  return exclusion.pids.has(pid)
-    || exclusion.processGroups.has(stat.pgid)
-    || exclusion.sessions.has(stat.session);
-}
 
 /**
  * One scan of the owner's process group and session; null when a process that may have left a member behind exited during it.
@@ -410,6 +185,7 @@ function inspectLinuxFencedHooksOnly(
   }
   return scanState.ownUnreadable ? { status: 'unknown' } : { status: 'stopped' };
 }
+
 function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext): OwnerGroupInspection {
   if (!Number.isInteger(groupId) || groupId <= 1) return { status: 'unknown' };
   if (process.platform === 'linux') {
@@ -453,24 +229,6 @@ function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext
     }
   }
   return { status: 'unknown' };
-}
-
-function linuxFencedHookContextFor(
-  processStartedAt: string,
-  serviceOwnerStartedAt: string | undefined,
-  teamPaths: readonly string[],
-  instanceId: string | undefined,
-): FencedOwnerHookContext | undefined {
-  if (!instanceId || teamPaths.length === 0) return undefined;
-  const teamRoots = normalizeProcessRoots(teamPaths);
-  if (teamRoots.length === 0) return undefined;
-  const strictMatch = serviceOwnerStartedAt && isValidStrictProcessStartIdentity(serviceOwnerStartedAt, 'linux')
-    ? /^linux:([^:]+):([1-9]\d*)$/.exec(serviceOwnerStartedAt)
-    : null;
-  const startMatch = /^linux:(?:[^:]+:)?([1-9]\d*)$/.exec(processStartedAt);
-  const ownerStartTicks = strictMatch ? Number(strictMatch[2]) : startMatch ? Number(startMatch[1]) : undefined;
-  if (ownerStartTicks === undefined || !Number.isSafeInteger(ownerStartTicks) || ownerStartTicks < 1) return undefined;
-  return { marker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId}`, ownerStartTicks, teamRoots };
 }
 
 /**
@@ -545,24 +303,15 @@ function inspectServiceOwnerTree(
         : null;
       const bootId = readLinuxBootId();
       if (strictMatch && bootId && strictMatch[1] !== bootId) return { status: 'stopped' };
-      const fencedHooks = linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
-      if (fencedHooks) {
-        let ownStat: ReturnType<typeof readLinuxProcStat> = null;
-        try {
-          ownStat = readLinuxProcStat(process.pid);
-        } catch {
-          // An unreadable own stat still excludes this PID from hook classification.
-        }
-        const hooks = inspectLinuxFencedHooksOnly(fencedHooks, hookScanExclusion(pid, ownStat));
-        if (hooks.status === 'unknown') return { status: 'unknown' };
-        if (hooks.status === 'alive') {
-          const pids = uniquePids(hooks.members.map(member => member.pid));
-          if (!hooks.members.every(member => member.hookMarker !== undefined && member.startTicks >= fencedHooks.ownerStartTicks)) {
-            return { status: 'unknown', pids };
-          }
-          return { status: 'ours-running', pids, leaderAlive: false, members: hooks.members, pidReused: true };
-        }
+      let ownStat: ReturnType<typeof readLinuxProcStat> = null;
+      try {
+        ownStat = readLinuxProcStat(pid);
+      } catch {
+        // An unreadable own stat still excludes this PID from hook classification.
       }
+      return inspectReusedLinuxOwner(
+        pid, ownStat, linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId),
+      );
     }
     return { status: 'stopped' };
   }
@@ -740,36 +489,6 @@ function killOwnerSessionMembers(sessionId: number, pids: readonly number[]): bo
     }
   }
   return killed;
-}
-
-/** Kill fenced hooks that left the owner's session after re-reading their identity right before the signal. */
-function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
-  let killed = false;
-  for (const member of members) {
-    if (member.pid <= 1 || member.pid === process.pid || member.hookMarker === undefined) continue;
-    let stat: ReturnType<typeof readLinuxProcStat>;
-    try {
-      stat = readLinuxProcStat(member.pid);
-    } catch {
-      return 'unknown';
-    }
-    if (!stat || stat.exiting || stat.state === 'Z' || stat.state === 'X') continue;
-    if (stat.startTicks !== member.startTicks) return 'unknown';
-    let environment: string;
-    try {
-      environment = readFileSync(`/proc/${member.pid}/environ`, 'utf8');
-    } catch {
-      return 'unknown';
-    }
-    if (!environment.split('\0').includes(member.hookMarker)) return 'unknown';
-    try {
-      process.kill(member.pid, 'SIGKILL');
-      killed = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
-    }
-  }
-  return killed ? 'killed' : 'none';
 }
 
 /** Signal the detached owner's process group and session (Git and hooks inherit them) and wait until both are gone. */
