@@ -164,33 +164,46 @@ export function remerge(repoRoot: string, base: string, commit: string, ontoSha:
   return driverSettles(repoRoot, conflicts, ontoSha) ? 'altered' : 'conflict';
 }
 
-/** The lines a diff adds, without surrounding space. Binary files are read as text, and a renamed file adds all its lines. */
-function addedLines(repoRoot: string, from: string, to: string): Set<string> {
-  const lines = new Set<string>();
+/** The lines a diff adds to each file, in order and without surrounding space. Binary files are read as text, and a renamed file adds all its lines. */
+function addedLines(repoRoot: string, from: string, to: string): string[][] {
+  const files: string[][] = [];
   let inHunk = false;
   for (const line of git(
     repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv',
     '--no-color', '--ignore-submodules=none', from, to,
   ).toString('utf-8').split('\n')) {
     if (line.startsWith('@@')) inHunk = true;
-    else if (line.startsWith('diff ')) inHunk = false;
-    else if (inHunk && line.startsWith('+') && line.trim() !== '+') lines.add(line.slice(1).trim());
+    else if (line.startsWith('diff ')) {
+      inHunk = false;
+      files.push([]);
+    } else if (inHunk && line.startsWith('+') && line.trim() !== '+') files.at(-1)!.push(line.slice(1).trim());
   }
-  return lines;
+  return files;
 }
 
 /** Shorter lines, such as `}` or `return;`, are in many files, so they count only when a change has no longer ones. */
 const TELLING_LINE_LENGTH = 8;
 
+/** So many neighbouring lines show that work was moved. One line, such as `return null;`, can match by chance. */
+const MOVED_RUN_LENGTH = 3;
+
 /**
- * Whether the change `base..tip` adds a line, in any file, that one of these commits added. Finds work that was moved to
- * another file. A common line can match by chance, so this may only hold a worker.
+ * Whether the change `base..tip` adds, in any file, neighbouring lines that one of these commits added. Finds work that was
+ * moved to another file. A commit whose longest part is shorter than the run must match in all lines of such a part.
  */
 export function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
   const added = addedLines(repoRoot, base, tip);
   return commits.some((commit) => {
-    const lines = Array.from(addedLines(repoRoot, `${commit}^`, commit));
-    const telling = lines.filter((line) => line.length >= TELLING_LINE_LENGTH);
-    return (telling.length > 0 ? telling : lines).some((line) => added.has(line));
+    const withdrawn = addedLines(repoRoot, `${commit}^`, commit);
+    const telling = (line: string): boolean => line.length >= TELLING_LINE_LENGTH;
+    const counts = withdrawn.some((lines) => lines.some(telling)) ? telling : (): boolean => true;
+    const parts = withdrawn.map((lines) => lines.filter(counts));
+    const length = Math.min(MOVED_RUN_LENGTH, Math.max(0, ...parts.map((lines) => lines.length)));
+    if (length === 0) return false;
+    const runs = (files: string[][]): string[] => files.flatMap((lines) => (
+      lines.slice(length - 1).map((_, index) => lines.slice(index, index + length).join('\n'))
+    ));
+    const known = new Set(runs(parts));
+    return runs(added.map((lines) => lines.filter(counts))).some((run) => known.has(run));
   });
 }

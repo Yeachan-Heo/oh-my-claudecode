@@ -922,10 +922,11 @@ describe('M6: restart recovery', () => {
 
   describe('lines of a withdrawn commit that another worker moved to a new place', () => {
     const lines = Array.from({ length: 20 }, (_, index) => `line ${index}`).join('\n') + '\n';
-    const fn = 'function withdrawn() { return 42; }\n';
+    const part = '  const value = compute();\n  const next = value + 1;\n  log(next);\n';
+    const fn = `function withdrawn() {\n${part}  return null;\n}\n`;
 
     /** The sender's commit is merged and reset away; the receiver starts from it and can move its lines to c.txt. */
-    async function withdrawnFromSender(moved: boolean) {
+    async function withdrawnFromSender(moved: boolean | string, beforeReset?: () => void) {
       const [sender, receiver] = fixture.workers;
       const { repoRoot } = config;
       commit(repoRoot, 'a.txt', lines);
@@ -939,21 +940,22 @@ describe('M6: restart recovery', () => {
       await handle.pollOnce();
       expect(ancestryStatus(work)).toBe(0);
       git(receiver.worktreePath, 'reset', '--hard', work);
+      beforeReset?.();
       git(repoRoot, 'reset', '--hard', reset);
       await handle.pollOnce();
       let tip: string;
       if (moved) {
         writeFileSync(join(receiver.worktreePath, 'a.txt'), lines);
-        writeFileSync(join(receiver.worktreePath, 'c.txt'), lines + fn);
+        writeFileSync(join(receiver.worktreePath, 'c.txt'), lines + (moved === true ? fn : moved));
         git(receiver.worktreePath, 'commit', '-qam', 'move the function');
         tip = fixture.getBranchSha(receiver.branch);
       } else tip = commit(receiver.worktreePath, 'new.txt', 'unrelated\n');
       await handle.pollOnce();
       expect(ancestryStatus(tip)).toBe(1);
-      return { sender, receiver, handle, work, tip };
+      return { sender, receiver, handle, reset, work, tip };
     }
     const inLeader = (): boolean => ['a.txt', 'c.txt'].some((file) => (
-      git(config.repoRoot, 'show', `${config.leaderBranch}:${file}`).includes('withdrawn')
+      git(config.repoRoot, 'show', `${config.leaderBranch}:${file}`).includes('compute()')
     ));
 
     it.each([
@@ -961,6 +963,7 @@ describe('M6: restart recovery', () => {
       ['holds both workers while the sender keeps the commit and the receiver moved the lines', false, true, 1, 1],
       ['merges both workers after the sender reverted the commit, without its lines', true, false, 0, 0],
       ['holds the receiver that moved the lines after the sender reverted the commit', true, true, 0, 1],
+      ['holds the receiver that moved a part of the lines after the sender reverted the commit', true, part, 0, 1],
     ])('%s', async (_name, reverts, moved, senderStatus, receiverStatus) => {
       const { sender, receiver, handle } = await withdrawnFromSender(moved);
       if (reverts) git(sender.worktreePath, 'revert', '--no-edit', 'HEAD');
@@ -1007,6 +1010,77 @@ describe('M6: restart recovery', () => {
       await handle.pollOnce();
       expect(ancestryStatus(newer)).toBe(0);
       expect(inLeader()).toBe(restored);
+      expect(await drain(handle)).toEqual({ unmerged: [] });
+    });
+
+    it.each([
+      ['', false, false],
+      [' after it was rebased', true, false],
+      [' after it was rebased and the orchestrator restarted', true, true],
+    ])('merges work that only shares a common line with the withdrawn commit%s', async (_name, rebased, restarted) => {
+      const { sender, receiver, handle: first, reset } = await withdrawnFromSender(false);
+      const own = 'function own() {\n  return null;\n}\n';
+      commit(receiver.worktreePath, 'own.txt', own);
+      await first.pollOnce();
+      expect(ancestryStatus(fixture.getBranchSha(receiver.branch))).toBe(1);
+      let handle = first;
+      if (restarted) {
+        await first.unregisterWorker(receiver.name);
+        git(sender.worktreePath, 'revert', '--no-edit', 'HEAD');
+        await first.pollOnce();
+        git(receiver.worktreePath, 'rebase', '-q', config.leaderBranch);
+        await first.drainAndStop({ handOff: true });
+        handle = await start();
+        await handle.registerWorker(sender.name, reset);
+        await handle.registerWorker(receiver.name, reset);
+      } else {
+        git(sender.worktreePath, 'revert', '--no-edit', 'HEAD');
+        await handle.pollOnce();
+        if (rebased) git(receiver.worktreePath, 'rebase', '-q', config.leaderBranch);
+      }
+      await handle.pollOnce();
+      await handle.pollOnce();
+      expect(ancestryStatus(fixture.getBranchSha(receiver.branch))).toBe(0);
+      expect(refHasFile(config.leaderBranch, 'own.txt')).toBe(true);
+      expect(inLeader()).toBe(false);
+      expect(await drain(handle)).toEqual({ unmerged: [] });
+    });
+
+    it.each([
+      ['', false],
+      [' and Git first refused to record the hold', true],
+    ])('keeps holding a receiver that was rebased before the restart%s', async (_name, refused) => {
+      const held = mergedTipRef(`held/${fixture.workers[1].name}`);
+      const lock = join(config.repoRoot, '.git', `${held}.lock`);
+      const { sender, receiver, handle: first, reset } = await withdrawnFromSender(true, () => {
+        if (!refused) return;
+        mkdirSync(dirname(lock), { recursive: true });
+        writeFileSync(lock, '');
+      });
+      expect(git(config.repoRoot, 'for-each-ref', held) !== '').toBe(!refused);
+      if (refused) rmSync(lock);
+      git(sender.worktreePath, 'revert', '--no-edit', 'HEAD');
+      await first.pollOnce();
+      await first.pollOnce();
+      expect(git(config.repoRoot, 'for-each-ref', held)).not.toBe('');
+      git(receiver.worktreePath, 'rebase', '-q', config.leaderBranch);
+      await first.drainAndStop({ handOff: true });
+
+      // The runtime registers a worker with the commit its worktree was created from.
+      const handle = await start();
+      await handle.registerWorker(sender.name);
+      await handle.registerWorker(receiver.name, reset);
+      await handle.pollOnce();
+      await handle.pollOnce();
+      expect(ancestryStatus(fixture.getBranchSha(receiver.branch))).toBe(1);
+      expect(inLeader()).toBe(false);
+
+      commit(receiver.worktreePath, 'c.txt', lines);
+      const newer = await fixture.commitFile(receiver.name, 'newer.txt', 'newer work\n');
+      await handle.pollOnce();
+      expect(ancestryStatus(newer)).toBe(0);
+      expect(inLeader()).toBe(false);
+      expect(git(config.repoRoot, 'for-each-ref', held)).toBe('');
       expect(await drain(handle)).toEqual({ unmerged: [] });
     });
 
