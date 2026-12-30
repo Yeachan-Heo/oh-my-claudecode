@@ -466,7 +466,7 @@ export async function composeInitialInbox(
     ? `${content}\n${cliOutputContract}`
     : content;
   await withWorkerInboxLock(inboxPath, async () => {
-    const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(inboxPath), finalContent);
+    const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(inboxPath), finalContent, { cwd, teamName, workerName });
     await writeFile(inboxPath, merged, 'utf-8');
   });
 }

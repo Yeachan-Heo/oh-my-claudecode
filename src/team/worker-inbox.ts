@@ -2,8 +2,12 @@
  * The lock, the reader and the notice merge that every writer of a worker's inbox.md shares. Kept apart from worker-bootstrap.ts,
  * which loads the agent prompts: monitor.ts and team-ops.ts are loaded by commands that must not read those at start-up.
  */
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { readFile } from 'fs/promises';
+import { join, resolve } from 'node:path';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { absPath, TeamPaths, teamOmcRoot } from './state-paths.js';
+import { sanitizeName } from './team-name.js';
 
 export const INBOX_SECTION_DELIMITER = '\n\n---\n';
 
@@ -27,6 +31,78 @@ function isPersistentInboxNotice(section: string): boolean {
 function isOnceAfterResolvedInboxNotice(section: string): boolean {
   const trimmed = section.trimStart();
   return ONCE_AFTER_RESOLVED_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+export interface WorkerInboxMergeContext {
+  cwd: string;
+  teamName: string;
+  workerName: string;
+}
+
+function configuredWorkerWorktreePath(context: WorkerInboxMergeContext): string | undefined {
+  for (const relativePath of [TeamPaths.config(context.teamName), TeamPaths.manifest(context.teamName)]) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(absPath(context.cwd, relativePath), 'utf-8'));
+      if (!parsed || typeof parsed !== 'object') continue;
+      const workers = (parsed as { workers?: unknown }).workers;
+      if (!Array.isArray(workers)) continue;
+      for (const worker of workers) {
+        if (!worker || typeof worker !== 'object') continue;
+        const entry = worker as { name?: unknown; worktree_path?: unknown };
+        if (entry.name === context.workerName && typeof entry.worktree_path === 'string' && entry.worktree_path.length > 0) {
+          return entry.worktree_path;
+        }
+      }
+    } catch {
+      // Missing or unreadable state file: try the next source.
+    }
+  }
+  return undefined;
+}
+
+/** The worker worktree's Git directory, following a linked worktree's `.git` pointer file. */
+function resolveWorktreeGitDir(worktreePath: string): string | undefined {
+  const dotGit = join(worktreePath, '.git');
+  let stat;
+  try {
+    stat = statSync(dotGit);
+  } catch {
+    return undefined;
+  }
+  if (stat.isDirectory()) return dotGit;
+  if (!stat.isFile()) return undefined;
+  try {
+    const pointer = readFileSync(dotGit, 'utf-8');
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(pointer);
+    return match ? resolve(worktreePath, match[1]!) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Undefined when the worker worktree cannot be inspected, so callers preserve notices until they can verify them. */
+function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boolean | undefined {
+  if (!context) return undefined;
+  let worktreePath = configuredWorkerWorktreePath(context);
+  if (!worktreePath) {
+    try {
+      worktreePath = join(teamOmcRoot(context.cwd), 'team', sanitizeName(context.teamName), 'worktrees', sanitizeName(context.workerName));
+    } catch {
+      return undefined;
+    }
+  }
+  let entry;
+  try {
+    entry = statSync(worktreePath);
+  } catch {
+    return undefined;
+  }
+  if (!entry.isDirectory()) return undefined;
+  const gitDir = resolveWorktreeGitDir(worktreePath);
+  if (!gitDir) return false;
+  if (statSync(join(gitDir, 'rebase-merge'), { throwIfNoEntry: false })?.isDirectory()) return true;
+  // git am uses the same directory without the rebasing marker.
+  return existsSync(join(gitDir, 'rebase-apply', 'rebasing'));
 }
 
 export function workerInboxLockPath(inboxPath: string): string {
@@ -57,11 +133,15 @@ export async function readExistingInbox(inboxPath: string): Promise<string> {
  * caller replaces a worker's `inbox.md`. Ordinary assignment sections and
  * notices of a finished rebase are dropped, one-shot post-rebase audits are
  * carried over once and then retired, and notices already present in
- * `nextContent` are not duplicated.
+ * `nextContent` are not duplicated. An inbox written before the resolution
+ * marker existed is reconciled against the worker's current Git rebase state so
+ * a stale conflict or restart notice is not carried forward, while a legacy
+ * audit that accompanied it is still delivered once.
  */
 export function mergeWorkerInboxPreservingNotices(
   existing: string,
   nextContent: string,
+  context?: WorkerInboxMergeContext,
 ): string {
   if (!existing) return nextContent;
   // `appendToInbox` puts a delimiter before every notice, so the first section is never one.
@@ -70,13 +150,19 @@ export function mergeWorkerInboxPreservingNotices(
     .slice(1)
     .map((section) => section.trim());
   const resolvedIdx = appended.lastIndexOf(REBASE_RESOLVED_NOTICE);
-  const preserved = appended
-    .slice(resolvedIdx + 1)
-    .filter(
-      (section) =>
-        isPersistentInboxNotice(section) ||
-        (resolvedIdx >= 0 && isOnceAfterResolvedInboxNotice(section)),
-    );
+  const trailing = appended.slice(resolvedIdx + 1);
+  const legacyInbox = resolvedIdx < 0;
+  const hasLegacyRebaseNotice = legacyInbox && trailing.some((section) => isPersistentInboxNotice(section));
+  const legacyRebaseActive = hasLegacyRebaseNotice ? workerRebaseActive(context) : undefined;
+  const preserved = trailing.filter((section) => {
+    if (isPersistentInboxNotice(section)) {
+      return !legacyInbox || legacyRebaseActive !== false;
+    }
+    if (isOnceAfterResolvedInboxNotice(section)) {
+      return !legacyInbox || hasLegacyRebaseNotice;
+    }
+    return false;
+  });
   if (preserved.length === 0) return nextContent;
 
   const additions: string[] = [];

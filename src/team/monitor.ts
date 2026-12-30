@@ -940,7 +940,7 @@ export async function writeWorkerInbox(
 ): Promise<void> {
   const p = absPath(cwd, TeamPaths.inbox(teamName, workerName));
   await withWorkerInboxLock(p, async () => {
-    const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(p), content);
+    const merged = mergeWorkerInboxPreservingNotices(await readExistingInbox(p), content, { cwd, teamName, workerName });
     await writeAtomic(p, merged);
   });
 }

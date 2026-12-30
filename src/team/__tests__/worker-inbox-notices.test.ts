@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -31,6 +31,7 @@ vi.mock('fs/promises', async (importOriginal) => {
 
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { formatRebaseConflictForWorker } from '../conflict-mailbox.js';
+import { getWorktreePath } from '../git-worktree.js';
 import { writeWorkerInbox } from '../monitor.js';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { teamWriteWorkerInbox } from '../team-ops.js';
@@ -70,6 +71,17 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
 
   function inboxPath(): string {
     return absPath(cwd, TeamPaths.inbox(teamName, workerName));
+  }
+
+  let worktreeSerial = 0;
+  function createWorkerWorktree(activeRebase: boolean): string {
+    const worktreePath = getWorktreePath(cwd, teamName, workerName);
+    const gitDir = join(cwd, `worktree-gitdir-${worktreeSerial++}`);
+    mkdirSync(gitDir, { recursive: true });
+    if (activeRebase) mkdirSync(join(gitDir, 'rebase-merge'), { recursive: true });
+    mkdirSync(worktreePath, { recursive: true });
+    writeFileSync(join(worktreePath, '.git'), `gitdir: ${gitDir}\n`);
+    return worktreePath;
   }
 
   beforeEach(() => {
@@ -132,6 +144,34 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     const inbox = readFileSync(inboxPath(), 'utf-8');
     expect(inbox).toContain('# Recovery assignment');
     expect(inbox).toContain(conflictNotice);
+  });
+
+  it('reconciles legacy unmarked rebase notices against a finished rebase and delivers the legacy audit once', async () => {
+    createWorkerWorktree(false);
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+    await appendToInbox(teamName, workerName, conflictNotice, cwd);
+    await appendToInbox(teamName, workerName, restartNotice, cwd);
+    await appendToInbox(teamName, workerName, auditNotice, cwd);
+
+    await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}`);
+
+    await teamWriteWorkerInbox(teamName, workerName, '# Later assignment', cwd);
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Later assignment');
+  });
+
+  it('keeps legacy unmarked rebase notices while the worker worktree is still mid-rebase', async () => {
+    createWorkerWorktree(true);
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+    await appendToInbox(teamName, workerName, conflictNotice, cwd);
+    await appendToInbox(teamName, workerName, restartNotice, cwd);
+
+    await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
+
+    const inbox = readFileSync(inboxPath(), 'utf-8');
+    expect(inbox).toContain('# Recovery assignment');
+    expect(inbox.split('### Rebase conflict: ')).toHaveLength(2);
+    expect(inbox.split('### Runtime restart recovery — your branch is mid-rebase')).toHaveLength(2);
   });
 
   it('replaces ordinary inbox content verbatim when no orchestrator notices are present', async () => {
