@@ -644,17 +644,28 @@ function treeTracksPath(cwd: string, tree: string | undefined, path: string, sym
   return cleanCheckoutPath(cwd, path).tracked.some(name => treeTracksName(cwd, tree, name));
 }
 
+/** Whether the `..` parts of a path lead above the directory it starts from, when none of its other parts is a link. */
+function leavesStart(parts: string[]): boolean {
+  let depth = 0;
+  return parts.some((part) => {
+    if (part === '..') depth -= 1;
+    else if (part && part !== '.') depth += 1;
+    return depth < 0;
+  });
+}
+
 /**
- * An absolute path that enters the leader checkout through links outside it, rewritten to start at the checkout. Only
- * the links outside are followed: versioned links stay in the path, because a merge can change where they lead.
+ * An absolute path that enters the leader checkout from outside, through a link or after `..` left the checkout,
+ * rewritten to start at the checkout. Undefined when it does not enter. The links after that point stay in the path,
+ * because a merge can change where versioned links lead.
  */
-function pathThroughOutsideLinks(cwd: string, path: string): string | undefined {
+function pathFromOutside(cwd: string, path: string): string | undefined {
   const split = (value: string): string[] => value.split(process.platform === 'win32' ? /[\\/]/ : '/');
   const root = safeRealpath(cwd);
   let current = parse(path).root;
   const rest = split(path.slice(current.length));
   let links = 0;
-  while (current !== root) {
+  while (current !== root || leavesStart(rest)) {
     const part = rest.shift();
     if (part === undefined) return undefined;
     if (!part || part === '.') continue;
@@ -723,10 +734,12 @@ function treePathContentKey(cwd: string, tree: string, path: string, symlinksEna
 
 /** The tracked links below `path` in `tree`. A hook can be a link to a versioned file outside the hooks folder. */
 function trackedLinksBelow(cwd: string, tree: string, path: string): string[] {
-  const pathspec = path === '.' ? [] : ['--', path];
-  return gitOutputRaw(cwd, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', tree, ...pathspec).split('\0')
+  // The path can contain `..` and links, which a pathspec would not follow, so the directory is looked up first.
+  const directory = /^([0-9a-f]+) tree \d+$/.exec(treePathContentKey(cwd, tree, path, true))?.[1];
+  if (directory === undefined) return [];
+  return gitOutputRaw(cwd, 'ls-tree', '-r', '-z', '--full-tree', directory).split('\0')
     .filter(entry => entry.startsWith('120000 '))
-    .map(entry => entry.slice(entry.indexOf('\t') + 1));
+    .map(entry => `${path === '.' ? '' : `${path}/`}${entry.slice(entry.indexOf('\t') + 1)}`);
 }
 
 /** Whether the merge changes, adds or deletes anything versioned at an absolute hooks path in the leader. */
@@ -1066,8 +1079,9 @@ function leaderConfigPath(
   const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
   let path = value.slice(optional.length);
   if (!path || gitExpandsConfigPath(path)) return undefined;
-  if (kind === 'hooks-path' && isAbsolute(path) && absoluteLeaderRelativePath(cwd, path) === undefined) {
-    path = pathThroughOutsideLinks(cwd, path) ?? path;
+  if (kind === 'hooks-path' && isAbsolute(path)) {
+    const inLeader = absoluteLeaderRelativePath(cwd, path);
+    if (inLeader === undefined || leavesStart(inLeader.split('/'))) path = pathFromOutside(cwd, path) ?? path;
   }
   if (kind === 'hooks-path' || kind === 'tree-path') {
     if (kind === 'hooks-path') {
@@ -3677,11 +3691,10 @@ export async function startMergeOrchestrator(
       if (!baseSha || (i > 0 && baseSha === baseCandidates[0])) continue;
       try {
         if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
-          // The worker may have picked up a later leader commit that the leader dropped since. Only a worker released
-          // by a restored change still contains such commits rightly.
+          // The worker may have picked up a later leader commit that the leader dropped since. It contains such commits
+          // rightly only if the leader has all of their changes again.
           const staleBaseSha = formerLeaderCommit(tips);
-          if ((i === 0 || baseSha === entry.heldTipSha) && staleBaseSha
-            && !formerLeaderCommitRestored(staleBaseSha, leaderSha)) continue;
+          if (staleBaseSha && !formerLeaderCommitRestored(staleBaseSha, leaderSha)) continue;
           setWorkerBase(entry, baseSha);
           entry.withdrawnBaseSha = undefined;
           return 'eligible';

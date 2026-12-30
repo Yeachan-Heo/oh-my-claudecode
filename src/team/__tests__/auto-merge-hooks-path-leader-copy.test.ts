@@ -121,6 +121,63 @@ describe('auto-merge absolute leader hooks path', () => {
     expect(readFileSync(log, 'utf8').trim()).toBe(changes ? 'merged' : 'leader');
   });
 
+  it.each([
+    ['scripts/../../shared-hooks', 0, ['shared']],
+    ['scripts/../../shared-hooks', 1, ['shared']],
+    ['missing/../../shared-hooks', 0, []],
+    ['scripts/../../<repo>/.husky', 0, ['leader']],
+    ['scripts/../../<repo>/.husky', 1, ['leader']],
+  ] as const)('follows .. out of the leader in the hooks path <repo>/%s, exit %s', async (path, exit, ranFrom) => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'dotdot.log');
+    for (const [name, folder] of [['shared', join(repoRoot, '..', 'shared-hooks')], ['leader', join(repoRoot, '.husky')]] as const) {
+      mkdirSync(folder, { recursive: true });
+      const text = `#!/bin/sh\n. "$(dirname -- "$0")/helper.sh"\necho ${name} >> ${JSON.stringify(log)}\nexit ${exit}\n`;
+      writeFileSync(join(folder, 'pre-merge-commit'), text, { mode: 0o755 });
+    }
+    mkdirSync(join(repoRoot, 'scripts'));
+    writeFileSync(join(repoRoot, 'scripts', 'keep.txt'), 'keep\n');
+    git(repoRoot, 'add', '--', 'scripts', '.husky');
+    git(repoRoot, 'commit', '-m', 'track hook');
+    // The helpers are untracked, so a hook that runs from the merge checkout fails.
+    writeFileSync(join(repoRoot, '..', 'shared-hooks', 'helper.sh'), ':\n');
+    writeFileSync(join(repoRoot, '.husky', 'helper.sh'), ':\n');
+    git(repoRoot, 'config', 'core.hooksPath', `${repoRoot}/${path.replace('<repo>', basename(repoRoot))}`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, git(repoRoot, 'rev-parse', 'HEAD'));
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []).toEqual(ranFrom);
+    expect(ancestryStatus(sha)).toBe(exit);
+  });
+
+  it.each(['scripts/../../<repo>/.husky', 'scripts/../.husky', 'link/../.husky'])('runs the merged hook when the merge changes it at <repo>/%s', async (path) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'dotdot-changed.log');
+    mkdirSync(join(repoRoot, '.husky'));
+    mkdirSync(join(repoRoot, 'scripts'));
+    writeFileSync(join(repoRoot, 'scripts', 'check.sh'), `#!/bin/sh\necho leader >> ${JSON.stringify(log)}\n`, { mode: 0o755 });
+    symlinkSync('../scripts/check.sh', join(repoRoot, '.husky', 'pre-merge-commit'));
+    symlinkSync('scripts', join(repoRoot, 'link'));
+    git(repoRoot, 'add', '--', 'scripts', '.husky', 'link');
+    git(repoRoot, 'commit', '-m', 'linked hook');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    const sha = await fixture.commitFile(worker.name, 'scripts/check.sh', `#!/bin/sh\necho merged >> ${JSON.stringify(log)}\n`);
+    git(repoRoot, 'config', 'core.hooksPath', `${repoRoot}/${path.replace('<repo>', basename(repoRoot))}`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(log, 'utf8').trim()).toBe('merged');
+  });
+
   it('runs the merged hook when the merge retargets a versioned link that a path through an outside link leads to', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
