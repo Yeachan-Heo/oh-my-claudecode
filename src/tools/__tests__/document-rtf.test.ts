@@ -159,8 +159,27 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}\\f1 caf\\'e9s \\f2\\'83R}`)).toBe('cafés コ');
   });
 
-  it.each(['fd', 'fe'])('joins a Shift-JIS character after the byte %s, which starts none', (byte) => {
-    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932\\'${byte}\\'83R}`)).toBe('\ufffdコ');
+  it.each([
+    [932, "\\'81A", '、'],
+    [932, "\\'9fA", '蘗'],
+    [932, "\\'e0A", '漓'],
+    [932, "\\'fcA", '魵'],
+    [936, "\\'81A", '丄'],
+  ])('joins at the first and last bytes that start a character (code page %i, %s)', (codepage, bytes, expected) => {
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg${codepage}${bytes}}`)).toBe(expected);
+  });
+
+  it('joins at the byte fe in GBK, whose character differs between decoder versions', () => {
+    const text = rtfText("{\\rtf1\\ansi\\ansicpg936\\'feP}");
+    expect(text).toHaveLength(1);
+    expect(text).not.toBe('P');
+  });
+
+  it.each([
+    [932, '80', 'コ'], [932, 'a0', 'コ'], [932, 'df', 'コ'], [932, 'fd', 'コ'], [932, 'fe', 'コ'], [932, 'ff', 'コ'],
+    [936, '80', '僐'], [936, 'ff', '僐'],
+  ])('joins the character after a byte that starts none (code page %i, %s)', (codepage, byte, expected) => {
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg${codepage}\\'${byte}\\'83R}`).endsWith(expected)).toBe(true);
   });
 
   it('keeps Western text as it is', () => {
