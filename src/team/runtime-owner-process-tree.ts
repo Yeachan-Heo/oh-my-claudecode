@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import { readWindowsProcessTableSync } from '../platform/windows-process-table.js';
-import { PROC_SCAN_PASSES, readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
+import { readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
 import { teamOmcRoot } from './state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import { sanitizeName } from './team-name.js';
@@ -446,6 +446,9 @@ function linuxProcEntryOwner(pid: number): 'current' | 'other' | 'gone' | 'unkno
   }
 }
 
+/** Passes after the first are short. A member would have to exit behind each of them to stay unseen. */
+const OWNER_SCAN_PASSES = 25;
+
 /**
  * One scan of the owner's process group and session; null when a process that may have left a member behind exited during it.
  * A Git hook can leave the original group with setpgrp() while remaining in the detached owner's session, so both scopes count.
@@ -466,7 +469,8 @@ function scanLinuxOwnerGroup(
   let skippedOwn = false;
   let exited = false;
   for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
+    // A process seen outside the session stays outside: no process can join an existing session of another one.
+    if (!/^\d+$/.test(entry) || settled.has(entry)) continue;
     let stat: ReturnType<typeof readLinuxProcStat>;
     try {
       stat = readLinuxProcStat(Number(entry));
@@ -492,7 +496,7 @@ function scanLinuxOwnerGroup(
       continue;
     }
     // An unreaped zombie keeps the group or session visible even after all work has stopped.
-    if ((!stat || inGroup || inSession) && !settled.has(entry)) exited = true;
+    if (!stat || inGroup || inSession) exited = true;
     if (stat) settled.add(entry);
   }
   if (members.length > 0) return { status: 'alive', members };
@@ -510,16 +514,17 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
   if (!Number.isInteger(groupId) || groupId <= 1) return { status: 'unknown' };
   if (process.platform === 'linux') {
     // A member can fork after the PID list is read and exit before its stat is read, so the child is in no list.
-    // A scan that meets such an exit is repeated, unless an earlier scan settled the process.
+    // A scan that meets such an exit is repeated. Only the first scan reads every process; later ones read just the
+    // processes that are new since then, which takes so little time that a busy host soon gives a scan without an exit.
     const settled = new Set<string>();
     const scanState = { ownUnreadable: false };
-    for (let pass = 0; pass < PROC_SCAN_PASSES; pass += 1) {
+    for (let pass = 0; pass < OWNER_SCAN_PASSES; pass += 1) {
       const state = scanLinuxOwnerGroup(groupId, settled, scanState);
       if (state !== null) return state;
     }
-    // On a busy host an unrelated process exits during every scan. A member missed by one scan is listed by the next
-    // unless it also forked and exited in between, so scans that never saw a member show an empty session. An
-    // unreadable entry of our own user stays inconclusive even when unrelated exits interrupted every scan.
+    // While a busy host starts and ends processes without a pause, every scan can meet an exit, and shutdown must still
+    // finish. A member stays unseen here only if it and each successor forked and exited between being listed and read,
+    // once per scan. An unreadable entry of our own user stays inconclusive.
     return !scanState.ownUnreadable && isProcessGroupConfirmedEmpty(groupId) ? { status: 'stopped' } : { status: 'unknown' };
   }
   if (process.platform === 'darwin') {

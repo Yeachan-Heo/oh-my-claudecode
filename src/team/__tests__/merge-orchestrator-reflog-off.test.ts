@@ -134,6 +134,47 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(isAncestor(repoRoot, fixture.getBranchSha(worker1Branch), leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
   }, 30_000);
 
+  it.each([
+    ['merges a commit made between owners', false],
+    ['holds a commit made between owners when the leader moved back meanwhile', true],
+  ])('%s when HEAD reflogs are disabled', async (_name, rewind) => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-handoff-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const leaderRef = `refs/heads/${fixture.leaderBranch}`;
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const leaderWork = git(repoRoot, 'commit-tree', `${base}^{tree}`, '-p', base, '-m', 'leader work');
+    git(repoRoot, 'update-ref', leaderRef, leaderWork);
+    const first = await startMergeOrchestrator(config);
+    active = first;
+    await first.registerWorker('worker-1', base);
+    await first.pollOnce();
+    await first.drainAndStop();
+    active = undefined;
+
+    const sha = await fixture.commitFile('worker-1', 'between.txt', 'between owners\n');
+    if (rewind) git(repoRoot, 'update-ref', leaderRef, base);
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker('worker-1', base);
+    await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestor(repoRoot, sha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(!rewind);
+    expect(drained.unmerged.map(({ reason }) => reason)).toEqual(rewind ? ['worker-base-unknown'] : []);
+  }, 30_000);
+
   it('restores a refused no-reflog rebase base and merges the worker edits committed before the next poll', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);

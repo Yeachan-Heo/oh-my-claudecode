@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fault = vi.hoisted(() => ({
   path: '', code: 'EACCES', procStatPath: '', procStatContent: '', procEntries: null as string[] | null,
-  extraPath: '', extraCode: '', extraContent: '', extraProcEntries: null as string[] | null,
+  extraPath: '', extraCode: '', extraContent: '', exitsPerScan: 0, hiddenPid: 0,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -20,8 +20,10 @@ vi.mock('node:fs', async (importOriginal) => {
         fault.procEntries = null;
         return stale;
       }
-      if (fault.extraProcEntries && String(args[0]) === '/proc') {
-        return [...(realReaddirSync(...args) as unknown as string[]), ...fault.extraProcEntries];
+      if (fault.exitsPerScan > 0 && String(args[0]) === '/proc') {
+        fault.exitsPerScan -= 1;
+        // This PID is absent from /proc, so the scan sees a process that exited after it was listed.
+        return [...(realReaddirSync(...args) as unknown as string[]).filter(entry => entry !== String(fault.hiddenPid)), '2147483646'];
       }
       return realReaddirSync(...args);
     }) as typeof realReaddirSync,
@@ -60,7 +62,8 @@ afterEach(() => {
   fault.extraPath = '';
   fault.extraCode = '';
   fault.extraContent = '';
-  fault.extraProcEntries = null;
+  fault.exitsPerScan = 0;
+  fault.hiddenPid = 0;
   for (const pid of startedPids.splice(0)) {
     try {
       process.kill(pid, 'SIGKILL');
@@ -221,14 +224,25 @@ describe('service owner group inspection tolerates unreadable /proc entries', ()
   );
 
   it.skipIf(process.platform !== 'linux')(
-    'confirms an empty group when an unrelated process exits during every scan',
+    'confirms an empty session after many scans that an unrelated exit interrupted',
     () => {
       const start = currentProcessStartIdentity();
       if (!start) throw new Error('fixture process identity unavailable');
-      // This PID is absent from /proc, so every scan sees an exit while it runs.
-      fault.extraProcEntries = ['2147483647'];
+      fault.exitsPerScan = 10;
       expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, start)).toBe(true);
     },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'finds a session member that each of the first scans missed behind an exit',
+    async () => {
+      const { leaderPid, childPid, leaderStart, leaderStrict } = await spawnDeadLeaderWithLiveSessionChild();
+      fault.exitsPerScan = 20;
+      fault.hiddenPid = childPid;
+      expect(inspectServiceOwnerGroup(leaderPid, leaderStart, leaderStrict))
+        .toEqual({ status: 'ours-running', pids: [childPid], leaderAlive: false });
+    },
+    20_000,
   );
 
   it.skipIf(process.platform !== 'linux')(

@@ -152,6 +152,8 @@ interface RetiredBaseEvidence {
 interface PendingRegistrationBase {
   baseSha: string;
   originalSha: string;
+  /** The leader tip seen with `originalSha`. Without a HEAD reflog, the base is only proven while the leader keeps it. */
+  leaderSha?: string;
 }
 
 interface PersistedState {
@@ -162,6 +164,8 @@ interface PersistedState {
     bases: Record<string, string>;
     retiredBases?: Record<string, RetiredBaseEvidence>;
     pendingBases?: Record<string, PendingRegistrationBase>;
+    /** The leader tip each worker was last checked against. */
+    leaderShas?: Record<string, string>;
   };
   service?: { generation: number; attemptId: string };
 }
@@ -223,7 +227,8 @@ function isPendingRegistrationBase(value: unknown): value is PendingRegistration
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Partial<PendingRegistrationBase>;
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
-    && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha);
+    && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)
+    && (candidate.leaderSha === undefined || (typeof candidate.leaderSha === 'string' && OBJECT_SHA.test(candidate.leaderSha)));
 }
 
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
@@ -264,6 +269,8 @@ interface WorkerEntry {
    * It becomes usable only after a later successful probe or rewrite check.
    */
   pendingBase?: PendingRegistrationBase;
+  /** The last leader tip this worker was checked against, saved for the next owner. */
+  observedLeaderSha?: string;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
   rebaseBaseSha?: string;
   rebase?: {
@@ -866,6 +873,7 @@ export async function startMergeOrchestrator(
   const pendingBases = new Map<string, PendingRegistrationBase>();
   // Workers this team instance registered before and this process has not registered yet, with their last tips.
   const savedShas = new Map<string, string>();
+  const savedLeaderShas = new Map<string, string>();
   if (config.instanceId) {
     try {
       const { verified, lastShas } = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -880,6 +888,9 @@ export async function startMergeOrchestrator(
           if (isPendingRegistrationBase(pending)) pendingBases.set(name, pending);
         }
         for (const [name, sha] of Object.entries(lastShas ?? {})) savedShas.set(name, String(sha));
+        for (const [name, sha] of Object.entries(verified.leaderShas ?? {})) {
+          if (typeof sha === 'string' && OBJECT_SHA.test(sha)) savedLeaderShas.set(name, sha);
+        }
       }
     } catch (error) {
       // Let reconciliation retry I/O failures before registration overwrites the snapshot.
@@ -920,6 +931,10 @@ export async function startMergeOrchestrator(
         }
       }
     }
+    const leaderShas = Object.fromEntries([
+      ...savedLeaderShas,
+      ...Array.from(workers.values()).flatMap((w): [string, string][] => w.observedLeaderSha ? [[w.workerName, w.observedLeaderSha]] : []),
+    ]);
     const payload: PersistedState = {
       ...(config.instanceId ? {
         verified: {
@@ -928,6 +943,7 @@ export async function startMergeOrchestrator(
           bases: Object.fromEntries(nextBases),
           ...(nextRetired.size > 0 ? { retiredBases: Object.fromEntries(nextRetired) } : {}),
           ...(nextPending.size > 0 ? { pendingBases: Object.fromEntries(nextPending) } : {}),
+          ...(Object.keys(leaderShas).length > 0 ? { leaderShas } : {}),
         },
       } : {}),
       lastShas: Object.fromEntries([
@@ -1410,6 +1426,8 @@ export async function startMergeOrchestrator(
       observedOnto?: string;
       target?: string;
       mergeRetired?: { originalSha: string; ontoSha: string };
+      /** The leader tip seen with `originalSha`, when no rebase was seen. */
+      leaderSha?: string;
     },
     workerSha: string,
     leaderSha: string,
@@ -1435,6 +1453,14 @@ export async function startMergeOrchestrator(
       const { baseSha, originalSha, ontoSha, observedOnto: observed } = evidence;
       const target = evidence.target ?? observed;
       const unchanged = workerSha === originalSha;
+      if (evidence.leaderSha && baseSha) {
+        // No rebase was seen. A worker that only added commits to the recorded tip keeps its base while the leader
+        // also only added commits. A leader that moved back may have dropped work the worker holds, so that stays unknown.
+        return isAncestor(originalSha, workerSha) && isAncestor(evidence.leaderSha, leaderSha)
+          && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
+          ? { base: baseSha }
+          : {};
+      }
       const kept = unchanged || (target !== undefined && isAncestor(originalSha, workerSha)
         && (gitObjectMissing(config.repoRoot, target) || !isAncestor(target, workerSha) || isAncestor(target, originalSha)));
       if (kept && baseSha && ontoSha) {
@@ -1496,7 +1522,7 @@ export async function startMergeOrchestrator(
     }
     try {
       const resolved = resolveRewrittenBase(
-        { baseSha: pending.baseSha, originalSha: pending.originalSha },
+        pending,
         tips.workerSha,
         tips.leaderSha,
         entry.workerWorktreePath,
@@ -2010,6 +2036,7 @@ export async function startMergeOrchestrator(
       let mergeCommitted = false;
       try {
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
+        entry.observedLeaderSha = tips.leaderSha;
         if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
 
         if (observeTip(entry, workerSha)) {
@@ -2231,6 +2258,7 @@ export async function startMergeOrchestrator(
         entry.retiredBase = undefined;
         mergeCommitted = true;
         entry.lastCheckedLeaderSha = mergedLeaderSha;
+        entry.observedLeaderSha = mergedLeaderSha;
         entry.consecutiveFailures = 0;
         await logEvent({
           type: 'merge_succeeded',
@@ -2423,13 +2451,17 @@ export async function startMergeOrchestrator(
       const initialBaseSha = persistedRetired ? undefined : known ? savedBaseSha : freshWorktreeBaseSha;
       const lastSavedSha = savedShas.get(workerName);
       const savedTip = lastSavedSha !== undefined && OBJECT_SHA.test(lastSavedSha) ? lastSavedSha : undefined;
+      const savedLeaderSha = savedLeaderShas.get(workerName);
+      const savedLeader = savedLeaderSha ? { leaderSha: savedLeaderSha } : {};
+      // Until this owner checks the worker, the next owner needs the tip the saved evidence was seen with.
+      entry.observedLeaderSha = savedLeaderSha;
       let rebaseStateProbed = false;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         if (initialBaseSha && savedTip && savedTip !== entry.lastObservedSha) {
           // The branch moved while no owner watched it. A finished rebase can have landed on work the leader has since
           // removed, so the saved base stays fenced until the reflog from the saved tip proves it.
-          entry.pendingBase = { baseSha: initialBaseSha, originalSha: savedTip };
+          entry.pendingBase = { baseSha: initialBaseSha, originalSha: savedTip, ...savedLeader };
         }
         const rebaseDir = rebaseStateDir(workerWorktreePath);
         rebaseStateProbed = true;
@@ -2445,6 +2477,7 @@ export async function startMergeOrchestrator(
           adoptRebase(entry, rebaseDir);
         } else {
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+          entry.observedLeaderSha = leaderSha;
           const tips = { workerSha: entry.lastObservedSha, leaderSha };
           const status = workerStatus(
             entry,
@@ -2463,7 +2496,7 @@ export async function startMergeOrchestrator(
         if (entry.lastObservedSha && !rebaseStateProbed) {
           // A rebase may be paused; keep the base fenced until the state probe succeeds on a later poll.
           if (!entry.pendingBase && initialBaseSha) {
-            entry.pendingBase = { baseSha: initialBaseSha, originalSha: entry.lastObservedSha };
+            entry.pendingBase = { baseSha: initialBaseSha, originalSha: entry.lastObservedSha, ...savedLeader };
           }
         } else if (!rebaseStateProbed) {
           // No worker tip was read, so a paused rebase cannot be ruled out. Keep the base fenced too; a later poll
@@ -2472,6 +2505,7 @@ export async function startMergeOrchestrator(
             entry.pendingBase = {
               baseSha: initialBaseSha,
               originalSha: savedTip ?? initialBaseSha,
+              ...(savedTip ? savedLeader : { leaderSha: initialBaseSha }),
             };
           }
         } else if (!entry.retiredBase && !entry.pendingBase) {
@@ -2481,6 +2515,7 @@ export async function startMergeOrchestrator(
       }
       workers.set(workerName, entry);
       savedShas.delete(workerName);
+      savedLeaderShas.delete(workerName);
       persistState();
     },
 
@@ -2493,6 +2528,7 @@ export async function startMergeOrchestrator(
       retired.delete(workerName);
       pendingBases.delete(workerName);
       savedShas.delete(workerName);
+      savedLeaderShas.delete(workerName);
       if (workers.delete(workerName)) persistState();
     },
 
