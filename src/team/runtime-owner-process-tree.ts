@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import {
-  RESIDENT_RUNTIME_INSTANCE_ENV_KEY, belongsToTerminal, linuxAncestors, linuxProcCwd, linuxProcUser,
+  RESIDENT_RUNTIME_INSTANCE_ENV_KEY, belongsToTerminal, linuxAncestors,
   normalizeProcessRoots, pathIsWithinRoot, readLinuxBootId, readLinuxProcStat, uniquePids,
 } from './scale-up-descendants.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
@@ -97,7 +97,7 @@ function inspectorProcessPids(): Set<number> {
 }
 
 /** Every ancestor of a process that has a terminal. A tmux server is such an ancestor, not a hook. */
-function terminalAncestorPids(terminalPids: readonly number[]): Set<number> {
+function terminalAncestorPids(terminalPids: readonly number[]): Set<number> | 'unknown' {
   const ancestors = new Set<number>();
   for (const terminalPid of terminalPids) {
     let current = terminalPid;
@@ -107,7 +107,8 @@ function terminalAncestorPids(terminalPids: readonly number[]): Set<number> {
       try {
         stat = readLinuxProcStat(current);
       } catch {
-        break;
+        // An unreadable terminal ancestor chain cannot prove a candidate hook is not a daemon behind a terminal.
+        return 'unknown';
       }
       if (!stat || stat.ppid <= 1 || seen.has(stat.ppid)) break;
       seen.add(stat.ppid);
@@ -118,7 +119,62 @@ function terminalAncestorPids(terminalPids: readonly number[]): Set<number> {
   return ancestors;
 }
 
-type HookClassification = { status: 'hook'; member: OwnerGroupMember } | { status: 'skip' } | { status: 'exited' };
+type HookClassification =
+  | { status: 'hook'; member: OwnerGroupMember }
+  | { status: 'skip' }
+  | { status: 'exited' }
+  | { status: 'inconclusive' };
+
+type ProcRead =
+  | { kind: 'ok'; value: string }
+  | { kind: 'gone' }
+  | { kind: 'denied' }
+  | { kind: 'error' };
+
+function procErrorRead(error: unknown): ProcRead {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === 'ENOENT' || code === 'ESRCH') return { kind: 'gone' };
+  if (code === 'EACCES' || code === 'EPERM') return { kind: 'denied' };
+  return { kind: 'error' };
+}
+
+function readLinuxProcCwd(pid: number): ProcRead {
+  try {
+    return { kind: 'ok', value: readlinkSync(`/proc/${pid}/cwd`) };
+  } catch (error) {
+    return procErrorRead(error);
+  }
+}
+
+function readLinuxHookEnvironment(pid: number): ProcRead {
+  try {
+    return { kind: 'ok', value: readFileSync(`/proc/${pid}/environ`, 'utf8') };
+  } catch (error) {
+    return procErrorRead(error);
+  }
+}
+
+type HookProcessRecheck = 'live' | 'exited' | 'inconclusive';
+
+function recheckHookProcess(pid: number, startTicks: number): HookProcessRecheck {
+  let current: ReturnType<typeof readLinuxProcStat>;
+  try {
+    current = readLinuxProcStat(pid);
+  } catch {
+    return 'inconclusive';
+  }
+  if (!current || current.exiting || current.state === 'Z' || current.state === 'X'
+    || current.startTicks !== startTicks) return 'exited';
+  return 'live';
+}
+
+function hookTerminalMembership(pid: number): 'terminal' | 'not-terminal' | 'inconclusive' {
+  try {
+    return belongsToTerminal(pid) ? 'terminal' : 'not-terminal';
+  } catch {
+    return 'inconclusive';
+  }
+}
 
 /** Classifies a non-member process as a fenced owner hook without trusting its name or command line. */
 function classifyFencedOwnerHook(
@@ -127,47 +183,77 @@ function classifyFencedOwnerHook(
   context: FencedOwnerHookContext,
   inspectorPids: ReadonlySet<number>,
 ): HookClassification {
+  // Rule for unreadable entries: only a vanished process, a process proven to belong to another user
+  // (denied status under hidepid), a terminal descendant, or a cwd permanently denied by EACCES/EPERM
+  // with nothing tying it to the team may be skipped. Every other read failure is inconclusive: retry
+  // it in the next scan pass, and fail closed as unknown when it stays unreadable; a transient EIO
+  // is never proof that the process is unrelated.
   if (pid <= 1 || inspectorPids.has(pid) || stat.startTicks < context.ownerStartTicks) return { status: 'skip' };
-  const cwd = linuxProcCwd(pid);
-  if (cwd === null) {
-    try {
-      const current = readLinuxProcStat(pid);
-      if (!current || current.exiting || current.startTicks !== stat.startTicks) return { status: 'exited' };
-    } catch {
-      // Unreadable cwd of a live process cannot match a team path.
-    }
-    return { status: 'skip' };
-  }
-  if (!context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))) return { status: 'skip' };
-  let environment: string;
-  try {
-    environment = readFileSync(`/proc/${pid}/environ`, 'utf8');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ESRCH') return { status: 'exited' };
-    // An unreadable environment of another user (or an exited process) cannot carry this instance's marker.
-    return { status: 'skip' };
-  }
-  if (!environment.split('\0').includes(context.marker)) {
-    if (environment === '') {
-      try {
-        const current = readLinuxProcStat(pid);
-        if (!current || current.exiting || current.startTicks !== stat.startTicks) return { status: 'exited' };
-      } catch {
-        // An unreadable recheck leaves the process ruled out by the missing marker.
+  const cwd = readLinuxProcCwd(pid);
+  if (cwd.kind !== 'ok') {
+    if (cwd.kind === 'denied') {
+      const recheck = recheckHookProcess(pid, stat.startTicks);
+      if (recheck === 'exited') return { status: 'exited' };
+      if (recheck === 'inconclusive') return { status: 'inconclusive' };
+      const owner = linuxProcEntryOwner(pid);
+      if (owner === 'gone') return { status: 'exited' };
+      if (owner === 'other') return { status: 'skip' };
+      if (owner === 'unknown') return { status: 'inconclusive' };
+      const terminal = hookTerminalMembership(pid);
+      if (terminal === 'terminal') return { status: 'skip' };
+      if (terminal === 'inconclusive') return { status: 'inconclusive' };
+      // A permanently denied cwd (for example a non-dumpable ssh-agent) of this user is skipped only
+      // when nothing readable ties it to this team. A marker or an empty environment stays inconclusive.
+      const environment = readLinuxHookEnvironment(pid);
+      if (environment.kind === 'ok') {
+        if (environment.value === '' || environment.value.split('\0').includes(context.marker)) {
+          return { status: 'inconclusive' };
+        }
+        return { status: 'skip' };
       }
+      if (environment.kind === 'gone') return { status: 'exited' };
+      if (environment.kind === 'denied') return { status: 'skip' };
+      return { status: 'inconclusive' };
+    }
+    const recheck = recheckHookProcess(pid, stat.startTicks);
+    if (recheck === 'exited') return { status: 'exited' };
+    // A vanished cwd of a live process or a transient read error such as EIO is not proof of anything.
+    return { status: 'inconclusive' };
+  }
+  if (!context.teamRoots.some((root) => pathIsWithinRoot(cwd.value, root))) return { status: 'skip' };
+  const environment = readLinuxHookEnvironment(pid);
+  if (environment.kind !== 'ok') {
+    if (environment.kind === 'gone') return { status: 'exited' };
+    const owner = linuxProcEntryOwner(pid);
+    if (owner === 'gone') return { status: 'exited' };
+    if (owner === 'other') return { status: 'skip' };
+    // Inside a team path, an unreadable environment of this user may carry the marker: retry, never skip.
+    return { status: 'inconclusive' };
+  }
+  if (!environment.value.split('\0').includes(context.marker)) {
+    if (environment.value === '') {
+      const recheck = recheckHookProcess(pid, stat.startTicks);
+      if (recheck === 'exited') return { status: 'exited' };
+      const owner = linuxProcEntryOwner(pid);
+      if (owner === 'gone') return { status: 'exited' };
+      if (owner === 'other') return { status: 'skip' };
+      // An empty environment can be a transient read during exec and does not prove the marker absent.
+      return { status: 'inconclusive' };
     }
     return { status: 'skip' };
   }
-  const user = linuxProcUser(pid);
-  if (user === 'gone') return { status: 'exited' };
-  if (user !== 'current') return { status: 'skip' };
-  if (belongsToTerminal(pid)) return { status: 'skip' };
+  const owner = linuxProcEntryOwner(pid);
+  if (owner === 'gone') return { status: 'exited' };
+  if (owner === 'unknown') return { status: 'inconclusive' };
+  if (owner === 'other') return { status: 'skip' };
+  const terminal = hookTerminalMembership(pid);
+  if (terminal === 'terminal') return { status: 'skip' };
+  if (terminal === 'inconclusive') return { status: 'inconclusive' };
   let current: ReturnType<typeof readLinuxProcStat>;
   try {
     current = readLinuxProcStat(pid);
   } catch {
-    return { status: 'skip' };
+    return { status: 'inconclusive' };
   }
   if (!current || current.exiting) return { status: 'exited' };
   if (current.state === 'Z' || current.state === 'X') return { status: 'exited' };
@@ -202,6 +288,7 @@ function scanLinuxOwnerGroup(
   let skippedForeign = false;
   let skippedOwn = false;
   let exited = false;
+  let inconclusive = false;
   for (const entry of entries) {
     // A process seen outside the session stays outside: no process can join an existing session of another one.
     if (!/^\d+$/.test(entry) || settled.has(entry)) continue;
@@ -248,17 +335,29 @@ function scanLinuxOwnerGroup(
         exited = true;
         continue;
       }
+      if (hook.status === 'inconclusive') {
+        inconclusive = true;
+        scanState.ownUnreadable = true;
+        continue;
+      }
     }
     if (stat) settled.add(entry);
   }
   if (pendingHooks.length > 0) {
     const terminalAncestors = terminalAncestorPids(terminalPids);
-    for (const hook of pendingHooks) {
-      if (terminalAncestors.has(hook.pid)) settled.add(String(hook.pid));
-      else members.push(hook);
+    if (terminalAncestors === 'unknown') {
+      inconclusive = true;
+      scanState.ownUnreadable = true;
+    } else {
+      for (const hook of pendingHooks) {
+        if (terminalAncestors.has(hook.pid)) settled.add(String(hook.pid));
+        else members.push(hook);
+      }
     }
   }
   if (members.length > 0) return { status: 'alive', members };
+  // An inconclusive entry is retried in the next pass; once the passes end it stays unknown.
+  if (inconclusive) return null;
   // An entry of our own user might still be in the session, so an empty group is not proof of a stopped session.
   if (skippedOwn && !exited) return { status: 'unknown' };
   if (!skippedForeign && !skippedOwn && !exited) return { status: 'stopped' };
