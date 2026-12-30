@@ -1043,4 +1043,67 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
     expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
   }, 30_000);
+
+  it('ends the exemption when the undone work is restored as a copied commit while newer work of its owner is blocked', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, base, undone } = await undoAndRewriteOwnPublication();
+    advanceLeader('leader-copy.txt', 'leader before copy\n');
+    git(repoRoot, 'cherry-pick', undone);
+    const restored = fixture.getBranchSha(leaderBranch);
+    expect(restored).not.toBe(undone);
+    expect(ancestryStatus(undone)).toBe(1);
+    await fixture.commitFile(worker.name, 'newer.txt', 'newer work\n');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    writeFileSync(lock, '');
+    await handle.pollOnce();
+    await drain(handle);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(restored);
+    rmSync(lock);
+
+    git(repoRoot, 'reset', '--hard', base);
+    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, leader);
+    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
+  }, 30_000);
+
+  it('keeps the exemption for a partial copied restoration and clears it once the rest is copied', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first\n');
+    const undone = await fixture.commitFile(worker.name, 'second.txt', 'second\n');
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${base}`);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    rmSync(hook, { force: true });
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const savedOwner = (): string | undefined => {
+      const saved = JSON.parse(readFileSync(statePath, 'utf-8')) as {
+        withdrawnTipOwners?: { tips?: Record<string, string> };
+      };
+      return saved.withdrawnTipOwners?.tips?.[undone];
+    };
+
+    advanceLeader('leader-copy.txt', 'leader before partial copy\n');
+    git(repoRoot, 'cherry-pick', first);
+    await handle.pollOnce();
+    expect(savedOwner()).toBe(worker.name);
+
+    git(repoRoot, 'cherry-pick', undone);
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    writeFileSync(lock, '');
+    await handle.pollOnce();
+    await drain(handle);
+    rmSync(lock, { force: true });
+    expect(savedOwner()).toBeUndefined();
+  }, 30_000);
 });

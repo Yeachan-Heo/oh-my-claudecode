@@ -1506,6 +1506,8 @@ const PATCH_BUFFER_SIZE = 64 * 1024 * 1024;
 interface PatchSet {
   byCommit: Map<string, string>;
   ids: Set<string>;
+  counts: Map<string, number>;
+  commitCount: number;
 }
 
 function computePatchSet(cwd: string, include: string, exclude: string): PatchSet {
@@ -1523,7 +1525,12 @@ function computePatchSet(cwd: string, include: string, exclude: string): PatchSe
   });
   const byCommit = new Map<string, string>();
   const ids = new Set<string>();
-  if (!diff.trim()) return { byCommit, ids };
+  const counts = new Map<string, number>();
+  let commitCount = 0;
+  for (const line of diff.split('\n')) {
+    if (/^commit [0-9a-f]{40,64}$/.test(line)) commitCount += 1;
+  }
+  if (!diff.trim()) return { byCommit, ids, counts, commitCount };
   const patchIds = execFileSync('git', ['patch-id', '--stable'], {
     cwd,
     input: diff,
@@ -1541,8 +1548,9 @@ function computePatchSet(cwd: string, include: string, exclude: string): PatchSe
     }
     byCommit.set(parts[1]!, parts[0]!);
     ids.add(parts[0]!);
+    counts.set(parts[0]!, (counts.get(parts[0]!) ?? 0) + 1);
   }
-  return { byCommit, ids };
+  return { byCommit, ids, counts, commitCount };
 }
 
 /**
@@ -3071,10 +3079,24 @@ export async function startMergeOrchestrator(
     if (withdrawnTipOwners.delete(tip)) persistState();
   }
 
+  /** True when the leader contains every patch of the tip, including as copied commits with other ids. */
+  function leaderRestoresTip(tip: string, leaderSha: string): boolean {
+    const recorded = patchSetNotIn(tip, leaderSha);
+    let patched = 0;
+    for (const count of recorded.counts.values()) patched += count;
+    // Merge or empty commits have no patch id; only a verified patch-for-patch restoration clears the exemption.
+    if (recorded.ids.size === 0 || patched !== recorded.commitCount) return false;
+    const leader = patchSetNotIn(leaderSha, tip);
+    for (const [patchId, count] of recorded.counts) {
+      if ((leader.counts.get(patchId) ?? 0) < count) return false;
+    }
+    return true;
+  }
+
   function clearRestoredTipOwners(leaderSha: string): void {
     for (const tip of [...withdrawnTipOwners.keys()]) {
       try {
-        if (isAncestor(tip, leaderSha)) clearTipOwner(tip);
+        if (isAncestor(tip, leaderSha) || leaderRestoresTip(tip, leaderSha)) clearTipOwner(tip);
       } catch (err) {
         if (!isMissingObject(tip)) throw err;
       }
