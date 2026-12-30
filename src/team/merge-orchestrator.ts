@@ -617,18 +617,23 @@ function formatWorkerBaseRewrittenMessage(input: {
   workerName: string;
   workerBranch: string;
   leaderBranch: string;
-  baseSha: string;
+  /** Newest former leader commit the worker branch still contains, if any. */
+  staleBaseSha?: string;
 }): string {
+  const steps = [
+    ...(input.staleBaseSha
+      ? [`In the worker's worktree, run \`git rebase --onto ${input.leaderBranch} ${input.staleBaseSha} ${input.workerBranch}\`. It keeps only the commits made after the old leader commit. A plain \`git rebase\` can copy commits the leader dropped.`]
+      : []),
+    `Check \`git log ${input.leaderBranch}..${input.workerBranch}\`: it must not list commits dropped from \`${input.leaderBranch}\` on purpose.`,
+    `In the leader's worktree, run \`git merge ${input.workerBranch}\`. Automatic merging of ${input.workerName} resumes after that.`,
+  ];
   return [
     `## Auto-merge held: ${input.workerName} is based on a commit the leader no longer has`,
     '',
-    `\`${input.leaderBranch}\` was rewritten (rebase or reset), so the commits ${input.workerName} started from are no longer on it.`,
-    `New commits on \`${input.workerBranch}\` are not being merged until the branch is moved onto the current \`${input.leaderBranch}\`.`,
+    `\`${input.leaderBranch}\` was rewritten (rebase, amend or reset), so the commits ${input.workerName} started from are no longer on it.`,
+    `Commits on \`${input.workerBranch}\` are not merged automatically, because that could bring back work the leader dropped.`,
     '',
-    'Run this in the worker\'s worktree:',
-    `  \`git rebase --onto ${input.leaderBranch} ${input.baseSha} ${input.workerBranch}\``,
-    `It keeps only ${input.workerName}'s own newer commits.`,
-    'A plain `git rebase` also copies commits the leader dropped, and the worker then stays held until they are removed from its branch.',
+    ...steps.map((step, index) => `${index + 1}. ${step}`),
     '',
     `If \`${input.leaderBranch}\` lost those commits by mistake, restore them there instead.`,
   ].join('\n');
@@ -731,8 +736,10 @@ export async function startMergeOrchestrator(
       entry.withdrawnBaseSha = undefined;
       if (status === 'unknown' && entry.baseSha && entry.rewrittenBaseReported !== entry.baseSha) {
         let baseRewritten = false;
+        let staleBaseSha: string | undefined;
         try {
           baseRewritten = !isAncestor(entry.baseSha, tips.leaderSha);
+          if (baseRewritten) staleBaseSha = formerLeaderCommit(entry.baseSha, tips);
         } catch {
           // A Git error here must not stop the status update; the leader is simply not told.
         }
@@ -742,7 +749,7 @@ export async function startMergeOrchestrator(
             workerName: entry.workerName,
             workerBranch: entry.workerBranch,
             leaderBranch: config.leaderBranch,
-            baseSha: entry.baseSha,
+            staleBaseSha,
           }), config.cwd).catch(() => undefined);
           await logEvent({ type: 'worker_base_rewritten', worker: entry.workerName });
         }
@@ -851,6 +858,20 @@ export async function startMergeOrchestrator(
       if ((err as { status?: number }).status === 1) return [];
       throw err;
     }
+  }
+
+  /**
+   * The newest commit the leader branch no longer has but the worker still contains. The leader's reflog knows
+   * former tips the worker picked up later than its recorded base; without it the recorded base is used.
+   */
+  function formerLeaderCommit(baseSha: string, tips: WorkerTips): string | undefined {
+    let candidate = baseSha;
+    try {
+      candidate = gitOutput(config.repoRoot, 'merge-base', '--fork-point', `refs/heads/${leaderBranchName}`, tips.workerSha);
+    } catch (err) {
+      if ((err as { status?: number }).status !== 1) throw err;
+    }
+    return isAncestor(candidate, tips.workerSha) && !isAncestor(candidate, tips.leaderSha) ? candidate : undefined;
   }
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
@@ -1009,22 +1030,6 @@ export async function startMergeOrchestrator(
       if (!baseSha || (i > 0 && baseSha === baseCandidates[0])) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
         entry.baseSha = baseSha;
-        entry.withdrawnBaseSha = undefined;
-        return 'eligible';
-      }
-    }
-    // The leader was rewritten and the worker was moved off its old base.
-    // Copies of commits the leader dropped keep the worker held.
-    const oldBase = freshWorktreeBaseSha ?? entry.baseSha;
-    if (oldBase && !isAncestor(oldBase, leaderSha)) {
-      const workerBases = mergeBases(workerSha, oldBase);
-      const leaderBases = mergeBases(workerSha, leaderSha);
-      if (
-        leaderBases.length > 0
-        && workerBases.every((base) => isAncestor(base, leaderSha))
-        && !carriesWithdrawnWork([{ sha: oldBase, sharedBases: [] }], workerSha, leaderSha)
-      ) {
-        entry.baseSha = leaderBases[0];
         entry.withdrawnBaseSha = undefined;
         return 'eligible';
       }
@@ -1474,7 +1479,7 @@ export async function startMergeOrchestrator(
           // Leave any eligible work observed during registration for the first poll.
           if (status !== 'eligible') {
             entry.lastCheckedLeaderSha = leaderSha;
-            // Keep the creation base for when a withdraw-before-restart is later restored, or when the leader was rewritten.
+            // Keep the creation base for when a withdraw-before-restart is later restored to the leader, and to report a rewritten leader.
             if ((status === 'withdrawn' || status === 'unknown') && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
           }
           await applyWithdrawnStatus(entry, status, tips);

@@ -1848,15 +1848,20 @@ describe('M6: restart recovery', () => {
       .toHaveLength(1);
 
     git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
-    const moved = fixture.getBranchSha(worker.branch);
     await handle.pollOnce();
-    expect(ancestryStatus(moved)).toBe(0);
+    // The worker was moved, but only the leader can tell which commits it dropped on purpose.
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    git(config.repoRoot, 'merge', '--no-edit', worker.branch);
+    await handle.pollOnce();
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
     expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(true);
     expect(refHasFile(config.leaderBranch, 'leader-own.txt')).toBe(true);
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
-  it('merges only the worker commit after a rewritten leader drops its own commit and the worker moves on', async () => {
+  it('resumes merging without the dropped leader commit once the leader merges the moved worker', async () => {
     const worker = fixture.workers[0];
     const base = fixture.getBranchSha(config.leaderBranch);
     commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
@@ -1875,9 +1880,14 @@ describe('M6: restart recovery', () => {
     expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
 
     git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
-    const moved = fixture.getBranchSha(worker.branch);
     await handle.pollOnce();
-    expect(ancestryStatus(moved)).toBe(0);
+    // The worker was moved, but only the leader can tell which commits it dropped on purpose.
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    git(config.repoRoot, 'merge', '--no-edit', worker.branch);
+    await handle.pollOnce();
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
     expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(true);
     expect(refHasFile(config.leaderBranch, 'leader-own.txt')).toBe(false);
     expect(await drain(handle)).toEqual({ unmerged: [] });
@@ -1963,28 +1973,52 @@ describe('M6: restart recovery', () => {
     });
   });
 
-  it('merges the worker after it moves onto an amended leader while the service is down', async () => {
+  it('names the newest dropped leader commit after a restart with an older creation base', async () => {
     const worker = fixture.workers[0];
     commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
     git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
-    const reset = fixture.getBranchSha(config.leaderBranch);
-    const initial = await start();
-    await initial.registerWorker(worker.name, reset);
-    expect(await drain(initial)).toEqual({ unmerged: [] });
-
-    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    const creationBase = fixture.getBranchSha(config.leaderBranch);
+    const dropped = commit(config.repoRoot, 'dropped.txt', 'dropped leader work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
     await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
-    git(worker.worktreePath, 'rebase', '--onto', config.leaderBranch, reset);
-    const moved = fixture.getBranchSha(worker.branch);
 
-    const restarted = await start();
-    await restarted.registerWorker(worker.name, reset);
-    expect(withdrawnNoticeCount()).toBe(0);
-    await restarted.pollOnce();
-    expect(ancestryStatus(moved)).toBe(0);
-    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(true);
-    expect(refHasFile(config.leaderBranch, 'leader-own.txt')).toBe(true);
-    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    git(config.repoRoot, 'reset', '--hard', creationBase);
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    const amended = fixture.getBranchSha(config.leaderBranch);
+
+    const handle = await start();
+    await handle.registerWorker(worker.name, creationBase);
+    expect(leaderInbox()).toContain(`git rebase --onto ${config.leaderBranch} ${dropped} ${worker.branch}`);
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(amended);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('keeps a dropped part of an amended leader commit out when the worker plain-rebases', async () => {
+    const worker = fixture.workers[0];
+    writeFileSync(join(config.repoRoot, 'feature.txt'), 'feature\n');
+    writeFileSync(join(config.repoRoot, 'dropped.txt'), 'dropped\n');
+    git(config.repoRoot, 'add', 'feature.txt', 'dropped.txt');
+    git(config.repoRoot, 'commit', '-m', 'leader adds two files');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, fixture.getBranchSha(config.leaderBranch));
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+
+    git(config.repoRoot, 'rm', 'dropped.txt');
+    git(config.repoRoot, 'commit', '--amend', '--no-edit');
+    const amended = fixture.getBranchSha(config.leaderBranch);
+    // The copy adds only the dropped file, so its patch id matches no earlier commit.
+    git(worker.worktreePath, 'rebase', '-X', 'theirs', config.leaderBranch);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(amended);
+    expect(refHasFile(config.leaderBranch, 'dropped.txt')).toBe(false);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
   });
 
   it('holds a second worker that carries only the copied undone commit', async () => {
