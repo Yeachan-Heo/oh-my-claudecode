@@ -141,7 +141,7 @@ interface RetiredBaseEvidence {
   ontoSha: string;
   /** Retirement before a scratch merge; absent for rebase evidence. */
   kind?: 'rebase' | 'merge';
-  /** True when Git's own state showed the rebase running onto `ontoSha`. */
+  /** True when Git's own state showed the rebase running onto `ontoSha`, or this owner completed it cleanly onto that target. */
   observed?: boolean;
   /** The commit the rebase targeted, also when it is not in the leader. Absent when it could not be read. */
   target?: string;
@@ -1260,6 +1260,7 @@ export async function startMergeOrchestrator(
     if (isAncestor(workerSha, leaderSha)) {
       entry.baseSha = workerSha;
       entry.retiredBase = undefined;
+      entry.pendingBase = undefined;
       entry.consecutiveFailures = 0;
       return 'integrated';
     }
@@ -1302,6 +1303,7 @@ export async function startMergeOrchestrator(
       if (!baseSha || (i > 0 && baseSha === baseCandidates[0])) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
         entry.baseSha = baseSha;
+        entry.pendingBase = undefined;
         if (freshWorktreeBaseSha && baseSha === freshWorktreeBaseSha) entry.retiredBase = undefined;
         entry.withdrawnBaseSha = undefined;
         return 'eligible';
@@ -1567,6 +1569,7 @@ export async function startMergeOrchestrator(
         if (base) {
           entry.baseSha = base;
           entry.retiredBase = undefined;
+          entry.pendingBase = undefined;
           if (config.instanceId) persistState();
           return true;
         }
@@ -1593,6 +1596,7 @@ export async function startMergeOrchestrator(
         entry.baseSha = resolved.base;
         if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
         entry.retiredBase = undefined;
+        entry.pendingBase = undefined;
         // This outcome also settles the rebase: a second check could only lose the base to a failed read.
         entry.rebase = undefined;
         if (config.instanceId) persistState();
@@ -1686,6 +1690,7 @@ export async function startMergeOrchestrator(
       // The published tip is safe to keep: it counts only while the leader still contains it.
       entry.baseSha = published && !publicationUndone ? evidence?.originalSha : undefined;
       entry.retiredBase = undefined;
+      entry.pendingBase = undefined;
       return;
     }
     if (publicationUnknown) {
@@ -1702,6 +1707,7 @@ export async function startMergeOrchestrator(
       const base = resolveMergeRetiredBase(evidence, workerSha, leaderSha, false);
       entry.baseSha = base;
       entry.retiredBase = undefined;
+      entry.pendingBase = undefined;
     } catch {
       // A transient Git read failure keeps the persisted evidence for reconcileRetiredBase().
       entry.baseSha = undefined;
@@ -1785,6 +1791,13 @@ export async function startMergeOrchestrator(
         try {
           // pre-rebase hooks receive the upstream name. Verify against its snapshot afterward.
           gitOutput(wtPath, 'rebase', leaderBranchName);
+          if (baseBeforeRebase && other.retiredBase) {
+            // Git completed this clean rebase here onto the recorded target. Save that completed
+            // attempt before any later Git read: without HEAD reflogs it is the proof a healthy
+            // later poll or successor validates against both tips.
+            other.retiredBase = { ...other.retiredBase, observed: true };
+            if (config.instanceId) persistState();
+          }
         } catch (err) {
           const stateDir = rebaseStateDir(wtPath);
           rebaseActive = Boolean(stateDir);
@@ -1875,6 +1888,7 @@ export async function startMergeOrchestrator(
         if (resolved.base) {
           other.baseSha = resolved.base;
           other.retiredBase = undefined;
+          other.pendingBase = undefined;
         }
         if (resolved.landedOnto) other.rebaseBaseSha = resolved.landedOnto;
         // With core.logAllRefUpdates=false there is no HEAD reflog to prove the target on later recovery.
@@ -1887,6 +1901,7 @@ export async function startMergeOrchestrator(
           other.baseSha = tips.leaderSha;
           other.rebaseBaseSha = tips.leaderSha;
           other.retiredBase = undefined;
+          other.pendingBase = undefined;
         }
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
@@ -2256,6 +2271,7 @@ export async function startMergeOrchestrator(
         }
         entry.baseSha = workerSha;
         entry.retiredBase = undefined;
+        entry.pendingBase = undefined;
         mergeCommitted = true;
         entry.lastCheckedLeaderSha = mergedLeaderSha;
         entry.observedLeaderSha = mergedLeaderSha;
@@ -2293,7 +2309,8 @@ export async function startMergeOrchestrator(
         }
         if (config.instanceId && isCurrentWorker(entry)) {
           const { baseSha, retiredBase } = durableBase(entry);
-          if (bases.get(entry.workerName) !== baseSha || retired.get(entry.workerName) !== retiredBase) persistState();
+          if (bases.get(entry.workerName) !== baseSha || retired.get(entry.workerName) !== retiredBase
+              || pendingBases.get(entry.workerName) !== entry.pendingBase) persistState();
         }
       }
     });

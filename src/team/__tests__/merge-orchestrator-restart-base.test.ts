@@ -112,4 +112,21 @@ describe('worktree creation base after a restart', () => {
     await second.pollOnce();
     expect(onLeader(work)).toBe(true);
   }, 60_000);
+
+  it('does not restore a fenced base after an integrated worker tip and a leader rewind', async () => {
+    const first = await start();
+    await first.registerWorker('worker-1', base);
+    expect(await stop()).toEqual([]);
+
+    const published = await fixture.commitFile('worker-1', 'w1.txt', 'one\n');
+    git('reset', '--hard', published);
+    expect(git('rev-parse', `refs/heads/${fixture.leaderBranch}`)).toBe(published);
+
+    const second = await start();
+    await second.registerWorker('worker-1', base);
+    git('reset', '--hard', base);
+    await second.pollOnce();
+    expect(await stop()).toEqual([{ workerName: 'worker-1', reason: 'worker-base-unknown' }]);
+    expect(onLeader(published)).toBe(false);
+  }, 60_000);
 });
