@@ -1,8 +1,8 @@
-// Whether a leader has undone a change, judged from file contents: a copy of the change in its history may have been reverted.
+// Whether a leader has undone a change, judged from what a merge would do: a copy of the change in its history may have been reverted.
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -45,11 +45,8 @@ function mergeAlters(repoRoot: string, leader: string, base: string, changed: st
   }
 }
 
-/**
- * True when merging the change `base..commit` again would put something back into the leader without a conflict.
- * A file the leader edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
- */
-export function leaderUndid(repoRoot: string, base: string, commit: string, leaderSha: string): boolean {
+/** Whether merging alters a file that has the same path on the leader. Used only when Git cannot merge without a checkout. */
+function pathMergeAlters(repoRoot: string, base: string, commit: string, leaderSha: string): boolean {
   const missing = changedPaths(repoRoot, leaderSha, commit);
   for (const [path, change] of changedPaths(repoRoot, base, commit)) {
     const leader = missing.get(path)?.from;
@@ -60,4 +57,61 @@ export function leaderUndid(repoRoot: string, base: string, commit: string, lead
     if (regular && mergeAlters(repoRoot, leader.sha, change.from.sha, change.to.sha)) return true;
   }
   return false;
+}
+
+/**
+ * Whether Git's own merge of the change alters the leader outside of conflicts, so files that either side renamed are
+ * followed. It runs in an empty repository that only borrows the objects: attributes, merge drivers and settings of the
+ * checkout do not count, and nothing is written to the team's repository. Undefined when Git is older than 2.38.
+ */
+function mergeTreeAlters(repoRoot: string, base: string, commit: string, leaderSha: string): boolean | undefined {
+  const objects = resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'objects').toString('utf-8').replace(/\r?\n$/, ''));
+  const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  for (const role of ['AUTHOR', 'COMMITTER']) {
+    env[`GIT_${role}_NAME`] = 'omc';
+    env[`GIT_${role}_EMAIL`] = 'omc@localhost';
+  }
+  const run = (...args: string[]): string => execFileSync('git', args, {
+    cwd: dir, env, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
+  }).toString('utf-8');
+  try {
+    run('init', '-q', '--bare', '--template=', `--object-format=${leaderSha.length === 64 ? 'sha256' : 'sha1'}`, '.');
+    mkdirSync(join(dir, 'objects', 'info'), { recursive: true });
+    writeFileSync(join(dir, 'objects', 'info', 'alternates'), `${objects}\n`);
+    // Commits made here give the merge exactly this base; the option for that needs Git 2.40.
+    const snapshot = (tree: string, ...parents: string[]): string => (
+      run('commit-tree', `${tree}^{tree}`, ...parents.flatMap((parent) => ['-p', parent]), '-m', 'omc').trim()
+    );
+    const from = snapshot(run('rev-parse', '--verify', `${base}^{commit}`).trim());
+    const ours = snapshot(leaderSha, from);
+    const theirs = snapshot(commit, from);
+    let merged: string;
+    try {
+      merged = run(
+        '-c', 'core.attributesFile=', '-c', 'merge.renames=true', '-c', 'merge.directoryRenames=true',
+        'merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', ours, theirs,
+      );
+    } catch (err) {
+      const failure = err as { status?: unknown; stdout?: Buffer };
+      // 1 means conflicts; an older Git does not know the options and prints its usage.
+      if (failure.status === 129) return undefined;
+      if (failure.status !== 1 || !failure.stdout) throw err;
+      merged = failure.stdout.toString('utf-8');
+    }
+    const [tree, ...conflicts] = merged.split('\0').filter(Boolean);
+    const conflicted = new Set(conflicts);
+    return run('diff-tree', '-r', '-z', '--name-only', '--no-renames', '--ignore-submodules=none', ours, tree!)
+      .split('\0').some((path) => path !== '' && !conflicted.has(path));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * True when merging the change `base..commit` again would put something back into the leader without a conflict.
+ * A file the leader edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed.
+ */
+export function leaderUndid(repoRoot: string, base: string, commit: string, leaderSha: string): boolean {
+  return mergeTreeAlters(repoRoot, base, commit, leaderSha) ?? pathMergeAlters(repoRoot, base, commit, leaderSha);
 }

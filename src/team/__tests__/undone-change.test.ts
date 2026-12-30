@@ -1,0 +1,128 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { leaderUndid } from '../undone-change.js';
+
+const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
+const text = (edits: Record<number, string> = {}): string => (
+  LINES.map((line, index) => edits[index + 1] ?? line).join('\n') + '\n'
+);
+
+describe('leaderUndid', () => {
+  let repo: string;
+  let base: string;
+
+  const git = (...args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf-8', stdio: 'pipe' }).trim();
+  const commit = (files: Record<string, string | Buffer>): string => {
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo, path)), { recursive: true });
+      writeFileSync(join(repo, path), content);
+    }
+    git('add', '-A');
+    git('commit', '-q', '--allow-empty', '-m', 'change');
+    return git('rev-parse', 'HEAD');
+  };
+  /** The worker's commit, then the leader with a copy of it. */
+  const copied = (change: () => string): string => {
+    git('checkout', '-q', '-b', 'worker', base);
+    const work = change();
+    git('checkout', '-q', 'lead');
+    commit({ 'leader.txt': 'leader\n' });
+    git('cherry-pick', work);
+    return work;
+  };
+  const revert = () => git('revert', '--no-edit', 'HEAD');
+  const move = (from: string, to: string) => {
+    git('mv', from, to);
+    git('commit', '-q', '-m', 'move');
+  };
+  /** Compares the answer with a real merge, which must succeed. */
+  const undone = (work: string): boolean => {
+    const leader = git('rev-parse', 'lead');
+    const answer = leaderUndid(repo, base, work, leader);
+    git('checkout', '-q', '--detach', leader);
+    git('merge', '-q', '--no-edit', work);
+    expect(git('diff', '--name-only', leader, 'HEAD') !== '').toBe(answer);
+    git('checkout', '-q', 'lead');
+    return answer;
+  };
+
+  beforeEach(() => {
+    repo = mkdtempSync(join(tmpdir(), 'omc-undone-test-'));
+    git('init', '-q', '-b', 'lead');
+    git('config', 'user.name', 't');
+    git('config', 'user.email', 't@t');
+    git('config', 'commit.gpgsign', 'false');
+    base = commit({ 'src/a.txt': text(), 'src/other.txt': 'other\n' });
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  it('finds an undone change behind a file the leader renamed', () => {
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    revert();
+    move('src/a.txt', 'src/b.txt');
+    expect(undone(work)).toBe(true);
+  });
+
+  it('finds an undone change behind a directory the leader renamed', () => {
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    revert();
+    move('src', 'lib');
+    expect(undone(work)).toBe(true);
+  });
+
+  it('finds an undone rename of the worker in a file the leader edited', () => {
+    const work = copied(() => {
+      move('src/a.txt', 'src/b.txt');
+      return git('rev-parse', 'HEAD');
+    });
+    revert();
+    commit({ 'src/a.txt': text({ 2: 'LEADER' }) });
+    expect(undone(work)).toBe(true);
+  });
+
+  it('accepts a copy that the leader kept and then renamed or edited elsewhere', () => {
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    move('src/a.txt', 'src/b.txt');
+    expect(undone(work)).toBe(false);
+    commit({ 'src/b.txt': text({ 2: 'LEADER', 14: 'WORKER' }) });
+    expect(undone(work)).toBe(false);
+  });
+
+  it('does not count a conflict, but counts another file that comes back next to it', () => {
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    revert();
+    commit({ 'src/a.txt': text({ 14: 'LEADER' }) });
+    expect(leaderUndid(repo, base, work, git('rev-parse', 'lead'))).toBe(false);
+
+    git('checkout', '-q', 'worker');
+    const more = commit({ 'src/new.txt': 'new\n' });
+    expect(leaderUndid(repo, base, more, git('rev-parse', 'lead'))).toBe(true);
+  });
+
+  it('reports undone binary content and accepts a binary conflict', () => {
+    const work = copied(() => commit({ 'src/image': Buffer.from([0, 1, 2]) }));
+    expect(undone(work)).toBe(false);
+    commit({ 'src/image': Buffer.from([0, 9, 9]) });
+    expect(leaderUndid(repo, base, work, git('rev-parse', 'lead'))).toBe(false);
+    git('rm', '-q', 'src/image');
+    git('commit', '-q', '-m', 'remove');
+    expect(undone(work)).toBe(true);
+  });
+
+  it('ignores merge drivers of the checkout and writes nothing to the repository', () => {
+    const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
+    revert();
+    commit({ '.gitattributes': '*.txt merge=keep\n', 'src/a.txt': text({ 2: 'LEADER' }) });
+    git('config', 'merge.keep.driver', 'true');
+    const objects = git('count-objects', '-v');
+    expect(leaderUndid(repo, base, work, git('rev-parse', 'lead'))).toBe(true);
+    expect(git('count-objects', '-v')).toBe(objects);
+  });
+});
