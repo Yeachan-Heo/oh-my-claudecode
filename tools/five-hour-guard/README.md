@@ -332,6 +332,7 @@ asks for: user-level hooks then run in unattended sessions), or register the ent
 
 ## Which account a session is on
 
+The guard names one account at a time: while a pause of one account is in force, the other accounts are not watched.
 Only the sessions of the account whose usage reading reached the threshold wait. The guard copies the `credentialIdentity` of
 that reading (a hash that OMC writes into the usage cache) into the pause file as `account`, and keeps it in the state file
 with the pause, so a restart keeps it too. A reading that shows another `credentialIdentity` while a pause is in force neither
@@ -342,16 +343,22 @@ The hook works out the account of its session and holds a call only when that ac
 
 - the UUID of the account is `CLAUDE_CODE_ACCOUNT_UUID` when it is set;
 - otherwise, when none of `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` is set, it is `oauthAccount.accountUuid`
-  of the `.claude.json` in `CLAUDE_CONFIG_DIR` (the home directory when that is not set);
-- with no UUID the account is unknown, and so is a session with its own key or token.
+  of the `.claude.json` that Claude Code uses: `<CLAUDE_CONFIG_DIR>/.claude.json` when `CLAUDE_CONFIG_DIR` is set, else `~/.claude.json`.
+  The hook reads no other file. A `.claude.json` with no account in it means an unknown account, and the call passes;
+- a session with `CLAUDE_CODE_OAUTH_TOKEN` is recognized by that token when the usage cache was written by a session with the same token,
+  and by `CLAUDE_CODE_ACCOUNT_UUID` when that variable is set;
+- otherwise the account is unknown, and so is the account of a session with an API key. A session with `apiKeyHelper` may be taken for
+  the account in `.claude.json`. An account that OMC knows only by e-mail or id is not held.
 
-From the UUID the hook computes the hash as OMC does (`hashCredentialIdentity` in `src/hud/usage-api.ts`), once with a base URL of
-null and once with the value of `ANTHROPIC_BASE_URL` when that is set; the call is held when one of the two equals `account`. The
+From the UUID or the token the hook computes the hash as OMC does (`hashCredentialIdentity` in `src/hud/usage-api.ts`), once with a base URL of
+null and once with the value of `ANTHROPIC_BASE_URL` when that is set; the call is held when one of the results equals `account`. The
 hook reads `.claude.json` and never `.credentials.json`, and it writes neither the UUID nor the hash to its log.
 
 The hook passes a call when the pause file has no `account`, the account of the session is unknown, the account differs, or
 the file cannot be read or is not valid JSON. It asks again at every poll, so a switch of account while a call waits releases
 that call.
+
+After the files of the guard are replaced, restart the guard and run `add` again.
 
 ## Session exceptions
 

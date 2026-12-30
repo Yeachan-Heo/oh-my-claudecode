@@ -2488,6 +2488,7 @@ def enter_pause(state, pct, reset_ts):
     write_json(STATE, state)   # the durable state first: a pause file with no stored pause behind it would be removed as a leftover after a crash
     publish(state, pct)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     log(threshold)
+    warn_pause_without_account(state)
     run_pause_command(state['since'])   # started before the acknowledgement is persisted: the command waits for no write (the write that fails here is the next tick's to store)
     if announced(state, 'five_hour'):
         persist_announced(state)   # the cleared marker is persisted too: a restart (or --once) never announces the entry line twice
@@ -2775,6 +2776,7 @@ def weekly_enter(state, pct, reset_ts, raw_doc=None):
     publish(state)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     snapshot_usage(raw_doc)
     log(threshold)
+    warn_pause_without_account(state)
     run_pause_command(state['weekly']['since'])   # started before the acknowledgement is persisted: the command waits for no write (the write that fails here is the next tick's to store)
     if announced(state, 'weekly'):
         persist_announced(state)   # the cleared marker is persisted too: a restart (or --once) never announces the entry line twice
@@ -2996,6 +2998,8 @@ def model_weekly_tick(state, usage):
         discard_gone_pending(state)   # the buckets that left are announced by no line: the lines kept for a write that failed do not survive them
         announce_gone_pending(gone, {('model_weekly', bid): st.get('since') for bid, st, _why in leaves})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them), before the THRESHOLD lines of the entering buckets and the RESUMED lines of the leaves; the leaves still carry the stored pause of every bucket that leaves, and its since proves a line a guard before per-pause identity kept
         write_json(STATE, state)
+        if entering:
+            warn_pause_without_account(state)
     stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
     if active:
         publish(state)   # the pause file precedes its THRESHOLD lines: whoever reads one (a supervisor that relays it) sees the pauses already in force
@@ -3027,9 +3031,11 @@ def tick(state):
     if any_active(state) and (LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every):
         hook_check('pause')
     usage = read_usage()
+    other_account = False
     if any_active(state):
-        if foreign_account(state, usage):
-            warn_data('account-other', 'the usage cache shows another account than the one the pause in force stands on: its reading neither extends nor ends the pause')
+        other_account = foreign_account(state, usage)
+        if other_account:
+            warn_data('account-other', 'the usage cache shows another account than the one the pause in force stands on: its reading neither extends nor ends the pause, and while this pause lasts no new pause starts for that other account')
             usage = not_acted_on(usage)
     else:
         state['account'] = usage['account']   # a pause that begins at this reading stands on its account; the state keeps it with the pause, across a restart
@@ -3068,7 +3074,8 @@ def tick(state):
                     warn_data('pause-beyond-timeout', f'the pause now lasts {state["resume_at"] - state["since"]:.0f} s, longer than the {ENTRY.MIN_TIMEOUT_S} s minimum timeout of the hook entry: '
                               f'Claude Code releases a call that has been waiting longer than the timeout of the entry, calls that arrive later are still held. Raise the timeout with five-hour-guard-settings.py add --timeout')
             else:
-                leave_pause(state, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)'))
+                note = ' (usage cache of another account, fail-open)' if other_account else ('' if fresh else ' (cache stale, fail-open)')
+                leave_pause(state, 'reset time reached' + note)
                 return
     weekly_tick(state, usage)
     model_weekly_tick(state, usage)
@@ -3092,6 +3099,13 @@ def foreign_account(state, usage):
     A reading without an identity, or a pause stored without one (it began on a reading that had none), is not judged by this: the
     pauses act on such readings as they always did, and a pause without an account holds no session (see publish)."""
     return usage['account'] is not None and state.get('account') is not None and usage['account'] != state['account']
+
+
+def warn_pause_without_account(state):
+    """Said where a pause begins, or is loaded at a start, without an account: such a pause holds no session. The callers
+    are the points where a pause begins, so the warning is not repeated at every tick."""
+    if any_active(state) and not state.get('account'):
+        warn_data('pause-no-account', 'the pause in force stands on no account (its usage reading had no credentialIdentity, or the stored state has none): it holds no session')
 
 
 def not_acted_on(usage):
@@ -3330,6 +3344,7 @@ def main():
         hook_check('start')
         if any_active(state):   # a weekly or model pause in force across the restart: the pause file stays
             log(f'start during a pause (weekly or model buckets), resume at {ts(latest_resume(state))}')
+    warn_pause_without_account(state)   # a pause loaded at the start that stands on no account holds no session
     try:
         while not STOP:
             started = time.monotonic()

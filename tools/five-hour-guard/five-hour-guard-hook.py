@@ -199,7 +199,10 @@ def foreign_provider():
 
 
 ACCOUNT_ENV = 'CLAUDE_CODE_ACCOUNT_UUID'   # the account UUID of the session, when Claude Code is given it
-AUTH_ENV_KEYS = ('CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')   # a session with one of these has no OAuth account in .claude.json to go by
+TOKEN_ENV = 'CLAUDE_CODE_OAUTH_TOKEN'   # the OAuth token of the session: OMC keys its usage cache by the token itself, so the token names the account
+UNKNOWN_ACCOUNT_ENV = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR')   # with one of these and neither an account UUID nor a token, the account is not known
+CLAUDE_JSON_MAX_BYTES = 33554432   # a .claude.json larger than this is not read in full: the account is unknown
+CLAUDE_JSON_RETRY_S = 0.1   # a reading of .claude.json that fails is tried once more after this pause (a write may be in progress)
 
 
 def js_json(value):
@@ -207,40 +210,116 @@ def js_json(value):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
 
 
+def sha256_hex(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def wrap_identity(base_url, credential):
+    """The identity OMC writes into the usage cache (hashCredentialIdentity of the Anthropic identity in src/hud/usage-api.ts): the SHA-256 of
+    the JSON of the provider, the base URL (null when there is none) and the credential. The text is hashed as UTF-8."""
+    return sha256_hex(js_json(['anthropic', base_url, credential]))
+
+
 def credential_identity(uuid, base_url):
-    """The identity that OMC writes into the usage cache for an OAuth account (hashCredentialIdentity in src/hud/usage-api.ts): the SHA-256 of
-    the provider, the base URL (null when there is none) and the SHA-256 of the account UUID in lower case. The text is hashed as UTF-8."""
-    inner = hashlib.sha256(js_json(['oauth-account-uuid', uuid.lower()]).encode('utf-8')).hexdigest()
-    return hashlib.sha256(js_json(['anthropic', base_url, inner]).encode('utf-8')).hexdigest()
+    """The identity of an OAuth account by its UUID (getOAuthAccountProfileIdentity in src/hud/usage-api.ts): the credential is the SHA-256 of
+    the JSON of 'oauth-account-uuid' and the UUID in lower case."""
+    return wrap_identity(base_url, sha256_hex(js_json(['oauth-account-uuid', uuid.lower()])))
+
+
+def token_identity(token, base_url):
+    """The identity of a session that runs on CLAUDE_CODE_OAUTH_TOKEN (getCredentials and getUsageCredentialIdentity in src/hud/usage-api.ts):
+    the credential is the SHA-256 of the token itself. No account UUID is read for such a session."""
+    return wrap_identity(base_url, sha256_hex(token))
+
+
+def config_file():
+    """The one .claude.json this hook reads, the one Claude Code reads for the session: <CLAUDE_CONFIG_DIR>/.claude.json when that is set,
+    else ~/.claude.json. No other file is looked at."""
+    directory = os.environ.get('CLAUDE_CONFIG_DIR', '').strip()
+    return os.path.join(directory, '.claude.json') if directory else os.path.join(os.path.expanduser('~'), '.claude.json')
+
+
+def read_config_account(path):
+    """The account UUID in the oauthAccount of the file at `path`. '' when the file is absent or names no account (the account is unknown);
+    None when the file cannot be read as it should be: not a regular file, larger than CLAUDE_JSON_MAX_BYTES, not JSON, not an object (also unknown).
+    A link is followed. The open does not wait for a FIFO (O_NONBLOCK), and the file type is checked on the open descriptor."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return ''
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            raw = f.read(CLAUDE_JSON_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > CLAUDE_JSON_MAX_BYTES:
+        return None
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    account = doc.get('oauthAccount')
+    if not account:
+        return ''
+    if not isinstance(account, dict):
+        return None
+    for key in ('accountUuid', 'accountUUID', 'uuid'):
+        value = account.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+CONFIG_READ = {'key': 'unread', 'uuid': None}   # the (mtime_ns, size) of the file at its last reading, and what that reading gave
 
 
 def config_account_uuid():
-    """oauthAccount.accountUuid of the .claude.json in CLAUDE_CONFIG_DIR (the home directory when that is not set): '' when it cannot be
-    read or is not that text. Only this file is read; the credentials file is never opened."""
-    directory = os.environ.get('CLAUDE_CONFIG_DIR', '').strip() or '~'
+    """The account UUID that read_config_account finds in config_file(), None when the account is unknown. The file is parsed again only when its
+    mtime_ns or size changed since the last reading: a call that waits asks at every poll, with a stat. A reading that fails is tried once more
+    after CLAUDE_JSON_RETRY_S before it counts as unknown."""
+    path = config_file()
     try:
-        with open(os.path.join(os.path.expanduser(directory), '.claude.json'), encoding='utf-8') as f:
-            account = json.load(f).get('oauthAccount')
-        uuid = account.get('accountUuid') if isinstance(account, dict) else None
-        return uuid.strip() if isinstance(uuid, str) else ''
-    except Exception:
-        return ''
+        st = os.stat(path)
+        key = (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        key = 'absent'
+    except OSError:
+        return None
+    if key == CONFIG_READ['key']:
+        return CONFIG_READ['uuid']
+    uuid = read_config_account(path)
+    if uuid is None:
+        time.sleep(CLAUDE_JSON_RETRY_S)
+        uuid = read_config_account(path)
+    CONFIG_READ['key'], CONFIG_READ['uuid'] = key, uuid
+    return uuid
 
 
 def session_accounts():
-    """The identities under which the usage cache would name this session's account: one for each base URL the session may run with (null,
-    and ANTHROPIC_BASE_URL as it is set). Empty when the account is not known: a session with its own API key or token, or with neither
-    CLAUDE_CODE_ACCOUNT_UUID nor an OAuth account in .claude.json (no guess is made)."""
+    """The identities under which the usage cache would name this session's account: for each base URL the session may run with (null, and
+    ANTHROPIC_BASE_URL as it is set), the identity of CLAUDE_CODE_ACCOUNT_UUID when it is set and the identity of CLAUDE_CODE_OAUTH_TOKEN when
+    it is set. Without either of them, the account is the one in config_file(), unless the session has an API key, an auth token or a token file
+    of its own: then it is not known. Empty when the account is not known (no guess is made)."""
     env = os.environ
-    uuid = env.get(ACCOUNT_ENV, '').strip()
-    if not uuid:
-        if any(env.get(k, '').strip() for k in AUTH_ENV_KEYS):
-            return set()
-        uuid = config_account_uuid()
-    if not uuid:
-        return set()
     bases = [None] + ([env['ANTHROPIC_BASE_URL']] if 'ANTHROPIC_BASE_URL' in env else [])
-    return {credential_identity(uuid, base) for base in bases}
+    uuid = env.get(ACCOUNT_ENV, '').strip()
+    token = env.get(TOKEN_ENV, '').strip()
+    if not uuid and not token:
+        if any(env.get(k, '').strip() for k in UNKNOWN_ACCOUNT_ENV):
+            return set()
+        uuid = config_account_uuid() or ''
+    identities = set()
+    if uuid:
+        identities.update(credential_identity(uuid, base) for base in bases)
+    if token:
+        identities.update(token_identity(token, base) for base in bases)
+    return identities
 
 
 def account_holds(p):

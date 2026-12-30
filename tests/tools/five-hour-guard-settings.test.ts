@@ -396,7 +396,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { time
     const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     expect(add.stdout).toMatch(/the file did not exist, it was created/);
-    expect(readJson(f.settings)).toEqual({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] }] } });
+    expect(readJson(f.settings)).toEqual({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600, statusMessage: STATUS_MESSAGE }] }] } });
     expect(statSync(f.settings).mode & 0o777).toBe(0o600);
     expect(backups(f), 'nothing to back up').toHaveLength(0);
     const nodir = await tool({ ...f, settings: join(f.dir, 'no-such-dir', 'settings.json') }, 'add');

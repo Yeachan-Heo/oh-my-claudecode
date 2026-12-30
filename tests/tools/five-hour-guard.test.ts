@@ -4,45 +4,35 @@
 // The budgets of the waits are generous on purpose: the tests check what happens, not how fast.
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, join, relative } from 'node:path';
+import { getUsageCredentialIdentity } from '../../src/hud/usage-api.js';
 import {
-  ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture as fixtureBase, hookHeld, hookInput, hookPasses, now, pauseDoc as pauseDocBase,
-  readJson, readJsonIfPresent, readText, runCode, runScript, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache as writeCacheBase, writeCacheFull as writeCacheFullBase, writeGoldenCache as writeGoldenCacheBase, writePause as writePauseBase, writePauseV3 as writePauseV3Base, writeTranscript, GOLDEN, type CacheOptions, type Fixture, type Proc, type RunResult,
+  ACCOUNT, ACCOUNT_UUID, OTHER_ACCOUNT, OTHER_UUID, ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture, hookHeld, hookInput, hookPasses, identityOf, now, pauseDoc,
+  readJson, readJsonIfPresent, readText, runCode, runProgram, runScript, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type CacheOptions, type Fixture, type Proc, type RunResult,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
 
-// The account of the sessions these tests run on. OMC names an account in the usage cache by its credentialIdentity (hashCredentialIdentity in
-// src/hud/usage-api.ts) and the guard copies that identity into the pause file as `account`. The hashes are computed here with node:crypto, not
-// with the code under test. Unless a test says otherwise, the usage caches written here carry ACCOUNT, the pause documents name ACCOUNT, and the
-// sessions run on ACCOUNT_UUID (ENV has it as CLAUDE_CODE_ACCOUNT_UUID). A test that needs another account, or none, sets that in its own document or environment.
-const ACCOUNT_UUID = '3f9c1d2e-7a4b-4c8d-9e0f-1a2b3c4d5e6f';
-const OTHER_UUID = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
-const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
-const identityOf = (uuid: string, baseUrl: string | null = null) =>
-  sha256(JSON.stringify(['anthropic', baseUrl, sha256(JSON.stringify(['oauth-account-uuid', uuid.toLowerCase()]))]));
-const ACCOUNT = identityOf(ACCOUNT_UUID);
-const OTHER_ACCOUNT = identityOf(OTHER_UUID);
-ENV.CLAUDE_CODE_ACCOUNT_UUID = ACCOUNT_UUID;
-
-const fixture = (name: string, { config, cache }: { config?: Record<string, unknown>; cache?: CacheOptions } = {}) => {
-  const f = fixtureBase(name, { config });
-  if (cache) writeCache(f, cache);
-  return f;
-};
-const writeCache = (f: Fixture, options: CacheOptions) => writeCacheBase(f, { ...options, extra: { credentialIdentity: ACCOUNT, ...options.extra } });
-const writeCacheFull = (f: Fixture, data: Record<string, unknown>, options: { root?: Record<string, unknown>; ageMs?: number } = {}) =>
-  writeCacheFullBase(f, data, { ...options, root: { credentialIdentity: ACCOUNT, ...options.root } });
-const writeGoldenCache = (f: Fixture, name: string) => {
-  writeGoldenCacheBase(f, name);
-  writeFileSync(f.cache, JSON.stringify({ ...readJson(f.cache), credentialIdentity: ACCOUNT }, null, 2), 'utf8');
-};
-const pauseDoc = (over: Record<string, unknown> = {}) => pauseDocBase({ account: ACCOUNT, ...over });
-const writePause = (f: Fixture, over: Record<string, unknown> = {}) => writePauseBase(f, { account: ACCOUNT, ...over });
-const writePauseV3 = (f: Fixture, pauses: unknown[], over: Record<string, unknown> = {}) => writePauseV3Base(f, pauses, { account: ACCOUNT, ...over });
+// The credential identity OMC computes for the environment `env` (getUsageCredentialIdentity in src/hud/usage-api.ts, which reads process.env).
+// The variables are set around the synchronous call and put back after it; ANTHROPIC_BASE_URL is unset unless `env` names it.
+function omcIdentity(env: Record<string, string | undefined>): string | null {
+  const set = { ANTHROPIC_BASE_URL: undefined, ...env };
+  const saved = Object.fromEntries(Object.keys(set).map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(set)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return getUsageCredentialIdentity(true, false);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
 
 const HOUR_MS = 3600e3;
 // The exchange of two paths in one step (renameat2 with RENAME_EXCHANGE, which the tool calls through ctypes) goes through kernel_call in the
@@ -1081,6 +1071,15 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
     expect(existsSync(left.pause), 'leftover pause file without state held nothing but is removed').toBe(false);
   });
 
+  it('--test-pause writes the account of its own usage cache into the pause document', async () => {
+    const t = fixture('test-pause-account', { cache: { pct: 10, resetMs: Date.now() + HOUR_MS, extra: { credentialIdentity: OTHER_ACCOUNT } } });
+    writeFileSync(t.cfg, JSON.stringify({ usage_cache: t.cache, pause_file: t.pause }), 'utf8');
+    const tp = spawnPy(GUARD, ['--config', t.cfg, '--test-pause', '1.2']);
+    await waitFor(() => existsSync(t.pause), 20000, 'test pause file');
+    expect(readJson(t.pause).account, 'the account of the cache, as the guard writes it').toBe(OTHER_ACCOUNT);
+    await tp.done;
+  });
+
   it('--test-pause: holds chosen sessions for a while, touches no state, never removes or overwrites a pause that is not its own', async () => {
     const t = fixture('test-pause');
     writeFileSync(t.cfg, JSON.stringify({ pause_file: t.pause, exclude: ['keep1'] }), 'utf8');
@@ -1190,7 +1189,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
 
   it('a pause that begins on a reading without an identity names no account, so it holds no session', async () => {
     const f = fixture('account-none');
-    writeCacheBase(f, { pct: 97, resetMs: Date.now() + HOUR_MS });
+    writeCache(f, { pct: 97, resetMs: Date.now() + HOUR_MS, extra: { credentialIdentity: undefined } });
     await guardOnce(f);
     expect(readJson(f.pause).paused, 'the pause is in force').toBe(true);
     expect(readJson(f.pause), 'no account is written').not.toHaveProperty('account');
@@ -1198,7 +1197,8 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
   });
 
   it('a reading of another account neither lifts nor extends a pause in force: a low reading keeps it, and a high reading with a later reset does not slip its resume time', async () => {
-    const f = fixture('account-other-reading', { cache: { pct: 97, resetMs: Date.now() + 3000 } });
+    // a reset 30 s ahead, not 3 s: a slow machine must still see the pause begin before its reset time
+    const f = fixture('account-other-reading', { cache: { pct: 97, resetMs: Date.now() + 30e3 } });
     const g = startGuard(f, ['--margin', '0.5']);
     try {
       await waitFor(() => existsSync(f.pause), 20000, 'pause file');
@@ -1206,8 +1206,8 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
       writeCache(f, { pct: 10, resetMs: Date.now() + HOUR_MS, extra: { credentialIdentity: OTHER_ACCOUNT } });
       await waitFor(() => /WARNING \(account-other\)/.test(readText(f.log)), 20000, 'the account warning');
       expect(existsSync(f.pause), 'a low reading of another account does not lift the pause').toBe(true);
-      writeCache(f, { pct: 99, resetMs: Date.now() + 4500, extra: { credentialIdentity: OTHER_ACCOUNT } });
-      await waitFor(() => /RESUMED \(reset time reached/.test(readText(f.log)), 20000, 'the release at the resume time');
+      writeCache(f, { pct: 99, resetMs: Date.now() + 40e3, extra: { credentialIdentity: OTHER_ACCOUNT } });   // later than the resume time of the pause
+      await waitFor(() => /RESUMED \(reset time reached/.test(readText(f.log)), 45000, 'the release at the resume time');
       expect(readText(f.log), 'a high reading of another account does not extend the pause').not.toMatch(/reset slipped/);
       expect(now(), 'released at the resume time, not before').toBeGreaterThanOrEqual(resumeAt - 0.05);
     } finally { await stopGuard(g); }
@@ -7738,30 +7738,99 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard hook', { timeout: 9000
     expect(await hookHeld(f, 'acct0001'), 'the session of the pause account is held').toBe(true);
     expect(await hookPasses(f, 'acct0001', { env: { ...ENV, CLAUDE_CODE_ACCOUNT_UUID: OTHER_UUID } }), 'another account passes').toBe(true);
     expect(await hookPasses(f, 'acct0001', { env: { ...ENV, CLAUDE_CODE_ACCOUNT_UUID: '', CLAUDE_CONFIG_DIR: noConfig } }), 'an unknown account passes').toBe(true);
-    writeFileSync(f.pause, JSON.stringify(pauseDocBase({ pid: 1 })), 'utf8');
+    writeFileSync(f.pause, JSON.stringify(pauseDoc({ pid: 1, account: undefined })), 'utf8');   // `account: undefined` leaves the key out of the document
     expect(await hookPasses(f, 'acct0001'), 'a document without account holds nobody').toBe(true);
   });
 
-  it('the account of a session without CLAUDE_CODE_ACCOUNT_UUID is oauthAccount.accountUuid of .claude.json in CLAUDE_CONFIG_DIR, else in the home directory; a session with a key or token of its own has none', async () => {
+  it('without CLAUDE_CODE_ACCOUNT_UUID or CLAUDE_CODE_OAUTH_TOKEN the account is the oauthAccount.accountUuid of the .claude.json in CLAUDE_CONFIG_DIR; a session with a key of its own has none', async () => {
     const f = fixture('hook-claude-json');
     writePause(f);
     const dir = join(f.dir, 'config');
-    const home = join(f.dir, 'home');
     mkdirSync(dir);
-    mkdirSync(home);
     const inConfig = { ...ENV, CLAUDE_CODE_ACCOUNT_UUID: '', CLAUDE_CONFIG_DIR: dir };
     writeFileSync(join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: ACCOUNT_UUID.toUpperCase() } }), 'utf8');   // the hook lower-cases it, as OMC does
     expect(await hookHeld(f, 'json0001', { env: inConfig }), '.claude.json in CLAUDE_CONFIG_DIR names the account: held').toBe(true);
-    writeFileSync(join(home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: ACCOUNT_UUID } }), 'utf8');
-    expect(await hookHeld(f, 'json0002', { env: { ...ENV, CLAUDE_CODE_ACCOUNT_UUID: '', CLAUDE_CONFIG_DIR: '', HOME: home } }), 'without CLAUDE_CONFIG_DIR the home directory names the account: held').toBe(true);
     writeFileSync(join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: OTHER_UUID } }), 'utf8');
     expect(await hookPasses(f, 'json0003', { env: inConfig }), 'CLAUDE_CONFIG_DIR decides when it is set: another account passes').toBe(true);
     writeFileSync(join(dir, '.claude.json'), '{ not json', 'utf8');
     expect(await hookPasses(f, 'json0004', { env: inConfig }), 'a .claude.json that is not JSON passes').toBe(true);
     writeFileSync(join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: ACCOUNT_UUID } }), 'utf8');
-    for (const [key, value] of [['CLAUDE_CODE_OAUTH_TOKEN', 'oauth-test-0000'], ['ANTHROPIC_API_KEY', 'sk-test-0000'], ['ANTHROPIC_AUTH_TOKEN', 'token-test-0000']]) {
-      expect(await hookPasses(f, 'json0005', { env: { ...inConfig, [key]: value } }), `${key} set and no ACCOUNT_UUID: the account is not known, passes`).toBe(true);
+    for (const [key, value] of [['ANTHROPIC_API_KEY', 'sk-test-0000'], ['ANTHROPIC_AUTH_TOKEN', 'token-test-0000'], ['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', '3']]) {
+      expect(await hookPasses(f, 'json0005', { env: { ...inConfig, [key]: value } }), `${key} set, no ACCOUNT_UUID and no OAuth token: the account is not known, passes`).toBe(true);
     }
+  });
+
+  it('with CLAUDE_CONFIG_DIR unset the only file read is ~/.claude.json: ~/.claude/.claude.json (an older file of another account) is not read, and the parent of CLAUDE_CONFIG_DIR is not read', async () => {
+    const f = fixture('hook-home-json');
+    writePause(f);
+    const home = join(f.dir, 'home');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: ACCOUNT_UUID } }), 'utf8');   // account A: the file Claude Code reads
+    writeFileSync(join(home, '.claude', '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: OTHER_UUID } }), 'utf8');   // account B: not read
+    const homeEnv: NodeJS.ProcessEnv = { ...ENV, CLAUDE_CODE_ACCOUNT_UUID: '', HOME: home, USERPROFILE: home };
+    delete homeEnv.CLAUDE_CONFIG_DIR;
+    expect(await hookHeld(f, 'home0001', { env: homeEnv }), 'the pause of account A holds the session that is on A').toBe(true);
+    writePause(f, { account: identityOf(OTHER_UUID) });
+    expect(await hookPasses(f, 'home0002', { env: homeEnv }), 'the pause of account B passes the same session').toBe(true);
+    const inClaudeDir = { ...homeEnv, CLAUDE_CONFIG_DIR: join(home, '.claude') };
+    expect(await hookHeld(f, 'home0003', { env: inClaudeDir }), 'with CLAUDE_CONFIG_DIR set, the file of that directory is the one read: account B holds').toBe(true);
+    writePause(f);
+    expect(await hookPasses(f, 'home0004', { env: inClaudeDir }), 'the parent directory is not read: account A, named in ~/.claude.json, passes').toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('a .claude.json that is a FIFO, a link to a directory, or over 32 MiB passes at once; a file of exactly 32 MiB is read', async () => {
+    const f = fixture('hook-claude-json-unsafe');
+    writePause(f);
+    const dir = join(f.dir, 'config');
+    mkdirSync(dir);
+    const file = join(dir, '.claude.json');
+    const inConfig = { ...ENV, CLAUDE_CODE_ACCOUNT_UUID: '', CLAUDE_CONFIG_DIR: dir };
+    const passesAtOnce = async (label: string) => {
+      const t0 = Date.now();
+      expect(await hookPasses(f, 'unsafe01', { env: inConfig }), `${label}: passes`).toBe(true);
+      expect(Date.now() - t0, `${label}: at once`).toBeLessThan(5000);
+    };
+    expect((await runProgram('mkfifo', [file])).status, 'mkfifo makes the FIFO').toBe(0);
+    await passesAtOnce('a FIFO');
+    rmSync(file);
+    mkdirSync(join(f.dir, 'elsewhere'));
+    symlinkSync(join(f.dir, 'elsewhere'), file);
+    await passesAtOnce('a link to a directory');
+    rmSync(file);
+    const doc = JSON.stringify({ oauthAccount: { accountUuid: ACCOUNT_UUID } });
+    const LIMIT = 33554432;
+    writeFileSync(file, doc + ' '.repeat(LIMIT - doc.length + 1), 'utf8');   // one byte over the limit
+    await passesAtOnce('a file one byte over 32 MiB');
+    writeFileSync(file, doc + ' '.repeat(LIMIT - doc.length), 'utf8');   // exactly the limit: read in full, and the account is known
+    expect(await hookHeld(f, 'unsafe02', { env: inConfig }), 'a file of exactly 32 MiB is read: held').toBe(true);
+  });
+
+  // OMC keys a session that runs on CLAUDE_CODE_OAUTH_TOKEN by its token (getUsageCredentialIdentity in src/hud/usage-api.ts); the hook takes the same
+  // identity from the same environment. The identities are compared here, never printed.
+  it('a session on CLAUDE_CODE_OAUTH_TOKEN is on the account OMC names for that token: a cache signed with it pauses the session, another token passes', async () => {
+    const f = fixture('hook-token');
+    const idA = omcIdentity({ CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test-token-a' });
+    expect(idA, 'OMC names the session by a hash of its token').toMatch(/^[0-9a-f]{64}$/);
+    writeCache(f, { pct: 97, resetMs: Date.now() + HOUR_MS, extra: { credentialIdentity: idA } });
+    await guardOnce(f);
+    expect(readJson(f.pause).account, 'the pause takes the account of the cache').toBe(idA);
+    const onA = { ...ENV, CLAUDE_CODE_ACCOUNT_UUID: '', CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test-token-a' };
+    expect(await hookHeld(f, 'tok0001', { env: onA }), 'the session with that token waits').toBe(true);
+    expect(await hookPasses(f, 'tok0002', { env: { ...onA, CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test-token-b' } }), 'the same session with another token passes').toBe(true);
+  });
+
+  it('CLAUDE_CODE_ACCOUNT_UUID and CLAUDE_CODE_OAUTH_TOKEN both count, each with the base URL of the session', async () => {
+    const f = fixture('hook-token-and-uuid');
+    const token = 'oauth-test-token-c';
+    const both = { ...ENV, CLAUDE_CODE_OAUTH_TOKEN: token };   // ENV keeps ACCOUNT_UUID
+    writePause(f, { account: omcIdentity({ CLAUDE_CODE_OAUTH_TOKEN: token }) });
+    expect(await hookHeld(f, 'both0001', { env: both }), 'the token identity holds a session that has the UUID too').toBe(true);
+    writePause(f);
+    expect(await hookHeld(f, 'both0002', { env: both }), 'the UUID identity holds it too').toBe(true);
+    const base = 'https://api.anthropic.com';
+    writePause(f, { account: omcIdentity({ CLAUDE_CODE_OAUTH_TOKEN: token, ANTHROPIC_BASE_URL: base }) });
+    expect(await hookHeld(f, 'both0003', { env: { ...both, ANTHROPIC_BASE_URL: base } }), 'the token with the base URL of the session holds it').toBe(true);
+    expect(await hookPasses(f, 'both0004', { env: both }), 'the same token with no base URL is another identity: passes').toBe(true);
   });
 
   it('a change of account while a call waits releases it: the hook asks again at every poll', async () => {
