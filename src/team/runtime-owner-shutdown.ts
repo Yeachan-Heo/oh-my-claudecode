@@ -9,7 +9,7 @@ import {
 } from './scale-up-descendants.js';
 import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from './runtime-owner-process-tree.js';
 import type { ShutdownOptionsV2, ShutdownTeamV2Result } from './runtime-v2.js';
-import { assertTeamStatePathSafeSync, canonicalTeamStatePath, TeamPaths } from './state-paths.js';
+import { assertTeamStatePathSafeSync, canonicalTeamStatePath, teamOmcRoot, TeamPaths } from './state-paths.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { checkOwnerFence, currentProcessStartIdentity, isProcessIdentityDead, isValidStrictProcessStartIdentity, observeProcessIdentity, requireOwnerProcessIdentity } from './team-owner-epoch.js';
 import { isValidTeamInstanceId, type TeamConfig, type TeamInstanceBinding, type TeamInstanceId, type TeamRuntimeOwnerEpoch } from './types.js';
@@ -67,8 +67,26 @@ function isFenceProcessStopped(record: { pid: number; process_started_at: string
   return isProcessIdentityDead(record);
 }
 
-type ScaleFenceRecord = Pick<NonNullable<TeamConfig['active_scale_up']>, 'process_started_at' | 'pid' | 'descendant_marker' | 'process_groups'>
-  & Pick<NonNullable<TeamConfig['active_scale_down']>, 'first_process_started_at'>;
+type ScaleFenceRecord = Pick<NonNullable<TeamConfig['active_scale_up']>, 'process_started_at' | 'pid' | 'descendant_marker' | 'process_groups' | 'operation_roots'>
+  & Pick<NonNullable<TeamConfig['active_scale_down']>, 'first_process_started_at' | 'operation_roots'>;
+
+/** Roots this operation's Git hooks can run in: recorded roots plus the team workspace. */
+function scaleOperationRoots(
+  record: ScaleFenceRecord,
+  config?: Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>,
+): string[] {
+  const roots = new Set<string>(record.operation_roots ?? []);
+  if (config?.leader_cwd) {
+    roots.add(config.leader_cwd);
+    try {
+      roots.add(teamOmcRoot(config.leader_cwd));
+    } catch {
+      // Without a derived anchor the recorded roots and leader directory still apply.
+    }
+  }
+  if (config?.team_state_root) roots.add(config.team_state_root);
+  return Array.from(roots);
+}
 
 /** The earliest process start a child of this operation can follow. Children of an attempt before a reboot are gone. */
 function scaleOperationStart(record: ScaleFenceRecord): string {
@@ -83,13 +101,21 @@ function scaleOperationStart(record: ScaleFenceRecord): string {
 function inspectScaleFenceDescendants(
   record: ScaleFenceRecord,
   kind: ScaleOperationKind,
+  config?: Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>,
 ): ReturnType<typeof inspectScaleUpDescendants> {
   if (!record.descendant_marker) {
     // Records from versions without the marker cannot show whether a Git or hook child survived.
     if (startIdentityProvesReboot(record.process_started_at)) return { status: 'stopped' };
     return { status: 'unknown', reason: `${kind}_descendant_marker_missing` };
   }
-  return inspectScaleUpDescendants(record.descendant_marker, scaleOperationStart(record), record.pid, kind, record.process_groups);
+  return inspectScaleUpDescendants(
+    record.descendant_marker,
+    scaleOperationStart(record),
+    record.pid,
+    kind,
+    record.process_groups,
+    scaleOperationRoots(record, config),
+  );
 }
 
 function scaleFenceDescendantDetail(
@@ -112,8 +138,9 @@ function decideUnfinishedScaleFence(
   processGone: boolean,
   force: boolean,
   kind: ScaleOperationKind,
+  config?: Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>,
 ): ScaleFenceDecision {
-  const descendants = inspectScaleFenceDescendants(record, kind);
+  const descendants = inspectScaleFenceDescendants(record, kind, config);
   const detail = scaleFenceDescendantDetail(kind, descendants);
   if (!processGone) {
     return { release: false, block: true, ...(detail ? { detail } : {}) };
@@ -133,23 +160,25 @@ function decideScaleUpFence(
   scaleUp: TeamConfig['active_scale_up'],
   processGone: boolean,
   force: boolean,
+  config?: Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>,
 ): ScaleFenceDecision {
   if (!scaleUp) return { release: false, block: false };
   // A committed scale-up finished its Git and hook work: never block and never inspect descendants.
   if (scaleUp.phase === 'committed') return { release: processGone, block: false };
-  return decideUnfinishedScaleFence(scaleUp, processGone, force, 'scale_up');
+  return decideUnfinishedScaleFence(scaleUp, processGone, force, 'scale_up', config);
 }
 
 function decideScaleDownFence(
   scaleDown: TeamConfig['active_scale_down'],
   processGone: boolean,
   force: boolean,
+  config?: Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>,
 ): ScaleFenceDecision {
   if (!scaleDown) return { release: false, block: false };
   // A first attempt that is still draining has started no Git or hook child. A failed attempt may have
   // left one, and so may a draining attempt that resumed it (which keeps created_at).
   if (scaleDown.phase === 'draining' && scaleDown.created_at === scaleDown.updated_at) return { release: processGone, block: !processGone };
-  return decideUnfinishedScaleFence(scaleDown, processGone, force, 'scale_down');
+  return decideUnfinishedScaleFence(scaleDown, processGone, force, 'scale_down', config);
 }
 
 /**
@@ -159,7 +188,8 @@ function decideScaleDownFence(
  * epoch and nonce. Anything else keeps blocking shutdown.
  */
 export function decideDeadOwnerActiveFences(
-  config: Pick<TeamConfig, 'active_recovery' | 'active_scale_down' | 'active_scale_up'>,
+  config: Pick<TeamConfig, 'active_recovery' | 'active_scale_down' | 'active_scale_up'>
+    & Partial<Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>>,
   deadOwner: Pick<TeamRuntimeOwnerEpoch, 'epoch' | 'nonce' | 'pid' | 'process_started_at'>,
   force = false,
 ): DeadOwnerActiveFenceDecisions {
@@ -180,7 +210,7 @@ export function decideDeadOwnerActiveFences(
   if (config.active_scale_down) {
     // A killed scale-down can leave its Git/reference-transaction hook behind; only the
     // descendants' stopped state, or force when it is unknown, releases a fence that may have one.
-    const decision = decideScaleDownFence(config.active_scale_down, processGone(config.active_scale_down), force);
+    const decision = decideScaleDownFence(config.active_scale_down, processGone(config.active_scale_down), force, config);
     release.active_scale_down = decision.release;
     block.active_scale_down = decision.block;
     if (decision.block && decision.detail) detail.active_scale_down = decision.detail;
@@ -189,7 +219,7 @@ export function decideDeadOwnerActiveFences(
   if (scaleUp) {
     // A killed scaling process can leave reparented Git or hook children behind. Only the
     // descendants' stopped state can release a fence when this operation recorded a marker.
-    const decision = decideScaleUpFence(scaleUp, processGone(scaleUp), force);
+    const decision = decideScaleUpFence(scaleUp, processGone(scaleUp), force, config);
     release.active_scale_up = decision.release;
     block.active_scale_up = decision.block;
     if (decision.block && decision.detail) detail.active_scale_up = decision.detail;

@@ -122,7 +122,7 @@ import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
 } from "./team-owner-epoch.js";
-import { SCALE_UP_DESCENDANT_ENV_KEY, withCurrentProcessGroup, withDescendantMarkerTurn } from "./scale-up-descendants.js";
+import { SCALE_UP_DESCENDANT_ENV_KEY, withCurrentProcessGroup, withDescendantMarkerTurn, withOperationRoots } from "./scale-up-descendants.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import {
   addToWorkerLaunchFencedCapture,
@@ -597,6 +597,7 @@ export async function scaleUpOwned(
                 process_started_at: processStartedAt,
                 descendant_marker: operationId,
                 ...withCurrentProcessGroup(),
+                ...withOperationRoots([workCwd, leaderCwd, teamOmcRoot(leaderCwd), current.config.team_state_root]),
                 state_revision: nextRevision,
                 created_at: new Date().toISOString(),
                 updated_at: new Date().toISOString(),
@@ -2171,6 +2172,7 @@ export async function scaleDownOwned(
                   process_started_at: processStartedAt,
                   first_process_started_at: resumeFailed.first_process_started_at ?? resumeFailed.process_started_at,
                   ...withCurrentProcessGroup(resumeFailed.process_groups),
+                  ...withOperationRoots([leaderCwd, teamOmcRoot(leaderCwd), current.config.team_state_root]),
                   workers: resumeWorkers,
                   state_revision: nextRevision,
                   updated_at: now,
@@ -2229,6 +2231,7 @@ export async function scaleDownOwned(
                 process_started_at: processStartedAt,
                 descendant_marker: operationId,
                 ...withCurrentProcessGroup(),
+                ...withOperationRoots([leaderCwd, teamOmcRoot(leaderCwd), current.config.team_state_root]),
                 workers: (selected as WorkerInfo[]).map(workerIdentity),
                 state_revision: nextRevision,
                 created_at: now,

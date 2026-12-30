@@ -307,6 +307,8 @@ export interface TeamScaleUpAttempt {
   descendant_marker?: string;
   /** Linux process groups this operation ran in. A hook that clears its environment is still in one of them. */
   process_groups?: number[];
+  /** Workspace roots this operation's Git and hooks run in, for a hook that also started a new session. */
+  operation_roots?: string[];
   state_revision: number;
   created_at: string;
   updated_at: string;
@@ -486,6 +488,8 @@ export interface TeamScaleDownAttempt {
   descendant_marker?: string;
   /** Linux process groups this operation ran in. A hook that clears its environment is still in one of them. */
   process_groups?: number[];
+  /** Workspace roots this operation's Git and hooks run in, for a hook that also started a new session. */
+  operation_roots?: string[];
   workers: Array<{
     name: string;
     pane_id?: string;

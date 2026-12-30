@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
 
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 
@@ -43,6 +44,12 @@ export function withCurrentProcessGroup(groups: number[] = []): { process_groups
     // Without its group the operation is still recognized by the marker.
   }
   return groups.length > 0 ? { process_groups: groups } : {};
+}
+
+/** The workspace roots a scaling operation's Git and hooks work in, used to recognize a hook that started a new session. */
+export function withOperationRoots(roots: ReadonlyArray<string | undefined>): { operation_roots?: string[] } {
+  const unique = Array.from(new Set(roots.filter((root): root is string => typeof root === 'string' && root.length > 0)));
+  return unique.length > 0 ? { operation_roots: unique } : {};
 }
 
 export function uniquePids(pids: number[]): number[] {
@@ -96,6 +103,31 @@ function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
   }
 }
 
+function linuxProcCwd(pid: number): string | null {
+  try {
+    return readlinkSync(`/proc/${pid}/cwd`);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeProcessRoots(roots: readonly string[]): string[] {
+  return Array.from(new Set(roots.map((root) => {
+    const resolved = resolve(root);
+    try {
+      return realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  })));
+}
+
+function pathIsWithinRoot(candidate: string, root: string): boolean {
+  if (candidate === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate.startsWith(prefix);
+}
+
 /**
  * Inspect surviving descendants of a scaling operation by the token it inherited in
  * its environment. A killed scaling process leaves its Git and hook children
@@ -108,6 +140,10 @@ function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
  * does not tell more: a subreaper, also one in the same session, adopts the orphans below it. The inspecting
  * process can be that subreaper, so its children count too. Only its parents, which wait for it, are ruled out.
  *
+ * A hook can also start a new session (`setsid`), leaving both the marker and the recorded groups. A process that
+ * starts such a session and works in one of `processRoots`, or is an orphan with an empty environment, is unknown
+ * while it started after the operation; unrelated processes and older ones stay ruled out so cleanup still finishes.
+ *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
  * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
  * out: it then takes so little time that a busy machine, where some process always exits, still gets an answer.
@@ -118,6 +154,7 @@ export function inspectScaleUpDescendants(
   operationPid?: number,
   kind: ScaleOperationKind = 'scale_up',
   processGroups: readonly number[] = [],
+  processRoots: readonly string[] = [],
 ): ScaleUpDescendantState {
   if (process.platform !== 'linux') {
     return { status: 'unknown', reason: `${kind}_descendants_unverifiable:${process.platform}` };
@@ -129,9 +166,10 @@ export function inspectScaleUpDescendants(
   const startedTicksMatch = /^linux:(?:[^:]+:)?([1-9]\d*)$/.exec(operationStartedAt ?? '');
   const minTicks = startedTicksMatch ? Number(startedTicksMatch[1]) : undefined;
   const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
+  const roots = normalizeProcessRoots(processRoots);
   const unrelated = new Set<number>();
   for (let pass = 0; pass < PROC_SCAN_PASSES; pass += 1) {
-    const state = scanScaleUpDescendants(expected, minTicks, operationPid, unrelated, processGroups);
+    const state = scanScaleUpDescendants(expected, minTicks, operationPid, unrelated, processGroups, roots);
     if (state !== null) return state;
   }
   return { status: 'unknown', reason: 'proc_entries_changing' };
@@ -157,6 +195,7 @@ function scanScaleUpDescendants(
   operationPid: number | undefined,
   unrelated: Set<number>,
   processGroups: readonly number[],
+  processRoots: readonly string[],
 ): ScaleUpDescendantState | null {
   let entries: string[];
   try {
@@ -243,18 +282,40 @@ function scanScaleUpDescendants(
       exited = true;
       continue;
     }
-    if (olderThanOperation || !processGroups.includes(current.pgid)) {
+    if (olderThanOperation) {
       unrelated.add(pid);
       continue;
     }
-    try {
-      const inspectorAncestors = linuxAncestors(process.pid);
-      if (!inspectorAncestors) exited = true;
-      else if (inspectorAncestors.includes(pid)) unrelated.add(pid);
-      else unknown.push({ pid, reason: `proc_unmarked_in_operation_group:${pid}` });
-    } catch {
-      unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });
+    if (processGroups.includes(current.pgid)) {
+      // It is read again in a repeated scan, because its parent may have exited by then.
+      // The inspector is also a possible subreaper, so its own children count; only its parents wait for it.
+      try {
+        const inspectorAncestors = linuxAncestors(process.pid);
+        if (!inspectorAncestors) exited = true;
+        else if (inspectorAncestors.includes(pid)) unrelated.add(pid);
+        else unknown.push({ pid, reason: `proc_unmarked_in_operation_group:${pid}` });
+      } catch {
+        unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });
+      }
+      continue;
     }
+    // A hook that called setsid left both the marker and the recorded groups. Retain it only when it
+    // still shows it belongs to this operation: a new session working in one of our workspace roots.
+    // Everything else remains unrelated so cleanup can finish.
+    if (current.session === pid) {
+      const cwd = linuxProcCwd(pid);
+      if (cwd !== null && processRoots.some((root) => pathIsWithinRoot(cwd, root))) {
+        unknown.push({ pid, reason: `proc_unmarked_in_operation_root:${pid}` });
+        continue;
+      }
+      // An orphaned session with an empty environment fits a hook that called `setsid env -i` after its
+      // Git parent died. Keep it fenced even without a recorded root; other processes stay unrelated.
+      if (current.ppid <= 1 && raw === '') {
+        unknown.push({ pid, reason: `proc_unmarked_orphan_empty_environment:${pid}` });
+        continue;
+      }
+    }
+    unrelated.add(pid);
   }
   if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
   if (unknown.length > 0) {
