@@ -235,10 +235,16 @@ describe('part 5: kind of a gap (missing, unchecked, switch)', () => {
     expect(view.state).toBe('off');
   });
 
-  it('a provider feature that needs account-pool: unchecked without the variable, and no gap with it on', () => {
-    for (const id of ['provider-agent-roles', 'provider-outage-fallback']) {
-      expect(featureOf(loadPanelWith(noPrograms()), id).gaps.map((gap) => gap.kind)).toEqual(['unchecked']);
-      expect(featureOf(loadPanelWith(depsWith({ OMC_ACCOUNT_POOL: '1' })), id).gaps).toEqual([]);
+  it('the outage fallback needs a session of an account pool: unchecked without the variable, and no gap with it on', () => {
+    expect(featureOf(loadPanelWith(noPrograms()), 'provider-outage-fallback').gaps.map((gap) => gap.kind)).toEqual(['unchecked']);
+    expect(featureOf(loadPanelWith(depsWith({ OMC_ACCOUNT_POOL: '1' })), 'provider-outage-fallback').gaps).toEqual([]);
+  });
+
+  it('the accounts of helper agents name the launcher that records roles, also in an account-pool session', () => {
+    for (const deps of [noPrograms(), depsWith({ OMC_ACCOUNT_POOL: '1' })]) {
+      const text = JSON.stringify(featureOf(loadPanelWith(deps), 'provider-agent-roles').gaps);
+      expect(text).toContain('provider-launch.cjs');
+      expect(text).not.toContain('provider-accounts-launch.cjs');
     }
   });
 

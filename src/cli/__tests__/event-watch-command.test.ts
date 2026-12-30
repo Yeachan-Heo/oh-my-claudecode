@@ -133,6 +133,8 @@ describe('omc event-watch command', () => {
     mkdirSync(dirname(subscriptionStateFile()), { recursive: true });
     writeFileSync(subscriptionStateFile(), '{ broken');
     expect((await statusLines()).some((line) => line.includes('subscription'))).toBe(false);
+    startUnsupportedSubscription('gate');
+    expect(await statusLines()).toContain('  subscription gate: unsupported');
   });
 
   it('a new daemon start drops the subscription states that an earlier run recorded', async () => {

@@ -1517,7 +1517,7 @@ describe('disable with a second source', () => {
     expect(plan.consent).toEqual([
       {
         kind: 'removes-protection',
-        items: [{ id: 'auto-checkpoint', title: titleOf(loadPanelWith(d), 'auto-checkpoint'), role: 'addon', text: 'No restore point is saved before a turn.' }],
+        items: [{ id: 'auto-checkpoint', title: titleOf(loadPanelWith(d), 'auto-checkpoint'), role: 'addon', text: 'No restore point is saved before a turn, and preserve-dirty makes no copy before a program runs.' }],
       },
     ]);
     await applyChangesWith(d, plan.changes);

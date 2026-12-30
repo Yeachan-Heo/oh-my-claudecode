@@ -184,10 +184,14 @@ Examples:
       }
     });
 
-  // The parent's options stop at the first subcommand name, so `-s high list` would drop -s without this check.
+  // The parent's options stop at the first subcommand name: without these checks `-s high list` would drop -s, and
+  // `--dry-run stale` would raise and send for real.
   command.hook("preSubcommand", (parent, sub) => {
     if (parent.opts().severity !== undefined) {
       parent.error(`omc escalate: -s raises a new escalation, but "${sub.name()}" is a subcommand name; describe the escalation with more than one word`);
+    }
+    if (parent.opts().dryRun) {
+      parent.error(`omc escalate: put --dry-run after the subcommand: omc escalate ${sub.name()} --dry-run`);
     }
   });
 

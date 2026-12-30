@@ -256,13 +256,9 @@ const features: FeatureEntry[] = [
     surface: 'session',
     // scripts/provider/lib/settings.cjs: roles are written only while accountPool.enabled is true.
     needs: [
-      {
-        kind: 'any',
-        of: [
-          { kind: 'feature', anyOf: ['account-pool'] },
-          { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-accounts-launch.cjs' },
-        ],
-      },
+      // provider-accounts-launch.cjs, which starts an account-pool session, records no roles.
+      { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-launch.cjs' },
+      { kind: 'feature', anyOf: ['provider-proxy'] },
     ],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
@@ -292,6 +288,7 @@ const features: FeatureEntry[] = [
         of: [
           { kind: 'feature', anyOf: ['account-pool'] },
           { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-accounts-launch.cjs' },
+          { kind: 'command', run: 'OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-launch.cjs' },
         ],
       },
     ],

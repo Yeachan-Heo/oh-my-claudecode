@@ -160,6 +160,14 @@ describe('extractSymbols', () => {
     expect(result!.defs.map((def) => def.name)).toEqual(['LIMIT']);
   });
 
+  it('defines each name an exported destructuring binds, without default values and renamed keys', async () => {
+    const path = write('e.ts', 'export const { useUser, key: useKey, size = LIMIT, ...rest } = api;\nexport const [first, [second]] = list;\n');
+
+    const result = await extractSymbols(path);
+
+    expect(result!.defs.map((def) => def.name)).toEqual(['useUser', 'useKey', 'size', 'rest', 'first', 'second']);
+  });
+
   it('returns sha256, size and mtime of the file', async () => {
     const content = 'export interface Shape { area: number }\n';
     const path = write('s.ts', content);

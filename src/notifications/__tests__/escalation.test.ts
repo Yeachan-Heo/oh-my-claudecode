@@ -191,6 +191,9 @@ describe("escalate: state and commands", () => {
     await expect(
       cli.escalateCommand().exitOverride().parseAsync(["-s", "high", "list"], { from: "user" }),
     ).rejects.toThrow();
+    await expect(
+      cli.escalateCommand().exitOverride().parseAsync(["--dry-run", "stale"], { from: "user" }),
+    ).rejects.toThrow(/stale --dry-run/);
     expect(() => readFileSync(file, "utf8")).toThrow();
 
     expect(await run(cli, ["list"])).toBe(0);
