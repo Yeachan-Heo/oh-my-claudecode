@@ -221,12 +221,20 @@ export function removeHarnessMergeAttributes(repoRoot: string, lease: string): v
   }, HARNESS_MERGE_LOCK_OPTS);
 }
 
+/** Error text from a Git call, keeping stdout for messages Git writes there. */
+function commandErrorText(err: unknown): string {
+  const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+  const stdout = String((err as { stdout?: unknown }).stdout ?? '').trim();
+  return [stderr, stdout].filter(Boolean).join('\n') || (err instanceof Error ? err.message : String(err));
+}
+
 export interface MergeResult {
   workerName: string;
   branch: string;
   success: boolean;
   conflicts: string[];
   mergeCommit?: string;
+  error?: string;
 }
 
 /**
@@ -493,7 +501,8 @@ export function mergeWorkerBranch(
       conflicts: [],
       mergeCommit,
     };
-  } catch (_err) {
+  } catch (err) {
+    const error = commandErrorText(err);
     // Abort only a merge this call started; a refusal before it must not touch a merge the user has in progress
     if (mergeStarted) {
       try {
@@ -511,6 +520,7 @@ export function mergeWorkerBranch(
       branch: workerBranch,
       success: false,
       conflicts,
+      error,
     };
   } finally {
     if (candidateHooks) rmSync(candidateHooks, { recursive: true, force: true });

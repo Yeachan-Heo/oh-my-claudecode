@@ -664,7 +664,7 @@ describe('auto-merge leader path settings', () => {
     'test a != .git/local && [ a != .git/x ] && false .git/v && expr .git/y : .git/y; : .git/z && true .git/w; record-cwd-filter',
     'if test a != .git/local; then record-cwd-filter; fi',
     'test a != .git/local < /dev/null && record-cwd-filter',
-  ])('keeps a filter that only uses a leader path as a string in the merger: %s', async (command) => {
+  ])('runs a filter that only uses a leader path as a string in the leader checkout: %s', async (command) => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const marker = join(repoRoot, '..', 'filter-cwd');
@@ -696,7 +696,8 @@ describe('auto-merge leader path settings', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(sha)).toBe(0);
     const cwds = readFileSync(marker, 'utf-8').trim().split('\n');
-    expect(cwds).toContain(join(repoRoot, '.omc', 'team', fixture.teamName, 'merger'));
+    expect(cwds.length).toBeGreaterThan(0);
+    expect(cwds.every(cwd => cwd === repoRoot)).toBe(true);
   });
 
   it.each([

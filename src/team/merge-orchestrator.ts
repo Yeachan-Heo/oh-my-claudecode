@@ -57,7 +57,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -67,9 +67,6 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
-import { awkAssignment, awkProgramNames, sedScriptNames } from './inline-programs.js';
-import { usesText } from './inline-code.js';
-import { expandShellGlob } from './shell-glob.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
@@ -605,190 +602,6 @@ function absoluteLeaderTreePath(cwd: string, path: string, incomingTree?: string
   return undefined;
 }
 
-const TEST_UNARY_FILE_OPERATOR = /^-[abcdefghkLNOprsSuwxG]$/;
-const TEST_BINARY_FILE_OPERATORS = new Set(['-nt', '-ot', '-ef']);
-const TEST_BINARY_OPERATORS = new Set([
-  ...TEST_BINARY_FILE_OPERATORS, '=', '==', '!=', '=~', '<', '>', '-eq', '-ne', '-lt', '-le', '-gt', '-ge',
-]);
-
-/**
- * The positions of the arguments of `test` that it looks up as files. As in the
- * shell, the position decides what a word is: `-a` joins two expressions, tests
- * a file or is plain text. Up to four arguments have rules of their own.
- */
-function testFileOperands(args: string[]): Set<number> {
-  const files = new Set<number>();
-  let at = 0;
-  const readTerm = (): boolean => {
-    while (args[at] === '!') at += 1;
-    if (at >= args.length) return false;
-    if (args[at] === '(') {
-      at += 1;
-      if (!readExpression() || args[at] !== ')') return false;
-      at += 1;
-    } else if (at + 2 < args.length && TEST_BINARY_OPERATORS.has(args[at + 1]!)) {
-      if (TEST_BINARY_FILE_OPERATORS.has(args[at + 1]!)) files.add(at).add(at + 2);
-      at += 3;
-    } else if (at + 1 < args.length && /^-[A-Za-z]$/.test(args[at]!)) {
-      if (TEST_UNARY_FILE_OPERATOR.test(args[at]!)) files.add(at + 1);
-      at += 2;
-    } else {
-      at += 1;
-    }
-    return true;
-  };
-  const readExpression = (): boolean => {
-    if (!readTerm()) return false;
-    while (args[at] === '-a' || args[at] === '-o') {
-      at += 1;
-      if (!readTerm()) return false;
-    }
-    return true;
-  };
-  const readShort = (from: number, to: number): boolean => {
-    const count = to - from;
-    if (count < 2) return true;
-    const operator = args[from + 1]!;
-    if (count === 3 && (operator === '-a' || operator === '-o' || TEST_BINARY_OPERATORS.has(operator))) {
-      if (TEST_BINARY_FILE_OPERATORS.has(operator)) files.add(from).add(from + 2);
-      return true;
-    }
-    if (count > 4) return false;
-    if (args[from] === '!') return readShort(from + 1, to);
-    if (count > 2 && args[from] === '(' && args[to - 1] === ')') return readShort(from + 1, to - 1);
-    if (count > 2) return false;
-    if (TEST_UNARY_FILE_OPERATOR.test(args[from]!)) files.add(from + 1);
-    return true;
-  };
-  if (readShort(0, args.length) || (readExpression() && at === args.length)) return files;
-  // Not a valid expression as written, so any argument may be the file.
-  const testsFile = args.some(word => TEST_UNARY_FILE_OPERATOR.test(word) || TEST_BINARY_FILE_OPERATORS.has(word));
-  return new Set(testsFile ? args.keys() : []);
-}
-
-// Words that can stand before the program of a simple command.
-const SHELL_PREFIX_WORDS = new Set([
-  '!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do',
-]);
-/** Commands that run the command after them, with their options that take no argument and those that take the next word. */
-const COMMAND_RUNNERS: Record<string, { flags: RegExp; withArgument?: string }> = {
-  command: { flags: /^(?:-p|--)$/ },
-  builtin: { flags: /^--$/ },
-  exec: { flags: /^(?:-[cl]+|--)$/, withArgument: '-a' },
-  env: { flags: /^(?:-|-i|--|--ignore-environment|-u.+|--unset=.*)$/, withArgument: '-u' },
-};
-/** Commands that use their operands only as text. */
-const TEXT_COMMANDS = new Set(['printf', 'echo', 'expr', 'basename', 'dirname', ':', 'true', 'false']);
-/**
- * What the value of an option is. An 'expression' or an 'expressionFile' replaces the expression operand. The value of
- * an 'optional' one is never the next word. An 'assignment' sets a variable of the expression, as operands can do then.
- */
-type ExpressionOption = 'expression' | 'expressionFile' | 'file' | 'text' | 'optional' | 'assignment';
-interface ExpressionCommand {
-  short: Record<string, ExpressionOption>;
-  long: Record<string, ExpressionOption>;
-  /** The files and commands that the expression itself names, if it is a program. */
-  expressionNames?: (expression: string, passesOn: boolean) => string[];
-}
-const GREP_COMMAND: ExpressionCommand = {
-  short: { e: 'expression', f: 'expressionFile', A: 'text', B: 'text', C: 'text', m: 'text', D: 'text', d: 'text' },
-  long: {
-    regexp: 'expression', file: 'expressionFile', 'exclude-from': 'file', 'after-context': 'text', 'before-context': 'text',
-    context: 'optional', 'max-count': 'text', 'binary-files': 'text', devices: 'text', directories: 'text', label: 'text',
-    include: 'text', exclude: 'text', 'exclude-dir': 'text', color: 'optional', colour: 'optional',
-  },
-};
-const AWK_COMMAND: ExpressionCommand = {
-  short: { e: 'expression', f: 'expressionFile', E: 'expressionFile', v: 'assignment', i: 'file', F: 'text' },
-  long: { source: 'expression', file: 'expressionFile', exec: 'expressionFile', assign: 'assignment', include: 'file', 'field-separator': 'text' },
-  expressionNames: awkProgramNames,
-};
-/** Commands whose first operand is a pattern or a script, unless an option gives it. The other operands are files. */
-const EXPRESSION_COMMANDS: Record<string, ExpressionCommand> = {
-  grep: GREP_COMMAND,
-  egrep: GREP_COMMAND,
-  fgrep: GREP_COMMAND,
-  sed: {
-    short: { e: 'expression', f: 'expressionFile', l: 'optional', i: 'optional', I: 'optional' },
-    long: { expression: 'expression', file: 'expressionFile', 'line-length': 'text', 'in-place': 'optional' },
-    expressionNames: sedScriptNames,
-  },
-  awk: AWK_COMMAND,
-  gawk: AWK_COMMAND,
-  mawk: AWK_COMMAND,
-};
-
-/** Programs that take code as an argument, and the options in front of it. */
-const INTERPRETER = /^(?:python|perl|ruby|node|bun|php|lua)[\d.]*$/;
-const INLINE_CODE_OPTION = /^(?:-[A-Za-z]*[ceEpr]|--(?:eval|print))$/;
-
-/**
- * The arguments of an EXPRESSION_COMMANDS program that may name files, and its expression, with the variables that the
- * arguments set. An unknown option may carry a file too.
- */
-function expressionFileOperands({ short, long }: ExpressionCommand, args: string[]): { files: string[]; expression: string } {
-  const files: string[] = [];
-  const expressions: string[] = [];
-  let operands: string[] = [];
-  let assignments: string[] = [];
-  let hasExpression = false;
-  let hasExpressionFile = false;
-  for (let at = 0; at < args.length; at += 1) {
-    const arg = args[at]!;
-    if (arg === '--') {
-      operands.push(...args.slice(at + 1));
-      break;
-    }
-    if (!/^-[\s\S]/.test(arg)) {
-      operands.push(arg);
-      continue;
-    }
-    let option: ExpressionOption | undefined;
-    let value: string | undefined;
-    if (arg.startsWith('--')) {
-      const equals = arg.indexOf('=');
-      const name = arg.slice(2, equals < 0 ? undefined : equals);
-      if (equals >= 0) value = arg.slice(equals + 1);
-      // A long option can be shortened.
-      const known = Object.hasOwn(long, name) ? name : Object.keys(long).find(key => key.startsWith(name));
-      option = known !== undefined ? long[known] : value !== undefined ? 'file' : undefined;
-    } else {
-      for (let end = 1; end < arg.length && option === undefined; end += 1) {
-        const letter = arg[end]!;
-        if (Object.hasOwn(short, letter)) {
-          option = short[letter];
-          value = arg.slice(end + 1) || undefined;
-        } else if (!/[A-Za-z0-9]/.test(letter)) {
-          option = 'file';
-          value = arg.slice(end);
-        }
-      }
-    }
-    if (option === undefined || option === 'optional') continue;
-    if (value === undefined) {
-      at += 1;
-      value = args[at];
-    }
-    if (option === 'expression' || option === 'expressionFile') hasExpression = true;
-    if (option === 'expressionFile' || option === 'file') hasExpressionFile = true;
-    if (option === 'assignment' && value !== undefined) assignments.push(value);
-    if (option === 'expression' && value !== undefined) expressions.push(value);
-    if ((option === 'file' || option === 'expressionFile') && value !== undefined) files.push(value);
-  }
-  if (!hasExpression) expressions.push(...operands.splice(0, 1));
-  if (Object.values(short).includes('assignment')) {
-    assignments = [...assignments, ...operands.filter(operand => SHELL_ASSIGNMENT.test(operand))];
-    operands = operands.filter(operand => !SHELL_ASSIGNMENT.test(operand));
-    // A variable can hold the name of a file that the program reads. Code from a file is not read here, so it may do that.
-    if (hasExpressionFile) files.push(...assignments);
-    else expressions.unshift(...assignments.map(awkAssignment));
-  }
-  return { files: [...files, ...operands], expression: expressions.join('\n') };
-}
-/** Only system directories: a program of the same name elsewhere may open its operands. */
-const SYSTEM_BIN_PREFIX = /^\/(?:usr\/(?:local\/)?)?bin\/(?=[^/]+$)/;
-const SHELL_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
-
 type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver' | 'default-key-command';
 
 /**
@@ -817,1548 +630,111 @@ function hasPathSeparator(value: string): boolean {
   return value.includes('/') || (sep === '\\' && value.includes('\\'));
 }
 
-/** The word has no quotes any more, so shell syntax in it is part of a file name or a pattern for file names. */
-function isLeaderCommandPath(value: string): boolean {
-  return isLeaderDirectoryPath(value)
-    || (value.length > 0
-      && !isAbsolute(value)
-      && !value.startsWith('-')
-      && !value.startsWith('~'));
-}
-
-/** The file names an operand may carry inside one word: `--file=x`, `if=x`, `-fx`, `-nfx` and `-vname=x`. */
-function attachedOperands(word: string): string[] {
-  const named = /^(?:--|-[A-Za-z])?[A-Za-z_][\w-]*=([\s\S]+)$/.exec(word);
-  const operands = named ? [named[1]!] : [];
-  // Where the letters of short options end depends on the program, so each end is tried. A name without a separator or
-  // a dot is taken as more letters.
-  for (let end = 2; /^-[A-Za-z0-9]+$/.test(word.slice(0, end)) && end < word.length; end += 1) {
-    const operand = word.slice(end);
-    if (hasPathSeparator(operand) || operand.includes('.')) operands.push(operand);
-  }
-  return operands;
-}
-
-function shellQuotePath(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-/** The command substitution (`$(...)` or backquotes) that starts at `index`, and the index of its last character. */
-function substitutionAt(command: string, index: number): { body: string; end: number } | undefined {
-  if (command[index] === '`') {
-    let body = '';
-    for (let at = index + 1; at < command.length; at += 1) {
-      if (command[at] === '`') return { body, end: at };
-      if (command[at] === '\\' && at + 1 < command.length) {
-        at += 1;
-        if (!'`\\$'.includes(command[at]!)) body += '\\';
-      }
-      body += command[at]!;
-    }
-    return undefined;
-  }
-  if (!command.startsWith('$(', index)) return undefined;
-  let depth = 1;
-  let doubleQuoted = false;
-  for (let at = index + 2; at < command.length; at += 1) {
-    const char = command[at]!;
-    if (char === '\\') {
-      at += 1;
-    } else if (char === '`' || command.startsWith('$(', at)) {
-      const nested = substitutionAt(command, at);
-      if (!nested) return undefined;
-      at = nested.end;
-    } else if (char === '"') {
-      doubleQuoted = !doubleQuoted;
-    } else if (doubleQuoted) {
-      continue;
-    } else if (char === "'") {
-      at = command.indexOf("'", at + 1);
-      if (at < 0) return undefined;
-    } else if (char === '#' && /[\s;|&(]/.test(command[at - 1]!)) {
-      at = command.indexOf('\n', at);
-      if (at < 0) return undefined;
-    } else if (char === '(') {
-      depth += 1;
-    } else if (char === ')') {
-      depth -= 1;
-      if (depth === 0) return { body: command.slice(index + 2, at), end: at };
-    }
-  }
-  return undefined;
-}
-
-type HereDocument = { body: string; quoted: boolean };
-/** Stands for a here-document in the text of splitShellText(). A Git config value cannot contain it. */
-const HERE_DOCUMENT_MARK = '\0';
+type AutoMergeCommandDirectory = 'auto' | 'leader' | 'merge';
 
 /**
- * The command without its line continuations and comments (an unquoted `#` at the start of a word, up to the end of the
- * line), and its here-documents, each replaced by a mark. A here-document without its end line is left in the command.
+ * The checkout filter commands, merge drivers and default-key commands run in.
+ * `auto` runs them from the leader only for a literal leader-only path, `leader`
+ * always does, and `merge` never does.
  */
-function splitShellText(command: string, readDocuments = true): { command: string; documents: HereDocument[] } {
-  const documents: HereDocument[] = [];
-  let pending: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean }> = [];
-  let text = '';
-  let quote = '';
-  let inWord = false;
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index]!;
-    if (char === '\\' && quote !== "'") {
-      const escaped = command.slice(index, index + 2);
-      index += 1;
-      // The shell drops a backslash before a newline, also inside a word.
-      if (escaped === '\\\n') continue;
-      text += escaped;
-      inWord = true;
-      continue;
-    }
-    // A command substitution has its own quotes, comments and here-documents.
-    const substitution = quote === "'" ? undefined : substitutionAt(command, index);
-    if (substitution) {
-      text += command.slice(index, substitution.end + 1);
-      index = substitution.end;
-      inWord = true;
-      continue;
-    }
-    if (quote) {
-      if (char === quote) quote = '';
-    } else if (char === "'" || char === '"') {
-      quote = char;
-      inWord = true;
-    } else if (char === '#' && !inWord) {
-      const end = command.indexOf('\n', index);
-      if (end < 0) break;
-      index = end - 1;
-      continue;
-    } else if (command.startsWith('<<<', index)) {
-      text += '<<<';
-      index += 2;
-      inWord = false;
-      continue;
-    } else if (readDocuments && command.startsWith('<<', index)) {
-      const stripTabs = command[index + 2] === '-';
-      let at = index + (stripTabs ? 3 : 2);
-      while (command[at] === ' ' || command[at] === '\t' || command.startsWith('\\\n', at)) at += command[at] === '\\' ? 2 : 1;
-      let delimiter = '';
-      let delimiterQuote = '';
-      let quoted = false;
-      for (; at < command.length; at += 1) {
-        const next = command[at]!;
-        if (delimiterQuote) {
-          if (next === delimiterQuote) delimiterQuote = '';
-          else delimiter += next;
-        } else if (next === "'" || next === '"') {
-          delimiterQuote = next;
-          quoted = true;
-        } else if (next === '\\' && at + 1 < command.length) {
-          at += 1;
-          if (command[at] === '\n') continue;
-          delimiter += command[at]!;
-          quoted = true;
-        } else if (isGitSpace(next) || ';|&<>()'.includes(next)) {
-          break;
-        } else {
-          delimiter += next;
-        }
-      }
-      if (!delimiter && !quoted) return splitShellText(command, false);
-      pending.push({ delimiter, quoted, stripTabs });
-      text += HERE_DOCUMENT_MARK;
-      index = at - 1;
-      inWord = false;
-      continue;
-    } else if (char === '\n' && pending.length > 0) {
-      let at = index + 1;
-      for (const { delimiter, quoted, stripTabs } of pending) {
-        let body = '';
-        for (;;) {
-          if (at >= command.length) return splitShellText(command, false);
-          const newline = command.indexOf('\n', at);
-          const end = newline < 0 ? command.length : newline;
-          const line = stripTabs ? command.slice(at, end).replace(/^\t+/, '') : command.slice(at, end);
-          at = end + 1;
-          if (line === delimiter) break;
-          body += `${line}\n`;
-        }
-        documents.push({ body, quoted });
-      }
-      pending = [];
-      text += '\n';
-      index = at - 1;
-      inWord = false;
-      continue;
-    } else {
-      inWord = !isGitSpace(char) && !';|&<>()'.includes(char);
-    }
-    text += char;
+function autoMergeCommandDirectory(cwd: string): AutoMergeCommandDirectory {
+  let output: string;
+  try {
+    output = gitOutputRaw(cwd, 'config', '--null', '--get', 'omc.autoMergeCommandDirectory');
+  } catch (err) {
+    if ((err as { status?: number }).status === 1) return 'auto';
+    throw err;
   }
-  return pending.length > 0 ? splitShellText(command, false) : { command: text, documents };
-}
-
-const DIRECTORY_COMMAND = '\\s*(?:pwd(?:\\s+-[LP])?|git\\s+rev-parse\\s+--(?:show-toplevel|(?:absolute-)?git-dir|git-common-dir))\\s*';
-/** `$NAME`, `$1`, `${NAME}`, `${1}`, or a command substitution that prints the checkout or its Git directory. */
-const SHELL_VARIABLE = `[A-Za-z_][A-Za-z0-9_]*|[0-9]`;
-const SHELL_BRACED_VARIABLE = `[A-Za-z_][A-Za-z0-9_]*|[0-9]+`;
-const SHELL_EXPANSION = `\\$(?:(${SHELL_VARIABLE})|\\{(${SHELL_BRACED_VARIABLE})\\}|\\((${DIRECTORY_COMMAND})\\))|\`(${DIRECTORY_COMMAND})\``;
-
-/**
- * Stands for the checkout root in a path that came from the shell working directory (`$PWD`, `pwd`, `git rev-parse`).
- * No real path starts here, so the value stays distinct from a literal absolute path through assignments, exports,
- * arguments and later `cd`. It is decoded before any file lookup or Git call.
- */
-const LEADER_DIRECTORY_MARKER = 'omc_leader_directory_root';
-const LEADER_DIRECTORY_ROOT = `/__${LEADER_DIRECTORY_MARKER}__`;
-/** Stands for a `for` loop word whose value is unknown, so a path built from it is an unresolved dependency. */
-const UNRESOLVED_LOOP_WORD = '<omc:unresolved-loop-word>';
-
-function containsLeaderDirectoryMarker(value: string): boolean {
-  return value.includes(LEADER_DIRECTORY_MARKER);
-}
-
-function containsUnresolvedLoopWord(value: string): boolean {
-  return value.includes(UNRESOLVED_LOOP_WORD);
-}
-
-function isLeaderDirectoryPath(value: string): boolean {
-  return value === LEADER_DIRECTORY_ROOT || value.startsWith(`${LEADER_DIRECTORY_ROOT}/`);
-}
-
-function leaderDirectoryPath(value: string): string {
-  return value === LEADER_DIRECTORY_ROOT ? '.' : value.slice(LEADER_DIRECTORY_ROOT.length + 1);
-}
-
-function leaderDirectoryValue(path: string): string {
-  const suffix = path === '.' || path === '' ? '' : path.replace(/^\.\/+/, '');
-  return suffix ? `${LEADER_DIRECTORY_ROOT}/${suffix}` : LEADER_DIRECTORY_ROOT;
-}
-
-/** The shell-visible value of a working directory: a marker for a cwd-derived directory, a literal path for a fixed one. */
-function directoryValue(directory: string): string {
-  return isAbsolute(directory) ? directory : leaderDirectoryValue(directory);
-}
-
-/** Removes `.` and folds `..` before any symlink is resolved, as `cd -L` does. */
-function logicalPathText(path: string): string {
-  const absolute = isAbsolute(path);
-  const root = absolute ? parse(path).root : '';
-  const parts: string[] = [];
-  for (const part of path.slice(root.length).split(process.platform === 'win32' ? /[\\/]+/ : /\/+/)) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (parts.length > 0 && parts.at(-1) !== '..') parts.pop();
-      else if (!absolute) parts.push('..');
-    } else {
-      parts.push(part);
-    }
-  }
-  const joined = parts.join('/');
-  return absolute ? `${root}${joined}` : joined || '.';
-}
-
-/** The working directory relative to the checkout root, with symlinks followed before `..`. */
-function shellRelativePath(cwd: string, path: string): string {
-  const absolute = cleanCheckoutPath(cwd, path).absolute;
-  return relative(resolve(cwd), absolute).split(sep).join('/') || '.';
-}
-
-/** The physical directory of a path, with every symlink resolved, relative to the checkout root. */
-function physicalCheckoutPath(cwd: string, path: string): string {
-  const absolute = safeRealpath(cleanCheckoutPath(cwd, path).absolute);
-  const relativePath = relative(safeRealpath(cwd), absolute).split(sep).join('/');
-  return relativePath || '.';
-}
-
-/** A path name relative to the shell working directory as a path relative to the checkout root. */
-function shellPathName(cwd: string, directory: string, name: string): string | undefined {
-  const path = isAbsolute(name) ? shellRelativePath(cwd, name)
-    : directory === '.' ? name
-      : shellRelativePath(cwd, `${directory}/${name}`);
-  return isAbsolute(path) ? undefined : path;
-}
-
-/** A file name pattern from the shell working directory, relative to the checkout root. */
-function shellPattern(directory: string, pattern: string): string {
-  if (directory === '.' || pattern.startsWith('/')) return pattern;
-  const parts: string[] = [];
-  for (const part of `${directory}/${pattern}`.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..' && parts.length > 0 && parts.at(-1) !== '..') parts.pop();
-    else parts.push(part);
-  }
-  return parts.join('/') || '.';
-}
-
-/** Whether a path name in text from the shell working directory names a file in the leader checkout only. */
-function leaderPathNameMention(cwd: string, name: string, directory: string | undefined, incomingTree?: string): boolean {
-  if (!isLeaderCommandPath(name)) return false;
-  if (isLeaderDirectoryPath(name)) {
-    const path = leaderDirectoryPath(name);
-    return !containsLeaderDirectoryMarker(path)
-      && absoluteLeaderTreePath(cwd, path, incomingTree) !== undefined;
-  }
-  if (containsLeaderDirectoryMarker(name) || isAbsolute(name)) return false;
-  if (directory === undefined) return hasPathSeparator(name);
-  if (isAbsolute(directory)) return false;
-  if (containsUnresolvedLoopWord(name)) return hasPathSeparator(name);
-  const path = shellPathName(cwd, directory, name);
-  if (path === undefined) return false;
-  return (hasPathSeparator(name) || existsSync(join(cwd, path)))
-    && absoluteLeaderTreePath(cwd, path, incomingTree) !== undefined;
-}
-
-/** The value of a SHELL_EXPANSION match in a shell in `directory`; undefined when unknown. */
-function shellExpansionValue(
-  cwd: string,
-  match: RegExpExecArray,
-  variables: Map<string, string>,
-  directory: string | undefined = '.',
-): string | undefined {
-  const name = match[1] ?? match[2];
-  if (name !== undefined) return variables.get(name);
-  return shellDirectoryCommandValue(cwd, match[3] ?? match[4] ?? '', directory);
-}
-
-/** What a directory command substitution prints, as a value anchored to where it came from so that a later cd cannot change it. */
-function shellDirectoryCommandValue(cwd: string, command: string, directory: string | undefined): string | undefined {
-  if (directory === undefined) return undefined;
-  const gitDirectory = /--(?:absolute-git-dir|git-dir|git-common-dir)/.exec(command);
-  if (gitDirectory) {
-    try {
-      const path = safeRealpath(resolve(cwd, gitOutput(cwd, 'rev-parse', gitDirectory[0])));
-      const relativePath = relative(safeRealpath(cwd), path).split(sep).join('/') || '.';
-      return isAbsolute(relativePath) ? relativePath : leaderDirectoryValue(relativePath);
-    } catch {
-      return undefined;
-    }
-  }
-  if (/--show-toplevel/.test(command)) return leaderDirectoryValue('.');
-  if (/^\s*pwd\s+-P(?:\s|$)/.test(command)) {
-    if (isAbsolute(directory)) return safeRealpath(directory);
-    const physical = physicalCheckoutPath(cwd, directory);
-    return isAbsolute(physical) ? physical : leaderDirectoryValue(physical);
-  }
-  return isAbsolute(directory) ? directory : leaderDirectoryValue(directory);
-}
-
-/** The index of the `}` that ends the parameter expansion whose `${` is at `index`. */
-function parameterEnd(text: string, index: number, doubleQuoted: boolean): number | undefined {
-  let innerQuoted = false;
-  for (let at = index + 2; at < text.length; at += 1) {
-    const char = text[at]!;
-    let end: number | undefined = at;
-    if (char === '\\') end = at + 1;
-    else if (text.startsWith('${', at)) end = parameterEnd(text, at, doubleQuoted || innerQuoted);
-    else if (char === '`' || text.startsWith('$(', at)) end = substitutionAt(text, at)?.end;
-    else if (char === '"') innerQuoted = !innerQuoted;
-    else if (char === "'" && !doubleQuoted && !innerQuoted) end = text.indexOf("'", at + 1);
-    else if (char === '}' && !innerQuoted) return at;
-    if (end === undefined || end < at) return undefined;
-    at = end;
-  }
-  return undefined;
-}
-
-/**
- * The text with the `${NAME:-word}` at `index` (also `-`, `=`, `+` and `?`, with or without the colon) replaced by what
- * the shell uses: the word, or the plain `${NAME}`. Undefined when there is no such expansion. `context` tells how the
- * shell reads the word: inside double quotes, as part of an assignment (not split), or as plain words.
- */
-function resolveDefaultValue(
-  cwd: string,
-  text: string,
-  index: number,
-  variables: Map<string, string>,
-  context: 'quoted' | 'assignment' | 'words',
-  directory: string | undefined = '.',
-): string | undefined {
-  const start = /^\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)(:?)([-=+?])/.exec(text.slice(index));
-  const end = start ? parameterEnd(text, index, context === 'quoted') : undefined;
-  if (!start || end === undefined) return undefined;
-  const [opening, name, colon, operator] = start;
-  const word = text.slice(index + opening.length, end);
-  const value = variables.get(name!);
-  const isSet = value !== undefined && !(colon && value === '');
-  let used = `\${${name}}`;
-  if (operator === '+' ? isSet : !isSet && operator !== '?') {
-    // Quotes inside a quoted expansion do not end the outer ones. Elsewhere, operators in the word are plain text.
-    used = word.replace(/\\[\s\S]|\$\([^)]*\)|`[^`]*`|'[^']*'|"[^"]*"|[\s;|&<>()]/g, (part) => {
-      if (context === 'quoted') return part.startsWith('"') ? part.slice(1, -1) : part;
-      return /^[;|&<>()]$/.test(part) || (context === 'assignment' && /^\s$/.test(part)) ? `\\${part}` : part;
-    });
-  } else if (operator === '+') {
-    used = '';
-  }
-  if (operator === '=' && !isSet) {
-    const assigned = resolveDefaultValues(cwd, word, variables, directory)
-      .replace(new RegExp(SHELL_EXPANSION, 'g'), (match, plain?: string, braced?: string, command?: string, quoted?: string) => (
-        variables.get(plain ?? braced ?? '')
-          ?? (command !== undefined || quoted !== undefined ? shellDirectoryCommandValue(cwd, command ?? quoted ?? '', directory) : match) ?? match
-      ))
-      .replace(/\\([\s\S])|["']/g, '$1');
-    variables.set(name!, assigned);
-  }
-  return text.slice(0, index) + used + text.slice(end + 1);
-}
-
-/** The text of a here-document or an assigned value with every default value resolved. */
-function resolveDefaultValues(
-  cwd: string,
-  text: string,
-  variables: Map<string, string>,
-  directory: string | undefined = '.',
-): string {
-  let resolved = text;
-  for (let index = 0; index < resolved.length; index += 1) {
-    if (resolved[index] === '\\') {
-      index += 1;
-      continue;
-    }
-    const next = resolveDefaultValue(cwd, resolved, index, variables, 'quoted', directory);
-    if (next === undefined) continue;
-    resolved = next;
-    index -= 1;
-  }
-  return resolved;
-}
-
-/** One command of a pipeline, or a group of commands. `outer` is the command that the group around it forms. */
-interface ShellSegment {
-  passesOn: boolean;
-  outer?: ShellSegment;
-}
-
-/**
- * What an operator or group does to variables: `open` and `close` a group, `define` a function, `leave` a subshell, `pipe`
- * the command before it, put it into the `background`, or `end` it, also with `and` or `or` before the next one. A `branch`
- * or the `default` one starts a part of a group that may not run, `next` ends it, and `else` starts the last one.
- */
-type ShellScopeChange = 'open' | 'define' | 'close' | 'leave' | 'pipe' | 'background' | 'end' | 'and' | 'or'
-  | 'branch' | 'default' | 'next' | 'else';
-
-interface ShellFlow {
-  passesOn: (index: number) => boolean;
-  scopeChanges: Map<number, ShellScopeChange>;
-  /** Whether the word that ends there is the subject or a pattern of `case`, which the shell only compares. */
-  isCompared: (index: number) => boolean;
-  /** The functions the command defines, at the index where the body starts. */
-  functions: Map<number, { name: string; body: string; end: number }>;
-}
-
-/** The body of a function and the here-documents in it. */
-interface ShellFunction {
-  body: string;
-  documents: HereDocument[];
-}
-
-/** The functions that a command can call, and how many command substitutions are around it. */
-interface ShellFunctions {
-  known: ReadonlyMap<string, ShellFunction>;
-  depth: number;
-}
-
-/** Variables, function definitions and working directory at one point in the shell command. */
-interface ShellState {
-  variables: ReadonlyMap<string, string>;
-  /** Sorted by name, so equal definitions compare and serialize the same way. */
-  functions: ReadonlyArray<[string, ShellFunction]>;
-  /** The working directory relative to the checkout root, undefined when unknown. */
-  directory: string | undefined;
-  /** The working directory before the last `cd`, for `cd -`. */
-  previousDirectory: string | undefined;
-}
-
-/** A `for NAME in WORDS` command whose words are being read. */
-interface ShellForHeader {
-  name: string;
-  words: string[];
-  stage: 'name' | 'after-name' | 'words' | 'do';
-  hasIn: boolean;
-}
-
-/** A loop whose body is being read, with the value its variable has afterwards. */
-interface ShellForLoop {
-  name: string;
-  last: string | undefined;
-}
-
-/** Variables and functions when a group, its current list of commands and its current command started, and what decides if they run. */
-interface ShellScope {
-  entry: ShellState;
-  listStart: ShellState;
-  commandStart: ShellState;
-  /** Whether a pipe leads into the current command. */
-  piped: boolean;
-  /** The `&&` or `||` before the current command, the result it depends on if known, and whether it is skipped for that. */
-  operator?: 'and' | 'or';
-  result?: 'ok' | 'failed';
-  skipped: boolean;
-  /** State when no branch runs, those after each finished branch, and whether one of the branches always runs. */
-  base?: ShellState;
-  outcomes: ShellState[];
-  inBranch: boolean;
-  complete: boolean;
-  /** The loop variable this `done` closes. */
-  forLoop?: ShellForLoop;
-  /** A loop with no words, whose body never runs. */
-  skipBody?: boolean;
-}
-
-/** How many combinations of branches that change variables are read in one command. */
-const SHELL_BRANCH_LIMIT = 64;
-/** How many function calls are read in one run of a command, and in how many substitutions inside each other. */
-const SHELL_CALL_LIMIT = 64;
-const SHELL_CALL_DEPTH = 8;
-
-function sameVariables(first: ReadonlyMap<string, string>, second: ReadonlyMap<string, string>): boolean {
-  return first.size === second.size && [...first].every(([name, value]) => second.get(name) === value);
-}
-
-function sameState(first: ShellState, second: ShellState): boolean {
-  return first.directory === second.directory && first.previousDirectory === second.previousDirectory
-    && sameVariables(first.variables, second.variables) && first.functions.length === second.functions.length
-    && first.functions.every(([name, defined], index) => {
-      const [otherName, other] = second.functions[index]!;
-      return name === otherName && defined.body === other.body && defined.documents.length === other.documents.length
-        && defined.documents.every((document, at) => {
-          const otherDocument = other.documents[at]!;
-          return document.body === otherDocument.body && document.quoted === otherDocument.quoted;
-        });
-    });
-}
-
-/** Special built-in commands: an assignment in front of them stays, and in front of any other command it does not. */
-const SHELL_SPECIAL_BUILTINS = new Set([
-  ':', '.', 'break', 'continue', 'eval', 'exec', 'exit', 'export', 'readonly', 'return', 'set', 'shift', 'times', 'trap', 'unset',
-]);
-
-/** Built-in commands whose arguments are assignments. */
-const SHELL_ASSIGNING_BUILTINS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
-
-const SHELL_GROUP_ENDS: Record<string, string> = { '{': '}', if: 'fi', case: 'esac', for: 'done', while: 'done', until: 'done', select: 'done' };
-
-/**
- * Tells for an index in the command whether text printed there may reach something that opens it: through a pipe after
- * that command or after a group around it, a process substitution or a file. Only operators the shell reads count, not
- * quoted ones, `||`, `>&2` or `> /dev/null`. Command substitutions are read on their own. When a function or `exec`
- * can connect commands in another way, or a quote or substitution does not end, one such operator counts for all.
- * `scopeChanges` holds the places where variables may return to earlier values.
- */
-function shellFlow(command: string): ShellFlow {
-  const scopeChanges = new Map<number, ShellScopeChange>();
-  const segments: Array<{ end: number; segment: ShellSegment }> = [];
-  const functions: ShellFlow['functions'] = new Map();
-  const groups: Array<{ closer: string; outer: ShellSegment; defines?: { name: string; start: number } }> = [];
-  let current: ShellSegment = { passesOn: false };
-  let anyPassesOn = false;
-  let separable = true;
-  let commandPosition = true;
-  const passOn = (): void => {
-    current.passesOn = true;
-    anyPassesOn = true;
-  };
-  const switchTo = (end: number, next: ShellSegment): void => {
-    segments.push({ end, segment: current });
-    current = next;
-    commandPosition = true;
-  };
-  let functionName = '';
-  const open = (end: number, closer: string, passesOn = false, functionStart?: number): void => {
-    groups.push({ closer, outer: current, ...(functionStart === undefined ? {} : { defines: { name: functionName, start: functionStart } }) });
-    if (passesOn) anyPassesOn = true;
-    switchTo(end, { passesOn, outer: current });
-  };
-  let patternNext = false;
-  let patternStart = 0;
-  const comparedParts: Array<{ start: number; end: number }> = [];
-  const endPattern = (end: number): void => {
-    if (patternNext) comparedParts.push({ start: patternStart, end });
-    patternNext = false;
-  };
-  let functionNext = false;
-  const close = (end: number, closer: string): void => {
-    // The `)` of a case pattern closes nothing.
-    if (groups.at(-1)?.closer !== closer) {
-      const matchesAll = /(?:^|[\s|(;])\*\s*$/.test(command.slice(0, end - 1));
-      scopeChanges.set(end - closer.length, !patternNext ? 'end' : matchesAll ? 'default' : 'branch');
-      endPattern(end - closer.length);
-      switchTo(end, { passesOn: false, outer: current.outer });
-      return;
-    }
-    scopeChanges.set(end - closer.length, closer === ')' ? 'leave' : 'close');
-    const { outer, defines } = groups.pop()!;
-    if (defines) functions.set(defines.start, { name: defines.name, body: command.slice(defines.start, end), end });
-    switchTo(end, outer);
-    commandPosition = false;
-  };
-  const token = /\\[\s\S]|'[^']*'|"|`|\$\(|\$\{|<<<|[<>]\(|>\s*\/dev\/null(?![^\s;|&<>()])|>&[0-9-]|<&|&?>[>|&]?|<>?|\|\||&&|\|&?|;;&?|[;&\n()]|[^\s\\'"`$<>|&;()]+|\S/g;
-  let doubleQuoted = false;
-  let afterConnector = false;
-  for (let match = token.exec(command); match; match = token.exec(command)) {
-    const text = match[0];
-    const end = token.lastIndex;
-    // A command may start on a line after the pipe, `&&` or `||`, and a function body after its name.
-    const continuesList: boolean = afterConnector && text === '\n';
-    afterConnector = continuesList || (!doubleQuoted && /^(?:\|&?|\|\||&&)$/.test(text));
-    const definesFunction: boolean = functionNext;
-    functionNext = definesFunction && text === '\n';
-    if (text === '`' || text === '$(' || text === '${') {
-      const last = text === '${' ? parameterEnd(command, match.index, doubleQuoted) : substitutionAt(command, match.index)?.end;
-      if (last === undefined) {
-        separable = false;
-        anyPassesOn = true;
-        break;
-      }
-      token.lastIndex = last + 1;
-      commandPosition = false;
-    } else if (text === '"') {
-      doubleQuoted = !doubleQuoted;
-      commandPosition = false;
-    } else if (doubleQuoted) {
-      // Only substitutions and escapes count inside double quotes, so go on after the first character of anything else.
-      if (!text.startsWith('\\')) token.lastIndex = match.index + 1;
-    } else if (text === '<(' || text === '>(') {
-      if (text === '>(') passOn();
-      scopeChanges.set(end - 1, 'open');
-      open(end, ')', text === '<(');
-    } else if (/^&?>/.test(text)) {
-      if (!/^>(?:\s*\/dev\/null|&[0-9-])$/.test(text)) passOn();
-    } else if (text === '|' || text === '|&') {
-      passOn();
-      scopeChanges.set(match.index, 'pipe');
-      switchTo(end, { passesOn: false, outer: current.outer });
-    } else if (text === '(') {
-      const functionParentheses = /^\(\s*\)/.exec(command.slice(match.index));
-      if (functionParentheses) {
-        separable = false;
-        functionNext = true;
-        functionName = /[^\s;|&<>()]*(?=\s*$)/.exec(command.slice(0, match.index))![0];
-        commandPosition = true;
-        token.lastIndex = match.index + functionParentheses[0].length;
-      } else if (!patternNext) {
-        scopeChanges.set(match.index, 'open');
-        open(end, ')', false, definesFunction ? match.index : undefined);
-      }
-    } else if (text === ')') {
-      close(end, ')');
-    } else if (/^(?:;;&?|;|&&?|\|\||\n)$/.test(text)) {
-      if (text.startsWith(';;') && groups.at(-1)?.closer === 'esac') {
-        scopeChanges.set(match.index, 'next');
-        patternNext = true;
-        patternStart = end;
-      } else if (!continuesList) {
-        scopeChanges.set(match.index, text === '&' ? 'background' : text === '&&' ? 'and' : text === '||' ? 'or' : 'end');
-      }
-      switchTo(end, { passesOn: false, outer: current.outer });
-    } else if (commandPosition && !text.startsWith('<')) {
-      if (text === 'exec' || text === 'function' || text === 'coproc') separable = false;
-      if (Object.hasOwn(SHELL_GROUP_ENDS, text)) {
-        scopeChanges.set(match.index, definesFunction ? 'define' : 'open');
-        open(end, SHELL_GROUP_ENDS[text]!, false, definesFunction ? match.index : undefined);
-        patternNext = text === 'case';
-        patternStart = end;
-        commandPosition = text === '{' || text === 'if' || text === 'while' || text === 'until';
-      } else if (Object.values(SHELL_GROUP_ENDS).includes(text)) {
-        endPattern(match.index);
-        close(end, text);
-      } else {
-        const closer = groups.at(-1)?.closer;
-        if ((text === 'then' && closer === 'fi') || (text === 'do' && closer === 'done')) scopeChanges.set(match.index, 'branch');
-        else if (text === 'elif' && closer === 'fi') scopeChanges.set(match.index, 'next');
-        else if (text === 'else' && closer === 'fi') scopeChanges.set(match.index, 'else');
-        commandPosition = SHELL_PREFIX_WORDS.has(text) || SHELL_ASSIGNMENT.test(text);
-      }
-    }
-  }
-  if (doubleQuoted) separable = false;
-  segments.push({ end: Infinity, segment: current });
-  const passesOn = (index: number): boolean => {
-    if (!separable) return anyPassesOn;
-    for (let segment: ShellSegment | undefined = segments.find(({ end }) => end > index)!.segment; segment; segment = segment.outer) {
-      if (segment.passesOn) return true;
-    }
-    return false;
-  };
-  const isCompared = (index: number): boolean => comparedParts.some(({ start, end }) => start < index && index <= end);
-  return { passesOn, scopeChanges, isCompared, functions };
-}
-
-/**
- * Whether a shell command mentions a relative path that exists only in the
- * leader checkout. This is only a yes/no trigger: the command itself is never
- * rewritten. A path that only appears as an operand to a command that treats
- * its operands as strings is data, so it does not count: TEXT_COMMANDS, also
- * with the path of a system directory or after env, and the arguments of test/[
- * that it does not look up as files (testFileOperands). The pattern of grep and the script of sed or awk are no
- * files either (expressionFileOperands), but a script, like the code given to another interpreter, may name some.
- * A command whose output goes
- * into a pipe or a file may pass printed text on to something that opens it, so
- * there every path counts (shellFlow). The command string of `sh -c` and of `eval` and the
- * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
- * for commands that do not read it, and may name files for any other program.
- * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints, environment
- * variables and variables the command itself assigns are expanded first, also with a default value (`${NAME:-word}`).
- * File name patterns outside quotes stand for the files in the leader checkout that they match.
- * An assignment in a subshell, a pipeline or the background, or in front of a command, does not reach later commands.
- * One in a branch, a loop, a function or after `&&` or `||` may not run, so the command is read again for each outcome.
- * The body of a function is read at each call, with the variables and arguments of that call.
- */
-function commandMentionsLeaderPath(
-  cwd: string,
-  commandText: string,
-  incomingTree?: string,
-  outputIsShown = true,
-  inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', leaderDirectoryValue('.')]]),
-  functions: ShellFunctions = { known: new Map(), depth: 0 },
-  directory: string | undefined = '.',
-): boolean {
-  const choices: Array<{ taken: number; count: number }> = [];
-  const seen = new Set<string>();
-  const values = new Set<string>();
-  for (let run = 0; run < SHELL_BRANCH_LIMIT; run += 1) {
-    let next = 0;
-    const search: ShellSearch = {
-      values,
-      stopped: false,
-      exhausted: false,
-      choose: (count, state) => {
-        if (search.stopped) return 0;
-        if (next === choices.length) {
-          // An earlier run got here with the same variables and functions and has tried everything that can follow.
-          const key = state();
-          if (seen.has(key)) {
-            search.stopped = true;
-            return 0;
-          }
-          seen.add(key);
-          choices.push({ taken: 0, count });
-        }
-        next += 1;
-        return choices[next - 1]!.taken;
-      },
-    };
-    if (shellRunMentionsLeaderPath(cwd, commandText, incomingTree, outputIsShown, inherited, functions, search, directory)) return true;
-    if (search.exhausted) break;
-    while (choices.length > 0 && choices.at(-1)!.taken + 1 === choices.at(-1)!.count) choices.pop();
-    if (choices.length === 0) return false;
-    choices.at(-1)!.taken += 1;
-  }
-  // Too many combinations or calls to read them all, so any value that a variable can have counts as if the command opened it.
-  for (const [, value] of commandText.matchAll(/\$\{\w+:?[-=+]([^}]*)\}/g)) values.add(value!);
-  return [...values].some(value => containsUnresolvedLoopWord(value) || leaderPathWords(cwd, value, incomingTree).length > 0);
-}
-
-/** The positions of the words of a text that name a path in the leader checkout only. */
-function leaderPathWords(cwd: string, text: string, incomingTree?: string, directory: string | undefined = '.'): number[] {
-  return [...text.matchAll(/[^\s'"`$(){};|&<>=,]+/g)].filter(([name]) => leaderPathNameMention(cwd, name, directory, incomingTree)).map(match => match.index);
-}
-
-/** The positions in inline interpreter code of paths in the leader checkout, with each quoted file name kept whole. */
-function inlineCodePathWords(cwd: string, code: string, incomingTree?: string, directory: string | undefined = '.'): number[] {
-  const positions = new Set(leaderPathWords(cwd, code, incomingTree, directory));
-  const quoted = /'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|`(?:\\[\s\S]|[^`\\])*`/g;
-  for (const match of code.matchAll(quoted)) {
-    const name = match[0].slice(1, -1);
-    if (leaderPathNameMention(cwd, name, directory, incomingTree)) positions.add(match.index + 1);
-  }
-  return [...positions].sort((first, second) => first - second);
-}
-
-/** What the runs of commandMentionsLeaderPath share. */
-interface ShellSearch {
-  /** Picks one of several possible outcomes of a branch. `state` tells all that decides what the rest of the run finds. */
-  choose: (count: number, state: () => string) => number;
-  /** An earlier run has read the rest from here. */
-  stopped: boolean;
-  /** The run has more function calls than are read. */
-  exhausted: boolean;
-  /** Every value that a variable got. */
-  values: Set<string>;
-}
-
-/** commandMentionsLeaderPath for one run of the command. */
-function shellRunMentionsLeaderPath(
-  cwd: string,
-  commandText: string,
-  incomingTree: string | undefined,
-  outputIsShown: boolean,
-  inherited: ReadonlyMap<string, string>,
-  { known, depth }: ShellFunctions,
-  search: ShellSearch,
-  initialDirectory: string | undefined = '.',
-): boolean {
-  const variables = new Map(inherited);
-  const functions = new Map(known);
-  let directory: string | undefined = initialDirectory;
-  let previousDirectory: string | undefined;
-  const { command: splitCommand, documents } = splitShellText(commandText);
-  let command = splitCommand;
-  let nextDocument = 0;
-  let commandDocuments: HereDocument[] = [];
-  let word = '';
-  // The word with a backslash before each quoted character, so that the others can form a file name pattern.
-  let pattern = '';
-  let started = false;
-  const add = (text: string, quoted: boolean): void => {
-    word += text;
-    pattern += quoted ? text.replace(/[^\w/.]/gu, '\\$&') : text;
-  };
-  const trackedNames = new Set<string>();
-  let quote = '';
-  let program: string | undefined;
-  let runner: string | undefined;
-  let runnerArgumentNext = false;
-  let mentionsPath = false;
-  let testArguments: Array<{ word: string; leaderPath: boolean }> = [];
-  let expressionArguments: string[] = [];
-  let setPositional = false;
-  let positionalArguments: string[] = [];
-  let inputRedirection = false;
-  let opensPath = false;
-  let shellOptions = false;
-  let shellCommandNext = false;
-  let optionArgumentNext = false;
-  let cdKind: 'operand' | 'previous' | 'unknown' = 'operand';
-  let cdOperand: string | undefined;
-  let cdSeen = false;
-  let cdOptionsDone = false;
-  let cdPhysical = false;
-  let position = 0;
-  let flow = shellFlow(command);
-  if (functions.size > 0 || flow.functions.size > 0) {
-    // A call in the last word is read like any other.
-    command += '\n';
-    flow = shellFlow(command);
-  }
-  let wordStart = 0;
-  let calls = 0;
-  const snapshot = (): ShellState => ({
-    variables: new Map(variables),
-    functions: [...functions].sort(([first], [second]) => (first < second ? -1 : 1)),
-    directory,
-    previousDirectory,
-  });
-  const restoreState = (saved: ShellState): void => {
-    variables.clear();
-    for (const [name, value] of saved.variables) variables.set(name, value);
-    functions.clear();
-    for (const [name, defined] of saved.functions) functions.set(name, defined);
-    directory = saved.directory;
-    previousDirectory = saved.previousDirectory;
-  };
-  const newScope = (): ShellScope => {
-    const entry = snapshot();
-    return { entry, listStart: entry, commandStart: entry, piped: false, skipped: false, outcomes: [], inBranch: false, complete: false };
-  };
-  const scopes: ShellScope[] = [newScope()];
-  // Assignments in front of the current command: the values they replaced, and what the command gets in its environment.
-  const replacedValues = new Map<string, string | undefined>();
-  const commandEnvironment = new Map<string, string>();
-  // Variables that `env -u`, `env -i` or `exec -c` keep from the current command.
-  const removedFromEnvironment = new Set<string>();
-  let unsetFunctions = false;
-  let unsetVariables = false;
-  let unsetOperandsSeen = false;
-  let inlineCodeNext = false;
-  let forHeader: ShellForHeader | undefined;
-  let unresolvedWord = false;
-  /** Picks an outcome for a scope that `scopes` may no longer hold. */
-  const choose = (count: number, chosen: ShellScope): number => search.choose(count, () => {
-    const changes = (values: ReadonlyMap<string, string>): unknown => [
-      [...values].filter(([name, value]) => inherited.get(name) !== value).sort(([first], [second]) => (first < second ? -1 : 1)),
-      [...inherited.keys()].filter(name => !values.has(name)),
-    ];
-    return JSON.stringify([position, command, count, snapshot(), ...scopes, chosen], (_key, value: unknown) => (
-      value instanceof Map ? changes(value as Map<string, string>) : value
-    ));
-  });
-  const finishCommand = (scope: ShellScope): void => {
-    if (scope.piped || scope.skipped) restoreState(scope.commandStart);
-    if (scope.skipped) return;
-    scope.result = undefined;
-    if (scope.operator && !sameState(snapshot(), scope.commandStart) && choose(2, scope) === 1) {
-      // The command did not run, which tells the result of the one before it.
-      restoreState(scope.commandStart);
-      scope.result = scope.operator === 'and' ? 'failed' : 'ok';
-    }
-  };
-  const startCommand = (scope: ShellScope, operator?: 'and' | 'or'): void => {
-    scope.commandStart = snapshot();
-    if (!operator) {
-      scope.listStart = scope.commandStart;
-      scope.result = undefined;
-    }
-    scope.operator = operator;
-    scope.skipped = scope.skipBody === true
-      || (operator === 'and' && scope.result === 'failed') || (operator === 'or' && scope.result === 'ok');
-    scope.piped = false;
-  };
-  const finishBranches = (scope: ShellScope): void => {
-    if (!scope.base) return;
-    const outcomes = [...scope.outcomes, ...(scope.inBranch ? [snapshot()] : []), ...(scope.complete ? [] : [scope.base])];
-    const different = outcomes.filter((outcome, index) => outcomes.findIndex(other => sameState(other, outcome)) === index);
-    if (different.length > 0) restoreState(different[different.length > 1 ? choose(different.length, scope) : 0]!);
-  };
-  const changeScope = (change: ShellScopeChange | undefined): void => {
-    if (!change) return;
-    const scope = scopes.at(-1)!;
-    if (change === 'open' || change === 'define') {
-      const opened = newScope();
-      if (change === 'define') Object.assign(opened, { base: opened.entry, inBranch: true });
-      scopes.push(opened);
-      return;
-    }
-    if (change === 'pipe') {
-      restoreState(scope.commandStart);
-      scope.piped = true;
-      return;
-    }
-    if ((change === 'close' || change === 'leave') && scopes.length === 1) return;
-    finishCommand(scope);
-    if (change === 'close' || change === 'leave') {
-      scopes.pop();
-      if (change === 'leave') restoreState(scope.entry);
-      else finishBranches(scope);
-      if (change === 'close' && scope.forLoop) {
-        const { name, last } = scope.forLoop;
-        if (last === undefined) variables.delete(name);
-        else variables.set(name, last);
-      }
-      return;
-    }
-    if (change === 'background') restoreState(scope.listStart);
-    if (change === 'next' || change === 'else') {
-      if (scope.inBranch) scope.outcomes.push(snapshot());
-      if (scope.base) restoreState(scope.base);
-      scope.inBranch = change === 'else';
-    } else if (change === 'branch' || change === 'default') {
-      scope.base = snapshot();
-      scope.inBranch = true;
-    }
-    if (change === 'else' || change === 'default') scope.complete = true;
-    startCommand(scope, change === 'and' || change === 'or' ? change : undefined);
-  };
-  const printedTextIsData = (): boolean => outputIsShown && !flow.passesOn(position);
-  const isShellCommandText = (): boolean => {
-    if (inputRedirection) return false;
-    if (program === 'eval') return true;
-    if (optionArgumentNext) {
-      optionArgumentNext = false;
-      return false;
-    }
-    if (shellOptions && /^[-+]/.test(word)) {
-      if (/^-[A-Za-z]*c/.test(word)) shellCommandNext = true;
-      optionArgumentNext = /^[-+][A-Za-z]*[oO]$/.test(word);
-      return false;
-    }
-    const commandText = shellCommandNext;
-    shellCommandNext = false;
-    // The first other word after a shell is its command text or its script.
-    shellOptions = !commandText && /^(?:.*[\\/])?(?:ba|da|z|k|a)?sh(?:\.exe)?$/i.test(word);
-    return commandText;
-  };
-  const stringOnlyCommand = (): boolean => {
-    if (program === undefined) return false;
-    if (TEXT_COMMANDS.has(program)) return true;
-    if (program !== 'test' && program !== '[') return false;
-    const args = program === '[' && testArguments.at(-1)?.word === ']' ? testArguments.slice(0, -1) : testArguments;
-    const files = testFileOperands(args.map(argument => argument.word));
-    return !args.some((argument, position) => argument.leaderPath && files.has(position));
-  };
-  const rememberAssignment = (): void => {
-    const assignment = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=([\s\S]*)$/.exec(word);
-    if (assignment) {
-      const [, name, append, value] = assignment;
-      variables.set(name!, append ? (variables.get(name!) ?? '') + value! : value!);
-      search.values.add(variables.get(name!)!);
-    }
-  };
-  /** The word is the program unless it is a shell keyword, an assignment, or belongs to a command that runs another. */
-  const readProgram = (): void => {
-    if (runnerArgumentNext) {
-      runnerArgumentNext = false;
-      if (runner === 'env') removedFromEnvironment.add(word);
-      return;
-    }
-    if (SHELL_PREFIX_WORDS.has(word) || SHELL_ASSIGNMENT.test(word)) {
-      const assigned = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/.exec(word)?.[1];
-      if (assigned !== undefined && !replacedValues.has(assigned)) replacedValues.set(assigned, variables.get(assigned));
-      if (assigned !== undefined) removedFromEnvironment.delete(assigned);
-      rememberAssignment();
-      return;
-    }
-    const options = runner === undefined ? undefined : COMMAND_RUNNERS[runner];
-    if (options?.withArgument === word) {
-      runnerArgumentNext = true;
-      return;
-    }
-    if (options?.flags.test(word)) {
-      const removed = runner === 'env' ? /^(?:-u|--unset=)([\s\S]+)$/.exec(word)?.[1] : undefined;
-      if (removed !== undefined) removedFromEnvironment.add(removed);
-      if (runner === 'env' ? /^(?:-|-i|--ignore-environment)$/.test(word) : runner === 'exec' && word.includes('c')) {
-        // A shell sets PWD itself.
-        for (const name of variables.keys()) if (name !== 'PWD') removedFromEnvironment.add(name);
-      }
-      return;
-    }
-    const name = word.replace(SYSTEM_BIN_PREFIX, '');
-    if (Object.hasOwn(COMMAND_RUNNERS, name)) runner = name;
-    else program = name;
-    if (program === undefined || (runner === undefined && SHELL_SPECIAL_BUILTINS.has(program))) return;
-    // The shell expands the arguments with the values from before these assignments.
-    for (const [assigned, previous] of replacedValues) {
-      commandEnvironment.set(assigned, variables.get(assigned)!);
-      if (previous === undefined) variables.delete(assigned);
-      else variables.set(assigned, previous);
-    }
-    replacedValues.clear();
-  };
-  const startedShellVariables = (): ReadonlyMap<string, string> => new Map(
-    [...variables, ...commandEnvironment].filter(([name]) => !removedFromEnvironment.has(name)),
+  const value = output === '' ? undefined : output.replace(/\0$/, '');
+  if (value === undefined) return 'auto';
+  const normalized = asciiLowerCase(value);
+  if (normalized === 'auto' || normalized === 'leader' || normalized === 'merge') return normalized;
+  throw new Error(
+    `Unknown omc.autoMergeCommandDirectory value "${value}": allowed values are auto, leader, and merge.`,
   );
-  const namesLeaderPath = (name: string, isOperand = true): boolean => {
-    if (!isLeaderCommandPath(name)) return false;
-    if (isLeaderDirectoryPath(name)) {
-      const path = leaderDirectoryPath(name);
-      return !containsLeaderDirectoryMarker(path) && !trackedNames.has(path)
-        && absoluteLeaderTreePath(cwd, path, incomingTree) !== undefined;
-    }
-    if (containsLeaderDirectoryMarker(name) || isAbsolute(name)) return false;
-    if (directory === undefined) return hasPathSeparator(name) || isOperand;
-    if (isAbsolute(directory)) return false;
-    if (containsUnresolvedLoopWord(name)) return hasPathSeparator(name) || isOperand;
-    const path = shellPathName(cwd, directory, name);
-    if (path === undefined) return false;
-    return !trackedNames.has(path)
-      && (hasPathSeparator(name) || (isOperand && existsSync(join(cwd, path))))
-      && absoluteLeaderTreePath(cwd, path, incomingTree) !== undefined;
-  };
-  /** The files that the shell puts in place of the word. None for a redirection, where `sh` takes the name as it is. */
-  const matchedFiles = (): string[] => {
-    if (inputRedirection || !/[*?[]/.test(pattern) || (program === undefined && SHELL_ASSIGNMENT.test(word))) return [];
-    if (isLeaderDirectoryPath(pattern)) {
-      const rootPattern = leaderDirectoryPath(pattern);
-      if (containsLeaderDirectoryMarker(rootPattern)) return [];
-      const files = expandShellGlob(cwd, rootPattern);
-      if (files.length === 0) return files;
-      try {
-        for (const name of gitOutput(cwd, 'ls-files', '-z', '--', `:(glob)${rootPattern}`).split('\0')) {
-          if (name && lstatSync(join(cwd, name)).isFile()) trackedNames.add(name);
-        }
-      } catch {
-        // Each name is looked up on its own.
-      }
-      return files.map(name => leaderDirectoryValue(name));
-    }
-    if (containsLeaderDirectoryMarker(pattern) || directory === undefined) return [];
-    if (isAbsolute(directory)) return expandShellGlob(directory, pattern);
-    const base = directory === '.' ? cwd : resolve(cwd, directory);
-    const files = expandShellGlob(base, pattern);
-    if (files.length === 0) return files;
-    try {
-      // One call answers for most files what would otherwise take several calls for each.
-      const rootPattern = shellPattern(directory, pattern);
-      for (const name of gitOutput(cwd, 'ls-files', '-z', '--', `:(glob)${rootPattern}`).split('\0')) {
-        if (name && lstatSync(join(cwd, name)).isFile()) trackedNames.add(name);
-      }
-    } catch {
-      // Each name is looked up on its own.
-    }
-    return files;
-  };
-  /** The words after a function call, up to the next command separator. */
-  const callArguments = (): string => {
-    const first = command[position];
-    if (first !== ' ' && first !== '\t') return '';
-    let end = position;
-    let callQuote = '';
-    for (; end < command.length; end += 1) {
-      const char = command[end]!;
-      if (callQuote === "'") {
-        if (char === "'") callQuote = '';
+}
+
+/** Words split like sh does for whitespace, quotes, backslash and operators, including quoted scripts. */
+function shellWords(command: string): string[] {
+  const words: string[] = [];
+  const scan = (text: string, depth: number): void => {
+    let word = '';
+    const flush = (): void => {
+      if (word) words.push(word);
+      word = '';
+    };
+    for (let index = 0; index < text.length; index += 1) {
+      const char = text[index]!;
+      if (isGitSpace(char) || ';&|()<>'.includes(char)) {
+        flush();
         continue;
       }
       if (char === '\\') {
-        end += 1;
-        continue;
-      }
-      if (callQuote === '"') {
-        if (char === '"') callQuote = '';
-        else if (char === '`' || (char === '$' && command[end + 1] === '(')) {
-          const substitution = substitutionAt(command, end);
-          if (substitution) end = substitution.end;
+        if (text[index + 1] === '\n') {
+          index += 1;
+        } else if (index + 1 < text.length) {
+          word += text[index + 1]!;
+          index += 1;
         }
         continue;
       }
       if (char === "'" || char === '"') {
-        callQuote = char;
-        continue;
-      }
-      if (char === '`' || (char === '$' && command[end + 1] === '(')) {
-        const substitution = substitutionAt(command, end);
-        if (substitution) {
-          end = substitution.end;
-          continue;
-        }
-      }
-      if (isGitSpace(char) && char !== '\n' && char !== '\r') continue;
-      if (';|&\n\r<>()'.includes(char)) break;
-    }
-    return command.slice(position, end);
-  };
-  /**
-   * If the word calls a function, puts the body in front of the call and reads on from there. The body runs in the
-   * calling shell, and the arguments still count as operands of an unknown program.
-   */
-  const readCall = (): boolean => {
-    if (scopes.some(scope => scope.skipBody)) return false;
-    if (!started || program !== undefined || runner !== undefined || inputRedirection || flow.isCompared(position)) return false;
-    const called = functions.get(word);
-    if (!called || /^\s*\(\s*\)/.test(command.slice(position))) return false;
-    calls += 1;
-    if (calls > SHELL_CALL_LIMIT) {
-      search.exhausted = true;
-      return false;
-    }
-    const argumentsText = callArguments();
-    const previousPositional: string[] = [];
-    for (let at = 1; variables.has(String(at)); at += 1) previousPositional.push(variables.get(String(at))!);
-    const restorePositional = previousPositional.length > 0
-      ? `set -- ${previousPositional.map(shellQuotePath).join(' ')}\n`
-      : 'set --\n';
-    // An assignment in front of the call holds for the body only.
-    const restored = [...replacedValues].map(([name, value]) => (value === undefined ? `unset ${name}\n` : `${name}=${shellQuotePath(value)}\n`));
-    replacedValues.clear();
-    // The group is skipped as a whole after `&&` or `||`. After a `return` the rest of the body may not run either.
-    const body = /\breturn\b/.test(called.body) ? `if :\nthen\n${called.body}\nfi` : called.body;
-    command = `${command.slice(0, wordStart)}{\nset --${argumentsText}\n${body}\n}\n${restorePositional}${restored.join('')}called_function${command.slice(position)}`;
-    documents.splice(nextDocument, 0, ...called.documents);
-    flow = shellFlow(command);
-    word = '';
-    pattern = '';
-    started = false;
-    return true;
-  };
-  /** Applies the working directory change of the command that just ended. */
-  const changeDirectory = (): void => {
-    if (program === 'pushd' || program === 'popd') {
-      const old = directory;
-      directory = undefined;
-      previousDirectory = old;
-      if (old !== undefined) variables.set('OLDPWD', directoryValue(old));
-      else variables.delete('OLDPWD');
-      variables.delete('PWD');
-      return;
-    }
-    if (program !== 'cd' || (runner !== undefined && !['command', 'builtin', 'exec'].includes(runner))) return;
-    const remember = (next: string | undefined, old: string | undefined): void => {
-      directory = next;
-      previousDirectory = old;
-      if (old !== undefined) {
-        const previous = directoryValue(old);
-        variables.set('OLDPWD', previous);
-        search.values.add(previous);
-      } else variables.delete('OLDPWD');
-      if (next !== undefined) {
-        const current = directoryValue(next);
-        variables.set('PWD', current);
-        search.values.add(current);
-      } else variables.delete('PWD');
-    };
-    if (cdKind === 'previous') {
-      if (previousDirectory === undefined) return;
-      const next = cdPhysical && !isAbsolute(previousDirectory)
-        ? physicalCheckoutPath(cwd, previousDirectory)
-        : previousDirectory;
-      remember(next, directory);
-      return;
-    }
-    if (cdKind === 'unknown') {
-      remember(undefined, directory);
-      return;
-    }
-    const text = cdSeen ? cdOperand : variables.get('HOME');
-    if (text === undefined || text === '' || text.includes('$') || text.includes('`')) {
-      remember(undefined, directory);
-      return;
-    }
-    if (containsLeaderDirectoryMarker(text) && !isLeaderDirectoryPath(text)) {
-      remember(undefined, directory);
-      return;
-    }
-    let path: string | undefined;
-    if (isLeaderDirectoryPath(text)) {
-      const marked = leaderDirectoryPath(text);
-      if (containsLeaderDirectoryMarker(marked)) path = undefined;
-      else path = cdPhysical ? physicalCheckoutPath(cwd, marked) : logicalPathText(marked);
-    } else if (isAbsolute(text)) {
-      path = cdPhysical ? safeRealpath(resolve(cwd, text)) : resolve(cwd, text);
-    } else if (directory === undefined) {
-      path = undefined;
-    } else if (isAbsolute(directory)) {
-      path = cdPhysical ? safeRealpath(resolve(directory, text)) : resolve(directory, text);
-    } else {
-      const combined = directory === '.' ? text : `${directory}/${text}`;
-      path = cdPhysical ? physicalCheckoutPath(cwd, combined) : logicalPathText(combined);
-    }
-    if (path === undefined) {
-      remember(undefined, directory);
-      return;
-    }
-    let isDirectory = false;
-    try {
-      isDirectory = statSync(resolve(cwd, path)).isDirectory();
-    } catch {
-      isDirectory = false;
-    }
-    if (!isDirectory) return;
-    remember(path, directory);
-  };
-  const positionalWordList = (): string[] => [...variables]
-    .filter(([name]) => /^[1-9][0-9]*$/.test(name))
-    .sort(([first], [second]) => Number(first) - Number(second))
-    .map(([, value]) => value);
-  const beginForBody = (name: string, entries: string[]): void => {
-    const scope = scopes.at(-1);
-    if (entries.length > 0) {
-      let index = 0;
-      if (entries.length > 1) {
-        index = search.choose(entries.length, () => JSON.stringify(
-          [position, command, 'for', name, entries, snapshot(), ...scopes],
-          (_key, value: unknown) => (
-            value instanceof Map ? [...value].sort(([first], [second]) => (first < second ? -1 : 1)) : value
-          ),
-        ));
-      }
-      const chosen = entries[index] ?? entries[0]!;
-      variables.set(name, chosen);
-      search.values.add(chosen);
-      if (scope) scope.complete = true;
-    } else {
-      variables.delete(name);
-      if (scope) {
-        scope.skipBody = true;
-        scope.skipped = true;
-        scope.complete = true;
-      }
-    }
-    if (scope) scope.forLoop = { name, last: entries.length > 0 ? entries[entries.length - 1] : undefined };
-  };
-  const handleForHeaderWord = (): boolean => {
-    if (!forHeader) {
-      if (program === undefined && runner === undefined && !inputRedirection && word === 'for') {
-        forHeader = { name: '', words: [], stage: 'name', hasIn: false };
-        return true;
-      }
-      return false;
-    }
-    const header = forHeader;
-    if (header.stage === 'name') {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
-        forHeader = undefined;
-        return false;
-      }
-      header.name = word;
-      header.stage = 'after-name';
-      return true;
-    }
-    if (header.stage === 'after-name') {
-      if (word === 'in') {
-        header.hasIn = true;
-        header.stage = 'words';
-        return true;
-      }
-      if (word === 'do') {
-        forHeader = undefined;
-        beginForBody(header.name, positionalWordList());
-        return true;
-      }
-      forHeader = undefined;
-      return false;
-    }
-    if (header.stage === 'words') {
-      header.words.push(unresolvedWord ? UNRESOLVED_LOOP_WORD : word);
-      return true;
-    }
-    if (word === 'do') {
-      forHeader = undefined;
-      beginForBody(header.name, header.hasIn ? header.words : positionalWordList());
-      return true;
-    }
-    forHeader = undefined;
-    return false;
-  };
-  const check = (): void => {
-    if (!started) return;
-    // The shell only compares the subject and the patterns of `case`, so they open no file.
-    if (!flow.isCompared(position)) {
-      const files = matchedFiles();
-      for (const name of files.length > 0 ? files : [word]) {
-        word = name;
-        checkWord();
-      }
-    }
-    word = '';
-    pattern = '';
-    started = false;
-    unresolvedWord = false;
-  };
-  const checkWord = (): void => {
-    if (scopes.some(scope => scope.skipBody)) return;
-    if (handleForHeaderWord()) return;
-    const callable = program === 'eval' && depth < SHELL_CALL_DEPTH ? { known: functions, depth: depth + 1 } : undefined;
-    if (isShellCommandText()
-      && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), startedShellVariables(), callable, directory)) opensPath = true;
-    // A bare word is a file or directory only as an operand or a redirection (`python3 filter.py`, `cd .git`): as the
-    // program it is looked up in PATH.
-    const leaderPath = namesLeaderPath(word, inputRedirection || program !== undefined);
-    const takesExpression = !inputRedirection && program !== undefined && Object.hasOwn(EXPRESSION_COMMANDS, program);
-    // The shell itself uses an assignment, and test takes each argument as a whole.
-    const attachedPath = !inputRedirection && program !== undefined && !SHELL_ASSIGNING_BUILTINS.has(program) && !['test', '['].includes(program)
-      && attachedOperands(word).some(name => namesLeaderPath(name));
-    if (inputRedirection) {
-      // The shell opens an input redirection, whatever the program is.
-      if (leaderPath) opensPath = true;
-      inputRedirection = false;
-    } else if (program === undefined) {
-      readProgram();
-    } else if (SHELL_ASSIGNING_BUILTINS.has(program)) {
-      rememberAssignment();
-    } else if (program === 'unset') {
-      if (!unsetOperandsSeen && word.startsWith('-') && word.length > 1) {
-        unsetFunctions = word.includes('f');
-        unsetVariables = word.includes('v');
-      } else {
-        unsetOperandsSeen = true;
-        if (unsetFunctions && !unsetVariables) functions.delete(word);
-        else if (unsetVariables && !unsetFunctions) variables.delete(word);
-        else if (unsetFunctions && unsetVariables) {
-          functions.delete(word);
-          variables.delete(word);
-        } else variables.delete(word);
-      }
-    } else if (program === 'read') {
-      // The value comes from the input, so it is not known here.
-      variables.delete(word);
-    } else if (program === 'set') {
-      if (word === '--' && !setPositional) {
-        setPositional = true;
-        for (const name of variables.keys()) if (/^\d+$/.test(name)) variables.delete(name);
-      } else if (setPositional) {
-        positionalArguments.push(word);
-        variables.set(String(positionalArguments.length), word);
-        search.values.add(word);
-      }
-    } else if (program === 'cd') {
-      if (cdSeen) {
-        cdKind = 'unknown';
-      } else if (!cdOptionsDone && word === '--') {
-        cdOptionsDone = true;
-      } else if (!cdOptionsDone && word === '-') {
-        cdKind = 'previous';
-        cdSeen = true;
-      } else if (!cdOptionsDone && word.startsWith('-')) {
-        if (!/^-[LPe]+$/.test(word)) {
-          cdKind = 'unknown';
-          cdSeen = true;
-        } else {
-          const mode = [...word.slice(1)].filter(letter => letter === 'L' || letter === 'P').at(-1);
-          if (mode === 'L') cdPhysical = false;
-          else if (mode === 'P') cdPhysical = true;
-        }
-      } else {
-        cdKind = 'operand';
-        cdOperand = word;
-        cdSeen = true;
-      }
-    } else if (INTERPRETER.test(program)) {
-      const isCode = inlineCodeNext || /^-[\s\S]*[\s'"(]/.test(word);
-      const names = isCode ? inlineCodePathWords(cwd, word, incomingTree, directory) : [];
-      const code = word;
-      const templates = /^(?:node|bun)/.test(program);
-      if (names.some(at => !printedTextIsData() || usesText(code, at, templates))) opensPath = true;
-      inlineCodeNext = INLINE_CODE_OPTION.test(word);
-    } else if (program === 'test' || program === '[') {
-      testArguments.push({ word, leaderPath });
-    } else if (takesExpression) {
-      expressionArguments.push(word);
-    }
-    if (!takesExpression && program !== 'unset' && program !== 'set' && (leaderPath || attachedPath)) mentionsPath = true;
-  };
-  const documentNamesPath = (body: string): boolean => leaderPathWords(cwd, body, incomingTree, directory).length > 0;
-  const documentMentionsPath = ({ body: text, quoted }: HereDocument): boolean => {
-    const body = quoted ? text : resolveDefaultValues(cwd, text, variables, directory).replace(new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}`, 'g'), (...match) => (
-      match[0] === '\\\n' ? '' : match[0].startsWith('\\') ? match[0] : shellExpansionValue(cwd, match as unknown as RegExpExecArray, variables, directory) ?? match[0]
-    ));
-    // The shell runs command substitutions in a here-document whose end word is not quoted.
-    if (!quoted && /\$\(|`/.test(body) && documentNamesPath(body)) return true;
-    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData(), startedShellVariables(), undefined, directory);
-    if (program !== undefined && (TEXT_COMMANDS.has(program) || program === 'test' || program === '[')) return false;
-    if (program === 'cat' && printedTextIsData()) return false;
-    return documentNamesPath(body);
-  };
-  const expressionCommandOpensPath = (): boolean => {
-    if (program === undefined || !Object.hasOwn(EXPRESSION_COMMANDS, program)) return false;
-    const expressionCommand = EXPRESSION_COMMANDS[program]!;
-    const { files, expression } = expressionFileOperands(expressionCommand, expressionArguments);
-    return files.some(file => [file, ...attachedOperands(file)].some(name => namesLeaderPath(name)))
-      || (expressionCommand.expressionNames?.(expression, !printedTextIsData()) ?? []).some(name => namesLeaderPath(name) || documentNamesPath(name));
-  };
-  const mentionsFile = (): boolean => !scopes.some(({ skipped }) => skipped)
-    && (opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand())) || expressionCommandOpensPath()
-      || commandDocuments.some(documentMentionsPath));
-  const expansion = new RegExp(SHELL_EXPANSION, 'y');
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index]!;
-    position = index;
-    if (!started) wordStart = index;
-    const defined = quote || started ? undefined : flow.functions.get(index);
-    if (defined) {
-      const count = defined.body.split(HERE_DOCUMENT_MARK).length - 1;
-      if (!scopes.some(scope => scope.skipBody)) {
-        functions.set(defined.name, { body: defined.body, documents: documents.slice(nextDocument, nextDocument + count) });
-      }
-      nextDocument += count;
-      index = defined.end - 1;
-      continue;
-    }
-    if (!quote && (char === HERE_DOCUMENT_MARK || isGitSpace(char) || ';|&<>()'.includes(char)) && readCall()) {
-      index = wordStart - 1;
-      continue;
-    }
-    if (quote !== "'" && (char === '$' || char === '`')) {
-      const assigns = program === undefined && SHELL_ASSIGNMENT.test(word);
-      const resolved = resolveDefaultValue(cwd, command, index, variables, quote ? 'quoted' : assigns ? 'assignment' : 'words', directory);
-      if (resolved !== undefined) {
-        command = resolved;
-        flow = shellFlow(command);
-        index -= 1;
-        continue;
-      }
-      expansion.lastIndex = index;
-      const match = expansion.exec(command);
-      const value = match ? shellExpansionValue(cwd, match, variables, directory) : undefined;
-      if (match && value === undefined) unresolvedWord = true;
-      if (match && value !== undefined) {
-        // Outside quotes the shell splits a value into words, except in an assignment.
-        const splits = !quote && !assigns;
-        for (const [position, part] of (splits ? value.split(/[ \t\n]+/) : [value]).entries()) {
-          if (position > 0) check();
-          add(part, !splits);
-          if (part || !splits) started = true;
-        }
-        index += match[0].length - 1;
-        continue;
-      }
-      const substitution = substitutionAt(command, index);
-      if (substitution) {
-        const { body, end } = substitution;
-        unresolvedWord = true;
-        // Arithmetic runs only the substitutions inside it.
-        const script = body.startsWith('(') && body.endsWith(')') ? `: "${body}"` : body;
-        const callable = depth < SHELL_CALL_DEPTH ? { known: functions, depth: depth + 1 } : undefined;
-        if (commandMentionsLeaderPath(cwd, script, incomingTree, false, variables, callable, directory)) opensPath = true;
-        add(command.slice(index, end + 1), true);
-        started = true;
-        index = end;
-        continue;
-      }
-    }
-    if (quote === "'") {
-      if (char === "'") {
-        quote = '';
-        continue;
-      }
-      add(char, true);
-      started = true;
-      continue;
-    }
-    if (quote === '"') {
-      if (char === '"') {
-        quote = '';
-        continue;
-      }
-      if (char === '\\' && index + 1 < command.length) {
-        const next = command[index + 1]!;
-        if (next === '"' || next === '\\' || next === '$' || next === '`') {
-          index += 1;
-          add(next, true);
-          started = true;
-          continue;
-        }
-      }
-      add(char, true);
-      started = true;
-      continue;
-    }
-    if (char === HERE_DOCUMENT_MARK) {
-      check();
-      commandDocuments.push(documents[nextDocument]!);
-      nextDocument += 1;
-      continue;
-    }
-    if (isGitSpace(char) || ';|&<>()'.includes(char)) {
-      check();
-      if (char === '<') {
-        inputRedirection = true;
-      } else if (!isGitSpace(char) || char === '\n') {
-        if (mentionsFile()) return true;
-        if (!scopes.some(scope => scope.skipBody)) changeDirectory();
-        if (forHeader && (char === ';' || char === '\n') && (forHeader.stage === 'words' || forHeader.stage === 'after-name')) {
-          forHeader.stage = 'do';
-        }
-        replacedValues.clear();
-        commandEnvironment.clear();
-        removedFromEnvironment.clear();
-        unsetFunctions = false;
-        unsetVariables = false;
-        unsetOperandsSeen = false;
-        cdPhysical = false;
-        inlineCodeNext = false;
-        changeScope(flow.scopeChanges.get(index));
-        if (search.stopped) return false;
-        commandDocuments = [];
-        opensPath = false;
-        program = undefined;
-        runner = undefined;
-        runnerArgumentNext = false;
-        mentionsPath = false;
-        testArguments = [];
-        expressionArguments = [];
-        setPositional = false;
-        positionalArguments = [];
-        shellOptions = false;
-        shellCommandNext = false;
-        optionArgumentNext = false;
-        cdKind = 'operand';
-        cdOperand = undefined;
-        cdSeen = false;
-        cdOptionsDone = false;
-      }
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      started = true;
-      continue;
-    }
-    if (char === '\\') {
-      if (index + 1 < command.length) {
+        const quote = char;
+        let content = '';
         index += 1;
-        add(command[index]!, true);
-        started = true;
+        for (; index < text.length; index += 1) {
+          const inner = text[index]!;
+          if (inner === '\\' && quote === '"') {
+            const next = text[index + 1];
+            if (next === '\n') {
+              index += 1;
+            } else if (next !== undefined && '\\"$`'.includes(next)) {
+              content += next;
+              index += 1;
+            } else {
+              content += inner;
+            }
+            continue;
+          }
+          if (inner === quote) break;
+          content += inner;
+        }
+        word += content;
+        if (depth < 16) scan(content, depth + 1);
+        continue;
       }
-      continue;
+      word += char;
     }
-    // A word such as `{`, `then` or `done` that opens, divides or closes a group.
-    if (!started) changeScope(flow.scopeChanges.get(index));
-    if (search.stopped) return false;
-    add(char, false);
-    started = true;
+    flush();
+  };
+  scan(command, 0);
+  return words;
+}
+
+/** Whether a word is a literal relative path to a file only the leader checkout has. */
+function isLeaderOnlyCommandPath(cwd: string, word: string, incomingTree?: string): boolean {
+  if (!word || isAbsolute(word) || word.startsWith('~') || word.startsWith('-') || word.includes('://') || word.includes('\0')) {
+    return false;
   }
-  position = command.length;
-  check();
-  return mentionsFile();
+  let path = word;
+  while (path.startsWith('./')) path = path.slice(2);
+  if (!path || path === '.git' || path.endsWith('/.git') || path.includes('/.git/')) return false;
+  if (path.startsWith('.git/')) {
+    return !/[*?\[]/.test(path) || existsSync(join(cwd, path));
+  }
+  const resolved = cleanCheckoutPath(cwd, word);
+  if (resolved.tracked.length === 0 || !existsSync(resolved.absolute)) return false;
+  if (leaderTracksPath(cwd, word)) return false;
+  if (treeTracksPath(cwd, 'HEAD', word)) return false;
+  return !treeTracksPath(cwd, incomingTree, word);
+}
+
+function commandMentionsLeaderLiteralPath(cwd: string, command: string, incomingTree?: string): boolean {
+  return shellWords(command).some(word => isLeaderOnlyCommandPath(cwd, word, incomingTree));
+}
+
+function shellQuotePath(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /** Git runs filters and merge drivers with sh, so give it a POSIX path on Windows. */
@@ -2518,14 +894,21 @@ function gitExpandsConfigPath(path: string): boolean {
  * absolute paths, Git-expanded paths, PATH program names and literal SSH keys
  * alone. `:(optional)` is part of Git's config pathname syntax, not the path.
  *
- * A filter or merge-driver command that names a leader-only relative path runs
- * unchanged from the leader checkout, as native Git runs it: literal arguments,
- * `.git/` paths, untracked helpers and redirections keep their meaning, and a
- * command mixing such a path with a tracked script uses the leader's tracked
- * copy as native Git does. A command without such a path stays in the merger,
- * so its tracked scripts come from the candidate checkout.
+ * Filter, merge-driver and default-key commands follow
+ * omc.autoMergeCommandDirectory: `leader` always runs them in the leader
+ * checkout, `merge` never does, and `auto` runs them there only when a word in
+ * the command is a literal relative path to a leader-only file (inside `.git/`
+ * or untracked in the leader and the incoming tree). Commands that stay in the
+ * merger use its candidate checkout.
  */
-function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, mergerRoot: string, incomingTree?: string): string | undefined {
+function leaderConfigPath(
+  cwd: string,
+  kind: LeaderPathKind,
+  value: string,
+  mergerRoot: string,
+  incomingTree?: string,
+  commandDirectory: AutoMergeCommandDirectory = 'auto',
+): string | undefined {
   if (!value) return undefined;
   if (kind === 'program-path') {
     const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
@@ -2533,13 +916,14 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
     if (!path || isAbsolute(path) || !hasPathSeparator(path) || gitExpandsConfigPath(path)) return undefined;
     return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
   }
-  if (kind === 'default-key-command') {
-    if (!commandMentionsLeaderPath(cwd, value, incomingTree)) return undefined;
-    const prefix = leaderShellCommandPrefix(cwd);
-    return prefix === undefined ? undefined : `${prefix} ${value}`;
-  }
-  if (kind === 'filter-command' || kind === 'merge-driver') {
-    if (!commandMentionsLeaderPath(cwd, value, incomingTree)) return undefined;
+  if (kind === 'default-key-command' || kind === 'filter-command' || kind === 'merge-driver') {
+    const runsInLeader = commandDirectory === 'leader'
+      || (commandDirectory === 'auto' && commandMentionsLeaderLiteralPath(cwd, value, incomingTree));
+    if (!runsInLeader) return undefined;
+    if (kind === 'default-key-command') {
+      const prefix = leaderShellCommandPrefix(cwd);
+      return prefix === undefined ? undefined : `${prefix} ${value}`;
+    }
     let command = value;
     if (kind === 'merge-driver') {
       const relativeMerger = mergerPathRelativeToLeader(cwd, mergerRoot);
@@ -2585,6 +969,7 @@ function effectiveGpgFormat(settings: string[]): string {
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
 function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string): string[] {
+  const commandDirectory = autoMergeCommandDirectory(cwd);
   let settings: string[];
   try {
     settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
@@ -2604,9 +989,51 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
     const keyText = setting.slice(0, separator);
     const kind = leaderPathKind(canonicalConfigKey(keyText), gpgFormat);
     if (!kind) return setting;
-    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot, incomingTree);
+    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot, incomingTree, commandDirectory);
     return resolved === undefined ? setting : `${keyText}=${resolved}`;
   });
+}
+
+const COMMAND_DIRECTORY_SETTING = 'omc.autoMergeCommandDirectory';
+
+/**
+ * When auto leaves a filter, merge driver or default-key command in the merger
+ * checkout and the command uses a variable, substitution, cd or glob, a failure
+ * may mean it needs the leader checkout.
+ */
+function autoMergeCommandDirectoryHint(cwd: string, incomingTree?: string): string | undefined {
+  let mode: AutoMergeCommandDirectory;
+  try {
+    mode = autoMergeCommandDirectory(cwd);
+  } catch {
+    return undefined;
+  }
+  if (mode !== 'auto') return undefined;
+  let settings: string[];
+  try {
+    settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
+      '^(filter\\..+|merge\\..+|gpg\\..*)$')
+      .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
+  } catch {
+    return undefined;
+  }
+  for (const setting of settings) {
+    const separator = setting.indexOf('=');
+    if (separator < 0) continue;
+    const key = canonicalConfigKey(setting.slice(0, separator));
+    const isCommand = /^filter\..+\.(?:clean|smudge|process)$/.test(key)
+      || /^merge\..+\.driver$/.test(key)
+      || key === 'gpg.ssh.defaultkeycommand';
+    if (!isCommand) continue;
+    const value = setting.slice(separator + 1);
+    if (!value) continue;
+    if (commandMentionsLeaderLiteralPath(cwd, value, incomingTree)) continue;
+    if (/\$|`|\bcd\b|[*?\[]/.test(value)) {
+      return `Set \`${COMMAND_DIRECTORY_SETTING}=leader\` (for example \`git config ${COMMAND_DIRECTORY_SETTING} leader\`) ` +
+        'to run this command in the leader checkout.';
+    }
+  }
+  return undefined;
 }
 
 interface MergeSignaturePolicy {
@@ -4532,6 +2959,7 @@ export async function startMergeOrchestrator(
     entry: WorkerEntry,
     conflictingFiles: string[],
     mergeBaseSha: string,
+    note?: string,
   ): Promise<void> {
     const message = formatMergeConflictForLeader({
       workerName: entry.workerName,
@@ -4540,13 +2968,15 @@ export async function startMergeOrchestrator(
       conflictingFiles,
       mergeBaseSha,
       observedAt: Date.now(),
+      ...(note === undefined ? {} : { note }),
     });
     await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
     if (!ownsService()) return;
     await logEvent({
       type: 'merge_conflict',
       worker: entry.workerName,
-      data: { conflictingFiles, mergeBaseSha },
+      ...(note === undefined ? {} : { reason: note }),
+      data: { conflictingFiles, mergeBaseSha, ...(note === undefined ? {} : { note }) },
     });
   }
 
@@ -4554,9 +2984,10 @@ export async function startMergeOrchestrator(
     entry: WorkerEntry,
     conflictingFiles: string[],
     mergeBaseSha: string,
+    note?: string,
   ): Promise<void> {
     entry.consecutiveFailures += 1;
-    await notifyMergeConflict(entry, conflictingFiles, mergeBaseSha);
+    await notifyMergeConflict(entry, conflictingFiles, mergeBaseSha, note);
   }
 
   async function reportBlocked(entry: WorkerEntry, reason: string): Promise<PendingReason> {
@@ -4890,7 +3321,8 @@ export async function startMergeOrchestrator(
           }
           entry.lastCheckedLeaderSha = tips.leaderSha;
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
-          await reportMergeConflict(entry, files, 'unknown');
+          const note = autoMergeCommandDirectoryHint(configContext, workerSha);
+          await reportMergeConflict(entry, files, 'unknown', note);
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
 
@@ -4946,7 +3378,12 @@ export async function startMergeOrchestrator(
           return rejectSignature();
         }
         if (landed.status === 'blocked') {
-          return reportLeaderBlocked(entry, tips.leaderSha, workerSha, landed.detail, landed.worktreePath);
+          const hint = autoMergeCommandDirectoryHint(publicationContext, tips.workerSha);
+          return reportLeaderBlocked(
+            entry, tips.leaderSha, workerSha,
+            hint === undefined ? landed.detail : `${landed.detail}\n${hint}`,
+            landed.worktreePath,
+          );
         }
         entry.leaderBlockedKey = undefined;
         entry.signatureBlockedKey = undefined;
@@ -4991,10 +3428,15 @@ export async function startMergeOrchestrator(
         return await finishPublication(entry, tips, candidate, deadline, cycle);
       } catch (err) {
         entry.consecutiveFailures += 1;
+        const message = err instanceof Error ? err.message : String(err);
+        const hint = autoMergeCommandDirectoryHint(
+          leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath),
+          workerSha,
+        );
         await logEvent({
           type: 'merge_conflict',
           worker: entry.workerName,
-          reason: `git_check_failed:${err instanceof Error ? err.message : String(err)}`,
+          reason: `git_check_failed:${message}${hint === undefined ? '' : `\n${hint}`}`,
         });
         return 'worker-base-unknown';
       }

@@ -70,6 +70,16 @@ When the leader has a checkout, OMC fast-forwards it with hooks enabled, so `pos
 
 Compared with `origin/dev`, which ran `post-merge` as part of the detached candidate merge before publication and, when the leader had a checkout, again during its fast-forward: the ref-only order still puts the hook before publication so it sees the old leader ref, and a refused ref-only publication still reruns the hook on retry. With a leader checkout, OMC now runs the hook once (on the fast-forwarded checkout) rather than twice per successful merge, and a refused leader fast-forward runs no hook because Git invokes `post-merge` only after the fast-forward succeeds.
 
+## Filter and merge-driver commands in the leader checkout
+
+Team auto-merge runs a filter (`filter.*.clean`, `filter.*.smudge`, `filter.*.process`), merge driver (`merge.*.driver`) or `gpg.ssh.defaultKeyCommand` from the leader checkout when its command text contains a literal relative path that exists only in the leader: a path inside `.git/`, or a file present in the leader checkout that is tracked neither in the leader (index or HEAD) nor in the incoming tree. Absolute paths, URLs, words such as `origin/.git`, variables, loops, `cd`, globs and substitutions are not interpreted; commands that name a leader-only file only through those stay in the scratch merger checkout.
+
+Set `git config omc.autoMergeCommandDirectory leader` to always run these commands from the leader checkout. Use it when a command reaches leader-only files through a variable, function, `cd`, loop, glob or command substitution. The leader runs the command with access to the leader's untracked files, and filters can read or create files there instead of in the scratch merger checkout.
+
+Set `git config omc.autoMergeCommandDirectory merge` to never run these commands from the leader checkout, matching native Git in the merger checkout. The default is `auto`; any other value stops auto-merge with an error naming the setting and the allowed values.
+
+When `auto` leaves a command in the merger checkout and the command contains `$`, a backquote, `cd` or a glob, a merge or publication that fails because of that command mentions `omc.autoMergeCommandDirectory` in the error.
+
 ## Leader checkout after a refused fast-forward
 
 When OMC fast-forwards a leader checkout to a published merge and a hook refuses the ref update (for example `reference-transaction`), Git may already have written the merged files and index before the ref move failed. OMC never undoes that work: it leaves the checkout exactly as Git left it, including user edits, hook edits, deletions and mode changes, and reports the `leader_blocked` reason in the event log and leader inbox. That reason lists the merge command's error and, when the checkout changed or its state could not be determined, says that the leader branch did not move, that merged changes from the merge commit may be left in the leader's files and index, that nothing was undone, that the merge is retried on the next poll, and gives `git -C <checkout> status` for inspection. When Git refused before touching the checkout, the reason only reports the refusal.
