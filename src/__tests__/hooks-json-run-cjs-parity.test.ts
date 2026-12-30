@@ -576,7 +576,8 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
 
 const errnoError = (code: string): NodeJS.ErrnoException => Object.assign(new Error(code), { code });
 
-describe('snapshot', () => {
+// Like the parity suite below, this compares POSIX paths.
+describe.skipIf(process.platform === 'win32')('snapshot', () => {
   it('skips the files an atomic write of a session-end job leaves for a moment, but keeps the job', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-parity-snapshot-'));
     try {
