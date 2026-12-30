@@ -102,7 +102,8 @@ function processAlive(pid: number): boolean {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat[stat.lastIndexOf(')') + 2] !== 'Z';
   } catch {
-    return true;
+    // No /proc outside Linux. On Linux the process was reaped after the check above.
+    return process.platform !== 'linux';
   }
 }
 
@@ -386,7 +387,8 @@ describe.skipIf(!POSIX)('codegraph CLI lifecycle', () => {
         { timeout: 3000 },
       );
       if (hostHandler) {
-        expect(readFileSync(handledFile, 'utf8')).toBe(hostHandler);
+        // The host writes this file from its signal handler, which runs after the child processes are killed, so wait for it.
+        await vi.waitFor(() => expect(readFileSync(handledFile, 'utf8')).toBe(hostHandler), { timeout: 3000 });
       }
       if (hostHandler === 'persistent') {
         expect(host.exitCode).toBeNull();

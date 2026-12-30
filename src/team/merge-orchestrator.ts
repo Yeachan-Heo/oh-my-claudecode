@@ -84,7 +84,8 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
-import { leaderHasChangesOf, leaderHasCommitChanges } from './restored-changes.js';
+import { leaderHasChangesOf } from './restored-changes.js';
+import { addsLinesOf, remerge } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -1479,6 +1480,11 @@ interface PatchSet {
   commitCount: number;
 }
 
+/** Commits with this patch id, newest first. */
+function commitsWithPatch(patches: PatchSet, patchId: string): string[] {
+  return Array.from(patches.byCommit).filter(([, id]) => id === patchId).map(([sha]) => sha);
+}
+
 // Context lines change when a rebase passes an edited neighbouring line. Context 0 keeps the id stable and is only
 // used to find such copies. Context 3 decides everything that can release a worker.
 function computePatchSet(cwd: string, include: string, exclude: string, contextLines: 0 | 3): PatchSet {
@@ -2667,7 +2673,7 @@ export async function startMergeOrchestrator(
     if (status !== 'unknown') {
       const changed = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined
         || entry.heldTipSha !== undefined;
-      if (entry.noticeOwed) entry.consecutiveFailures = 0;
+      if (entry.noticeOwed && status !== 'withdrawn') entry.consecutiveFailures = 0;
       entry.rewrittenBaseReported = undefined;
       entry.lookalikeReported = undefined;
       entry.heldTipSha = undefined;
@@ -2692,12 +2698,13 @@ export async function startMergeOrchestrator(
     }
     entry.withdrawnBaseSha = tips.leaderSha;
     if (entry.withdrawnReported) return;
-    entry.withdrawnReported = true;
-    await appendToLeaderInbox(config.teamName, formatWorkerWithdrawnMessage({
+    const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
       leaderBranch: config.leaderBranch,
-    }), config.cwd).catch(() => undefined);
+    }));
+    if (!told) return;
+    entry.withdrawnReported = true;
     await logEvent({ type: 'worker_withdrawn', worker: entry.workerName });
   }
 
@@ -3052,7 +3059,10 @@ export async function startMergeOrchestrator(
       if ((leader.counts.get(patchId) ?? 0) < count) return false;
     }
     // A copied patch only in the leader's history may have been reverted or overwritten since.
-    return leaderHasChangesOf(config.repoRoot, tip, mergeBases(tip, leaderSha), leaderSha);
+    for (const patchId of recorded.ids) {
+      if (copyWasUndone(commitsWithPatch(recorded, patchId), tip, leaderSha)) return false;
+    }
+    return true;
   }
 
   function clearRestoredTipOwners(leaderSha: string): void {
@@ -3186,19 +3196,6 @@ export async function startMergeOrchestrator(
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
   const patchSets = new Map<string, PatchSet>();
-  const restoredCommitChecks = new Map<string, boolean>();
-  function leaderHasCommitChange(commit: string, leaderSha: string): boolean {
-    const key = `${commit}:${leaderSha}`;
-    const cached = restoredCommitChecks.get(key);
-    if (cached !== undefined) return cached;
-    const restored = leaderHasCommitChanges(config.repoRoot, commit, leaderSha);
-    if (restoredCommitChecks.size >= 256) {
-      const oldest = restoredCommitChecks.keys().next().value;
-      if (oldest !== undefined) restoredCommitChecks.delete(oldest);
-    }
-    restoredCommitChecks.set(key, restored);
-    return restored;
-  }
   function patchSetNotIn(include: string, exclude: string, contextLines: 0 | 3 = 3): PatchSet {
     const key = `${include}:${exclude}:${contextLines}`;
     const cached = patchSets.get(key);
@@ -3213,10 +3210,31 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * True when merging one of these commits again would bring its change back, although the leader has a copy in its history.
+   * A later recorded commit can have undone it on purpose, so nothing counts as undone while the leader has the recorded
+   * work as a whole. A conflict there proves nothing: the leader can have undone the change and edited lines near it.
+   */
+  function copyWasUndone(commits: string[], mergedSha: string, leaderSha: string): boolean {
+    return commits.some((sha) => remerge(config.repoRoot, `${sha}^`, sha, leaderSha) === 'altered')
+      && mergeBases(mergedSha, leaderSha).some((base) => remerge(config.repoRoot, base, mergedSha, leaderSha) !== 'same');
+  }
+
+  /**
+   * True when the worker still has the change of one of its commits: taking it out would alter the worker or conflict, or
+   * the worker would add its lines to the leader from another file, where it moved them.
+   */
+  function stillInWorker(commits: string[], { workerSha, leaderSha }: WorkerTips): boolean {
+    if (commits.some((sha) => remerge(config.repoRoot, sha, `${sha}^`, workerSha) !== 'same')) return true;
+    const bases = mergeBases(workerSha, leaderSha);
+    return bases.length === 0 || bases.some((base) => addsLinesOf(config.repoRoot, commits, base, workerSha));
+  }
+
+  /**
    * True when the worker carries a change from a recorded tip that is not in the leader.
    * Commits already shared by id are checked first; patch ids then catch rebased or
    * cherry-picked copies with new commit ids. A change present on the leader again as a
-   * copied commit counts as restored and does not hold the worker.
+   * copied commit counts as restored and does not hold the worker, unless the leader undid that copy too.
+   * A change that the worker took out itself does not hold it either.
    */
   function carriesWithdrawnWork(
     outsideLeader: Array<{ sha: string; sharedBases: string[] }>,
@@ -3229,12 +3247,12 @@ export async function startMergeOrchestrator(
       if (recordedPatches.ids.size > 0) {
         workerPatches ??= patchSetNotIn(workerSha, leaderSha);
         let leaderPatches: PatchSet | undefined;
-        for (const [commit, patchId] of recordedPatches.byCommit) {
+        for (const patchId of recordedPatches.ids) {
           if (!workerPatches.ids.has(patchId)) continue;
           leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
-          if (!leaderPatches.ids.has(patchId)) return true;
-          // A copy patch id in the leader's history is not restoration if a later revert removed its change.
-          if (!leaderHasCommitChange(commit, leaderSha)) return true;
+          const gone = !leaderPatches.ids.has(patchId)
+            || copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha);
+          if (gone && stillInWorker(commitsWithPatch(workerPatches, patchId), { workerSha, leaderSha })) return true;
         }
       }
       // Merge and empty commits have no patch id; keep the id-based hold for them.
@@ -3315,19 +3333,17 @@ export async function startMergeOrchestrator(
     for (const undoneTip of undoneTips) {
       const undone = patchSetNotIn(undoneTip, leaderSha, 0);
       if (undone.byCommit.size === 0) continue;
-      const workerCommits = new Map(
-        Array.from(patchSetNotIn(workerSha, leaderSha, 0).byCommit, ([commit, patchId]) => [patchId, commit]),
-      );
+      const workerPatches = patchSetNotIn(workerSha, leaderSha, 0);
       for (const [undoneCommit, patchId] of undone.byCommit) {
-        const workerCommit = workerCommits.get(patchId);
+        const copies = commitsWithPatch(workerPatches, patchId);
+        const workerCommit = copies[0];
         if (!workerCommit) continue;
         const exactId = patchSetNotIn(undoneTip, leaderSha).byCommit.get(undoneCommit);
-        if (exactId) {
-          const leaderPatches = patchSetNotIn(leaderSha, undoneTip);
-          const restored = Array.from(leaderPatches.byCommit)
-            .some(([leaderCommit, patchId]) => patchId === exactId && leaderHasCommitChange(leaderCommit, leaderSha));
-          if (restored) continue;
-        }
+        // A copy in the leader counts as restored, unless the leader undid it. The worker's own commit is checked too,
+        // because an edit near the undone lines can make the recorded one conflict.
+        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId)
+          && !copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha)) continue;
+        if (!stillInWorker(copies, { workerSha, leaderSha })) continue;
         return { workerCommit, undoneCommit };
       }
     }

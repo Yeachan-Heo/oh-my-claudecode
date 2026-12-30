@@ -27,9 +27,11 @@
 # pause_file, hook_log_file. Without a settings path the file is $CLAUDE_CONFIG_DIR/settings.json (surrounding blanks
 # removed, a leading ~ expanded, as the guard and OMC do), else ~/.claude/settings.json.
 # --hook defaults to the hook script next to this script, --python to the interpreter that runs this script.
-import argparse, json, os, subprocess, sys, time
+import argparse, hashlib, json, os, subprocess, sys, time
 
 MARK = 'five-hour-guard-hook.py'   # also in five_hour_guard_entry.py, which is loaded below
+STATUS_MESSAGE = 'five-hour-guard: this tool call may wait until the usage limit pause ends'   # shown by Claude Code while the hook holds the call
+PROBE_ACCOUNT_UUID = '00000000-0000-4000-8000-000000000000'   # the account of the probe session (CLAUDE_CODE_ACCOUNT_UUID) and of the probe pause
 
 ap = argparse.ArgumentParser()
 ap.add_argument('action', choices=['add', 'remove', 'check'])
@@ -136,6 +138,15 @@ def command():
     return ENTRY.entry_command(PAUSE_FILE, A.hook, A.python, HOOK_LOG)
 
 
+def credential_identity(uuid):
+    """The identity that OMC writes into the usage cache for an OAuth account with no base URL (hashCredentialIdentity in
+    src/hud/usage-api.ts; the same text as the hook computes in five-hour-guard-hook.py)."""
+    def js_json(value):
+        return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
+    inner = hashlib.sha256(js_json(['oauth-account-uuid', uuid.lower()]).encode('utf-8')).hexdigest()
+    return hashlib.sha256(js_json(['anthropic', None, inner]).encode('utf-8')).hexdigest()
+
+
 def probe_hook(with_log=True):
     """Run the entry that `add` is about to write, through the shell as Claude Code runs it, against a pause that this tool writes in a
     private directory: a valid pause must make it hold (the hook logs hold-start and keeps running for a moment) and the removal of
@@ -144,12 +155,14 @@ def probe_hook(with_log=True):
     log is set), where the hold cannot be seen in a log and the process must simply keep running. Nothing is added to the command (the
     hook polls every 2 s, so the release can take that long), and only the paths of the pause and the log are the probe's own."""
     import tempfile
-    env = {k: v for k, v in os.environ.items() if k not in ENTRY.PROVIDER_ENV_KEYS}   # a session of another provider is never held: the probe must not look like one
+    env = {k: v for k, v in os.environ.items() if k not in ENTRY.PROVIDER_ENV_KEYS and k not in ('CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_OAUTH_TOKEN')}   # a session of another provider is never held, and a token would name its own account: the probe must have neither
+    env['CLAUDE_CODE_ACCOUNT_UUID'] = PROBE_ACCOUNT_UUID   # the probe session is on the account that the probe pause names: the hook holds only the sessions of that account
     with tempfile.TemporaryDirectory(prefix='five-hour-guard-probe-') as d:
         pause, log = os.path.join(d, 'pause.json'), os.path.join(d, 'hook.log')
         now = time.time()
         with open(pause, 'w') as f:
-            json.dump({'v': 2, 'paused': True, 'since': now, 'resume_at': now + 600, 'valid_until': now + 300, 'exclude': [], 'pid': os.getpid()}, f)
+            json.dump({'v': 2, 'paused': True, 'since': now, 'resume_at': now + 600, 'valid_until': now + 300, 'exclude': [], 'pid': os.getpid(),
+                       'account': credential_identity(PROBE_ACCOUNT_UUID)}, f)
         probe_command = ENTRY.entry_command(pause, A.hook, A.python, log if with_log else None)   # the installed argument shape, nothing added: a hook may depend on the arguments it is given
         try:
             p = subprocess.Popen(['sh', '-c', probe_command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
@@ -335,7 +348,7 @@ def run_once():
         probe_hook()
         if not HOOK_LOG:
             probe_hook(with_log=False)   # the entry that is installed has no --log: probe that shape too
-        entry = {'matcher': '*', 'hooks': [{'type': 'command', 'command': command(), 'timeout': A.timeout}]}
+        entry = {'matcher': '*', 'hooks': [{'type': 'command', 'command': command(), 'timeout': A.timeout, 'statusMessage': STATUS_MESSAGE}]}
         if ours:
             if ours == [entry]:
                 print('already registered, nothing to do')

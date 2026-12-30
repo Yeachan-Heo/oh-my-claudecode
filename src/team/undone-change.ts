@@ -1,0 +1,192 @@
+// Whether a leader has undone a change, judged from what a merge would do: a copy of the change in its history may have been reverted.
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const MAX_BUFFER = 256 * 1024 * 1024;
+
+interface Side { mode: string; sha: string }
+
+/** What merging a change again does: nothing, alter something without a conflict, or only conflict. */
+export type RemergeResult = 'same' | 'altered' | 'conflict';
+
+/** A merge without the merge drivers of the checkout: whether it alters anything, and the paths it leaves in conflict. */
+interface PlainMerge { altered: boolean; conflicts: string[] }
+
+function git(cwd: string, ...args: string[]): Buffer {
+  return execFileSync('git', args, { cwd, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER });
+}
+
+/** Paths that differ between two commits, each with its old and new side. Renames are a removal and an addition. */
+function changedPaths(repoRoot: string, from: string, to: string): Map<string, { from: Side; to: Side }> {
+  const fields = git(
+    repoRoot, 'diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', from, to,
+  ).toString('utf-8').split('\0');
+  const changes = new Map<string, { from: Side; to: Side }>();
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const [fromMode, toMode, fromSha, toSha] = fields[i]!.slice(1).split(' ');
+    changes.set(fields[i + 1]!, { from: { mode: fromMode!, sha: fromSha! }, to: { mode: toMode!, sha: toSha! } });
+  }
+  return changes;
+}
+
+/** Merges the change into one text file of the leader. Binary content conflicts. */
+function remergeFile(repoRoot: string, leader: string, base: string, changed: string): RemergeResult {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
+  try {
+    const ours = git(repoRoot, 'cat-file', 'blob', leader);
+    writeFileSync(join(dir, 'ours'), ours);
+    writeFileSync(join(dir, 'base'), git(repoRoot, 'cat-file', 'blob', base));
+    writeFileSync(join(dir, 'theirs'), git(repoRoot, 'cat-file', 'blob', changed));
+    try {
+      return git(dir, 'merge-file', '-p', 'ours', 'base', 'theirs').equals(ours) ? 'same' : 'altered';
+    } catch (err) {
+      // The status is the number of conflicts, or 255 for content it cannot merge.
+      if (typeof (err as { status?: unknown }).status === 'number') return 'conflict';
+      throw err;
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Merges files that have the same path on the leader. Used only when Git cannot merge without a checkout. */
+function remergePaths(repoRoot: string, base: string, commit: string, leaderSha: string): PlainMerge {
+  const conflicts: string[] = [];
+  const missing = changedPaths(repoRoot, leaderSha, commit);
+  for (const [path, change] of changedPaths(repoRoot, base, commit)) {
+    const leader = missing.get(path)?.from;
+    if (!leader) continue;
+    if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode
+      && change.to.mode !== '000000')) return { altered: true, conflicts };
+    const regular = [change.from, change.to, leader].every((side) => side.mode.startsWith('100'));
+    const merged = regular ? remergeFile(repoRoot, leader.sha, change.from.sha, change.to.sha) : 'conflict';
+    if (merged === 'altered') return { altered: true, conflicts };
+    if (merged === 'conflict') conflicts.push(path);
+  }
+  return { altered: false, conflicts };
+}
+
+/**
+ * Git's own merge of the change into the leader, so files that either side renamed are followed. It runs in an empty repository that only borrows the objects: attributes, merge drivers and settings of the
+ * checkout do not count, and nothing is written to the team's repository. Undefined when Git is older than 2.38.
+ */
+function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: string): PlainMerge | undefined {
+  const objects = resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'objects').toString('utf-8').replace(/\r?\n$/, ''));
+  const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  for (const role of ['AUTHOR', 'COMMITTER']) {
+    env[`GIT_${role}_NAME`] = 'omc';
+    env[`GIT_${role}_EMAIL`] = 'omc@localhost';
+  }
+  // Named outright: with safe.bareRepository=explicit, Git refuses a bare repository it finds through the directory.
+  env.GIT_DIR = dir;
+  const run = (...args: string[]): string => execFileSync('git', args, {
+    cwd: dir, env, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
+  }).toString('utf-8');
+  try {
+    run('init', '-q', '--bare', '--template=', `--object-format=${leaderSha.length === 64 ? 'sha256' : 'sha1'}`, '.');
+    mkdirSync(join(dir, 'objects', 'info'), { recursive: true });
+    writeFileSync(join(dir, 'objects', 'info', 'alternates'), `${objects}\n`);
+    // Commits made here give the merge exactly this base; the option for that needs Git 2.40.
+    const snapshot = (tree: string, ...parents: string[]): string => (
+      run('commit-tree', `${tree}^{tree}`, ...parents.flatMap((parent) => ['-p', parent]), '-m', 'omc').trim()
+    );
+    const from = snapshot(run('rev-parse', '--verify', `${base}^{commit}`).trim());
+    const ours = snapshot(leaderSha, from);
+    const theirs = snapshot(commit, from);
+    let merged: string;
+    try {
+      merged = run(
+        '-c', 'core.attributesFile=', '-c', 'merge.renames=true', '-c', 'merge.directoryRenames=true',
+        'merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', ours, theirs,
+      );
+    } catch (err) {
+      const failure = err as { status?: unknown; stdout?: Buffer };
+      // 1 means conflicts; an older Git does not know the options and prints its usage.
+      if (failure.status === 129) return undefined;
+      if (failure.status !== 1 || !failure.stdout) throw err;
+      merged = failure.stdout.toString('utf-8');
+    }
+    const [tree, ...conflicts] = merged.split('\0').filter(Boolean);
+    const conflicted = new Set(conflicts);
+    const altered = run('diff-tree', '-r', '-z', '--name-only', '--no-renames', '--ignore-submodules=none', ours, tree!)
+      .split('\0').some((path) => path !== '' && !conflicted.has(path));
+    return { altered, conflicts: [...conflicted] };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Whether a merge driver can settle a conflict in one of these paths without anyone noticing. `union` keeps the lines of
+ * both sides, and nobody knows what a custom driver does, so both count. The attributes are those the real merge starts
+ * with: the ones in the leader's tree, read through a temporary index, and those of the repository and the user.
+ */
+function driverSettles(repoRoot: string, paths: string[], leaderSha: string): boolean {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
+  const run = (args: string[], input?: string): string => execFileSync('git', ['-c', 'core.splitIndex=false', ...args], {
+    cwd: repoRoot, env: { ...process.env, GIT_INDEX_FILE: join(dir, 'index') }, input, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER,
+  }).toString('utf-8');
+  try {
+    run(['read-tree', leaderSha]);
+    let fallback = 'text';
+    try {
+      fallback = run(['config', '--get', 'merge.default']).trim() || fallback;
+    } catch (err) {
+      if ((err as { status?: unknown }).status !== 1) throw err; // 1 means that it is not set.
+    }
+    const fields = run(['check-attr', '--cached', '-z', '--stdin', 'merge'], paths.map((path) => `${path}\0`).join('')).split('\0');
+    for (let i = 2; i < fields.length; i += 3) {
+      const driver = fields[i] === 'unspecified' ? fallback : fields[i]!;
+      if (!['set', 'unset', 'text', 'binary'].includes(driver)) return true;
+    }
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Merges the change `base..commit` into `ontoSha` again. `altered` means that something would come back without a
+ * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed unless a
+ * merge driver settles it.
+ */
+export function remerge(repoRoot: string, base: string, commit: string, ontoSha: string): RemergeResult {
+  const { altered, conflicts } = remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+  if (altered) return 'altered';
+  if (conflicts.length === 0) return 'same';
+  return driverSettles(repoRoot, conflicts, ontoSha) ? 'altered' : 'conflict';
+}
+
+/** The lines a diff adds, without surrounding space. Binary files are read as text, and a renamed file adds all its lines. */
+function addedLines(repoRoot: string, from: string, to: string): Set<string> {
+  const lines = new Set<string>();
+  let inHunk = false;
+  for (const line of git(
+    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv',
+    '--no-color', '--ignore-submodules=none', from, to,
+  ).toString('utf-8').split('\n')) {
+    if (line.startsWith('@@')) inHunk = true;
+    else if (line.startsWith('diff ')) inHunk = false;
+    else if (inHunk && line.startsWith('+') && line.trim() !== '+') lines.add(line.slice(1).trim());
+  }
+  return lines;
+}
+
+/** Shorter lines, such as `}` or `return;`, are in many files, so they count only when a change has no longer ones. */
+const TELLING_LINE_LENGTH = 8;
+
+/**
+ * Whether the change `base..tip` adds a line, in any file, that one of these commits added. Finds work that was moved to
+ * another file. A common line can match by chance, so this may only hold a worker.
+ */
+export function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
+  const added = addedLines(repoRoot, base, tip);
+  return commits.some((commit) => {
+    const lines = Array.from(addedLines(repoRoot, `${commit}^`, commit));
+    const telling = lines.filter((line) => line.length >= TELLING_LINE_LENGTH);
+    return (telling.length > 0 ? telling : lines).some((line) => added.has(line));
+  });
+}

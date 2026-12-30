@@ -64,15 +64,3 @@ export function leaderHasChangesOf(repoRoot: string, droppedSha: string, bases: 
     return true;
   });
 }
-
-/**
- * True when the leader tree still contains the change `commitSha` makes against its parent, judged from the file
- * contents alone. A copy that is only in the leader's history because it was reverted or overwritten does not count.
- */
-export function leaderHasCommitChanges(repoRoot: string, commitSha: string, leaderSha: string): boolean {
-  const line = git(repoRoot, 'rev-list', '--parents', '-n', '1', commitSha).toString('utf-8').trim();
-  const parents = line.split(/\s+/).slice(1);
-  // Root and merge commits are not proven restored by a single parent diff; callers keep holding for them.
-  if (parents.length !== 1) return false;
-  return leaderHasChangesOf(repoRoot, commitSha, parents, leaderSha);
-}

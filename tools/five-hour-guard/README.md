@@ -4,7 +4,7 @@ An opt-in guard for people who run many Claude Code sessions at once on one Clau
 Claude subscription (OAuth login), and only while something keeps OMC's usage cache fresh: the OMC status line with rate
 limits shown (`elements.rateLimits` is not `false`) or a running `omc wait`.** Without that the guard sees no usage and
 holds nothing; it says so in its log (`WARNING`, see "Input: the usage cache"). When the five-hour usage window reaches a
-threshold (97 % by default), every tool call of every session that loads the hook waits until the window resets, plus a margin (see "Which sessions load
+threshold (97 % by default), every tool call of every session that loads the hook and runs on the account of that reading waits until the window resets, plus a margin (see "Which sessions load
 the hook"). Nothing is
 denied and no signal is sent to any process: the sessions stay alive, keep their id and their connections, and a session that calls a tool stops spending at that call, after at
 most one more model response (a prompt that Claude answers without calling a tool is not held: the hook runs before tool calls, `PreToolUse`, and no
@@ -37,7 +37,7 @@ Three scripts and one small module they share, Python 3 standard library only:
    (for example one started by `pause_command`) is not moved by a bucket pause: while only a bucket pause is in force the
    file says version 3, the outer `resume_at` is the latest bucket resume time, and `pause_command` does not run.
 2. The hook is registered once in `settings.json` (matcher `*`). On every tool call it checks the pause file. When the
-   file says "paused" and is valid, the hook waits (it polls every 2 s; a hand-written `--poll` is kept between 0.1 and 5 s, so a call is released within a few seconds of the end of the pause) without printing anything and without denying the
+   file says "paused", is valid and names the account of the session (`account`, see "Which account a session is on"), the hook waits (it polls every 2 s; a hand-written `--poll` is kept between 0.1 and 5 s, so a call is released within a few seconds of the end of the pause) without printing anything and without denying the
    call, so the model has no reason to retry and makes no extra request. When the file is gone or no longer valid, the
    hook exits 0 and the tool call proceeds. A version 3 document is judged per session: the five_hour and weekly entries
    hold every session, a model_weekly entry holds the sessions whose current model belongs to the bucket (the bucket id
@@ -89,6 +89,7 @@ other's pause (the lock on the pause file stops the second one).
 | the pause file has no `v` equal to the integer 2 or 3 (the versions the guard publishes) | the tool call passes |
 | in a version 3 document: `pauses` missing, not a list or empty, an entry without a kind or without a numeric finite `resume_at`, or a `hold_cap` that is neither missing nor a positive number | the tool call passes |
 | the pause names `only` prefixes and the session id starts with none of them | the tool call passes |
+| the pause file has no `account`, the account of the session is not known (see "Which account a session is on"), or the session is on another account than the `account` of the pause | the tool call passes |
 | `ANTHROPIC_BASE_URL` is set to a host outside `anthropic.com`, or `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` is `1` or `true` (any case), or the model of the session is a Bedrock or Vertex model id (the rule of `src/config/models.ts`: the first of `CLAUDE_MODEL`, `ANTHROPIC_MODEL` that is not blank decides; only when neither is set, the tier variables `OMC_MODEL_MEDIUM`, `OMC_MODEL_HIGH`, `OMC_MODEL_LOW` and their `CLAUDE_CODE_BEDROCK_*_MODEL` and `ANTHROPIC_DEFAULT_*_MODEL` counterparts; an id such as `us.anthropic.claude-sonnet-4-6-v1:0`, `anthropic.claude-...`, an inference-profile ARN of a Claude model, or `vertex_ai/...`), or `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is not blank | the tool call passes: that session does not use the Anthropic subscription window. The hook sees only the environment of the session: a session that has `ANTHROPIC_API_KEY` set but runs on the subscription (the key was declined at the prompt) is not held either, so leave the variable unset in subscription sessions you want to protect |
 | any exception inside the hook | exit 0 |
 
@@ -117,6 +118,7 @@ This is the default of `usage_cache`. Fields used:
 | `data.sonnetWeeklyPercent`, `data.sonnetWeeklyResetsAt`, `data.opusWeeklyPercent`, `data.opusWeeklyResetsAt` | weekly quotas of the Sonnet and Opus families; optional |
 | `data.scopedWeeklyBuckets` | weekly quotas of further model families (`id`, `label`, `percent`, `resetsAt`, `isActive`), for example Fable; optional |
 | `data.extraUsage*`, `data.enterprise*` | extra usage or enterprise credits fields. Their presence tells the guard that this account pays with credits (see "Credits") |
+| `credentialIdentity` (top level) | the hash that OMC gives the account of the entry (see "Which account a session is on"). The guard copies it to the pause file as `account` and never prints it; no identity means no `account` |
 
 While the usage API answers with a rate limit, OMC waits longer before each next try, up to 5 minutes, and the data keeps its age
 since the last successful fetch: it grows older than `--max-age` (180 s), and the guard does not act on it (`cache-stale`) until a
@@ -217,7 +219,7 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
    executable or cannot run the hook (it is tried once: Python 3 with the standard library), a hook that does not hold a pause (`add` runs the entry it is about to write, through the shell, against a pause of its own (and, when no hook log is set, once more without `--log`, the shape that is installed then) in a private directory: the command is the one that is installed, with nothing added, apart from the paths of the pause and the log; the hook must keep holding for a moment, and exit 0 when the pause is removed), two of the pause file, hook log,
    `settings.json`, hook, interpreter, configuration file and the two scripts that are one file (exit 2). No command is analysed. The entry that `add` writes ends with the comment `# five-hour-guard-entry` (a comment to the shell, ignored by it), the marker; the tool takes a handler for the entry of the guard when its command ends with the marker after a blank (trailing blanks and new lines do not count; the same text in quotes or in the middle of a command, as data, is no marker, and so is one after a blank that a backslash escapes, `foo\ # five-hour-guard-entry`, where the shell reads the `#` as part of a word), or its command is word for word the one that `add` writes, or wrote in an earlier version, for the same pause file with a `five-hour-guard-hook.py` in another directory (an installation somewhere else, also without the marker), or holds the exact path of the hook (`--hook`, by default the hook next to the tool) as a whole word of the command (a blank or an operator of the shell on each side, or the same quote on both sides of it, so `hook.py+audit`, `x=hook.py` and `'hook.py'+audit` are other files, and so is `foo\ hook.py`, where a backslash makes the blank in front of the path part of the word; a quote that opens in front of the path and stays open holds the text of a command only after `-c`, `sh -c 'hook.py --pause-file p'`, so `printf '%s\n' "hook.py is data"` is data of another tool), which is how the entries that earlier versions of `add` wrote are found (`add` replaces them in place with the new form, so the hook runs once). A handler that has none of these is never replaced or removed, whatever its command does: another tool's `node --check hook.py.js`, `python3 --version hook`, `printf hook --pause-file p`, or an entry written by hand with another path and no marker. `check` says so when a command names the hook file but has no marker, and prints the entry to paste. So an entry that `add` wrote for this pause file is replaced in place also after the scripts moved to another directory, and the guard started from there takes it for its own entry instead of the hook of another tool that names its pause file. An entry written by hand, or one of another shape, whose hook path differs from the `--hook` of the `add` that follows is not found, and `add` appends a second entry: remove the old one first, or add the marker to it. `check` ends with status 1 also when an entry of the guard runs a hook or an interpreter that is missing (the command ends with status 0 then, so every call passes), and prints which one. A handler of another tool that holds the exact path of the hook, or the marker, as a word is taken for ours. The usage cache counts as a configured file also when `usage_cache` is left out (OMC's default file and its
    `.lock`). The
-   entry has a `timeout` of 21600 s (`--timeout`, a finite number of at least 21600: a shorter one is refused, since Claude Code would cancel the hook during a long pause and the tool call would go on, and so is an integer too large for a float), longer than any window. A `settings.json` that is a symbolic link is
+   entry has a `timeout` of 21600 s (`--timeout`, a finite number of at least 21600: a shorter one is refused, since Claude Code would cancel the hook during a long pause and the tool call would go on, and so is an integer too large for a float), longer than any window, and a `statusMessage` that Claude Code shows while the call waits (an entry written before it is replaced by `add` once). A `settings.json` that is a symbolic link is
    written through: the file it points to is replaced, the link stays a link (the backup sits next to the link). When
    another program writes `settings.json` while the tool works (also while the backup is made), the tool reads it again
    once and then gives up (exit 2, nothing written); a change of the content, of the modification time or of the file mode counts, so a mode that another program tightened is kept. A write inside the instant between its last comparison and the
@@ -270,7 +272,7 @@ the `Environment=CLAUDE_CONFIG_DIR=` line of the unit.
 
 ### Try it
 
-`--test-pause` writes a pause file for a few seconds without reading the usage cache or touching the state file, then
+`--test-pause` writes a pause file for a few seconds without touching the state file (from the usage cache it takes only the `account`, however old the reading is; without one no session is held, see "Which account a session is on"), then
 removes it (a stop before the end removes it at once; a removal that fails is tried five times and then reported as an error with exit status 1, the sessions being released when the file lapses). With `--test-only` only the sessions whose id starts with one of the given prefixes wait, so a try does not
 stop your other sessions:
 
@@ -327,6 +329,46 @@ not load user-level hooks (`docs/REFERENCE.md`, "Headless factory and AFK settin
 `OMC_AFK_INCLUDE_USER_SETTINGS=1` in the environment that launches OMC (the same document explains the trust this
 asks for: user-level hooks then run in unattended sessions), or register the entry in the settings of the project with
 `five-hour-guard-settings.py add --settings <project>/.claude/settings.local.json`.
+
+## Which account a session is on
+
+The guard names one account at a time: while a pause of one account is in force, the other accounts are not watched.
+Only the sessions of the account whose usage reading reached the threshold wait. The guard copies the `credentialIdentity` of
+that reading (a hash that OMC writes into the usage cache) into the pause file as `account`, and keeps it in the state file
+with the pause, so a restart keeps it too. A reading that shows another `credentialIdentity` while a pause is in force neither
+extends nor ends that pause (the guard logs that it saw another account, without the value). A reading with no identity is not
+judged by this. A pause that began on a reading with no identity has no `account` and holds no session.
+
+The hook works out the account of its session and holds a call only when that account is the `account` of the pause:
+
+- when `CLAUDE_CODE_OAUTH_TOKEN` is set, the account is the one OMC names for that token: the hash of the token, which matches a usage reading
+  written by a session with the same token. `CLAUDE_CODE_ACCOUNT_UUID` is not read then, even when it is set;
+- otherwise, when `CLAUDE_CODE_ACCOUNT_UUID` is set, the account is that UUID;
+- otherwise, when none of `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` is set, it is `oauthAccount.accountUuid`
+  of the `.claude.json` that Claude Code uses: `<CLAUDE_CONFIG_DIR>/.claude.json` when `CLAUDE_CONFIG_DIR` is set, else `~/.claude.json`.
+  The hook reads no other file. A `.claude.json` with no account in it means an unknown account, and the call passes;
+- otherwise the account is unknown, and so is the account of a session with an API key. A session with `apiKeyHelper` may be taken for
+  the account in `.claude.json`. An account that OMC knows only by e-mail or id is not held.
+
+From the UUID or the token the hook computes the hash as OMC does (`hashCredentialIdentity` in `src/hud/usage-api.ts`), once with a base URL of
+null and once with the value of `ANTHROPIC_BASE_URL` when that is set; the call is held when one of the results equals `account`. The
+hook reads `.claude.json` and never `.credentials.json`, and it writes neither the UUID nor the hash to its log.
+
+The hook passes a call when the pause file has no `account`, the account of the session is unknown, the account differs, or
+the file cannot be read or is not valid JSON. It asks again at every poll, so a switch of account while a call waits releases
+that call.
+
+A session of the exhausted account is not held when:
+
+- the reading was written by a session on `CLAUDE_CODE_OAUTH_TOKEN`: only sessions with that token wait, not the ones logged in to the same
+  account in another way;
+- the reading was written by a session logged in another way: a session on `CLAUDE_CODE_OAUTH_TOKEN` does not wait, even on the same account;
+- the reading was written by a session with `ANTHROPIC_BASE_URL` set: a session without that variable does not wait;
+- OMC took the account of the reading from another `.claude.json`. It looks in the configuration directory first and then in its parent, so an
+  old `~/.claude/.claude.json` with another account can name the reading when the stored login has no account of its own. Remove the old file.
+
+After the files of the guard are replaced, restart the guard and run `add` again. When the log then says `pause-no-account`, the stored pause
+comes from a version that did not know accounts: stop the guard, remove the `state_file` and start it again.
 
 ## Session exceptions
 
@@ -410,7 +452,7 @@ writes whatever larger value it is given.
 
 ## Other work during a pause
 
-The hook holds the tool calls of the sessions that load it. Work that spends the same window outside those sessions (a pool of
+The hook holds the tool calls of the sessions that load it and run on the account of the pause. Work that spends the same window outside those sessions (a pool of
 background workers, a scheduled job) goes on unless you stop it yourself. `pause_command` is the way to do that, off unless
 you set it:
 
@@ -512,7 +554,7 @@ A line the guard keeps when it loads the state is one the pause it names backs: 
   the prompt of the user either: a hook on `UserPromptSubmit` would keep every prompt unsent for as long as it waits.
 - The pause ends at the reset time plus `--margin`, or earlier when the cache shows a lower percentage. A cache that is
   stale at that moment ends the pause at `resume_at` (fail-open).
-- Not checked: whether the OMC status line keeps refreshing the usage cache while every session waits in the hook. The
+- Not checked: whether the OMC status line keeps refreshing the usage cache while the sessions of the account wait in the hook. The
   early resume and the extension of a pause need a fresh cache; a running `omc wait` keeps it fresh in any case.
 - A limit whose values the usage cache does not show gives no pause (a known blindness): the API can deny requests with
   "You've hit your weekly limit" while the cache still shows, say, a weekly percentage of 63 and no bucket for the model

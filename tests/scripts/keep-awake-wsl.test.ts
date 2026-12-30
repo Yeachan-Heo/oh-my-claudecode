@@ -52,7 +52,8 @@ function alive(pid: number): boolean {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat[stat.lastIndexOf(')') + 2] !== 'Z';
   } catch {
-    return true;
+    // No /proc outside Linux. On Linux the process was reaped after the check above.
+    return process.platform !== 'linux';
   }
 }
 

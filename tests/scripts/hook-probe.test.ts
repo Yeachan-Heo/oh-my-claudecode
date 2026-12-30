@@ -88,14 +88,19 @@ function isAlive(pid: number): boolean {
   try {
     return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
   } catch {
-    return true;
+    // No /proc outside Linux. On Linux the process was reaped after the check above.
+    return process.platform !== 'linux';
   }
 }
 
+/** A process seen dead once is dead: a second look can race with its parent reaping it, and would call it alive. */
 async function waitUntilDead(pid: number): Promise<boolean> {
   const deadline = Date.now() + 5000;
-  while (isAlive(pid) && Date.now() < deadline) await sleep(20);
-  return !isAlive(pid);
+  while (isAlive(pid)) {
+    if (Date.now() >= deadline) return false;
+    await sleep(20);
+  }
+  return true;
 }
 
 /** Reads the pids a hook wrote to `file`, retrying while the hook is still writing it. */
