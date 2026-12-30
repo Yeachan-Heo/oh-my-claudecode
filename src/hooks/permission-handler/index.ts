@@ -42,7 +42,17 @@ const SAFE_PATTERNS = [
 // environment reference. The arguments are checked separately in isSafeGhCommand().
 const GH_SAFE_COMMAND_PATTERN = /^gh (issue|pr) (view|list|status)(?=$| )/;
 const GH_SAFE_ACTIONS = new Set(['view', 'list', 'status']);
-const GH_OUTPUT_EXPRESSION_FLAGS = new Set(['--jq', '-q', '--template']);
+// The flags of these commands, by whether they take a value. Any other flag needs approval, including --repo and
+// --hostname, which choose another repository or host.
+const GH_VALUE_FLAGS = new Set([
+  '--app', '--assignee', '--author', '--base', '--head', '--jq', '--json', '--label', '--limit', '--mention',
+  '--milestone', '--search', '--state', '--template', '--type',
+  '-a', '-A', '-B', '-H', '-q', '-l', '-L', '-m', '-S', '-s', '-t',
+]);
+const GH_BOOLEAN_FLAGS = new Set([
+  '--comments', '--conflict-status', '--draft', '--help', '--web', '-c', '-d', '-h', '-w',
+]);
+const GH_OUTPUT_EXPRESSION_FLAGS = new Set(['--jq', '-q', '--template', '-t']);
 // jq's env/$ENV and Go template env helpers can read process environment values such as tokens.
 const GH_ENV_REFERENCE = /\benv\b/i;
 // A host/owner/repo path without a scheme, such as github.com/owner/repo/issues/1.
@@ -557,12 +567,54 @@ export function isSafeAutoApprovedCommand(command: string, cwd: string): boolean
     || isSafeRepoInspectionCommand(command, cwd);
 }
 
-function ghAttachedExpression(arg: string): string | null {
-  if (arg.startsWith('--jq=')) return arg.slice(5);
-  if (arg.startsWith('-q=')) return arg.slice(3);
-  if (arg.startsWith('-q') && !arg.startsWith('--') && arg.length > 2) return arg.slice(2);
-  if (arg.startsWith('--template=')) return arg.slice('--template='.length);
-  return null;
+/**
+ * Splits gh arguments as gh does: `--flag value`, `--flag=value`, and bundled short flags, where the first flag that
+ * takes a value gets the rest of the token (`-cqenv`, `-cq=env`) or the next one (`-cq env`). Null for an unknown flag
+ * or a missing value.
+ */
+function parseGhArguments(args: string[]): { positionals: string[]; values: Array<{ flag: string; value: string }> } | null {
+  const positionals: string[] = [];
+  const values: Array<{ flag: string; value: string }> = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg.startsWith('-') || arg === '-') {
+      positionals.push(arg);
+      continue;
+    }
+
+    let flag: string | undefined;
+    let attached: string | undefined;
+    if (arg.startsWith('--')) {
+      const equals = arg.indexOf('=');
+      const name = equals === -1 ? arg : arg.slice(0, equals);
+      if (GH_BOOLEAN_FLAGS.has(name)) continue;
+      flag = name;
+      attached = equals === -1 ? undefined : arg.slice(equals + 1);
+    } else {
+      for (let j = 1; j < arg.length; j += 1) {
+        const name = `-${arg[j]}`;
+        if (GH_BOOLEAN_FLAGS.has(name)) {
+          // `-w=false` gives the rest of the token to the boolean flag.
+          if (arg[j + 1] === '=') break;
+          continue;
+        }
+        flag = name;
+        const rest = arg.slice(j + 1);
+        attached = rest === '' ? undefined : rest.replace(/^=/, '');
+        break;
+      }
+      if (flag === undefined) continue;
+    }
+
+    if (!GH_VALUE_FLAGS.has(flag)) return null;
+    if (attached === undefined) {
+      i += 1;
+      if (i >= args.length) return null;
+      attached = args[i];
+    }
+    values.push({ flag, value: attached });
+  }
+  return { positionals, values };
 }
 
 function isSafeGhCommand(command: string): boolean {
@@ -579,51 +631,20 @@ function isSafeGhCommand(command: string): boolean {
     return false;
   }
 
-  const args = tokens.slice(3);
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === '') {
-      return false;
-    }
-
-    // Never let the command choose another repository or host. A short flag bundle such as -wRfoo
-    // can still carry -R, so reject any single-dash token containing R before its value.
-    if (
-      arg === '-R' ||
-      arg === '--repo' ||
-      arg === '--hostname' ||
-      arg.startsWith('--repo=') ||
-      arg.startsWith('--hostname=') ||
-      /^-[^-]*R/.test(arg)
-    ) {
-      return false;
-    }
-
-    // Full URLs and scheme-less host paths can send the request to a host named in the command.
-    if (
-      arg.includes('://') ||
-      arg.startsWith('//') ||
-      GH_HOST_PATH.test(arg) ||
-      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(arg)
-    ) {
-      return false;
-    }
-
-    if (GH_OUTPUT_EXPRESSION_FLAGS.has(arg)) {
-      const expression = args[i + 1] ?? '';
-      if (GH_ENV_REFERENCE.test(expression)) {
-        return false;
-      }
-      continue;
-    }
-
-    const attachedExpression = ghAttachedExpression(arg);
-    if (attachedExpression !== null && GH_ENV_REFERENCE.test(attachedExpression)) {
-      return false;
-    }
+  const parsed = parseGhArguments(tokens.slice(3));
+  if (!parsed) {
+    return false;
   }
 
-  return true;
+  // Full URLs and scheme-less host paths can send the request to a host named in the command. Only positional
+  // arguments name what to view; a search such as `is:open` is the value of a flag.
+  if (parsed.positionals.some((arg) => (
+    arg.includes('://') || arg.startsWith('//') || GH_HOST_PATH.test(arg) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(arg)
+  ))) {
+    return false;
+  }
+
+  return !parsed.values.some(({ flag, value }) => GH_OUTPUT_EXPRESSION_FLAGS.has(flag) && GH_ENV_REFERENCE.test(value));
 }
 
 /**

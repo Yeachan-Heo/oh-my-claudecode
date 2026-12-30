@@ -71,6 +71,20 @@ describe('permission-handler', () => {
         'gh pr list -R=owner/repo',
         'gh pr list -Rowner/repo',
         'gh pr list --hostname attacker.invalid',
+        // Short flags can be bundled: the last one takes the rest of the token or the next token.
+        'gh pr view 1 --json number -cq env',
+        'gh pr view 1 --json number -cqenv',
+        'gh pr view 1 --json number -cq=env',
+        'gh pr list --json number -dq env',
+        'gh pr status --json number -cq env.OMC_CANARY',
+        'gh issue view 1 --json number -wq env',
+        'gh pr list -wR attacker.invalid/owner/repo',
+        'gh pr list -wRowner/repo',
+        // The value of one flag does not hide the next flag.
+        'gh pr list --search --jq --jq env',
+        'gh pr list --unknown-flag',
+        'gh pr list -z',
+        'gh pr list --jq',
       ];
 
       unsafeGhCases.forEach((cmd) => {
@@ -88,6 +102,18 @@ describe('permission-handler', () => {
         'gh issue status',
         'gh pr list --json number --jq .number',
         'gh pr view 123 --json state,title --jq .state',
+        'gh pr list --search is:open',
+        'gh pr list -S is:open',
+        'gh pr list --search=is:open',
+        'gh pr list --search "is:open label:bug"',
+        'gh pr list -SReady',
+        'gh issue list --label area:team',
+        'gh issue list --label env',
+        'gh pr list --head user/Refactor',
+        'gh pr view 1 -c',
+        'gh pr view 1 -w=false',
+        'gh pr list -dL 5',
+        'gh pr status --json number -cq .createdBy',
       ];
 
       safeGhCases.forEach((cmd) => {
