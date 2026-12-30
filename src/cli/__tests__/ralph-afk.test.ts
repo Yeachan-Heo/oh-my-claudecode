@@ -10,11 +10,8 @@ vi.mock('../../hooks/session-end/spawn-next.js', async (importOriginal) => {
 });
 
 import { AFK_ALLOWED_TOOLS, AFK_INCLUDE_USER_SETTINGS_ENV, AFK_SPAWN_FLAGS } from '../../hooks/session-end/spawn-next.js';
-import { materializeRalphSkill, ralphAfkArgv, ralphCommand, ralphVerify as ralphVerifyBase, resolveFeedbackCommands, resolveFeedbackTimeoutMs, runFeedbackCommand, DEFAULT_FEEDBACK_TIMEOUT_MS, RALPH_AFK_FEEDBACK_ENV, RALPH_AFK_SESSION_COMMANDS } from '../commands/ralph.js';
-
-// These tests predate PRD feedback-command approval; they drive verify directly,
-// so auto-approve the fixture PRD. The approval contract has its own test file.
-const ralphVerify = (options: Parameters<typeof ralphVerifyBase>[0], directory?: string, now?: Date) => ralphVerifyBase({ approve: true, ...options }, directory, now);
+import { materializeRalphSkill, ralphAfkArgv, ralphCommand, resolveFeedbackCommands, resolveFeedbackTimeoutMs, runFeedbackCommand, DEFAULT_FEEDBACK_TIMEOUT_MS, RALPH_AFK_FEEDBACK_ENV, RALPH_AFK_SESSION_COMMANDS } from '../commands/ralph.js';
+import { approvedRalphVerify as ralphVerify } from '../../__tests__/helpers/ralph-approval.js';
 import * as fileLock from '../../lib/file-lock.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { Command } from 'commander';

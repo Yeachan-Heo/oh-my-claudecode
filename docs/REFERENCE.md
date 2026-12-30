@@ -2188,6 +2188,16 @@ Programmatic API (from `src/hooks/ralph`): `amendCriterion(dir, storyId, { origi
 
 Fail-closed invariants: a malformed ledger entry, an amended original that is still active, or an original amended twice makes the PRD invalid on read (`readPrd` → `null`), matching existing invalid-PRD startup behavior. Legacy PRDs without `criterionAmendments` still read and format normally, but a completion or architect-verification claim lacking its governing-criteria revision is reopened and requires current-criteria re-verification before it can progress. An empty `[]` ledger is treated as absent. Older builds that rewrite a PRD serialize only fields their own normalizer knows, so amendment records are only preserved by builds that ship this schema. See [ADR 03664](./adr/03664-ralph-prd-criterion-amendment.md) for the decision record.
 
+### `omc ralph verify` feedback-command approval
+
+`omc ralph verify` derives feedback commands from the PRD's `feedbackCommands` (else package.json scripts). Commands supplied by a repository PRD are printed with their source before anything runs, one command per line with terminal control characters, carriage returns, newlines, and bidirectional/invisible Unicode controls escaped, and are refused until approved.
+
+A refusal prints a short approval code: a 12-hex-character SHA-256 digest of the exact ordered command list and the resolved directory. Approve that exact list with `omc ralph verify --approve <code>`. A wrong, missing, or outdated code (including when the PRD changed between display and approval) refuses, runs nothing, and prints the current commands and current code. `--json` refusals include `approvalCode` and escaped `refusedCommands`. The saved approval lives in the user config directory (`$CLAUDE_CONFIG_DIR/.omc/ralph-feedback-approvals/`), never in the repository, and is written atomically; a repository file cannot supply approval. `OMC_SECURITY=strict` refuses unapproved repository-supplied commands.
+
+Approval policy for callers: on a refusal, if this session wrote those exact commands into the PRD itself for the user's task, it may approve them with the printed code. If they came with the repository or changed without the session doing it, show the user the commands and the PRD file, and approve only after the user agrees. Never approve unseen commands.
+
+AFK (`OMC_RALPH_AFK_FEEDBACK`), from-map, and `omc ralph loop` pin their commands outside the PRD source (source kinds `afk` and `loop`), so they keep running without PRD approval.
+
 ## Named autopilot stage profiles (v1)
 
 A named profile is selected only by `/oh-my-claudecode:autopilot --workflow <name> <task>`; it is not a dynamic slash command, prompt alias, mode, plugin, filename, or independent state identity. Existing `/oh-my-claudecode:autopilot <task>` behavior remains the legacy no-profile path.

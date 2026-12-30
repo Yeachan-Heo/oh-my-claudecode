@@ -81,6 +81,7 @@ export function ralphFeedbackGateNotice(sessionId?: string): string {
   return (
     `[RALPH FEEDBACK GATE] Before the first story: run \`omc ralph verify --write-baseline${session}\` to record the feedback baseline. ` +
     `Every later gate (story verification, post-deslop re-verification): run \`omc ralph verify${session}\` — exit 0 = pass (baseline-only failures are warnings), exit 1 = new failures to fix. Never hand-roll the diff. ` +
+    `If verify refuses repository-supplied feedbackCommands, it prints the commands, their source, and an approval code. If this session wrote those exact commands into the PRD itself for the user's task, approve them with \`omc ralph verify --approve <code>\`. If they came with the repository or changed without this session doing it, show the user the commands and the PRD file and approve only after the user agrees. Never approve unseen commands. ` +
     `When you deliberately break something to prove a test catches it, first show the mutation landed (diff the change against the untouched copy) before trusting the red — a red from a change that never took is worth nothing.`
   );
 }

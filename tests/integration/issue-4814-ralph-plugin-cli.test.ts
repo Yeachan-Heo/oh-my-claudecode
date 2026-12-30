@@ -84,7 +84,11 @@ describe('ralph verify in a plugin-only install (issue #4814)', () => {
     expect(omcProbe.error && 'code' in omcProbe.error ? omcProbe.error.code : undefined).toBe('ENOENT');
 
     writeFixture(project, 'FAIL env-specific baseline failure');
-    const baselineRun = runVerify(project, ['--write-baseline', '--approve', '--session', session], env);
+    const refusedRun = runVerify(project, ['--write-baseline', '--session', session], env);
+    expect(refusedRun.status).toBe(1);
+    const approvalCode = /approval code:\s*([0-9a-f]{12})\b/i.exec(`${refusedRun.stdout ?? ''}\n${refusedRun.stderr ?? ''}`)?.[1];
+    expect(approvalCode).toBeTruthy();
+    const baselineRun = runVerify(project, ['--write-baseline', '--approve', approvalCode ?? '', '--session', session], env);
     expect(baselineRun.status).toBe(0);
     const baselinePath = /baseline recorded at (.+)$/m.exec(baselineRun.stdout ?? '')?.[1]?.trim();
     expect(baselinePath).toBeTruthy();
@@ -116,6 +120,9 @@ describe('ralph AFK preflight uses the granted CLI form (issue #4814 follow-up)'
     expect(skill).toContain('OMC_RALPH_AFK_FEEDBACK');
     expect(skill).toContain('Bash(omc ralph verify:*)');
     expect(skill).not.toContain('command -v');
+    // The approval refusal keeps the session-authored vs repository-supplied rule visible.
+    expect(skill).toContain('--approve <code>');
+    expect(skill).toContain('Never approve unseen commands');
     // The non-AFK plugin-only fallback stays documented.
     expect(skill).toContain('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs');
   });

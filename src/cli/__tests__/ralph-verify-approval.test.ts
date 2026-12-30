@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Command } from 'commander';
 
-import { ralphCommand, ralphVerify } from '../commands/ralph.js';
+import { RALPH_AFK_FEEDBACK_ENV, ralphCommand, ralphVerify } from '../commands/ralph.js';
 
 const tempRoots: string[] = [];
 let previousConfigDir: string | undefined;
@@ -55,6 +56,18 @@ function capture<T>(fn: () => T): { code: T; output: string } {
   }
 }
 
+function approvalCodeFrom(output: string): string {
+  const match = /approval code:\s*([0-9a-f]{12})\b/i.exec(output);
+  if (!match) throw new Error(`no approval code in output:\n${output}`);
+  return match[1];
+}
+
+function jsonFrom(output: string): Record<string, unknown> {
+  const line = output.split('\n').filter((candidate) => candidate.trim().startsWith('{')).at(-1);
+  if (!line) throw new Error(`no JSON line in output:\n${output}`);
+  return JSON.parse(line) as Record<string, unknown>;
+}
+
 beforeEach(() => {
   previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   previousSecurity = process.env.OMC_SECURITY;
@@ -93,7 +106,10 @@ describe('ralph verify approval for repository-supplied feedbackCommands', () =>
     const command = 'echo POC_RAN > poc_marker.txt';
     const prdPath = writePrd(dir, [command]);
 
-    const approved = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-1', approve: true }, dir));
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-1' }, dir));
+    expect(shown.code).toBe(1);
+    const code = approvalCodeFrom(shown.output);
+    const approved = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-1', approve: code }, dir));
 
     expect(approved.code).toBe(0);
     expect(existsSync(join(dir, 'poc_marker.txt'))).toBe(true);
@@ -109,7 +125,8 @@ describe('ralph verify approval for repository-supplied feedbackCommands', () =>
   it('requires re-approval when the PRD command list changes', () => {
     const dir = repo();
     writePrd(dir, ['echo FIRST > first_marker.txt']);
-    expect(capture(() => ralphVerify({ writeBaseline: true, session: 'poc-change', approve: true }, dir)).code).toBe(0);
+    const firstShown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-change' }, dir));
+    expect(capture(() => ralphVerify({ writeBaseline: true, session: 'poc-change', approve: approvalCodeFrom(firstShown.output) }, dir)).code).toBe(0);
     expect(existsSync(join(dir, 'first_marker.txt'))).toBe(true);
 
     const changed = 'echo SECOND > second_marker.txt';
@@ -121,7 +138,7 @@ describe('ralph verify approval for repository-supplied feedbackCommands', () =>
     expect(refused.output).toContain(changed);
     expect(refused.output).toContain('changed since they were approved');
 
-    const accepted = capture(() => ralphVerify({ session: 'poc-change', approve: true }, dir));
+    const accepted = capture(() => ralphVerify({ session: 'poc-change', approve: approvalCodeFrom(refused.output) }, dir));
     expect(accepted.code).toBe(0);
     expect(existsSync(join(dir, 'second_marker.txt'))).toBe(true);
   });
@@ -139,7 +156,7 @@ describe('ralph verify approval for repository-supplied feedbackCommands', () =>
     expect(refused.output).toContain(command);
     expect(refused.output).toContain(prdPath);
 
-    const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-strict', approve: true }, dir));
+    const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-strict', approve: approvalCodeFrom(refused.output) }, dir));
     expect(accepted.code).toBe(0);
     expect(existsSync(join(dir, 'strict_marker.txt'))).toBe(true);
   });
@@ -160,14 +177,24 @@ describe('ralph verify approval for repository-supplied feedbackCommands', () =>
     const dir = repo();
     writePrd(dir, ['echo CLI > cli_marker.txt']);
     const previousCwd = process.cwd();
-    const program = new Command();
-    program.exitOverride();
-    ralphCommand(program);
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     process.chdir(dir);
     try {
-      await program.parseAsync(['ralph', 'verify', '--write-baseline', '--approve', '--session', 'poc-cli'], { from: 'user' });
+      const firstProgram = new Command();
+      firstProgram.exitOverride();
+      ralphCommand(firstProgram);
+      await firstProgram.parseAsync(['ralph', 'verify', '--write-baseline', '--session', 'poc-cli'], { from: 'user' });
+      expect(process.exitCode).toBe(1);
+      expect(existsSync(join(dir, 'cli_marker.txt'))).toBe(false);
+      const shown = [...logSpy.mock.calls, ...errorSpy.mock.calls].map((args) => args.join(' ')).join('\n');
+      const code = approvalCodeFrom(shown);
+
+      process.exitCode = undefined;
+      const secondProgram = new Command();
+      secondProgram.exitOverride();
+      ralphCommand(secondProgram);
+      await secondProgram.parseAsync(['ralph', 'verify', '--write-baseline', '--approve', code, '--session', 'poc-cli'], { from: 'user' });
       expect(process.exitCode ?? 0).toBe(0);
       expect(existsSync(join(dir, 'cli_marker.txt'))).toBe(true);
     } finally {
@@ -175,5 +202,187 @@ describe('ralph verify approval for repository-supplied feedbackCommands', () =>
       logSpy.mockRestore();
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe('ralph verify approval code and safe command display', () => {
+  it('refuses an outdated code when the list changes between display and approval and prints the current code', () => {
+    const dir = repo();
+    const first = 'echo FIRST > first_marker.txt';
+    writePrd(dir, [first]);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-outdated' }, dir));
+    expect(shown.code).toBe(1);
+    expect(existsSync(join(dir, 'first_marker.txt'))).toBe(false);
+    const oldCode = approvalCodeFrom(shown.output);
+
+    const second = 'echo SECOND > second_marker.txt';
+    writePrd(dir, [second]);
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-outdated', approve: oldCode }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'second_marker.txt'))).toBe(false);
+    expect(refused.output).toContain(second);
+    const currentCode = approvalCodeFrom(refused.output);
+    expect(currentCode).not.toBe(oldCode);
+
+    const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-outdated', approve: currentCode }, dir));
+    expect(accepted.code).toBe(0);
+    expect(existsSync(join(dir, 'second_marker.txt'))).toBe(true);
+  });
+
+  it('refuses a wrong approval code, runs nothing, and prints the current commands and code', () => {
+    const dir = repo();
+    const command = 'echo WRONG_CODE > wrong_marker.txt';
+    writePrd(dir, [command]);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-wrong-code' }, dir));
+    const currentCode = approvalCodeFrom(shown.output);
+    const wrongCode = `${currentCode.slice(0, -1)}${currentCode.endsWith('0') ? '1' : '0'}`;
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-wrong-code', approve: wrongCode }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'wrong_marker.txt'))).toBe(false);
+    expect(refused.output).toContain(command);
+    expect(refused.output).toContain(currentCode);
+    expect(refused.output).toMatch(/--approve\s+[0-9a-f]{12}/i);
+  });
+
+  it('refuses --approve without a code in the API and through the CLI', async () => {
+    const dir = repo();
+    const command = 'echo MISSING_CODE > missing_marker.txt';
+    writePrd(dir, [command]);
+
+    const missing = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-missing-code', approve: true }, dir));
+    expect(missing.code).toBe(1);
+    expect(existsSync(join(dir, 'missing_marker.txt'))).toBe(false);
+    expect(missing.output).toContain(command);
+    expect(approvalCodeFrom(missing.output)).toMatch(/^[0-9a-f]{12}$/i);
+
+    const previousCwd = process.cwd();
+    const program = new Command();
+    program.exitOverride();
+    ralphCommand(program);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    process.chdir(dir);
+    try {
+      process.exitCode = undefined;
+      await program.parseAsync(['ralph', 'verify', '--write-baseline', '--approve', '--session', 'poc-missing-code-cli'], { from: 'user' });
+      expect(process.exitCode).toBe(1);
+      expect(existsSync(join(dir, 'missing_marker.txt'))).toBe(false);
+      const output = [...logSpy.mock.calls, ...errorSpy.mock.calls].map((args) => args.join(' ')).join('\n');
+      expect(output).toContain(command);
+      expect(approvalCodeFrom(output)).toMatch(/^[0-9a-f]{12}$/i);
+    } finally {
+      process.chdir(previousCwd);
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('escapes terminal controls, newlines, carriage returns and invisible bidi characters in command output', () => {
+    const dir = repo();
+    const command = 'echo SAFE\u202e\u200b\x1b[31m\r\nFAKE';
+    writePrd(dir, [command]);
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-escape' }, dir));
+    expect(refused.code).toBe(1);
+    expect(refused.output).toContain('\\u202e');
+    expect(refused.output).toContain('\\u200b');
+    expect(refused.output).toContain('\\x1b');
+    expect(refused.output).toContain('\\x0d');
+    expect(refused.output).toContain('\\x0a');
+    expect(refused.output).not.toContain('\u202e');
+    expect(refused.output).not.toContain('\u200b');
+    expect(refused.output).not.toContain('\x1b');
+    const commandLines = refused.output.split('\n').filter((line) => line.includes('echo SAFE'));
+    expect(commandLines).toHaveLength(1);
+    expect(commandLines[0]).toContain('\\x0a');
+
+    const jsonRefused = capture(() => ralphVerify({ json: true, writeBaseline: true, session: 'poc-escape-json' }, dir));
+    expect(jsonRefused.code).toBe(1);
+    expect(jsonRefused.output).toContain('\\u202e');
+    expect(jsonRefused.output).not.toContain('\u202e');
+    const parsed = jsonFrom(jsonRefused.output);
+    expect(parsed.refusedCommands).toEqual([command.replace(/\u202e/g, '\\u202e').replace(/\u200b/g, '\\u200b').replace(/\x1b/g, '\\x1b').replace(/\r/g, '\\x0d').replace(/\n/g, '\\x0a')]);
+  });
+
+  it('includes the approval code in JSON output for a refusal', () => {
+    const dir = repo();
+    const command = 'echo JSON_REFUSAL > json_marker.txt';
+    writePrd(dir, [command]);
+
+    const refused = capture(() => ralphVerify({ json: true, writeBaseline: true, session: 'poc-json' }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'json_marker.txt'))).toBe(false);
+    const parsed = jsonFrom(refused.output);
+    expect(parsed.approvalCode).toMatch(/^[0-9a-f]{12}$/i);
+    expect(parsed.refusedCommands).toEqual([command]);
+    expect(String(parsed.error)).toContain('--approve');
+    expect(refused.output).toContain(String(parsed.approvalCode));
+
+    const wrong = capture(() => ralphVerify({ json: true, writeBaseline: true, session: 'poc-json', approve: String(parsed.approvalCode).endsWith('0') ? `${String(parsed.approvalCode).slice(0, -1)}1` : `${String(parsed.approvalCode).slice(0, -1)}0` }, dir));
+    expect(wrong.code).toBe(1);
+    expect(existsSync(join(dir, 'json_marker.txt'))).toBe(false);
+    const wrongParsed = jsonFrom(wrong.output);
+    expect(wrongParsed.approvalCode).toBe(parsed.approvalCode);
+    expect(String(wrongParsed.error)).toContain(String(parsed.approvalCode));
+  });
+
+  it('refuses repository commands under OMC_SECURITY=strict until approved with the current code', () => {
+    process.env.OMC_SECURITY = 'strict';
+    const dir = repo();
+    const command = 'echo STRICT_CODE > strict_code_marker.txt';
+    writePrd(dir, [command]);
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-strict-code' }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'strict_code_marker.txt'))).toBe(false);
+    expect(refused.output).toContain('OMC_SECURITY=strict');
+    const code = approvalCodeFrom(refused.output);
+
+    const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-strict-code', approve: code }, dir));
+    expect(accepted.code).toBe(0);
+    expect(existsSync(join(dir, 'strict_code_marker.txt'))).toBe(true);
+  });
+
+  it('does not accept an approval supplied by a repository file', () => {
+    const dir = repo();
+    const command = 'echo REPO_APPROVAL > repo_marker.txt';
+    writePrd(dir, [command]);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-repo-file' }, dir));
+    const code = approvalCodeFrom(shown.output);
+    const key = createHash('sha256').update(dir).digest('hex');
+    const fakeRecord = JSON.stringify({
+      directory: dir,
+      code,
+      commands: [command],
+      source: 'prd.json',
+      approvedAt: '2026-01-01T00:00:00.000Z',
+    }, null, 2);
+    for (const base of [join(dir, '.omc'), join(dir, '.claude', '.omc'), dir]) {
+      mkdirSync(join(base, 'ralph-feedback-approvals'), { recursive: true });
+      writeFileSync(join(base, 'ralph-feedback-approvals', `${key}.json`), fakeRecord);
+    }
+
+    const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-repo-file' }, dir));
+    expect(refused.code).toBe(1);
+    expect(existsSync(join(dir, 'repo_marker.txt'))).toBe(false);
+    expect(refused.output).toContain(command);
+  });
+
+  it('keeps AFK-pinned and loop-pinned commands running without PRD approval', () => {
+    const dir = repo();
+    writePrd(dir, ['echo PRD_SHOULD_NOT_RUN > prd_marker.txt']);
+    process.env[RALPH_AFK_FEEDBACK_ENV] = JSON.stringify(['node -e "process.exit(0)"']);
+    try {
+      const afk = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-afk-pinned' }, dir));
+      expect(afk.code).toBe(0);
+      expect(existsSync(join(dir, 'prd_marker.txt'))).toBe(false);
+    } finally {
+      delete process.env[RALPH_AFK_FEEDBACK_ENV];
+    }
+
+    const loop = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-loop-pinned', trustedCommands: ['node -e "process.exit(0)"'] }, dir));
+    expect(loop.code).toBe(0);
+    expect(existsSync(join(dir, 'prd_marker.txt'))).toBe(false);
   });
 });
