@@ -7,6 +7,7 @@ import { containedFsRepairCommand } from "../graph/runtime/native-contained-fs.j
  * A plugin installed from git has no contained-fs addon on macOS: native/*.node is git-ignored and the marketplace copy
  * carries none. Setup runs the package's postinstall script with --repair, which builds the addon even in a checkout that
  * has .git. The addon is checked again after the run. A failure is reported and never thrown, so setup goes on.
+ * `omc team` calls this before it starts a tmux-backed team, so the addon is built there too.
  */
 export function ensureContainedFsAddon(
   packageRoot: string,
