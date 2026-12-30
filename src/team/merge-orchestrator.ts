@@ -141,7 +141,7 @@ interface RetiredBaseEvidence {
   ontoSha: string;
   /** Retirement before a scratch merge; absent for rebase evidence. */
   kind?: 'rebase' | 'merge';
-  /** True when Git's own state showed the rebase running onto `ontoSha`, or this owner completed it cleanly onto that target. */
+  /** True when Git's own state showed the rebase running onto `ontoSha`, or this owner ran it cleanly while the leader stayed there. */
   observed?: boolean;
   /** The commit the rebase targeted, also when it is not in the leader. Absent when it could not be read. */
   target?: string;
@@ -1791,13 +1791,6 @@ export async function startMergeOrchestrator(
         try {
           // pre-rebase hooks receive the upstream name. Verify against its snapshot afterward.
           gitOutput(wtPath, 'rebase', leaderBranchName);
-          if (baseBeforeRebase && other.retiredBase) {
-            // Git completed this clean rebase here onto the recorded target. Save that completed
-            // attempt before any later Git read: without HEAD reflogs it is the proof a healthy
-            // later poll or successor validates against both tips.
-            other.retiredBase = { ...other.retiredBase, observed: true };
-            if (config.instanceId) persistState();
-          }
         } catch (err) {
           const stateDir = rebaseStateDir(wtPath);
           rebaseActive = Boolean(stateDir);
@@ -1873,6 +1866,13 @@ export async function startMergeOrchestrator(
         }
 
         const rebased = readTips(other);
+        if (baseBeforeRebase && other.retiredBase && rebased.leaderSha === tips.leaderSha
+            && isAncestor(tips.leaderSha, rebased.workerSha)) {
+          // The leader did not move, so this clean rebase landed on the recorded target. Save that before the
+          // reflog is read: without HEAD reflogs, a later poll or a successor has no other proof.
+          other.retiredBase = { ...other.retiredBase, observed: true };
+          if (config.instanceId) persistState();
+        }
         const rebaseEvidence = other.retiredBase ?? {
           originalSha: tips.workerSha,
           ontoSha: tips.leaderSha,

@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const fault = vi.hoisted(() => ({
   armed: false,
   hits: 0,
+  beforeRebase: undefined as (() => void) | undefined,
 }));
 
 async function withHeadReflogReadFault(importOriginal: () => Promise<unknown>) {
@@ -29,6 +30,21 @@ async function withHeadReflogReadFault(importOriginal: () => Promise<unknown>) {
 }
 vi.mock('node:fs', withHeadReflogReadFault);
 vi.mock('fs', withHeadReflogReadFault);
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    execFileSync: ((...args: Parameters<typeof actual.execFileSync>) => {
+      const gitArgs = args[1];
+      if (fault.beforeRebase && args[0] === 'git' && Array.isArray(gitArgs) && gitArgs[0] === 'rebase') {
+        const run = fault.beforeRebase;
+        fault.beforeRebase = undefined;
+        run();
+      }
+      return actual.execFileSync(...args);
+    }) as typeof actual.execFileSync,
+  };
+});
 
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 import { startMergeOrchestrator, type OrchestratorHandle } from '../merge-orchestrator.js';
@@ -40,6 +56,7 @@ describe('a clean fan-out rebase keeps its base retryable after a HEAD reflog re
   afterEach(async () => {
     fault.armed = false;
     fault.hits = 0;
+    fault.beforeRebase = undefined;
     try {
       await active?.drainAndStop();
     } finally {
@@ -193,6 +210,32 @@ describe('a clean fan-out rebase keeps its base retryable after a HEAD reflog re
     active = undefined;
 
     expect(isAncestor(repoRoot, rewrittenSha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(drained.unmerged).toContainEqual({ workerName: worker2.name, reason: 'worker-base-unknown' });
+  }, 30_000);
+
+  it('does not bring back leader work the rebase picked up after the leader tip was read', async () => {
+    const teamName = `fanout-reflog-eio-moved-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, handle, worker1Sha, worker2 } = await startFanOut(teamName);
+    // The leader advances between the recorded tip and the target Git resolves for the rebase.
+    const ref = `refs/heads/${fixture.leaderBranch}`;
+    fault.beforeRebase = () => {
+      git(repoRoot, 'update-ref', ref, git(repoRoot, 'commit-tree', `${ref}^{tree}`, '-p', ref, '-m', 'extra'));
+    };
+    fault.armed = true;
+    await handle.pollOnce();
+    expect(fault.hits).toBeGreaterThan(0);
+    fault.armed = false;
+    const extra = leaderSha(repoRoot, fixture.leaderBranch);
+    const before = git(repoRoot, 'rev-parse', `${extra}^`);
+    expect(git(repoRoot, 'log', '-1', '--format=%s', extra)).toBe('extra');
+    expect(isAncestor(repoRoot, worker1Sha, before)).toBe(true);
+    expect(isAncestor(repoRoot, extra, fixture.getBranchSha(worker2.branch))).toBe(true);
+
+    git(repoRoot, 'update-ref', ref, before);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(isAncestor(repoRoot, extra, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
     expect(drained.unmerged).toContainEqual({ workerName: worker2.name, reason: 'worker-base-unknown' });
   }, 30_000);
 });
