@@ -1,7 +1,10 @@
+import { spawn } from 'node:child_process';
+import { buildSync } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   claimSessionEndAction,
   claimSessionEndJob,
@@ -20,6 +23,7 @@ import {
   takeSessionEndDiscoveryPage,
   updateSessionEndActionPayload,
 } from '../cleanup-manifest.js';
+import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 
 const directories: string[] = [];
 beforeEach(() => {
@@ -58,6 +62,33 @@ function preparedAndSealed(directory: string, sessionId = 'session-a') {
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
   vi.unstubAllEnvs();
+});
+
+describe('job key shared by concurrent processes', () => {
+  it.each([['missing', undefined], ['empty', '']])('agrees on one key when several processes start with a %s one', async (_name, content) => {
+    const directory = project();
+    vi.stubEnv('OMC_HOME', join(directory, 'omc-home'));
+    const keyPath = getGlobalOmcStatePath('session-end-job.key');
+    mkdirSync(dirname(keyPath), { recursive: true });
+    if (content !== undefined) writeFileSync(keyPath, content);
+    const bundle = join(directory, 'manifest.mjs');
+    buildSync({
+      entryPoints: [fileURLToPath(new URL('../cleanup-manifest.ts', import.meta.url))], outfile: bundle, bundle: true, platform: 'node', format: 'esm',
+      banner: { js: "import { createRequire as bannerRequire } from 'node:module'; const require = bannerRequire(import.meta.url);" },
+    });
+    // Every child waits for the same moment, so they all find the key in the same state.
+    const script = `const m = await import(${JSON.stringify(new URL(`file://${bundle}`).href)}); const [directory, sessionId, at] = process.argv.slice(1);
+      while (Date.now() < Number(at)); process.exitCode = m.prepareCoreManifest(directory, sessionId, {}) ? 0 : 3;`;
+    const at = String(Date.now() + 1_500);
+    const sessions = Array.from({ length: 6 }, (_unused, index) => `process-${index}`);
+    const codes = await Promise.all(sessions.map((sessionId) => new Promise((resolve) => {
+      spawn(process.execPath, ['--input-type=module', '-e', script, directory, sessionId, at], { stdio: 'ignore', env: process.env }).once('exit', resolve);
+    })));
+
+    expect(codes).toEqual(sessions.map(() => 0));
+    expect(readFileSync(keyPath, 'utf8')).toMatch(/^[0-9a-f]{64}$/);
+    for (const sessionId of sessions) expect(readSessionEndJob(directory, sessionId)?.sessionId).toBe(sessionId);
+  }, 30_000);
 });
 
 describe('durable SessionEnd cleanup manifest', () => {
