@@ -58,6 +58,49 @@ describe('readRtf code pages of fonts', () => {
   });
 });
 
+describe('readRtf double-byte characters whose second byte is plain text', () => {
+  it.each([
+    { name: 'Shift-JIS', codepage: 932, body: "\\'83R\\'83s\\'81[", text: 'コピー' },
+    { name: 'GBK', codepage: 936, body: "\\'81@\\'d6\\'d0", text: '丂中' },
+    { name: 'Big5', codepage: 950, body: "\\'a4@\\'a4H", text: '一人' },
+  ])('reads $name', ({ codepage, body, text }) => {
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg${codepage} ${body}}`)).toBe(text);
+  });
+
+  it('reads a second byte that is an escaped backslash or brace', () => {
+    expect(rtfText("{\\rtf1\\ansi\\ansicpg932 \\'83\\\\\\'83\\{\\'83\\}}")).toBe('ソボマ');
+  });
+
+  it('keeps the letters after a complete character, a half-width kana and an invalid pair', () => {
+    expect(rtfText("{\\rtf1\\ansi\\ansicpg932 \\'83\\'52R \\'b1R \\'82@}")).toBe('コR ｱR \ufffd@');
+  });
+
+  it('does not join the bytes of two fonts, and joins only in the double-byte one', () => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset128 Mincho;}{\\f1\\fcharset238 Calibri;}}';
+    const body = "\\f0\\'83R\\f1\\'b3R\\f0\\'83\\f1 R";
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${fonts}${body}}`)).toBe('コłR\ufffdR');
+  });
+
+  it('keeps the letter after a byte of a Western font in a Japanese file', () => {
+    const fonts = '{\\fonttbl{\\f0\\fcharset0 Arial;}{\\f1\\fcharset128 Mincho;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${fonts}\\f0 caf\\'e9s {\\f1\\'83R}\\'e9s}`)).toBe('caf\ufffds コ\ufffds');
+  });
+
+  it('keeps the letter after a byte of a Western theme font of Word', () => {
+    const western = '{\\fonttbl{\\flominor\\f31506\\fbidi \\froman\\fcharset0\\fprq2 Century;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg932${western}\\f31506 caf\\'e9s}`)).toBe('caf\ufffds');
+  });
+
+  it('reads a Japanese theme font of Word in a Western file', () => {
+    const japanese = '{\\fonttbl{\\fdbminor\\f31505\\fbidi \\froman\\fcharset128\\fprq1 Mincho;}}';
+    expect(rtfText(`{\\rtf1\\ansi\\ansicpg1252${japanese}\\f31505 \\'83R}`)).toBe('コ');
+  });
+
+  it('keeps Western text as it is', () => {
+    expect(rtfText("{\\rtf1\\ansi\\ansicpg1252 caf\\'e9s \\'83R}")).toBe('cafés ƒR');
+  });
+});
+
 describe('pageOf with a table header larger than a page', () => {
   it('reads a row under a header that fills a page as a list of its cells, after the header', () => {
     const doc = newDocument();
