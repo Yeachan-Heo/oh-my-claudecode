@@ -364,7 +364,7 @@ describe('omc checkpoint rollback', () => {
     expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
   });
 
-  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps the entries of intent-to-add files whose directory loses its permissions during the restore, when the restore fails', async () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps the intent-to-add flag of a file whose directory loses its permissions during the restore, when the restore fails', async () => {
     const dir = makeRepo();
     mkdirSync(join(dir, 'sub'));
     writeFileSync(join(dir, 'sub', 'a.txt'), '0123456789');
@@ -388,9 +388,8 @@ describe('omc checkpoint rollback', () => {
 
     expect(process.exitCode).toBe(1);
     expect(output(error)).toContain('git restore failed');
-    // The entry under the directory without permissions comes back as recorded; the root file keeps its intent-to-add flag.
-    expect(git(dir, ['ls-files', '--', 'sub/a.txt'])).toBe('sub/a.txt');
-    expect(git(dir, ['ls-files', '--', 'root.txt'])).toBe('root.txt');
-    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A'])).toBe('root.txt');
+    expect(git(dir, ['ls-files', '--stage', '--', 'sub/a.txt'])).toMatch(/^100644 e69de29/);
+    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A']).split('\n').sort()).toEqual(['root.txt', 'sub/a.txt']);
+    expect(readFileSync(join(dir, 'sub', 'a.txt'), 'utf8')).toBe('0123456789');
   });
 });
