@@ -107,8 +107,10 @@ export function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unkn
 export function linuxProcCwd(pid: number): string | null {
   try {
     return readlinkSync(`/proc/${pid}/cwd`);
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return null;
+    throw error;
   }
 }
 
@@ -185,9 +187,18 @@ export function inspectScaleUpDescendants(
   const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
   const roots = normalizeProcessRoots(processRoots);
   const unrelated = new Set<number>();
+  const pendingUnknown = new Map<number, string>();
   for (let pass = 0; pass < PROC_SCAN_PASSES; pass += 1) {
-    const state = scanScaleUpDescendants(expected, minTicks, operationPid, unrelated, processGroups, roots);
+    const state = scanScaleUpDescendants(expected, minTicks, operationPid, unrelated, processGroups, roots, pendingUnknown);
     if (state !== null) return state;
+  }
+  const pendingPids = uniquePids(Array.from(pendingUnknown.keys()));
+  if (pendingPids.length > 0) {
+    return {
+      status: 'unknown',
+      pids: pendingPids,
+      reason: pendingUnknown.get(pendingPids[0]!) ?? 'proc_cwd_unreadable',
+    };
   }
   return { status: 'unknown', reason: 'proc_entries_changing' };
 }
@@ -213,7 +224,9 @@ function scanScaleUpDescendants(
   unrelated: Set<number>,
   processGroups: readonly number[],
   processRoots: readonly string[],
+  pendingUnknown: Map<number, string>,
 ): ScaleUpDescendantState | null {
+  pendingUnknown.clear();
   let entries: string[];
   try {
     entries = readdirSync('/proc');
@@ -319,24 +332,102 @@ function scanScaleUpDescendants(
     // A hook that cleared its environment and called setsid left both the marker and the recorded groups. It still
     // works in a root of this operation, in a session of its own, without a terminal. A session whose leader has
     // exited counts too. Everything else is unrelated, so cleanup can finish while terminals are open in the repository.
+    let cwd: string | null;
     try {
-      const cwd = linuxProcCwd(pid);
-      if (cwd !== null && processRoots.some((root) => pathIsWithinRoot(cwd, root))
-        && (current.session === pid || readLinuxProcStat(current.session) === null)
-        && !belongsToTerminal(pid)) {
-        unknown.push({ pid, reason: `proc_unmarked_in_operation_root:${pid}` });
+      cwd = linuxProcCwd(pid);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const denied = code === 'EACCES' || code === 'EPERM';
+      let recheck: ReturnType<typeof readLinuxProcStat> | undefined;
+      try {
+        recheck = readLinuxProcStat(pid);
+      } catch {
+        recheck = undefined;
+      }
+      if (recheck === undefined) {
+        pendingUnknown.set(pid, `proc_stat_recheck_unreadable:${pid}`);
         continue;
       }
+      if (!recheck || recheck.exiting || recheck.startTicks !== stat.startTicks) {
+        exited = true;
+        continue;
+      }
+      const owner = linuxProcUser(pid);
+      if (owner === 'gone') {
+        exited = true;
+        continue;
+      }
+      if (owner === 'other') {
+        unrelated.add(pid);
+        continue;
+      }
+      if (owner === 'unknown') {
+        pendingUnknown.set(pid, `proc_cwd_unreadable:${pid}`);
+        continue;
+      }
+      let terminal: boolean;
+      try {
+        terminal = belongsToTerminal(pid);
+      } catch {
+        pendingUnknown.set(pid, `proc_parent_unreadable:${pid}`);
+        continue;
+      }
+      if (terminal) {
+        unrelated.add(pid);
+        continue;
+      }
+      if (denied) {
+        // A permanently denied cwd of this user is unrelated when nothing readable ties it to the operation.
+        // An empty environment may be an exec race or a hook that cleared it, so it stays inconclusive.
+        if (raw === '') {
+          pendingUnknown.set(pid, `proc_cwd_denied:${pid}`);
+          continue;
+        }
+        unrelated.add(pid);
+        continue;
+      }
+      // Any other failure on a live own-user process in a session of its own without a terminal is inconclusive.
+      let ownSession: boolean;
+      try {
+        ownSession = recheck.session === pid || readLinuxProcStat(recheck.session) === null;
+      } catch {
+        pendingUnknown.set(pid, `proc_parent_unreadable:${pid}`);
+        continue;
+      }
+      if (ownSession) {
+        pendingUnknown.set(pid, `proc_cwd_unreadable:${pid}`);
+        continue;
+      }
+      unrelated.add(pid);
+      continue;
+    }
+    if (cwd === null) {
+      exited = true;
+      continue;
+    }
+    let cwdMatchesRoot = false;
+    let ownSession = false;
+    let terminal = false;
+    try {
+      cwdMatchesRoot = processRoots.some((root) => pathIsWithinRoot(cwd, root));
+      ownSession = current.session === pid || readLinuxProcStat(current.session) === null;
+      terminal = belongsToTerminal(pid);
     } catch {
       unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });
+      continue;
+    }
+    if (cwdMatchesRoot && ownSession && !terminal) {
+      unknown.push({ pid, reason: `proc_unmarked_in_operation_root:${pid}` });
       continue;
     }
     unrelated.add(pid);
   }
   if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
   if (unknown.length > 0) {
+    for (const [pid, reason] of pendingUnknown) unknown.push({ pid, reason });
     return { status: 'unknown', pids: uniquePids(unknown.map(({ pid }) => pid)), reason: unknown[0]!.reason };
   }
+  if (pendingUnknown.size > 0) return null;
   return exited ? null : { status: 'stopped' };
 }
 
