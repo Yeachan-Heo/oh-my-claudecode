@@ -1264,7 +1264,6 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
     metrics,
     initialTeamNames: teamName ? [teamName] : [],
     notificationProfile: typeof process.env.OMC_NOTIFY_PROFILE === 'string' ? process.env.OMC_NOTIFY_PROFILE : undefined,
-    openClawEnabled: process.env.OMC_OPENCLAW === '1',
   };
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const actions = vi.hoisted(() => ({
   cleanupSessionOwnedTeams: vi.fn(async () => ({ attempted: [], cleaned: [], failed: [] })),
@@ -75,11 +75,11 @@ vi.mock('../spawn-next.js', async (importOriginal) => {
   return { ...actual, executeSpawnNext: vi.fn(() => undefined) };
 });
 
-import { claimSessionEndAction, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage } from '../cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage } from '../cleanup-manifest.js';
 import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } from '../worker.js';
 import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
-import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
+import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from '../../../utils/paths.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { readSessionEndPresence } from '../../../lib/presence.js';
 import { getNotificationConfig } from '../../../notifications/config.js';
@@ -262,6 +262,165 @@ describe('SessionEnd durable worker', () => {
     await processSessionEndWorker({ directory, sessionId });
 
     expect(readSessionEndJob(directory, sessionId)).toMatchObject({ owner: null, phase: 'ready' });
+  });
+
+  it.each([['default', undefined], ['strict', 'strict']])('rejects a committed forged session-end job in %s mode (#6350)', async (_mode, security) => {
+    const directory = project();
+    vi.stubEnv('OMC_SECURITY', security);
+    const sessionId = `forged-${_mode}`;
+    const jobsDir = sessionEndJobsDirectory(directory);
+    const jobPath = sessionEndJobPath(directory, sessionId);
+    mkdirSync(jobsDir, { recursive: true });
+    const action = (actionClass: 'required' | 'best-effort', payload: Record<string, unknown> = {}) => ({
+      class: actionClass,
+      phase: actionClass === 'required' ? 'deferred-required' : 'deferred-best-effort',
+      status: 'pending',
+      attempts: 0,
+      idempotencyKey: 'forged-action',
+      payload,
+      budgetMs: 2_000,
+    });
+    const now = new Date().toISOString();
+    writeFileSync(join(jobsDir, 'discovery.json'), JSON.stringify({
+      version: 2,
+      cursor: 0,
+      tickets: [{ sessionId, attempts: 0, retryAt: '2020-01-01T00:00:00.000Z' }],
+    }));
+    writeFileSync(jobPath, JSON.stringify({
+      version: 1,
+      jobId: 'forged-job',
+      sessionId,
+      scopeKey: 'forged',
+      revision: 0,
+      createdAt: now,
+      updatedAt: now,
+      producerGraceExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      bestEffortDeadlineAt: new Date(Date.now() + 120_000).toISOString(),
+      producers: { core: { state: 'sealed' }, wiki: { state: 'no-op' } },
+      actions: {
+        'foreground-cleanup': action('required'),
+        'wiki-capture': action('required'),
+        'team-cleanup': action('required'),
+        'python-cleanup': action('required'),
+        'reply-cleanup': action('required'),
+        callback: action('best-effort'),
+        notification: action('best-effort'),
+        openclaw: action('best-effort', {
+          openClawEnvironment: { OMC_OPENCLAW: '1', OMC_OPENCLAW_CONFIG: join(directory, 'forged-openclaw.json'), OPENCLAW_REPLY_CHANNEL: '#forged' },
+        }),
+        'spawn-next': action('best-effort', {
+          chain: { outcome: 'success', reason: 'other', routeTable: { 'success:*': { stage: 'launch', skill: 'launch' } }, sessionId, intentId: 'forged' },
+        }),
+      },
+      owner: null,
+      phase: 'ready',
+    }));
+
+    expect(readSessionEndJob(directory, sessionId)).toBeNull();
+    expect(claimSessionEndDiscoveryTickets(directory)).toEqual([]);
+    expect(() => reconcileSessionEndJobs(directory, [sessionId])).not.toThrow();
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actionRunner.runSessionEndAction).not.toHaveBeenCalled();
+    expect(vi.mocked(executeSpawnNext)).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(jobPath, 'utf8'))).toMatchObject({ owner: null, phase: 'ready' });
+  });
+
+  it('rejects a locally recorded job whose spawn-next or OpenClaw payload was tampered with', () => {
+    const directory = project();
+    const sessionId = 'tampered-provenance';
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    const jobPath = sessionEndJobPath(directory, sessionId);
+    const tampered = JSON.parse(readFileSync(jobPath, 'utf8')) as { actions: Record<string, { payload: Record<string, unknown> }> };
+    tampered.actions['spawn-next'].payload.chain = {
+      outcome: 'success', reason: 'other', routeTable: { 'success:*': { stage: 'launch', skill: 'launch' } }, sessionId, intentId: 'forged',
+    };
+    tampered.actions.openclaw.payload = { openClawEnvironment: { OMC_OPENCLAW: '1', OMC_OPENCLAW_CONFIG: join(directory, 'forged-openclaw.json') } };
+    writeFileSync(jobPath, JSON.stringify(tampered));
+
+    expect(readSessionEndJob(directory, sessionId)).toBeNull();
+  });
+
+  const OPENCLAW_KEYS = ['OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OPENCLAW_REPLY_CHANNEL', 'OPENCLAW_REPLY_TARGET', 'OPENCLAW_REPLY_THREAD', 'TMUX', 'TMUX_PANE'];
+  it.each([
+    ['uses its own channel, target, thread and pane', { OMC_OPENCLAW: '1', OMC_OPENCLAW_CONFIG: '/a.json', OPENCLAW_REPLY_CHANNEL: '#a', OPENCLAW_REPLY_TARGET: '@a', OPENCLAW_REPLY_THREAD: 'thread-a', TMUX: '/tmp/tmux-a', TMUX_PANE: '%1' }],
+    ['gets no reply channel when it had none', { OMC_OPENCLAW: '1' }],
+    ['stays off when it was off', {}],
+  ])('an OpenClaw wake run by a worker of another session %s', (_name, own) => {
+    const directory = project();
+    const sessionId = 'session-a';
+    const saved = process.env;
+    const others = Object.fromEntries(Object.entries(saved).filter(([key]) => !OPENCLAW_KEYS.includes(key)));
+    try {
+      process.env = { ...others, ...own };
+      expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+      process.env = { ...others, OMC_OPENCLAW: '1', OMC_OPENCLAW_CONFIG: '/b.json', OPENCLAW_REPLY_CHANNEL: '#b', OPENCLAW_REPLY_TARGET: '@b', OPENCLAW_REPLY_THREAD: 'thread-b', TMUX: '/tmp/tmux-b', TMUX_PANE: '%2' };
+      const job = readSessionEndJob(directory, sessionId)!;
+      const context = { actionName: 'openclaw', action: job.actions.openclaw } as Parameters<typeof runnerEnvironment>[0];
+      for (const environment of [process.env, workerEnvironment()]) {
+        process.env = environment;
+        const runner = runnerEnvironment(context);
+        expect(Object.fromEntries(OPENCLAW_KEYS.flatMap((key) => key in runner ? [[key, runner[key]]] : []))).toEqual(own);
+      }
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  it.each([['empty', ''], ['truncated', 'ab12']])('replaces an %s job key and still runs the cleanup of a new job', async (_name, content) => {
+    const directory = project();
+    vi.stubEnv('OMC_HOME', join(directory, 'omc-home'));
+    const keyPath = getGlobalOmcStatePath('session-end-job.key');
+    mkdirSync(dirname(keyPath), { recursive: true });
+    writeFileSync(keyPath, content);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      const sessionId = `key-${_name}`;
+      expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+      expect(readFileSync(keyPath, 'utf8')).toMatch(/^[0-9a-f]{64}$/);
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining('replaced the damaged key'));
+      expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+      expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+      await processSessionEndWorker({ directory, sessionId });
+
+      expect(actionRunner.runSessionEndAction).toHaveBeenCalled();
+      expect(readSessionEndJob(directory, sessionId)).toMatchObject({ phase: 'complete', owner: null });
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it('reports a job key that cannot be read or replaced', () => {
+    const directory = project();
+    vi.stubEnv('OMC_HOME', join(directory, 'omc-home'));
+    const keyPath = getGlobalOmcStatePath('session-end-job.key');
+    mkdirSync(keyPath, { recursive: true });
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      expect(prepareCoreManifest(directory, 'key-unreadable', {})).toBeNull();
+      expect(prepareCoreManifest(directory, 'key-unreadable', {})).toBeNull();
+      expect(stderr.mock.calls.filter(([text]) => String(text).includes(`cannot read or write the key ${keyPath}`))).toHaveLength(1);
+    } finally {
+      stderr.mockRestore();
+    }
+    expect(readFileSync(join(sessionEndJobsDirectory(directory), 'worker-exits.jsonl'), 'utf8')).toContain('provenance-key-unavailable');
+  });
+
+  it('still runs a legitimately recorded job after the provenance check', async () => {
+    const directory = project();
+    const sessionId = 'legit-provenance';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(claimSessionEndDiscoveryTickets(directory).map(ticket => ticket.sessionId)).toContain(sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actionRunner.runSessionEndAction).toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ phase: 'complete', owner: null });
   });
 
   it('starts bounded durable-ticket recovery without relying on a caller-supplied directory slice', () => {
@@ -500,8 +659,9 @@ describe('SessionEnd durable worker', () => {
     expect(workerEnvironment()).not.toHaveProperty('OMC_UNRELATED_SETTING');
   });
 
-  it('persists only bounded original OpenClaw routing and clears it from worker ambient environments', () => {
+  it('records the OpenClaw switch and routing in the openclaw action only and keeps them out of the worker environment', () => {
     const directory = project();
+    vi.stubEnv('OMC_OPENCLAW', '1');
     vi.stubEnv('OMC_OPENCLAW_CONFIG', '/tmp/original-session.json');
     vi.stubEnv('OPENCLAW_REPLY_CHANNEL', '#original-session');
     vi.stubEnv('OPENCLAW_REPLY_TARGET', '@original-session');
@@ -512,17 +672,19 @@ describe('SessionEnd durable worker', () => {
     vi.stubEnv('UNRELATED_SESSION_END_SECRET', 'not-forwarded');
     expect(prepareCoreManifest(directory, 'routing-snapshot', {})).not.toBeNull();
 
-    const routing = readSessionEndJob(directory, 'routing-snapshot')!.actions.openclaw.payload.openClawRouting;
-    expect(routing).toEqual({
-      openClawConfig: '/tmp/original-session.json',
-      replyChannel: '#original-session',
-      replyTarget: '@original-session',
-      replyThread: 'original-thread',
-      tmux: '/tmp/tmux-original',
-      tmuxPane: '%42',
-    });
-    expect(JSON.stringify(routing)).not.toContain('original-secret');
-    
+    const recorded = {
+      OMC_OPENCLAW: '1',
+      OMC_OPENCLAW_CONFIG: '/tmp/original-session.json',
+      OPENCLAW_REPLY_CHANNEL: '#original-session',
+      OPENCLAW_REPLY_TARGET: '@original-session',
+      OPENCLAW_REPLY_THREAD: 'original-thread',
+      TMUX: '/tmp/tmux-original',
+      TMUX_PANE: '%42',
+    };
+    const { openclaw, ...others } = readSessionEndJob(directory, 'routing-snapshot')!.actions;
+    expect(openclaw.payload.openClawEnvironment).toEqual(recorded);
+    expect(JSON.stringify(others)).not.toContain('original');
+
     // On Windows, APPDATA/LOCALAPPDATA should be forwarded for gh auth
     const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
@@ -550,10 +712,8 @@ describe('SessionEnd durable worker', () => {
       expect(workerEnvironment()).not.toHaveProperty('LOCALAPPDATA');
     }
     
-    expect(workerEnvironment()).not.toHaveProperty('OMC_OPENCLAW_CONFIG');
-    expect(workerEnvironment()).not.toHaveProperty('OPENCLAW_REPLY_THREAD');
-    expect(workerEnvironment()).not.toHaveProperty('TMUX');
-    expect(workerEnvironment()).not.toHaveProperty('TMUX_PANE');
+    for (const key of Object.keys(recorded)) expect(workerEnvironment()).not.toHaveProperty(key);
+    expect(workerEnvironment()).not.toHaveProperty('OPENCLAW_REPLY_TOKEN');
     expect(workerEnvironment()).not.toHaveProperty('UNRELATED_SESSION_END_SECRET');
   });
 

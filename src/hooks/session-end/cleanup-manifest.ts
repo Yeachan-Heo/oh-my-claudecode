@@ -1,8 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { createHash, randomUUID } from 'crypto';
-import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
+import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 export type SessionEndActionName = 'foreground-cleanup' | 'wiki-capture' | 'team-cleanup' | 'python-cleanup' | 'reply-cleanup' | 'callback' | 'notification' | 'openclaw' | 'spawn-next';
@@ -31,31 +32,14 @@ export interface SessionEndJobV1 {
    * the cause is unrecoverable from the artifact.
    */
   recoverableFailure?: { reason: string; releasedAt: string; ownerNonce?: string };
+  /** Machine-local HMAC over the job, keyed outside the repository, proving this machine wrote it (#6350). */
+  provenance?: string;
 }
 
-export interface OpenClawRoutingSnapshot {
-  openClawConfig?: string;
-  replyChannel?: string;
-  replyTarget?: string;
-  replyThread?: string;
-  tmux?: string;
-  tmuxPane?: string;
-}
-
-function openClawRoutingSnapshot(): OpenClawRoutingSnapshot {
-  const values: Array<[keyof OpenClawRoutingSnapshot, string]> = [
-    ['openClawConfig', 'OMC_OPENCLAW_CONFIG'],
-    ['replyChannel', 'OPENCLAW_REPLY_CHANNEL'],
-    ['replyTarget', 'OPENCLAW_REPLY_TARGET'],
-    ['replyThread', 'OPENCLAW_REPLY_THREAD'],
-    ['tmux', 'TMUX'],
-    ['tmuxPane', 'TMUX_PANE'],
-  ];
-  return Object.fromEntries(values.flatMap(([property, environment]) => process.env[environment] === undefined ? [] : [[property, process.env[environment]]])) as OpenClawRoutingSnapshot;
-}
-
-function withOpenClawRouting(payload: Record<string, unknown>): Record<string, unknown> {
-  return { ...payload, openClawRouting: openClawRoutingSnapshot() };
+/** The switch and routing of an OpenClaw wake. They belong to the session that ends; tokens are never stored. */
+export const OPENCLAW_ENVIRONMENT_KEYS = ['OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OPENCLAW_REPLY_CHANNEL', 'OPENCLAW_REPLY_TARGET', 'OPENCLAW_REPLY_THREAD', 'TMUX', 'TMUX_PANE'] as const;
+function openClawEnvironmentSnapshot(): Record<string, string> {
+  return Object.fromEntries(OPENCLAW_ENVIRONMENT_KEYS.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
 }
 
 const ACTIONS: Array<[SessionEndActionName, 'required' | 'best-effort']> = [
@@ -128,7 +112,78 @@ function withLock<T>(file: string, body: () => T): T {
   if (fd === undefined) throw new Error('session-end-manifest-lock-timeout');
   try { return body(); } finally { fs.closeSync(fd); try { const holder = JSON.parse(fs.readFileSync(lock, 'utf8')) as ManifestLock; if (holder.nonce === nonce) fs.unlinkSync(lock); } catch { /* missing or replaced lock is not ours to remove */ } }
 }
-function readPath(jobPath: string): SessionEndJobV1 | null { try { return JSON.parse(fs.readFileSync(jobPath, 'utf8')) as SessionEndJobV1; } catch { return null; } }
+const PROVENANCE_KEY_FILE = 'session-end-job.key';
+const reportedKeyProblems = new Set<string>();
+
+/** Detached workers have no stderr, so the same line also goes to the worker record next to the jobs. */
+function reportProvenanceKey(jobsDirectory: string, reason: string, message: string): void {
+  const text = `[omc] session end: ${message}`;
+  if (reportedKeyProblems.has(text)) return;
+  reportedKeyProblems.add(text);
+  process.stderr.write(`${text}\n`);
+  appendWorkerRecord(jobsDirectory, { reason, message });
+}
+
+/** The stored key, or undefined when there is none or its content is not a key (a crash or a full disk can leave it empty). */
+function readProvenanceKey(keyPath: string): { key?: string; exists: boolean } {
+  try {
+    const key = fs.readFileSync(keyPath, 'utf8').trim();
+    return /^[0-9a-f]{64}$/.test(key) ? { key, exists: true } : { exists: true };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return { exists: false };
+  }
+}
+
+/**
+ * User-owned key outside the repository; a committed job cannot carry a valid HMAC without it. A missing or damaged key is
+ * written under a lock and moved into place whole, so concurrent processes agree on one key and never read a partial one.
+ * It is read on every use: another process may have replaced a damaged key.
+ */
+function sessionEndProvenanceKey(jobsDirectory: string): string {
+  const keyPath = getGlobalOmcStatePath(PROVENANCE_KEY_FILE);
+  try {
+    const stored = readProvenanceKey(keyPath);
+    if (stored.key) return stored.key;
+    fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
+    return withLock(keyPath, () => {
+      const current = readProvenanceKey(keyPath);
+      if (current.key) return current.key;
+      const created = randomBytes(32).toString('hex');
+      atomicWriteFileSync(keyPath, created);
+      if (current.exists) reportProvenanceKey(jobsDirectory, 'provenance-key-replaced', `replaced the damaged key ${keyPath}; unfinished jobs signed with the old key are skipped`);
+      return created;
+    });
+  } catch (error) {
+    reportProvenanceKey(jobsDirectory, 'provenance-key-unavailable', `cannot read or write the key ${keyPath} (${error instanceof Error ? error.message : String(error)}); cleanup jobs cannot run until this is fixed`);
+    throw error;
+  }
+}
+
+function jobProvenanceDigest(jobPath: string, job: object): string {
+  return createHmac('sha256', sessionEndProvenanceKey(path.dirname(jobPath))).update(JSON.stringify(job)).digest('hex');
+}
+
+function writeSignedJob(jobPath: string, job: SessionEndJobV1): SessionEndJobV1 {
+  const unsigned: SessionEndJobV1 = { ...job };
+  delete unsigned.provenance;
+  const signed: SessionEndJobV1 = { ...unsigned, provenance: jobProvenanceDigest(jobPath, unsigned) };
+  atomicWriteJsonSync(jobPath, signed);
+  return signed;
+}
+
+function readPath(jobPath: string): SessionEndJobV1 | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(jobPath, 'utf8')) as SessionEndJobV1 | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.provenance !== 'string') return null;
+    const { provenance, ...unsigned } = parsed;
+    const expected = jobProvenanceDigest(jobPath, unsigned);
+    const actualBytes = Buffer.from(provenance, 'utf8');
+    const expectedBytes = Buffer.from(expected, 'utf8');
+    if (actualBytes.length !== expectedBytes.length || !timingSafeEqual(actualBytes, expectedBytes)) return null;
+    return parsed;
+  } catch { return null; }
+}
 function discoveryPath(directory: string): string { return path.join(sessionEndJobsDirectory(directory), DISCOVERY_FILE); }
 function readIndex(file: string): DiscoveryIndex {
   try {
@@ -169,9 +224,9 @@ function casSessionEndJob(directory: string, sessionId: string, expectedRevision
       mutate(current);
       const next: SessionEndJobV1 = { ...current, revision: current.revision + 1, updatedAt: nowIso() };
       if (isManifestTerminal(next) && next.phase !== 'complete') { next.phase = 'complete'; next.completion = { completedAt: next.updatedAt, terminalDigest: digest({ producers: next.producers, actions: next.actions }), terminalRevision: next.revision }; }
-      atomicWriteJsonSync(jobPath, next);
+      const signed = writeSignedJob(jobPath, next);
       const reread = readPath(jobPath);
-      if (!reread || reread.revision !== next.revision || digest(reread) !== digest(next)) throw new Error('session-end-manifest-reread-mismatch');
+      if (!reread || reread.revision !== next.revision || digest(reread) !== digest(signed)) throw new Error('session-end-manifest-reread-mismatch');
       terminal = reread.phase === 'complete';
       return reread;
     });
@@ -234,7 +289,9 @@ export function prepareSessionEndManifest(directory: string, sessionId: string, 
 }
 
 export function prepareCoreManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
-  const durablePayload = withOpenClawRouting(payload);
+  const durablePayload = payload;
+  const openClawPayload = { ...payload, openClawEnvironment: openClawEnvironmentSnapshot() };
+  const payloadFor = (name: string): Record<string, unknown> => name === 'openclaw' ? openClawPayload : durablePayload;
   let jobPath: string; try { jobPath = sessionEndJobPath(directory, sessionId); } catch { return null; }
   try {
     let written = false;
@@ -253,18 +310,18 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         if (existing.producers.core.state !== 'absent') {
           if (missing.length === 0) return existing;
           const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
-          for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, durablePayload, sessionId, existing.jobId);
-          atomicWriteJsonSync(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
+          for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
+          writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
         }
         const next = { ...existing, producers: { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } }, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
-        for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, durablePayload, sessionId, existing.jobId);
+        for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
         // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
-        for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = durablePayload; action.idempotencyKey = digest([name, sessionId, durablePayload, existing.jobId]); }
-        atomicWriteJsonSync(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
+        for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = payloadFor(name); action.idempotencyKey = digest([name, sessionId, action.payload, existing.jobId]); }
+        writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
-      const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, durablePayload, sessionId, jobId)])) as SessionEndJobV1['actions'];
+      const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];
       const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
-      atomicWriteJsonSync(jobPath, job); written = true; return readPath(jobPath);
+      writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
     return result;
@@ -314,13 +371,13 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
         if (payload) actions['wiki-capture'].payload = payload; else { actions['wiki-capture'].status = 'completed'; actions['wiki-capture'].completedAt = now; }
         const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
-        atomicWriteJsonSync(jobPath, job); written = true; return readPath(jobPath);
+        writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
       }
       if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;
       const now = nowIso(); const next = structuredClone(existing); next.revision++; next.updatedAt = now;
       next.producers.wiki = payload ? { state: 'sealed', intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' } : { state: 'no-op', sealedAt: now, sealedBy: 'wiki-producer' };
       if (payload) next.actions['wiki-capture'].payload = payload; else { next.actions['wiki-capture'].status = 'completed'; next.actions['wiki-capture'].completedAt = now; }
-      atomicWriteJsonSync(jobPath, next); written = true; return readPath(jobPath);
+      writeSignedJob(jobPath, next); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
     return result;
@@ -336,7 +393,8 @@ export function reapStaleSessionEndOwner(directory: string, sessionId: string, e
  */
 export function releaseSessionEndJob(directory: string, sessionId: string, nonce: string, generation: number, reason = 'worker-released'): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (!job.owner || job.owner.nonce !== nonce || job.owner.leaseGeneration !== generation) throw new Error('release-conflict'); for (const action of Object.values(job.actions)) { if (action.status !== 'claimed' || !action.runner || action.runner.phase !== 'reserved') continue; action.status = 'pending'; action.attempts--; action.claimantNonce = undefined; action.runner = undefined; } job.owner = null; if (job.phase !== 'complete') { job.phase = 'recoverable-failure'; job.recoverableFailure = { reason, releasedAt: nowIso(), ownerNonce: nonce }; } }); }
 /** Evidence for a worker that exits still owning its job: it cannot be written to the manifest it failed to release (#4844). */
-export function recordSessionEndWorkerExit(directory: string, entry: Record<string, unknown>): void { try { const file = path.join(sessionEndJobsDirectory(directory), WORKER_EXITS_FILE); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.appendFileSync(file, `${JSON.stringify({ at: nowIso(), ...entry })}\n`); } catch { /* best effort evidence only */ } }
+function appendWorkerRecord(jobsDirectory: string, entry: Record<string, unknown>): void { try { fs.mkdirSync(jobsDirectory, { recursive: true }); fs.appendFileSync(path.join(jobsDirectory, WORKER_EXITS_FILE), `${JSON.stringify({ at: nowIso(), ...entry })}\n`); } catch { /* best effort evidence only */ } }
+export function recordSessionEndWorkerExit(directory: string, entry: Record<string, unknown>): void { try { appendWorkerRecord(sessionEndJobsDirectory(directory), entry); } catch { /* best effort evidence only */ } }
 export function updateSessionEndJob(directory: string, sessionId: string, expectedOwner: string, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (job.owner?.nonce !== expectedOwner || job.phase === 'complete') throw new Error('owner-conflict'); mutate(job); }); }
 export function claimSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, deadlineAt: number): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (!action || !['pending', 'retryable'].includes(action.status) || action.claimantNonce) throw new Error('action-claim-conflict'); if (action.class === 'best-effort' && action.attempts > 0) { action.status = 'expired'; action.lastOutcomeCode = 'delivery-attempted'; return; } if ((action.class === 'required' && (action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS || Date.now() >= Date.parse(job.bestEffortDeadlineAt))) || (action.class === 'best-effort' && Date.now() >= Date.parse(job.bestEffortDeadlineAt))) { action.status = 'expired'; action.lastOutcomeCode = action.class === 'required' ? action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS ? 'required-attempt-limit' : 'required-deadline-expired' : 'deadline-expired'; return; } action.status = 'claimed'; action.attempts++; action.claimantNonce = ownerNonce; action.claimedAt = nowIso(); action.runner = { attempt: action.attempts, runnerNonce: randomUUID(), phase: 'reserved', deadlineAt: new Date(deadlineAt).toISOString() }; }); }
 export function markSessionEndActionRunner(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, phase: 'started' | 'armed' | 'result-recorded'): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.runner?.runnerNonce !== runnerNonce) throw new Error('runner-phase-conflict'); action.runner.phase = phase; }); }
@@ -351,7 +409,9 @@ export function claimSessionEndDiscoveryTickets(directory: string, limit = 4, le
       const ticket = index.tickets[(index.cursor + offset) % index.tickets.length];
       if (ticket.acknowledgedAt) continue;
       const job = readSessionEndJob(directory, ticket.sessionId);
-      if (job?.phase === 'complete' || (job && isManifestTerminal(job))) { ticket.acknowledgedAt = nowIso(); ticket.claimNonce = undefined; ticket.leaseExpiresAt = undefined; continue; }
+      // A ticket whose job is missing or fails machine-local provenance is foreign to this machine (#6350): skip it.
+      if (!job) continue;
+      if (job.phase === 'complete' || isManifestTerminal(job)) { ticket.acknowledgedAt = nowIso(); ticket.claimNonce = undefined; ticket.leaseExpiresAt = undefined; continue; }
       const leased = ticket.leaseExpiresAt && Date.parse(ticket.leaseExpiresAt) > now;
       if (leased || Date.parse(ticket.retryAt) > now) continue;
       const nonce = randomUUID(); ticket.claimNonce = nonce; ticket.leaseExpiresAt = new Date(now + leaseMs).toISOString(); claimed.push({ sessionId: ticket.sessionId, nonce });
