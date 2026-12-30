@@ -1636,6 +1636,7 @@ const PLUGIN_SYNC_PAYLOAD = [
   'bin',
   'hooks',
   'scripts',
+  'native',
   'skills',
   'agents',
   'commands',

@@ -63,6 +63,8 @@ import {
   type ProcessIdentityObservation,
 } from "./team-owner-epoch.js";
 import { getNativeContainedFs } from "../graph/runtime/native-contained-fs.js";
+import { ensureContainedFsAddon } from "../installer/contained-fs-addon.js";
+import { getPackageDir } from "../utils/package-dir.js";
 import {
   describeStartupReadyTimeout,
   resolveStartupReadyTimeoutMs,
@@ -2952,8 +2954,13 @@ export async function createTeamSession(
   // before it can touch a server. Native-unavailable platforms must not leave
   // an empty private server held without an ownership token. CMUX has its own
   // provider identity and is intentionally excluded.
-  if (!inCmux && !herdrBackend && !currentStrictProcessStartIdentity()) {
-    throw strictIdentityUnavailableError(process.platform);
+  if (!inCmux && !herdrBackend) {
+    // A plugin install has no native addon on macOS: native/*.node is git-ignored and npm postinstall does not run.
+    // Build it before the strict identity probe refuses, so omc team works without a prior omc setup.
+    ensureContainedFsAddon(getPackageDir(), (message) => console.error(message));
+    if (!currentStrictProcessStartIdentity()) {
+      throw strictIdentityUnavailableError(process.platform);
+    }
   }
   let tmuxServerIdentity: TmuxServerIdentity | undefined;
   let freshDetachedServerIdentity: TmuxServerIdentity | undefined;
