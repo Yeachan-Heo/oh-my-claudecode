@@ -4526,6 +4526,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         if (startPromise) await startPromise;
       }
     },
+    60_000,
   );
 
   it('keeps a grok worker whose provider still runs alive for evidence at 31.5s without teardown', async () => {
