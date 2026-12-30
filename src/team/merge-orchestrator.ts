@@ -1428,8 +1428,9 @@ export async function startMergeOrchestrator(
    * history or was the worker's own; it never falls back to a stale snapshot. A target that never was in
    * the leader is not reported as landed: it can be the worker's unmerged work. The retired base is restored
    * only when the worker tip still contains the original commit and ancestry confirms it.
-   * Throws when Git's data cannot be read; the caller then keeps the evidence. A malformed HEAD reflog is
-   * reported as `malformedReflog`, because a rebase this process just ran can still be verified without it.
+   * Throws when Git's data cannot be read; the caller then keeps the evidence. A reflog that cannot prove the
+   * rewrite (malformed, expired before reaching originalSha, or showing a rewrite without reaching it) is reported
+   * as `unproven`, because a rebase this process just ran can still be verified without it.
    */
   function resolveRewrittenBase(
     evidence: {
@@ -1446,7 +1447,7 @@ export async function startMergeOrchestrator(
     leaderSha: string,
     worktreePath: string,
     workerBranch: string,
-  ): { base?: string; landedOnto?: string; malformedReflog?: true } {
+  ): { base?: string; landedOnto?: string; unproven?: true } {
     const merged = evidence.mergeRetired;
     if (merged && isAncestor(merged.originalSha, leaderSha)) {
       // The merge retired before this rebase is still in the leader, so an unchanged worker continues from its tip:
@@ -1457,7 +1458,7 @@ export async function startMergeOrchestrator(
       return {};
     }
     const entries = readHeadReflog(worktreePath);
-    if (!entries) return { malformedReflog: true };
+    if (!entries) return { unproven: true };
     if (entries.length === 0) {
       // Without a reflog, a worker tip that still contains the original commit, but nothing the rebase target
       // would have added, shows that the rebase was refused, aborted or quit and rewrote nothing. The worker may
@@ -1489,18 +1490,19 @@ export async function startMergeOrchestrator(
     }
     if (!entries.some((entry) => entry.oldSha === evidence.originalSha || entry.newSha === evidence.originalSha)) {
       // A partially expired reflog may still have entries after the saved tip without reaching it. An append-only
-      // handoff is still proven by the saved tip and leader witness while the surviving entries show no rewrite.
-      if (reflogEntriesShowRewrite(entries)) return {};
+      // handoff is still proven by the saved tip and leader witness while the surviving entries show no rewrite; a
+      // rewrite it cannot attribute leaves the outcome unproven.
+      if (reflogEntriesShowRewrite(entries)) return { unproven: true };
       const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
-      if (!savedLeaderSha || !baseSha) return {};
+      if (!savedLeaderSha || !baseSha) return { unproven: true };
       return isAncestor(originalSha, workerSha) && isAncestor(savedLeaderSha, leaderSha)
         && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
         ? { base: baseSha }
-        : {};
+        : { unproven: true };
     }
     const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
-    if (!proof) return {};
+    if (!proof) return { unproven: true };
     // The last leader commit a rebase targeted that is still in the worker's history is the base the rewrite landed on.
     let landed: string | undefined;
     for (const target of proof.fromLeader) {
@@ -1555,8 +1557,8 @@ export async function startMergeOrchestrator(
         entry.workerWorktreePath,
         entry.workerBranch,
       );
-      // A malformed reflog cannot prove the rewrite yet; keep the base fenced for the next poll.
-      if (resolved.malformedReflog) return;
+      // A reflog that cannot prove the rewrite yet cannot settle the pending base; keep it fenced for the next poll.
+      if (resolved.unproven) return;
       if (resolved.base) {
         entry.baseSha = resolved.base;
         entry.pendingBase = undefined;
@@ -1619,6 +1621,8 @@ export async function startMergeOrchestrator(
         wtPath,
         entry.workerBranch,
       );
+      // A reflog that cannot prove the outcome keeps the retired evidence for a later poll.
+      if (resolved.unproven) return false;
       if (resolved.base) {
         entry.baseSha = resolved.base;
         if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
@@ -1925,8 +1929,9 @@ export async function startMergeOrchestrator(
         // With core.logAllRefUpdates=false there is no HEAD reflog to prove the target on later recovery.
         // Within this process we just rebased and re-read the tips: accept the snapshot only when the leader
         // did not move and its tip is an ancestor of the rebased branch. Recovery after a restart stays unknown.
-        const headReflog = resolved.base ? undefined : readHeadReflog(wtPath);
-        if (!resolved.base && (!headReflog || headReflog.length === 0)
+        // A reflog that cannot prove the rewrite must not be treated as an absent reflog.
+        const headReflog = resolved.unproven || resolved.base ? undefined : readHeadReflog(wtPath);
+        if (!resolved.unproven && !resolved.base && (!headReflog || headReflog.length === 0)
             && rebased.leaderSha === tips.leaderSha
             && isAncestor(tips.leaderSha, rebased.workerSha)) {
           other.baseSha = tips.leaderSha;
@@ -2370,7 +2375,7 @@ export async function startMergeOrchestrator(
         entry.workerBranch,
       );
       // The reflog may be readable again on a later poll, so keep the evidence as after a failed read.
-      if (resolved.malformedReflog) throw new Error('HEAD reflog is malformed');
+      if (resolved.unproven) throw new Error('HEAD reflog cannot prove the rebase outcome');
       if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
       if (resolved.base) entry.baseSha = resolved.base;
     } catch {
