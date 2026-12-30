@@ -2,7 +2,7 @@
  * The state of a bundle and the enable and disable plans. Everything here is a pure function of the panel model and the catalog:
  * nothing is written. The screen and the `bundle` commands show the plan; the changes go to `applyChangesWith`, the one write path.
  */
-import type { BundleView, Catalog, Change, Effect, PanelModel, SwitchId } from './types.js';
+import type { Catalog, Change, Effect, PanelModel, SwitchId } from './types.js';
 /** Options of a plan. `picks` chooses routes of `one` and `any` (and of `uses` with several ids); `with` and `without` name parts and add-ons; `also` turns off what is kept. */
 export interface PlanOptions {
     picks?: string[];
@@ -77,10 +77,6 @@ export interface BundlePlan {
     /** The first 12 hex characters of a SHA-256 of the plan without texts and revisions. */
     code: string;
 }
-/** The bundle as the list, the screen and the JSON show it. */
-export declare function bundleView(model: PanelModel, catalog: Catalog, id: string): BundleView;
-/** The pairs of the catalog that would both be on after the changes, when one of them is turned on by a change. */
-export declare function conflictsAfter(model: PanelModel, catalog: Catalog, changes: readonly Change[]): PlanWarning[];
 /**
  * The plan of turning a bundle on or off. Nothing is written: `changes` go to `applyChangesWith` as one batch, so each one compares
  * with the same starting value. `needs-pick` means a route must be chosen first; `invalid` names the problem in `problem`.

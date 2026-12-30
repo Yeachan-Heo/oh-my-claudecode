@@ -4,7 +4,8 @@
  * show, enable and disable actions here and in `omc features show`, which reads the guides; the other commands never load it.
  */
 import { Command } from 'commander';
-import { bundleView, planBundle, } from '../../features/feature-panel/bundle-plan.js';
+import { bundleView } from '../../features/feature-panel/bundle-plan-state.js';
+import { planBundle, } from '../../features/feature-panel/bundle-plan.js';
 import { REGISTRY, variableOf } from '../../features/feature-panel/registry.js';
 import { applyChangesWith, loadBundlePanelWith, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
 import { readUserSettingsEnv } from '../../features/whats-new/index.js';

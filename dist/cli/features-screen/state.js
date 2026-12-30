@@ -5,7 +5,8 @@
  * Changes only collect in `pending`. They leave the screen in one `save` command, and that command comes from one place: the
  * `y` key of the confirmation, once its last line has been on the screen.
  */
-import { conflictsAfter, planBundle, } from '../../features/feature-panel/bundle-plan.js';
+import { conflictsAfter } from '../../features/feature-panel/bundle-plan-assembly.js';
+import { planBundle, } from '../../features/feature-panel/bundle-plan.js';
 import { boardOf, bundleRowsOf, bundleTop, controlOfSwitch, homeRows, homeTop, isSelectableBundle, isSelectableHome, limitedKeysOf, pickRows, rowKey, savedViewOf, searchRows, sectionStarts, selectableAt, selectableCount, waitingOf, } from './rows.js';
 export function initialState(model, catalog) {
     return {

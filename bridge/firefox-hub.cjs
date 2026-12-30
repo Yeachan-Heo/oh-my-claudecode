@@ -5457,8 +5457,15 @@ async function startHub({
     void task.then(() => rescues.delete(task));
   }
   async function bringUp(agent) {
-    if (firefoxRunning(dataDir)) {
-      const taken = await adopt({ dataDir });
+    const running2 = firefoxRunning(dataDir);
+    if (running2 || process.platform === "darwin") {
+      let taken = null;
+      try {
+        taken = await adopt({ dataDir });
+      } catch (error) {
+        if (running2) throw error;
+        console.error(`omc-browser: no Firefox was taken over: ${error.message}`);
+      }
       if (taken) {
         await setUp(taken, false);
         return taken;

@@ -25242,7 +25242,39 @@ function remerge(repoRoot, base, commit, ontoSha) {
   if (conflicts.length === 0) return "same";
   return driverSettles(repoRoot, conflicts, ontoSha) ? "altered" : "conflict";
 }
-var import_node_child_process12, import_node_fs16, import_node_os4, import_node_path18, MAX_BUFFER;
+function addedLines(repoRoot, from, to) {
+  const lines = /* @__PURE__ */ new Set();
+  let inHunk = false;
+  for (const line of git2(
+    repoRoot,
+    "diff-tree",
+    "-r",
+    "-p",
+    "--text",
+    "--unified=0",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--ignore-submodules=none",
+    from,
+    to
+  ).toString("utf-8").split("\n")) {
+    if (line.startsWith("@@")) inHunk = true;
+    else if (line.startsWith("diff ")) inHunk = false;
+    else if (inHunk && line.startsWith("+") && line.trim() !== "+") lines.add(line.slice(1).trim());
+  }
+  return lines;
+}
+function addsLinesOf(repoRoot, commits, base, tip) {
+  const added = addedLines(repoRoot, base, tip);
+  return commits.some((commit) => {
+    const lines = Array.from(addedLines(repoRoot, `${commit}^`, commit));
+    const telling = lines.filter((line) => line.length >= TELLING_LINE_LENGTH);
+    return (telling.length > 0 ? telling : lines).some((line) => added.has(line));
+  });
+}
+var import_node_child_process12, import_node_fs16, import_node_os4, import_node_path18, MAX_BUFFER, TELLING_LINE_LENGTH;
 var init_undone_change = __esm({
   "src/team/undone-change.ts"() {
     "use strict";
@@ -25251,6 +25283,7 @@ var init_undone_change = __esm({
     import_node_os4 = require("node:os");
     import_node_path18 = require("node:path");
     MAX_BUFFER = 256 * 1024 * 1024;
+    TELLING_LINE_LENGTH = 8;
   }
 });
 
@@ -25819,8 +25852,10 @@ async function startMergeOrchestrator(config) {
   function copyWasUndone(commits, mergedSha, leaderSha) {
     return commits.some((sha) => remerge(config.repoRoot, `${sha}^`, sha, leaderSha) === "altered") && mergeBases(mergedSha, leaderSha).some((base) => remerge(config.repoRoot, base, mergedSha, leaderSha) !== "same");
   }
-  function stillInWorker(commits, workerSha) {
-    return commits.some((sha) => remerge(config.repoRoot, sha, `${sha}^`, workerSha) !== "same");
+  function stillInWorker(commits, { workerSha, leaderSha }) {
+    if (commits.some((sha) => remerge(config.repoRoot, sha, `${sha}^`, workerSha) !== "same")) return true;
+    const bases = mergeBases(workerSha, leaderSha);
+    return bases.length === 0 || bases.some((base) => addsLinesOf(config.repoRoot, commits, base, workerSha));
   }
   function carriesWithdrawnWork(outsideLeader, workerSha, leaderSha) {
     let workerPatches;
@@ -25832,8 +25867,8 @@ async function startMergeOrchestrator(config) {
         for (const patchId of recordedPatches.ids) {
           if (!workerPatches.ids.has(patchId)) continue;
           leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
-          if (!leaderPatches.ids.has(patchId)) return true;
-          if (copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha) && stillInWorker(commitsWithPatch(workerPatches, patchId), workerSha)) return true;
+          const gone = !leaderPatches.ids.has(patchId) || copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha);
+          if (gone && stillInWorker(commitsWithPatch(workerPatches, patchId), { workerSha, leaderSha })) return true;
         }
       }
       for (const base of sharedBases) {
@@ -25894,7 +25929,8 @@ async function startMergeOrchestrator(config) {
         const workerCommit = copies[0];
         if (!workerCommit) continue;
         const exactId = patchSetNotIn(undoneTip, leaderSha).byCommit.get(undoneCommit);
-        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId) && !(copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha) && stillInWorker(copies, workerSha))) continue;
+        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId) && !copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha)) continue;
+        if (!stillInWorker(copies, { workerSha, leaderSha })) continue;
         return { workerCommit, undoneCommit };
       }
     }

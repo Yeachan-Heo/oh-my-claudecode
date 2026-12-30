@@ -6,3 +6,8 @@ export type RemergeResult = 'same' | 'altered' | 'conflict';
  * merge driver settles it.
  */
 export declare function remerge(repoRoot: string, base: string, commit: string, ontoSha: string): RemergeResult;
+/**
+ * Whether the change `base..tip` adds a line, in any file, that one of these commits added. Finds work that was moved to
+ * another file. A common line can match by chance, so this may only hold a worker.
+ */
+export declare function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean;

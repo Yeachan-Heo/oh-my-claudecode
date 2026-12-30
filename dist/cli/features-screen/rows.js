@@ -3,7 +3,8 @@
  * bundle numbers and states come from `bundleView`, the feature states from the model with the waiting changes applied. Nothing
  * here counts a state a second time, and nothing here changes the state.
  */
-import { bundleView, planBundle } from '../../features/feature-panel/bundle-plan.js';
+import { bundleView } from '../../features/feature-panel/bundle-plan-state.js';
+import { planBundle } from '../../features/feature-panel/bundle-plan.js';
 import { changeText, controlsOf, EFFECT_ORDER, EFFECT_TEXT, effectsOf, effectsWhen, featureById, featuresIn, gapText, listItems, modelNow, needsCheck, plural, searchFeatures, stateWord, } from './state.js';
 const boards = new WeakMap();
 export function boardOf(state) {

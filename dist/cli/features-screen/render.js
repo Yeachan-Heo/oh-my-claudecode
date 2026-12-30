@@ -5,7 +5,7 @@
  * makes some terminals wrap the line or lose the character.
  */
 import { Chalk } from 'chalk';
-import { conflictsAfter } from '../../features/feature-panel/bundle-plan.js';
+import { conflictsAfter } from '../../features/feature-panel/bundle-plan-assembly.js';
 import { padToWidth, sliceByWidth, stringWidth, stripAnsi, truncateToWidth } from '../../utils/string-width.js';
 import { aboutOf, boardOf, bundleRowsOf, bundlesStopped, conflictsOf, homeRows, isSelectableBundle, isSelectableHome, kindsText, LACKS, lacksOf, outlineOf, pickRows, placeOf, placeTexts, savedViewOf, selectableAt, standaloneOf, waitingOf, } from './rows.js';
 import { changeText, controlsOf, EFFECT_TEXT, effectsOf, effectsWhen, featureById, featuresIn, gapText, listItems, modeText, needsCheck, openConditions, leftLine, pendingChanges, plural, SOURCE_TEXT, stateWord, pendingAsChanges, } from './state.js';

@@ -72,7 +72,7 @@ import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import { formatMergeConflictForLeader, formatRebaseConflictForWorker, } from './conflict-mailbox.js';
 import { isHookPaused, pauseHookViaSentinel, resumeHookViaSentinel, } from './worker-commit-cadence.js';
 import { loadMergedTips, mergedTipRef, pinMergedTip, pinPendingMergedTip, unpinMergedTip } from './merge-tip-refs.js';
-import { remerge } from './undone-change.js';
+import { addsLinesOf, remerge } from './undone-change.js';
 const OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const HEX_SHA = /^[0-9a-f]+$/;
 const liveServiceOwners = new Map();
@@ -807,16 +807,22 @@ export async function startMergeOrchestrator(config) {
         return commits.some((sha) => remerge(config.repoRoot, `${sha}^`, sha, leaderSha) === 'altered')
             && mergeBases(mergedSha, leaderSha).some((base) => remerge(config.repoRoot, base, mergedSha, leaderSha) !== 'same');
     }
-    /** True when the worker still has the change of one of its commits: taking it out would alter the worker or conflict. */
-    function stillInWorker(commits, workerSha) {
-        return commits.some((sha) => remerge(config.repoRoot, sha, `${sha}^`, workerSha) !== 'same');
+    /**
+     * True when the worker still has the change of one of its commits: taking it out would alter the worker or conflict, or
+     * the worker would add its lines to the leader from another file, where it moved them.
+     */
+    function stillInWorker(commits, { workerSha, leaderSha }) {
+        if (commits.some((sha) => remerge(config.repoRoot, sha, `${sha}^`, workerSha) !== 'same'))
+            return true;
+        const bases = mergeBases(workerSha, leaderSha);
+        return bases.length === 0 || bases.some((base) => addsLinesOf(config.repoRoot, commits, base, workerSha));
     }
     /**
      * True when the worker carries a change from a recorded tip that is not in the leader.
      * Commits already shared by id are checked first; patch ids then catch rebased or
      * cherry-picked copies with new commit ids. A change present on the leader again as a
-     * copied commit counts as restored and does not hold the worker, unless the leader undid that copy too and the
-     * worker still has the change.
+     * copied commit counts as restored and does not hold the worker, unless the leader undid that copy too.
+     * A change that the worker took out itself does not hold it either.
      */
     function carriesWithdrawnWork(outsideLeader, workerSha, leaderSha) {
         let workerPatches;
@@ -829,10 +835,9 @@ export async function startMergeOrchestrator(config) {
                     if (!workerPatches.ids.has(patchId))
                         continue;
                     leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
-                    if (!leaderPatches.ids.has(patchId))
-                        return true;
-                    if (copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha)
-                        && stillInWorker(commitsWithPatch(workerPatches, patchId), workerSha))
+                    const gone = !leaderPatches.ids.has(patchId)
+                        || copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha);
+                    if (gone && stillInWorker(commitsWithPatch(workerPatches, patchId), { workerSha, leaderSha }))
                         return true;
                 }
             }
@@ -919,10 +924,12 @@ export async function startMergeOrchestrator(config) {
                 if (!workerCommit)
                     continue;
                 const exactId = patchSetNotIn(undoneTip, leaderSha).byCommit.get(undoneCommit);
-                // The leader has a copy: it counts as restored, unless the leader undid it and the worker still has the edit. The
-                // worker's own commit is checked too, because an edit near the undone lines can make the recorded one conflict.
+                // A copy in the leader counts as restored, unless the leader undid it. The worker's own commit is checked too,
+                // because an edit near the undone lines can make the recorded one conflict.
                 if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId)
-                    && !(copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha) && stillInWorker(copies, workerSha)))
+                    && !copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha))
+                    continue;
+                if (!stillInWorker(copies, { workerSha, leaderSha }))
                     continue;
                 return { workerCommit, undoneCommit };
             }

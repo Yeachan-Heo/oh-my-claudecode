@@ -125320,10 +125320,7 @@ var init_state_root = __esm({
   }
 });
 
-// src/features/feature-panel/bundle-plan.ts
-function offByYouNoteOf(view2) {
-  return view2.offByUser ? OFF_BY_YOU_NOTE : void 0;
-}
+// src/features/feature-panel/bundle-plan-state.ts
 function viewOf(model, id) {
   const view2 = model.features.find((candidate) => candidate.id === id);
   if (view2 === void 0) throw new Error(`unknown feature: ${id}`);
@@ -125504,6 +125501,20 @@ function viewOfBundle(model, catalog2, b) {
     notes: notesOf(model, b)
   };
 }
+function isOnNow(model, id) {
+  if (id.startsWith("option:")) return optionOf(model, id.slice("option:".length)).view.state === "on";
+  return viewOf(model, id).state === "on";
+}
+var SESSION_OLD_NOTE2;
+var init_bundle_plan_state = __esm({
+  "src/features/feature-panel/bundle-plan-state.ts"() {
+    "use strict";
+    init_registry();
+    SESSION_OLD_NOTE2 = "This session still holds an earlier value; start a new session. If your shell sets it, change it there.";
+  }
+});
+
+// src/features/feature-panel/bundle-plan-assembly.ts
 function fromOf(view2) {
   return view2.mode === void 0 ? view2.state : `${view2.state}, ${view2.mode}`;
 }
@@ -125573,26 +125584,110 @@ function memberDraft(model, m, to, order, note) {
     note: [note, listNote].filter((text18) => text18 !== void 0).join(" ") || void 0
   });
 }
-function problemOf(b, to, options) {
-  const routeIds = new Set(b.choices.filter((choice) => choice.pick !== "all").flatMap((choice) => choice.of.map((item) => item.feature)));
-  const usesIds = new Set(b.uses.flatMap((use) => use.anyOf));
-  const partIds = new Set(b.choices.filter((choice) => choice.pick === "all").flatMap((choice) => choice.of.map((item) => item.feature)));
-  const addonIds = new Set(b.addons.map((item) => item.feature));
-  const coreIds = new Set(b.core.map((item) => item.feature));
-  for (const id of options.also ?? []) {
-    if (!routeIds.has(id) && !partIds.has(id) && !addonIds.has(id) && !coreIds.has(id)) return `${id} is not a feature of this bundle.`;
+function conflictsAfter(model, catalog2, changes) {
+  const featureChange = /* @__PURE__ */ new Map();
+  for (const change2 of changes) if ("feature" in change2.target) featureChange.set(change2.target.feature, change2);
+  const before = (id) => viewOf(model, id).state === "on";
+  const after = (id) => {
+    const change2 = featureChange.get(id);
+    if (change2 === void 0) return before(id);
+    if (change2.to === "on") return true;
+    if (change2.to === "off") return false;
+    return viewOf(model, id).whenUnset.state === "on";
+  };
+  const known = (id) => model.features.some((feature) => feature.id === id);
+  return catalog2.conflicts.flatMap((pair2) => {
+    if (!known(pair2.a) || !known(pair2.b)) return [];
+    const bothOn = after(pair2.a) && after(pair2.b);
+    const turnedOn = after(pair2.a) && !before(pair2.a) || after(pair2.b) && !before(pair2.b);
+    if (!bothOn || !turnedOn) return [];
+    const titles = [viewOf(model, pair2.a).title, viewOf(model, pair2.b).title];
+    return [{ a: pair2.a, b: pair2.b, titles, text: `${titles[0]} and ${titles[1]}: ${pair2.text}` }];
+  });
+}
+function codeOf(plan) {
+  const json = JSON.stringify({
+    bundle: plan.bundle,
+    to: plan.to,
+    rows: plan.rows.map((row) => [row.id, row.to, row.mode ?? null, row.from]),
+    left: plan.left.map((item) => item.id),
+    consent: plan.consent.map((group7) => [group7.kind, group7.items.map((item) => item.id)]),
+    warnings: plan.warnings.map((warning) => [warning.a, warning.b])
+  });
+  return (0, import_node_crypto60.createHash)("sha256").update(json).digest("hex").slice(0, 12);
+}
+function assemble(input) {
+  const { drafts } = input;
+  const changed = /* @__PURE__ */ new Map();
+  for (const draft of drafts) changed.set(draft.id, draft.change.to === "on" ? "on" : "off");
+  const metByPlan = (id) => changed.get(id) === "on" || changed.get(id) === void 0 && isOnNow(input.model, id);
+  const planned = drafts.map((draft) => ({
+    id: draft.id,
+    to: draft.change.to,
+    ...draft.change.mode === void 0 ? {} : { mode: draft.change.mode }
+  }));
+  const gapsOfDraft = (draft) => {
+    const { target: target2 } = draft.change;
+    if (draft.change.to !== "on" || !("feature" in target2) || input.model.gapsAfter === void 0) return draft.gaps;
+    return input.model.gapsAfter(target2.feature, planned);
+  };
+  const rows = drafts.map((draft) => ({
+    ...draft.row,
+    missing: gapsOfDraft(draft).filter((gap) => !(gap.kind === "switch" && (gap.anyOf ?? []).some(metByPlan))).map((gap) => gap.text)
+  }));
+  const consent = ["costs-money", "removes-protection"].flatMap((kind2) => {
+    const items = drafts.flatMap((draft) => {
+      const hit = draft.consent.find((entry2) => entry2.kind === kind2);
+      return hit === void 0 ? [] : [{ id: draft.id, title: draft.title, role: draft.role, text: hit.text }];
+    });
+    return items.length === 0 ? [] : [{ kind: kind2, items }];
+  });
+  const changes = drafts.map((draft) => draft.change);
+  const warnings = conflictsAfter(input.model, input.catalog, changes);
+  const plan = {
+    bundle: input.bundle,
+    to: input.to,
+    status: input.status,
+    rows,
+    changes,
+    left: input.left,
+    byHand: input.byHand,
+    questions: input.questions,
+    consent,
+    warnings
+  };
+  return { ...plan, code: codeOf(plan) };
+}
+function invalidPlan(bundle, to, problem2) {
+  const plan = {
+    bundle,
+    to,
+    status: "invalid",
+    problem: problem2,
+    rows: [],
+    changes: [],
+    left: [],
+    byHand: [],
+    questions: [],
+    consent: [],
+    warnings: []
+  };
+  return { ...plan, code: codeOf(plan) };
+}
+var import_node_crypto60, LIST_NOTE, CATEGORY;
+var init_bundle_plan_assembly = __esm({
+  "src/features/feature-panel/bundle-plan-assembly.ts"() {
+    "use strict";
+    import_node_crypto60 = require("node:crypto");
+    init_bundle_plan_state();
+    LIST_NOTE = "a list does not remember who turned it off";
+    CATEGORY = { uses: 1, core: 2, route: 3, part: 4, addon: 5 };
   }
-  if (to === "off") return void 0;
-  for (const id of options.picks ?? []) {
-    if (routeIds.has(id) || usesIds.has(id)) continue;
-    if (routeIds.size + usesIds.size === 0) return "Use --with or --without; this bundle has no routes.";
-    if (partIds.has(id) || addonIds.has(id)) return `${id} is a part or add-on, not a route: use --with or --without.`;
-    return `${id} is not a route of this bundle.`;
-  }
-  for (const id of [...options.with ?? [], ...options.without ?? []]) {
-    if (!partIds.has(id) && !addonIds.has(id)) return `${id} is not a part or add-on of this bundle.`;
-  }
-  return void 0;
+});
+
+// src/features/feature-panel/bundle-plan-planning.ts
+function offByYouNoteOf(view2) {
+  return view2.offByUser ? OFF_BY_YOU_NOTE : void 0;
 }
 function newUnit(m, positional, order) {
   return { member: m, positional, category: CATEGORY[m.role], order, drafts: [], left: [], byHand: [], removed: false };
@@ -125729,10 +125824,6 @@ function onAfterSet(model, units) {
     for (const draft of unit.drafts) if (draft.change.to === "on") planned.add(draft.id);
   }
   return planned;
-}
-function isOnNow(model, id) {
-  if (id.startsWith("option:")) return optionOf(model, id.slice("option:".length)).view.state === "on";
-  return viewOf(model, id).state === "on";
 }
 function needsOf(id) {
   const needs = /* @__PURE__ */ new Set();
@@ -126003,95 +126094,47 @@ function withNote(draft, note) {
   const row = { ...draft.row, note: draft.row.note === void 0 ? note : `${draft.row.note} ${note}` };
   return { ...draft, row };
 }
-function conflictsAfter(model, catalog2, changes) {
-  const featureChange = /* @__PURE__ */ new Map();
-  for (const change2 of changes) if ("feature" in change2.target) featureChange.set(change2.target.feature, change2);
-  const before = (id) => viewOf(model, id).state === "on";
-  const after = (id) => {
-    const change2 = featureChange.get(id);
-    if (change2 === void 0) return before(id);
-    if (change2.to === "on") return true;
-    if (change2.to === "off") return false;
-    return viewOf(model, id).whenUnset.state === "on";
-  };
-  const known = (id) => model.features.some((feature) => feature.id === id);
-  return catalog2.conflicts.flatMap((pair2) => {
-    if (!known(pair2.a) || !known(pair2.b)) return [];
-    const bothOn = after(pair2.a) && after(pair2.b);
-    const turnedOn = after(pair2.a) && !before(pair2.a) || after(pair2.b) && !before(pair2.b);
-    if (!bothOn || !turnedOn) return [];
-    const titles = [viewOf(model, pair2.a).title, viewOf(model, pair2.b).title];
-    return [{ a: pair2.a, b: pair2.b, titles, text: `${titles[0]} and ${titles[1]}: ${pair2.text}` }];
-  });
-}
-function codeOf(plan) {
-  const json = JSON.stringify({
-    bundle: plan.bundle,
-    to: plan.to,
-    rows: plan.rows.map((row) => [row.id, row.to, row.mode ?? null, row.from]),
-    left: plan.left.map((item) => item.id),
-    consent: plan.consent.map((group7) => [group7.kind, group7.items.map((item) => item.id)]),
-    warnings: plan.warnings.map((warning) => [warning.a, warning.b])
-  });
-  return (0, import_node_crypto60.createHash)("sha256").update(json).digest("hex").slice(0, 12);
-}
-function assemble(input) {
-  const { drafts } = input;
-  const changed = /* @__PURE__ */ new Map();
-  for (const draft of drafts) changed.set(draft.id, draft.change.to === "on" ? "on" : "off");
-  const metByPlan = (id) => changed.get(id) === "on" || changed.get(id) === void 0 && isOnNow(input.model, id);
-  const planned = drafts.map((draft) => ({
-    id: draft.id,
-    to: draft.change.to,
-    ...draft.change.mode === void 0 ? {} : { mode: draft.change.mode }
-  }));
-  const gapsOfDraft = (draft) => {
-    const { target: target2 } = draft.change;
-    if (draft.change.to !== "on" || !("feature" in target2) || input.model.gapsAfter === void 0) return draft.gaps;
-    return input.model.gapsAfter(target2.feature, planned);
-  };
-  const rows = drafts.map((draft) => ({
-    ...draft.row,
-    missing: gapsOfDraft(draft).filter((gap) => !(gap.kind === "switch" && (gap.anyOf ?? []).some(metByPlan))).map((gap) => gap.text)
-  }));
-  const consent = ["costs-money", "removes-protection"].flatMap((kind2) => {
-    const items = drafts.flatMap((draft) => {
-      const hit = draft.consent.find((entry2) => entry2.kind === kind2);
-      return hit === void 0 ? [] : [{ id: draft.id, title: draft.title, role: draft.role, text: hit.text }];
-    });
-    return items.length === 0 ? [] : [{ kind: kind2, items }];
-  });
-  const changes = drafts.map((draft) => draft.change);
-  const warnings = conflictsAfter(input.model, input.catalog, changes);
-  const plan = {
-    bundle: input.bundle,
-    to: input.to,
-    status: input.status,
-    rows,
-    changes,
-    left: input.left,
-    byHand: input.byHand,
-    questions: input.questions,
-    consent,
-    warnings
-  };
-  return { ...plan, code: codeOf(plan) };
-}
-function invalidPlan(bundle, to, problem2) {
-  const plan = {
-    bundle,
-    to,
-    status: "invalid",
-    problem: problem2,
-    rows: [],
-    changes: [],
-    left: [],
-    byHand: [],
-    questions: [],
-    consent: [],
-    warnings: []
-  };
-  return { ...plan, code: codeOf(plan) };
+var SECOND_SOURCE_OFF_NOTE, READER_DEPENDS_OFF_NOTE, STRICT_RERUN_NOTE, CUSTOM_TEXT, ON_BY_DEFAULT, NOT_REMEMBERED, SET_BY_YOU_NOTE, DEPENDS_NOTE, OFF_BY_YOU_NOTE;
+var init_bundle_plan_planning = __esm({
+  "src/features/feature-panel/bundle-plan-planning.ts"() {
+    "use strict";
+    init_needs();
+    init_registry();
+    init_bundle_plan_assembly();
+    init_bundle_plan_state();
+    SECOND_SOURCE_OFF_NOTE = "Reset would leave it on through another place, so it is set off.";
+    READER_DEPENDS_OFF_NOTE = "Without OMC_NOTIFY=0 the config file may still send notices, so it is set off.";
+    STRICT_RERUN_NOTE = "Saving security off lifts this limit unless a config file keeps it on; run this command again to see what is left.";
+    CUSTOM_TEXT = "holds a value the panel does not know";
+    ON_BY_DEFAULT = "on by default";
+    NOT_REMEMBERED = "does not remember that you turned it off";
+    SET_BY_YOU_NOTE = "on, set by you -> on by default";
+    DEPENDS_NOTE = "back to its default";
+    OFF_BY_YOU_NOTE = "off, set by you; the bundle turns it on";
+  }
+});
+
+// src/features/feature-panel/bundle-plan.ts
+function problemOf(b, to, options) {
+  const routeIds = new Set(b.choices.filter((choice) => choice.pick !== "all").flatMap((choice) => choice.of.map((item) => item.feature)));
+  const usesIds = new Set(b.uses.flatMap((use) => use.anyOf));
+  const partIds = new Set(b.choices.filter((choice) => choice.pick === "all").flatMap((choice) => choice.of.map((item) => item.feature)));
+  const addonIds = new Set(b.addons.map((item) => item.feature));
+  const coreIds = new Set(b.core.map((item) => item.feature));
+  for (const id of options.also ?? []) {
+    if (!routeIds.has(id) && !partIds.has(id) && !addonIds.has(id) && !coreIds.has(id)) return `${id} is not a feature of this bundle.`;
+  }
+  if (to === "off") return void 0;
+  for (const id of options.picks ?? []) {
+    if (routeIds.has(id) || usesIds.has(id)) continue;
+    if (routeIds.size + usesIds.size === 0) return "Use --with or --without; this bundle has no routes.";
+    if (partIds.has(id) || addonIds.has(id)) return `${id} is a part or add-on, not a route: use --with or --without.`;
+    return `${id} is not a route of this bundle.`;
+  }
+  for (const id of [...options.with ?? [], ...options.without ?? []]) {
+    if (!partIds.has(id) && !addonIds.has(id)) return `${id} is not a part or add-on of this bundle.`;
+  }
+  return void 0;
 }
 function planBundle(model, catalog2, id, to, options = {}) {
   const b = catalog2.bundles.find((candidate) => candidate.id === id);
@@ -126100,25 +126143,11 @@ function planBundle(model, catalog2, id, to, options = {}) {
   if (problem2 !== void 0) return invalidPlan(id, to, problem2);
   return to === "on" ? planOn(model, catalog2, b, options) : planOff(model, catalog2, b, options);
 }
-var import_node_crypto60, SESSION_OLD_NOTE2, SECOND_SOURCE_OFF_NOTE, READER_DEPENDS_OFF_NOTE, STRICT_RERUN_NOTE, CUSTOM_TEXT, ON_BY_DEFAULT, NOT_REMEMBERED, LIST_NOTE, SET_BY_YOU_NOTE, DEPENDS_NOTE, OFF_BY_YOU_NOTE, CATEGORY;
 var init_bundle_plan = __esm({
   "src/features/feature-panel/bundle-plan.ts"() {
     "use strict";
-    import_node_crypto60 = require("node:crypto");
-    init_needs();
-    init_registry();
-    SESSION_OLD_NOTE2 = "This session still holds an earlier value; start a new session. If your shell sets it, change it there.";
-    SECOND_SOURCE_OFF_NOTE = "Reset would leave it on through another place, so it is set off.";
-    READER_DEPENDS_OFF_NOTE = "Without OMC_NOTIFY=0 the config file may still send notices, so it is set off.";
-    STRICT_RERUN_NOTE = "Saving security off lifts this limit unless a config file keeps it on; run this command again to see what is left.";
-    CUSTOM_TEXT = "holds a value the panel does not know";
-    ON_BY_DEFAULT = "on by default";
-    NOT_REMEMBERED = "does not remember that you turned it off";
-    LIST_NOTE = "a list does not remember who turned it off";
-    SET_BY_YOU_NOTE = "on, set by you -> on by default";
-    DEPENDS_NOTE = "back to its default";
-    OFF_BY_YOU_NOTE = "off, set by you; the bundle turns it on";
-    CATEGORY = { uses: 1, core: 2, route: 3, part: 4, addon: 5 };
+    init_bundle_plan_assembly();
+    init_bundle_plan_planning();
   }
 });
 
@@ -135852,6 +135881,7 @@ var SOURCE_TEXT2, EFFECT_ORDER, EFFECT_TEXT, nowCache, READ_ONLY, PROTECTION_HIN
 var init_state3 = __esm({
   "src/cli/features-screen/state.ts"() {
     "use strict";
+    init_bundle_plan_assembly();
     init_bundle_plan();
     init_rows();
     SOURCE_TEXT2 = {
@@ -136386,6 +136416,7 @@ var boards, NOTHING_WAITS, LACKS, VISIBLE_ROUTES;
 var init_rows = __esm({
   "src/cli/features-screen/rows.ts"() {
     "use strict";
+    init_bundle_plan_state();
     init_bundle_plan();
     init_state3();
     boards = /* @__PURE__ */ new WeakMap();
@@ -137291,7 +137322,7 @@ var init_render = __esm({
   "src/cli/features-screen/render.ts"() {
     "use strict";
     init_source();
-    init_bundle_plan();
+    init_bundle_plan_assembly();
     init_string_width();
     init_rows();
     init_state3();
@@ -291448,7 +291479,39 @@ function remerge(repoRoot5, base, commit, ontoSha) {
   if (conflicts2.length === 0) return "same";
   return driverSettles(repoRoot5, conflicts2, ontoSha) ? "altered" : "conflict";
 }
-var import_node_child_process82, import_node_fs228, import_node_os49, import_node_path237, MAX_BUFFER;
+function addedLines(repoRoot5, from, to) {
+  const lines2 = /* @__PURE__ */ new Set();
+  let inHunk = false;
+  for (const line of git13(
+    repoRoot5,
+    "diff-tree",
+    "-r",
+    "-p",
+    "--text",
+    "--unified=0",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--ignore-submodules=none",
+    from,
+    to
+  ).toString("utf-8").split("\n")) {
+    if (line.startsWith("@@")) inHunk = true;
+    else if (line.startsWith("diff ")) inHunk = false;
+    else if (inHunk && line.startsWith("+") && line.trim() !== "+") lines2.add(line.slice(1).trim());
+  }
+  return lines2;
+}
+function addsLinesOf(repoRoot5, commits, base, tip) {
+  const added = addedLines(repoRoot5, base, tip);
+  return commits.some((commit) => {
+    const lines2 = Array.from(addedLines(repoRoot5, `${commit}^`, commit));
+    const telling = lines2.filter((line) => line.length >= TELLING_LINE_LENGTH);
+    return (telling.length > 0 ? telling : lines2).some((line) => added.has(line));
+  });
+}
+var import_node_child_process82, import_node_fs228, import_node_os49, import_node_path237, MAX_BUFFER, TELLING_LINE_LENGTH;
 var init_undone_change = __esm({
   "src/team/undone-change.ts"() {
     "use strict";
@@ -291457,6 +291520,7 @@ var init_undone_change = __esm({
     import_node_os49 = require("node:os");
     import_node_path237 = require("node:path");
     MAX_BUFFER = 256 * 1024 * 1024;
+    TELLING_LINE_LENGTH = 8;
   }
 });
 
@@ -292025,8 +292089,10 @@ async function startMergeOrchestrator(config5) {
   function copyWasUndone(commits, mergedSha, leaderSha) {
     return commits.some((sha) => remerge(config5.repoRoot, `${sha}^`, sha, leaderSha) === "altered") && mergeBases(mergedSha, leaderSha).some((base) => remerge(config5.repoRoot, base, mergedSha, leaderSha) !== "same");
   }
-  function stillInWorker(commits, workerSha) {
-    return commits.some((sha) => remerge(config5.repoRoot, sha, `${sha}^`, workerSha) !== "same");
+  function stillInWorker(commits, { workerSha, leaderSha }) {
+    if (commits.some((sha) => remerge(config5.repoRoot, sha, `${sha}^`, workerSha) !== "same")) return true;
+    const bases = mergeBases(workerSha, leaderSha);
+    return bases.length === 0 || bases.some((base) => addsLinesOf(config5.repoRoot, commits, base, workerSha));
   }
   function carriesWithdrawnWork(outsideLeader, workerSha, leaderSha) {
     let workerPatches;
@@ -292038,8 +292104,8 @@ async function startMergeOrchestrator(config5) {
         for (const patchId of recordedPatches.ids) {
           if (!workerPatches.ids.has(patchId)) continue;
           leaderPatches ??= patchSetNotIn(leaderSha, mergedSha);
-          if (!leaderPatches.ids.has(patchId)) return true;
-          if (copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha) && stillInWorker(commitsWithPatch(workerPatches, patchId), workerSha)) return true;
+          const gone = !leaderPatches.ids.has(patchId) || copyWasUndone(commitsWithPatch(recordedPatches, patchId), mergedSha, leaderSha);
+          if (gone && stillInWorker(commitsWithPatch(workerPatches, patchId), { workerSha, leaderSha })) return true;
         }
       }
       for (const base of sharedBases) {
@@ -292100,7 +292166,8 @@ async function startMergeOrchestrator(config5) {
         const workerCommit = copies[0];
         if (!workerCommit) continue;
         const exactId = patchSetNotIn(undoneTip, leaderSha).byCommit.get(undoneCommit);
-        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId) && !(copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha) && stillInWorker(copies, workerSha))) continue;
+        if (exactId && patchSetNotIn(leaderSha, undoneTip).ids.has(exactId) && !copyWasUndone([undoneCommit, ...copies], undoneTip, leaderSha)) continue;
+        if (!stillInWorker(copies, { workerSha, leaderSha })) continue;
         return { workerCommit, undoneCommit };
       }
     }
@@ -347290,6 +347357,7 @@ var diagnoseFeature = (id, ctx) => diagnoseFeatureWith(diagnoseDeps(), id, ctx);
 init_registry();
 
 // src/cli/commands/features-bundle.ts
+init_bundle_plan_state();
 init_bundle_plan();
 init_registry();
 var CONSENT_KINDS = ["costs-money", "removes-protection"];
@@ -351097,13 +351165,13 @@ function assessPullRequestSafety({
   } else {
     const hasHunkHeaders = /^@@ /m.test(diffText);
     let inHunk = !hasHunkHeaders;
-    const addedLines = [];
+    const addedLines2 = [];
     for (const line of diffText.split("\n")) {
       if (line.startsWith("diff --git ")) inHunk = !hasHunkHeaders;
       else if (line.startsWith("@@ ")) inHunk = true;
-      else if (inHunk && line.startsWith("+")) addedLines.push(line.slice(1));
+      else if (inHunk && line.startsWith("+")) addedLines2.push(line.slice(1));
     }
-    addedText = addedLines.join("\n");
+    addedText = addedLines2.join("\n");
     checkPatterns(addedText, SENSITIVE_DIFF_PATTERNS, reasons);
     if ([...changedPaths(diffText)].some(isProtectedPath)) {
       addReason(reasons, "protected_path:authority_surface");
