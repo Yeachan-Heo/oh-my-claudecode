@@ -1553,15 +1553,6 @@ function computePatchSet(cwd: string, include: string, exclude: string): PatchSe
   return { byCommit, ids, counts, commitCount };
 }
 
-/**
- * Git resolves core.attributesFile lazily while converting a checkout. A tracked
- * attributes file rewritten to a worktree-relative path must exist before the
- * conversion pass starts, and any tracked symlinks on that path must already be
- * in place; otherwise Git caches the missing attributes and skips filters for
- * paths the later forced checkout leaves unchanged. Materialize the symlink
- * chain and target from the target tree; the conversion checkout records the
- * tracked files normally, so a later merge still uses the candidate tree's copy.
- */
 /** Git's own boolean parsing for the value the merge checkout actually uses. */
 function effectiveCoreSymlinks(worktreePath: string, settings: string[]): boolean {
   const overrides = settings
@@ -1573,6 +1564,15 @@ function effectiveCoreSymlinks(worktreePath: string, settings: string[]): boolea
   return gitOutput(worktreePath, ...overrides, 'config', '--bool', '--default=true', '--get', 'core.symlinks') === 'true';
 }
 
+/**
+ * Git resolves core.attributesFile lazily while converting a checkout. A tracked
+ * attributes file rewritten to a worktree-relative path must exist before the
+ * conversion pass starts, and any tracked symlinks on that path must already be
+ * in place; otherwise Git caches the missing attributes and skips filters for
+ * paths the later forced checkout leaves unchanged. Materialize the symlink
+ * chain and target from the target tree; the conversion checkout records the
+ * tracked files normally, so a later merge still uses the candidate tree's copy.
+ */
 function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
   let symlinksEnabled: boolean | undefined;
   for (const setting of settings) {
