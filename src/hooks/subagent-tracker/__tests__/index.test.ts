@@ -938,23 +938,57 @@ describe("subagent-tracker", () => {
       expect(state.total_completed).toBe(1);
     });
 
+    it("does not fail an agent that has worked for ten minutes when an unmatched stop arrives", () => {
+      const sessionId = "session-unmatched-long-running";
+      writeTrackingState(testDir, {
+        agents: [{
+          agent_id: "agent-b",
+          agent_type: "oh-my-claudecode:executor",
+          started_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+          parent_mode: "ralph",
+          status: "running",
+        }],
+        total_spawned: 1,
+        total_completed: 0,
+        total_failed: 0,
+        last_updated: new Date().toISOString(),
+      }, sessionId);
+      flushPendingWrites();
+
+      processSubagentStop({
+        session_id: sessionId,
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop" as const,
+        agent_id: "agent-a",
+        agent_type: "oh-my-claudecode:executor",
+        output: "A done",
+      });
+      flushPendingWrites();
+
+      const state = readTrackingState(testDir, sessionId);
+      expect(state.agents.find((a) => a.agent_id === "agent-b")?.status).toBe("running");
+      expect(state.total_failed).toBe(0);
+    });
+
     it("reaps stale running agents and records a synthetic stop when reconciliation is ambiguous", () => {
       // Stale running agents cannot leak forever: an unmatched stop reaps them
       // and records the stop as a synthetic closed entry.
-      const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      const fortyMinutesAgo = new Date(Date.now() - 40 * 60 * 1000).toISOString();
       const seedState: SubagentTrackingState = {
         agents: [
           {
             agent_id: "stale-1",
             agent_type: "oh-my-claudecode:executor",
-            started_at: tenMinutesAgo,
+            started_at: fortyMinutesAgo,
             parent_mode: "ultrawork",
             status: "running",
           },
           {
             agent_id: "stale-2",
             agent_type: "oh-my-claudecode:executor",
-            started_at: tenMinutesAgo,
+            started_at: fortyMinutesAgo,
             parent_mode: "ultrawork",
             status: "running",
           },

@@ -207,6 +207,8 @@ export const DEADLOCK_CHECK_THRESHOLD = 3;
 
 const STATE_NAME = "subagent-tracking";
 const STALE_THRESHOLD_MS = 5 * 60 * 1000;
+// The same limit as RUNNING_SUBAGENT_STALE_MS in scripts/persistent-mode.mjs: the Stop hook waits for a running agent this long.
+const UNMATCHED_STOP_REAP_MS = 30 * 60 * 1000;
 const MAX_COMPLETED_AGENTS = 100;
 const WRITE_DEBOUNCE_MS = 100;
 const MAX_FLUSH_RETRIES = 3;
@@ -880,8 +882,8 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
 }
 
 /**
- * Mark running agents that have exceeded the stale threshold as failed. Used
- * on an unmatched Stop so native fork stop events carrying an unknown
+ * Mark running agents older than UNMATCHED_STOP_REAP_MS as failed. A younger
+ * one may still be working and will report its own stop (#6339). Used on an unmatched Stop so native fork stop events carrying an unknown
  * agent_id cannot leave running entries lingering forever. Returns the number
  * of agents reaped.
  */
@@ -894,7 +896,7 @@ function reapStaleRunningAgents(
   for (const agent of state.agents) {
     if (agent.status !== "running") continue;
     const startTime = new Date(agent.started_at).getTime();
-    if (now - startTime > STALE_THRESHOLD_MS) {
+    if (now - startTime > UNMATCHED_STOP_REAP_MS) {
       agent.status = "failed";
       agent.completed_at = nowIso;
       agent.duration_ms = now - startTime;
