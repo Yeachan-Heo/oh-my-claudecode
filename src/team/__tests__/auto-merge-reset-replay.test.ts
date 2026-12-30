@@ -955,4 +955,66 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(leaderSha);
     expect(existsSync(join(repoRoot, 'a.txt'))).toBe(false);
   }, 30_000);
+
+  /** A worker's publication is undone by a leader hook, and the worker then rewrites its own work onto a newer leader. */
+  async function undoAndRewriteOwnPublication() {
+    const { leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const undone = await fixture.commitFile(worker.name, 'own.txt', 'own work\n');
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${base}`);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    rmSync(hook, { force: true });
+    return { handle, worker, base, undone };
+  }
+
+  it('publishes a rewritten copy of its own undone work after a blocked attempt and a restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, undone } = await undoAndRewriteOwnPublication();
+    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    expect(copied).not.toBe(undone);
+
+    // The withdrawal fence is cleared, but a lock on the leader ref keeps the replacement from landing.
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    writeFileSync(lock, '');
+    await handle.pollOnce();
+    await drain(handle);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    rmSync(lock);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, leader);
+    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(0);
+    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(true);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+  }, 30_000);
+
+  it('does not restore the exemption after a restart once the leader had the undone work', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, worker, base, undone } = await undoAndRewriteOwnPublication();
+    // The user merges the work by hand, and removes it again after the service saw it on the leader.
+    git(repoRoot, 'merge', '--no-ff', '--no-edit', undone);
+    await handle.pollOnce();
+    await drain(handle);
+    git(repoRoot, 'reset', '--hard', base);
+    const leader = advanceLeader('leader-2.txt', 'leader advanced\n');
+    git(worker.worktreePath, 'rebase', leaderBranch);
+    const copied = fixture.getBranchSha(worker.branch);
+    expect(copied).not.toBe(undone);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, leader);
+    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+
+    expect(ancestryStatus(copied)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(existsSync(join(repoRoot, 'own.txt'))).toBe(false);
+  }, 30_000);
 });

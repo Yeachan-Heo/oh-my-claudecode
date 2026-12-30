@@ -132,8 +132,6 @@ interface WithdrawnRecord {
   tip: string;
   /** Leader tip when the publication was withdrawn; without it only a worker holding the leader tip recovers. */
   base?: string;
-  /** A publication undone while landing keeps the publishing worker's own fence lifecycle. */
-  ownerExempt?: boolean;
 }
 
 /** Published tips that hold a worker back, and the leader commit a worker that drops them can start again from. */
@@ -147,6 +145,8 @@ interface PersistedState {
   baseShas?: Record<string, string>;
   withdrawnShas?: { instanceId?: string; leaderBranch: string; workers: Record<string, WithdrawnRecord | string> };
   lostDeliveries?: { instanceId?: string; leaderBranch: string; workers: Record<string, LostDeliveries> };
+  /** Tips undone while landing, by the worker that published them. Like the merged-tip records, they outlive an instance. */
+  withdrawnTipOwners?: { leaderBranch: string; tips: Record<string, string> };
   service?: { generation: number; attemptId: string; instanceId?: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
   /** Commits named above that no ref keeps, because Git refused it. Git may prune them while workers still hold parts. */
@@ -2517,6 +2517,7 @@ export async function startMergeOrchestrator(
   // Withdrawn worker tips stay ineligible on their old history until a reset or rebase onto the leader.
   const withdrawnTips = new Map<string, WithdrawnRecord>();
   // A withdrawn publication still holds other workers back, while the publishing worker keeps its own fence lifecycle.
+  // This outlasts that fence: the worker may still have to publish its replacement work after a restart.
   const withdrawnTipOwners = new Map<string, string>();
   // Published tips in a worker's history that its base may not cover: the sides of a delivery the leader lost, and what a
   // rewritten branch kept of its own publication. One base cannot cover two unrelated tips.
@@ -2561,10 +2562,7 @@ export async function startMergeOrchestrator(
             ? record
             : record && typeof record === 'object' && !Array.isArray(record) && typeof record.tip === 'string'
               ? record.tip : undefined;
-          if (!tip || !shaPattern.test(tip)) continue;
-          const ownerExempt = typeof record === 'object' && record !== null && record.ownerExempt === true;
-          if (ownerExempt) withdrawnTipOwners.set(tip, name);
-          if (withdrawn.instanceId !== config.instanceId) continue;
+          if (!tip || !shaPattern.test(tip) || withdrawn.instanceId !== config.instanceId) continue;
           if (typeof record === 'string') {
             withdrawnTips.set(name, { tip: record });
             continue;
@@ -2572,8 +2570,13 @@ export async function startMergeOrchestrator(
           withdrawnTips.set(name, {
             tip: record.tip,
             ...(typeof record.base === 'string' && shaPattern.test(record.base) ? { base: record.base } : {}),
-            ...(ownerExempt ? { ownerExempt: true } : {}),
           });
+        }
+      }
+      const owners = saved.withdrawnTipOwners;
+      if (owners?.leaderBranch === leaderBranchName) {
+        for (const [tip, name] of Object.entries(owners.tips ?? {})) {
+          if (OBJECT_SHA.test(tip) && typeof name === 'string') withdrawnTipOwners.set(tip, name);
         }
       }
       if (Array.isArray(saved.unkeptShas)) {
@@ -2686,6 +2689,9 @@ export async function startMergeOrchestrator(
       } : {}),
       ...(lostDeliveries.size ? {
         lostDeliveries: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(lostDeliveries) },
+      } : {}),
+      ...(withdrawnTipOwners.size ? {
+        withdrawnTipOwners: { leaderBranch: leaderBranchName, tips: Object.fromEntries(withdrawnTipOwners) },
       } : {}),
       ...(service ? { service } : {}),
       ...(pendingFanOut.size ? {
@@ -3060,6 +3066,11 @@ export async function startMergeOrchestrator(
     return { recovered: commonBase };
   }
 
+  /** The exemption ends once the leader has the tip, so a restart must not bring it back after a later reset. */
+  function clearTipOwner(tip: string): void {
+    if (withdrawnTipOwners.delete(tip)) persistState();
+  }
+
   /** Record a worker's withdrawn tip; an exempt record keeps its owner's own fence lifecycle. */
   function applyWithdrawalFence(
     entry: WorkerEntry,
@@ -3073,14 +3084,7 @@ export async function startMergeOrchestrator(
     // A repeated check of the receivers keeps the fence it started with.
     const repeated = pendingWorkerSha === workerSha && withdrawn?.tip === workerSha;
     if (!repeated && (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published)) {
-      withdrawnTips.set(entry.workerName, {
-        tip: workerSha,
-        base: published,
-        ...(ownerExempt ? { ownerExempt: true } : {}),
-      });
-      changed = true;
-    } else if (ownerExempt && withdrawn && !withdrawn.ownerExempt) {
-      withdrawnTips.set(entry.workerName, { ...withdrawn, ownerExempt: true });
+      withdrawnTips.set(entry.workerName, { tip: workerSha, base: published });
       changed = true;
     }
     if (ownerExempt && withdrawnTipOwners.get(workerSha) !== entry.workerName) {
@@ -3267,8 +3271,8 @@ export async function startMergeOrchestrator(
 
   function dropMergedTip(sha: string): void {
     mergedTips.delete(sha);
-    withdrawnTipOwners.delete(sha);
     unpinMergedTip(config.repoRoot, config.teamName, sha);
+    clearTipOwner(sha);
   }
 
   function workerStatus(
@@ -3284,8 +3288,8 @@ export async function startMergeOrchestrator(
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
       const hadWithdrawn = withdrawnTips.delete(entry.workerName);
-      withdrawnTipOwners.delete(workerSha);
-      if (lostDeliveries.delete(entry.workerName) || hadWithdrawn) persistState();
+      const hadOwner = withdrawnTipOwners.delete(workerSha);
+      if (lostDeliveries.delete(entry.workerName) || hadWithdrawn || hadOwner) persistState();
       setWorkerBase(entry, workerSha);
       entry.consecutiveFailures = 0;
       entry.publicationBlocker = undefined;
@@ -3307,7 +3311,7 @@ export async function startMergeOrchestrator(
           continue;
         }
         if (mergedInLeader) {
-          withdrawnTipOwners.delete(mergedSha);
+          clearTipOwner(mergedSha);
           continue;
         }
         let bases: string[];
@@ -3729,7 +3733,7 @@ export async function startMergeOrchestrator(
       return 'worker-base-unknown';
     }
     record();
-    withdrawnTipOwners.delete(tips.workerSha);
+    clearTipOwner(tips.workerSha);
     const pending = pendingFanOut.get(entry.workerName);
     const retrying = tips === pending;
     if (!retrying) {
