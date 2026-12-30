@@ -652,8 +652,7 @@ function absoluteLeaderRelativePath(cwd: string, path: string): string | undefin
 }
 
 /** The tree of the merge result of HEAD and `incomingTree`, or undefined when Git cannot compute it. */
-function mergedResultTree(cwd: string, incomingTree: string | undefined): string | undefined {
-  if (!incomingTree) return 'HEAD';
+function mergedResultTree(cwd: string, incomingTree: string): string | undefined {
   try {
     return gitOutput(cwd, 'merge-tree', '--write-tree', '--no-messages', 'HEAD', incomingTree).split('\n')[0]?.trim() || undefined;
   } catch (err) {
@@ -681,6 +680,14 @@ function treePathContentKey(cwd: string, tree: string, path: string, symlinksEna
     .replace(/\n+$/, '');
 }
 
+/** The tracked links below `path` in `tree`. A hook can be a link to a versioned file outside the hooks folder. */
+function trackedLinksBelow(cwd: string, tree: string, path: string): string[] {
+  const pathspec = path === '.' ? [] : ['--', path];
+  return gitOutputRaw(cwd, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', tree, ...pathspec).split('\0')
+    .filter(entry => entry.startsWith('120000 '))
+    .map(entry => entry.slice(entry.indexOf('\t') + 1));
+}
+
 /** Whether the merge changes, adds or deletes anything versioned at an absolute hooks path in the leader. */
 function versionedHooksFolderChanged(
   cwd: string,
@@ -688,10 +695,23 @@ function versionedHooksFolderChanged(
   incomingTree: string | undefined,
   symlinksEnabled: boolean,
 ): boolean {
+  if (!incomingTree) return false;
+  const differs = (left: string, right: string): boolean => {
+    const paths = symlinksEnabled ? [relativePath, ...trackedLinksBelow(cwd, left, relativePath)] : [relativePath];
+    return paths.some(path => treePathContentKey(cwd, left, path, symlinksEnabled) !== treePathContentKey(cwd, right, path, symlinksEnabled));
+  };
   const mergedTree = mergedResultTree(cwd, incomingTree);
-  if (mergedTree === undefined) return true; // Without Git's merged tree, let the merged checkout decide.
-  return treePathContentKey(cwd, 'HEAD', relativePath, symlinksEnabled)
-    !== treePathContentKey(cwd, mergedTree, relativePath, symlinksEnabled);
+  if (mergedTree !== undefined) return differs('HEAD', mergedTree);
+  // Git before 2.38 cannot write the merged tree. The merge keeps the leader's hooks when the incoming side did not change them.
+  if (!differs('HEAD', incomingTree)) return false;
+  let base: string;
+  try {
+    base = gitOutput(cwd, 'merge-base', 'HEAD', incomingTree);
+  } catch (err) {
+    if ((err as { status?: number }).status === 1) return true;
+    throw err;
+  }
+  return differs(base, incomingTree);
 }
 
 /**
