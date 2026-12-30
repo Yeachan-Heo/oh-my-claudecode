@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process';
 export class GitHubProvider {
+    env;
     name = 'github';
     displayName = 'GitHub';
     prTerminology = 'PR';
     prRefspec = 'pull/{number}/head:{branch}';
+    /** The environment of the gh runs. undefined runs gh with the caller's environment. */
+    constructor(env) {
+        this.env = env;
+    }
     detectFromRemote(url) {
         return url.includes('github.com');
     }
@@ -19,6 +24,7 @@ export class GitHubProvider {
                 encoding: 'utf-8',
                 timeout: 10000,
                 stdio: ['pipe', 'pipe', 'pipe'],
+                env: this.env,
             });
             const data = JSON.parse(raw);
             return {
@@ -46,6 +52,7 @@ export class GitHubProvider {
                 encoding: 'utf-8',
                 timeout: 10000,
                 stdio: ['pipe', 'pipe', 'pipe'],
+                env: this.env,
             });
             const data = JSON.parse(raw);
             return {
@@ -65,6 +72,7 @@ export class GitHubProvider {
                 encoding: 'utf-8',
                 timeout: 10000,
                 stdio: ['pipe', 'pipe', 'pipe'],
+                env: this.env,
             });
             return true;
         }

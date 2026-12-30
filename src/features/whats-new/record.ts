@@ -23,6 +23,9 @@ export class SwitchConflictError extends Error {}
 
 const LOCK_TIMEOUT_MS = 5000;
 
+/** The variables whose items name tool groups. The tool registry matches a group name without case (scripts/lib/tool-groups.mjs). */
+export const TOOL_GROUP_VARIABLES: readonly string[] = ['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'];
+
 /** Drawn once per process: a revision means something only inside the process that read the value, and is never written out. */
 const REVISION_KEY = randomBytes(32);
 
@@ -122,8 +125,13 @@ function listOf(value: unknown, unsetItems: readonly string[]): string[] | null 
   return value.split(',').map((item) => item.trim()).filter((item) => item !== '');
 }
 
-function withItem(list: readonly string[], item: string): string[] {
-  return list.includes(item) ? [...list] : [...list, item];
+/** Whether `a` and `b` name the same item of `variable`: a tool group is matched without case. */
+function sameItem(variable: string, a: string, b: string): boolean {
+  return TOOL_GROUP_VARIABLES.includes(variable) ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function withItem(variable: string, list: readonly string[], item: string): string[] {
+  return list.some((listed) => sameItem(variable, listed, item)) ? [...list] : [...list, item];
 }
 
 function sameItems(a: readonly string[], b: readonly string[]): boolean {
@@ -132,9 +140,9 @@ function sameItems(a: readonly string[], b: readonly string[]): boolean {
 
 /** The items of a list after one item change. `reset` brings back an item of `unsetItems` and removes any other. */
 function itemsAfter(change: Extract<EnvChange, { kind: 'item' }>, list: readonly string[], unsetItems: readonly string[]): string[] {
-  if (change.to === 'on') return withItem(list, change.item);
-  if (change.to === 'reset' && unsetItems.includes(change.item)) return withItem(list, change.item);
-  return list.filter((item) => item !== change.item);
+  if (change.to === 'on') return withItem(change.name, list, change.item);
+  if (change.to === 'reset' && unsetItems.includes(change.item)) return withItem(change.name, list, change.item);
+  return list.filter((item) => !sameItem(change.name, item, change.item));
 }
 
 /** The text that holds `items`: undefined (no variable) when they are the default, otherwise the joined items; none is ''. */

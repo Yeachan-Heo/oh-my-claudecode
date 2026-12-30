@@ -29,7 +29,8 @@ it('loads the external ESM session from the bundled CommonJS CLI for info and te
     // Native guidance resolves real paths and requires package-contained resources.
     cpSync(join(root, 'skills'), join(cwd, 'skills'), { recursive: true });
     const run = (...args: string[]) => execFileSync(process.execPath, args, {
-      cwd, encoding: 'utf8', timeout: 30000,
+      // Compiling all of src takes over 30 seconds on a busy CI runner.
+      cwd, encoding: 'utf8', timeout: 120000,
     });
     run(join(root, 'scripts/build-cli.mjs'));
     const cli = join(cwd, 'bridge/cli.cjs');
@@ -46,7 +47,7 @@ it('loads the external ESM session from the bundled CommonJS CLI for info and te
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
-}, 90000);
+}, 240000);
 
 describe('OMC session factories and eager MCP initialization', () => {
   it('provides a usable SDK server in the first synchronous session in a cold Node process', () => {

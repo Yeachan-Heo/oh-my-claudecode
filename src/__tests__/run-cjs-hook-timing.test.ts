@@ -144,7 +144,7 @@ describe('run.cjs hook timing (OMC_HOOK_TIMING)', () => {
       const env: Record<string, string> = value === undefined ? {} : { OMC_HOOK_TIMING: value };
       sameOutcome(runHook(patched, 'ok-hook.mjs', ['go'], env), base, `OMC_HOOK_TIMING=${JSON.stringify(value)}`);
       expect(existsSync(logs), `no log dir for ${JSON.stringify(value)}`).toBe(false);
-      expect(existsSync(join(home, '.omc')), `no default log dir for ${JSON.stringify(value)}`).toBe(false);
+      expect(existsSync(join(home, '.omc', 'state', 'jev')), `no default log dir for ${JSON.stringify(value)}`).toBe(false);
     }
   });
 

@@ -1,6 +1,6 @@
-import { spawnSync } from 'child_process';
+import { execFile } from 'child_process';
 import { existsSync, readFileSync, readdirSync } from 'fs';
-import { resolve, join, relative, sep, dirname, parse, basename } from 'path';
+import { resolve, join, relative, sep, dirname, parse, basename, isAbsolute } from 'path';
 import { posix } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { parseJsonc } from '../../utils/jsonc.js';
@@ -15,7 +15,9 @@ const DEVCONTAINER_CONFIG_FILE_LABELS = [
     'devcontainer.config_file',
     'vsch.config.file'
 ];
-export function resolveDevContainerContext(workspaceRoot) {
+export const DEVCONTAINER_DOCKER_TIMEOUT_MS = 5000;
+export const DEVCONTAINER_DOCKER_INSPECT_CONCURRENCY = 4;
+export async function resolveDevContainerContext(workspaceRoot) {
     const hostWorkspaceRoot = resolve(workspaceRoot);
     const configFilePath = resolveDevContainerConfigPath(hostWorkspaceRoot);
     const config = readDevContainerConfig(configFilePath);
@@ -23,13 +25,13 @@ export function resolveDevContainerContext(workspaceRoot) {
     if (overrideContainerId) {
         return buildContextFromContainer(overrideContainerId, hostWorkspaceRoot, configFilePath, config);
     }
-    const containerIds = listRunningContainerIds();
+    const containerIds = await listRunningContainerIds();
     if (containerIds.length === 0) {
         return null;
     }
     let bestMatch = null;
-    for (const containerId of containerIds) {
-        const inspect = inspectContainer(containerId);
+    const inspections = await inspectContainers(containerIds);
+    for (const inspect of inspections) {
         if (!inspect) {
             continue;
         }
@@ -47,6 +49,10 @@ export function resolveDevContainerContext(workspaceRoot) {
     }
     return bestMatch?.context ?? null;
 }
+// path.relative() can return an absolute path, for example across two drives on Windows.
+export function isOutsideWorkspace(relativePath) {
+    return relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath);
+}
 export function hostPathToContainerPath(filePath, context) {
     if (!context) {
         return resolve(filePath);
@@ -56,7 +62,7 @@ export function hostPathToContainerPath(filePath, context) {
     if (relativePath === '') {
         return context.containerWorkspaceRoot;
     }
-    if (relativePath.startsWith('..') || relativePath.includes(`..${sep}`)) {
+    if (isOutsideWorkspace(relativePath)) {
         return resolvedPath;
     }
     const posixRelativePath = relativePath.split(sep).join('/');
@@ -71,7 +77,7 @@ export function containerPathToHostPath(filePath, context) {
     if (relativePath === '') {
         return context.hostWorkspaceRoot;
     }
-    if (relativePath.startsWith('..') || relativePath.includes('../')) {
+    if (relativePath === '..' || relativePath.startsWith('../')) {
         return normalizedContainerPath;
     }
     return resolve(context.hostWorkspaceRoot, ...relativePath.split('/'));
@@ -121,12 +127,21 @@ function resolveDevContainerConfigPathAt(dir) {
     if (!existsSync(devcontainerDir)) {
         return undefined;
     }
-    const nestedConfigPaths = readdirSync(devcontainerDir, { withFileTypes: true })
-        .filter(entry => entry.isDirectory())
-        .map(entry => join(devcontainerDir, entry.name, 'devcontainer.json'))
-        .filter(existsSync)
-        .sort((left, right) => left.localeCompare(right));
-    return nestedConfigPaths[0];
+    try {
+        const nestedConfigPaths = readdirSync(devcontainerDir, { withFileTypes: true })
+            .filter(entry => entry.isDirectory())
+            .map(entry => join(devcontainerDir, entry.name, 'devcontainer.json'))
+            .filter(existsSync)
+            .sort((left, right) => left.localeCompare(right));
+        return nestedConfigPaths[0];
+    }
+    catch (error) {
+        // A regular file named .devcontainer is not a config directory. Other read
+        // errors must surface, or discovery would silently pick a parent's config.
+        if (error.code === 'ENOTDIR')
+            return undefined;
+        throw error;
+    }
 }
 function deriveHostDevContainerRoot(configFilePath) {
     const resolvedConfigPath = resolve(configFilePath);
@@ -155,24 +170,37 @@ function readDevContainerConfig(configFilePath) {
         return null;
     }
 }
-function listRunningContainerIds() {
-    const result = runDocker(['ps', '-q']);
-    if (!result || result.status !== 0) {
+async function listRunningContainerIds() {
+    const stdout = await runDocker(['ps', '-q']);
+    if (stdout === null) {
         return [];
     }
-    const stdout = typeof result.stdout === 'string' ? result.stdout : result.stdout.toString('utf8');
     return stdout
         .split(/\r?\n/)
         .map(line => line.trim())
         .filter(Boolean);
 }
-function inspectContainer(containerId) {
-    const result = runDocker(['inspect', containerId]);
-    if (!result || result.status !== 0) {
+async function inspectContainers(containerIds) {
+    const inspections = new Array(containerIds.length).fill(null);
+    let nextIndex = 0;
+    const workerCount = Math.min(DEVCONTAINER_DOCKER_INSPECT_CONCURRENCY, containerIds.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+            const index = nextIndex++;
+            if (index >= containerIds.length)
+                return;
+            inspections[index] = await inspectContainer(containerIds[index]);
+        }
+    });
+    await Promise.all(workers);
+    return inspections;
+}
+async function inspectContainer(containerId) {
+    const stdout = await runDocker(['inspect', containerId]);
+    if (stdout === null) {
         return null;
     }
     try {
-        const stdout = typeof result.stdout === 'string' ? result.stdout : result.stdout.toString('utf8');
         const parsed = JSON.parse(stdout);
         const inspect = parsed[0];
         if (!inspect?.Id || inspect.State?.Running === false) {
@@ -184,8 +212,8 @@ function inspectContainer(containerId) {
         return null;
     }
 }
-function buildContextFromContainer(containerId, hostWorkspaceRoot, configFilePath, config) {
-    const inspect = inspectContainer(containerId);
+async function buildContextFromContainer(containerId, hostWorkspaceRoot, configFilePath, config) {
+    const inspect = await inspectContainer(containerId);
     if (!inspect) {
         return null;
     }
@@ -216,7 +244,7 @@ function deriveContainerWorkspaceRoot(inspect, hostWorkspaceRoot, workspaceFolde
             return destination;
         }
         const relativePath = relative(source, hostWorkspaceRoot);
-        if (relativePath === '' || relativePath.startsWith('..') || relativePath.includes(`..${sep}`)) {
+        if (relativePath === '' || isOutsideWorkspace(relativePath)) {
             continue;
         }
         if (!bestMountMatch || source.length > bestMountMatch.sourceLength) {
@@ -278,21 +306,53 @@ function containerPathToFileUri(filePath) {
 // container path for having no drive letter.
 function containerFileUriToPath(uri) {
     try {
-        const { pathname } = new URL(uri);
-        // A decoded %2F would read as a path separator and name a different file.
-        return /%2f/i.test(pathname) ? null : normalizeContainerPath(decodeURIComponent(pathname));
+        const { hostname, pathname } = new URL(uri);
+        // A decoded %2F or %5C would read as a path separator and name a different file.
+        // A host other than localhost names a file on another machine.
+        return hostname !== '' || /%(2f|5c)/i.test(pathname) ? null : normalizeContainerPath(decodeURIComponent(pathname));
     }
     catch {
         return null;
     }
 }
 function runDocker(args) {
-    const result = spawnSync('docker', args, {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore']
+    return new Promise((resolve) => {
+        let settled = false;
+        let child;
+        const timer = {};
+        const finish = (value) => {
+            if (settled)
+                return;
+            settled = true;
+            if (timer.handle)
+                clearTimeout(timer.handle);
+            resolve(value);
+        };
+        try {
+            child = execFile('docker', args, {
+                encoding: 'utf8',
+                maxBuffer: 10 * 1024 * 1024,
+                windowsHide: true
+            }, (error, stdout) => {
+                finish(error ? null : stdout);
+            });
+        }
+        catch {
+            finish(null);
+            return;
+        }
+        if (settled)
+            return;
+        timer.handle = setTimeout(() => {
+            try {
+                child?.kill();
+            }
+            finally {
+                finish(null);
+            }
+        }, DEVCONTAINER_DOCKER_TIMEOUT_MS);
+        if (typeof timer.handle === 'object' && 'unref' in timer.handle) {
+            timer.handle.unref();
+        }
     });
-    if (result.error) {
-        return null;
-    }
-    return result;
 }

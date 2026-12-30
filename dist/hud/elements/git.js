@@ -15,7 +15,7 @@ const branchCache = new Map();
 const worktreeCache = new Map();
 const statusCache = new Map();
 function git(args, cwd) {
-    return execFileSync('git', args, {
+    return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
         cwd,
         encoding: 'utf-8',
         timeout: 1000,

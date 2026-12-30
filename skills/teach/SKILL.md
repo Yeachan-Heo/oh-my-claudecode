@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Teach
@@ -19,7 +21,7 @@ Explain what the thing is, how it works, and why it has that shape. Deliver the 
 ## Workflow
 
 1. Infer the learner's baseline and purpose from the conversation. Skip what they already know and put depth where their question is.
-2. Orient on the relevant code, then invoke `how` and `why` for genuine investigations. Reuse their findings instead of repeating their digging. Run independent investigations in parallel when allowed. Match their scope to the question. A narrow question can need only one of them.
+2. Orient on the relevant code, then load and invoke `how` and `why` through `skill-router` for genuine investigations. Reuse their findings instead of repeating their digging. Run independent investigations in parallel when allowed. Match their scope to the question. A narrow question can need only one of them.
 3. Give the smallest complete explanation first, usually a sentence or two. Start with a plain definition, then connect it to this case. Explain the concrete mechanism and the problem it solves, not a list of functions.
 4. Add depth when the learner asks. Use no mandatory quizzes, questions, prediction checks, or pacing gate. Do not require a reply before giving the explanation. In one-shot use, deliver the requested account without an interactive checkpoint.
 5. Show the relevant code, diff, or existing screenshot when it explains faster than words. For three or more moving parts, build a short series of pictures with one new part at a time. Redraw the previous picture and add the next part or edge. Use a flow diagram for connections and a spatial picture for layout. Use an available visual tool only within the requested scope and permissions. A simple point needs no figure.

@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Fix Merge Conflicts
@@ -71,4 +73,4 @@ When the `conflict` tool group is on (`OMC_ENABLE_TOOLS=conflict`), `conflict_li
 - Generated files (lockfiles, snapshots) regenerate rather than
   hand-merge.
 - The resolution commit's message states the two intents it composed —
-  the next archaeologist (`why`) will need it.
+  the next archaeologist (`why`, loaded through `skill-router`) will need it.

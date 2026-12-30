@@ -84,6 +84,12 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('git push origin main', PR_FLOW_WORKER)).toBe(2);
   });
 
+  it('blocks git send-pack and git http-push, which run no pre-push hook', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git send-pack "$(git remote get-url origin)" HEAD:refs/heads/main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git http-push https://example.invalid/repo.git main', PR_FLOW_WORKER)).toBe(2);
+  });
+
   it('blocks a forced push of the worker branch', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('git push --force origin HEAD', PR_FLOW_WORKER)).toBe(2);
@@ -130,6 +136,39 @@ describe('git guardrails under the PR flow', () => {
   it('blocks gh pr merge chained after an allowed push', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('git push -u origin HEAD && gh pr merge 12', PR_FLOW_WORKER)).toBe(2);
+  });
+
+  it.each([
+    "trap 'git push origin main' EXIT",
+    "trap $'git push origin main\\n' EXIT",
+    "trap -- 'git push origin main' EXIT",
+    "builtin trap 'git push origin main' EXIT",
+    "builtin eval 'git push origin main'",
+    "bash -c $'git push origin main\\n'",
+    "bash -c $'npm test\\ngit push origin main'",
+    "bash -c $'git push origin main # zażółć'",
+    "bash -c $'\\u0067it push origin main'",
+    "trap 'gh pr merge 12' EXIT",
+    "trap 'git push origin HEAD' EXIT; git checkout main",
+    "trap 'git push origin HEAD' EXIT; cd /tmp",
+  ])('blocks %s', (command) => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
+  });
+
+  it.each(["trap 'git push -u origin HEAD' EXIT", "trap 'rm -f x' EXIT", 'trap - EXIT', 'trap -p EXIT', "bash -c $'npm test\\nnpm run lint'", `eval $'printf "a\\tb"'`, "bash -c $'echo zażółć'"])('allows %s', (command) => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(0);
+  });
+
+  it("reads a backslash before a real newline in $'...' as text, as bash does", () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard("bash -c $'echo a \\\nb'", PR_FLOW_WORKER)).toBe(0);
+  });
+
+  it.each(["bash -c $'echo a \\\nb'\ngit push origin main", "bash -c $'echo a \\\nb'; git push origin main"])('still blocks a push after %j', (command) => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
   });
 
   it('keeps gh pr create and the worker push working', () => {

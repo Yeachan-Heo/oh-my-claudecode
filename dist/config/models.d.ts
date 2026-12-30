@@ -1,6 +1,15 @@
 export type ModelTier = 'LOW' | 'MEDIUM' | 'HIGH';
 export type ClaudeModelFamily = 'HAIKU' | 'SONNET' | 'OPUS' | 'FABLE';
 /**
+ * Parse a provider flag env var that accepts both "1" and "true" (case-insensitive).
+ * Returns true only when the value (after trim) equals "1" or "true" (case-insensitive).
+ * Empty strings, "0", "false", and null/undefined return false.
+ *
+ * This matches SessionStart's behavior: CLAUDE_CODE_USE_BEDROCK=true
+ * or CLAUDE_CODE_USE_BEDROCK=1 both enable Bedrock.
+ */
+export declare function isTruthyProviderFlag(value: string | undefined): boolean;
+/**
  * Canonical Claude family defaults.
  * Keep these date-less so version bumps are a one-line edit per family.
  */
@@ -50,7 +59,7 @@ export declare function getBuiltinExternalDefaultModel(provider: 'codex' | 'gemi
  * agents causes 400 errors because the provider expects full Bedrock
  * model IDs with region/inference-profile prefixes.
  */
-export declare function isBedrock(): boolean;
+export declare function isBedrock(env?: NodeJS.ProcessEnv): boolean;
 /**
  * Check whether a model ID is a provider-specific identifier that should NOT
  * be normalized to a bare alias (sonnet/opus/haiku).
@@ -106,7 +115,7 @@ export declare function isAltProviderModelId(modelId: string): boolean;
  * On Vertex, passing bare tier names causes errors because the provider
  * expects full Vertex model paths.
  */
-export declare function isVertexAI(): boolean;
+export declare function isVertexAI(env?: NodeJS.ProcessEnv): boolean;
 /**
  * Detect whether OMC should avoid passing Claude-specific model tier
  * names (sonnet/opus/haiku) to the Agent tool.

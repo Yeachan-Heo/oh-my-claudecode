@@ -34,11 +34,11 @@ task context usable across an agent boundary.
 
 ## When Not To Use
 
-- To pick a workflow for a new task. Use `ralplan` for planning, or `arena` for
+- To pick a workflow for a new task. Use `ralplan` for planning, or load `arena` through `skill-router` for
   comparing candidate approaches on one brief.
 - To decide whether to delegate a task to agents at all. That is the staffing
   decision for `team`.
-- To choose between providers or models. See `models` for role-based routing.
+- To choose between providers or models. Load `models` through `skill-router` for role-based routing.
 - For a single-agent task. There are no boundaries to count.
 
 ## Inputs
@@ -92,7 +92,7 @@ A boundary is earned only by a gain that a single agent could not produce:
   the same model.
 - **Parallelism** — real wall-clock reduction on independent work.
 - **Cross-vendor diversity** — different training data and different blind
-  spots. Note that same-family agreement is not this; see `models`.
+  spots. Note that same-family agreement is not this; load `models` through `skill-router`.
 - **Adversarial review** — a seat whose job is to disagree, where disagreement
   is the product.
 

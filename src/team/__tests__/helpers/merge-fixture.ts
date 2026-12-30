@@ -20,6 +20,8 @@ export function keptCommitRefsIn(repoRoot: string): string[] {
 /** Someone removed those refs, so Git can prune the commits. */
 export function removeKeptCommitRefs(repoRoot: string): void {
   for (const ref of keptCommitRefsIn(repoRoot)) git(repoRoot, 'update-ref', '-d', ref);
+  for (const ref of git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/')
+    .split('\n').filter(Boolean)) git(repoRoot, 'update-ref', '-d', ref);
 }
 
 export function useMergeFixture(options: { objectFormat?: 'sha1' | 'sha256'; workerCount?: number; repoDir?: string } = {}) {

@@ -49,6 +49,19 @@ export declare function trackOwnedBridgeSession(sessionId: string): void;
  */
 export declare function verifyProcessIdentity(meta: BridgeMeta): Promise<boolean>;
 /**
+ * Build platform-specific spawn options for the Python bridge process.
+ *
+ * On Windows, `detached: true` can show a console window when a launcher
+ * process (for example a venv `python.exe` or `cmd`) sits between Node and the
+ * real interpreter, even with `windowsHide: true`. A non-detached child with
+ * `windowsHide: true` stays hidden; the parent watchdog in the bridge shuts it
+ * down if this process exits.
+ */
+export declare function getBridgeSpawnOptions(platform?: NodeJS.Platform): {
+    detached: boolean;
+    windowsHide: boolean;
+};
+/**
  * Spawn a new bridge server process for the given session.
  *
  * @param sessionId - Unique session identifier
@@ -70,6 +83,13 @@ export declare function spawnBridgeServer(sessionId: string, projectDir?: string
  * @returns BridgeMeta for the active bridge
  */
 export declare function ensureBridge(sessionId: string, projectDir?: string): Promise<BridgeMeta>;
+/**
+ * Return the metadata of a live bridge for the session, or null.
+ *
+ * Read-only counterpart of ensureBridge: it applies the same identity and
+ * socket checks but never spawns a bridge and never deletes metadata.
+ */
+export declare function findLiveBridge(sessionId: string): Promise<BridgeMeta | null>;
 /**
  * Terminate a bridge process with signal escalation.
  *

@@ -61,6 +61,8 @@ function autoMergeEnvNames(): string[] {
     'OMC_TEAM_WORKER',
     'OMX_TEAM_WORKER',
     'OMC_RUNTIME_V2',
+    'OMC_TEAM_PR_FLOW',
+    'OMC_TEAM_RESUME_BRANCH',
     ...Object.keys(process.env).filter(name => name.startsWith('OMC_SPEND_CEILING_')),
   ];
 }

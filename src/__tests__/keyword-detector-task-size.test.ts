@@ -146,7 +146,7 @@ describe('keyword-detector task-size filter (taskSizeDetection.enabled)', () => 
     }
   });
 
-  it('starts autopilot after force: on the first or a later line, and not after a bare autopilot', { timeout: SLOW }, () => {
+  it('starts autopilot after force: on the first or a later line, but not for a bare autopilot whose prompt mentions docs', { timeout: SLOW }, () => {
     const sb = sandbox();
     const bare = runHook(sb, 'autopilot update the docs typo');
     expect(autopilotStateFiles(sb, bare.session)).toEqual([]);

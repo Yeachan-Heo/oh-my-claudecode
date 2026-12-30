@@ -8,7 +8,7 @@ validate_worktree_path() {
     # Not named `path`: zsh binds that name to PATH, and this library is sourced by bash only.
     local wt_path="$1"
     local worktree_root
-    worktree_root=$(psm_get_worktree_root 2>/dev/null) || return 1
+    worktree_root=$(psm_get_worktree_root) || return 1
 
     # Path must exist and be a directory
     if [[ ! -d "$wt_path" ]]; then
@@ -160,25 +160,167 @@ psm_disable_worktree_hooks() {
     return 1
 }
 
+# Returns 0 when option $2 of interpreter $1 takes the next word as its operand. In a cluster of short options (perl -wI DIR)
+# the operand is the next word when the letter that takes one is the last letter; an operand written in the cluster (-Idir) leaves none.
+psm_option_takes_operand() {
+    local interp="$1" opt="$2" rest ch
+    case "$interp:$opt" in
+        bash:--rcfile|bash:--init-file|node:--require|node:--import) return 0 ;;
+    esac
+    case "$opt" in
+        -[!-]*) ;;
+        *) return 1 ;;
+    esac
+    rest="${opt#-}"
+    while [[ -n "$rest" ]]; do
+        ch="${rest:0:1}"
+        rest="${rest:1}"
+        case "$interp:-$ch" in
+            perl:-I|ruby:-I|ruby:-r|node:-r|python*:-W|python*:-X)
+                [[ -z "$rest" ]]
+                return
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Returns 0 when word $1 of a command is a relative path. A plain word is relative when it has a '/' and does not start with '/' or '~'.
+# The one exception is PATH=... in front of the command (argument $2 is 1: an assignment, or a word after env): it is relative when one of its
+# ':' entries is empty or does not start with '/'. A PATH with a character outside [A-Za-z0-9_./:=+-] also goes to the plain rule.
+# Any other word, and PATH=... given to the command as an operand (. PATH=/x/f, nice PATH=/x/f), is checked by the plain rule.
+# So PYTHONPATH=/opt/x is relative.
+psm_word_is_relative() {
+    local word="$1" prefix="$2" rest
+    if [[ "$prefix" == 1 && "$word" == PATH=* ]]; then
+        rest=":${word#PATH=}:"
+        [[ "$rest" == *:[!/]* ]] && return 0
+        [[ "$word" != *[!A-Za-z0-9_./:=+-]* ]] && return 1
+    fi
+    [[ "$word" == */* && "$word" != /* && "$word" != '~'* ]]
+}
+
 # Prints the key of the first smudge or process filter of the clone whose command has a relative path, and returns 0; returns 1
 # when none has. worktree add runs those filters on the PR tree (it skips only the hooks), so a relative command is a file of the PR.
-# A word of the command counts as relative when it has a '/' and does not start with '/' or '~'.
+# A word of the command counts as relative as psm_word_is_relative decides. A command that starts with env or NAME=value and has a quote
+# or a backslash is refused, because the word split cannot see the bounds of its arguments. A command whose first word is an interpreter
+# (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env with its options and NAME=value words, is also relative
+# when its first argument that is not an option is relative, because the interpreter runs that file. An absolute operand of an option that
+# takes one (perl and ruby -I, ruby -r, node -r, --require, --import, python -W, -X, bash --rcfile, --init-file, also as the last letter of
+# a cluster such as perl -wI) is skipped, since it names a directory, a preload or an rcfile,
+# and the script after it is checked. A relative operand is refused: python3 -c 'import json' runs a json.py of the PR, because python3 -c
+# looks for modules in the work tree first.
 # Usage: psm_relative_filter <local_repo>
 psm_relative_filter() {
     local local_repo="$1"
-    local entry key value word
+    local entry key value word interp arg i first k rest ch consumed_next head
     local -a words=()
     while IFS= read -r -d '' entry; do
         [[ "$entry" == *$'\n'* ]] || continue
         key="${entry%%$'\n'*}"
         value="${entry#*$'\n'}"
-        read -r -a words <<< "$value"
-        for word in "${words[@]}"; do
-            word="${word//[\"\']/}"
-            if [[ "$word" == */* && "$word" != /* && "$word" != '~'* ]]; then
+        read -r -d '' -a words <<< "$value" || true
+        (( ${#words[@]} )) || continue
+        for i in "${!words[@]}"; do
+            words[i]="${words[i]//[\"\']/}"
+        done
+        # Word splitting cannot see the bounds of a quoted argument, so a quoted env or NAME=value command is refused rather than parsed.
+        head="${words[0]//\\/}"
+        if [[ "${head##*/}" == env || "$head" == *=* ]]; then
+            case "$value" in
+                *\'*|*\"*|*\\*)
+                    printf '%s\n' "$key"
+                    return 0
+                    ;;
+            esac
+        fi
+        # env options, operands, and NAME=value words in front of the interpreter do not change what runs:
+        # env [OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]
+        first=0
+        while (( first < ${#words[@]} )); do
+            word="${words[first]}"
+            if [[ "${word##*/}" == *=* || "$word" == PATH=* ]]; then
+                first=$((first + 1))
+                continue
+            fi
+            word="${word##*/}"
+            [[ "$word" == env ]] || break
+            first=$((first + 1))
+            while (( first < ${#words[@]} )); do
+                arg="${words[first]}"
+                case "$arg" in
+                    -) first=$((first + 1)) ;;
+                    --) first=$((first + 1)); [[ "${words[first]-}" == - ]] && first=$((first + 1)); break ;;
+                    --ignore-environment|--null|--debug|--list-signal-handling|--block-signal|--default-signal|--ignore-signal|--help|--version)
+                        first=$((first + 1)) ;;
+                    --unset|--chdir)
+                        first=$((first + 2)) ;;
+                    --unset=*|--chdir=*|--block-signal=*|--default-signal=*|--ignore-signal=*)
+                        first=$((first + 1)) ;;
+                    --split-string|--split-string=*)
+                        # The operand is a command line of its own; the word split cannot tell its words apart.
+                        printf '%s\n' "$key"
+                        return 0
+                        ;;
+                    --*)
+                        # An unknown option makes env refuse the command; refuse the review rather than guess.
+                        printf '%s\n' "$key"
+                        return 0
+                        ;;
+                    -*)
+                        # Short options can cluster; -u, -C and -S take an operand.
+                        rest="${arg#-}"
+                        consumed_next=0
+                        while [[ -n "$rest" ]]; do
+                            ch="${rest:0:1}"
+                            rest="${rest:1}"
+                            case "$ch" in
+                                i|0|v) ;;
+                                u|C)
+                                    if [[ -z "$rest" ]]; then consumed_next=1; fi
+                                    rest=""
+                                    ;;
+                                *)
+                                    printf '%s\n' "$key"
+                                    return 0
+                                    ;;
+                            esac
+                        done
+                        first=$((first + 1 + consumed_next))
+                        ;;
+                    *=*)
+                        # NAME=VALUE before the command; option-like words were handled above.
+                        first=$((first + 1)) ;;
+                    *)
+                        # The command env runs.
+                        break
+                        ;;
+                esac
+            done
+        done
+        # Every word is checked. The words before the command (assignments, env and its options) take the PATH exception, the rest the plain rule.
+        for (( i = 0; i < ${#words[@]}; i++ )); do
+            if psm_word_is_relative "${words[i]}" "$(( i < first ))"; then
                 printf '%s\n' "$key"
                 return 0
             fi
+        done
+        (( first < ${#words[@]} )) || continue
+        interp="${words[first]##*/}"
+        case "$interp" in
+            sh|bash|dash|zsh|python|python3|python3.*|node|perl|ruby) ;;
+            *) continue ;;
+        esac
+        for (( k = first + 1; k < ${#words[@]}; k++ )); do
+            arg="${words[k]}"
+            [[ "$arg" == -* ]] && continue
+            if [[ "$arg" != /* && "$arg" != '~'* ]]; then
+                printf '%s\n' "$key"
+                return 0
+            fi
+            # An absolute operand of an option that takes one (perl -I dir, node -r preload.js) is not the script: keep looking.
+            psm_option_takes_operand "$interp" "${words[k - 1]}" && continue
+            break
         done
     done < <(git -C "$local_repo" config -z --get-regexp '^filter\..+\.(smudge|process)$' 2>/dev/null)
     return 1
@@ -197,7 +339,8 @@ psm_create_pr_worktree() {
     local assessed_sha="${5:-}"
     local skip_deps="${6:-0}"
 
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
     local worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
 
     # Check if worktree already exists
@@ -217,8 +360,9 @@ psm_create_pr_worktree() {
     }
 
     # worktree add runs the clone's smudge and process filters on the PR tree. A relative command would be a file of that tree.
-    if psm_relative_filter "$local_repo" >/dev/null; then
-        echo "error|A git filter uses a relative path and would run code from the PR; review refused."
+    local relative_key=""
+    if relative_key="$(psm_relative_filter "$local_repo")"; then
+        echo "error|A git filter (${relative_key}) uses a relative path, or a quote or backslash in a command that starts with env or NAME=value, and would run code from the PR; review refused."
         return 1
     fi
 
@@ -276,7 +420,8 @@ psm_create_issue_worktree() {
     local slug="$4"
     local base_branch="${5:-main}"
 
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
     local worktree_path="${worktree_root}/${alias}/issue-${issue_number}"
     local branch_name="fix/${issue_number}-${slug}"
 
@@ -325,7 +470,8 @@ psm_create_feature_worktree() {
     local feature_name="$3"
     local base_branch="${4:-main}"
 
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
     local safe_name=$(psm_sanitize "$feature_name")
     local worktree_path="${worktree_root}/${alias}/feat-${safe_name}"
     local branch_name="feature/${safe_name}"
@@ -551,7 +697,8 @@ psm_discard_new_worktree() {
 
 # List all PSM worktrees
 psm_list_worktrees() {
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
 
     if [[ ! -d "$worktree_root" ]]; then
         return 0

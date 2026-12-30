@@ -555,6 +555,19 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
+  it('refuses a round state with a round that has no concerns list, with exit 2, and calls no provider', () => {
+    withRepo((root, binDir, scratch) => {
+      expect(review(root, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
+      writeFileSync(stateFile(root), '{"branch":"feature","base":"main","round":1,"rounds":[{"round":1,"status":"stop"}]}', 'utf8');
+      const promptCopy = join(scratch, 'prompt-no-concerns.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toMatch(/without a concerns list/);
+      expect(existsSync(promptCopy)).toBe(false);
+      expect(runCli(root, ['extragoal', 'status']).status).toBe(2);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
   it('refuses a review while another review of the branch holds the state lock, and calls no provider', () => {
     withRepo((root, binDir, scratch) => {
       expect(review(root, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);

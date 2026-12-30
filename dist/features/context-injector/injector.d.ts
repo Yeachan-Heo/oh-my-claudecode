@@ -10,10 +10,12 @@ import type { InjectionResult, InjectionStrategy, OutputPart } from './types.js'
 /**
  * Inject pending context into an array of output parts.
  * Finds the first text part and prepends the context to it.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function injectPendingContext(collector: ContextCollector, sessionId: string, parts: OutputPart[], strategy?: InjectionStrategy): InjectionResult;
 /**
  * Inject pending context into a raw text string.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function injectContextIntoText(collector: ContextCollector, sessionId: string, text: string, strategy?: InjectionStrategy): {
     result: string;
@@ -22,6 +24,7 @@ export declare function injectContextIntoText(collector: ContextCollector, sessi
 /**
  * Create a hook handler for context injection.
  * This is a factory function for creating Claude Code compatible hooks.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function createContextInjectorHook(collector: ContextCollector): {
     /**

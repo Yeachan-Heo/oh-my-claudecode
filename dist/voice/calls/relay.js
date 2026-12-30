@@ -1,0 +1,696 @@
+import { reason } from './core.js';
+import { relayUrl, verifyTwilioSignature } from './twilio.js';
+import { acceptWebSocket } from './ws.js';
+const PATH_PREFIX = '/voice/relay/';
+const DEFAULT_SILENCE_MS = 10_000;
+const DEFAULT_HANDOVER_MS = 15_000;
+/** Silent periods in a row that end the call. */
+const SILENT_PERIODS_LIMIT = 3;
+/** Speech rate used to estimate how long the agent talks when Twilio does not report the end of its speech. */
+const SPEECH_CHARS_PER_SECOND = 12;
+/** Time between Twilio's off event and the end of a call whose farewell was spoken, so an interrupt that follows at once still cuts it. */
+const DEFAULT_HANGUP_GRACE_MS = 400;
+/** Time after the estimated end of a farewell that Twilio never reported as over, before the call ends. */
+const DEFAULT_HANGUP_MARGIN_MS = 3_000;
+export function createRelay(deps) {
+    const sessions = new Map();
+    const limits = {
+        silenceMs: deps.silenceMs ?? DEFAULT_SILENCE_MS,
+        handoverMs: deps.handoverMs ?? DEFAULT_HANDOVER_MS,
+        hangupGraceMs: deps.hangupGraceMs ?? DEFAULT_HANGUP_GRACE_MS,
+        hangupMarginMs: deps.hangupMarginMs ?? DEFAULT_HANGUP_MARGIN_MS,
+    };
+    return {
+        async open(record) {
+            const session = new FastSession(deps.manager, record.callId, limits, () => {
+                sessions.delete(record.streamSecret);
+            });
+            const policy = record.policy;
+            if (policy !== 'none') {
+                session.begin(await deps.startAgent({ task: record.task, policy, model: deps.model }));
+            }
+            sessions.set(record.streamSecret, session);
+            return session;
+        },
+        upgrade(pathname, request, socket, head) {
+            const secret = pathname.startsWith(PATH_PREFIX) ? pathname.slice(PATH_PREFIX.length) : '';
+            const session = sessions.get(secret);
+            if (session === undefined)
+                return refuse(socket, 404, 'Not Found');
+            const header = request.headers['x-twilio-signature'];
+            const signature = Array.isArray(header) ? header[0] : header;
+            if (!verifyTwilioSignature(deps.authToken, relayUrl(deps.publicBaseUrl, secret), {}, signature)) {
+                return refuse(socket, 403, 'Forbidden');
+            }
+            if (!session.admits())
+                return refuse(socket, 409, 'Conflict');
+            const connection = acceptWebSocket(request, socket, head);
+            if (connection !== undefined)
+                session.attach(connection);
+        },
+    };
+}
+function refuse(socket, status, text) {
+    socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n\r\n`);
+}
+/** One agent reply: the callee words it answers, the text sent to Twilio so far, and the text still waiting for the connection. */
+class Reply {
+    heard;
+    opening;
+    openingAsked;
+    /** Text sent to Twilio, in order. */
+    sent = '';
+    /** Text produced before the connection was ready. It goes out at setup. */
+    queue = [];
+    /** Set once the agent has finished the reply. */
+    result = undefined;
+    /** Set when the reply has been stopped: no text goes out for it after this. */
+    cancelled = false;
+    /** Set once the closing token with last set has gone out. */
+    lastSent = false;
+    firstSentAt = undefined;
+    /** Time from the start of the reply to its end: the agent's own total, or the moment the reply was stopped. */
+    totalMs = undefined;
+    fast = undefined;
+    startedAt = Date.now();
+    /** What the agent was given with this turn. It goes back to the next turn if claude forgets the turn. */
+    notesFrom = 0;
+    ownerLines = [];
+    previousHeard = undefined;
+    /** Set when callee words came in while the reply was in progress: its hang-up does not end the call. */
+    hangupCancelled = false;
+    /**
+     * `heard` is what the callee said for this reply, or null for the greeting. `opening` marks the greeting itself, which is
+     * not interruptible and cannot end the call. `openingAsked` is set when the agent was asked to open: the greeting, or a
+     * greeting given back, which is then answered with the callee words.
+     */
+    constructor(heard, opening, openingAsked) {
+        this.heard = heard;
+        this.opening = opening;
+        this.openingAsked = openingAsked;
+    }
+}
+/** One call's relay: the agent, the WebSocket and the reply being spoken. The manager holds it as the live call. */
+class FastSession {
+    manager;
+    callId;
+    limits;
+    forget;
+    connection = undefined;
+    /** Set once a connection has been admitted. The call admits no second one. */
+    attached = false;
+    /** Set once the setup message has matched the call. Text goes out only from then on. */
+    ready = false;
+    closed = false;
+    failure = undefined;
+    agent = undefined;
+    /** The reply being generated, or waiting for the connection. */
+    turn = undefined;
+    /** A reply that spoke and whose lines are not recorded yet, because its speech may still play. */
+    unrecorded = undefined;
+    /** Callee words that have no reply yet. */
+    owed = null;
+    /** True while the greeting is still open: not spoken, and no later turn has started. */
+    greetingOpen = false;
+    /** Owner lines said since the last agent turn started. */
+    ownerLines = [];
+    notesSeen = 0;
+    /** What the callee heard of the last reply that was cut by an interruption. */
+    cutHeard = undefined;
+    /** The greeting was given up before claude began it: the next turn opens the conversation. */
+    openingOwed = false;
+    /** Twilio says the agent is speaking, until it says it has stopped. */
+    speaking = false;
+    /** Set when Twilio's off event came after the last text sent; cleared when text goes out or the agent speaks again. */
+    offAfterText = false;
+    /** Set when Twilio's on event came after the first text of the current reply or owner line. */
+    speechSeenAfterText = false;
+    /** Estimated end of the agent's speech, used when Twilio does not report it. */
+    speechDeadline = 0;
+    speechTimer = undefined;
+    /** The pending end of a farewell call: the grace time after Twilio's off event, or the margin after the estimate ran out. */
+    hangupTimer = undefined;
+    silenceTimer = undefined;
+    silentPeriods = 0;
+    handoverTimer = undefined;
+    /**
+     * Set when the agent's reply ended the call. The call ends once that reply's speech is over, unless the callee or the owner
+     * speaks first.
+     */
+    hangupPending = false;
+    /** Set while the call is being ended. Owner lines are refused then, because the record is being written. */
+    ending = false;
+    constructor(manager, callId, limits, forget) {
+        this.manager = manager;
+        this.callId = callId;
+        this.limits = limits;
+        this.forget = forget;
+    }
+    get failed() {
+        return this.failure;
+    }
+    /** Starts the agent's greeting. It is prepared now and sent once the connection is set up. */
+    begin(agent) {
+        this.agent = agent;
+        this.greetingOpen = true;
+        agent.onExit((why) => this.fail(why));
+        this.startTurn(agent, null, true);
+    }
+    /** Whether a Twilio connection may attach now: only one, and only while the call is answered. */
+    admits() {
+        if (this.attached || this.closed)
+            return false;
+        const record = this.manager.get(this.callId);
+        return record.mode === 'fast' && record.state === 'answered';
+    }
+    attach(connection) {
+        this.connection = connection;
+        this.attached = true;
+        connection.on('message', (text) => this.onMessage(text));
+        connection.on('close', () => this.onConnectionClosed());
+    }
+    /** Says the owner's line on the call. The line is a turn of its own: a reply in progress is closed before it. */
+    say(text) {
+        if (this.closed)
+            throw new Error('the call has ended');
+        if (this.ending)
+            throw new Error('the call is ending');
+        if (this.failure !== undefined)
+            throw new Error('the call is switching to classic: say the line again in a moment');
+        if (!this.ready)
+            throw new Error('the call is not connected yet');
+        if (text.trim() === '')
+            throw new Error('the line is empty');
+        this.cancelHangup();
+        const current = this.turn;
+        if (current !== undefined)
+            this.stop(current, true);
+        this.flushUnrecorded();
+        this.greetingOpen = false;
+        this.openingOwed = false;
+        this.silentPeriods = 0;
+        this.ownerLines.push(text);
+        this.offAfterText = false;
+        this.speechSeenAfterText = false;
+        this.send({ type: 'text', token: text, last: true, interruptible: false });
+        this.extendSpeech(text.length);
+        this.manager.recordTurn(this.callId, [{ who: 'owner', text }]);
+        this.refresh();
+    }
+    /** Stops the call here. The rest is what the manager writes to the record: lines not yet recorded and the callee words without a reply. */
+    close() {
+        if (this.closed)
+            return { lines: [], unanswered: null, opening: false };
+        this.closed = true;
+        const current = this.turn;
+        if (current !== undefined)
+            this.stop(current, false);
+        this.clearTimers();
+        const unrecorded = this.unrecorded;
+        const rest = {
+            lines: unrecorded === undefined ? [] : replyLines(unrecorded),
+            unanswered: this.owed,
+            opening: this.greetingOpen || this.openingOwed,
+        };
+        this.unrecorded = undefined;
+        this.agent?.close();
+        this.connection?.close(1000);
+        this.forget();
+        return rest;
+    }
+    onMessage(text) {
+        if (this.closed)
+            return;
+        const message = parseMessage(text);
+        if (message === undefined) {
+            this.fail('twilio: malformed message');
+            return;
+        }
+        try {
+            this.dispatch(message);
+        }
+        catch (error) {
+            this.fail(reason(error));
+        }
+    }
+    dispatch(message) {
+        switch (message.type) {
+            case 'setup':
+                return this.onSetup(stringOf(message.callSid));
+            case 'prompt':
+                return this.onPrompt(stringOf(message.voicePrompt), message.last === true);
+            case 'interrupt':
+                return this.onInterrupt(stringOf(message.utteranceUntilInterrupt));
+            case 'info':
+                if (message.name === 'agentSpeaking')
+                    this.onSpeaking(message.value === 'on');
+                return;
+            case 'error':
+                return this.fail(`twilio: ${stringOf(message.description) || 'error'}`);
+            default:
+                return;
+        }
+    }
+    onSetup(callSid) {
+        if (this.ready)
+            return;
+        if (this.manager.get(this.callId).providerCallId !== callSid) {
+            this.fail('twilio: the call sid does not match the call');
+            this.connection?.close(1008);
+            return;
+        }
+        this.ready = true;
+        const turn = this.turn;
+        if (turn !== undefined) {
+            if (turn.result !== undefined)
+                this.closeReply(turn);
+            else
+                this.flush(turn);
+        }
+        this.settleFailure();
+        this.refresh();
+    }
+    onPrompt(voicePrompt, last) {
+        const text = voicePrompt.trim();
+        // Any words of the callee keep the call open: a farewell that the callee answers is not the end.
+        if (text !== '')
+            this.cancelHangup();
+        if (!last || text === '' || this.closed)
+            return;
+        if (this.failure !== undefined) {
+            // After a failure no agent answers: the callee's words wait for the close, which hands them back as unanswered.
+            this.owed = joinWords(this.owed, text);
+            return;
+        }
+        this.silentPeriods = 0;
+        const agent = this.agent;
+        if (agent === undefined) {
+            // Policy none: no agent answers, so the callee's line is recorded as it is.
+            this.manager.recordTurn(this.callId, [{ who: 'callee', text }]);
+            this.refresh();
+            return;
+        }
+        // Words of a reply that has said nothing are not lost: they join the new line into one turn.
+        const previous = this.turn;
+        if (previous !== undefined)
+            this.stop(previous, true);
+        const heard = joinWords(this.owed, text);
+        this.owed = null;
+        this.startTurn(agent, heard, false);
+    }
+    onInterrupt(heard) {
+        if (this.closed || this.failure !== undefined)
+            return;
+        this.cancelHangup();
+        const current = this.turn;
+        if (current !== undefined)
+            this.stop(current, false);
+        this.stopSpeech();
+        this.speaking = false;
+        const cut = this.unrecorded;
+        if (cut !== undefined) {
+            this.unrecorded = undefined;
+            this.cutHeard = heard;
+            // An interrupted reply is timed to the interruption, even when the agent had already reported its total.
+            cut.totalMs = Date.now() - cut.startedAt;
+            this.recordReply(cut, true);
+            this.manager.trimLastLine(this.callId, cut.sent, heard);
+        }
+        this.refresh();
+    }
+    /**
+     * Twilio's speaker event. An off event ends the speech and records the lines it carried. An on event is bounded by the
+     * estimate of the text sent, so a missing off event cannot hold the call busy.
+     */
+    onSpeaking(on) {
+        if (on) {
+            this.speaking = true;
+            this.speechSeenAfterText = true;
+            this.offAfterText = false;
+            this.extendSpeech(0);
+        }
+        else {
+            this.speaking = false;
+            // An off event with no on event since the last first text belongs to an earlier line, which Twilio reports late.
+            // The estimate ends that speech, so the call is neither cut in the grace time nor left without an end.
+            if (!this.speechSeenAfterText) {
+                this.refresh();
+                return;
+            }
+            this.offAfterText = true;
+            this.stopSpeech();
+            // A farewell keeps its lines unrecorded through the grace time, so an interrupt that follows can cut them.
+            if (this.turn === undefined && !this.hangupPending)
+                this.flushUnrecorded();
+            this.endAfterFarewell();
+        }
+        this.refresh();
+    }
+    onConnectionClosed() {
+        this.connection = undefined;
+        this.ready = false;
+        if (this.closed)
+            return;
+        this.fail('twilio: the connection closed');
+        this.settleFailure();
+    }
+    startTurn(agent, heard, first) {
+        this.flushUnrecorded();
+        const record = this.manager.get(this.callId);
+        const opening = first || this.openingOwed;
+        this.openingOwed = false;
+        const input = {
+            heard,
+            opening,
+            notes: record.notes.slice(this.notesSeen),
+            ownerLines: this.ownerLines,
+        };
+        const reply = new Reply(heard, first, opening);
+        reply.notesFrom = this.notesSeen;
+        reply.ownerLines = this.ownerLines;
+        reply.previousHeard = this.cutHeard;
+        if (this.cutHeard !== undefined)
+            input.previousHeard = this.cutHeard;
+        this.notesSeen = record.notes.length;
+        this.ownerLines = [];
+        this.cutHeard = undefined;
+        if (!opening)
+            this.greetingOpen = false;
+        this.turn = reply;
+        const fast = agent.turn(input, (chunk) => this.onChunk(reply, chunk));
+        reply.fast = fast;
+        void fast.done
+            .then((result) => {
+            if (result !== 'cancelled')
+                this.onReply(reply, result);
+        })
+            .catch((error) => this.onReplyError(reply, error));
+        this.refresh();
+    }
+    onChunk(reply, chunk) {
+        if (reply.cancelled || chunk === '')
+            return;
+        if (this.ready)
+            this.sendToken(reply, chunk);
+        else
+            reply.queue.push(chunk);
+    }
+    onReply(reply, result) {
+        if (reply.cancelled || this.closed)
+            return;
+        reply.result = result;
+        reply.totalMs = result.totalMs;
+        if (this.ready)
+            this.closeReply(reply);
+    }
+    onReplyError(reply, error) {
+        if (reply.cancelled || this.closed)
+            return;
+        this.fail(reason(error));
+    }
+    /** The agent is done with the reply. Its queued text goes out with the closing token, and its lines are recorded once its speech ends. */
+    closeReply(reply) {
+        this.flush(reply);
+        if (this.turn === reply)
+            this.turn = undefined;
+        if (reply.openingAsked)
+            this.greetingOpen = false;
+        if (reply.sent === '')
+            this.recordReply(reply, false);
+        else
+            this.unrecorded = reply;
+        // The greeting cannot end the call: a hang-up is read only from a reply to the callee.
+        if (reply.result?.hangup === true && !reply.opening && !reply.hangupCancelled)
+            this.hangupPending = true;
+        this.endAfterFarewell();
+        this.refresh();
+    }
+    /** Sends the queued text of a reply, and closes its stream once the agent has finished it. */
+    flush(reply) {
+        for (const token of reply.queue.splice(0))
+            this.sendToken(reply, token);
+        if (reply.result !== undefined)
+            this.closeStream(reply);
+    }
+    sendToken(reply, token) {
+        if (reply.firstSentAt === undefined) {
+            reply.firstSentAt = Date.now();
+            this.speechSeenAfterText = false;
+        }
+        if (reply.openingAsked)
+            this.greetingOpen = false;
+        reply.sent += token;
+        this.offAfterText = false;
+        this.send({ type: 'text', token, last: false, interruptible: !reply.opening });
+        this.extendSpeech(token.length);
+    }
+    /** Closes the stream of a reply that has said something, with an empty token that has last set. */
+    closeStream(reply) {
+        if (reply.sent === '' || reply.lastSent || !this.ready)
+            return;
+        reply.lastSent = true;
+        this.send({ type: 'text', token: '', last: true, interruptible: !reply.opening });
+    }
+    /**
+     * Stops a reply: no more text goes out for it. What it said is recorded later. A reply that claude has not begun is forgotten
+     * by it, so what it was given goes back to the next turn. A reply that claude has begun stays in its memory: its callee words
+     * are recorded here once, and the next turn is told that the reply was not heard. While the call is closing or failing, nothing
+     * is recorded here: the record is being written, and the words go back to the owed words, which the write saves.
+     */
+    stop(reply, closing) {
+        reply.cancelled = true;
+        if (reply.totalMs === undefined)
+            reply.totalMs = Date.now() - reply.startedAt;
+        const begun = reply.fast?.textStarted === true;
+        reply.fast?.cancel();
+        reply.queue = [];
+        if (this.turn === reply)
+            this.turn = undefined;
+        if (closing)
+            this.closeStream(reply);
+        if (reply.sent !== '')
+            this.unrecorded = reply;
+        else if (begun && !this.closed && this.failure === undefined) {
+            if (reply.heard !== null)
+                this.manager.recordTurn(this.callId, [{ who: 'callee', text: reply.heard }]);
+            this.cutHeard = '';
+        }
+        else
+            this.giveBack(reply);
+        this.refresh();
+    }
+    /** Gives back what a reply was given: its words, notes, owner lines, cut and, when it asked for it, the opening. */
+    giveBack(reply) {
+        this.owed = joinWords(this.owed, reply.heard);
+        this.ownerLines.unshift(...reply.ownerLines);
+        this.notesSeen = reply.notesFrom;
+        if (reply.previousHeard !== undefined)
+            this.cutHeard = reply.previousHeard;
+        if (reply.openingAsked)
+            this.openingOwed = true;
+    }
+    flushUnrecorded() {
+        const reply = this.unrecorded;
+        if (reply === undefined)
+            return;
+        this.unrecorded = undefined;
+        this.recordReply(reply, false);
+    }
+    /**
+     * Starts the end of a farewell once it is no longer being spoken. Twilio's off event after the last text sends the grace
+     * time. Without that event the estimate ran out, so the margin applies: a farewell Twilio never reports as over is not cut.
+     */
+    endAfterFarewell() {
+        if (!this.hangupPending || this.speaking || this.speechTimer !== undefined)
+            return;
+        this.scheduleHangup(this.offAfterText ? this.limits.hangupGraceMs : this.limits.hangupMarginMs);
+    }
+    /** Ends the call after the delay. A later schedule replaces the pending one. */
+    scheduleHangup(delayMs) {
+        if (this.hangupTimer !== undefined)
+            clearTimeout(this.hangupTimer);
+        this.hangupTimer = setTimeout(() => this.hangupDue(), delayMs);
+    }
+    /**
+     * Records the farewell, then ends the call. Speech that started again during the delay holds the end: the estimate of that
+     * speech schedules it again once that speech is over. A failed hang-up leaves the call open, as the silence counter does.
+     */
+    hangupDue() {
+        this.hangupTimer = undefined;
+        if (!this.hangupPending || this.speaking || this.speechTimer !== undefined)
+            return;
+        this.hangupPending = false;
+        this.flushUnrecorded();
+        this.ending = true;
+        void this.manager.end(this.callId).catch(() => {
+            // A failed hang-up leaves the call open, so owner lines are accepted again.
+            this.ending = false;
+        });
+    }
+    /** Drops a pending hang-up: a callee or owner line, an interrupt, a failure or the close of the call. */
+    cancelHangup() {
+        this.hangupPending = false;
+        if (this.hangupTimer !== undefined)
+            clearTimeout(this.hangupTimer);
+        this.hangupTimer = undefined;
+        // Words that came in while a reply is in progress mean its hang-up does not end the call.
+        if (this.turn !== undefined)
+            this.turn.hangupCancelled = true;
+    }
+    /** The greeting is recorded without timing: the time spent dialling before the callee answers is not a turn. */
+    recordReply(reply, interrupted) {
+        if (reply.opening) {
+            this.manager.recordTurn(this.callId, replyLines(reply));
+            return;
+        }
+        const timing = { totalMs: reply.totalMs ?? Date.now() - reply.startedAt };
+        if (reply.result !== undefined)
+            timing.firstTextMs = reply.result.firstTextMs;
+        if (reply.firstSentAt !== undefined)
+            timing.firstSentMs = reply.firstSentAt - reply.startedAt;
+        if (interrupted)
+            timing.interrupted = true;
+        this.manager.recordTurn(this.callId, replyLines(reply), timing);
+    }
+    /**
+     * Ends the call on the Twilio side. The agent stops, and the end message asks Twilio for the action callback. The
+     * record stays open: the action callback switches the call to classic, and the handover timer fails it when no
+     * action comes.
+     */
+    fail(failure) {
+        if (this.closed || this.failure !== undefined)
+            return;
+        this.failure = failure;
+        this.cancelHangup();
+        const turn = this.turn;
+        // The spoken text is closed with its last token, so the end message comes after it.
+        if (turn !== undefined)
+            this.stop(turn, true);
+        this.stopSpeech();
+        this.clearSilence();
+        this.settleFailure();
+    }
+    /** Sends the end message once the connection is up, or starts the handover timer when the connection is already gone. */
+    settleFailure() {
+        if (this.failure === undefined || this.handoverTimer !== undefined)
+            return;
+        if (this.connection !== undefined) {
+            if (!this.ready)
+                return;
+            this.send({ type: 'end', handoffData: JSON.stringify({ reason: this.failure }) });
+        }
+        else if (!this.attached) {
+            return;
+        }
+        this.handoverTimer = setTimeout(() => this.handoverExpired(), this.limits.handoverMs);
+    }
+    handoverExpired() {
+        this.handoverTimer = undefined;
+        const failure = this.failure;
+        if (this.closed || failure === undefined)
+            return;
+        const state = this.manager.get(this.callId).state;
+        if (state === 'completed' || state === 'failed')
+            return;
+        try {
+            this.manager.setState(this.callId, 'failed', { failure: `fast: ${failure}` });
+        }
+        catch (error) {
+            console.error(`[omc-voice] fast call ${this.callId} not marked failed: ${reason(error)}`);
+        }
+        // A failed hangup leaves the call failed, as the manager documents.
+        void this.manager.end(this.callId).catch(() => undefined);
+    }
+    /**
+     * Runs the silence counter while the call is idle: connected, no failure, no reply in progress, and the agent is not
+     * speaking. A busy call stops the counter; the next idle stretch starts a new period.
+     */
+    refresh() {
+        const busy = this.turn !== undefined || this.speaking || this.speechTimer !== undefined;
+        if (!this.ready || this.closed || this.failure !== undefined || busy) {
+            this.clearSilence();
+            return;
+        }
+        if (this.silenceTimer === undefined) {
+            this.silenceTimer = setTimeout(() => this.silencePeriod(), this.limits.silenceMs);
+        }
+    }
+    silencePeriod() {
+        this.silenceTimer = undefined;
+        this.silentPeriods += 1;
+        if (this.silentPeriods >= SILENT_PERIODS_LIMIT) {
+            // A failed hangup is tried again in the next period, while the call stays open.
+            void this.manager.end(this.callId).catch(() => undefined);
+        }
+        this.refresh();
+    }
+    /** Extends the estimated end of the agent's speech by the time the characters take to say. */
+    extendSpeech(chars) {
+        const now = Date.now();
+        this.speechDeadline = Math.max(now, this.speechDeadline) + (chars / SPEECH_CHARS_PER_SECOND) * 1000;
+        if (this.speechTimer !== undefined)
+            clearTimeout(this.speechTimer);
+        this.speechTimer = setTimeout(() => {
+            this.speechTimer = undefined;
+            // The estimate has run out, so the agent is taken as done speaking even if Twilio never says so. A pending hang-up waits
+            // the margin for an off event that does not come. The unrecorded lines wait for the off event, a new turn, the hang-up or
+            // the close, because the callee may still cut in until then.
+            this.speaking = false;
+            if (this.hangupPending)
+                this.scheduleHangup(this.limits.hangupMarginMs);
+            this.refresh();
+        }, this.speechDeadline - now);
+    }
+    stopSpeech() {
+        if (this.speechTimer !== undefined)
+            clearTimeout(this.speechTimer);
+        this.speechTimer = undefined;
+        this.speechDeadline = 0;
+    }
+    clearSilence() {
+        if (this.silenceTimer !== undefined)
+            clearTimeout(this.silenceTimer);
+        this.silenceTimer = undefined;
+    }
+    clearTimers() {
+        this.cancelHangup();
+        this.clearSilence();
+        this.stopSpeech();
+        if (this.handoverTimer !== undefined)
+            clearTimeout(this.handoverTimer);
+        this.handoverTimer = undefined;
+    }
+    send(message) {
+        this.connection?.send(JSON.stringify(message));
+    }
+}
+function replyLines(reply) {
+    const lines = [];
+    if (reply.heard !== null)
+        lines.push({ who: 'callee', text: reply.heard });
+    if (reply.sent !== '')
+        lines.push({ who: 'agent', text: reply.sent });
+    return lines;
+}
+/** Joins two pieces of callee words; a null or empty side leaves the other one as it is. */
+function joinWords(first, second) {
+    if (first === null || first === '')
+        return second;
+    if (second === null || second === '')
+        return first;
+    return `${first} ${second}`;
+}
+function parseMessage(text) {
+    try {
+        const value = JSON.parse(text);
+        return typeof value === 'object' && value !== null && !Array.isArray(value)
+            ? value
+            : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function stringOf(value) {
+    return typeof value === 'string' ? value : '';
+}

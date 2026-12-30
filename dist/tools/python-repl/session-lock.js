@@ -221,7 +221,8 @@ async function readLockFile(lockPath) {
         if (!lockInfo.lockId ||
             !isValidPid(lockInfo.pid) ||
             !lockInfo.hostname ||
-            !lockInfo.acquiredAt) {
+            !lockInfo.acquiredAt ||
+            !Number.isFinite(Date.parse(lockInfo.acquiredAt))) {
             return null;
         }
         return lockInfo;
@@ -230,6 +231,39 @@ async function readLockFile(lockPath) {
         // ENOENT = doesn't exist, ELOOP = symlink rejected, or parse error
         return null;
     }
+}
+/**
+ * Check whether a lock file that readLockFile could not use was abandoned.
+ * It is broken only when its content was read in full and is empty or unparsable, or
+ * names a dead process on this host, and its mtime is REMOTE_LOCK_STALE_AGE_MS old.
+ * Missing, symlinked or unreadable files (EMFILE, EIO, EACCES) are never broken.
+ */
+async function isAbandonedUnusableLock(lockPath) {
+    let content;
+    try {
+        const stat = await fs.lstat(lockPath);
+        if (Date.now() - stat.mtimeMs < REMOTE_LOCK_STALE_AGE_MS) {
+            return false;
+        }
+        content = await readFileNoFollow(lockPath);
+    }
+    catch {
+        return false; // Missing, symlink or unreadable: nothing safe to break
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(content);
+    }
+    catch {
+        return true; // Empty or truncated: there is no holder to check
+    }
+    if (!parsed || !isValidPid(parsed.pid)) {
+        return true; // No holder to check; the age is the only evidence
+    }
+    if (parsed.hostname && parsed.hostname !== os.hostname()) {
+        return true; // Remote holder: its pid cannot be checked here, the age decides
+    }
+    return !(await isProcessAlive(parsed.pid, parsed.processStartTime));
 }
 /**
  * Create a new LockInfo for the current process.
@@ -291,15 +325,18 @@ export class SessionLock {
      * Blocks until lock is acquired or timeout is reached.
      *
      * @param timeout - Maximum time to wait in milliseconds
+     * @param signal - Ends the wait early; the lock is then not held and the call throws LockError
      * @throws LockTimeoutError if lock cannot be acquired within timeout
      */
-    async acquire(timeout = DEFAULT_ACQUIRE_TIMEOUT_MS) {
+    async acquire(timeout = DEFAULT_ACQUIRE_TIMEOUT_MS, signal) {
         if (this.held) {
             throw new LockError('Lock already held by this instance');
         }
         const startTime = Date.now();
         let lastHolder;
         while (Date.now() - startTime < timeout) {
+            if (signal?.aborted)
+                throw new LockError('Lock wait cancelled');
             const result = await this.tryAcquire();
             if (result.acquired) {
                 return;
@@ -318,6 +355,7 @@ export class SessionLock {
     async tryAcquire() {
         try {
             const existingLock = await readLockFile(this.lockPath);
+            let brokeStaleLock = false;
             if (existingLock) {
                 // Check if we can break the stale lock
                 if (await canBreakLock(existingLock)) {
@@ -327,6 +365,7 @@ export class SessionLock {
                     catch {
                         // Lock might have been removed by another process
                     }
+                    brokeStaleLock = true;
                     // Fall through to acquire
                 }
                 else {
@@ -336,6 +375,17 @@ export class SessionLock {
                         holder: existingLock,
                     };
                 }
+            }
+            else if (await isAbandonedUnusableLock(this.lockPath)) {
+                // Abandoned unusable lock (see isAbandonedUnusableLock); the O_EXCL create
+                // below would otherwise fail with EEXIST on every attempt
+                try {
+                    await fs.unlink(this.lockPath);
+                }
+                catch {
+                    // Lock might have been removed by another process
+                }
+                brokeStaleLock = true;
             }
             // Create new lock info
             const newLockInfo = await createLockInfo(this.lockId);
@@ -375,7 +425,7 @@ export class SessionLock {
             this.lockInfo = newLockInfo;
             return {
                 acquired: true,
-                reason: existingLock ? 'stale_broken' : 'success',
+                reason: brokeStaleLock ? 'stale_broken' : 'success',
             };
         }
         catch (_err) {

@@ -33,6 +33,7 @@ export interface QualityGateSkillResolutionOptions {
     bundledSkillsDir?: string;
     pluginRoot?: string | null;
 }
+export declare const RETIRED_SKILL_REPLACEMENTS: Record<string, string | null>;
 export declare function validateSkillName(skill: string): {
     valid: boolean;
     error?: string;

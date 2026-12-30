@@ -33,13 +33,18 @@ describe('psm review skill, PR precheck block', () => {
     expect(skill).toContain('echo "precheck_rc=$precheck_rc"');
     expect(skill).toContain('echo "$precheck_json"');
     expect(skill).toContain('Any other exit code stops the review');
-    const fetch = skill.indexOf('git fetch origin "pull/$pr_number/head:pr-$pr_number-review"');
-    const worktree = skill.indexOf('git -c core.hooksPath=/dev/null worktree add "$worktree_path" "pr-$pr_number-review"');
+    expect(skill).toContain('if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then assessed_sha="<head_sha>"; fi');
+    expect(skill).toContain('psm_create_pr_worktree "$local_path" "$project_alias" "$pr_number" "$head_branch" "$assessed_sha" 1 || return 1');
+    const lib = readFileSync(join(process.cwd(), 'skills', 'project-session-manager', 'lib', 'worktree.sh'), 'utf8');
+    const create = lib.slice(lib.indexOf('psm_create_pr_worktree() {'));
+    const fetch = create.indexOf('git fetch origin "pull/${pr_number}/head:psm-pr-${pr_number}-review"');
+    const worktree = create.indexOf('git -c core.hooksPath=/dev/null worktree add "$worktree_path" "psm-pr-${pr_number}-review"');
     expect(fetch).toBeGreaterThan(-1);
     expect(worktree).toBeGreaterThan(fetch);
-    const check = skill.slice(fetch, worktree);
-    expect(check).toContain('== "<head_sha>" ]]');
-    expect(check).toContain('exit 1');
+    const check = create.slice(fetch, worktree);
+    const condition = check.indexOf('if [[ "$fetched_sha" != "$assessed_sha" ]]; then');
+    expect(condition).toBeGreaterThan(-1);
+    expect(check.indexOf('return 1', condition)).toBeGreaterThan(-1);
   });
 });
 

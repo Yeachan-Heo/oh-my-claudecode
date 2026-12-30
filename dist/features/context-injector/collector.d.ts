@@ -9,6 +9,7 @@
 import type { PendingContext, RegisterContextOptions } from './types.js';
 /**
  * Collects and manages context entries for sessions.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare class ContextCollector {
     private sessions;
@@ -51,5 +52,8 @@ export declare class ContextCollector {
      */
     private sortEntries;
 }
-/** Global singleton context collector instance */
+/**
+ * Global singleton context collector instance
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
+ */
 export declare const contextCollector: ContextCollector;

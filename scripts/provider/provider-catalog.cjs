@@ -15,6 +15,7 @@
 const { resolve } = require('node:path');
 const { ProfileError, profileStateDir } = require('./lib/profile.cjs');
 const catalog = require('./lib/model-catalog.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -134,6 +135,8 @@ async function main(argv, env, now = Date.now()) {
 }
 
 if (require.main === module) {
+  // The switches of the user's settings.json go into the environment before main reads it.
+  loadUserSwitches(process.env);
   main(process.argv.slice(2), process.env).then((code) => {
     process.exitCode = code;
   });

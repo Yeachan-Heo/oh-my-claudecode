@@ -4,12 +4,16 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { execFileSync, execSync } from 'child_process';
+import { execFileSync, execSync, spawn } from 'child_process';
 import { isAbsolute, join } from 'path';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync } from 'fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
+import { createHash } from 'crypto';
+import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
 import process from 'process';
 import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure, isBackgroundToolInvocation, isClaudeCodeWriteSuccess, isNonZeroExitWithOutput, summarizeAgentResult } from '../../scripts/post-tool-verifier.mjs';
+import { acquireStateFileLockAtPathSync, releaseStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
+import { claimAdvisoryMark, sweepSessionAdvisories } from '../../scripts/lib/advisory-marks.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
 cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
@@ -147,6 +151,78 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
     }),
   );
 }
+
+describe('PostToolUse reminders and statistics: delegation notes, session without id, busy stats lock', () => {
+  const contextOf = (output) => output.hookSpecificOutput?.additionalContext ?? '';
+  const callHook = (tempDir, input) => runPostToolVerifier(
+    { cwd: tempDir, ...input },
+    { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude') },
+  );
+  const statsPathOf = (tempDir) => join(tempDir, '.claude', '.session-stats.json');
+
+  it.each(['Agent', 'Task'])('names the many delegated tasks after a %s call', (toolName) => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 6 }, (_, index) => contextOf(callHook(tempDir, {
+        session_id: 'session-many-delegated',
+        tool_name: toolName,
+        tool_input: { subagent_type: 'explore', description: `task ${index}`, prompt: 'p' },
+        tool_response: 'Agent completed: no issues found.',
+      })));
+      expect(texts.filter((text) => text.includes('Multiple tasks delegated'))).toHaveLength(1);
+    });
+  });
+
+  it.each(['TaskCreate', 'TaskUpdate'])('does not name many delegated tasks after %s calls', (toolName) => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 7 }, (_, index) => contextOf(callHook(tempDir, {
+        session_id: 'session-task-list',
+        tool_name: toolName,
+        tool_input: { subject: `item ${index}`, description: 'd' },
+        tool_response: { content: [{ type: 'text', text: `Task #${index} saved` }] },
+      })));
+      expect(texts.some((text) => text.includes('Multiple tasks delegated'))).toBe(false);
+    });
+  });
+
+  it('shows the once-per-session reminder to each session that has no session id', () => {
+    withTempDir((tempDir) => {
+      const edit = () => contextOf(callHook(tempDir, {
+        tool_name: 'Edit',
+        tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
+        tool_response: 'The file has been updated successfully.',
+      }));
+      expect(edit()).toContain('Code modified');
+      expect(edit()).toContain('Code modified');
+    });
+  });
+
+  it('shows the reminder once while another process holds the statistics lock, because the marks need no lock', () => {
+    withTempDir((tempDir) => {
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      const lock = acquireStateFileLockAtPathSync(`${statsPathOf(tempDir)}.lock`, 50, true);
+      expect(lock).toBeTruthy();
+      const edit = () => callHook(tempDir, {
+        session_id: 'session-busy-lock',
+        tool_name: 'Edit',
+        tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
+        tool_response: 'The file has been updated successfully.',
+      });
+      let first;
+      let second;
+      try {
+        first = edit();
+        second = edit();
+      } finally {
+        releaseStateFileLockSync(lock);
+      }
+      expect(first.continue).toBe(true);
+      expect(contextOf(first)).toContain('Code modified');
+      expect(contextOf(second)).not.toContain('Code modified');
+      const saved = JSON.parse(readFileSync(statsPathOf(tempDir), 'utf8'));
+      expect(saved.sessions['session-busy-lock'].total_calls).toBe(2);
+    });
+  });
+});
 
 describe('session statistics keyed by payload ids (plain keys)', () => {
   const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
@@ -2055,5 +2131,254 @@ describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
     });
 
     expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
+  });
+});
+
+describe('agent reminder for wider searches (OMC_AGENT_REMINDER)', () => {
+  const REMINDER = 'can be delegated to an agent';
+  const SEARCH_RESPONSES = { Grep: 'src/a.ts:1: match', Glob: 'src/a.ts\nsrc/b.ts', WebFetch: 'page text', WebSearch: 'result one' };
+  const SEARCH_INPUTS = { Grep: { pattern: 'x' }, Glob: { pattern: '**/*.ts' }, WebFetch: { url: 'https://example.com/a' }, WebSearch: { query: 'x' } };
+
+  // One hook call in a session whose stats live in tempDir, so the search counts carry over between calls.
+  const call = (tempDir, sessionId, input, env = { OMC_AGENT_REMINDER: '1' }) => runPostToolVerifier(
+    { cwd: tempDir, session_id: sessionId, ...input },
+    { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude'), ...env },
+  );
+  const search = (tempDir, sessionId, toolName, env) => call(tempDir, sessionId, {
+    tool_name: toolName,
+    tool_input: SEARCH_INPUTS[toolName],
+    tool_response: SEARCH_RESPONSES[toolName],
+  }, env);
+  const contextOf = (output) => output.hookSpecificOutput?.additionalContext ?? '';
+  const delegate = (tempDir, sessionId, toolName) => call(tempDir, sessionId, {
+    tool_name: toolName,
+    tool_input: { subagent_type: 'explore', description: 'd', prompt: 'p' },
+    tool_response: 'Agent completed: no issues found.',
+  });
+
+  it('is off by default', () => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 12 }, () => contextOf(search(tempDir, 'agent-reminder-off', 'Grep', { OMC_AGENT_REMINDER: '' })));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+
+  it('does not show before the eleventh search of the session', () => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 10 }, () => contextOf(search(tempDir, 'agent-reminder-threshold', 'Grep')));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+      expect(contextOf(search(tempDir, 'agent-reminder-threshold', 'Grep'))).toContain(REMINDER);
+    });
+  });
+
+  it('counts Grep, Glob, WebFetch and WebSearch together', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-mixed';
+      const names = ['Grep', 'Grep', 'Grep', 'Grep', 'Glob', 'Glob', 'Glob', 'Glob', 'WebFetch', 'WebFetch'];
+      const before = names.map((name) => contextOf(search(tempDir, sessionId, name)));
+      expect(before.some((text) => text.includes(REMINDER))).toBe(false);
+      expect(contextOf(search(tempDir, sessionId, 'WebSearch'))).toContain(REMINDER);
+    });
+  });
+
+  it('shows the reminder once per session', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-once';
+      const texts = Array.from({ length: 15 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.filter((text) => text.includes(REMINDER)).length).toBe(1);
+    });
+  });
+
+  it('never blocks the search', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-no-block';
+      Array.from({ length: 10 }, () => search(tempDir, sessionId, 'Glob'));
+      const out = search(tempDir, sessionId, 'Glob');
+      expect(contextOf(out)).toContain(REMINDER);
+      expect(out.decision).toBe(undefined);
+    });
+  });
+
+  it.each(['Agent', 'Task'])('is not shown once the session has used %s', (toolName) => {
+    withTempDir((tempDir) => {
+      const sessionId = `agent-reminder-after-${toolName}`;
+      Array.from({ length: 2 }, () => search(tempDir, sessionId, 'Grep'));
+      delegate(tempDir, sessionId, toolName);
+      const texts = Array.from({ length: 12 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+
+  it('is not shown for a subagent call, however many searches it makes', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-subagent';
+      const texts = Array.from({ length: 12 }, () => contextOf(call(tempDir, sessionId, {
+        agent_id: 'sub-1',
+        tool_name: 'Grep',
+        tool_input: SEARCH_INPUTS.Grep,
+        tool_response: SEARCH_RESPONSES.Grep,
+      })));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+
+  it('does not count a subagent search toward the main session', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-subagent-count';
+      Array.from({ length: 11 }, () => call(tempDir, sessionId, {
+        agent_id: 'sub-1',
+        tool_name: 'Grep',
+        tool_input: SEARCH_INPUTS.Grep,
+        tool_response: SEARCH_RESPONSES.Grep,
+      }));
+      const texts = Array.from({ length: 10 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+      expect(contextOf(search(tempDir, sessionId, 'Grep'))).toContain(REMINDER);
+    });
+  });
+
+  it('does not treat a subagent Task call as the main session delegating', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-subagent-task';
+      call(tempDir, sessionId, {
+        agent_id: 'sub-1',
+        tool_name: 'Task',
+        tool_input: { subagent_type: 'explore', description: 'd', prompt: 'p' },
+        tool_response: 'Agent completed: no issues found.',
+      });
+      const texts = Array.from({ length: 11 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.filter((text) => text.includes(REMINDER)).length).toBe(1);
+    });
+  });
+
+  it('is not shown without a session id, however many searches run', () => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 15 }, () => contextOf(runPostToolVerifier(
+        { cwd: tempDir, tool_name: 'Grep', tool_input: SEARCH_INPUTS.Grep, tool_response: SEARCH_RESPONSES.Grep },
+        { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude'), OMC_AGENT_REMINDER: '1' },
+      )));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+});
+
+describe('advisory marks (once-per-session advisories shown by hook processes)', () => {
+  const contextOf = (output) => output.hookSpecificOutput?.additionalContext ?? '';
+  const editInput = (tempDir, sessionId) => ({
+    cwd: tempDir,
+    session_id: sessionId,
+    tool_name: 'Edit',
+    tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
+    tool_response: 'The file has been updated successfully.',
+  });
+  const hookEnv = (tempDir, extra = {}) => ({ HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude'), ...extra });
+
+  // One hook process, started without waiting for the others, so that several of them claim the same mark at the same time.
+  const runHookAsync = (input, env) => new Promise((resolveRun, rejectRun) => {
+    const fixture = scopedHookEnvironment(input.cwd, env);
+    const child = spawn(process.execPath, [SCRIPT_PATH], { cwd: input.cwd, env: fixture.childEnv });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => { fixture.cleanup(); rejectRun(error); });
+    child.on('close', (code) => {
+      fixture.cleanup();
+      if (code !== 0) rejectRun(new Error(`hook exited ${code}: ${stderr}`));
+      else resolveRun(JSON.parse(stdout.trim()));
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+
+  // 'held': another process holds the statistics lock for the whole race, as a slow lock start would make the hooks wait for it.
+  it.each(['free', 'held'])('shows the reminder once when twenty hook processes claim it at the same moment (statistics lock %s)', async (state) => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'post-tool-marks-'));
+    let lock;
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: tempDir, stdio: 'pipe' });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      if (state === 'held') lock = acquireStateFileLockAtPathSync(`${join(tempDir, '.claude', '.session-stats.json')}.lock`, 50, true);
+      const input = editInput(tempDir, 'marks-parallel');
+      const outputs = await Promise.all(Array.from({ length: 20 }, () => runHookAsync(input, hookEnv(tempDir))));
+      expect(outputs.filter((output) => contextOf(output).includes('Code modified')).length).toBe(1);
+    } finally {
+      if (lock) releaseStateFileLockSync(lock);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('writes the mark without starting a child process other than git', () => {
+    withTempDir((tempDir) => {
+      // A --import hook wraps the child_process functions before the script runs, and records each process the script starts.
+      const recorder = join(tempDir, 'record-child.mjs');
+      const record = join(tempDir, 'started.txt');
+      writeFileSync(recorder, [
+        "import cp from 'node:child_process';",
+        "import { appendFileSync } from 'node:fs';",
+        "import { syncBuiltinESMExports } from 'node:module';",
+        "for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {",
+        '  const original = cp[name];',
+        '  cp[name] = function (...args) {',
+        "    appendFileSync(process.env.RECORD_CHILD_FILE, JSON.stringify([name, args[0], args[1]]) + '\\n');",
+        '    return original.apply(this, args);',
+        '  };',
+        '}',
+        'syncBuiltinESMExports();',
+      ].join('\n'));
+      const output = runPostToolVerifier(
+        editInput(tempDir, 'marks-no-child'),
+        hookEnv(tempDir, { NODE_OPTIONS: `--import ${pathToFileURL(recorder).href}`, RECORD_CHILD_FILE: record }),
+      );
+      expect(contextOf(output)).toContain('Code modified');
+      const started = existsSync(record) ? readFileSync(record, 'utf-8').trim().split('\n').map((line) => JSON.parse(line)) : [];
+      // The recorder is in place when git runs; any other process would show up here.
+      expect(started.length).toBeGreaterThan(0);
+      expect(started.filter(([name, file]) => !(name === 'execFileSync' && file === 'git'))).toEqual([]);
+    });
+  });
+
+  describe('sweep of the session directories', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const dirOf = (configDir, sessionId) => join(configDir, '.session-advisories', createHash('sha256').update(sessionId).digest('hex'));
+    const ageDir = (path, when) => utimesSync(path, when, when);
+
+    it('removes the directories not written for 30 days and keeps the fresh and the current session', () => {
+      withTempDir((configDir) => {
+        const now = Date.now();
+        for (const id of ['sweep-old', 'sweep-fresh', 'sweep-current']) claimAdvisoryMark(configDir, id, '', 'edit-verify');
+        ageDir(dirOf(configDir, 'sweep-old'), new Date(now - 31 * DAY_MS));
+        ageDir(dirOf(configDir, 'sweep-current'), new Date(now - 31 * DAY_MS));
+        ageDir(dirOf(configDir, 'sweep-fresh'), new Date(now - 29 * DAY_MS));
+
+        expect(sweepSessionAdvisories(configDir, 'sweep-current', now)).toBe(1);
+        expect(existsSync(dirOf(configDir, 'sweep-old'))).toBe(false);
+        expect(existsSync(dirOf(configDir, 'sweep-fresh'))).toBe(true);
+        expect(existsSync(dirOf(configDir, 'sweep-current'))).toBe(true);
+      });
+    });
+
+    it('runs once a day: a second sweep within the day removes nothing', () => {
+      withTempDir((configDir) => {
+        const now = Date.now();
+        claimAdvisoryMark(configDir, 'sweep-day-one', '', 'edit-verify');
+        ageDir(dirOf(configDir, 'sweep-day-one'), new Date(now - 31 * DAY_MS));
+        expect(sweepSessionAdvisories(configDir, 'other', now)).toBe(1);
+
+        claimAdvisoryMark(configDir, 'sweep-day-same', '', 'edit-verify');
+        ageDir(dirOf(configDir, 'sweep-day-same'), new Date(now - 31 * DAY_MS));
+        expect(sweepSessionAdvisories(configDir, 'other', now + 1000)).toBe(0);
+        expect(existsSync(dirOf(configDir, 'sweep-day-same'))).toBe(true);
+
+        expect(sweepSessionAdvisories(configDir, 'other', now + 2 * DAY_MS)).toBe(1);
+        expect(existsSync(dirOf(configDir, 'sweep-day-same'))).toBe(false);
+      });
+    });
+
+    it('returns 0 and throws nothing when the marks directory cannot be read', () => {
+      withTempDir((configDir) => {
+        writeFileSync(join(configDir, '.session-advisories'), 'not a directory');
+        expect(sweepSessionAdvisories(configDir, 'any', Date.now())).toBe(0);
+      });
+    });
   });
 });

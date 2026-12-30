@@ -1,9 +1,9 @@
 // Registry of the child processes OMC starts. With OMC_PROCESS_REGISTRY=1, registerOwned writes one 0600 record per process under
 // the global state dir; listOwned reads the records whatever the switch says. A record keeps the pid and its start identity, the pid
-// and start identity of the process that registered it, the kind, the group flag and the time. It keeps no command line, prompt or
-// environment. Nothing here ends a process: listOwned reads and classifies, and the group probe sends signal 0 only.
+// and start identity of the process that registered it, the PID namespace it was written in, the kind, the group flag and the time.
+// It keeps no command line, prompt or environment. Nothing here ends a process: listOwned reads and classifies, and the group probe sends signal 0 only.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { processStartIdentity } from './state-lock.mjs';
@@ -11,6 +11,22 @@ import { processStartIdentity } from './state-lock.mjs';
 const REGISTRY_DIR = 'processes';
 const RECORD_VERSION = 1;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// A record of another PID namespace, or one written before the namespace field, is removed at a registration once it is this old.
+const FOREIGN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+// The PID namespace of this process (Linux: the link /proc/self/ns/pid, such as "pid:[4026531836]"), or null where there is none or it is
+// unreadable. A pid names a process only in the namespace it was read in: a container sharing this state dir may hold the same number for
+// another process, so only a record of the same namespace may be swept for its absence.
+const PID_NAMESPACE = currentPidNamespace();
+
+function currentPidNamespace() {
+  if (process.platform !== 'linux') return null;
+  try {
+    return readlinkSync('/proc/self/ns/pid');
+  } catch {
+    return null;
+  }
+}
 
 // The start identity of this process does not change, so a readable one is kept.
 let ownStartCache = null;
@@ -28,10 +44,11 @@ function isPid(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function isStartOrNull(value) {
+function isTextOrNull(value) {
   return value === null || (typeof value === 'string' && value !== '');
 }
 
+// The record's shape. Its createdAt is checked by hasDate, not here: sweepGone still judges a record of another namespace by its file time.
 function readRecord(path) {
   let value;
   try {
@@ -41,28 +58,86 @@ function readRecord(path) {
   }
   if (
     value?.version !== RECORD_VERSION || !isPid(value.pid) || value.pid === 1 || !isPid(value.parentPid) ||
-    !isStartOrNull(value.processStart) || !isStartOrNull(value.parentStart) ||
-    typeof value.kind !== 'string' || typeof value.group !== 'boolean' ||
-    typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
+    !isTextOrNull(value.processStart) || !isTextOrNull(value.parentStart) || !isTextOrNull(value.pidNamespace ?? null) ||
+    typeof value.kind !== 'string' || typeof value.group !== 'boolean'
   ) return null;
   return value;
 }
 
-// Whether a process group still has a member, probed with signal 0. Windows has no such groups here, so the probe is never made there.
-function groupAlive(pid) {
-  if (process.platform === 'win32') return false;
+function hasDate(record) {
+  return typeof record.createdAt === 'string' && Number.isFinite(Date.parse(record.createdAt));
+}
+
+// Whether a record was written in another PID namespace, or before the field existed (the field is absent).
+// A missing field is foreign even where this process has no namespace (null on platforms other than Linux).
+function foreignNamespace(record) {
+  return !('pidNamespace' in record) || record.pidNamespace !== PID_NAMESPACE;
+}
+
+// Whether a pid is held by some process, probed with signal 0: ESRCH means none, EPERM means one that another user owns.
+function pidExists(pid) {
   try {
-    process.kill(-pid, 0);
+    process.kill(pid, 0);
     return true;
   } catch (error) {
     return error?.code === 'EPERM';
   }
 }
 
+// Whether a process group still has a member, probed with signal 0. Windows has no such groups here, so the probe is never made there.
+// On Linux a successful probe is checked against /proc: a group whose members are all zombies (or dead) without live threads has ended and reads as not alive.
+// A group that /proc does not show at all keeps the probe's answer: alive.
+export function groupAlive(pid) {
+  if (process.platform === 'win32') return false;
+  try {
+    process.kill(-pid, 0);
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+  return process.platform !== 'linux' || procGroupHasLiveMember(pid);
+}
+
+// Reads /proc for the members of a group (process group id = pid). True when a member is not a zombie (Z) or dead (X), when a zombie
+// member still has threads (num_threads above 1: its leader ended, the other threads run), and also when no member is found at all: the
+// probe succeeded, so the table may simply not show the group. False only when at least one member is found and every member is Z or X
+// without threads. A process that ends during the scan (ENOENT or ESRCH) is not a member; any other read error means
+// the group counts as alive, and so does an unreadable /proc.
+function procGroupHasLiveMember(pid) {
+  let names;
+  try {
+    names = readdirSync('/proc');
+  } catch {
+    return true;
+  }
+  let members = 0;
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try {
+      stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ESRCH') continue;
+      return true;
+    }
+    // Fields after the command name: state (field 3), parent pid, process group (field 5), ..., num_threads (field 20, index 17 here).
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const [state, , group] = fields;
+    if (group !== String(pid)) continue;
+    members += 1;
+    if (state !== 'Z' && state !== 'X') return true;
+    if (state === 'Z' && Number(fields[17]) > 1) return true;
+  }
+  return members === 0;
+}
+
 // running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone,
 // or a group leader has ended while another member of its group lives on. gone: the pid no longer holds that process (it ended, or
-// another process has the pid). unknown: an identity cannot be read now or was not recorded, so neither is confirmed.
+// another process has the pid). unknown: an identity cannot be read now or was not recorded, or the record was written in another PID
+// namespace (or before the namespace field), so neither is confirmed here.
+// Limit: a group record reads as orphan on the group of its pid, not on its own group. When another group leader took that pid, ended,
+// and its group still has members, the record may read as orphan although its own group has none.
 function classify(record) {
+  if (foreignNamespace(record)) return 'unknown';
   const current = processStartIdentity(record.pid);
   if (current === 'absent') return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
   if (current === null || record.processStart === null) return 'unknown';
@@ -80,6 +155,8 @@ function registryDir() {
 /**
  * Records a child that was just spawned. Returns the registration to pass to unregisterOwned, or null when the switch is off, the
  * pid is not known, the process has already ended, or the record cannot be written. Never throws: a registry failure must not fail the caller.
+ * Before writing, it removes the records written in this PID namespace whose pid no longer exists, and the records of other namespaces
+ * older than 30 days (see sweepGone). No start identity of a saved record is read.
  */
 export function registerOwned({ pid, kind, group }) {
   if (process.env.OMC_PROCESS_REGISTRY !== '1' || !isPid(pid)) return null;
@@ -92,10 +169,12 @@ export function registerOwned({ pid, kind, group }) {
       processStart,
       parentPid: process.pid,
       parentStart: ownProcessStart(),
+      pidNamespace: PID_NAMESPACE,
       kind: String(kind),
       group: group === true,
       createdAt: new Date().toISOString(),
     };
+    sweepGone();
     const id = randomUUID();
     const dir = registryDir();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -114,11 +193,56 @@ export function unregisterOwned(registration) {
   if (!registration || !UUID.test(registration.id)) return;
   // A group whose leader has ended may still have members: its record stays, and then reads as orphan.
   if (registration.group && groupAlive(registration.pid)) return;
+  removeRecord(registration.id);
+}
+
+function removeRecord(id) {
   try {
-    unlinkSync(join(registryDir(), `${registration.id}.json`));
+    unlinkSync(join(registryDir(), `${id}.json`));
   } catch {
     // Already removed, or not removable: nothing else to do.
   }
+}
+
+// A record of this PID namespace goes when its pid does not exist here and, for a group record, its group has no member left. A record of
+// another namespace (or one written before the namespace field) goes only when it is older than FOREIGN_RETENTION_MS: its pid names another
+// process there, so it is never judged by pid. Only the record file is removed; no process is signalled. Only signal 0 is sent and no start
+// identity is read, so a registration costs no identity read per saved record. A record of this namespace whose pid another process holds is
+// kept, and listOwned reads it as gone. An unreadable record is kept, and so is an own record without a valid createdAt.
+function sweepGone() {
+  let names;
+  try {
+    names = readdirSync(registryDir());
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const id = name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
+    if (!UUID.test(id)) continue;
+    const path = join(registryDir(), name);
+    const record = readRecord(path);
+    if (!record) continue;
+    if (foreignNamespace(record)) {
+      if (isExpired(record, path)) removeRecord(id);
+      continue;
+    }
+    if (!hasDate(record) || pidExists(record.pid)) continue;
+    if (record.group && groupAlive(record.pid)) continue;
+    removeRecord(id);
+  }
+}
+
+// The age of a foreign record: its createdAt, or the file's mtime when createdAt is not a valid date.
+function isExpired(record, path) {
+  let written = hasDate(record) ? Date.parse(record.createdAt) : Number.NaN;
+  if (!Number.isFinite(written)) {
+    try {
+      written = statSync(path).mtimeMs;
+    } catch {
+      return false;
+    }
+  }
+  return Date.now() - written > FOREIGN_RETENTION_MS;
 }
 
 /**
@@ -139,7 +263,7 @@ export function listOwned() {
   for (const name of names.sort()) {
     const id = name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
     const record = UUID.test(id) ? readRecord(join(dir, name)) : null;
-    if (!record) {
+    if (!record || !hasDate(record)) {
       notes.push(`skipped unreadable process record ${name}`);
       continue;
     }

@@ -26,3 +26,8 @@ export declare function validateTemplate(template: string): {
     valid: boolean;
     unknownVars: string[];
 };
+/**
+ * Fill the strings of a JSON body template. Keys and non-string values stay as they are.
+ * The template is copied before filling, so the caller's object is never changed.
+ */
+export declare function renderBodyTemplate(template: Record<string, unknown>, payload: NotificationPayload, mapValue?: (text: string) => string): Record<string, unknown>;

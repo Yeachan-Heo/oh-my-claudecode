@@ -4,7 +4,7 @@
  * Defines known language servers and their configurations.
  * Supports auto-detection and installation hints.
  */
-import { spawnSync } from 'child_process';
+import { execFile, spawnSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { dirname, extname, isAbsolute, join, parse, resolve } from 'path';
 const TYPESCRIPT_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'];
@@ -238,6 +238,15 @@ export function commandExists(command) {
     const result = spawnSync(checkCommand, [command], { stdio: 'ignore', windowsHide: true });
     return result.status === 0;
 }
+/** Non-blocking variant of commandExists for async callers such as the shared daemon. */
+export function commandExistsAsync(command) {
+    if (isAbsolute(command))
+        return Promise.resolve(existsSync(command));
+    const checkCommand = process.platform === 'win32' ? 'where' : 'which';
+    return new Promise((resolve) => {
+        execFile(checkCommand, [command], { windowsHide: true }, (error) => resolve(!error));
+    });
+}
 /**
  * Get the LSP server config for a file based on its extension.
  * When workspaceRoot is provided, TypeScript files prefer a project-local
@@ -258,14 +267,13 @@ export function getServerForFile(filePath, workspaceRoot) {
 /**
  * Get all available servers (installed and not installed)
  */
-export function getAllServers() {
-    return Object.values(LSP_SERVERS).map(config => {
-        const selectedConfig = config === LSP_SERVERS.python ? resolvePythonServer() : config;
-        return {
-            ...selectedConfig,
-            installed: commandExists(selectedConfig.command)
-        };
-    });
+export async function getAllServers() {
+    const configs = Object.values(LSP_SERVERS).map(config => config === LSP_SERVERS.python ? resolvePythonServer() : config);
+    const installed = await Promise.all(configs.map(config => commandExistsAsync(config.command)));
+    return configs.map((selectedConfig, index) => ({
+        ...selectedConfig,
+        installed: installed[index]
+    }));
 }
 /**
  * Get the appropriate server for a language

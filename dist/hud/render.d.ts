@@ -26,3 +26,8 @@ export declare function limitOutputLines(lines: string[], maxLines?: number): st
  * Render the complete statusline (single or multi-line)
  */
 export declare function render(context: HudRenderContext, config: HudConfig): Promise<string>;
+/**
+ * Terminal output with spaces turned into non-breaking spaces (safeMode false). The resume command that render() puts last keeps
+ * its plain spaces: it is copied from the terminal, and a non-breaking space in it would not run.
+ */
+export declare function alignHudOutput(output: string, resumeCommand: string | null): string;

@@ -5,11 +5,12 @@
 // dispatcher is rolled back for PreToolUse (OMC_HOOK_ROLLBACK) or off (OMC_HOOK_DISPATCHER=off), and only the first REFUSAL_LIMIT times per
 // session. Without the key nothing is written, and the hook loads the built package only when the session has a state file. A missing or
 // unreadable file never blocks. Every read and write of the state runs under the state file's mutation lock.
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripJsonc } from './finalize-config.mjs';
+import { BINARY_EXTENSIONS } from './binary-extensions.mjs';
 import { projectRootOf, resolveOmcStateRoot } from './state-root.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './ultragoal-plan.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
@@ -23,6 +24,12 @@ const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const SECTION_KINDS = ['memory', 'skills', 'verifyFirst', 'context'];
 const EXIT_PROMPT_PATTERN = /\b(?:cancelomc|stopomc)\b|^\s*\/(?:oh-my-claudecode:)?cancel\b/i;
 const EXIT_HINT = 'To leave this gate, run the cancel skill (Skill tool, skill "cancel") or call state_clear.';
+// Binary files a requirement cannot be met on (Read does not open them), so such a requirement is not saved. Images that Read shows,
+// PDFs and notebooks stay requirements; every other BINARY_EXTENSIONS entry is refused.
+const REQUIREMENT_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf', '.ipynb']);
+// A file with a NUL byte in its first BINARY_PROBE_BYTES is binary. Only that much is read to tell.
+const BINARY_PROBE_BYTES = 8192;
+const UNREADABLE_BINARY_EXTENSIONS = new Set([...BINARY_EXTENSIONS].filter((extension) => !REQUIREMENT_EXTENSIONS.has(extension)));
 
 // Mirrors src/utils/paths.ts:getConfigDir
 function configDir() {
@@ -112,11 +119,25 @@ function stateFileOf(omcRoot, sessionId) {
   return join(omcRoot, 'state', 'sessions', sessionId, `${STATE_MODE}-state.json`);
 }
 
-// A required file counts as present when it is a readable regular file. The path is absolute by the time it is checked.
+// A NUL byte in the first BINARY_PROBE_BYTES of a file that is not a type Read shows (REQUIREMENT_EXTENSIONS).
+function hasNulByte(absolutePath) {
+  const buffer = Buffer.alloc(BINARY_PROBE_BYTES);
+  const fd = openSync(absolutePath, 'r');
+  try {
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, length).includes(0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A required file counts as present when it is a readable regular file that is not binary. The path is absolute by the time it is checked.
 function isReadableFile(absolutePath) {
   try {
     accessSync(absolutePath, constants.R_OK);
-    return statSync(absolutePath).isFile();
+    if (!statSync(absolutePath).isFile()) return false;
+    if (REQUIREMENT_EXTENSIONS.has(extname(absolutePath).toLowerCase())) return true;
+    return !hasNulByte(absolutePath);
   } catch {
     return false;
   }
@@ -187,6 +208,7 @@ function adviceText(toolName, remaining) {
 
 // A required file, as an absolute path: the session directory first, then the project root. Null when neither has a readable file there.
 function requiredFileOf(directory, path) {
+  if (UNREADABLE_BINARY_EXTENSIONS.has(extname(path).toLowerCase())) return null;
   for (const base of new Set([directory || process.cwd(), rootOf(directory)])) {
     const candidate = resolve(base, path);
     if (isReadableFile(candidate)) return candidate;

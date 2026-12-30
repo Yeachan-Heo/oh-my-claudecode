@@ -5,9 +5,17 @@
  * OMC_INTEROP_TOOLS_ENABLED=1, via the Claude Agent SDK's createSdkMcpServer helper for local
  * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
-import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
+import { resolve } from "node:path";
+import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES } from "../constants/index.js";
+import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
+import { createMemTools } from "../tools/mem-tools.js";
+import { createSshTools } from "../tools/ssh-tools.js";
+import { createSshFileTools } from "../tools/ssh-file-tools.js";
+import { createOutputTools } from "../tools/output-tools.js";
+import { createCompressTools } from "../tools/compress-tools.js";
+import { createSandboxTools } from "../tools/sandbox/sandbox-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -16,28 +24,98 @@ const interopToolsEnabled = process.env.OMC_INTEROP_TOOLS_ENABLED === '1';
 const interopTools = interopToolsEnabled
     ? tagCategory(getInteropTools(), TOOL_CATEGORIES.INTEROP)
     : [];
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
-const allTools = [
-    ...registryTools,
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST, OMC_OUTPUT_INDEX and OMC_RECALL_SEARCH opt-ins,
+// come first. The skill MCP tools are left out: only the standalone server closes the skill MCP servers on shutdown.
+// Custom tools are loaded by the standalone server only, so custom_tools_reload would answer with an error here.
+export const allTools = [
+    // The extension manager runs in the standalone server only, which announces the list changes it makes.
+    ...registryTools.filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM &&
+        tool.category !== TOOL_CATEGORIES.EXT &&
+        tool.category !== TOOL_CATEGORIES.SKILL_MCP),
     ...interopTools,
 ];
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools = filterDisabledTools(allTools);
-// Convert to SDK tool format
-// The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
-const sdkTools = enabledTools.map(t => tool(t.name, t.description, t.schema, async (args) => await t.handler(args)));
+// A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
+// CodeGraph, the mem, output, compress and sandbox tools resolve their project from it, and the ssh tools read that project's ssh host registry.
+function bindToSession(t, context) {
+    const workingDirectory = context?.workingDirectory;
+    if (workingDirectory === undefined)
+        return t;
+    if (t.name === codegraphTool.name)
+        return bindCodegraphTool(workingDirectory);
+    const sshTool = [...createSshTools(workingDirectory), ...createSshFileTools(workingDirectory)].find((tool) => tool.name === t.name);
+    if (sshTool)
+        return { ...t, ...sshTool };
+    const projectTool = [
+        ...createOutputTools(workingDirectory),
+        ...createSandboxTools(workingDirectory),
+        ...createCompressTools(workingDirectory),
+    ].find((tool) => tool.name === t.name);
+    if (projectTool)
+        return { ...t, ...projectTool };
+    const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
+    return memTool ? memTool : t;
+}
+/** Build an in-process MCP server whose tool handlers receive the given session context. */
+export function createOmcToolsServer(context) {
+    const server = createSdkMcpServer({
+        name: "t",
+        version: "1.0.0",
+        tools: []
+    });
+    // ListTools reads a registered tool's description on every request. A tool with describe() changes while the server
+    // runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
+    for (const t of enabledTools) {
+        const def = bindToSession(t, context);
+        const registered = server.instance.registerTool(def.name, {
+            description: def.description,
+            inputSchema: def.schema,
+            ...(def._meta ? { _meta: def._meta } : {}),
+        }, async (args) => await def.handler(args, context));
+        const describe = def.describe;
+        if (describe) {
+            Object.defineProperty(registered, 'description', {
+                get: () => describe(),
+                enumerable: true,
+                configurable: true,
+            });
+        }
+    }
+    return server;
+}
 /**
  * In-process MCP server exposing all OMC custom tools
  *
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = createSdkMcpServer({
-    name: "t",
-    version: "1.0.0",
-    tools: sdkTools
-});
-/** Async callers share the same eagerly constructed ESM singleton. */
+export const omcToolsServer = createOmcToolsServer({ workingDirectory: process.cwd() });
+/** One in-process server per target project, so a session in another project does not query the host cwd. */
+export const MAX_CACHED_OMC_TOOL_SERVERS = 32;
+const sessionToolsServers = new Map([
+    [resolve(process.cwd()), omcToolsServer]
+]);
+/** The in-process server bound to a session's captured working directory (shared per directory). */
+export function getOmcToolsServerForWorkingDirectory(workingDirectory) {
+    const key = resolve(workingDirectory);
+    const cached = sessionToolsServers.get(key);
+    if (cached !== undefined) {
+        // Refresh LRU position so active working directories stay cached.
+        sessionToolsServers.delete(key);
+        sessionToolsServers.set(key, cached);
+        return cached;
+    }
+    const server = createOmcToolsServer({ workingDirectory: key });
+    sessionToolsServers.set(key, server);
+    if (sessionToolsServers.size > MAX_CACHED_OMC_TOOL_SERVERS) {
+        const oldest = sessionToolsServers.keys().next().value;
+        if (oldest !== undefined)
+            sessionToolsServers.delete(oldest);
+    }
+    return server;
+}
+/** Async callers share the same eagerly constructed ESM singleton for the host working directory. */
 export async function getOmcToolsServer() {
     return omcToolsServer;
 }
@@ -46,11 +124,13 @@ export async function getOmcToolsServer() {
  * Only includes tools that are enabled (not disabled via OMC_DISABLE_TOOLS).
  */
 export const omcToolNames = enabledTools.map(t => `mcp__t__${t.name}`);
+// Tools the host must confirm on every call (_meta anthropic/requiresUserInteraction). A session never pre-approves them.
+const userConfirmedToolNames = new Set(enabledTools.filter(t => t._meta?.['anthropic/requiresUserInteraction'] === true).map(t => `mcp__t__${t.name}`));
 // Build a map from MCP tool name to category for efficient lookup
 // Built from allTools so getOmcToolNames() category filtering works correctly
 const toolCategoryMap = new Map(allTools.map(t => [`mcp__t__${t.name}`, t.category]));
 function getExcludedCategories(options) {
-    const { includeLsp = true, includeAst = true, includePython = true, includeSkills = true, includeState = true, includeNotepad = true, includeMemory = true, includeTrace = true, includeInterop = true, includeSharedMemory = true, includeDeepinit = true, includeWiki = true, includeTaskList = true, includeAgentResult = true, } = options || {};
+    const { includeLsp = true, includeAst = true, includePython = true, includeSkills = true, includeState = true, includeNotepad = true, includeMemory = true, includeTrace = true, includeInterop = true, includeSharedMemory = true, includeDeepinit = true, includeWiki = true, includeTaskList = true, includeAgentResult = true, includeReportMetric = true, includeOutput = true, includeRecall = true, includeDesktop = true, includeWish = true, } = options || {};
     const excludedCategories = new Set();
     if (!includeLsp)
         excludedCategories.add(TOOL_CATEGORIES.LSP);
@@ -80,6 +160,18 @@ function getExcludedCategories(options) {
         excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
     if (!includeAgentResult)
         excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
+    if (!includeReportMetric)
+        excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+    if (!includeOutput)
+        excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
+    if (!includeRecall)
+        excludedCategories.add(TOOL_CATEGORIES.RECALL);
+    if (!includeDesktop)
+        excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
+    if (!includeReportMetric)
+        excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+    if (!includeWish)
+        excludedCategories.add(TOOL_CATEGORIES.WISH);
     return excludedCategories;
 }
 function filterToolNames(names, categoriesByName, options) {
@@ -97,6 +189,10 @@ function filterToolNames(names, categoriesByName, options) {
  */
 export function getOmcToolNames(options) {
     return filterToolNames(omcToolNames, toolCategoryMap, options);
+}
+/** The names of getOmcToolNames that an SDK session may pre-approve: tools the host confirms on each call are left out. */
+export function getPreApprovableOmcToolNames(options) {
+    return getOmcToolNames(options).filter(name => !userConfirmedToolNames.has(name));
 }
 /**
  * Test-only helper for deterministic category-filter verification independent of env startup state.

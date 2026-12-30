@@ -16,7 +16,7 @@
  *
  * Safety rules:
  *   - Never react to context_limit stops (would cause compaction deadlock) or to user-requested stops (respect Ctrl+C / cancel)
- *   - Never react at CRITICAL_THRESHOLD (95%) or above
+ *   - The context notice is not shown at CRITICAL_THRESHOLD (95%) or above; a content rule block does not depend on the context percentage
  *   - A content rule block replaces the notice; the notice then waits for a later Stop in the session
  *
  * Hook output:
@@ -27,7 +27,7 @@
 
 import console from 'node:console';
 import process from 'node:process';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join, dirname, resolve, basename } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
@@ -41,7 +41,7 @@ const DEFAULT_THRESHOLD = 75;
 const CRITICAL_THRESHOLD = 95;
 
 // A malformed override (e.g. "abc") used to parse to NaN, so `pct >= NaN` was
-// never true and the guard silently stopped blocking. Only accept a whole
+// never true and the guard silently stopped showing the notice. Only accept a whole
 // percentage below the critical fail-open point; anything else uses the default.
 function readThresholdEnv(raw) {
   if (typeof raw !== 'string' || !/^\d{1,3}$/.test(raw.trim())) return DEFAULT_THRESHOLD;
@@ -52,6 +52,7 @@ function readThresholdEnv(raw) {
 const THRESHOLD = readThresholdEnv(process.env.OMC_CONTEXT_GUARD_THRESHOLD);
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const GIT_PROBE_TIMEOUT_MS = 1000;
+const GUARD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const CONTINUE = { continue: true, suppressOutput: true };
 
 function hasLocalGitMarker(startDir) {
@@ -151,9 +152,25 @@ function isNoticeShown(sessionId) {
   return false;
 }
 
+// Guard files of sessions untouched for GUARD_MAX_AGE_MS are removed, so the guard directory does not grow forever.
+// A file that cannot be read or removed is skipped; pruning never changes the notice.
+function pruneOldGuards(guardDir) {
+  try {
+    for (const name of readdirSync(guardDir)) {
+      if (!name.startsWith('context-guard-') || !name.endsWith('.json')) continue;
+      const file = join(guardDir, name);
+      try {
+        if (Date.now() - statSync(file).mtimeMs > GUARD_MAX_AGE_MS) unlinkSync(file);
+      } catch { /* skip this file */ }
+    }
+  } catch { /* unreadable directory: nothing to prune */ }
+}
+
 function markNoticeShown(sessionId) {
   try {
-    writeFileSync(getGuardFilePath(sessionId), JSON.stringify({ noticeShown: true }), { mode: 0o600 });
+    const guardFile = getGuardFilePath(sessionId);
+    writeFileSync(guardFile, JSON.stringify({ noticeShown: true }), { mode: 0o600 });
+    pruneOldGuards(dirname(guardFile));
   } catch { /* ignore */ }
 }
 

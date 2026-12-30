@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Architect
@@ -36,8 +38,9 @@ cheapest moment to reject a design is before it has code on it.
    -- then name the problem in one sentence, the consumers of the design, and
    the invariants it must preserve.
 
-   For a large or contested design, run the `arena` skill instead of steps
-   2 and 3 only when the user already invoked it or authorized its spending. Ask for
+   For a large or contested design, use the `arena` skill instead of steps
+   2 and 3 only when the user already invoked it or authorized its spending;
+   load it through `skill-router`. Ask for
    design only, judge by step 3's criteria, then resume at step 4.
    Without that explicit authority, keep the local comparison,
    record that the arena branch did not run, and leave the remaining
@@ -58,7 +61,7 @@ cheapest moment to reject a design is before it has code on it.
    `execute` brief; implementation reconciles deviations rather than
    rediscovering the design. Redesign instead of patching if workarounds
    repeat — the signal is a pattern, not single instances
-   (`principles` skill, Redesign from first principles).
+   (`principles` skill via `skill-router`, Redesign from first principles).
 
 ## Rules
 

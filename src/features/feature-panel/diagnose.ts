@@ -17,8 +17,8 @@ import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey } from './config-store.js';
-import { checkResult, envNeedNames, missingNeeds, type NeedContext } from './needs.js';
-import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
+import { activeLeafNeeds, checkResult, envNeedNames, missingGaps, type NeedContext } from './needs.js';
+import { defaultDeps, loadPanelWith, locationOf, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import {
   leafNeeds,
@@ -58,10 +58,16 @@ const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
 const CONFIG_FILES: readonly ConfigFile[] = ['omc-config', 'omc-jsonc', 'global', 'voice-calls'];
 /** Hooks that keep running under DISABLE_OMC (scripts/run.cjs, disableOmcPreCheck). */
 const KEPT_UNDER_DISABLE_OMC = ['git-guardrails'];
+/** Hooks that OMC_SKIP_HOOKS does not switch off: their scripts read only their own switch, so naming them there changes nothing. */
+const NOT_SKIPPED_BY_OMC_SKIP_HOOKS = ['git-guardrails'];
 /** Release hooks that also run under DISABLE_OMC when OMC_JEV_POOL is 1. */
 const JEV_POOL_RELEASE_HOOKS = ['subagent-tracker', 'post-tool-use-failure'];
-/** Values that only a hook reads (scripts/pre-tool-enforcer.mjs), so a command in a plain shell never needs them. The registry does not name the reader of a value. */
-const HOOK_ONLY_VALUES: readonly string[] = ['OMC_AGENT_TYPE_DENY'];
+/**
+ * Values that only a hook reads, so a command in a plain shell never needs them. The registry does not name the reader of a value.
+ * scripts/pre-tool-enforcer.mjs reads OMC_AGENT_TYPE_DENY; budget-gate.mjs, budget-guard.mjs and persistent-mode.mjs read
+ * OMC_RUN_BUDGET_TOKENS. No omc command reads it (src/cli/commands/budget.ts does not).
+ */
+const HOOK_ONLY_VALUES: readonly string[] = ['OMC_AGENT_TYPE_DENY', 'OMC_RUN_BUDGET_TOKENS'];
 
 const SOURCE_TEXT: Record<Source, string> = {
   default: 'the code default applies',
@@ -125,6 +131,16 @@ function jsonObject(path: string): JsonObject | undefined {
   }
 }
 
+/** Whether a file parses as JSON. A file that cannot be read does not parse either. */
+function parsesAsJson(path: string): boolean {
+  try {
+    JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function envOf(obj: JsonObject | undefined): JsonObject {
   const env = obj?.env;
   return isObject(env) ? env : {};
@@ -144,13 +160,13 @@ function shellOf(env: NodeJS.ProcessEnv, loaded: ReadonlyMap<string, string>): N
 
 /**
  * The project settings files of the directory the command runs in. In the home directory the shared file is the user's own
- * settings.json, so it is not read as a project file.
+ * settings.json, so it is not read as a project file. The places are compared by their real paths.
  */
 function projectFiles(deps: DiagnoseDeps): Files['project'] {
-  const user = resolve(getClaudeConfigDir(), USER_SETTINGS);
+  const user = locationOf(resolve(getClaudeConfigDir(), USER_SETTINGS));
   return [LOCAL_SETTINGS, SHARED_SETTINGS]
     .map((label) => ({ label, path: resolve(deps.cwd, label) }))
-    .filter((file) => file.path !== user)
+    .filter((file) => locationOf(file.path) !== user)
     .map((file) => ({ label: file.label, obj: jsonObject(file.path) }));
 }
 
@@ -308,7 +324,7 @@ function conflictFindings(run: Run, name: string): Finding[] {
       // A Claude Code session gets the env of settings.json when it starts, so after a change its shell still holds the old value.
       const step =
         files.shell.CLAUDECODE === '1'
-          ? 'This session still holds the old value; start a new session.'
+          ? 'This session still holds the old value; start a new session. If the old value is still there after a restart, remove it from the shell that starts Claude Code.'
           : `Remove ${name} from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.`;
       out.push(problem(`${name} is set in the shell and overrides a different value in settings.json.`, step));
     } else {
@@ -346,7 +362,9 @@ function keptUnderDisableOmc(hook: string, files: Files): boolean {
 /** One unknown finding for hooks that are switched off: the part of the feature that runs in hooks will not work. */
 function hookOff(entry: FeatureEntry, names: readonly string[], cause: string, step: string): Finding {
   if (names.length === 0) return unknown(`${cause}. If ${entry.title} uses hooks, that part will not run.`, step);
-  return unknown(`${cause}, so the hooks ${names.join(', ')} do not run. The part of ${entry.title} that runs in hooks will not work.`, step);
+  const others = (entry.hooks ?? []).filter((hook) => !names.includes(hook));
+  const rest = others.length > 0 ? `Its part in ${others.join(', ')} is not affected.` : `The part of ${entry.title} that runs in hooks will not work.`;
+  return unknown(`${cause}, so the hooks ${names.join(', ')} do not run. ${rest}`, step);
 }
 
 /**
@@ -382,7 +400,7 @@ function hookFindings(run: Run): Finding[] {
       out.push(unknown('OMC_SKIP_HOOKS is set; the panel does not know which hooks belong to this feature.'));
     }
     const tokens = skip.value.split(',').map((token) => token.trim());
-    const matched = hooks.filter((hook) => tokens.includes(hook));
+    const matched = hooks.filter((hook) => tokens.includes(hook) && !NOT_SKIPPED_BY_OMC_SKIP_HOOKS.includes(hook));
     if (matched.length > 0) {
       const where = whereOf(skip);
       out.push(
@@ -411,7 +429,8 @@ function hookFindings(run: Run): Finding[] {
 function disableToolsFindings(run: Run): Finding[] {
   const disabled = lookupOf(run.files, 'OMC_DISABLE_TOOLS');
   if (disabled === undefined || typeof disabled.value !== 'string') return [];
-  const offItems = disabled.value.split(',').map((item) => item.trim());
+  // The tool registry matches a group name without case (scripts/lib/tool-groups.mjs), so the names are read the same way.
+  const offItems = disabled.value.split(',').map((item) => item.trim().toLowerCase());
   const groups = new Set<string>();
   const sw = run.entry.switch;
   if (sw.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS') groups.add(sw.item);
@@ -548,7 +567,7 @@ async function programFindings(run: Run): Promise<Finding[]> {
   return out;
 }
 
-/** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here; `sentence` is the one it gave for `need`. */
+/** What to do for a need that is not met. Only the gaps that `missingGaps` gives reach here; `sentence` is the text of its gap. */
 function stepOf(need: Need, surface: FeatureEntry['surface'], sentence: string): string {
   switch (need.kind) {
     case 'env': {
@@ -597,15 +616,10 @@ function needFindings(run: Run): Finding[] {
       if (need.check !== undefined) out.push(...checkFindings(run, need.check));
       continue;
     }
-    if (need.kind === 'any' && leafNeeds(need).some((leaf) => leaf.kind === 'command')) {
-      // The panel never sees a command as met, so an `any` with one is not known to be missing: the command may hold it.
-      for (const sentence of missingNeeds([need], needContextOf(run))) {
-        out.push(unknown(sentence, stepOf(need, run.entry.surface, sentence)));
-      }
-      continue;
-    }
-    for (const sentence of missingNeeds([need], needContextOf(run))) {
-      out.push(problem(sentence, stepOf(need, run.entry.surface, sentence)));
+    // A gap the panel cannot check (`unchecked`) is unknown, not a problem: a command, an `any` with one, or a feature the panel cannot see.
+    for (const gap of missingGaps([need], needContextOf(run), run.deps.registry)) {
+      const step = stepOf(need, run.entry.surface, gap.text);
+      out.push(gap.kind === 'unchecked' ? unknown(gap.text, step) : problem(gap.text, step));
     }
   }
   return out;
@@ -624,8 +638,9 @@ function valueFindings(run: Run, name: string): Finding[] {
         ),
       ];
     }
-    // A command that the feature's needs run in a plain shell does not see a value that only settings.json holds.
-    const plainShell = run.entry.surface === 'session' && run.entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'command');
+    // A command that the feature's active needs run in a plain shell does not see a value that only settings.json holds.
+    const plainShell =
+      run.entry.surface === 'session' && activeLeafNeeds(run.entry.needs, needContextOf(run)).some((need) => need.kind === 'command');
     if (found.source === 'settings' && plainShell && !HOOK_ONLY_VALUES.includes(name) && !loadedBySettings(run.deps.registry, name, found.value)) {
       return [
         problem(
@@ -673,18 +688,17 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
 
   const shell = shellOf(deps.env, ctx.loadedFromSettings);
   const model = loadPanelWith({ ...deps, env: shell });
-  // A broken project settings file is a problem for a session feature; a command-line feature reads no project file.
-  const brokenProjectFile =
-    entry.surface !== 'cli' &&
-    [LOCAL_SETTINGS, SHARED_SETTINGS].some((label) => {
-      const path = resolve(deps.cwd, label);
-      return existsSync(path) && jsonObject(path) === undefined;
-    });
-  if (model.problem !== undefined || brokenProjectFile) {
+  // The project settings files are read by a session feature, and by a command-line feature that a session need reads.
+  const readsProject =
+    entry.surface !== 'cli' ||
+    entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'env' && need.anyOf.some((name) => readsSessionLayers(entry, name)));
+  const projectLabels = [LOCAL_SETTINGS, SHARED_SETTINGS].filter((label) => readsProject && existsSync(resolve(deps.cwd, label)));
+  // A project file that is not JSON blocks the diagnosis; one that is JSON but not an object holds no settings, and is reported below.
+  if (model.problem !== undefined || projectLabels.some((label) => !parsesAsJson(resolve(deps.cwd, label)))) {
     return [
       problem(
         'A settings file cannot be read, so the feature cannot be diagnosed yet.',
-        'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json are valid JSON.',
+        'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json each hold a JSON object.',
       ),
     ];
   }
@@ -692,7 +706,10 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
   if (view === undefined) return [unknown(`${id}: no state could be read.`)];
 
   const run: Run = { deps, entry, view, model, files: readFiles(deps, shell, entry.surface), ctx };
-  const findings: Finding[] = [...stateFindings(run)];
+  const notObjects = projectLabels
+    .filter((label) => jsonObject(resolve(deps.cwd, label)) === undefined)
+    .map((label) => problem(`${label} does not contain a settings object, so it sets no values.`, `Make ${label} a JSON object, such as {}, or remove it.`));
+  const findings: Finding[] = [...notObjects, ...stateFindings(run)];
   for (const name of envNamesOf(run)) findings.push(...conflictFindings(run, name));
   findings.push(...hookFindings(run));
   findings.push(...disableToolsFindings(run));

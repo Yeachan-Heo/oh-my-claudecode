@@ -1,3 +1,4 @@
+import { isBuiltinAgentType } from './providers.js';
 const PANE_CAPTURE_MAX = 16_384;
 const PANE_READ_TIMEOUT_MS = 2_000;
 const MAX_WRAPPED_ROWS = 3;
@@ -21,7 +22,7 @@ const PROVIDER_EXIT_ERRORS = {
  * yields no code.
  */
 export function providerExitErrorFromPane(agentType, attemptId, captured) {
-    const patterns = PROVIDER_EXIT_ERRORS[agentType];
+    const patterns = isBuiltinAgentType(agentType) ? PROVIDER_EXIT_ERRORS[agentType] : undefined;
     if (!patterns || !attemptId)
         return undefined;
     const lines = captured.slice(-PANE_CAPTURE_MAX).split(/\r?\n/);
@@ -66,7 +67,7 @@ export function providerExitErrorFromPane(agentType, attemptId, captured) {
  * its own) must not hold up the cleanup that follows.
  */
 export async function readProviderExitError(agentType, attemptId, capture, timeoutMs = PANE_READ_TIMEOUT_MS) {
-    if (!PROVIDER_EXIT_ERRORS[agentType])
+    if (!isBuiltinAgentType(agentType) || !PROVIDER_EXIT_ERRORS[agentType])
         return undefined;
     let timer;
     const timedOut = new Promise(resolve => {

@@ -90,7 +90,7 @@ describe("Raft wake endpoint", () => {
       text: RAFT_WAKE_NOTICE,
       replyToBot: true,
     });
-    expect(RAFT_WAKE_NOTICE).toBe("Raft: nowe wiadomości, uruchom raft message check");
+    expect(RAFT_WAKE_NOTICE).toBe("Raft: new messages, run raft message check");
   });
 
   it("uses a fresh message id when the wake carries none", async () => {

@@ -18,12 +18,15 @@ export function readJevLiveState(env, config, names, now) {
     return { points: readPointStates(config, names), breaker, open: readBreaker(breaker, now) };
 }
 /**
- * The variables taken from the env block: TYPESAFE_API_KEY, every OMC_JEV* name, and the two variables outside the Jev
- * names that place the OMC root of a Jev directory: OMC_STATE_DIR (the centralized root) and OMC_DISABLE_MULTIREPO (the
+ * The variables taken from the env block: TYPESAFE_API_KEY, OMC_SECURITY (the switch that disables external LLM use, read
+ * by externalLlmDisabled), every OMC_JEV* name, and the two variables outside the Jev names that place the OMC root of a Jev
+ * directory: OMC_STATE_DIR (the centralized root) and OMC_DISABLE_MULTIREPO (the
  * switch that turns off the workspace marker the root is taken from). The log directory is state/jev under that root (getOmcRoot).
  */
 function isSettingsEnvName(name) {
-    return name === 'TYPESAFE_API_KEY' || name === 'OMC_STATE_DIR' || name === 'OMC_DISABLE_MULTIREPO' || name.startsWith('OMC_JEV');
+    // The endpoint profile keys (OMC_ENDPOINT_KEY_1 to _8) and the registry file are read by the Jev profile, so the commands need them too.
+    return name === 'TYPESAFE_API_KEY' || name === 'OMC_SECURITY' || name === 'OMC_STATE_DIR' || name === 'OMC_DISABLE_MULTIREPO' || name === 'OMC_ENDPOINT_PROFILES_FILE'
+        || /^OMC_ENDPOINT_KEY_[1-8]$/.test(name) || name.startsWith('OMC_JEV');
 }
 /** A JSON object: not null and not an array. The settings file and its env block must both have this shape. */
 function isJsonObject(value) {

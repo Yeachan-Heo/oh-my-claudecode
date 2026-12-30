@@ -114,8 +114,9 @@ function valueEnd(words, from) {
 // Whether a git or gh call of flat has an expression where its program name or subcommand is: git's subcommand after its flags, or
 // gh's top-level word and its subcommand, each after its flags. An expression in a flag's value or among the arguments is not one of them,
 // so git -C $repo status and gh pr view $n name no push or merge and do not make the text unreadable.
-function assembledName(flat) {
+function assembledName(flat, checkTime = () => {}) {
   for (const match of flat.matchAll(/(?<![\p{L}\p{N}_.-])(git|gh)(?:\.exe)?(?![\p{L}\p{N}_-])/giu)) {
+    checkTime();
     const isGh = match[1].toLowerCase() === 'gh';
     const valueFlags = isGh ? GH_VALUE_FLAGS : GIT_VALUE_FLAGS;
     const words = flat.slice(match.index + match[0].length).split(/[;|\r\n]/)[0].split(/\s+/).filter(Boolean);
@@ -132,10 +133,12 @@ function assembledName(flat) {
 // The text with backticks and quotes removed, and the spaces inside a quoted string held as one character, so a quoted argument such as
 // "C:\My Repos\x" is one word when the text is split on spaces. A newline ends a quoted string here, so a stray quote in a comment
 // changes the spaces of its own line only.
-function flatten(command) {
+function flatten(command, checkTime = () => {}) {
   let flat = '';
   let quote = null;
+  let count = 0;
   for (let i = 0; i < command.length; i += 1) {
+    if ((++count & 4095) === 0) checkTime();
     const ch = command[i];
     if (ch === '`' && quote !== "'") {
       // An escaped character is text: an escaped quote neither opens nor closes a quoted string. A backtick in a single-quoted string is text.
@@ -156,20 +159,22 @@ function flatten(command) {
 }
 
 // git or gh passes when it has no push or send-pack (git) or merge (gh) word, unless a name or subcommand is assembled from an expression.
-function mayDeliver(command) {
-  const flat = flatten(command);
+function mayDeliver(command, checkTime = () => {}) {
+  const flat = flatten(command, checkTime);
   const git = SIEVE_GIT.test(flat);
   const gh = SIEVE_GH.test(flat);
   if (!git && !gh) return false;
-  if (assembledName(flat)) return true;
+  if (assembledName(flat, checkTime)) return true;
   return (git && (SIEVE_PUSH.test(flat) || SIEVE_SEND_PACK.test(flat))) || (gh && SIEVE_MERGE.test(flat));
 }
 
 // The index of the ) that closes a $( whose code starts at from, or -1 when the code cannot be followed: it is not closed, or it holds
 // a here-string (the text is then not read).
-function closeOf(text, from) {
+function closeOf(text, from, checkTime = () => {}) {
   let depth = 1;
+  let count = 0;
   for (let i = from; i < text.length; i += 1) {
+    if ((++count & 4095) === 0) checkTime();
     const ch = text[i];
     if (ch === '`') i += 1;
     else if (ch === '@' && (text[i + 1] === "'" || text[i + 1] === '"')) return -1;
@@ -178,7 +183,7 @@ function closeOf(text, from) {
       if (end === -1) return -1;
       i = end;
     } else if (ch === '"') {
-      const end = closeOfString(text, i + 1);
+      const end = closeOfString(text, i + 1, checkTime);
       if (end === -1) return -1;
       i = end;
     } else if (ch === '(') depth += 1;
@@ -191,13 +196,15 @@ function closeOf(text, from) {
 }
 
 // The index of the " that closes a double-quoted string whose text starts at from; a $( inside it is followed by closeOf.
-function closeOfString(text, from) {
+function closeOfString(text, from, checkTime = () => {}) {
+  let count = 0;
   for (let i = from; i < text.length; i += 1) {
+    if ((++count & 4095) === 0) checkTime();
     const ch = text[i];
     if (ch === '`') i += 1;
     else if (ch === '"') return i;
     else if (ch === '$' && text[i + 1] === '(') {
-      const end = closeOf(text, i + 2);
+      const end = closeOf(text, i + 2, checkTime);
       if (end === -1) return -1;
       i = end;
     }
@@ -207,14 +214,16 @@ function closeOfString(text, from) {
 
 // The commands of each $(...) in the text of a double-quoted or here-double string, read as commands one level down: a cd inside
 // them leaves the directory of the commands after them unknown. why is set when a $(...) cannot be followed to its end or is not readable.
-function substitutionCommands(text, depth) {
+function substitutionCommands(text, depth, checkTime) {
   const commands = [];
+  let count = 0;
   for (let i = 0; i < text.length; i += 1) {
+    if ((++count & 4095) === 0) checkTime();
     if (text[i] === '`') i += 1;
     else if (text[i] === '$' && text[i + 1] === '(') {
-      const end = closeOf(text, i + 2);
+      const end = closeOf(text, i + 2, checkTime);
       if (end === -1) return { commands, why: 'a $( that is not closed, or holds a here-string' };
-      const nested = readCommands(text.slice(i + 2, end), depth + 1);
+      const nested = readCommands(text.slice(i + 2, end), depth + 1, checkTime);
       if (nested.why) return { commands, why: nested.why };
       commands.push(...nested.commands);
       i = end;
@@ -227,7 +236,8 @@ function substitutionCommands(text, depth) {
 // (no $, backtick, @ or quote expansion). opener is what the command follows (a separator, '=', '&', '(' or '{', or null); depth is the
 // number of ( and { the command is inside, counted from depth0. Returns { commands, why }: why is the reason the text is not read (a
 // string or here-string that is not closed, a .NET call that starts a process or runs a text, a ${ that is not closed), or '' when it is.
-function readCommands(command, depth0) {
+// checkTime() is called per segment and every 4096 steps of the scans; it may throw to end a reading that takes too long.
+function readCommands(command, depth0, checkTime = () => {}) {
   const commands = [];
   let words = [];
   let word = null;
@@ -261,11 +271,12 @@ function readCommands(command, depth0) {
     word.literal = word.literal && literal;
   };
   const nested = (text) => {
-    const found = substitutionCommands(text, depth);
+    const found = substitutionCommands(text, depth, checkTime);
     commands.push(...found.commands);
     fail(found.why);
   };
-  for (const seg of tokenizePowerShell(command)) {
+  for (const seg of tokenizePowerShell(command, false, false, checkTime)) {
+    checkTime();
     if (seg.kind === 'comment') continue;
     if (!seg.closed) fail('a string or here-string that is not closed');
     if (seg.kind === 'single') addText(seg.text.slice(1, -1).replace(/''/g, "'"), true, true);
@@ -282,6 +293,7 @@ function readCommands(command, depth0) {
     const text = seg.text;
     if (DOTNET_RUN.test(text) || DOTNET_METHOD.test(text)) fail('a .NET call that starts a process or runs a text');
     for (let i = 0; i < text.length; i += 1) {
+      if ((i & 4095) === 0) checkTime();
       const ch = text[i];
       if (ch === '`') {
         // A backtick before a line end continues the line; any other backtick escapes the next character, which is then not literal.
@@ -686,11 +698,12 @@ const STDIN_SHELL = new Map([['iex', 'powershell'], ['invoke-expression', 'power
 // directory the call runs in (the directory the command sets with Set-Location, cd or Pop-Location before it), null when unknown.
 // A run is { kind: 'unread', why } only for -EncodedCommand. A text that is not literal (a variable, a group) is read as the Bash guard reads
 // bash -c "$X": it passes. The run has no text when the call takes its text from a group or from a pipe that is not a here-string.
-export function evaluatedTexts(command, cwd) {
+export function evaluatedTexts(command, cwd, checkTime = () => {}) {
   const runs = [];
   const state = { dir: cwd };
   let upstream = null;
-  for (const { words, opener, depth, group } of readCommands(command, 0).commands) {
+  for (const { words, opener, depth, group } of readCommands(command, 0, checkTime).commands) {
+    checkTime();
     evaluatedRuns(words, opener, group, state.dir, runs, opener === '|' ? upstream : null);
     readWords(words, opener, depth, state, [], group);
     upstream = words.map((word) => word.text).join(' ').replace(/^@['"]\s*|\s*['"]@$/g, '');
@@ -741,15 +754,18 @@ function pipedIsRead(leaf, args) {
 // The checks of a PowerShell command for the hook: { checks, headMoves }. A check is { stage, dir, targetUncertain, unread, why }; headMoves
 // says that a move of HEAD comes before a push or merge in the same call (the hook refuses such a call, as the Bash guard does).
 // A text the sieve passes has no checks. A text the reader cannot read at all is one unread check, in the directory of the hook payload.
-export function powershellDelivery(command, cwd) {
-  if (!mayDeliver(command)) return { checks: [], headMoves: false };
-  const read = readCommands(command, 0);
+export function powershellDelivery(command, cwd, checkTime = () => {}) {
+  if (!mayDeliver(command, checkTime)) return { checks: [], headMoves: false };
+  const read = readCommands(command, 0, checkTime);
   if (read.why) {
     return { checks: [{ stage: 'push', dir: cwd, targetUncertain: false, unread: true, why: read.why }], headMoves: false };
   }
   const items = [];
   const state = { dir: cwd };
-  for (const cmd of read.commands) readWords(cmd.words, cmd.opener, cmd.depth, state, items, cmd.group);
+  for (const cmd of read.commands) {
+    checkTime();
+    readWords(cmd.words, cmd.opener, cmd.depth, state, items, cmd.group);
+  }
   const checks = items
     .filter((item) => item.kind !== 'head')
     .map((item) => (item.kind === 'unread'

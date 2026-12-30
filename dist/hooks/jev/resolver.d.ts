@@ -71,6 +71,8 @@ export interface ResolveJudgmentArgs<T> {
  * hidden before the cut. Mirror of jevLogContextOf in scripts/jev-resolve.mjs.
  */
 export declare function jevLogContextOf(source: unknown, env?: NodeJS.ProcessEnv): JevLogContext;
+/** Sets the session of the hook process for the off-record gate. An empty or non-string id clears it. */
+export declare function setJudgmentSessionId(sessionId: unknown): void;
 /**
  * Rotate one Jev log file before an append. A file larger than maxBytes is
  * renamed to <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl (UTC) in the same directory,

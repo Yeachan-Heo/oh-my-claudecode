@@ -1048,6 +1048,60 @@ describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
     }
   });
 
+  it('allows any file in the planOutput.directory copy target inside the project, and nothing else', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'plans'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ planOutput: { directory: 'docs/plans' } }));
+    try {
+      expect(verdictOf(phaseCall('Write', 'docs/plans/plan.md')), 'planOutput copy').toBe('allow');
+      expect(verdictOf(phaseCall('Write', 'docs/other.txt')), 'other file under docs').toBe('deny');
+      expect(verdictOf(phaseCall('Write', 'src/a.ts')), 'source file').toBe('deny');
+    } finally {
+      rmSync(join(repo, '.claude'), { recursive: true, force: true });
+      rmSync(join(repo, 'docs'), { recursive: true, force: true });
+    }
+  });
+
+  it('matches the loader when the project planOutput.directory overrides the user directory with a blank or non-string value', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    const userConfigRoot = join(tmp, 'phase-user-config');
+    const userConfig = join(userConfigRoot, 'claude-omc', 'config.jsonc');
+    mkdirSync(join(userConfigRoot, 'claude-omc'), { recursive: true });
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'plans'), { recursive: true });
+    writeFileSync(userConfig, JSON.stringify({ planOutput: { directory: 'docs/plans' } }));
+    const env = { XDG_CONFIG_HOME: userConfigRoot, APPDATA: userConfigRoot };
+    try {
+      expect(verdictOf(phaseCall('Write', 'docs/plans/plan.md', { env })), 'user directory without a project override').toBe('allow');
+
+      for (const directory of ['', '   ', 42, null]) {
+        writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ planOutput: { directory } }));
+        expect(verdictOf(phaseCall('Write', 'docs/plans/plan.md', { env })), `project directory ${JSON.stringify(directory)}`).toBe('deny');
+      }
+    } finally {
+      rmSync(join(repo, '.claude'), { recursive: true, force: true });
+      rmSync(join(repo, 'docs'), { recursive: true, force: true });
+      rmSync(userConfigRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('gives no root to a planOutput.directory that is absolute or links out of the project', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    try {
+      writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ planOutput: { directory: outside } }));
+      expect(verdictOf(phaseCall('Write', join(outside, 'x.md'))), 'absolute directory').toBe('deny');
+
+      writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ planOutput: { directory: 'docs/plans' } }));
+      symlinkSync(outside, join(repo, 'docs'), 'dir');
+      expect(verdictOf(phaseCall('Write', 'docs/plans/x.md')), 'directory that links out of the project').toBe('deny');
+    } finally {
+      rmSync(join(repo, '.claude'), { recursive: true, force: true });
+      rmSync(join(repo, 'docs'), { recursive: true, force: true });
+    }
+  });
+
   it('allows any file in the plans directories: the configured plansDirectory and the shared Claude plans directory', () => {
     writeModeState(omcRoot, 'ralplan', liveState());
     mkdirSync(join(repo, '.claude'), { recursive: true });

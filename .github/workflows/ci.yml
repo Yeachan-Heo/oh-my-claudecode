@@ -30,12 +30,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          # Nothing here loads better-sqlite3. On Node 20 `npm ci` spends about a minute on it (12.10+ ships no
-          # Node 20 prebuild); the Node 20 test and build jobs keep that install path tested.
+          # On Node 20 `npm ci` spends about a minute on better-sqlite3 (12.10+ ships no Node 20 prebuild); the
+          # Node 20 test and build jobs keep that install path tested.
           node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Type check
@@ -46,6 +47,12 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=8192
         run: npm run lint --if-present
+
+      # The test shards run these files too, but report them only when the whole shard ends.
+      # inventory-graph-drift.test.ts stays in the shards: it takes minutes on its own.
+      - name: Contract tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:contracts
 
   test-shard:
     name: Test (shard ${{ matrix.shard }}/2)
@@ -81,6 +88,34 @@ jobs:
       - name: Run subagent-lock performance test
         if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
+
+  # The release job runs the full suite unsharded on Node 24, while test-shard runs it in two shards on Node 20. Run the
+  # release command on pull requests to main so a release PR sees the Node 24-only failures before a tag is pushed.
+  test-main-node24:
+    name: Test (main PR, Node 24)
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build TypeScript for runtime entrypoint tests
+        run: npx tsc -p tsconfig.build.json
+
+      - name: Run functional tests (unsharded, Node 24)
+        run: npm test -- --run
 
   # Required check. Passes only when every shard and the Node 22 fallback job succeeded; fails when one failed, was cancelled, or was skipped.
   test:
@@ -147,7 +182,7 @@ jobs:
           echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
 
       - name: Run browser launcher suites
-        run: npx vitest run tests/scripts/browser-mcp.test.ts
+        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
 
   test-windows:
     name: Test (Windows path suite)
@@ -435,6 +470,9 @@ jobs:
       - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
 
+      - name: Generate Firefox hub bundle
+        run: node scripts/build-firefox-hub.mjs
+
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
 
@@ -555,8 +593,10 @@ jobs:
         with:
           node-version: '20'
 
+      # A head that predates this script proves nothing, so the hold below applies.
       - name: Decide whether Release Build Freshness proved the generated delta
         id: release-freshness
+        if: hashFiles('scripts/ci/release-artifact-acceptance.mjs') != ''
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -822,6 +862,9 @@ jobs:
       - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
 
+      - name: Generate Firefox hub bundle
+        run: node scripts/build-firefox-hub.mjs
+
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify
 
@@ -918,7 +961,9 @@ jobs:
           esac
           cd "$SMOKE_PROJECT"
           env -i PATH="$PATH" HOME="$SMOKE_HOME" CLAUDE_CONFIG_DIR="$SMOKE_CLAUDE_CONFIG_DIR" GJC_CONFIG_DIR="$SMOKE_GJC_CONFIG_DIR" OMC_SETUP_PLUGIN_ROOT="$SMOKE_PACKAGE_ROOT" CLAUDE_PLUGIN_ROOT="$SMOKE_PACKAGE_ROOT" bash -c 'bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh" local'
-          cmp "$SMOKE_PACKAGE_ROOT/docs/CLAUDE.md" "$SMOKE_PROJECT/.claude/CLAUDE.md"
+          # The installer writes the DIGEST marker line on purpose (claude-md-transaction.ts) as the first line inside the managed block, immediately after OMC:START. Require it at that position and strip only that line before comparing.
+          sed -n '2p' "$SMOKE_PROJECT/.claude/CLAUDE.md" | grep -Eq '^<!-- OMC:DIGEST:[0-9a-f]{64} -->$'
+          sed '2d' "$SMOKE_PROJECT/.claude/CLAUDE.md" | cmp "$SMOKE_PACKAGE_ROOT/docs/CLAUDE.md" -
           cmp "$SMOKE_PACKAGE_ROOT/skills/wiki/SKILL.md" "$SMOKE_PROJECT/.claude/skills/wiki/SKILL.md"
           COORDINATOR_SHA256=$(sha256sum "$SMOKE_PACKAGE_ROOT/bridge/claude-md-coordinator.cjs" | cut -d ' ' -f 1)
           test "$FINAL_TARBALL_SHA256" = "$(sha256sum "$FINAL_TARBALL" | cut -d ' ' -f 1)"

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
@@ -9,6 +10,35 @@ function writeHook(repoRoot: string, name: string, lines: string[]): string {
   const path = join(hooksDir, name);
   writeFileSync(path, ['#!/bin/sh', ...lines, ''].join('\n'), { mode: 0o755 });
   return path;
+}
+
+/** Fails only the nth `git worktree list --porcelain` call during action. */
+async function withFailingWorktreeList(repoRoot: string, occurrence: number, action: () => Promise<void>): Promise<void> {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+  const shimDir = join(repoRoot, '..', 'failing-worktree-list');
+  const countFile = join(shimDir, 'count');
+  const failed = join(shimDir, 'failed');
+  mkdirSync(shimDir);
+  writeFileSync(join(shimDir, 'git'), [
+    '#!/bin/sh',
+    `case "$*" in worktree\\ list\\ --porcelain*)`,
+    `  n=$(cat '${countFile}' 2>/dev/null || echo 0)`,
+    '  n=$((n + 1))',
+    `  printf '%s\\n' "$n" > '${countFile}'`,
+    `  if [ "$n" = '${occurrence}' ]; then : > '${failed}'; echo 'simulated read failure' >&2; exit 128; fi`,
+    '  ;;',
+    'esac',
+    `exec '${realGit}' "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const originalPath = process.env.PATH ?? '';
+  vi.stubEnv('PATH', `${shimDir}:${originalPath}`);
+  try {
+    await action();
+  } finally {
+    vi.stubEnv('PATH', originalPath);
+  }
+  expect(existsSync(failed)).toBe(true);
 }
 
 describe('auto-merge leader hooksPath', () => {
@@ -696,6 +726,40 @@ describe('auto-merge leader hooksPath', () => {
     expect(existsSync(log)).toBe(false);
     expect(ancestryStatus(sha)).toBe(0);
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('blocks publication when checkout discovery fails while locating the hook source', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = commitTrackedHooks(repoRoot, { '.hooks/.gitkeep': { content: '' } });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const log = join(repoRoot, '..', 'source-discovery-pre-merge.log');
+    writeFileSync(join(repoRoot, '.hooks', 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', `${repoRoot.replace(/\\/g, '/')}/.hooks`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await withFailingWorktreeList(repoRoot, 6, async () => {
+      await handle.pollOnce();
+    });
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(log)).toBe(false);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+
+    // Discovery is readable again; the untracked validator still rejects the publication.
+    await handle.pollOnce();
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
   it('runs an accepting untracked pre-merge-commit in a tracked hooks folder exactly once', async () => {

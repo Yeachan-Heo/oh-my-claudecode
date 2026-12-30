@@ -47,7 +47,7 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
 }
 ```
 
-- **ops.maxAgents** - Worker ceiling for `omc team`: an integer from 1 to 20 (default: 20). Any other value (0, a non-integer, or above 20) keeps 20 and prints a warning on stderr. A start whose worker count exceeds the limit fails before any pane, state or cost reservation is created. This includes the default of 3 workers when no count is given, so pass an explicit count below the limit.
+- **ops.maxAgents** - Worker ceiling for `omc team`: an integer from 1 to 20 (default: 20). Any other value (0, a non-integer, or above 20) keeps 20 and prints a warning on stderr. A start with an explicit worker count above the limit fails before any pane, state or cost reservation is created. Without a count, the start uses 3 workers, or fewer when the limit is below 3.
 - **ops.defaultAgentType** - CLI provider when a `/team` invocation does not specify one (`claude` | `codex` | `gemini` | `antigravity` | `grok` | `cursor`, default: `claude`)
 - **ops.monitorIntervalMs** - How often the team skill reviews TodoWrite or the active task-list surface (default: 30s)
 - **ops.shutdownTimeoutMs** - How long the team skill waits for each shutdown response (default: 15s)

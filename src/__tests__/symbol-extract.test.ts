@@ -15,7 +15,9 @@ vi.mock('../tools/ast-tools.js', async (importOriginal) => {
   };
 });
 
-import { extractSymbols } from '../lib/symbol-extract.js';
+import type { SgNode } from '@ast-grep/napi';
+import { getSgModule, toLangEnum } from '../tools/ast-tools.js';
+import { extractSymbols, IDENTIFIER_KINDS, SYMBOL_LANGUAGES, type SymbolRef } from '../lib/symbol-extract.js';
 
 let dir: string;
 
@@ -33,6 +35,73 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+});
+
+/** The references of a tree as they were found before findAll: a walk that does not look inside a matching node. */
+function walkRefs(node: SgNode, out: SymbolRef[] = []): SymbolRef[] {
+  for (const child of node.children()) {
+    if (child.kind().endsWith('identifier')) {
+      const name = child.text();
+      if (name.length >= 3) out.push({ name, line: child.range().start.line + 1 });
+    } else {
+      walkRefs(child, out);
+    }
+  }
+  return out;
+}
+
+describe('identifier references', () => {
+  it('names a nested type once, with its dots, and not the parts inside it', async () => {
+    const path = write('n.ts', 'let env: NodeJS.ProcessEnv;\n');
+
+    const names = (await extractSymbols(path))!.refs.map((ref) => ref.name);
+
+    expect(names).toContain('NodeJS.ProcessEnv');
+    expect(names).not.toContain('NodeJS');
+    expect(names).not.toContain('ProcessEnv');
+  });
+
+  it('has, for every symbol language, only identifier kinds that its grammar has', async () => {
+    const sg = await getSgModule();
+    expect(sg).not.toBeNull();
+    expect(Object.keys(IDENTIFIER_KINDS).sort()).toEqual([...SYMBOL_LANGUAGES].sort());
+    for (const [lang, kinds] of Object.entries(IDENTIFIER_KINDS)) {
+      for (const kind of kinds) {
+        expect(kind.endsWith('identifier'), `${lang}: ${kind}`).toBe(true);
+        expect(sg!.kind(toLangEnum(sg!, lang), kind), `${lang}: ${kind}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('finds the same references as a walk over every node, in every symbol language', async () => {
+    const sg = (await getSgModule())!;
+    const samples: Record<string, { ext: string; text: string }> = {
+      typescript: {
+        ext: 'ts',
+        text: 'let env: NodeJS.ProcessEnv;\nclass Box {\n  private secretValue = 1;\n  m(): Props.Inner {\n    return this.secretValue;\n  }\n}\n',
+      },
+      tsx: {
+        ext: 'tsx',
+        text: 'export const Heading = (props: PropsShape) => <Foo title={props.title} />;\n',
+      },
+      javascript: {
+        ext: 'js',
+        text: 'const obj = { shorthandName: 1 };\nlabel2: for (;;) {\n  break label2;\n}\n',
+      },
+      python: { ext: 'py', text: 'class Engine:\n    def start(self, name_arg):\n        return self.name_arg\n' },
+      go: { ext: 'go', text: 'package main\n\ntype Store struct {\n\tName string\n}\n' },
+      rust: {
+        ext: 'rs',
+        text: 'struct Cache { field_one: u32 }\nfn grow() -> Cache { let c = crate::inner::helper_value::compute(); Cache { field_one: c } }\n',
+      },
+    };
+    for (const [lang, { ext, text }] of Object.entries(samples)) {
+      const path = write(`sample.${ext}`, text);
+      const result = await extractSymbols(path);
+      expect(result!.lang, lang).toBe(lang);
+      expect(result!.refs, lang).toEqual(walkRefs(sg.parse(toLangEnum(sg, lang), text).root()));
+    }
+  });
 });
 
 describe('extractSymbols', () => {
@@ -78,6 +147,25 @@ describe('extractSymbols', () => {
 
     expect(result!.defs).toContainEqual(expect.objectContaining({ name: 'greet', kind: 'function' }));
     expect(result!.defs).toContainEqual(expect.objectContaining({ name: 'LIMIT', kind: 'const' }));
+  });
+
+  it('gives no definition to the names of a destructuring declaration, and a plain const its own', async () => {
+    const path = write(
+      'd.js',
+      "const { compareIdentifiers } = require('./identifiers');\nconst [first] = list;\nconst LIMIT = 1;\n",
+    );
+
+    const result = await extractSymbols(path);
+
+    expect(result!.defs.map((def) => def.name)).toEqual(['LIMIT']);
+  });
+
+  it('defines each name an exported destructuring binds, without default values and renamed keys', async () => {
+    const path = write('e.ts', 'export const { useUser, key: useKey, size = LIMIT, ...rest } = api;\nexport const [first, [second]] = list;\n');
+
+    const result = await extractSymbols(path);
+
+    expect(result!.defs.map((def) => def.name)).toEqual(['useUser', 'useKey', 'size', 'rest', 'first', 'second']);
   });
 
   it('returns sha256, size and mtime of the file', async () => {

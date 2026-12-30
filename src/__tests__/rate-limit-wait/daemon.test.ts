@@ -149,7 +149,7 @@ describe('daemon', () => {
       expect(result.success).toBe(true);
       expect(result.message).toContain('Daemon started with PID 4242');
       expect(mockSpawn).toHaveBeenCalledOnce();
-      expect(readFileSync(testConfig.pidFilePath!, 'utf-8')).toBe('4242');
+      expect(readFileSync(testConfig.pidFilePath!, 'utf-8').split('\n')[0]).toBe('4242');
     });
   });
 

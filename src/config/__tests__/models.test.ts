@@ -336,6 +336,22 @@ describe('isNonClaudeProvider()', () => {
     expect(isNonClaudeProvider()).toBe(false);
   });
 
+  it.each(['opusplan', 'default', 'best', 'sonnet[1m]'])('does not treat the Claude name %s as a non-Claude provider ID', (name) => {
+    process.env.ANTHROPIC_MODEL = name;
+    expect(isNonClaudeProvider()).toBe(false);
+    expect(shouldAutoForceInherit()).toBe(false);
+  });
+
+  it.each(['opusplan', 'default', 'best', 'sonnet[1m]'])('does not treat the Claude name %s as a non-Claude tier default', (name) => {
+    process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = name;
+    expect(isNonClaudeProvider()).toBe(false);
+  });
+
+  it('still counts an alternative provider model with a context suffix as non-Claude', () => {
+    process.env.ANTHROPIC_MODEL = 'acme-large[1m]';
+    expect(isNonClaudeProvider()).toBe(true);
+  });
+
   it('returns false for standard Anthropic API bare model IDs', () => {
     process.env.ANTHROPIC_MODEL = 'claude-sonnet-4-6';
     expect(isNonClaudeProvider()).toBe(false);

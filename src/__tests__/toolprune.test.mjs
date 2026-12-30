@@ -155,7 +155,7 @@ describe('tool pruning: one project key, the rules in the session directory', ()
 });
 
 function withTempDir(fn) {
-  const dir = mkdtempSync(join(tmpdir(), 'toolprune-test-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-test-')));
   try {
     return fn(dir);
   } finally {

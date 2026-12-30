@@ -225,6 +225,29 @@ describe('auto-merge leader path settings', () => {
     },
   );
 
+  it('materializes a tracked core.attributesFile before converting a new merger checkout', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'zzz-attrs'), 'data.txt filter=omcsmudge\n');
+    git(repoRoot, 'add', '--', 'data.txt', 'zzz-attrs');
+    git(repoRoot, 'commit', '-m', 'add data and tracked attributes');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'zzz-attrs'));
+    installGitHook('pre-merge-commit', '[ "$(cat data.txt)" = "S:base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it('reads a tracked relative core.attributesFile from the candidate tree', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];

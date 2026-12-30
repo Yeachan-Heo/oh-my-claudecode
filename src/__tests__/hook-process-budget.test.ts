@@ -291,6 +291,16 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
+  it('every registration of the memory recall script has the same 8 s timeout, so its budget is one value', () => {
+    const recall = join(REPO_ROOT, 'scripts', 'memory-recall.mjs');
+    const registrations = Object.values(HOOKS.hooks)
+      .flatMap(entries => entries.flatMap(entry => entry.hooks))
+      .filter(hook => hook.args?.at(-1) === `${PLUGIN_ROOT_VAR}/scripts/memory-recall.mjs`);
+
+    expect(registrations.map(hook => hook.timeout)).toEqual([8, 8, 8]);
+    expect(runner.resolveHookTimeoutMs(recall, [])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 8000 });
+  });
+
   it('starts no memory recall, capture or utility child unless its switch is on', () => {
     const recall = join(REPO_ROOT, 'scripts', 'memory-recall.mjs');
     const capture = join(REPO_ROOT, 'scripts', 'memory-capture.mjs');

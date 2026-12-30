@@ -5,6 +5,7 @@
 // in the same command as one that moves HEAD or a branch. Limit: the branch is read once, from the cwd of the hook call.
 
 import { execFileSync } from 'node:child_process';
+import { trapActionIndex } from './shell-options.mjs';
 import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 
 const UNREADABLE = 'command that cannot be read';
@@ -60,7 +61,7 @@ const PUSH_SUBMODULE_CONFIG = 'a change of push.recurseSubmodules or submodule.r
 const GH_VALUE_OPTIONS = new Set(['-R', '--repo', '--hostname']);
 const SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // Words that may stand before the command without being it.
-const PREFIX_WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'nice', 'timeout', 'sudo', 'xargs']);
+const PREFIX_WRAPPERS = new Set(['env', 'command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'timeout', 'sudo', 'xargs']);
 // The options of a prefix wrapper that take their value in the next word: `sudo -u root git ...` runs git, not root.
 const WRAPPER_VALUE_OPTIONS = new Map([
   ['sudo', new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-T', '-U', '--user', '--group', '--host', '--prompt', '--role', '--type', '--other-user', '--command-timeout', '--chdir'])],
@@ -177,15 +178,37 @@ export function pushAllowed(args, ctx) {
   return positional.length === 2 && positional[0] === PUSH_REMOTE && refspecTargetsOwn(positional[1], ctx.ownBranch);
 }
 
+// The value of a $'...' text (the text between the quotes): \n and \t are read as the newline and the tab, as bash reads them; the other
+// escapes are read by ansiValue. The pairs are taken left to right, so \\n stays a backslash and an n. Characters without a backslash, non-ASCII
+// ones included, are the text itself. null when an escape does not decode.
+function ansiText(text) {
+  const escaped = text.replace(/\\([\s\S])/g, (escape, c) => (c === 'n' ? '\n' : c === 't' ? '\t' : escape));
+  let value = '';
+  // An escape (a backslash with its hex, octal or one-character form), a run of characters without a backslash, or a lone backslash.
+  for (const piece of escaped.match(/\\(?:x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[^\n\t])|[^\\]+|\\/g) ?? []) {
+    if (!piece.startsWith('\\')) {
+      value += piece;
+      continue;
+    }
+    const decoded = ansiValue(piece);
+    if (decoded === null) return null;
+    value += decoded;
+  }
+  return value;
+}
+
 // The text of a word and whether it is known. A $'...' escape that does not decode and an expansion (a variable, a substitution)
-// make the text unknown; the literal text stands in for it.
+// make the text unknown; the literal text stands in for it. undecoded marks the $'...' case: the word is then not read at all, so the
+// caller refuses the command that holds it.
 function valueOf(word, src) {
   let unknown = false;
+  let undecoded = false;
   const text = word.parts.map((part) => {
     if (part.kind === 'ansi') {
-      const decoded = ansiValue(part.text);
+      const decoded = ansiText(part.text);
       if (decoded === null) {
         unknown = true;
+        undecoded = true;
         return '';
       }
       return decoded;
@@ -195,7 +218,7 @@ function valueOf(word, src) {
     unknown = true;
     return wordValue({ parts: [part] }, src);
   }).join('');
-  return { text, unknown };
+  return { text, unknown, undecoded };
 }
 
 // True for a git global option that names another repository or configuration (`-C dir`, `-c key=value`, `--git-dir=dir`).
@@ -231,6 +254,8 @@ function checkGit(words, ctx, out, wrapped = false) {
     else if (repoRedirect || !pushAllowed(args, ctx)) out.push(PUSH);
     else ctx.scan.allowedPushes += 1;
   }
+  // These send commits without the pre-push hook, so no guard behind this one would stop them.
+  if (subcommand === 'send-pack' || subcommand === 'http-push') out.push(PUSH);
   // A persistent change of a remote or of a URL rewrite would send a later push elsewhere, so it is refused as a change.
   if (subcommand === 'remote' && REMOTE_SUBCOMMANDS.has(args.find((a) => !a.startsWith('-')))) out.push(REMOTE);
   if (subcommand === 'config') {
@@ -319,6 +344,7 @@ function commandStart(words) {
 
 // Checks one simple command: its words in order, from the command word (see commandStart).
 function checkWords(tokens, src, ctx, out, depth) {
+  ctx.checkTime();
   const words = tokens.map((token) => valueOf(token, src));
   const { index: i, split } = commandStart(words);
   if (split) {
@@ -347,10 +373,21 @@ function checkWords(tokens, src, ctx, out, depth) {
   const repoWrapped = words.slice(0, i).some((w) => DIRECTORY_WRAPPER_OPTION.test(w.text));
   if (name === 'git') checkGit(rest, ctx, out, repoWrapped);
   else if (name === 'gh') checkGh(rest, ctx, out);
-  else if (name === 'eval') scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
-  else if (SHELLS.has(name)) {
+  else if (name === 'eval') {
+    if (rest.some((w) => w.undecoded)) out.push(UNREADABLE);
+    else scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
+  } else if (name === 'trap') {
+    const action = trapActionIndex(rest.map((w) => w.text));
+    if (action !== -1) {
+      if (rest[action].undecoded) out.push(UNREADABLE);
+      else scanText(rest[action].text, ctx, out, depth + 1);
+    }
+  } else if (SHELLS.has(name)) {
     const option = rest.findIndex((w) => SHELL_TEXT_OPTION.test(w.text));
-    if (option !== -1 && rest[option + 1] !== undefined) scanText(rest[option + 1].text, ctx, out, depth + 1);
+    if (option !== -1 && rest[option + 1] !== undefined) {
+      if (rest[option + 1].undecoded) out.push(UNREADABLE);
+      else scanText(rest[option + 1].text, ctx, out, depth + 1);
+    }
   } else scanArgs(rest, ctx, out);
 }
 
@@ -363,6 +400,7 @@ function scanArgs(rest, ctx, out) {
     return;
   }
   for (let k = 0; k < rest.length; k += 1) {
+    ctx.checkTime();
     if (rest[k].unknown) continue;
     const name = executableName(rest[k].text);
     if (name === 'git') checkGit(rest.slice(k + 1), ctx, out, true);
@@ -413,8 +451,10 @@ function scanText(text, ctx, out, depth) {
   for (const doc of parsed.heredocs) if (!doc.quoted && doc.parts) walkParts(doc.parts, visit);
 }
 
-// The reason a command is refused under the PR flow, or null when every part of it is allowed.
-export function prFlowViolation(command, ctx) {
+// The reason a command is refused under the PR flow, or null when every part of it is allowed. checkTime is called for each command read; it throws when
+// the time to read is over.
+export function prFlowViolation(command, context, checkTime = () => {}) {
+  const ctx = { ...context, checkTime };
   // A first pass finds whether the command changes the directory or the repository anywhere in it: a push after such a change does not
   // run in the hook's directory. The second pass checks the pushes with that known.
   const found = { branchMoved: false, allowedPushes: 0, redirected: false };

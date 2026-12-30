@@ -14,15 +14,25 @@ export declare function getMemoryPath(projectRoot: string): string;
  */
 export declare function normalizeProjectMemory(memory: ProjectMemory): ProjectMemory;
 /**
+ * The file loadProjectMemory reads for a project: the per-directory file, or, outside git and without a
+ * workspace marker while that file is missing, the legacy shared file under the state root.
+ * Directories outside git used to share one <anchor>/.omc/project-memory.json; the shared file stays on disk.
+ */
+export declare function readableMemoryPath(projectRoot: string): string;
+/**
  * Load project memory from disk
  * Returns null if file doesn't exist or is invalid
  */
 export declare function loadProjectMemory(projectRoot: string): Promise<ProjectMemory | null>;
 /**
  * Save project memory to disk
- * Creates .omc directory if it doesn't exist
+ * Creates .omc directory if it doesn't exist.
+ * With options.throwOnError, a failed write rejects instead of being swallowed, so callers that report a mutation can
+ * report the failure.
  */
-export declare function saveProjectMemory(projectRoot: string, memory: ProjectMemory): Promise<void>;
+export declare function saveProjectMemory(projectRoot: string, memory: ProjectMemory, options?: {
+    throwOnError?: boolean;
+}): Promise<void>;
 /**
  * Execute an async function while holding an exclusive lock on the project memory file.
  * Prevents concurrent read-modify-write races across processes.

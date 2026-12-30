@@ -192,6 +192,10 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     git(dropped.worktreePath, 'reset', '--hard', base);
     git(repoRoot, 'branch', '-D', 'parked');
     git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
+    if (refused) {
+      // Drop the merged-tip record too, so the refused kept-commit refs leave the commit unreachable.
+      removeKeptCommitRefs(repoRoot);
+    }
     pruneUnreachable();
     if (refused) {
       expect(keptRefs()).toEqual([]);

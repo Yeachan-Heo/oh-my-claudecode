@@ -254,18 +254,19 @@ export function buildTmuxShellCommand(command, args) {
     }
     return [quoteShellArg(command), ...args.map(quoteShellArg)].join(' ');
 }
-export function buildTmuxShellCommandWithEnv(command, args, envVars) {
+export function buildTmuxShellCommandWithEnv(command, args, envVars, unsetVars = []) {
     const envEntries = Object.entries(envVars);
-    if (envEntries.length === 0) {
+    if (envEntries.length === 0 && unsetVars.length === 0) {
         return buildTmuxShellCommand(command, args);
     }
     if (isNativeWindowsShell()) {
-        const envPrefix = envEntries
-            .map(([key, value]) => `set "${key}=${escapeForCmdSet(value)}"`)
-            .join(' && ');
+        const envPrefix = [
+            ...unsetVars.map((key) => `set "${key}="`),
+            ...envEntries.map(([key, value]) => `set "${key}=${escapeForCmdSet(value)}"`),
+        ].join(' && ');
         return `${envPrefix} && ${buildTmuxShellCommand(command, args)}`;
     }
-    return buildTmuxShellCommand('env', [...envEntries.map(([key, value]) => `${key}=${value}`), command, ...args]);
+    return buildTmuxShellCommand('env', [...unsetVars.flatMap((key) => ['-u', key]), ...envEntries.map(([key, value]) => `${key}=${value}`), command, ...args]);
 }
 /**
  * Wrap a command string in the user's login shell with RC file sourcing.
@@ -275,8 +276,11 @@ export function buildTmuxShellCommandWithEnv(command, args, envVars) {
  * tmux new-session / split-window run commands via a non-login, non-interactive
  * shell, so tools installed via nvm, pyenv, conda, etc. are invisible.
  * This wrapper starts a login shell (`-lc`) and explicitly sources the RC file.
+ *
+ * `unsetNames` are removed from the inherited environment before the shell starts,
+ * so values the RC files set under the same names survive. Windows callers pass none.
  */
-export function wrapWithLoginShell(command) {
+export function wrapWithLoginShell(command, unsetNames = []) {
     if (isNativeWindowsShell()) {
         const comspec = process.env.COMSPEC || 'cmd.exe';
         return `${quoteForCmd(comspec)} /d /s /c ${quoteForCmd(command)}`;
@@ -287,7 +291,9 @@ export function wrapWithLoginShell(command) {
     const sourcePrefix = rcFile
         ? `[ -f ${quoteShellArg(rcFile)} ] && . ${quoteShellArg(rcFile)}; `
         : '';
-    return `exec ${quoteShellArg(shell)} -lc ${quoteShellArg(`${sourcePrefix}${command}`)}`;
+    const unsetPrefix = unsetNames.map((name) => `-u ${quoteShellArg(name)} `).join('');
+    const envPrefix = unsetPrefix ? `env ${unsetPrefix}` : '';
+    return `exec ${envPrefix}${quoteShellArg(shell)} -lc ${quoteShellArg(`${sourcePrefix}${command}`)}`;
 }
 /**
  * Quote shell argument for safe shell execution

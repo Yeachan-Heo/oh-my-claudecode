@@ -311,22 +311,29 @@ function leavesProject(projectDir: string, tail: string): boolean {
 
 /**
  * The command with each project directory cut out where a word starts with it and ends at a word boundary, so `<project>/.omc/x`
- * reads as `/.omc/x` and `git -C <project> status` names no .omc path. The filesystem root is never cut. A word whose path leaves
+ * reads as `/.omc/x` and `git -C <project> status` names no .omc path. A run of separators in the command matches a single separator
+ * of the directory, so `//server/share/...` is cut as `/server/share/...`. The filesystem root is never cut. A word whose path leaves
  * the project once its `..` segments are resolved is not cut, so `<project>/../x` keeps the .omc/ that the project sits in, while
  * `<project>/src/../x` is cut as a path of the project. The tail is read both as a path word and as the shell reads it, so
- * `<project>/src/../..;true` or `(<project>/src/../..)` is not cut either.
+ * `<project>/src/../..;true` or `(<project>/src/../..)` is not cut either. A quoted word's tail runs to its closing quote, so a space
+ * inside the quotes does not end the path.
  */
 export function cutProjectDirs(text: string, projectDirs: string[]): string {
   let out = text;
   for (const dir of projectDirs) {
     if (dir.length <= 1) continue;
-    const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'":/;&|<>`])', 'g');
+    const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\/+/g, '/+');
+    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'":/;&|<>`)])', 'g');
     out = out.replace(word, (match: string, before: string, offset: number, whole: string) => {
       const after = whole.slice(offset + match.length);
       const tail = /^[^\s'"]*/.exec(after)?.[0] ?? '';
       const shellTail = (/^[^\s;&|<>()`]*/.exec(after)?.[0] ?? '').replace(/['"\\]/g, '');
-      return leavesProject(dir, tail) || leavesProject(dir, shellTail) ? match : `${before}${sep}`;
+      // A quoted word keeps its spaces, so its tail runs to the closing quote (none: no quoted tail).
+      const close = before === '"' || before === "'" ? after.indexOf(before) : -1;
+      const quotedTail = close >= 0 ? after.slice(0, close) : '';
+      return leavesProject(dir, tail) || leavesProject(dir, shellTail) || leavesProject(dir, quotedTail)
+        ? match
+        : `${before}${sep}`;
     });
   }
   return out;

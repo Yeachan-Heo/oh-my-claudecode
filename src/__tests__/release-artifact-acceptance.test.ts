@@ -119,6 +119,9 @@ describe('release artifact acceptance decision', () => {
     const end = workflow.indexOf('\n  multirepo-paths-gate:');
     const job = workflow.slice(start, end);
     expect(job).toContain('run: node scripts/ci/release-artifact-acceptance.mjs');
+    // A pull request head older than the script skips the decision and gets the ordinary hold.
+    expect(job).toContain("if: hashFiles('scripts/ci/release-artifact-acceptance.mjs') != ''");
+    expect(job).toContain("if: steps.release-freshness.outputs.accept != 'true'");
     expect(job).toContain('BASE_SHA: ${{ github.event.pull_request.base.sha }}');
     expect(job).toContain('HEAD_SHA: ${{ github.event.pull_request.head.sha }}');
     expect(job).toContain('BASE_REF: ${{ github.event.pull_request.base.ref }}');

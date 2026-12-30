@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -11,6 +11,23 @@ const SESSION_START = join(__dirname, '..', '..', 'scripts', 'session-start.mjs'
 const SESSION = 'off-record-start';
 /** Time for detached children (notification, reply listener) to start. Negative checks are bounded by this. */
 const SETTLE_MS = 2000;
+
+/**
+ * Detached children (such as the update cache refresh) can still write under the root while it is removed.
+ * rmSync's own maxRetries repeats only the rmdir, so a file added meanwhile needs the whole removal again.
+ */
+async function removeRoot(path: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(path, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (attempt >= 25 || !['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(code)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+  }
+}
 
 /**
  * SessionStart of an off-record session sends nothing: no registry request (update check), no
@@ -81,11 +98,11 @@ describe('session-start.mjs off-record session', () => {
     registryBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     registry?.closeAllConnections();
     registry?.close();
     registry = null;
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await removeRoot(root);
   });
 
   function hookEnv(switchOn: boolean): NodeJS.ProcessEnv {
@@ -146,6 +163,26 @@ describe('session-start.mjs off-record session', () => {
       };
       poll();
     });
+  }
+
+  /**
+   * The detached refresh child writes the update cache after its registry request, under a lock that it releases last.
+   * waitForFile cannot tell the stale cache from the refreshed one, so this waits for the registry field and the released lock.
+   * The cache is read before the lock is checked: the field is only written while the lock is held.
+   * It assumes one write of claudeCodeCheckedAt: only the Claude Code check writes that field. The fake plugin package.json has no
+   * version; it feeds currentVersion only, never this field.
+   */
+  async function waitForUpdateCacheRefresh(timeoutMs = 15_000): Promise<void> {
+    const cachePath = join(claudeDir, '.omc', 'update-check.json');
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (existsSync(cachePath)) {
+        const cached = JSON.parse(readFileSync(cachePath, 'utf8')) as { claudeCodeCheckedAt?: number };
+        if (typeof cached.claudeCodeCheckedAt === 'number' && !existsSync(`${cachePath}.lock`)) return;
+      }
+      if (Date.now() > deadline) throw new Error('timed out waiting for the update cache refresh');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 
   function settle(): Promise<void> {
@@ -217,6 +254,7 @@ describe('session-start.mjs off-record session', () => {
     expect(JSON.parse(out.lastLine).continue).toBe(true);
 
     await waitForRequest();
+    await waitForUpdateCacheRefresh();
   }, 30_000);
 
   it('control: a marker without the switch changes nothing, so the session runs as before', async () => {

@@ -93,6 +93,58 @@ describe('code tool group', () => {
     }
   });
 
+  it('code_search names the files the parser crashed on, five paths at most, on the first line of the answer', async () => {
+    // A parse child that dies on a file whose text holds BOOM, and answers the other files with no definitions.
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-tools-crash-'));
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-tools-child-'));
+    const child = join(childDir, 'crashing-child.cjs');
+    writeFileSync(
+      child,
+      `const { createHash } = require('crypto');
+const { readFileSync, statSync } = require('fs');
+const { join } = require('path');
+let text = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => (text += chunk));
+process.stdin.on('end', () => {
+  const { payload } = JSON.parse(text);
+  if (payload.paths.some((path) => readFileSync(join(payload.root, path), 'utf8').includes('BOOM'))) process.kill(process.pid, 'SIGKILL');
+  const value = payload.paths.map((path) => {
+    const bytes = readFileSync(join(payload.root, path));
+    const stats = statSync(join(payload.root, path));
+    return { path, sha256: createHash('sha256').update(bytes).digest('hex'), mtimeMs: stats.mtimeMs, size: stats.size, binary: false, defs: [], refs: [], docRefs: [], windows: [] };
+  });
+  process.stdout.write(JSON.stringify({ ok: true, value }));
+});
+`,
+    );
+    try {
+      for (let i = 0; i < 7; i += 1) writeFileSync(join(repo, `crash-${i}.ts`), 'export const x = 1; // BOOM\n');
+      writeFileSync(join(repo, 'ok.ts'), 'export const ok = 1;\n');
+      const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+      execFileSync('git', ['add', '-A'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo, env });
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', child);
+      const previous = process.cwd();
+      process.chdir(repo);
+      try {
+        const result = await codeTool('code_search').handler({ query: 'export const' });
+        const lines = result.content[0].text.split('\n');
+        expect(lines).toContain(
+          '7 files were skipped because the parser crashed on them or ran past its time limit: crash-0.ts, crash-1.ts, crash-2.ts, crash-3.ts, crash-4.ts, and 2 more.',
+        );
+        expect(lines.findIndex((line) => line.startsWith('7 files were skipped'))).toBeLessThan(lines.findIndex((line) => line.startsWith('{')));
+      } finally {
+        process.chdir(previous);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(childDir, { recursive: true, force: true });
+    }
+  });
+
   it('code_search in semantic mode says how to switch the index on, without indexing', async () => {
     const result = await codeTool('code_search').handler({ query: 'user login', mode: 'semantic' });
     expect(result.isError).toBe(true);

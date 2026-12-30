@@ -208,8 +208,8 @@ dependent failure and retry it in the same session.
    captured team name and active worker labels. Never select a Team from an
    aggregate read.
 2. On graceful paths, signal each named teammate through the active surface,
-   wait up to 15 seconds per member, then reconcile for 5 more seconds. Record
-   acknowledgements and timeouts. Forced paths skip both waits.
+   wait up to `team.ops.shutdownTimeoutMs` (default 15000 ms) per member, then reconcile for 5 more seconds. Record
+   acknowledgements and timeouts. Forced paths skip both waits. The wait comes from `team.ops.shutdownTimeoutMs`, read from the project `.claude/omc.jsonc`, then the user config; the project value wins.
 3. After graceful confirmation/timeouts (or immediately when forced), clear
    `state_clear(mode="team", session_id="<session_id>")`. If the protected
    clear fails for lock, ownership, corruption, or another reason, retain Team

@@ -8,9 +8,9 @@
  */
 import { existsSync, mkdirSync, readdirSync, statSync, lstatSync, unlinkSync, readFileSync, readlinkSync, writeFileSync, appendFileSync, symlinkSync, copyFileSync, renameSync } from 'fs';
 import { join } from 'path';
-import { registerBeadsContext } from '../beads-context/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { SESSION_END_MODE_STATE_FILES } from '../../lib/mode-names.js';
 import { normalizeHooksDataForPlatform } from '../../../scripts/lib/hook-command-normalizer.mjs';
 // ============================================================================
 // Constants
@@ -32,6 +32,7 @@ const DEFAULT_STATE_MAX_AGE_DAYS = 7;
 /**
  * Ensure all required directories exist
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function ensureDirectoryStructure(directory) {
     const created = [];
     for (const dir of REQUIRED_DIRECTORIES) {
@@ -51,6 +52,7 @@ export function ensureDirectoryStructure(directory) {
 /**
  * Validate that config files exist and are readable
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function validateConfigFiles(directory) {
     const validated = [];
     for (const configFile of CONFIG_FILES) {
@@ -71,6 +73,7 @@ export function validateConfigFiles(directory) {
 /**
  * Set environment variables for OMC initialization
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function setEnvironmentVariables() {
     const envVars = [];
     // Check if CLAUDE_ENV_FILE is available
@@ -100,6 +103,7 @@ export function setEnvironmentVariables() {
  * Input may be find-node.sh, the split shell string, or exec form. Exec form
  * is left unchanged. The file is written only when a command changed.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function patchHooksJsonForWindows(pluginRoot) {
     const hooksJsonPath = join(pluginRoot, 'hooks', 'hooks.json');
     if (!existsSync(hooksJsonPath))
@@ -127,6 +131,7 @@ export function patchHooksJsonForWindows(pluginRoot) {
  * creating the new symlink, so we never leave the setup in a broken state.
  * Falls back to copy if symlink is unavailable on the platform.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function ensureStdinSymlink(pluginRoot) {
     const libDstDir = join(getClaudeConfigDir(), 'hooks/lib');
     const libSrc = join(pluginRoot, 'scripts/lib');
@@ -204,7 +209,10 @@ export function ensureStdinSymlink(pluginRoot) {
 }
 /**
  * Process setup init trigger
+ *
+ * @deprecated Use `processSetup({ trigger: 'init', ... })`; removed in the next major. See docs/MIGRATION.md.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export async function processSetupInit(input) {
     const result = {
         directories_created: [],
@@ -243,13 +251,6 @@ export async function processSetupInit(input) {
     catch (err) {
         result.errors.push(err instanceof Error ? err.message : String(err));
     }
-    // Register beads context if configured
-    try {
-        registerBeadsContext(input.session_id);
-    }
-    catch {
-        // Silently fail - beads context is optional
-    }
     const context = [
         `OMC initialized:`,
         `- ${result.directories_created.length} directories created`,
@@ -271,8 +272,17 @@ export async function processSetupInit(input) {
 // Maintenance Functions
 // ============================================================================
 /**
+ * The v2 skill ledger (skill-active-state.json) has no top-level `active`. A workflow slot without
+ * `completed_at` is live, and so is an active support skill.
+ */
+function hasLiveSkillSlot(state) {
+    const slots = Object.values(state.active_skills ?? {});
+    return slots.some((slot) => !!slot && !slot.completed_at) || state.support_skill?.active === true;
+}
+/**
  * Prune old state files from .omc/state directory
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function pruneOldStateFiles(directory, maxAgeDays = DEFAULT_STATE_MAX_AGE_DAYS) {
     const stateDir = join(getOmcRoot(directory), 'state');
     if (!existsSync(stateDir)) {
@@ -292,19 +302,27 @@ export function pruneOldStateFiles(directory, maxAgeDays = DEFAULT_STATE_MAX_AGE
                 }
                 // Check file age
                 if (stats.mtimeMs < cutoffTime) {
+                    // Persistent user preferences are not runtime state; age-based pruning must not reset them.
+                    if (file === 'work-context.json') {
+                        continue;
+                    }
+                    // Only JSON state files are pruned. SQLite databases and lock files
+                    // (e.g. .state-mutation-locks.db) may be in use and are never deleted here.
+                    if (!file.endsWith('.json')) {
+                        continue;
+                    }
                     // For mode state files, only skip if the mode is still active.
                     // Inactive (cancelled/completed) mode states should be pruned
                     // to prevent stale state reuse across sessions (issue #609).
                     const modeStateFiles = [
-                        'autopilot-state.json',
-                        'ralph-state.json',
+                        ...SESSION_END_MODE_STATE_FILES.map((entry) => entry.file),
                         'ultrawork-state.json',
                     ];
                     if (modeStateFiles.includes(file)) {
                         try {
                             const content = readFileSync(filePath, 'utf-8');
                             const state = JSON.parse(content);
-                            if (state.active === true) {
+                            if (state.active === true || (file === 'skill-active-state.json' && hasLiveSkillSlot(state))) {
                                 continue; // Skip active mode states
                             }
                             // Inactive + old → safe to prune
@@ -330,6 +348,7 @@ export function pruneOldStateFiles(directory, maxAgeDays = DEFAULT_STATE_MAX_AGE
 /**
  * Clean up orphaned state files (state files without corresponding active sessions)
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function cleanupOrphanedState(directory) {
     const stateDir = join(getOmcRoot(directory), 'state');
     if (!existsSync(stateDir)) {
@@ -367,6 +386,7 @@ export function cleanupOrphanedState(directory) {
 /**
  * Process setup maintenance trigger
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export async function processSetupMaintenance(input) {
     const result = {
         directories_created: [],
@@ -410,6 +430,7 @@ export async function processSetupMaintenance(input) {
 /**
  * Process setup hook based on trigger type
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export async function processSetup(input) {
     if (input.trigger === 'init') {
         return processSetupInit(input);

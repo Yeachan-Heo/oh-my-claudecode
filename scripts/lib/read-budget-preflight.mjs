@@ -49,6 +49,7 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'fs';
 import { extname, isAbsolute, join, relative, resolve } from 'path';
+import { BINARY_EXTENSIONS } from './binary-extensions.mjs';
 import { globToRegExp } from './glob.mjs';
 import { skeletonLanguage } from './code-skeleton.mjs';
 import { providerLib } from './provider-lib.mjs';
@@ -76,18 +77,6 @@ const HISTORY_CONTEXT_MIN_BYTES = 8 * 1024;
 const HUGE_FILE_BYTES = 5 * 1024 * 1024;
 const READ_TOOL_NAMES = new Set(['Read', 'View']);
 const BINARY_SNIFF_BYTES = 8 * 1024;
-// Extension check first (free, covers the common case), NUL sniff as backstop.
-const BINARY_EXTENSIONS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.tiff', '.tif', '.webp', '.avif', '.heic',
-  '.pdf', '.psd', '.ai', '.sketch',
-  '.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac',
-  '.mp4', '.mov', '.avi', '.mkv', '.webm', '.wmv',
-  '.zip', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar', '.tar', '.jar', '.war',
-  '.exe', '.dll', '.so', '.dylib', '.bin', '.o', '.a', '.obj', '.class', '.wasm', '.node',
-  '.woff', '.woff2', '.ttf', '.otf', '.eot',
-  '.db', '.sqlite', '.sqlite3', '.mdb',
-  '.pyc', '.pyo', '.dat', '.iso', '.dmg', '.pkg', '.deb', '.rpm',
-]);
 
 function nowSec() {
   return Math.floor(Date.now() / 1000);

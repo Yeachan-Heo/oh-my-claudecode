@@ -9,6 +9,7 @@
  * When planning='direct', uses the simpler Architect+Critic approach.
  */
 import { resolveAutopilotPlanPath } from "../../../config/plan-output.js";
+import { loadPlanOutputConfig } from "../plan-config.js";
 import { getExpansionPrompt, getDirectPlanningPrompt } from "../prompts.js";
 export const RALPLAN_COMPLETION_SIGNAL = "PIPELINE_RALPLAN_COMPLETE";
 export const ralplanAdapter = {
@@ -20,7 +21,7 @@ export const ralplanAdapter = {
     },
     getPrompt(context) {
         const specPath = context.specPath || ".omc/autopilot/spec.md";
-        const planPath = context.planPath || resolveAutopilotPlanPath();
+        const planPath = context.planPath || resolveAutopilotPlanPath(loadPlanOutputConfig(context.directory));
         if (context.config.planning === "ralplan") {
             return `## PIPELINE STAGE: RALPLAN (Consensus Planning)
 
