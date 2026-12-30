@@ -549,7 +549,6 @@ describe('auto-merge leader command working directory', () => {
     ['a path from a command substitution', 'cat "$(git rev-parse --git-dir)/extra" >/dev/null 2>&1 || true'],
     ['a glob', ': local-filter/*.tail'],
     ['a glob inside .git', ': .git/*'],
-    ['a configuration assignment', ': F=.git/local'],
   ])('keeps a filter with %s in the merger checkout', async (_name, command) => {
     const { repoRoot } = config;
     const cwds = await mergeWithCwdRecorder(command.replaceAll('@ROOT@', repoRoot));
@@ -603,6 +602,88 @@ describe('auto-merge leader command working directory', () => {
     const cwds = await mergeWithCwdRecorder(': "$F"', 'leader', 'OMC.AutoMergeCommandDirectory');
     expect(cwds.length).toBeGreaterThan(0);
     expect(cwds.every(cwd => cwd === repoRoot)).toBe(true);
+  });
+
+  it.each([
+    ['after an option', ': --file=.git/extra'],
+    ['after an assignment', 'F=.git/extra; : "$F"'],
+    ['outside the checkout', ': ../outside-tool'],
+  ])('runs a filter with a leader path %s from the leader checkout', async (_name, smudge) => {
+    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, '..', 'outside-tool'), 'tool\n');
+    const cwds = await mergeWithCwdRecorder(smudge);
+    expect(cwds.length).toBeGreaterThan(0);
+    expect(cwds.every(cwd => cwd === repoRoot)).toBe(true);
+  });
+
+  it.each([
+    ['a parent directory', ': ..'],
+    ['a missing path outside the checkout', ': ../missing-tool'],
+    ['an option with a tracked path', ': --file=data.txt'],
+  ])('leaves a filter that names %s in the merger', async (_name, smudge) => {
+    const { repoRoot } = config;
+    const cwds = await mergeWithCwdRecorder(smudge);
+    expect(cwds).toContain(join(repoRoot, '.omc', 'team', fixture.teamName, 'merger'));
+  });
+
+  it('mentions omc.autoMergeCommandDirectory when a risky filter fails at startup', async () => {
+    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter=fail\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.fail.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.fail.smudge', 'cat; cd .git && cat extra >/dev/null');
+    git(repoRoot, 'config', '--file', policy, 'filter.fail.required', 'true');
+    await expect(start()).rejects.toThrow(/smudge filter[\s\S]*git config omc\.autoMergeCommandDirectory leader/);
+  });
+
+  it('mentions omc.autoMergeCommandDirectory when a risky merge driver fails', async () => {
+    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt merge=fail\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'merge.fail.driver', 'cd .git && cat extra >/dev/null');
+    const worker = fixture.workers[0];
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, 'data.txt'), 'leader\n');
+    git(repoRoot, 'commit', '-am', 'leader data');
+    await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
+    const inbox = join(repoRoot, '.omc', 'state', 'team', fixture.teamName, 'leader', 'inbox.md');
+    expect(readFileSync(inbox, 'utf-8')).toContain('git config omc.autoMergeCommandDirectory leader');
+  });
+
+  it('does not mention omc.autoMergeCommandDirectory for a plain conflict', async () => {
+    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter=ok\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.ok.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.ok.smudge', 'cat; : "$OMC_TEST_UNSET"');
+    const worker = fixture.workers[0];
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, 'data.txt'), 'leader\n');
+    git(repoRoot, 'commit', '-am', 'leader data');
+    await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
+    expect(JSON.stringify(events())).not.toContain('omc.autoMergeCommandDirectory');
   });
 
   it('stops with a clear error for an unknown omc.autoMergeCommandDirectory value', async () => {

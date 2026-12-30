@@ -723,14 +723,18 @@ function isLeaderOnlyCommandPath(cwd: string, word: string, incomingTree?: strin
     return !/[*?\[]/.test(path) || existsSync(join(cwd, path));
   }
   const resolved = cleanCheckoutPath(cwd, word);
-  if (resolved.tracked.length === 0 || !existsSync(resolved.absolute)) return false;
+  if (!existsSync(resolved.absolute)) return false;
+  // A path that leaves the checkout, such as ../tools/clean, only resolves from the leader.
+  if (resolved.tracked.length === 0) return !/^[./]+$/.test(word);
   if (leaderTracksPath(cwd, word)) return false;
   if (treeTracksPath(cwd, 'HEAD', word)) return false;
   return !treeTracksPath(cwd, incomingTree, word);
 }
 
 function commandMentionsLeaderLiteralPath(cwd: string, command: string, incomingTree?: string): boolean {
-  return shellWords(command).some(word => isLeaderOnlyCommandPath(cwd, word, incomingTree));
+  // An option or assignment can hold the path after `=`, as in --file=.git/extra.
+  return shellWords(command).some(word => [word, word.slice(word.indexOf('=') + 1)]
+    .some(path => isLeaderOnlyCommandPath(cwd, path, incomingTree)));
 }
 
 function shellQuotePath(value: string): string {
@@ -996,12 +1000,22 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
 
 const COMMAND_DIRECTORY_SETTING = 'omc.autoMergeCommandDirectory';
 
+/** Git's own words for a failed filter; the command line in an error only has the `filter.<name>.` keys. */
+const FILTER_FAILURE = /\b(?:clean|smudge|external) filter\b/i;
+
 /**
- * When auto leaves a filter, merge driver or default-key command in the merger
- * checkout and the command uses a variable, substitution, cd or glob, a failure
- * may mean it needs the leader checkout.
+ * When auto leaves a filter or merge driver in the merger checkout and the
+ * command uses a variable, substitution, cd or glob, a failure may mean it
+ * needs the leader checkout. A failed filter is named in the error; a failed
+ * merge driver only shows up as a conflict.
  */
-function autoMergeCommandDirectoryHint(cwd: string, incomingTree?: string): string | undefined {
+function autoMergeCommandDirectoryHint(
+  cwd: string,
+  failure: { error?: string; conflict?: boolean },
+  incomingTree?: string,
+): string | undefined {
+  const filterFailed = FILTER_FAILURE.test(failure.error ?? '');
+  if (!filterFailed && !failure.conflict) return undefined;
   let mode: AutoMergeCommandDirectory;
   try {
     mode = autoMergeCommandDirectory(cwd);
@@ -1012,7 +1026,7 @@ function autoMergeCommandDirectoryHint(cwd: string, incomingTree?: string): stri
   let settings: string[];
   try {
     settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
-      '^(filter\\..+|merge\\..+|gpg\\..*)$')
+      '^(filter\\..+|merge\\..+)$')
       .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
   } catch {
     return undefined;
@@ -1021,16 +1035,15 @@ function autoMergeCommandDirectoryHint(cwd: string, incomingTree?: string): stri
     const separator = setting.indexOf('=');
     if (separator < 0) continue;
     const key = canonicalConfigKey(setting.slice(0, separator));
-    const isCommand = /^filter\..+\.(?:clean|smudge|process)$/.test(key)
-      || /^merge\..+\.driver$/.test(key)
-      || key === 'gpg.ssh.defaultkeycommand';
+    const isCommand = (filterFailed && /^filter\..+\.(?:clean|smudge|process)$/.test(key))
+      || (failure.conflict && /^merge\..+\.driver$/.test(key));
     if (!isCommand) continue;
     const value = setting.slice(separator + 1);
     if (!value) continue;
     if (commandMentionsLeaderLiteralPath(cwd, value, incomingTree)) continue;
     if (/\$|`|\bcd\b|[*?\[]/.test(value)) {
-      return `Set \`${COMMAND_DIRECTORY_SETTING}=leader\` (for example \`git config ${COMMAND_DIRECTORY_SETTING} leader\`) ` +
-        'to run this command in the leader checkout.';
+      return `If \`${key}\` needs files that exist only in the leader checkout, run ` +
+        `\`git config ${COMMAND_DIRECTORY_SETTING} leader\`.`;
     }
   }
   return undefined;
@@ -2082,7 +2095,15 @@ export async function startMergeOrchestrator(
   validateResolvedPath(mergerPath, join(teamOmcRoot(config.repoRoot), 'team'));
 
   // Bootstrap merger worktree + leader inbox.
-  ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
+  try {
+    ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const hint = autoMergeCommandDirectoryHint(
+      leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath), { error: message },
+    );
+    throw hint === undefined ? err : new Error(`${message}\n${hint}`, { cause: err });
+  }
   await ensureLeaderInbox(config.teamName, config.cwd);
 
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
@@ -3279,7 +3300,8 @@ export async function startMergeOrchestrator(
           if (status === 'eligible' && rebaseStateDir(wtPath)) return 'rebase-in-progress';
           const mergeBaseSha = gitOutput(config.repoRoot, 'merge-base', '--', tips.leaderSha, workerSha);
           entry.lastCheckedLeaderSha = tips.leaderSha;
-          await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown');
+          const note = autoMergeCommandDirectoryHint(configContext, { conflict: true }, workerSha);
+          await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown', note);
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
         if (status === 'unknown' || status === 'unreadable') return 'worker-base-unknown';
@@ -3321,7 +3343,7 @@ export async function startMergeOrchestrator(
           }
           entry.lastCheckedLeaderSha = tips.leaderSha;
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
-          const note = autoMergeCommandDirectoryHint(configContext, workerSha);
+          const note = autoMergeCommandDirectoryHint(configContext, { error: result.error, conflict: result.conflicts.length > 0 }, workerSha);
           await reportMergeConflict(entry, files, 'unknown', note);
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
@@ -3378,7 +3400,7 @@ export async function startMergeOrchestrator(
           return rejectSignature();
         }
         if (landed.status === 'blocked') {
-          const hint = autoMergeCommandDirectoryHint(publicationContext, tips.workerSha);
+          const hint = autoMergeCommandDirectoryHint(publicationContext, { error: landed.detail }, tips.workerSha);
           return reportLeaderBlocked(
             entry, tips.leaderSha, workerSha,
             hint === undefined ? landed.detail : `${landed.detail}\n${hint}`,
@@ -3431,6 +3453,7 @@ export async function startMergeOrchestrator(
         const message = err instanceof Error ? err.message : String(err);
         const hint = autoMergeCommandDirectoryHint(
           leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath),
+          { error: message },
           workerSha,
         );
         await logEvent({

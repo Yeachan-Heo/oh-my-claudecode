@@ -72,13 +72,13 @@ Compared with `origin/dev`, which ran `post-merge` as part of the detached candi
 
 ## Filter and merge-driver commands in the leader checkout
 
-Team auto-merge runs a filter (`filter.*.clean`, `filter.*.smudge`, `filter.*.process`), merge driver (`merge.*.driver`) or `gpg.ssh.defaultKeyCommand` from the leader checkout when its command text contains a literal relative path that exists only in the leader: a path inside `.git/`, or a file present in the leader checkout that is tracked neither in the leader (index or HEAD) nor in the incoming tree. Absolute paths, URLs, words such as `origin/.git`, variables, loops, `cd`, globs and substitutions are not interpreted; commands that name a leader-only file only through those stay in the scratch merger checkout.
+Team auto-merge runs a filter (`filter.*.clean`, `filter.*.smudge`, `filter.*.process`), merge driver (`merge.*.driver`) or `gpg.ssh.defaultKeyCommand` from the leader checkout when its command text contains a literal relative path that exists only in the leader: a path inside `.git/`, a file present in the leader checkout that is tracked neither in the leader (index or HEAD) nor in the incoming tree, or an existing file outside the checkout such as `../tools/clean`. The path can follow `=`, as in `--file=.git/extra`. Absolute paths, URLs, words such as `origin/.git`, variables, loops, `cd`, globs and substitutions are not interpreted; commands that name a leader-only file only through those stay in the scratch merger checkout.
 
 Set `git config omc.autoMergeCommandDirectory leader` to always run these commands from the leader checkout. Use it when a command reaches leader-only files through a variable, function, `cd`, loop, glob or command substitution. The leader runs the command with access to the leader's untracked files, and filters can read or create files there instead of in the scratch merger checkout.
 
 Set `git config omc.autoMergeCommandDirectory merge` to never run these commands from the leader checkout, matching native Git in the merger checkout. The default is `auto`; any other value stops auto-merge with an error naming the setting and the allowed values.
 
-When `auto` leaves a command in the merger checkout and the command contains `$`, a backquote, `cd` or a glob, a merge or publication that fails because of that command mentions `omc.autoMergeCommandDirectory` in the error.
+When `auto` leaves a command in the merger checkout and the command contains `$`, a backquote, `cd` or a glob, a failed filter, at startup or during a merge, and a conflict in a repository with such a merge driver mention `omc.autoMergeCommandDirectory`.
 
 ## Leader checkout after a refused fast-forward
 
