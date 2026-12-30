@@ -66,7 +66,10 @@ describe('M6: restart recovery', () => {
   function savedState() {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
       lastShas: Record<string, string>;
-      verified?: { bases: Record<string, string> };
+      verified?: {
+        bases: Record<string, string>;
+        pendingBases?: Record<string, { baseSha: string; originalSha?: string }>;
+      };
     };
   }
 
@@ -438,8 +441,11 @@ describe('M6: restart recovery', () => {
     git(config.repoRoot, 'update-ref', '-d', 'refs/heads/' + worker.branch);
     await successor.registerWorker(worker.name);
     git(config.repoRoot, 'update-ref', 'refs/heads/' + worker.branch, sha);
-    expect(savedState().verified?.bases[worker.name]).toBe(reset);
+    expect(savedState().verified?.bases[worker.name]).toBeUndefined();
+    expect(savedState().verified?.pendingBases?.[worker.name]).toEqual({ baseSha: reset, originalSha: reset });
     await successor.pollOnce();
+    expect(savedState().verified?.pendingBases?.[worker.name]).toBeUndefined();
+    expect(savedState().verified?.bases[worker.name]).toBeDefined();
     expect(ancestryStatus(sha)).toBe(0);
     expect(await drain(successor)).toEqual({ unmerged: [] });
     expect(savedState().lastShas[worker.name]).toBe(sha);

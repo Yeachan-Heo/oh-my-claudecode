@@ -147,6 +147,11 @@ interface RetiredBaseEvidence {
   mergeRetired?: { originalSha: string; ontoSha: string };
 }
 
+interface PendingRegistrationBase {
+  baseSha: string;
+  originalSha?: string;
+}
+
 interface PersistedState {
   lastShas: Record<string, string>;
   verified?: {
@@ -154,6 +159,7 @@ interface PersistedState {
     leaderBranch: string;
     bases: Record<string, string>;
     retiredBases?: Record<string, RetiredBaseEvidence>;
+    pendingBases?: Record<string, PendingRegistrationBase>;
   };
   service?: { generation: number; attemptId: string };
 }
@@ -210,6 +216,14 @@ function parseRebaseFinishReturn(message: string): string | undefined {
   return match?.[1];
 }
 
+function isPendingRegistrationBase(value: unknown): value is PendingRegistrationBase {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Partial<PendingRegistrationBase>;
+  return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
+    && (candidate.originalSha === undefined
+      || (typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)));
+}
+
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Partial<RetiredBaseEvidence>;
@@ -247,7 +261,7 @@ interface WorkerEntry {
    * A verified base held back because the worktree's rebase state could not be probed during registration.
    * It becomes usable only after a later successful probe or rewrite check.
    */
-  pendingBase?: { baseSha: string; originalSha?: string };
+  pendingBase?: PendingRegistrationBase;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
   rebaseBaseSha?: string;
   rebase?: {
@@ -723,6 +737,8 @@ export async function startMergeOrchestrator(
   // Keep unregistered workers' bases through the successor's incremental registration.
   const bases = new Map<string, string>();
   const retired = new Map<string, RetiredBaseEvidence>();
+  // Fenced registration bases that are not usable until a later probe or rewrite check resolves them.
+  const pendingBases = new Map<string, PendingRegistrationBase>();
   // Workers this team instance registered before and this process has not registered yet, with their last tips.
   const savedShas = new Map<string, string>();
   if (config.instanceId) {
@@ -734,6 +750,9 @@ export async function startMergeOrchestrator(
         }
         for (const [name, evidence] of Object.entries(verified.retiredBases ?? {})) {
           if (isRetiredBaseEvidence(evidence)) retired.set(name, evidence);
+        }
+        for (const [name, pending] of Object.entries(verified.pendingBases ?? {})) {
+          if (isPendingRegistrationBase(pending)) pendingBases.set(name, pending);
         }
         for (const [name, sha] of Object.entries(lastShas ?? {})) savedShas.set(name, String(sha));
       }
@@ -761,6 +780,7 @@ export async function startMergeOrchestrator(
     // retire a base before rewriting a branch pass the worker and fail closed on error.
     const nextBases = new Map(bases);
     const nextRetired = new Map(retired);
+    const nextPending = new Map(pendingBases);
     if (config.instanceId) {
       for (const worker of workers.values()) {
         const { baseSha, retiredBase } = durableBase(worker);
@@ -768,6 +788,11 @@ export async function startMergeOrchestrator(
         else nextBases.delete(worker.workerName);
         if (retiredBase) nextRetired.set(worker.workerName, retiredBase);
         else nextRetired.delete(worker.workerName);
+        if (worker !== excluded && worker.pendingBase && !baseSha && !retiredBase) {
+          nextPending.set(worker.workerName, worker.pendingBase);
+        } else {
+          nextPending.delete(worker.workerName);
+        }
       }
     }
     const payload: PersistedState = {
@@ -777,6 +802,7 @@ export async function startMergeOrchestrator(
           leaderBranch: leaderBranchName,
           bases: Object.fromEntries(nextBases),
           ...(nextRetired.size > 0 ? { retiredBases: Object.fromEntries(nextRetired) } : {}),
+          ...(nextPending.size > 0 ? { pendingBases: Object.fromEntries(nextPending) } : {}),
         },
       } : {}),
       lastShas: Object.fromEntries([
@@ -791,6 +817,8 @@ export async function startMergeOrchestrator(
       for (const [name, sha] of nextBases) bases.set(name, sha);
       retired.clear();
       for (const [name, evidence] of nextRetired) retired.set(name, evidence);
+      pendingBases.clear();
+      for (const [name, pending] of nextPending) pendingBases.set(name, pending);
     } catch (error) {
       if (excluded) throw error;
     }
@@ -1677,7 +1705,8 @@ export async function startMergeOrchestrator(
         });
         return 'worker-base-unknown';
       }
-      const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused && entry.retiredBase === undefined;
+      const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused
+        && entry.retiredBase === undefined && entry.pendingBase === undefined;
       // After a failure the full check must run once more, so the retry delay ends.
       if (idle && workerSha === entry.baseSha && entry.consecutiveFailures === 0) return;
       let mergeBaseEvidence: RetiredBaseEvidence | undefined;
@@ -2044,7 +2073,11 @@ export async function startMergeOrchestrator(
       // The creation base only counts for a worker this team instance has not registered before: afterwards the saved
       // base, or its absence, also records work that was published and then removed from the leader.
       const savedBaseSha = bases.get(workerName);
-      const known = savedBaseSha !== undefined || savedShas.has(workerName);
+      const savedPendingBase = savedBaseSha === undefined && !persistedRetired
+        ? pendingBases.get(workerName)
+        : undefined;
+      if (savedPendingBase) entry.pendingBase = savedPendingBase;
+      const known = savedBaseSha !== undefined || savedPendingBase !== undefined || savedShas.has(workerName);
       const initialBaseSha = persistedRetired ? undefined : known ? savedBaseSha : freshWorktreeBaseSha;
       let rebaseStateProbed = false;
       try {
@@ -2054,7 +2087,12 @@ export async function startMergeOrchestrator(
         if (rebaseDir) {
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
           // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
-          if (initialBaseSha) entry.baseSha = initialBaseSha;
+          if (entry.pendingBase) {
+            entry.baseSha = entry.pendingBase.baseSha;
+            entry.pendingBase = undefined;
+          } else if (initialBaseSha) {
+            entry.baseSha = initialBaseSha;
+          }
           adoptRebase(entry, rebaseDir);
         } else {
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
@@ -2069,8 +2107,18 @@ export async function startMergeOrchestrator(
       } catch {
         if (entry.lastObservedSha && !rebaseStateProbed) {
           // A rebase may be paused; keep the base fenced until the state probe succeeds on a later poll.
-          if (initialBaseSha) {
+          if (!entry.pendingBase && initialBaseSha) {
             entry.pendingBase = { baseSha: initialBaseSha, originalSha: entry.lastObservedSha };
+          }
+        } else if (!rebaseStateProbed) {
+          // No worker tip was read, so a paused rebase cannot be ruled out. Keep the base fenced too; the last
+          // saved tip lets a later poll check the reflog once the branch is readable again.
+          if (!entry.pendingBase && initialBaseSha) {
+            const savedTip = savedShas.get(workerName);
+            entry.pendingBase = {
+              baseSha: initialBaseSha,
+              ...(savedTip !== undefined && OBJECT_SHA.test(savedTip) ? { originalSha: savedTip } : {}),
+            };
           }
         } else if (!entry.retiredBase) {
           // A live tip can be reconciled on a later poll or drain when Git is readable.
@@ -2089,6 +2137,7 @@ export async function startMergeOrchestrator(
       if (ownership === 'unknown') throw new Error('auto_merge_service_ownership_unknown');
       bases.delete(workerName);
       retired.delete(workerName);
+      pendingBases.delete(workerName);
       savedShas.delete(workerName);
       if (workers.delete(workerName)) persistState();
     },

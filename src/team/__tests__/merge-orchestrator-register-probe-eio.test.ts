@@ -3,7 +3,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -11,6 +11,9 @@ const fault = vi.hoisted(() => ({
   armed: false,
   path: '',
   triggered: 0,
+  tipArmed: false,
+  tipRef: '',
+  tipTriggered: 0,
 }));
 
 async function withStatFault(importOriginal: () => Promise<Record<string, unknown>>) {
@@ -29,8 +32,27 @@ async function withStatFault(importOriginal: () => Promise<Record<string, unknow
   };
 }
 
+async function withTipFault(importOriginal: () => Promise<Record<string, unknown>>) {
+  const actual = await importOriginal();
+  const realExecFileSync = actual.execFileSync as (...args: unknown[]) => unknown;
+  return {
+    ...actual,
+    execFileSync: (...args: unknown[]) => {
+      const [command, commandArgs] = args as [string, string[] | undefined];
+      if (fault.tipArmed && command === 'git' && commandArgs?.[0] === 'rev-parse' && commandArgs[1] === fault.tipRef) {
+        fault.tipArmed = false;
+        fault.tipTriggered += 1;
+        throw Object.assign(new Error('EIO: injected worker tip read failure'), { code: 'EIO' });
+      }
+      return realExecFileSync(...args);
+    },
+  };
+}
+
 vi.mock('node:fs', withStatFault);
 vi.mock('fs', withStatFault);
+vi.mock('node:child_process', withTipFault);
+vi.mock('child_process', withTipFault);
 
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 import { startMergeOrchestrator, type OrchestratorHandle } from '../merge-orchestrator.js';
@@ -43,6 +65,9 @@ describe('worker registration when the rebase-state probe fails', () => {
     fault.armed = false;
     fault.path = '';
     fault.triggered = 0;
+    fault.tipArmed = false;
+    fault.tipRef = '';
+    fault.tipTriggered = 0;
     try {
       await active?.drainAndStop();
     } finally {
@@ -141,6 +166,76 @@ describe('worker registration when the rebase-state probe fails', () => {
     expect(isAncestorOfLeader(removedLeaderTip)).toBe(false);
     expect(isAncestorOfLeader(rewritten)).toBe(false);
     expect(isAncestorOfLeader(base)).toBe(true);
+  }, 30_000);
+
+  it('does not restore removed leader commits when the initial worker-tip read fails', async () => {
+    const teamName = `register-tip-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, removedLeaderTip, config } = await setupPausedRebase(teamName);
+    const handle = await startMergeOrchestrator(config);
+    active = handle;
+    fault.tipRef = `refs/heads/${worker.branch}`;
+    fault.tipArmed = true;
+    await handle.registerWorker(worker.name, base);
+    expect(fault.tipTriggered).toBe(1);
+
+    const rewritten = await finishRebaseAndRewindLeader(worker, repoRoot, base);
+    expect(isAncestorOfLeader(rewritten)).toBe(false);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(removedLeaderTip)).toBe(false);
+    expect(isAncestorOfLeader(rewritten)).toBe(false);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
+  it('persists a fenced registration base so a successor can resolve it after the owner exits', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `register-pending-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const workerSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    const gitDir = git(worker.worktreePath, 'rev-parse', '--absolute-git-dir');
+    const instanceId = randomUUID();
+    const config = {
+      teamName, instanceId, repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const statePath = join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json');
+
+    const first = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
+    active = first;
+    fault.path = join(gitDir, 'rebase-merge');
+    fault.armed = true;
+    await first.registerWorker(worker.name, base);
+    expect(fault.triggered).toBe(1);
+    const persisted = JSON.parse(readFileSync(statePath, 'utf-8')) as {
+      verified?: {
+        bases?: Record<string, string>;
+        pendingBases?: Record<string, { baseSha: string; originalSha?: string }>;
+      };
+    };
+    expect(persisted.verified?.bases?.[worker.name]).toBeUndefined();
+    expect(persisted.verified?.pendingBases?.[worker.name]).toEqual({ baseSha: base, originalSha: workerSha });
+
+    // Stop the first owner without processing the worker, leaving the saved snapshot as after a crash.
+    await first.drainAndStop();
+    active = undefined;
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(workerSha)).toBe(true);
   }, 30_000);
 
   it('registers and merges a worker with no rebase after a transient probe failure', async () => {
