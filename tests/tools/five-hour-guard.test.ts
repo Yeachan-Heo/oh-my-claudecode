@@ -1196,6 +1196,26 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
     expect(await hookPasses(f, 'none0001'), 'a session of any account passes').toBe(true);
   });
 
+  it('a pause that begins on a reading without an identity is said to stand on no account: WARNING (pause-no-account)', async () => {
+    const f = fixture('account-none-warning');
+    writeCache(f, { pct: 97, resetMs: Date.now() + HOUR_MS, extra: { credentialIdentity: undefined } });
+    const r = await guardOnce(f);
+    expect(r.stdout, 'the warning is said where the pause begins').toMatch(/WARNING \(pause-no-account\)/);
+  });
+
+  it('a five-hour pause that ends by its resume time on a reading of another account says so in the RESUMED line', async () => {
+    const f = fixture('account-other-end', { cache: { pct: 97, resetMs: Date.now() + HOUR_MS } });
+    await guardOnce(f);
+    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
+    const st = readJson(f.state);
+    st.since = now() - 5;
+    st.resume_at = now() - 1;   // the resume time is over
+    writeFileSync(f.state, JSON.stringify(st), 'utf8');
+    writeCache(f, { pct: 97, resetMs: Date.now() + HOUR_MS, extra: { credentialIdentity: OTHER_ACCOUNT } });
+    const r = await guardOnce(f);
+    expect(readText(f.log) + r.stdout, 'the end is said to come from a reading of another account').toMatch(/RESUMED \(reset time reached \(usage cache of another account, fail-open\)\): pause file removed/);
+  });
+
   it('a reading of another account neither lifts nor extends a pause in force: a low reading keeps it, and a high reading with a later reset does not slip its resume time', async () => {
     // a reset 30 s ahead, not 3 s: a slow machine must still see the pause begin before its reset time
     const f = fixture('account-other-reading', { cache: { pct: 97, resetMs: Date.now() + 30e3 } });
@@ -7742,7 +7762,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard hook', { timeout: 9000
     expect(await hookPasses(f, 'acct0001'), 'a document without account holds nobody').toBe(true);
   });
 
-  it('without CLAUDE_CODE_ACCOUNT_UUID or CLAUDE_CODE_OAUTH_TOKEN the account is the oauthAccount.accountUuid of the .claude.json in CLAUDE_CONFIG_DIR; a session with a key of its own has none', async () => {
+  it('without CLAUDE_CODE_ACCOUNT_UUID or CLAUDE_CODE_OAUTH_TOKEN the account is the oauthAccount.accountUuid of the .claude.json in CLAUDE_CONFIG_DIR; a session with a token file descriptor of its own has none', async () => {
     const f = fixture('hook-claude-json');
     writePause(f);
     const dir = join(f.dir, 'config');
@@ -7755,9 +7775,8 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard hook', { timeout: 9000
     writeFileSync(join(dir, '.claude.json'), '{ not json', 'utf8');
     expect(await hookPasses(f, 'json0004', { env: inConfig }), 'a .claude.json that is not JSON passes').toBe(true);
     writeFileSync(join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: ACCOUNT_UUID } }), 'utf8');
-    for (const [key, value] of [['ANTHROPIC_API_KEY', 'sk-test-0000'], ['ANTHROPIC_AUTH_TOKEN', 'token-test-0000'], ['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', '3']]) {
-      expect(await hookPasses(f, 'json0005', { env: { ...inConfig, [key]: value } }), `${key} set, no ACCOUNT_UUID and no OAuth token: the account is not known, passes`).toBe(true);
-    }
+    // ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are not tried here: those sessions pass as foreign providers before the account is read
+    expect(await hookPasses(f, 'json0005', { env: { ...inConfig, CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: '3' } }), 'a token file descriptor, no ACCOUNT_UUID and no OAuth token: the account is not known, passes').toBe(true);
   });
 
   it('with CLAUDE_CONFIG_DIR unset the only file read is ~/.claude.json: ~/.claude/.claude.json (an older file of another account) is not read, and the parent of CLAUDE_CONFIG_DIR is not read', async () => {
@@ -7819,14 +7838,17 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard hook', { timeout: 9000
     expect(await hookPasses(f, 'tok0002', { env: { ...onA, CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test-token-b' } }), 'the same session with another token passes').toBe(true);
   });
 
-  it('CLAUDE_CODE_ACCOUNT_UUID and CLAUDE_CODE_OAUTH_TOKEN both count, each with the base URL of the session', async () => {
+  it('CLAUDE_CODE_OAUTH_TOKEN wins over CLAUDE_CODE_ACCOUNT_UUID: a session with both is on its token account, with the base URL of the session', async () => {
     const f = fixture('hook-token-and-uuid');
     const token = 'oauth-test-token-c';
     const both = { ...ENV, CLAUDE_CODE_OAUTH_TOKEN: token };   // ENV keeps ACCOUNT_UUID
+    writePause(f);   // the pause of the UUID account: the session is on its token's account, so it passes
+    expect(await hookPasses(f, 'both0001', { env: both }), 'a pause of the UUID account passes a session with a token').toBe(true);
     writePause(f, { account: omcIdentity({ CLAUDE_CODE_OAUTH_TOKEN: token }) });
-    expect(await hookHeld(f, 'both0001', { env: both }), 'the token identity holds a session that has the UUID too').toBe(true);
+    expect(await hookHeld(f, 'both0002', { env: both }), 'the pause of the token account holds the session').toBe(true);
+    expect(await hookPasses(f, 'both0005', { env: ENV }), 'without a token the UUID is the account: a pause of the token account passes').toBe(true);
     writePause(f);
-    expect(await hookHeld(f, 'both0002', { env: both }), 'the UUID identity holds it too').toBe(true);
+    expect(await hookHeld(f, 'both0006', { env: ENV }), 'without a token the pause of the UUID account holds the session').toBe(true);
     const base = 'https://api.anthropic.com';
     writePause(f, { account: omcIdentity({ CLAUDE_CODE_OAUTH_TOKEN: token, ANTHROPIC_BASE_URL: base }) });
     expect(await hookHeld(f, 'both0003', { env: { ...both, ANTHROPIC_BASE_URL: base } }), 'the token with the base URL of the session holds it').toBe(true);
@@ -9743,6 +9765,37 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard weekly limit and model
         expect(lines(readText(f.log), /pause_command ended \(status/g), 'ended once').toBe(1);
       } finally { await stopGuard(g); }
     });
+
+  it('a weekly or model bucket pause that ends by its resume time on a reading of another account says so; a stale cache of the same account is still said stale', async () => {
+    const data = { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() };
+    const f = fixture('weekly-end-other-account');
+    writeCacheFull(f, data);
+    modules(f);
+    await guardOnce(f);
+    expect(readJson(f.state).weekly, 'the weekly pause is in force').toBeTruthy();
+    overdue(f, 'weekly');
+    writeCacheFull(f, data, { root: { credentialIdentity: OTHER_ACCOUNT } });
+    const r = await guardOnce(f);
+    expect(readText(f.log) + r.stdout, 'the weekly end on a reading of another account').toMatch(/RESUMED \(weekly reset time reached \(usage cache of another account, fail-open\)\): pause file removed/);
+    const g = fixture('weekly-end-stale');
+    writeCacheFull(g, data);
+    modules(g);
+    await guardOnce(g);
+    overdue(g, 'weekly');
+    writeCacheFull(g, data, { ageMs: 300e3 });
+    const s = await guardOnce(g);
+    expect(readText(g.log) + s.stdout, 'a stale cache of the same account is still said stale').toMatch(/RESUMED \(weekly reset time reached \(cache stale, fail-open\)\): pause file removed/);
+    const m = fixture('model-end-other-account');
+    const bucketData = { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [FABLE_99] };
+    writeCacheFull(m, bucketData);
+    modules(m);
+    await guardOnce(m);
+    expect(readJson(m.state).model_weekly?.fable, 'the Fable bucket pause is in force').toBeTruthy();
+    overdue(m, 'model_weekly');
+    writeCacheFull(m, bucketData, { root: { credentialIdentity: OTHER_ACCOUNT } });
+    const b = await guardOnce(m);
+    expect(readText(m.log) + b.stdout, 'the bucket end on a reading of another account').toMatch(/RESUMED \(model bucket Fable, reset time reached \(usage cache of another account, fail-open\)\): pause file removed/);
+  });
 
   it('a weekly pause in force is not entered again at every tick: one THRESHOLD line, one usage snapshot, one start of pause_command, and the pause keeps its start time', async () => {
     const f = fixture('weekly-entered-once');

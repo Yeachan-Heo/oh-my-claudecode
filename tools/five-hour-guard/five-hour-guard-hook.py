@@ -303,23 +303,21 @@ def config_account_uuid():
 
 def session_accounts():
     """The identities under which the usage cache would name this session's account: for each base URL the session may run with (null, and
-    ANTHROPIC_BASE_URL as it is set), the identity of CLAUDE_CODE_ACCOUNT_UUID when it is set and the identity of CLAUDE_CODE_OAUTH_TOKEN when
+    ANTHROPIC_BASE_URL as it is set). CLAUDE_CODE_OAUTH_TOKEN, when it is set, is the account alone, as in OMC's getCredentials (the token is
+    taken before any account UUID): CLAUDE_CODE_ACCOUNT_UUID is not read then. Without a token, CLAUDE_CODE_ACCOUNT_UUID names the account when
     it is set. Without either of them, the account is the one in config_file(), unless the session has an API key, an auth token or a token file
     of its own: then it is not known. Empty when the account is not known (no guess is made)."""
     env = os.environ
     bases = [None] + ([env['ANTHROPIC_BASE_URL']] if 'ANTHROPIC_BASE_URL' in env else [])
-    uuid = env.get(ACCOUNT_ENV, '').strip()
     token = env.get(TOKEN_ENV, '').strip()
-    if not uuid and not token:
+    if token:
+        return {token_identity(token, base) for base in bases}
+    uuid = env.get(ACCOUNT_ENV, '').strip()
+    if not uuid:
         if any(env.get(k, '').strip() for k in UNKNOWN_ACCOUNT_ENV):
             return set()
         uuid = config_account_uuid() or ''
-    identities = set()
-    if uuid:
-        identities.update(credential_identity(uuid, base) for base in bases)
-    if token:
-        identities.update(token_identity(token, base) for base in bases)
-    return identities
+    return {credential_identity(uuid, base) for base in bases} if uuid else set()
 
 
 def account_holds(p):

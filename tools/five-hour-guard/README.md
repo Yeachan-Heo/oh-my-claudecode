@@ -341,12 +341,12 @@ judged by this. A pause that began on a reading with no identity has no `account
 
 The hook works out the account of its session and holds a call only when that account is the `account` of the pause:
 
-- the UUID of the account is `CLAUDE_CODE_ACCOUNT_UUID` when it is set;
-- otherwise, when none of `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` is set, it is `oauthAccount.accountUuid`
+- when `CLAUDE_CODE_OAUTH_TOKEN` is set, the account is the one OMC names for that token: the hash of the token, which matches a usage reading
+  written by a session with the same token. `CLAUDE_CODE_ACCOUNT_UUID` is not read then, even when it is set;
+- otherwise, when `CLAUDE_CODE_ACCOUNT_UUID` is set, the account is that UUID;
+- otherwise, when none of `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` is set, it is `oauthAccount.accountUuid`
   of the `.claude.json` that Claude Code uses: `<CLAUDE_CONFIG_DIR>/.claude.json` when `CLAUDE_CONFIG_DIR` is set, else `~/.claude.json`.
   The hook reads no other file. A `.claude.json` with no account in it means an unknown account, and the call passes;
-- a session with `CLAUDE_CODE_OAUTH_TOKEN` is recognized by that token when the usage cache was written by a session with the same token,
-  and by `CLAUDE_CODE_ACCOUNT_UUID` when that variable is set;
 - otherwise the account is unknown, and so is the account of a session with an API key. A session with `apiKeyHelper` may be taken for
   the account in `.claude.json`. An account that OMC knows only by e-mail or id is not held.
 
