@@ -278,6 +278,42 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(await keptByEveryWriter()).toEqual([false, false, false]);
   });
 
+  it.each([
+    ['config', false],
+    ['manifest', true],
+  ])('keeps a legacy rebase notice while the worktree saved only in the %s is rebasing, when both files disagree', async (_name, manifestActive) => {
+    const inConfig = join(cwd, 'config-worktree');
+    writeTeamFile(TeamPaths.config(teamName), [{ name: workerName, worktree_path: inConfig }]);
+    writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    const active = createWorkerWorktree(true, manifestActive ? elsewhere() : inConfig);
+    createWorkerWorktree(false, manifestActive ? inConfig : elsewhere());
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+
+    rmSync(join(active, 'rebase-merge'), { recursive: true });
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
+  it('ignores the manifest worktree once the config has a state revision', async () => {
+    const inConfig = join(cwd, 'config-worktree');
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({ state_revision: 3, workers: [{ name: workerName, worktree_path: inConfig }] }));
+    writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    createWorkerWorktree(false, inConfig);
+    createWorkerWorktree(true, elsewhere());
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
+  it('keeps a legacy rebase notice during an apply-backend rebase and drops it once the rebasing marker is gone', async () => {
+    const applyDir = join(createWorkerWorktree(false), 'rebase-apply');
+    mkdirSync(applyDir);
+    writeFileSync(join(applyDir, 'rebasing'), '');
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+
+    rmSync(join(applyDir, 'rebasing'));
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
   it('replaces ordinary inbox content verbatim when no orchestrator notices are present', async () => {
     await composeInitialInbox(
       teamName,

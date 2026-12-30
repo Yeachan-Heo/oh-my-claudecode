@@ -39,7 +39,13 @@ export interface WorkerInboxMergeContext {
   workerName: string;
 }
 
-function configuredWorkerWorktreePath(context: WorkerInboxMergeContext): string | undefined {
+/**
+ * Every worktree path saved for the worker. A legacy team's config and manifest can
+ * disagree, and the runtime may pick either row, so all of them count. The runtime
+ * ignores the manifest once the config has a `state_revision`.
+ */
+function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string[] {
+  const paths = new Set<string>();
   for (const relativePath of [TeamPaths.config(context.teamName), TeamPaths.manifest(context.teamName)]) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(absPath(context.cwd, relativePath), 'utf-8'));
@@ -49,15 +55,17 @@ function configuredWorkerWorktreePath(context: WorkerInboxMergeContext): string 
       for (const worker of workers) {
         if (!worker || typeof worker !== 'object') continue;
         const entry = worker as { name?: unknown; worktree_path?: unknown };
-        if (entry.name === context.workerName && typeof entry.worktree_path === 'string' && entry.worktree_path.length > 0) {
-          return entry.worktree_path;
+        if (typeof entry.name === 'string' && entry.name.trim() === context.workerName
+          && typeof entry.worktree_path === 'string' && entry.worktree_path.trim().length > 0) {
+          paths.add(entry.worktree_path);
         }
       }
+      if (paths.size > 0 && Object.hasOwn(parsed, 'state_revision')) break;
     } catch {
       // Missing or unreadable state file: try the next source.
     }
   }
-  return undefined;
+  return [...paths];
 }
 
 /** The worker worktree's Git directory, following a linked worktree's `.git` pointer file. */
@@ -90,17 +98,8 @@ function pathExists(path: string): boolean | undefined {
   }
 }
 
-/** Undefined when the worker worktree cannot be inspected, so callers preserve notices until they can verify them. */
-function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boolean | undefined {
-  if (!context) return undefined;
-  let worktreePath = configuredWorkerWorktreePath(context);
-  if (!worktreePath) {
-    try {
-      worktreePath = join(teamOmcRoot(context.cwd), 'team', sanitizeName(context.teamName), 'worktrees', sanitizeName(context.workerName));
-    } catch {
-      return undefined;
-    }
-  }
+/** Undefined when the worktree cannot be inspected. */
+function worktreeRebaseActive(worktreePath: string): boolean | undefined {
   let entry;
   try {
     entry = statSync(worktreePath);
@@ -113,8 +112,26 @@ function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boole
   if (!gitDir || pathExists(gitDir) !== true) return undefined;
   // git am uses rebase-apply too, but without the rebasing marker.
   const states = [pathExists(join(gitDir, 'rebase-merge')), pathExists(join(gitDir, 'rebase-apply', 'rebasing'))];
+  return anyActive(states);
+}
+
+function anyActive(states: Array<boolean | undefined>): boolean | undefined {
   if (states.includes(true)) return true;
   return states.includes(undefined) ? undefined : false;
+}
+
+/** Undefined when a worktree of the worker cannot be inspected, so callers preserve notices until they can verify them. */
+function workerRebaseActive(context: WorkerInboxMergeContext | undefined): boolean | undefined {
+  if (!context) return undefined;
+  let worktreePaths = configuredWorkerWorktreePaths(context);
+  if (worktreePaths.length === 0) {
+    try {
+      worktreePaths = [join(teamOmcRoot(context.cwd), 'team', sanitizeName(context.teamName), 'worktrees', sanitizeName(context.workerName))];
+    } catch {
+      return undefined;
+    }
+  }
+  return anyActive(worktreePaths.map(worktreeRebaseActive));
 }
 
 export function workerInboxLockPath(inboxPath: string): string {
