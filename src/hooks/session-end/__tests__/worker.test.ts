@@ -1074,6 +1074,58 @@ describe('SessionEnd durable worker', () => {
     expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
   });
 
+  it('a second end that arrives while the first worker runs team-cleanup makes the next worker run team-cleanup once more', async () => {
+    vi.useFakeTimers();
+    const directory = project();
+    const sessionId = 'second-end-during-team-cleanup';
+    const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
+    const first = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [] })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    actionRunner.runSessionEndAction.mockImplementation(async (context: unknown, execute: () => Promise<void>) => {
+      const run = context as { ownerNonce: string; actionName: Parameters<typeof markSessionEndActionRunner>[3]; runnerNonce: string };
+      for (const phase of ['started', 'armed'] as const) markSessionEndActionRunner(directory, sessionId, run.ownerNonce, run.actionName, run.runnerNonce, phase);
+      await execute();
+      if (run.actionName === 'team-cleanup') {
+        // The second end arrives after the first run has run team-cleanup and before it reports its result.
+        markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+        expect(prepareCoreManifest(directory, sessionId, { input, initialTeamNames: ['second-team'] })).toMatchObject({ jobId: first.jobId });
+      }
+      return { code: 'completed', completed: true };
+    });
+
+    await processSessionEndWorker({ directory, sessionId });
+    expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledTimes(1);
+    // The result of the first run does not count: team-cleanup is pending again for the second end.
+    expect(readSessionEndJob(directory, sessionId)!.actions['team-cleanup']).toMatchObject({ status: 'pending' });
+
+    await vi.runAllTimersAsync();
+
+    expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledTimes(2);
+    expect(actions.runForegroundSessionEndCleanup).toHaveBeenCalledTimes(2);
+    expect(actions.exportSessionSummary).toHaveBeenCalledTimes(2);
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
+  });
+
+  it('a resume that arrives between the foreground cleanup and the summary writes no summary and runs no team cleanup', async () => {
+    const directory = project();
+    const sessionId = 'resume-before-summary';
+    const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
+    const first = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [] })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    actions.runForegroundSessionEndCleanup.mockImplementationOnce(async () => {
+      markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+    });
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actions.runForegroundSessionEndCleanup).toHaveBeenCalledTimes(1);
+    expect(actions.exportSessionSummary).not.toHaveBeenCalled();
+    expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
+  });
+
   describe('workerEnvironment()', () => {
     it('forwards the presence inputs to the worker and on to the notification runner', () => {
       const saved = process.env;

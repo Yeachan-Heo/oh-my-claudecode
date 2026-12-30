@@ -4,14 +4,20 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  claimSessionEndAction,
   claimSessionEndDiscoveryTickets,
+  claimSessionEndJob,
+  finishSessionEndAction,
+  markSessionEndActionRunner,
   mutateSessionEndJob,
   prepareCoreManifest,
   readSessionEndJob,
+  reapStaleSessionEndOwner,
   sealCoreManifest,
   sealWikiManifest,
   sessionEndJobPath,
   sessionStartedAfterJob,
+  updateSessionEndActionPayload,
 } from '../cleanup-manifest.js';
 
 const roots: string[] = [];
@@ -293,7 +299,7 @@ describe('session-end manifest: resumed session', () => {
     expect(spawn.idempotencyKey).toBe(digest(['spawn-next', sessionId, spawn.payload, first.jobId]));
   });
 
-  it('a chain of the new end does not replace the chain of the unfinished job, which runs once', () => {
+  it('a chain of the new end does not replace the chain of the unfinished job, which keeps its payload', () => {
     const directory = tmp('resume-chain-');
     const sessionId = 'resume-chain-not-replaced';
     const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
@@ -401,5 +407,86 @@ describe('session-end manifest: resumed session', () => {
     expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId, phase: 'complete' });
     markSessionStarted(directory, sessionId, new Date(Date.parse(createdAt) + 1_000));
     expect(prepareCoreManifest(directory, sessionId, {})!.jobId).not.toBe(jobId);
+  });
+});
+
+describe('session-end manifest: refreshed claim', () => {
+  /** worker-old claims and arms team-cleanup; a resumed end then refreshes the job with the payload `newPayload`. */
+  function refreshedClaim(directory: string, sessionId: string): { jobId: string; newPayload: Record<string, unknown> } {
+    const first = prepareCoreManifest(directory, sessionId, { initialTeamNames: ['old-team'] })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    const now = new Date().toISOString();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.owner = { nonce: 'worker-old', pid: 1, processStartIdentity: 'start-old', claimedAt: now, heartbeatAt: now, leaseExpiresAt: now, runDeadlineAt: now, leaseGeneration: 1, claimedFromRevision: job.revision };
+      Object.assign(job.actions['team-cleanup'], { status: 'claimed', attempts: 1, claimantNonce: 'worker-old', claimedAt: now, runner: { attempt: 1, runnerNonce: 'runner-old', phase: 'armed', deadlineAt: now } });
+    })).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+    const newPayload = { initialTeamNames: ['new-team'] };
+    expect(prepareCoreManifest(directory, sessionId, newPayload)).toMatchObject({ jobId: first.jobId });
+    return { jobId: first.jobId, newPayload };
+  }
+
+  it('a claimed cleanup action of a refreshed job keeps its claim, marked refreshed, until its worker reports', () => {
+    const directory = tmp('resume-claimed-refresh-');
+    const sessionId = 'refreshed-claim-marked';
+    refreshedClaim(directory, sessionId);
+
+    expect(readSessionEndJob(directory, sessionId)!.actions['team-cleanup']).toMatchObject({ status: 'claimed', claimantNonce: 'worker-old', refreshed: true });
+  });
+
+  it('a refreshed claim goes back to pending with the new payload when its worker reports completed', () => {
+    const directory = tmp('resume-claimed-refresh-');
+    const sessionId = 'refreshed-claim-completed';
+    const { jobId, newPayload } = refreshedClaim(directory, sessionId);
+
+    const job = finishSessionEndAction(directory, sessionId, 'worker-old', 'team-cleanup', 'runner-old', true, 'completed');
+    expect(job).not.toBeNull();
+    expect(job!.phase).not.toBe('complete');
+    const action = job!.actions['team-cleanup'];
+    expect(action).toMatchObject({ status: 'pending', attempts: 0, payload: newPayload, idempotencyKey: digest(['team-cleanup', sessionId, newPayload, jobId]) });
+    for (const key of ['claimantNonce', 'claimedAt', 'runner', 'lastOutcomeCode', 'completedAt', 'refreshed'] as const) expect(action[key]).toBeUndefined();
+  });
+
+  it('a refreshed claim goes back to pending with the new payload when its worker reports a failure', () => {
+    const directory = tmp('resume-claimed-refresh-');
+    const sessionId = 'refreshed-claim-failed';
+    const { jobId, newPayload } = refreshedClaim(directory, sessionId);
+
+    const job = finishSessionEndAction(directory, sessionId, 'worker-old', 'team-cleanup', 'runner-old', false, 'team-cleanup-incomplete:old-team');
+    const action = job!.actions['team-cleanup'];
+    expect(action).toMatchObject({ status: 'pending', attempts: 0, payload: newPayload, idempotencyKey: digest(['team-cleanup', sessionId, newPayload, jobId]) });
+    expect(action.lastOutcomeCode).toBeUndefined();
+    expect(action.refreshed).toBeUndefined();
+  });
+
+  it('a payload write by the worker of a refreshed claim is refused, and the payload of the new end stays', () => {
+    const directory = tmp('resume-claimed-refresh-');
+    const sessionId = 'refreshed-claim-late-write';
+    const { jobId, newPayload } = refreshedClaim(directory, sessionId);
+
+    const late = updateSessionEndActionPayload(directory, sessionId, { jobId, actionName: 'team-cleanup', attempt: 1, ownerNonce: 'worker-old', runnerNonce: 'runner-old' }, ['team-cleanup'], { initialTeamNames: ['old-team'] });
+
+    expect(late).toBeNull();
+    expect(readSessionEndJob(directory, sessionId)!.actions['team-cleanup']).toMatchObject({ status: 'claimed', payload: newPayload });
+  });
+
+  it('an action claimed again after its worker died has no refreshed flag and completes with the new payload', () => {
+    const directory = tmp('resume-claimed-refresh-');
+    const sessionId = 'refreshed-claim-reclaimed';
+    const { newPayload } = refreshedClaim(directory, sessionId);
+    // worker-old is gone: its lease and its runner deadline have passed, and it is reaped as dead.
+    expect(reapStaleSessionEndOwner(directory, sessionId, 'worker-old', 1, 'dead')).toMatchObject({ owner: null });
+
+    expect(claimSessionEndJob(directory, sessionId, 'worker-new', 'start-new', Date.now() + 5_000)).toMatchObject({ owner: { nonce: 'worker-new' } });
+    const claimed = claimSessionEndAction(directory, sessionId, 'worker-new', 'team-cleanup', Date.now() + 5_000)!;
+    const runnerNonce = claimed.actions['team-cleanup'].runner!.runnerNonce;
+    expect(claimed.actions['team-cleanup']).toMatchObject({ status: 'claimed', claimantNonce: 'worker-new' });
+    expect(claimed.actions['team-cleanup'].refreshed).toBeUndefined();
+    expect(markSessionEndActionRunner(directory, sessionId, 'worker-new', 'team-cleanup', runnerNonce, 'started')).not.toBeNull();
+    expect(markSessionEndActionRunner(directory, sessionId, 'worker-new', 'team-cleanup', runnerNonce, 'armed')).not.toBeNull();
+
+    const done = finishSessionEndAction(directory, sessionId, 'worker-new', 'team-cleanup', runnerNonce, true, 'completed');
+    expect(done!.actions['team-cleanup']).toMatchObject({ status: 'completed', payload: newPayload, lastOutcomeCode: 'completed' });
   });
 });

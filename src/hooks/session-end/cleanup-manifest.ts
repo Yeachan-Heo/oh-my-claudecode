@@ -16,6 +16,8 @@ export interface SessionEndActionState {
   claimantNonce?: string; claimedAt?: string;
   runner?: { attempt: number; runnerNonce: string; phase: 'reserved' | 'started' | 'armed' | 'result-recorded' | 'terminal'; deadlineAt: string };
   lastOutcomeCode?: string; completedAt?: string;
+  /** The job was refreshed while this action was claimed, so the result of that run does not count. */
+  refreshed?: boolean;
 }
 export interface ProducerSlot { state: 'absent' | 'prepared' | 'sealed' | 'no-op'; intentKey?: string; payloadDigest?: string; sealedAt?: string; sealedBy?: 'foreground' | 'recovery' | 'wiki-producer'; }
 export interface WorkerOwner { nonce: string; pid: number; processStartIdentity: string; claimedAt: string; heartbeatAt: string; leaseExpiresAt: string; runDeadlineAt: string; leaseGeneration: number; claimedFromRevision: number; }
@@ -251,7 +253,7 @@ export function updateSessionEndActionPayload(directory: string, sessionId: stri
   return mutateLatest(directory, sessionId, (job) => {
     if (job.jobId !== authority.jobId || !job.owner || job.owner.nonce !== authority.ownerNonce) throw new Error('owner-conflict');
     const claimed = job.actions[authority.actionName];
-    if (claimed.status !== 'claimed' || claimed.attempts !== authority.attempt || claimed.claimantNonce !== authority.ownerNonce || claimed.runner?.runnerNonce !== authority.runnerNonce || claimed.runner.phase !== 'armed') throw new Error('runner-conflict');
+    if (claimed.status !== 'claimed' || claimed.refreshed || claimed.attempts !== authority.attempt || claimed.claimantNonce !== authority.ownerNonce || claimed.runner?.runnerNonce !== authority.runnerNonce || claimed.runner.phase !== 'armed') throw new Error('runner-conflict');
     for (const name of actionNames) job.actions[name].payload = { ...job.actions[name].payload, ...payload };
   });
 }
@@ -302,23 +304,34 @@ const RESUME_CLEANUP_ACTIONS: readonly SessionEndActionName[] = ['foreground-cle
  * Refreshes an unfinished job in place when its session was resumed. The job keeps its id, owner, producers and every action that is not a cleanup
  * (wiki capture, chain, callback, notification, openclaw), so the chain and the wiki intent still run once. Its start is the start recorded now, so it
  * no longer counts as resumed, and its deadlines are set anew, so its pending actions can run. Each cleanup action takes the payload of the new end.
- * A cleanup action that is not claimed goes back to a fresh pending state; a claimed one keeps its claim, and its worker reads the resume check again.
+ * A claimed cleanup action keeps its claim but is marked refreshed: the result its worker reports does not count, and finishSessionEndAction puts it back to pending.
  */
 function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Record<string, unknown>): void {
   Object.assign(job, { ...initialDeadlines(), ...startedAtField(directory, job.sessionId) });
   for (const name of RESUME_CLEANUP_ACTIONS) {
     const action = job.actions[name];
-    action.payload = payload;
-    if (action.status === 'claimed') continue;
-    action.status = 'pending';
-    action.attempts = 0;
-    action.lastOutcomeCode = undefined;
-    action.claimantNonce = undefined;
-    action.claimedAt = undefined;
-    action.runner = undefined;
-    action.completedAt = undefined;
-    action.idempotencyKey = digest([name, job.sessionId, payload, job.jobId]);
+    if (action.status === 'claimed') {
+      action.payload = payload;
+      action.refreshed = true;
+      continue;
+    }
+    resetCleanupAction(job, name, payload);
   }
+}
+
+/** Puts a cleanup action back to a fresh pending state for the payload of the new end; its claim, result and refresh mark are cleared. */
+function resetCleanupAction(job: SessionEndJobV1, name: SessionEndActionName, payload: Record<string, unknown>): void {
+  const action = job.actions[name];
+  action.payload = payload;
+  action.status = 'pending';
+  action.attempts = 0;
+  action.lastOutcomeCode = undefined;
+  action.claimantNonce = undefined;
+  action.claimedAt = undefined;
+  action.runner = undefined;
+  action.completedAt = undefined;
+  action.refreshed = undefined;
+  action.idempotencyKey = digest([name, job.sessionId, payload, job.jobId]);
 }
 
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
@@ -448,9 +461,9 @@ export function releaseSessionEndJob(directory: string, sessionId: string, nonce
 function appendWorkerRecord(jobsDirectory: string, entry: Record<string, unknown>): void { try { fs.mkdirSync(jobsDirectory, { recursive: true }); fs.appendFileSync(path.join(jobsDirectory, WORKER_EXITS_FILE), `${JSON.stringify({ at: nowIso(), ...entry })}\n`); } catch { /* best effort evidence only */ } }
 export function recordSessionEndWorkerExit(directory: string, entry: Record<string, unknown>): void { try { appendWorkerRecord(sessionEndJobsDirectory(directory), entry); } catch { /* best effort evidence only */ } }
 export function updateSessionEndJob(directory: string, sessionId: string, expectedOwner: string, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (job.owner?.nonce !== expectedOwner || job.phase === 'complete') throw new Error('owner-conflict'); mutate(job); }); }
-export function claimSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, deadlineAt: number): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (!action || !['pending', 'retryable'].includes(action.status) || action.claimantNonce) throw new Error('action-claim-conflict'); if (action.class === 'best-effort' && action.attempts > 0) { action.status = 'expired'; action.lastOutcomeCode = 'delivery-attempted'; return; } if ((action.class === 'required' && (action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS || Date.now() >= Date.parse(job.bestEffortDeadlineAt))) || (action.class === 'best-effort' && Date.now() >= Date.parse(job.bestEffortDeadlineAt))) { action.status = 'expired'; action.lastOutcomeCode = action.class === 'required' ? action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS ? 'required-attempt-limit' : 'required-deadline-expired' : 'deadline-expired'; return; } action.status = 'claimed'; action.attempts++; action.claimantNonce = ownerNonce; action.claimedAt = nowIso(); action.runner = { attempt: action.attempts, runnerNonce: randomUUID(), phase: 'reserved', deadlineAt: new Date(deadlineAt).toISOString() }; }); }
+export function claimSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, deadlineAt: number): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (!action || !['pending', 'retryable'].includes(action.status) || action.claimantNonce) throw new Error('action-claim-conflict'); if (action.class === 'best-effort' && action.attempts > 0) { action.status = 'expired'; action.lastOutcomeCode = 'delivery-attempted'; return; } if ((action.class === 'required' && (action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS || Date.now() >= Date.parse(job.bestEffortDeadlineAt))) || (action.class === 'best-effort' && Date.now() >= Date.parse(job.bestEffortDeadlineAt))) { action.status = 'expired'; action.lastOutcomeCode = action.class === 'required' ? action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS ? 'required-attempt-limit' : 'required-deadline-expired' : 'deadline-expired'; return; } action.status = 'claimed'; action.attempts++; action.claimantNonce = ownerNonce; action.refreshed = undefined; action.claimedAt = nowIso(); action.runner = { attempt: action.attempts, runnerNonce: randomUUID(), phase: 'reserved', deadlineAt: new Date(deadlineAt).toISOString() }; }); }
 export function markSessionEndActionRunner(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, phase: 'started' | 'armed' | 'result-recorded'): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.runner?.runnerNonce !== runnerNonce) throw new Error('runner-phase-conflict'); action.runner.phase = phase; }); }
-export function finishSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, completed: boolean, code: string): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.claimantNonce !== ownerNonce || action.runner?.runnerNonce !== runnerNonce) throw new Error('action-result-conflict'); action.status = completed ? 'completed' : action.class === 'best-effort' ? 'expired' : 'retryable'; action.lastOutcomeCode = code; action.completedAt = completed ? nowIso() : undefined; action.claimantNonce = undefined; action.runner.phase = 'terminal'; }); }
+export function finishSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, completed: boolean, code: string): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.claimantNonce !== ownerNonce || action.runner?.runnerNonce !== runnerNonce) throw new Error('action-result-conflict'); if (action.refreshed) { resetCleanupAction(job, name, action.payload); return; } action.status = completed ? 'completed' : action.class === 'best-effort' ? 'expired' : 'retryable'; action.lastOutcomeCode = code; action.completedAt = completed ? nowIso() : undefined; action.claimantNonce = undefined; action.runner.phase = 'terminal'; }); }
 /** Records the job's presence reading under its owner's nonce; the notification actions read it from the manifest. */
 export function recordSessionEndPresence(directory: string, sessionId: string, ownerNonce: string, presence: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string }): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { job.presence = presence; }); }
 /** Claims fair durable discovery tickets and retires tickets whose manifests are terminal. */

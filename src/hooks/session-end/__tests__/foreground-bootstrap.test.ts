@@ -175,6 +175,7 @@ describe('publishSessionEndBootstrap chain wiring (plugin session-end path)', ()
 
     await expect(publishSessionEndBootstrap(bootstrapInput(dir, 'sess-f'))).resolves.toEqual({ continue: true });
 
+    expect(runForegroundSessionEndCleanup).toHaveBeenCalledWith(dir, 'sess-f', false);
     expect(JSON.parse(readFileSync(join(dir, '.omc', 'sessions', 'sess-f.json'), 'utf8'))).toMatchObject({ session_id: 'sess-f' });
   });
 });
