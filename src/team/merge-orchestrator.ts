@@ -562,11 +562,11 @@ interface HeadReflogEntry {
 }
 
 /**
- * Raw HEAD reflog of a worktree: empty when there is none, undefined when it is malformed. Throws when it
- * cannot be read, so callers keep their evidence and try again.
+ * Raw reflog of a ref, by default a worktree's HEAD: empty when there is none, undefined when it is malformed.
+ * Throws when it cannot be read, so callers keep their evidence and try again.
  */
-function readHeadReflog(worktreePath: string): HeadReflogEntry[] | undefined {
-  const reported = gitOutput(worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
+function readReflog(worktreePath: string, ref = 'HEAD'): HeadReflogEntry[] | undefined {
+  const reported = gitOutput(worktreePath, 'rev-parse', '--git-path', `logs/${ref}`);
   if (!reported) return undefined;
   let raw: string;
   try {
@@ -1691,6 +1691,28 @@ export async function startMergeOrchestrator(
     return cursor === workerSha;
   }
 
+  /** Whether the leader branch's reflog records every tip from the creation of the branch to leaderSha, without a gap. */
+  function leaderReflogIsComplete(leaderSha: string): boolean {
+    const entries = readReflog(config.repoRoot, `refs/heads/${leaderBranchName}`);
+    if (!entries || entries.length === 0) return false;
+    return /^0+$/.test(entries[0]!.oldSha)
+      && entries.every((entry, index) => index === 0 || entry.oldSha === entries[index - 1]!.newSha)
+      && entries[entries.length - 1]!.newSha === leaderSha;
+  }
+
+  /**
+   * Whether a worker tip that still contains originalSha may have taken a leader newer than leaderTip without a
+   * reflog to show it. Such a leader contains leaderTip, so a worker tip without leaderTip took none. A worker that
+   * already had leaderTip kept originalSha through a linear rebase only if the leader contained originalSha.
+   * A complete leader reflog settles it instead: workerStatus() then finds a removed leader commit in the worker.
+   */
+  function mayHaveTakenNewerLeader(leaderTip: string, originalSha: string, workerSha: string, leaderSha: string): boolean {
+    if (workerSha === originalSha || !isAncestor(leaderTip, workerSha) || leaderReflogIsComplete(leaderSha)) return false;
+    return !isAncestor(leaderTip, originalSha)
+      || isAncestor(originalSha, leaderSha)
+      || gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--merges', `${originalSha}..${workerSha}`) !== '';
+  }
+
   /**
    * Resolve the durable base after a rewrite. A proven landed target in the worker's history
    * authorizes only that real target, and only while every recorded target is in the leader's
@@ -1727,7 +1749,7 @@ export async function startMergeOrchestrator(
       // Work that merge published and the leader then removed must not come back through this rewrite.
       return {};
     }
-    const entries = readHeadReflog(worktreePath);
+    const entries = readReflog(worktreePath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) {
       // A rewritten worker without a HEAD reflog has no proof for the rewrite; plain append-only work was
@@ -1742,14 +1764,18 @@ export async function startMergeOrchestrator(
       const unchanged = workerSha === originalSha;
       if (evidence.leaderSha && baseSha) {
         // No rebase was seen. A worker that only added commits to the recorded tip keeps its base while the leader
-        // also only added commits. A leader that moved back may have dropped work the worker holds, so that stays unknown.
+        // also only added commits. A leader that moved back may have dropped work the worker holds, so that stays
+        // unknown, also when it moved forward first and back to the saved tip afterwards.
         return isAncestor(originalSha, workerSha) && isAncestor(evidence.leaderSha, leaderSha)
           && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
+          && !mayHaveTakenNewerLeader(evidence.leaderSha, originalSha, workerSha, leaderSha)
           ? { base: baseSha }
           : {};
       }
       const kept = unchanged || (target !== undefined && isAncestor(originalSha, workerSha)
-        && (gitObjectMissing(config.repoRoot, target) || !isAncestor(target, workerSha) || isAncestor(target, originalSha)));
+        && (gitObjectMissing(config.repoRoot, target)
+          || ((!isAncestor(target, workerSha) || isAncestor(target, originalSha))
+            && !mayHaveTakenNewerLeader(target, originalSha, workerSha, leaderSha))));
       if (kept && baseSha && ontoSha) {
         return isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha) && isAncestor(ontoSha, leaderSha)
           ? { base: baseSha }
@@ -1770,6 +1796,7 @@ export async function startMergeOrchestrator(
       if (!savedLeaderSha || !baseSha) return { unproven: true };
       return isAncestor(originalSha, workerSha) && isAncestor(savedLeaderSha, leaderSha)
         && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
+        && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha)
         ? { base: baseSha }
         : { unproven: true };
     }
@@ -1997,7 +2024,7 @@ export async function startMergeOrchestrator(
    * normal rewrite proof decides.
    */
   function workerOnlyPlainCommits(originalSha: string, wtPath: string): boolean | undefined {
-    const entries = readHeadReflog(wtPath);
+    const entries = readReflog(wtPath);
     if (!entries) return false;
     if (entries.length === 0) return true;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
@@ -2329,7 +2356,7 @@ export async function startMergeOrchestrator(
         // Within this process we just rebased and re-read the tips: accept the snapshot only when the leader
         // did not move and its tip is an ancestor of the rebased branch. Recovery after a restart stays unknown.
         // A reflog that cannot prove the rewrite must not be treated as an absent reflog.
-        const headReflog = resolved.unproven || resolved.base ? undefined : readHeadReflog(wtPath);
+        const headReflog = resolved.unproven || resolved.base ? undefined : readReflog(wtPath);
         if (!resolved.unproven && !resolved.base && (!headReflog || headReflog.length === 0)
             && rebased.leaderSha === tips.leaderSha
             && isAncestor(tips.leaderSha, rebased.workerSha)) {

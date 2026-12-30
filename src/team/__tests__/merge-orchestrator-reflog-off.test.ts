@@ -175,6 +175,69 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(drained.unmerged.map(({ reason }) => reason)).toEqual(rewind ? ['worker-base-unknown'] : []);
   }, 30_000);
 
+  it.each([
+    ['holds an integrated worker level with the leader that took a leader commit removed before the next owner', true, true],
+    ['holds an integrated worker behind the leader that took a leader commit removed before the next owner', true, false],
+    ['merges later work of an integrated worker that took nothing from the leader', false, false],
+  ])('%s when HEAD reflogs are disabled', async (_name, tookLeader, level) => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-integrated-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    // The leader branch has no reflog either, so nothing records the commit it drops later.
+    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
+    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
+    const leaderRef = `refs/heads/${fixture.leaderBranch}`;
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const worker = fixture.workers[0]!;
+    const first = await startMergeOrchestrator(config);
+    active = first;
+    await first.registerWorker('worker-1', base);
+    const integrated = await fixture.commitFile('worker-1', 'integrated.txt', 'integrated\n');
+    await first.pollOnce();
+    const savedLeader = leaderSha(repoRoot, fixture.leaderBranch);
+    if (level) {
+      git(worker.worktreePath, 'merge', '-q', '--ff-only', savedLeader);
+      await first.pollOnce();
+    }
+    await first.drainAndStop();
+    active = undefined;
+    expect(leaderSha(repoRoot, fixture.leaderBranch)).toBe(savedLeader);
+    expect(isAncestor(repoRoot, integrated, savedLeader)).toBe(true);
+    expect(fixture.getBranchSha(worker.branch)).toBe(level ? savedLeader : integrated);
+
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repoRoot, encoding: 'utf-8', input: 'removed\n' }).trim();
+    const tree = execFileSync('git', ['mktree'], {
+      cwd: repoRoot, encoding: 'utf-8', input: `${git(repoRoot, 'ls-tree', savedLeader)}\n100644 blob ${blob}\tremoved.txt\n`,
+    }).trim();
+    const removed = git(repoRoot, 'commit-tree', tree, '-p', savedLeader, '-m', 'leader work removed later');
+    git(repoRoot, 'update-ref', leaderRef, removed);
+    if (tookLeader) git(worker.worktreePath, 'rebase', '-q', removed);
+    git(repoRoot, 'update-ref', leaderRef, savedLeader);
+    const later = await fixture.commitFile('worker-1', 'later.txt', 'later\n');
+    expect(isAncestor(repoRoot, integrated, later)).toBe(true);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker('worker-1', base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestor(repoRoot, removed, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(isAncestor(repoRoot, later, leaderSha(repoRoot, fixture.leaderBranch))).toBe(!tookLeader);
+    expect(drained.unmerged.map(({ reason }) => reason)).toEqual(tookLeader ? ['worker-base-unknown'] : []);
+  }, 30_000);
+
   it('restores a refused no-reflog rebase base and merges the worker edits committed before the next poll', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
