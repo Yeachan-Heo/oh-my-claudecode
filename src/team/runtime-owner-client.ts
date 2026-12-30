@@ -23,6 +23,7 @@ import {
   recoveryOwnerSpawn,
 } from './runtime-owner-bootstrap-candidates.js';
 import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup, type ServiceOwnerGroupTermination } from './runtime-owner-process-tree.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
 import { absPath, assertTeamStatePathSafeSync, TeamPaths } from './state-paths.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import {
@@ -354,6 +355,8 @@ export async function startServiceOwner(
   try {
     child = spawn(process.execPath, [resolveRuntimeCliPath(), '--service-owner', input.instanceId], {
       cwd, detached: true, stdio: ['ignore', 'ignore', log, 'ipc'],
+      // Git hooks inherit this, so shutdown still finds one that has left the owner's session.
+      env: { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: input.instanceId },
     });
   } finally {
     closeSync(log);
@@ -480,6 +483,7 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
           stdio: 'ignore',
           env: {
             ...process.env,
+            [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: input.instanceId,
             OMC_RECOVERY_OWNER_INPUT: JSON.stringify(input),
             OMC_RECOVERY_OWNER_EXPECTED_EPOCH: String(expectedEpoch),
             OMC_RECOVERY_OWNER_PREDECESSOR_EPOCH: String(predecessorEpoch),

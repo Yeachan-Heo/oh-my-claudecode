@@ -199,6 +199,63 @@ describe('service owner shutdown verifies the detached process group', () => {
     20_000,
   );
 
+  it.skipIf(process.platform !== 'linux')(
+    'stops a Git hook that left the session of a dead owner before local cleanup',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-setsid-hook-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      git(cwd, 'init', '-q', '-b', 'feature');
+      git(cwd, 'config', 'user.name', 'test');
+      git(cwd, 'config', 'user.email', 'test@example.invalid');
+      git(cwd, 'config', 'commit.gpgsign', 'false');
+
+      const hookPid = join(cwd, 'hook.pid');
+      const hookWrote = join(cwd, 'hook-ran.txt');
+      const hook = join(cwd, '.git', 'hooks', 'post-commit');
+      writeFileSync(hook, `#!/bin/sh
+setsid sh -c 'echo $$ > hook.pid; sleep 6; echo ran > hook-ran.txt' >/dev/null 2>&1 &
+`, { mode: 0o755 });
+      chmodSync(hook, 0o755);
+
+      const ownerScript = join(cwd, 'hooked-owner.cjs');
+      writeFileSync(ownerScript, `
+        process.once('message', input => {
+          process.send(input.attemptId);
+          require('node:child_process').spawn('git', ['commit', '-q', '--allow-empty', '-m', 'hooked'], {
+            cwd: process.cwd(), stdio: 'ignore',
+          }).once('exit', () => setTimeout(() => process.exit(0), 250));
+        });
+      `);
+      vi.stubEnv('OMC_RUNTIME_CLI_PATH', ownerScript);
+      vi.stubEnv('OMC_TEAM_RUNTIME_INSTANCE_ID', undefined);
+
+      const { config } = (await readRevisionedTeamConfig(TEAM, cwd))!;
+      await startServiceOwner(config, cwd, {});
+      const owner = config.runtime_owner_epoch!;
+      owners.push(owner.pid);
+      await waitFor(() => existsSync(hookPid) && readFileSync(hookPid, 'utf8').trim() !== '');
+      const pid = Number(readFileSync(hookPid, 'utf8'));
+      const hookProcess = { pid, process_started_at: currentProcessStartIdentity(pid)! };
+      owners.push(pid);
+      await waitFor(() => isProcessIdentityDead(owner));
+      expect(isProcessIdentityDead(hookProcess)).toBe(false);
+
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      let aliveAtCleanup: boolean | undefined;
+      const retryLocally = vi.fn(async () => {
+        aliveAtCleanup = !isProcessIdentityDead(hookProcess);
+        return { outcome: 'cleaned' as const };
+      });
+      const result = await requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)();
+
+      expect(result).toEqual({ outcome: 'cleaned' });
+      expect(aliveAtCleanup).toBe(false);
+      expect(existsSync(hookWrote)).toBe(false);
+    },
+    20_000,
+  );
+
   it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
     'allows local cleanup for a dead owner whose process group has no children',
     async () => {

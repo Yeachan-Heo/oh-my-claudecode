@@ -717,6 +717,27 @@ describe('runtime owner bootstrap spawn lifecycle regressions', () => {
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 
+  it('names the team instance in the environment of a recovery owner', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-child-marker-'));
+    try {
+      seed(cwd, 'child-marker-request', 'child-marker-recovery');
+      vi.stubEnv('OMC_TEAM_RUNTIME_INSTANCE_ID', 'another-instance');
+      const environments: Array<NodeJS.ProcessEnv | undefined> = [];
+      recoveryOwnerBootstrapTestHooks.spawn(((_file: string, _args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+        environments.push(options.env);
+        throw new Error('spawn failed');
+      }) as any);
+      const client = createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true,
+        minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
+      await client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1',
+        requestId: 'child-marker-request', instanceId: INSTANCE_ID, timeoutMs: 100 });
+      expect(environments.map(env => env?.OMC_TEAM_RUNTIME_INSTANCE_ID)).toEqual([INSTANCE_ID]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed when the child identity is missing or reused', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-child-identity-'));
     try {
