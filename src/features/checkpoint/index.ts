@@ -1453,8 +1453,10 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
 }
 
 /**
- * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone stays out:
- * it would come back as a staged empty file. Each flag has its own try, so a failure of one does not skip the other.
+ * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone (ENOENT,
+ * ENOTDIR) stays out: it would come back as a staged empty file. An intent-to-add entry whose file exists but cannot be stat'ed (EACCES)
+ * comes back as recorded, without the flag: the file may still hold content, and the index then carries the empty blob until the file is
+ * added again. Each step has its own try, so a failure of one does not skip the others.
  */
 function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags): void {
   const put = (records: readonly Buffer[]): void => {
@@ -1468,19 +1470,28 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
   put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
   // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
   const intentToAdd = new Map<string, Buffer[]>();
+  const unstatable: Buffer[] = [];
   for (const record of dropped) {
     if (!flags.intentToAdd.has(nameOf(record))) continue;
-    // A file that cannot be stat'ed (EACCES, ENOTDIR, ...) is treated like a missing one, so the other entries still restore.
     let stats: Stats | undefined;
     try {
       stats = lstatSync(join(repo.cwd, nameOf(record)), { throwIfNoEntry: false });
-    } catch {
+    } catch (error) {
+      // ENOENT and ENOTDIR mean the file is gone. Any other failure (EACCES under a directory without search permission) leaves it there,
+      // so its entry comes back as recorded.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") unstatable.push(record);
       continue;
     }
     if (stats === undefined || !(stats.isFile() || stats.isSymbolicLink())) continue;
     const mode = record.toString("latin1", 0, 6);
     const chmod = !stats.isFile() ? "" : mode === "100755" ? "--chmod=+x" : mode === "100644" ? "--chmod=-x" : "";
     intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
+  }
+  try {
+    put(unstatable);
+  } catch {
+    /* the first error is the one to report; the flags below still restore */
   }
   for (const [chmod, records] of intentToAdd) {
     try {

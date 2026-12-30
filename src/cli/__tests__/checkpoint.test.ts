@@ -363,4 +363,34 @@ describe('omc checkpoint rollback', () => {
     expect(git(dir, ['ls-files', '--', 'big.bin'])).toBe('big.bin');
     expect(git(dir, ['ls-files', '-t', '--', 'other/tracked.txt'])).toMatch(/^S /);
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps the entries of intent-to-add files whose directory loses its permissions during the restore, when the restore fails', async () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, 'sub'));
+    writeFileSync(join(dir, 'sub', 'a.txt'), '0123456789');
+    writeFileSync(join(dir, 'root.txt'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    const [entry] = listCheckpoints(dir);
+    git(dir, ['add', '-N', 'sub/a.txt', 'root.txt']);
+    // The smudge filter runs while `git restore` writes base.txt, after the plan has read the disk: it takes the directory's permissions away and fails.
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
+    git(dir, ['config', 'filter.failing.clean', 'cat']);
+    git(dir, ['config', 'filter.failing.smudge', 'chmod 000 sub && false']);
+    git(dir, ['config', 'filter.failing.required', 'true']);
+    writeFileSync(join(dir, 'base.txt'), 'v2\n');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      await runCheckpoint(dir, ['rollback', entry.id, '--force']);
+    } finally {
+      chmodSync(join(dir, 'sub'), 0o755);
+    }
+
+    expect(process.exitCode).toBe(1);
+    expect(output(error)).toContain('git restore failed');
+    // The entry under the directory without permissions comes back as recorded; the root file keeps its intent-to-add flag.
+    expect(git(dir, ['ls-files', '--', 'sub/a.txt'])).toBe('sub/a.txt');
+    expect(git(dir, ['ls-files', '--', 'root.txt'])).toBe('root.txt');
+    expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A'])).toBe('root.txt');
+  });
 });
