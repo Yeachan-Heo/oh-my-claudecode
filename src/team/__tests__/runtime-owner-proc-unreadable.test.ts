@@ -21,7 +21,7 @@ vi.mock('node:fs', async (importOriginal) => {
         return stale;
       }
       if (fault.extraProcEntries && String(args[0]) === '/proc') {
-        return [...(realReaddirSync(...args) as string[]), ...fault.extraProcEntries];
+        return [...(realReaddirSync(...args) as unknown as string[]), ...fault.extraProcEntries];
       }
       return realReaddirSync(...args);
     }) as typeof realReaddirSync,

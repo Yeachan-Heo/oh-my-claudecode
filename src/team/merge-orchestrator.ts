@@ -2149,8 +2149,9 @@ export async function startMergeOrchestrator(
         // report a Git failure like any other and retry on the next poll.
         const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, result.mergeCommit, leaderBranchName);
         if (pendingRecord === 'failed') throw new Error('merged_tip_ref_failed');
+        // An unreadable leader may hold the merge, so its record stays pending and is settled from Git's evidence later.
         const dropPending = (): void => {
-          if (pendingRecord === 'pending') unpinMergedTip(config.repoRoot, config.teamName, workerSha);
+          if (pendingRecord === 'pending' && !mergePublicationUnknown) unpinMergedTip(config.repoRoot, config.teamName, workerSha);
         };
         let landed: LeaderAdvance;
         try {
@@ -2166,7 +2167,14 @@ export async function startMergeOrchestrator(
             },
           );
         } catch (err) {
-          dropPending();
+          // Git can report a failure after the update landed. Drop the record only when the leader is known not to hold it.
+          try {
+            const leaderNow = gitRevParseHead(config.repoRoot, leaderBranchName);
+            if (isAncestor(result.mergeCommit, leaderNow)) mergePublicationUnknown = true;
+            else dropPending();
+          } catch {
+            mergePublicationUnknown = true;
+          }
           throw err;
         }
         // A hook or checkout error can still leave the leader ref at the merge commit, and a

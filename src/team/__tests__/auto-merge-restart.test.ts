@@ -100,7 +100,6 @@ describe('M6: restart recovery', () => {
   function savedState() {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
       lastShas: Record<string, string>;
-      lastShas: Record<string, string>;
       verified?: {
         bases: Record<string, string>;
         pendingBases?: Record<string, { baseSha: string; originalSha?: string }>;

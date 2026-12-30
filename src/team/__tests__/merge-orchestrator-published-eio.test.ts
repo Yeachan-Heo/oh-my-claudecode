@@ -10,23 +10,32 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const fault = vi.hoisted(() => ({
   armed: false,
   failAfterUpdateRef: false,
+  leaderUnreadableAfterFailure: false,
+  leaderUnreadable: false,
   triggers: 0,
 }));
 
 function wrapExecFileSync(actual: { execFileSync: typeof execFileSync }): typeof execFileSync {
   const realExecFileSync = actual.execFileSync;
   return ((...args: Parameters<typeof realExecFileSync>) => {
-    const [command, commandArgs] = args as [string, string[] | undefined];
-    if (command === 'git' && fault.armed && commandArgs?.[0] === 'rev-parse'
-        && commandArgs.length === 2 && commandArgs[1]?.startsWith('refs/heads/')) {
+    const [command, commandArgs, options] = args as [string, string[] | undefined, { input?: unknown } | undefined];
+    const readsLeader = command === 'git' && commandArgs?.[0] === 'rev-parse'
+      && commandArgs.length === 2 && commandArgs[1]?.startsWith('refs/heads/');
+    if (fault.leaderUnreadable && readsLeader) {
+      throw Object.assign(new Error('EIO: injected leader-tip read failure'), { code: 'EIO' });
+    }
+    if (fault.armed && readsLeader) {
       fault.armed = false;
       fault.triggers += 1;
       throw Object.assign(new Error('EIO: injected leader-tip read failure'), { code: 'EIO' });
     }
     const result = realExecFileSync(...args);
-    if (command === 'git' && commandArgs?.[0] === 'update-ref') {
+    // Updates of the private merged-tip refs are not leader updates.
+    if (command === 'git' && commandArgs?.[0] === 'update-ref'
+        && (commandArgs.some(arg => arg.startsWith('refs/heads/')) || String(options?.input ?? '').includes('update refs/heads/'))) {
       if (fault.failAfterUpdateRef) {
         fault.failAfterUpdateRef = false;
+        fault.leaderUnreadable = fault.leaderUnreadableAfterFailure;
         fault.triggers += 1;
         throw Object.assign(new Error('EIO: injected failure after leader ref update'), { code: 'EIO' });
       }
@@ -55,6 +64,8 @@ describe('published merge base across a leader-tip read failure', () => {
   afterEach(async () => {
     fault.armed = false;
     fault.failAfterUpdateRef = false;
+    fault.leaderUnreadableAfterFailure = false;
+    fault.leaderUnreadable = false;
     fault.triggers = 0;
     try {
       await handle?.drainAndStop();
@@ -194,6 +205,30 @@ describe('published merge base across a leader-tip read failure', () => {
     expect(isAncestorOfLeader(repoRoot, config.leaderBranch, workerSha)).toBe(true);
     expect(persistedState(repoRoot, teamName).verified?.bases?.['worker-1']).toBe(workerSha);
     expect(persistedState(repoRoot, teamName).verified?.retiredBases?.['worker-1']).toBeUndefined();
+  }, 30_000);
+
+  it('keeps the merged-tip record when the leader cannot be read after the update', async () => {
+    const teamName = `published-eio-unknown-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, config, workerSha } = await setup(teamName);
+    const leaderRef = `refs/heads/${config.leaderBranch}`;
+    fault.failAfterUpdateRef = true;
+    fault.leaderUnreadableAfterFailure = true;
+
+    await handle!.pollOnce();
+    expect(fault.triggers).toBe(1);
+    fault.leaderUnreadable = false;
+    expect(isAncestorOfLeader(repoRoot, config.leaderBranch, workerSha)).toBe(true);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/')).toContain(workerSha);
+
+    // The leader undoes the merge. Neither this owner nor its successor may bring it back.
+    git(repoRoot, 'update-ref', leaderRef, base);
+    await handle!.pollOnce();
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(base);
+    await handle!.drainAndStop();
+    handle = await startMergeOrchestrator(config);
+    await handle.registerWorker('worker-1', base);
+    await handle.pollOnce();
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(base);
   }, 30_000);
 
   it('treats a moved result as published when the ref already holds the merge commit', async () => {
