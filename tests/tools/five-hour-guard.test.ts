@@ -1203,19 +1203,6 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
     expect(r.stdout, 'the warning is said where the pause begins').toMatch(/WARNING \(pause-no-account\)/);
   });
 
-  it('a five-hour pause that ends by its resume time on a reading of another account says so in the RESUMED line', async () => {
-    const f = fixture('account-other-end', { cache: { pct: 97, resetMs: Date.now() + HOUR_MS } });
-    await guardOnce(f);
-    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
-    const st = readJson(f.state);
-    st.since = now() - 5;
-    st.resume_at = now() - 1;   // the resume time is over
-    writeFileSync(f.state, JSON.stringify(st), 'utf8');
-    writeCache(f, { pct: 97, resetMs: Date.now() + HOUR_MS, extra: { credentialIdentity: OTHER_ACCOUNT } });
-    const r = await guardOnce(f);
-    expect(readText(f.log) + r.stdout, 'the end is said to come from a reading of another account').toMatch(/RESUMED \(reset time reached \(usage cache of another account, fail-open\)\): pause file removed/);
-  });
-
   it('a reading of another account neither lifts nor extends a pause in force: a low reading keeps it, and a high reading with a later reset does not slip its resume time', async () => {
     // a reset 30 s ahead, not 3 s: a slow machine must still see the pause begin before its reset time
     const f = fixture('account-other-reading', { cache: { pct: 97, resetMs: Date.now() + 30e3 } });
@@ -1228,6 +1215,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
       expect(existsSync(f.pause), 'a low reading of another account does not lift the pause').toBe(true);
       writeCache(f, { pct: 99, resetMs: Date.now() + 40e3, extra: { credentialIdentity: OTHER_ACCOUNT } });   // later than the resume time of the pause
       await waitFor(() => /RESUMED \(reset time reached/.test(readText(f.log)), 45000, 'the release at the resume time');
+      expect(readText(f.log), 'the reason names the other account').toMatch(/RESUMED \(reset time reached \(usage cache of another account, fail-open\)\)/);
       expect(readText(f.log), 'a high reading of another account does not extend the pause').not.toMatch(/reset slipped/);
       expect(now(), 'released at the resume time, not before').toBeGreaterThanOrEqual(resumeAt - 0.05);
     } finally { await stopGuard(g); }
@@ -7582,6 +7570,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard hook', { timeout: 9000
     expect(await hookPasses(f, 'other0001', withEnv({ ANTHROPIC_AUTH_TOKEN: 'token-test-0000' })), 'auth token').toBe(true);
     expect(await hookPasses(f, 'other0001', withEnv({ CLAUDE_CODE_USE_FOUNDRY: '1' })), 'Foundry flag').toBe(true);
     expect(await hookHeld(f, 'other0001', withEnv({ ANTHROPIC_API_KEY: '  ', ANTHROPIC_AUTH_TOKEN: '' })), 'blank values hold').toBe(true);
+    writePause(f, { account: omcIdentity({ CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test-0000' }) });
     expect(await hookHeld(f, 'other0001', withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test-0000' })), 'a subscription token holds').toBe(true);
   });
 
