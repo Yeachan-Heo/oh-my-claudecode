@@ -182,6 +182,10 @@ describe('readRtf double-byte characters whose second byte is plain text', () =>
     expect(rtfText(`{\\rtf1\\ansi\\ansicpg${codepage}\\'${byte}\\'83R}`).endsWith(expected)).toBe(true);
   });
 
+  it('reads the Windows-1252 characters that Latin-1 does not have', () => {
+    expect(rtfText("{\\rtf1\\ansi\\ansicpg1252 \\'93a\\'94 \\'80\\'92}")).toBe('\u201ca\u201d \u20ac\u2019');
+  });
+
   it('keeps Western text as it is', () => {
     expect(rtfText("{\\rtf1\\ansi\\ansicpg1252 caf\\'e9s \\'83R}")).toBe('cafés ƒR');
   });

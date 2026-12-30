@@ -284,5 +284,7 @@ function endsInLeadByte(bytes: number[], codepage: number): boolean {
 /** A code page that is not in CODEPAGE_LABELS is read as Windows-1252, so the rest of the text is still shown. */
 function decodeBytes(bytes: number[], codepage: number): string {
   const label = CODEPAGE_LABELS.get(codepage) ?? 'windows-1252';
-  return new TextDecoder(label).decode(Uint8Array.from(bytes));
+  const decoder = new TextDecoder(label);
+  // Some Node versions decode Windows-1252 as Latin-1, which loses 0x80 to 0x9f, unless the text is decoded as a stream.
+  return decoder.decode(Uint8Array.from(bytes), { stream: true }) + decoder.decode();
 }
