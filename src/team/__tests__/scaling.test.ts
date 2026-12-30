@@ -511,6 +511,53 @@ describe('scaleUp duplicate worker guard', () => {
     ]);
   });
 
+  it('preserves a task created while scale-up is spawning its worker', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    tmuxSessionMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (
+      _session: string,
+      ownership: { paneId: string },
+      launchConfig: { teamName: string; workerName: string; provider: string; instanceId?: string },
+    ) => {
+      const nextRevision = (config.state_revision ?? 0) + 1;
+      config = {
+        ...config,
+        next_task_id: (config.next_task_id ?? 2) + 1,
+        state_revision: nextRevision,
+        ...(config.active_scale_up
+          ? { active_scale_up: { ...config.active_scale_up, state_revision: nextRevision } }
+          : {}),
+      };
+      return {
+        ownership,
+        provider: launchConfig.provider,
+        attempt: {
+          attempt_id: `attempt-${ownership.paneId}`,
+          instance_id: launchConfig.instanceId,
+          currentPath: '/tmp/current',
+          decisionPath: '/tmp/decision',
+          startedPath: '/tmp/started',
+        },
+      };
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
+    expect(config.next_task_id).toBe(3);
+    expect(config.workers).toEqual([
+      expect.objectContaining({ name: 'worker-1' }),
+      expect.objectContaining({ name: 'worker-2', pane_id: '%12', operational_state: 'active' }),
+    ]);
+    expect(config.active_scale_up).toBeUndefined();
+  });
+
   it('starts a scaled-up worker in the leader directory when scale-up runs from the repository root', async () => {
     execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
     // beforeEach seeded the instance while cwd was not a repository, under the non-git state root.
