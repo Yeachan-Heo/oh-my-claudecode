@@ -15,6 +15,7 @@ import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
@@ -1961,6 +1962,31 @@ async function pruneSessionJournalsAtStart(omcRoot) {
 }
 
 /**
+ * Retention of the hooks' Node compile cache (scripts/lib/compile-cache.mjs): once a day, the default directory only.
+ */
+async function pruneCompileCacheAtStart() {
+  try {
+    const { pruneCompileCache } = await import(pathToFileURL(join(__dirname, 'lib', 'compile-cache.mjs')).href);
+    pruneCompileCache();
+  } catch {
+    // Retention is advisory: session start goes on.
+  }
+}
+
+/**
+ * Retention of the once-per-session advisory marks (scripts/lib/advisory-marks.mjs): the sessions not written for 30 days, once a day.
+ * The starting session is never removed. A failure leaves session start unchanged.
+ */
+async function sweepSessionAdvisoriesAtStart(configDir, sessionId) {
+  try {
+    const { sweepSessionAdvisories } = await import(pathToFileURL(join(__dirname, 'lib', 'advisory-marks.mjs')).href);
+    sweepSessionAdvisories(configDir, sessionId);
+  } catch {
+    // Retention is advisory: session start goes on.
+  }
+}
+
+/**
  * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
  * Printed once per session here; per-prompt hooks and the HUD do not print it.
  * Returns the notice text or null; any failure leaves session start unchanged.
@@ -2517,6 +2543,17 @@ function exitIfHandoverAbandoned() {
   if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
 }
 
+// The advisories the PostToolUse verifier showed once per session are shown again after a compact or clear, since the host dropped
+// the text they were in. Only the main session's marks are removed (scripts/lib/advisory-marks.mjs keeps the agent reminder's mark):
+// a subagent's marks and the session flags stay. A failure leaves the session start as it is.
+function clearSessionAdvisories(configDir, sessionId) {
+  try {
+    clearMainSessionMarks(configDir, sessionId);
+  } catch {
+    // never breaks the session start
+  }
+}
+
 async function main() {
   // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
@@ -2549,6 +2586,9 @@ async function main() {
       } catch {
         // never breaks the hook
       }
+    }
+    if ((data.source === 'compact' || data.source === 'clear') && deltaSessionId) {
+      clearSessionAdvisories(configDir, deltaSessionId);
     }
     const directory = validateCwd(rawDirectory);
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
@@ -2696,6 +2736,8 @@ async function main() {
     }
     // Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
     await pruneSessionJournalsAtStart(omcRoot);
+    await pruneCompileCacheAtStart();
+    await sweepSessionAdvisoriesAtStart(configDir, sessionId);
     // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
     // lives in integrityStateDir() (OMC_STATE_DIR, else ~/.omc), so it does not depend on the project.
     if (hookIntegrityMode(process.env)) {

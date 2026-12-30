@@ -2188,6 +2188,8 @@ describe('omc ask copilot', () => {
 
       expect(result.status).toBe(1);
       expect(result.stderr).toContain('OMC_COPILOT_CLI=1');
+      expect(result.stderr).not.toMatch(/^\s+at /m);
+      expect(result.stderr).not.toContain('throw error');
       expect(existsSync(argvPath)).toBe(false);
     } finally {
       rmSync(wd, { recursive: true, force: true });

@@ -15,7 +15,7 @@ import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
 import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
-import { validateTeamName } from "./team-name.js";
+import { sanitizeName, validateTeamName } from "./team-name.js";
 import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import {
   captureHerdrWorkerPane,
@@ -63,6 +63,8 @@ import {
   type ProcessIdentityObservation,
 } from "./team-owner-epoch.js";
 import { getNativeContainedFs } from "../graph/runtime/native-contained-fs.js";
+import { ensureContainedFsAddon } from "../installer/contained-fs-addon.js";
+import { getPackageDir } from "../utils/package-dir.js";
 import {
   describeStartupReadyTimeout,
   resolveStartupReadyTimeoutMs,
@@ -79,6 +81,8 @@ import {
   type ClaudeStartupDialogKind,
   type PaneTrustPromptKind,
 } from "./pane-readiness.js";
+
+export { sanitizeName };
 
 export {
   detectPaneTrustPromptKind,
@@ -2410,23 +2414,6 @@ export function validateTmux(hasTmuxContext = false): void {
   }
 }
 
-/** Sanitize name to prevent tmux command injection (alphanum + hyphen only) */
-export function sanitizeName(name: string): string {
-  const sanitized = name.replace(/[^a-zA-Z0-9-]/g, "");
-  if (sanitized.length === 0) {
-    throw new Error(
-      `Invalid name: "${name}" contains no valid characters (alphanumeric or hyphen)`,
-    );
-  }
-  if (sanitized.length < 2) {
-    throw new Error(
-      `Invalid name: "${name}" too short after sanitization (minimum 2 characters)`,
-    );
-  }
-  // Truncate to safe length for tmux session names
-  return sanitized.slice(0, 50);
-}
-
 /** Build session name: "omc-team-{teamName}-{workerName}" */
 export function sessionName(teamName: string, workerName: string): string {
   return `${TMUX_SESSION_PREFIX}-${sanitizeName(teamName)}-${sanitizeName(workerName)}`;
@@ -2967,8 +2954,13 @@ export async function createTeamSession(
   // before it can touch a server. Native-unavailable platforms must not leave
   // an empty private server held without an ownership token. CMUX has its own
   // provider identity and is intentionally excluded.
-  if (!inCmux && !herdrBackend && !currentStrictProcessStartIdentity()) {
-    throw strictIdentityUnavailableError(process.platform);
+  if (!inCmux && !herdrBackend) {
+    // A plugin install has no native addon on macOS: native/*.node is git-ignored and npm postinstall does not run.
+    // Build it before the strict identity probe refuses, so omc team works without a prior omc setup.
+    ensureContainedFsAddon(getPackageDir(), (message) => console.error(message));
+    if (!currentStrictProcessStartIdentity()) {
+      throw strictIdentityUnavailableError(process.platform);
+    }
   }
   let tmuxServerIdentity: TmuxServerIdentity | undefined;
   let freshDetachedServerIdentity: TmuxServerIdentity | undefined;

@@ -9,6 +9,13 @@ export declare class ToolTaskTimeoutError extends Error {
     constructor(task: string, timeoutMs: number);
 }
 /**
+ * A child process that ended without a reply: it was killed by a signal, or it exited with no result on its output. Its
+ * task may have stopped the child (a crash of the native code it runs); a child that could not start is another error.
+ */
+export declare class ChildCrashedError extends Error {
+    constructor(task: string, code: number | null, signal: NodeJS.Signals | null);
+}
+/**
  * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
  * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`. OMC_TOOL_WORKER_SCRIPT
  * names another bundle built elsewhere; the tests use it for a worker built into a temporary directory.
@@ -24,9 +31,9 @@ export declare function runInWorker(task: string, payload: unknown, timeoutMs: n
  * Runs `task` with `payload` in a child process of the tool worker bundle and resolves with its result. The payload and
  * the result travel as JSON. A run still going after `timeoutMs` is killed (SIGKILL), and the promise rejects only once
  * the child has exited, so a task that cannot be interrupted in-process (a synchronous native call) cannot outlive its
- * limit. The next call starts a new child.
+ * limit. An abort of `signal` kills the child the same way and rejects with the abort. The next call starts a new child.
  */
-export declare function runInChildProcess(task: string, payload: unknown, timeoutMs: number): Promise<unknown>;
+export declare function runInChildProcess(task: string, payload: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown>;
 /**
  * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
  * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.

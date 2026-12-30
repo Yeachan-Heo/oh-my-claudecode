@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Reflect
@@ -26,7 +28,7 @@ skill edits or new skills before the lessons evaporate.
 ## When not to use
 
 - routine sessions with nothing anomalous — reflection on nothing is noise
-- the user wants a summary of what happened — `ketchup` does that
+- the user wants a summary of what happened — load `ketchup` through `skill-router` for that
 
 ## Workflow
 
@@ -66,8 +68,9 @@ skill edits or new skills before the lessons evaporate.
    once is a note; one that applies every session is a skill edit.
 4. **Route each finding**: for each surviving recurring lesson, propose the
    concrete edit -- which skill file, which section, what wording -- or a
-   proposal for a new skill via `skillify`. Human-ruling wording stays
-   verbatim, attributed to its source (`why` skill's evidence tiers).
+   proposal for a new skill via `skillify` (load it through `skill-router`).
+   Human-ruling wording stays verbatim, attributed to its source (`why`
+   skill's evidence tiers; load `why` through `skill-router`).
 5. **Report** the findings and the proposed edits as Accepted (problem,
    proposal, skill), Rejected (reason), and Backlog; apply an edit only with
    the user's go -- reflection proposes, the user disposes.

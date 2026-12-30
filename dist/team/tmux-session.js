@@ -13,7 +13,7 @@ import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
 import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
-import { validateTeamName } from "./team-name.js";
+import { sanitizeName, validateTeamName } from "./team-name.js";
 import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import { captureHerdrWorkerPane, ensureHerdrServer, herdrClosePane, herdrCloseWorkspace, herdrCreateTeamWorkspace, herdrCreateWorkerTab, herdrPaneWorkspaceMembership, herdrRunPaneCommand, herdrSendKey, herdrSendPrompt, herdrWorkspaceIdFromPaneId, herdrWorkspaceIdFromSessionTarget, isHerdrWorkerAlive, } from "./herdr-session.js";
 import { tmuxExec, tmuxExecAsync, tmuxShell, tmuxCmdAsync, } from "../cli/tmux-utils.js";
@@ -21,8 +21,11 @@ import { cmuxCaptureSurface, cmuxExecAsync, cmuxSendSurface, cmuxSendSurfaceKey,
 import { isValidTeamInstanceId, isValidTmuxServerIdentity, } from "./types.js";
 import { currentStrictProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity, } from "./team-owner-epoch.js";
 import { getNativeContainedFs } from "../graph/runtime/native-contained-fs.js";
+import { ensureContainedFsAddon } from "../installer/contained-fs-addon.js";
+import { getPackageDir } from "../utils/package-dir.js";
 import { describeStartupReadyTimeout, resolveStartupReadyTimeoutMs, } from "./ready-timeout.js";
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneHasStartupBanner, paneHasTrustPrompt, paneLooksReady, claudeDialogFocus, detectClaudeStartupDialog, startupActivitySignal, } from "./pane-readiness.js";
+export { sanitizeName };
 export { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, };
 import { awaitWorkerLaunchAcknowledgement, awaitWorkerLaunchProviderStarted, buildProviderEnvironment, cleanupWorkerLaunchTransport, isWorkerLaunchAttemptAccepted, isWorkerLaunchAttemptCurrent, materializeWorkerLaunchTransport, observeWorkerLaunchProvider, prepareWorkerLaunchAttempt, readWorkerLaunchBinaryAttestationFailure, retireAndCleanupCurrentWorkerLaunchAttempt, revokeWorkerLaunchAttempt, } from "./worker-launch-ack.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
@@ -1755,18 +1758,6 @@ export function validateTmux(hasTmuxContext = false) {
             "  Windows: winget install psmux");
     }
 }
-/** Sanitize name to prevent tmux command injection (alphanum + hyphen only) */
-export function sanitizeName(name) {
-    const sanitized = name.replace(/[^a-zA-Z0-9-]/g, "");
-    if (sanitized.length === 0) {
-        throw new Error(`Invalid name: "${name}" contains no valid characters (alphanumeric or hyphen)`);
-    }
-    if (sanitized.length < 2) {
-        throw new Error(`Invalid name: "${name}" too short after sanitization (minimum 2 characters)`);
-    }
-    // Truncate to safe length for tmux session names
-    return sanitized.slice(0, 50);
-}
 /** Build session name: "omc-team-{teamName}-{workerName}" */
 export function sessionName(teamName, workerName) {
     return `${TMUX_SESSION_PREFIX}-${sanitizeName(teamName)}-${sanitizeName(workerName)}`;
@@ -2116,8 +2107,13 @@ export async function createTeamSession(teamName, workerCount, cwd, options = {}
     // before it can touch a server. Native-unavailable platforms must not leave
     // an empty private server held without an ownership token. CMUX has its own
     // provider identity and is intentionally excluded.
-    if (!inCmux && !herdrBackend && !currentStrictProcessStartIdentity()) {
-        throw strictIdentityUnavailableError(process.platform);
+    if (!inCmux && !herdrBackend) {
+        // A plugin install has no native addon on macOS: native/*.node is git-ignored and npm postinstall does not run.
+        // Build it before the strict identity probe refuses, so omc team works without a prior omc setup.
+        ensureContainedFsAddon(getPackageDir(), (message) => console.error(message));
+        if (!currentStrictProcessStartIdentity()) {
+            throw strictIdentityUnavailableError(process.platform);
+        }
     }
     let tmuxServerIdentity;
     let freshDetachedServerIdentity;

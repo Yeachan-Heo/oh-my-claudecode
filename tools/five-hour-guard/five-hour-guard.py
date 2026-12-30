@@ -3290,6 +3290,9 @@ def main():
             except Exception as e:   # the pause file stays (the state keeps the pause, the next tick tries again) or the state file cannot be written
                 log(f'ERROR: cannot leave the stored pause cleanly at start, the next tick tries again: {e!r}')
     else:
+        if not any_active(state) and not drop_leftover_pause():   # a leftover pause file without state must not hold anything
+            log(f'ERROR: cannot remove the leftover pause file {PAUSE_FILE}: stopping, the service manager starts the guard again')
+            return 1
         log(f'guard start (threshold {A.threshold:g} %, margin {A.margin:.0f} s, exclude {EXCLUDE})')
         if WEEKLY_ENABLED or MODEL_WEEKLY_ENABLED:
             line = usage_line(read_usage())
@@ -3298,9 +3301,6 @@ def main():
         hook_check('start')
         if any_active(state):   # a weekly or model pause in force across the restart: the pause file stays
             log(f'start during a pause (weekly or model buckets), resume at {ts(latest_resume(state))}')
-        elif not drop_leftover_pause():   # a leftover pause file without state must not hold anything
-            log(f'ERROR: cannot remove the leftover pause file {PAUSE_FILE}: stopping, the service manager starts the guard again')
-            return 1
     try:
         while not STOP:
             started = time.monotonic()

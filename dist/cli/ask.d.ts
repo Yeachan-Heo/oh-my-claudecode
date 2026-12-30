@@ -13,4 +13,5 @@ export declare function getPackageRoot(): string;
 export declare function parseAskArgs(args: readonly string[]): ParsedAskArgs;
 export declare function resolveAskAdvisorScriptPath(packageRoot?: string, env?: NodeJS.ProcessEnv): string;
 export declare function askCommand(args: string[]): Promise<void>;
+export declare function runAskCommand(args: string[]): Promise<void>;
 export {};

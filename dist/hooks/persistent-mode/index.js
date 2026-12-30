@@ -9,9 +9,10 @@
  * Priority order: Ralph > Todo Continuation
  */
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, unlinkSync, statSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { constants, existsSync, readFileSync, unlinkSync, statSync, fstatSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { join } from 'path';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
@@ -682,11 +683,47 @@ const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
- * tool_use, a codex command, the tool_result that answers one, or the message
- * that hands a subagent's report back; everything else in a multi-megabyte
+ * tool_use, a codex command, the tool_result that answers one, the message
+ * that hands a subagent's report back, or the task notification that completes
+ * a background run; everything else in a multi-megabyte
  * transcript is skipped without parsing.
  */
-const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"'];
+const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"', '<task-notification>'];
+// The line a background Bash run returns at once names its task id and the output file it writes. The tool result carries both
+// as fields as well, and the fields win. A run that hit its time limit is moved to the background under its own sentence, and a
+// run the user moved there by hand under another. The output path ends before ". You will be notified", or at the line's end,
+// and the period that ends a sentence is not part of it.
+const BACKGROUND_BASH_TASK_ID = /(?:Command running in background with ID: |moved to the background \(ID: |manually backgrounded by user with ID: )([A-Za-z0-9_-]{1,128})/;
+const BACKGROUND_BASH_OUTPUT_PATH = /Output is being written to: (.+?)(?:\. You will be notified|$)/m;
+const TASK_NOTIFICATION_ID = /<task-id>([^<\n]+)<\/task-id>/;
+const TASK_NOTIFICATION_STATUS = /<status>([^<\n]+)<\/status>/;
+/**
+ * The task id and the output file of a background Bash run; null when either is missing. The tool result's fields come first,
+ * then the launch line.
+ */
+function backgroundLaunchOf(text, toolUseResult) {
+    const fieldTaskId = toolUseResult?.backgroundTaskId;
+    const taskId = typeof fieldTaskId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(fieldTaskId.trim())
+        ? fieldTaskId.trim()
+        : BACKGROUND_BASH_TASK_ID.exec(text)?.[1];
+    const fieldOutputPath = toolUseResult?.backgroundOutputPath;
+    const sentencePath = BACKGROUND_BASH_OUTPUT_PATH.exec(text)?.[1]?.trim().replace(/\.$/, '');
+    const outputPath = typeof fieldOutputPath === 'string' && fieldOutputPath.trim() !== '' ? fieldOutputPath.trim() : sentencePath;
+    return taskId && outputPath ? { taskId, outputPath } : null;
+}
+/**
+ * The text of a task notification in a transcript entry, or null. Claude Code queues it as a command in `task-notification`
+ * mode, or stamps its origin on a message. A message the user typed, or the output of a tool, has neither mark, so text that
+ * only looks like a notification does not count.
+ */
+function taskNoticeOf(entry) {
+    const attachment = entry.attachment;
+    if (entry.type === 'attachment' && attachment?.type === 'queued_command' && attachment.commandMode === 'task-notification') {
+        return typeof attachment.prompt === 'string' ? attachment.prompt : null;
+    }
+    const content = entry.message?.content;
+    return typeof content === 'string' && entry.origin?.kind === 'task-notification' ? content : null;
+}
 function normalizeReviewerPath(subagentType) {
     if (typeof subagentType !== 'string') {
         return null;
@@ -809,6 +846,252 @@ function matchesVerificationReviewerPath(reviewerPath, verificationState) {
     const expected = verificationState?.critic_mode ?? 'architect';
     return reviewerPath === expected;
 }
+// The largest reply sidecar read for a Codex run.
+const ASK_ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
+// File mtimes come from a coarser clock than the transcript timestamps (a kernel tick, and 2 s on FAT).
+const ASK_ARTIFACT_CLOCK_SLACK_MS = 2000;
+function createAskArtifactLocator(workingDir) {
+    return { workingDir, artifactDirs: new Map() };
+}
+/**
+ * A path in the form worktree roots and paths are compared in: normalized, without a trailing separator, and with a lower-case
+ * drive letter on Windows. `pathModule` is `path.win32` to compare Windows paths on any host.
+ */
+export function normalizeWorktreePath(p, pathModule = { normalize, sep }) {
+    const normalized = pathModule.normalize(p);
+    const trimmed = normalized.replace(/[\\/]+$/, '');
+    const withoutSeparator = trimmed !== '' && !/^[A-Za-z]:$/.test(trimmed) ? trimmed : normalized;
+    return pathModule.sep === '\\'
+        ? withoutSeparator.replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase())
+        : withoutSeparator;
+}
+/** Whether `p` lies under the worktree `root`. A sibling whose name starts with the root's name does not. */
+export function isPathUnderWorktreeRoot(p, root, pathModule = { normalize, sep }) {
+    const base = normalizeWorktreePath(root, pathModule);
+    const prefix = base.endsWith(pathModule.sep) ? base : base + pathModule.sep;
+    return normalizeWorktreePath(p, pathModule).startsWith(prefix);
+}
+/** The worktrees of the repository the working tree belongs to, this one included. Empty roots when git cannot list them. */
+function listWorktreeRoots(workingDir) {
+    const roots = [normalizeWorktreePath(workingDir)];
+    try {
+        const listing = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+            cwd: workingDir,
+            encoding: 'utf-8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 5000,
+            windowsHide: true,
+        });
+        for (const line of listing.split('\n')) {
+            if (line.startsWith('worktree ')) {
+                roots.push(normalizeWorktreePath(line.slice('worktree '.length).replace(/\r$/, '')));
+            }
+        }
+    }
+    catch {
+        // Not a git worktree: only this working tree's directory counts.
+    }
+    return roots;
+}
+/**
+ * The `omc ask` artifact directory that holds `path`: the one of the worktree the path lies in, which a Codex run in a sibling
+ * worktree writes to. A path in no worktree (a state directory kept outside the tree) is looked up under this working tree.
+ */
+function askArtifactDirOf(locator, path) {
+    locator.worktreeRoots ??= listWorktreeRoots(locator.workingDir);
+    const containing = locator.worktreeRoots
+        .filter((root) => isPathUnderWorktreeRoot(path, root))
+        .sort((a, b) => b.length - a.length);
+    const root = containing[0] ?? locator.workingDir;
+    let dir = locator.artifactDirs.get(root);
+    if (dir === undefined) {
+        dir = resolve(root, getOmcRoot(root), 'artifacts', 'ask');
+        locator.artifactDirs.set(root, dir);
+    }
+    return dir;
+}
+/**
+ * Reads a regular file of at most `maxBytes`. O_NOFOLLOW refuses a symbolic link, and O_NONBLOCK keeps a FIFO from stalling
+ * the hook. Returns null when the file cannot be read under those rules.
+ */
+function readBoundedRegularFile(path, maxBytes) {
+    let fd;
+    try {
+        fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    }
+    catch {
+        return null;
+    }
+    try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.size > maxBytes) {
+            return null;
+        }
+        return { text: readFileSync(fd, 'utf8'), mtimeMs: stat.mtimeMs };
+    }
+    catch {
+        return null;
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+/**
+ * Reads one reply sidecar that a Codex critic run produced. It must be no larger than ASK_ARTIFACT_MAX_BYTES and written at
+ * or after the run was spawned (within ASK_ARTIFACT_CLOCK_SLACK_MS), so a file left by an earlier run does not count.
+ */
+function readCodexReplyFile(path, spawnedAt) {
+    const file = readBoundedRegularFile(path, ASK_ARTIFACT_MAX_BYTES);
+    return file !== null && file.mtimeMs + ASK_ARTIFACT_CLOCK_SLACK_MS >= spawnedAt ? file.text : null;
+}
+/** The output file of a background Bash run. It holds the path `omc ask` printed, read under the same size limit. */
+function readBackgroundOutput(path) {
+    if (!isAbsolute(path)) {
+        return null;
+    }
+    return readBoundedRegularFile(path, ASK_ARTIFACT_MAX_BYTES)?.text ?? null;
+}
+/**
+ * The answer of one codex artifact: the stdout in `<artifact>.reply.json`, which `omc ask` writes beside the `.md` file.
+ * Only an exit code of 0 counts. The sidecar holds no prompt, so nothing the question quoted can approve.
+ */
+function readCodexReply(artifactPath, spawnedAt) {
+    const text = readCodexReplyFile(artifactPath.replace(/\.md$/, '.reply.json'), spawnedAt);
+    if (text === null) {
+        return null;
+    }
+    let sidecar;
+    try {
+        sidecar = JSON.parse(text);
+    }
+    catch {
+        return null;
+    }
+    if (!sidecar || typeof sidecar !== 'object') {
+        return null;
+    }
+    const { exitCode, stdout } = sidecar;
+    return exitCode === 0 && typeof stdout === 'string' ? stdout : null;
+}
+/**
+ * Codex replies of one Bash run. `omc ask` prints only the path of its artifact, so the path is read from the output:
+ * it must be a `codex-*.md` directly inside the artifact directory of its worktree, and its reply comes from readCodexReply.
+ * A relative path (when OMC_STATE_DIR is relative) is resolved against the root of this working tree.
+ */
+function readCodexRunReplies(toolResultText, artifacts, spawnedAt) {
+    if (spawnedAt === null) {
+        return [];
+    }
+    const replies = [];
+    for (const line of toolResultText.split('\n')) {
+        const candidate = line.trim();
+        if (!candidate.endsWith('.md')) {
+            continue;
+        }
+        const path = resolve(artifacts.workingDir, candidate);
+        if (!basename(path).startsWith('codex-') || normalizeWorktreePath(dirname(path)) !== normalizeWorktreePath(askArtifactDirOf(artifacts, path))) {
+            continue;
+        }
+        const reply = readCodexReply(path, spawnedAt);
+        if (reply !== null) {
+            replies.push(reply);
+        }
+    }
+    return replies;
+}
+// Rejection words. REJECT and ITERATE are the critic's template (agents/critic.md, "VERDICT: [REJECT / ITERATE / APPROVE]");
+// REJECTED is the word the Ralph verification prompt asks for ("If APPROVED ... If REJECTED").
+const CODEX_REJECTION_WORDS = new Set(['REJECTED', 'REJECT', 'ITERATE']);
+// Approval words. APPROVE is the critic template's word, APPROVED the word the Ralph verification prompt asks for.
+const CODEX_APPROVAL_WORDS = new Set(['APPROVE', 'APPROVED']);
+// The words the stop gate reads on a VERDICT line, as the message for a reply with another word names them.
+const CODEX_ACCEPTED_WORDS = 'APPROVE, APPROVED, REJECT, REJECTED, ITERATE';
+const MAX_CODEX_REJECTION_FEEDBACK_CHARS = 2000;
+const CODEX_VERDICT_LABEL = /^VERDICT:/i;
+const CODEX_VERDICT_WORD = /^VERDICT:\s*\[?\s*([A-Za-z_]+)/i;
+const CODEX_NEXT_LINE_WORD = /^\[?\s*([A-Za-z_]+)/;
+const CODEX_REJECTION_START_LINE = /^(?:REJECTED|REJECT|ITERATE)(?:$|[:.,;]| - )/i;
+/** The word a bare `VERDICT:` line gives: the first word of the next non-empty line. */
+function nextNonEmptyLine(lines, index) {
+    return lines.slice(index + 1).find((line) => line !== '') ?? '';
+}
+function nextLineWord(lines, index) {
+    return CODEX_NEXT_LINE_WORD.exec(nextNonEmptyLine(lines, index))?.[1] ?? '';
+}
+/**
+ * Whether a line lists a rejecting and an approving word with `/` or `|`, as the critic template does (`REJECT / ITERATE / APPROVE`).
+ * Such a line is quoted from the prompt and gives no verdict. A list of rejecting words alone (`REJECT / ITERATE`) is a verdict. A
+ * leading `VERDICT:` label is not part of the list.
+ */
+function isVerdictTemplate(text) {
+    const options = text.replace(/^\s*VERDICT:/i, '').replace(/[[\]]/g, '').split(/\s*[/|]\s*/).map((option) => option.trim().toUpperCase());
+    return options.some((option) => CODEX_REJECTION_WORDS.has(option)) && options.some((option) => CODEX_APPROVAL_WORDS.has(option));
+}
+/**
+ * The verdict of a Codex reply. Every `*` and backtick is dropped, and `#`, `>`, `-` and spaces are trimmed from the ends of
+ * each line. Each `VERDICT:` line gives a word: the word after the label, with or without brackets (`VERDICT: [APPROVE]`), or
+ * for a bare label the first word of the next non-empty line. A line that lists a rejecting and an approving word with `/` or `|`,
+ * as the critic template does, gives none. A reply with both a rejecting and an approving word does not
+ * approve, and counts as rejected. Otherwise the last word decides: a rejecting word rejects, an approving word approves, and
+ * any other word (or an empty line) does neither. Then the reply is still open, and `unrecognized` carries that word, so the
+ * stop gate can say so. A reply without a VERDICT line keeps the rule for prose: a line that starts with a rejecting word and
+ * ends it, or continues with `:`, `.`, `,`, `;` or ` - `, rejects, and otherwise the reply approves. Prose such as "No critical
+ * issues found." or "Rejected inputs are handled correctly." does not reject. A rejection carries the reply's text with its
+ * findings, cut to MAX_CODEX_REJECTION_FEEDBACK_CHARS so that a long reply cannot bloat the state or the continuation message.
+ */
+function codexReplyVerdict(text) {
+    const lines = text.split('\n').map((raw) => raw.replace(/[*`]/g, '').replace(/^[\s#>-]+|[\s#>-]+$/g, ''));
+    const words = [];
+    lines.forEach((line, index) => {
+        if (!CODEX_VERDICT_LABEL.test(line)) {
+            return;
+        }
+        const bare = line.slice('VERDICT:'.length).replace(/[\s[\]]/g, '') === '';
+        if (isVerdictTemplate(bare ? nextNonEmptyLine(lines, index) : line)) {
+            return;
+        }
+        words.push((bare ? nextLineWord(lines, index) : (CODEX_VERDICT_WORD.exec(line)?.[1] ?? '')).toUpperCase());
+    });
+    if (words.length > 0) {
+        const last = words[words.length - 1] ?? '';
+        const rejected = () => ({ rejected: true, approves: false, feedback: truncatePromptForEcho(text, MAX_CODEX_REJECTION_FEEDBACK_CHARS - 1), unrecognized: null });
+        if (words.some((word) => CODEX_REJECTION_WORDS.has(word)) && words.some((word) => CODEX_APPROVAL_WORDS.has(word))) {
+            return rejected();
+        }
+        if (CODEX_REJECTION_WORDS.has(last)) {
+            return rejected();
+        }
+        if (CODEX_APPROVAL_WORDS.has(last)) {
+            return { rejected: false, approves: true, feedback: '', unrecognized: null };
+        }
+        return { rejected: false, approves: false, feedback: '', unrecognized: last };
+    }
+    if (lines.some((line) => CODEX_REJECTION_START_LINE.test(line))) {
+        return { rejected: true, approves: false, feedback: truncatePromptForEcho(text, MAX_CODEX_REJECTION_FEEDBACK_CHARS - 1), unrecognized: null };
+    }
+    return { rejected: false, approves: true, feedback: '', unrecognized: null };
+}
+/** The line the stop gate gives when the newest Codex reply has a VERDICT word it does not read. */
+function unrecognizedVerdictNotice(word) {
+    const shown = word === '' ? '(empty)' : `"${word}"`;
+    return `[CODEX VERDICT NOT RECOGNIZED] The newest Codex reply has the verdict ${shown}, which the stop gate does not read. Put one of these words on the VERDICT line: ${CODEX_ACCEPTED_WORDS}. Until then the verification keeps waiting.`;
+}
+/**
+ * Index of the Codex reply that decides, or -1: the one whose run was spawned last. The spawn time counts, not the time the
+ * run finished, so a background run that completes first does not overtake a later run. Only Codex replies are considered.
+ */
+function latestCodexIndex(outputs) {
+    let latest = -1;
+    let latestAt = -Infinity;
+    outputs.forEach((output, index) => {
+        const at = output.spawnedAt ?? -Infinity;
+        if (output.codex === true && at >= latestAt) {
+            latest = index;
+            latestAt = at;
+        }
+    });
+    return latest;
+}
 /**
  * Reviewer-authored tool results and hand-backs in the scanned window, in
  * transcript order. Each output carries the time its reviewer was spawned, so a
@@ -816,7 +1099,7 @@ function matchesVerificationReviewerPath(reviewerPath, verificationState) {
  * anywhere else in the transcript must not decide the current story. Attribution
  * lives here so the two callers cannot drift apart.
  */
-function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, prefilter) {
+function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, artifacts, prefilter) {
     let content;
     try {
         content = readTranscriptTail(transcriptPath, maxBytes);
@@ -824,13 +1107,20 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
     catch {
         return [];
     }
-    if (prefilter && !prefilter(content)) {
+    // Only a Codex critic has signals outside the prefilter: its run's command line, and the task notification that completes a
+    // background run, since its reply is not in the transcript.
+    const codexMode = matchesVerificationReviewerPath('codex', verificationState);
+    if (prefilter && !prefilter(content) && !(codexMode && (content.includes('--agent-prompt') || content.includes('<task-notification>')))) {
         return [];
     }
     // tool_use id -> spawn time of the reviewer it started (null when untimed).
     const reviewerToolUses = new Map();
+    // tool_use ids of the Codex critic runs among them: their output names the artifact, and the reply is in its sidecar.
+    const codexRunToolUses = new Set();
     // reviewer agent id -> spawn time of that reviewer.
     const reviewerAgentIds = new Map();
+    // Background Codex runs not yet ended: task id -> spawn time, and the output file that names the artifact.
+    const backgroundCodexRuns = new Map();
     const outputs = [];
     for (const line of splitTranscriptLines(transcriptPath, content, maxBytes)) {
         if (!line.trim() || !REVIEWER_LINE_HINTS.some((hint) => line.includes(hint))) {
@@ -858,7 +1148,26 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
                 spawnedAt !== undefined &&
                 verificationState?.request_id &&
                 typeof text === 'string') {
-                outputs.push({ text, spawnedAt });
+                // The key names the report: the same report read on several stops is one attempt, and a second report of the same reviewer is another.
+                outputs.push({ text, spawnedAt, key: `handback:${origin.senderTaskId ?? ''}:${entry.uuid ?? entry.timestamp ?? ''}` });
+            }
+            continue;
+        }
+        // A background run completes with a task notification of its own. Its reply is read from the artifact that the output
+        // file names, and only once the run has completed. The command line that started it is never read.
+        const notice = taskNoticeOf(entry);
+        if (notice !== null) {
+            const taskId = TASK_NOTIFICATION_ID.exec(notice)?.[1]?.trim();
+            const status = TASK_NOTIFICATION_STATUS.exec(notice)?.[1]?.trim();
+            const run = codexMode && taskId ? backgroundCodexRuns.get(taskId) : undefined;
+            // Only a completed run has a reply to read. Other statuses leave nothing to read.
+            if (taskId && run && status === 'completed') {
+                backgroundCodexRuns.delete(taskId);
+                const output = readBackgroundOutput(run.outputPath);
+                const replies = output === null ? [] : readCodexRunReplies(output, artifacts, run.spawnedAt);
+                for (const reply of replies) {
+                    outputs.push({ text: reply, spawnedAt: run.spawnedAt, key: taskId, codex: true });
+                }
             }
             continue;
         }
@@ -879,6 +1188,7 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
                     const command = block.input?.command;
                     if (isCodexReviewerCommand(command) && matchesVerificationReviewerPath('codex', verificationState)) {
                         reviewerToolUses.set(block.id, at);
+                        codexRunToolUses.add(block.id);
                     }
                 }
                 continue;
@@ -890,6 +1200,18 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
             if (spawnedAt === undefined) {
                 continue;
             }
+            if (codexRunToolUses.has(block.tool_use_id)) {
+                const text = extractTranscriptText(block.content);
+                const launch = backgroundLaunchOf(text, entry.toolUseResult);
+                if (launch) {
+                    backgroundCodexRuns.set(launch.taskId, { spawnedAt, outputPath: launch.outputPath });
+                    continue;
+                }
+                for (const reply of readCodexRunReplies(text, artifacts, spawnedAt)) {
+                    outputs.push({ text: reply, spawnedAt, key: block.tool_use_id, codex: true });
+                }
+                continue;
+            }
             if (entry.toolUseResult?.agentId) {
                 reviewerAgentIds.set(entry.toolUseResult.agentId, spawnedAt);
             }
@@ -899,19 +1221,36 @@ function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, pre
             }
             const text = extractTranscriptText(block.content);
             if (text) {
-                outputs.push({ text, spawnedAt });
+                outputs.push({ text, spawnedAt, key: block.tool_use_id });
             }
         }
     }
     return outputs;
 }
-function checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationState, maxBytes = TRANSCRIPT_TAIL_BYTES) {
+function checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationState, artifacts, maxBytes = TRANSCRIPT_TAIL_BYTES) {
     // Cheap prefilter: the approval tag has to appear in the scanned window.
     // Skips JSON-parsing megabytes of transcript when no reviewer approved.
     // detectArchitectApproval() matches the marker case-insensitively, so this
     // filter has to as well or valid reviewer output would stay pending.
-    const outputs = collectReviewerOutputs(transcriptPath, verificationState, maxBytes, (content) => /verified_complete/i.test(content));
-    return outputs.some((output) => detectArchitectApproval(output.text, verificationState));
+    const outputs = collectReviewerOutputs(transcriptPath, verificationState, maxBytes, artifacts, (content) => /verified_complete/i.test(content));
+    // Of several Codex replies in the window only the latest one decides: an earlier approval does not outlive a later reply
+    // that does not approve. That reply must approve by its verdict, which the rejection check reads from the same verdict.
+    const latestCodex = latestCodexIndex(outputs);
+    const approved = outputs.some((output, index) => {
+        if (output.codex === true) {
+            return index === latestCodex
+                && detectArchitectApproval(output.text, verificationState)
+                && codexReplyVerdict(output.text).approves;
+        }
+        return detectArchitectApproval(output.text, verificationState);
+    });
+    // The word is named only for a reply spawned for the current request; an older run's reply says nothing about it.
+    const latest = latestCodex >= 0 ? outputs[latestCodex] : undefined;
+    const requestedAt = verificationState?.requested_at ? Date.parse(verificationState.requested_at) : NaN;
+    const unrecognizedVerdict = latest !== undefined && (!Number.isFinite(requestedAt) || (latest.spawnedAt ?? -Infinity) >= requestedAt)
+        ? codexReplyVerdict(latest.text).unrecognized
+        : null;
+    return { approved, unrecognizedVerdict };
 }
 function finiteNumber(value) {
     return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -991,13 +1330,14 @@ function isAwaitingConfirmation(state) {
  * `sessions/<id>/messages.json` locations are kept as a fallback for hosts
  * that still write them; nothing in OMC writes that file.
  */
-function checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath) {
+function checkArchitectApprovalInTranscript(sessionId, verificationState, artifacts, transcriptPath) {
     const claudeDir = getClaudeConfigDir();
     const candidates = [
         transcriptPath,
         join(claudeDir, 'sessions', sessionId, 'messages.json'),
     ].filter((candidate) => typeof candidate === 'string' && candidate.length > 0);
     const seen = new Set();
+    let unrecognizedVerdict = null;
     for (const candidate of candidates) {
         if (seen.has(candidate)) {
             continue;
@@ -1007,15 +1347,17 @@ function checkArchitectApprovalInTranscript(sessionId, verificationState, transc
             continue;
         }
         try {
-            if (checkReviewerAuthoredApprovalInMessages(candidate, verificationState, TRANSCRIPT_APPROVAL_SCAN_BYTES)) {
-                return true;
+            const scan = checkReviewerAuthoredApprovalInMessages(candidate, verificationState, artifacts, TRANSCRIPT_APPROVAL_SCAN_BYTES);
+            if (scan.approved) {
+                return { approved: true, unrecognizedVerdict: null };
             }
+            unrecognizedVerdict ??= scan.unrecognizedVerdict;
         }
         catch {
             continue;
         }
     }
-    return false;
+    return { approved: false, unrecognizedVerdict };
 }
 /**
  * Check for architect rejection in session transcript.
@@ -1027,7 +1369,7 @@ function checkArchitectApprovalInTranscript(sessionId, verificationState, transc
  * so reading raw transcript text would let a previous story's rejection mark
  * the story now under review as incomplete.
  */
-function checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath) {
+function checkArchitectRejectionInTranscript(sessionId, verificationState, artifacts, transcriptPath) {
     const claudeDir = getClaudeConfigDir();
     const possiblePaths = [
         transcriptPath,
@@ -1050,24 +1392,33 @@ function checkArchitectRejectionInTranscript(sessionId, verificationState, trans
                 // rather than silently dropping rejection support for those hosts.
                 const result = detectArchitectRejection(readTranscriptTail(candidate));
                 if (result.rejected) {
-                    return result;
+                    return { rejected: true, feedback: result.feedback, key: `plain:${result.feedback}` };
                 }
                 continue;
             }
-            const outputs = collectReviewerOutputs(candidate, verificationState, TRANSCRIPT_APPROVAL_SCAN_BYTES, 
+            const outputs = collectReviewerOutputs(candidate, verificationState, TRANSCRIPT_APPROVAL_SCAN_BYTES, artifacts, 
             // Same pattern set the detector uses, so the prefilter cannot reject
             // wording that detectArchitectRejection() would have accepted.
             (content) => hasRejectionSignal(content));
-            for (const output of outputs) {
+            const latestCodex = latestCodexIndex(outputs);
+            for (const [index, output] of outputs.entries()) {
+                // Of the Codex replies in the window only the latest one decides, as it does for approval.
+                if (output.codex === true && index !== latestCodex) {
+                    continue;
+                }
                 // Only a reviewer spawned at or after this request was created can answer
                 // it. A reviewer spawned earlier answered an older request, and a spawn
                 // without a timestamp cannot be placed, so neither decides this one.
                 if (sinceMs !== null && (output.spawnedAt === null || output.spawnedAt < sinceMs)) {
                     continue;
                 }
-                const result = detectArchitectRejection(output.text);
+                // A rejection costs one attempt: one already counted for this request is not applied again.
+                if (verificationState?.counted_rejections?.includes(output.key)) {
+                    continue;
+                }
+                const result = output.codex === true ? codexReplyVerdict(output.text) : detectArchitectRejection(output.text);
                 if (result.rejected) {
-                    return result;
+                    return { rejected: true, feedback: result.feedback, key: output.key };
                 }
             }
         }
@@ -1075,7 +1426,23 @@ function checkArchitectRejectionInTranscript(sessionId, verificationState, trans
             continue;
         }
     }
-    return { rejected: false, feedback: '' };
+    return { rejected: false, feedback: '', key: '' };
+}
+/**
+ * Ends a Ralph loop at its hard iteration limit: the mode is auto-disabled, and the stop is blocked once with the notice.
+ */
+function ralphHardLimitStop(workingDir, state, sessionId, ralphStatePath, hardMax) {
+    state.active = false;
+    if (!shouldWriteStateBack(ralphStatePath)) {
+        return { shouldBlock: false, message: '', mode: 'none' };
+    }
+    writeRalphState(workingDir, state, sessionId);
+    return {
+        shouldBlock: true,
+        message: `[RALPH - HARD LIMIT] Reached hard max iterations (${hardMax}). Mode auto-disabled. Restart with /oh-my-claudecode:ralph if needed.`,
+        mode: 'ralph',
+        metadata: { iteration: state.iteration, maxIterations: state.max_iterations }
+    };
 }
 /**
  * Check Ralph Loop state and determine if it should continue
@@ -1083,6 +1450,7 @@ function checkArchitectRejectionInTranscript(sessionId, verificationState, trans
  */
 async function checkRalphLoop(sessionId, directory, cancelInProgress, transcriptPath) {
     const workingDir = resolveToWorktreeRoot(directory);
+    const artifacts = createAskArtifactLocator(workingDir);
     const state = readRalphState(workingDir, sessionId);
     const ralphStatePath = sessionId
         ? resolveSessionStatePaths('ralph', sessionId, workingDir).sessionScoped
@@ -1152,6 +1520,8 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
     }
     // Check for existing verification state (architect verification in progress)
     let verificationState = readVerificationState(workingDir, sessionId);
+    // Set when the newest Codex reply has a VERDICT word the stop gate does not read; the reminder names it.
+    let codexVerdictNotice = null;
     if (verificationState?.pending) {
         const prdStatus = getPrdCompletionStatus(workingDir, sessionId);
         const verifiedStory = verificationState.verification_scope === 'story' && verificationState.story_id
@@ -1179,7 +1549,11 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
             // Verification is in progress - check for architect's response
             if (sessionId) {
                 // Check for architect approval
-                if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
+                const approvalScan = checkArchitectApprovalInTranscript(sessionId, verificationState, artifacts, transcriptPath);
+                if (!approvalScan.approved && approvalScan.unrecognizedVerdict !== null) {
+                    codexVerdictNotice = unrecognizedVerdictNotice(approvalScan.unrecognizedVerdict);
+                }
+                if (approvalScan.approved) {
                     if (verificationState.verification_scope === 'story' && verificationState.story_id) {
                         const consumed = consumeStoryArchitectApproval(workingDir, verificationState.story_id, verificationState.criteria_revision ?? '', sessionId, undefined, undefined, () => consumeVerificationRequest(workingDir, verificationState.request_id, sessionId));
                         if (!consumed) {
@@ -1260,14 +1634,14 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
                 // Check for architect rejection. Without a pending request there is no
                 // verdict to apply, so skip the scan entirely.
                 const rejection = verificationState
-                    ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
-                    : { rejected: false, feedback: '' };
+                    ? checkArchitectRejectionInTranscript(sessionId, verificationState, artifacts, transcriptPath)
+                    : { rejected: false, feedback: '', key: '' };
                 if (verificationState && rejection.rejected) {
                     if (verificationState.verification_scope === 'story' && verificationState.story_id) {
                         markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
                     }
                     // Architect rejected - continue with feedback
-                    recordArchitectFeedback(workingDir, false, rejection.feedback, sessionId);
+                    recordArchitectFeedback(workingDir, false, rejection.feedback, sessionId, rejection.key);
                     const updatedVerification = readVerificationState(workingDir, sessionId);
                     verificationState = updatedVerification;
                     if (updatedVerification) {
@@ -1291,9 +1665,10 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
                 : undefined;
             // Verification still pending - remind to run the selected reviewer
             const verificationPrompt = getArchitectVerificationPrompt(verificationState, storyUnderReview);
+            const notices = codexVerdictNotice !== null ? [codexVerdictNotice] : [];
             return {
                 shouldBlock: true,
-                message: verificationPrompt,
+                message: [...notices, verificationPrompt].join('\n\n'),
                 mode: 'ralph',
                 metadata: {
                     iteration: state.iteration,
@@ -1337,22 +1712,7 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
     // initial max_iterations value.
     const hardMax = getHardMaxIterations();
     if (hardMax > 0 && state.iteration >= hardMax) {
-        // Hard limit reached — auto-disable to prevent unbounded execution
-        state.active = false;
-        if (!shouldWriteStateBack(ralphStatePath)) {
-            return {
-                shouldBlock: false,
-                message: '',
-                mode: 'none'
-            };
-        }
-        writeRalphState(workingDir, state, sessionId);
-        return {
-            shouldBlock: true,
-            message: `[RALPH - HARD LIMIT] Reached hard max iterations (${hardMax}). Mode auto-disabled. Restart with /oh-my-claudecode:ralph if needed.`,
-            mode: 'ralph',
-            metadata: { iteration: state.iteration, maxIterations: state.max_iterations }
-        };
+        return ralphHardLimitStop(workingDir, state, sessionId, ralphStatePath, hardMax);
     }
     // Check max iterations — extend limit so user-visible cancellation
     // remains the only explicit termination path.

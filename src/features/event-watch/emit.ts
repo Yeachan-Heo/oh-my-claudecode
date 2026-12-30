@@ -9,6 +9,12 @@ export const EVENT_WATCH_SESSION_ID = 'event-watch';
 
 const MAX_DETAIL_CHARS = 1500;
 
+/**
+ * Event names whose last send failed and was logged. Further failures of such a name are not logged until one is
+ * delivered. The key is the name, not the event id: an id for a keyword changes on each observation.
+ */
+const undeliveredLogged = new Set<WatchEventName>();
+
 export interface WatchNotifyData {
   sessionId: string;
   eventId: string;
@@ -67,10 +73,13 @@ export async function emitWatchEvent(
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
-    console.error(`[event-watch] ${event.eventId}: notify failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (!undeliveredLogged.has(event.event)) {
+      console.error(`[event-watch] ${event.eventId}: notify failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   if (isDelivered(result)) {
     recordEventDelivered(event.eventId, dir);
+    undeliveredLogged.delete(event.event);
     return 'sent';
   }
   if (result === null && switchedOff(event.event)) {
@@ -78,6 +87,9 @@ export async function emitWatchEvent(
     return 'disabled';
   }
   releaseEventId(event.eventId, dir);
-  console.error(`[event-watch] ${event.eventId}: not delivered (no notification platform sent it; check the OMC_* switches), will be retried on the next observation`);
+  if (!undeliveredLogged.has(event.event)) {
+    console.error(`[event-watch] ${event.eventId}: not delivered (no notification platform sent it; check the OMC_* switches), will be retried on the next observation; further failures of ${event.event} are not logged until one is delivered`);
+    undeliveredLogged.add(event.event);
+  }
   return 'undelivered';
 }

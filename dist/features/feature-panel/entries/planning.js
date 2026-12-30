@@ -7,8 +7,8 @@ const file = {
         {
             id: 'plan-reminder',
             group: 'planning',
-            title: 'Offer the latest plan at session start',
-            summary: 'Plugin only: at session start, show the project\'s latest plan so the agent can pick up open steps.',
+            title: 'Remind Claude of the latest plan',
+            summary: 'At the start of a session, show Claude the latest unfinished plan of the project.',
             switch: { kind: 'env', env: 'OMC_PLAN_REMINDER', on: '1', off: '0' },
             whenUnset: { state: 'on' },
             effects: [
@@ -25,8 +25,8 @@ const file = {
         {
             id: 'plan-turn-guard',
             group: 'planning',
-            title: 'Plan-mode turns must end cleanly',
-            summary: 'In plan mode, a turn with no question tool or plan is sent back twice at most; a prompt ending in ? is exempt.',
+            title: 'End plan mode with a plan or question',
+            summary: 'In plan mode, send Claude back if it stops without showing a plan or asking you a question.',
             switch: { kind: 'env', env: 'OMC_PLAN_TURN_GUARD', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -48,8 +48,8 @@ const file = {
         {
             id: 'plan-attest-guard',
             group: 'planning',
-            title: 'Warn when an attested plan changes',
-            summary: 'Note in a prompt when an attested plan changed or is gone, once per version and session.',
+            title: 'Warn when a recorded plan changes',
+            summary: 'Tell Claude when a plan whose text you recorded has been changed or deleted since.',
             switch: { kind: 'env', env: 'OMC_PLAN_ATTEST_GUARD', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -67,7 +67,7 @@ const file = {
             id: 'keyword-question-gate',
             group: 'planning',
             title: 'Keywords in questions start no mode',
-            summary: 'Plugin only: a keyword in a question ("does ralph work?") starts no mode; "can you run ralph?" still does.',
+            summary: 'Do not start an OMC mode when its name stands in a question, as in "does ralph work?".',
             switch: { kind: 'env', env: 'OMC_KEYWORD_QUESTION_GATE', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -84,8 +84,8 @@ const file = {
         {
             id: 'replan-hints',
             group: 'planning',
-            title: 'Hints from your ratings in ralplan',
-            summary: 'Plugin only for ralplan starts: hints from your ratings and omc hint add; omc ultragoal next adds them too.',
+            title: 'Reuse your plan ratings in ralplan',
+            summary: 'Give new plans short hints from your ratings of earlier goals and from notes you add.',
             switch: { kind: 'env', env: 'OMC_REPLAN_HINTS', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [],
@@ -97,7 +97,7 @@ const file = {
             id: 'stage-hints',
             group: 'planning',
             title: 'Suggest a skill for a plain prompt',
-            summary: 'Plugin only: for a prompt naming no workflow, suggest a skill for the work stage, each once per session.',
+            summary: 'When your message names no OMC mode, give Claude a tip about the skill that fits the work.',
             switch: { kind: 'env', env: 'OMC_STAGE_HINTS', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -114,8 +114,8 @@ const file = {
         {
             id: 'wishlist',
             group: 'planning',
-            title: 'Keep notes and questions for a person',
-            summary: 'Keep wishes and questions from the agents in a project list that you can read later.',
+            title: 'Keep questions and ideas for you',
+            summary: 'Let Claude leave questions and ideas in a project list that you read later, and keep working.',
             switch: { kind: 'env', env: 'OMC_WISHLIST', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -132,8 +132,8 @@ const file = {
         {
             id: 'research-gate',
             group: 'planning',
-            title: 'Block stops while research is open',
-            summary: 'Block a Stop while a research run of the session is open, up to three times without progress.',
+            title: 'Finish research before stopping',
+            summary: 'Send Claude back when it stops while a research run of the session is still open.',
             switch: { kind: 'env', env: 'OMC_RESEARCH_GATE', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -156,7 +156,7 @@ const file = {
             id: 'planner-write-guard',
             group: 'planning',
             title: 'Planner writes only to the plans folder',
-            summary: 'Refuse file-tool writes by the planner agent outside its plans folder; Bash writes are not checked.',
+            summary: 'Refuse file edits by OMC\'s planner agent unless they are Markdown files in .omc/plans.',
             switch: { kind: 'env', env: 'OMC_PLANNER_WRITE_GUARD', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -178,8 +178,8 @@ const file = {
         {
             id: 'plan-phase-write-guard',
             group: 'planning',
-            title: 'Refuse file edits in plan phases',
-            summary: 'Plugin only: in ralplan or deep-interview, refuse main-thread file writes outside plan dirs; say how to stop.',
+            title: 'Refuse file edits while planning',
+            summary: 'In ralplan and deep-interview, refuse Claude\'s file edits outside the plan folders.',
             switch: { kind: 'env', env: 'OMC_PLAN_PHASE_WRITE_GUARD', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -202,7 +202,7 @@ const file = {
             id: 'beads-detect',
             group: 'planning',
             title: 'Beads hint at session start',
-            summary: 'Show a short hint at session start when the project has a .beads folder of the beads task tool.',
+            summary: 'At session start, tell Claude that the project keeps its tasks in Beads (a .beads folder).',
             switch: { kind: 'env', env: 'OMC_BEADS_DETECT', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [],
@@ -214,7 +214,7 @@ const file = {
             id: 'beads-web-install',
             group: 'planning',
             title: 'Install bd in web sessions',
-            summary: 'In a Claude Code web session with the beads task tool, install the bd command when it is missing.',
+            summary: 'In a Claude Code web session set up for Beads, install the missing bd command.',
             switch: { kind: 'env', env: 'OMC_BEADS_WEB_INSTALL', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -240,7 +240,7 @@ const file = {
             id: 'follow-through',
             group: 'planning',
             title: 'Track promises made in chats',
-            summary: 'Record commitments from the chats you allow, so they can be followed up.',
+            summary: 'Collect the promises you made in your notification chat, and confirm which of them to track.',
             switch: { kind: 'env', env: 'OMC_FOLLOW_THROUGH', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -264,14 +264,15 @@ const file = {
             needs: [
                 { kind: 'config', file: 'omc-config', path: 'notifications.followThrough.ownerId' },
                 { kind: 'config', file: 'omc-config', path: 'notifications.followThrough.sources' },
+                { kind: 'feature', anyOf: ['reply-enabled'] },
             ],
             docs: 'skills/follow-through/SKILL.md',
         },
         {
             id: 'ralplan-intent',
             group: 'planning',
-            title: 'Allow the intent stage in ralplan',
-            summary: 'Allow the intent phase of ralplan, which the default flow never enters.',
+            title: 'Write down the goal before ralplan',
+            summary: 'Let ralplan start by writing down the goal, the limits and the open questions of the plan.',
             switch: { kind: 'env', env: 'OMC_RALPLAN_INTENT', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [],
@@ -282,8 +283,8 @@ const file = {
         {
             id: 'task-list',
             group: 'planning',
-            title: 'Keep a task list per agent',
-            summary: "Keep each agent's task list and show open tasks on resume (plugin only; the MCP tool works standalone).",
+            title: 'Save the task list of each agent',
+            summary: "Save each agent's list of steps on disk and show the open ones again after a resume.",
             switch: { kind: 'env', env: 'OMC_TASK_LIST', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -300,8 +301,8 @@ const file = {
         {
             id: 'task-journal',
             group: 'planning',
-            title: 'Journal of task list changes',
-            summary: 'Plugin only: numbered records of task list changes; one record can cover several parallel changes.',
+            title: 'History of task list changes',
+            summary: 'Keep numbered records of the changes to saved task lists. Read them with omc tasks events.',
             switch: { kind: 'env', env: 'OMC_TASK_JOURNAL', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -311,7 +312,7 @@ const file = {
                     text: 'A numbered record of the list is written into the journal folder of the task-list log; it can cover several calls.',
                 },
             ],
-            surface: 'session',
+            surface: 'both',
             needs: [{ kind: 'feature', anyOf: ['task-list'] }],
             docs: 'docs/HOOKS.md#task-list-journal-omc_task_journal1',
         },
@@ -319,7 +320,7 @@ const file = {
             id: 'task-ado',
             group: 'planning',
             title: 'Sync tasks with Azure DevOps',
-            summary: 'Sync the main task list with Azure DevOps (omc tasks ado); needs AZURE_DEVOPS_PAT or pat in ado.json.',
+            summary: 'Send Claude\'s main task list to Azure DevOps and bring work items back, with omc tasks ado.',
             switch: { kind: 'env', env: 'OMC_TASK_ADO', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -345,8 +346,8 @@ const file = {
         {
             id: 'refine',
             group: 'planning',
-            title: 'Refine a file with judge models',
-            summary: 'Improve a file in rounds, judged by two models against a fixed rubric; each round costs judge calls.',
+            title: 'Improve a file with two AI judges',
+            summary: 'Add omc refine: two AI models score each new version of a file, and only a better one is kept.',
             switch: { kind: 'env', env: 'OMC_REFINE', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -377,7 +378,7 @@ const file = {
             id: 'plans',
             group: 'planning',
             title: 'List and archive saved plans',
-            summary: 'Add the omc plans command, which lists saved plans and moves them to and from their archive folders.',
+            summary: 'Add the command omc plans, which lists saved plans and moves old ones to an archive folder.',
             switch: { kind: 'env', env: 'OMC_PLANS', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -394,8 +395,8 @@ const file = {
         {
             id: 'quiet-notes',
             group: 'sessions',
-            title: 'Fewer hook hints for Claude',
-            summary: 'Plugin only: hide routine hook hints around tool calls, and at level 2 the ones about agents and tasks.',
+            title: 'Fewer routine hints for Claude',
+            summary: 'Leave out OMC\'s standard advice around edits, reads, searches and commands.',
             switch: {
                 kind: 'env',
                 env: 'OMC_QUIET',
@@ -429,8 +430,8 @@ const file = {
         {
             id: 'tool-response-probe',
             group: 'sessions',
-            title: 'Record the shape of tool results',
-            summary: 'Write one line per tool call to a file you name, describing the shape of its result, to check the host.',
+            title: 'Record the form of tool results',
+            summary: 'For developers: note which fields Claude Code returns for each tool, in a file you name.',
             switch: {
                 kind: 'manual',
                 howTo: 'Set OMC_PROBE_TOOL_RESPONSE to a file path before you start Claude Code. Unset, nothing is written.',
@@ -450,8 +451,8 @@ const file = {
         {
             id: 'plugin-dir',
             group: 'sessions',
-            title: 'Run OMC from a local checkout',
-            summary: 'Use a local OMC checkout as the plugin instead of the installed one, for developing OMC.',
+            title: 'Run OMC from your own copy',
+            summary: 'For OMC developers: start Claude Code with the OMC code from a folder of yours.',
             switch: {
                 kind: 'manual',
                 howTo: 'Start omc with --plugin-dir <path> to a checkout. It sets OMC_PLUGIN_ROOT, which the runtime reads before the installed plugin.',
@@ -466,7 +467,7 @@ const file = {
             id: 'read-budget',
             group: 'code',
             title: 'Limit full reads of large files',
-            summary: 'Warn about a full read of a large file, and refuse the next full read of the same file.',
+            summary: 'Warn Claude at its first full read of a large file, then refuse more full reads of that file.',
             switch: { kind: 'env', env: 'OMC_READ_BUDGET', on: '1', off: 'off' },
             whenUnset: { state: 'depends', note: 'On unless context.readBudget.enabled is false in the OMC config.' },
             effects: [
@@ -488,8 +489,8 @@ const file = {
         {
             id: 'read-dedup',
             group: 'code',
-            title: 'Refuse a re-read of unchanged files',
-            summary: 'Refuse a Read of a file whose unchanged content the agent already holds; a repeat right after goes through.',
+            title: 'Skip repeat reads of unchanged files',
+            summary: 'Refuse to read a file again while Claude still has its unchanged text. Asking twice works.',
             switch: { kind: 'env', env: 'OMC_READ_DEDUP', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -516,8 +517,8 @@ const file = {
         {
             id: 'read-gate-history',
             group: 'code',
-            title: 'Show file observations on reads',
-            summary: 'Plugin only: add saved observations to full reads from 8 KB, once per file; mem_get: OMC_ENABLE_TOOLS=mem.',
+            title: 'Earlier notes when a file is read',
+            summary: 'When Claude reads a whole file of 8 KB or more, show it the saved notes about that file.',
             switch: { kind: 'env', env: 'OMC_READ_GATE_HISTORY', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -529,15 +530,15 @@ const file = {
             ],
             surface: 'session',
             needs: [
-                { kind: 'env', anyOf: ['OMC_OBSERVATIONS'] },
+                { kind: 'env', anyOf: ['OMC_OBSERVATIONS'], values: { OMC_OBSERVATIONS: '1' } },
             ],
             docs: 'docs/HOOKS.md#observation-timeline-in-the-read-gate-read-gate-historymjs',
         },
         {
             id: 'read-skeleton',
             group: 'code',
-            title: 'Read large source files as a skeleton',
-            summary: 'Give a full read of a large TS, JS or Python file its outline instead of a warning or a refusal.',
+            title: 'Show large source files as an outline',
+            summary: 'Give Claude an outline of a large JavaScript, TypeScript or Python file instead of the full text.',
             switch: { kind: 'env', env: 'OMC_READ_SKELETON', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -559,8 +560,8 @@ const file = {
         {
             id: 'profiles',
             group: 'sessions',
-            title: 'Named config profiles (deprecated)',
-            summary: 'Keep named Claude config folders and switch between them. Removed in the next major version.',
+            title: 'Separate Claude setups (deprecated)',
+            summary: 'Keep several Claude Code setups, each with its own settings and memory. Will be removed.',
             switch: {
                 kind: 'manual',
                 howTo: 'Create and switch profiles with the omc profile command. OMC_PROFILES_DIR sets the folder that holds them.',
@@ -580,8 +581,8 @@ const file = {
         {
             id: 'keyword-routing',
             group: 'planning',
-            title: 'Skills that keywords do not start',
-            summary: 'Stop keywords from starting chosen skills, by listing them in keywordDetector.disabled of the OMC config.',
+            title: 'Choose skills that words do not start',
+            summary: 'List the OMC skills that a word in your message must not start. You set it in a config file.',
             switch: {
                 kind: 'manual',
                 howTo: 'List skill names under keywordDetector.disabled in .claude/omc.jsonc or the user config.jsonc; a project list replaces the user list. cancel cannot be listed.',
@@ -602,7 +603,7 @@ const file = {
             id: 'plan-copy',
             group: 'planning',
             title: 'Copy saved plans to a folder',
-            summary: 'When the plan skill saves a plan, it also copies the file to planOutput.directory.',
+            summary: 'When OMC\'s plan skill saves a plan, also copy it to a project folder that you name.',
             switch: { kind: 'manual', howTo: 'Set planOutput.directory to a folder in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"planOutput": {"directory": "docs/plans"}}. Unset, no copy is made. An absolute path, ~ or .. makes no copy, and an existing file with other content is not overwritten.' },
             whenUnset: { state: 'off' },
             effects: [
@@ -629,8 +630,8 @@ const file = {
             kind: 'option',
             name: 'OMC_TASK_LIST_STOP',
             feature: 'task-list',
-            title: 'Block the stop while tasks are open',
-            summary: 'Plugin only: with OMC_TASK_LIST=1, block stops with open tasks: main list 3 times a version, a subagent once.',
+            title: 'Keep working while tasks are open',
+            summary: 'When Claude stops with open tasks in its list, send it back to finish, mark or drop them.',
             switch: { kind: 'env', env: 'OMC_TASK_LIST_STOP', on: '1', off: '0' },
             whenUnset: { state: 'off' },
             effects: [
@@ -656,7 +657,7 @@ const file = {
             name: 'OMC_TASK_LIST_EAGER',
             feature: 'task-list',
             title: 'Ask for the plan in the task list',
-            summary: 'Plugin only: once a session, ask for a task plan; 1 needs OMC_TASK_LIST=1, native alone needs host task tools.',
+            summary: 'Once per session, ask Claude to write its steps into a task list before the first edit.',
             switch: {
                 kind: 'env',
                 env: 'OMC_TASK_LIST_EAGER',
@@ -707,11 +708,6 @@ const file = {
             kind: 'value',
             name: 'OMC_RESEARCH_MIN_RUNS',
             feature: 'tools-research',
-        },
-        {
-            kind: 'value',
-            name: 'OMC_PRICING_FILE',
-            feature: 'budget-enforce',
         },
         {
             kind: 'value',

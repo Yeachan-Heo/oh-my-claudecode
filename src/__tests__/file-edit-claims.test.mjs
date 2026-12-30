@@ -760,9 +760,14 @@ describe('omc locks', () => {
     expect(claimCount()).toBe(1);
   });
 
-  it('lists the claims and exits 0', () => {
-    trackerState('s1', { a1: 'running' });
+  it('lists the claims and exits 0, and a claim time that does not parse reads as an unknown time', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    claimFile({ stateDir, filePath: file('src/y.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    const broken = readRecord(file('src/y.ts'));
+    writeFileSync(fileClaimPath(stateDir, file('src/y.ts')), JSON.stringify({ ...broken, claimed_at: 'abc' }));
+    expect(() => fileClaimWarning(file('src/y.ts'), { owner: { agent_id: 'a2', session_id: 's1' }, branch: null, claimed_at: 'abc' })).not.toThrow();
+    expect(fileClaimWarning(file('src/y.ts'), { owner: { agent_id: 'a2', session_id: 's1' }, branch: null, claimed_at: 'abc' })).toContain('since an unknown time.');
     const logs = [];
     const log = console.log;
     console.log = (...args) => logs.push(args.join(' '));
@@ -771,8 +776,9 @@ describe('omc locks', () => {
     } finally {
       console.log = log;
     }
-    expect(logs).toHaveLength(1);
-    expect(logs[0].startsWith(`live  ${file('src/x.ts')}  agent a1  since `)).toBe(true);
+    expect(logs).toHaveLength(2);
+    expect(logs.some((line) => line.startsWith(`live  ${file('src/x.ts')}  agent a1  since `))).toBe(true);
+    expect(logs.some((line) => line === `live  ${file('src/y.ts')}  agent a2  since an unknown time`)).toBe(true);
   });
 
   it('removes a live claim through the program with --force, and keeps it without --force', () => {

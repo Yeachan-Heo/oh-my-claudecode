@@ -14,6 +14,7 @@ import {
   TeamPaths,
 } from './state-paths.js';
 import { removeTeamStateTree } from './external-push-guard.js';
+import { removeMergedTipRefs } from './merge-tip-refs.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import {
   currentProcessStartIdentity,
@@ -107,6 +108,13 @@ const TEAM_INSTANCE_CLEANUP_PHASES: readonly TeamInstanceCleanupRecord['phase'][
 
 function fail(code: TeamInstanceErrorCode, message: string = code): never {
   throw new TeamInstanceError(code, message);
+}
+
+function assertMergedTipRefsRemoved(binding: TeamInstanceBinding): void {
+  const result = removeMergedTipRefs(binding.cwd, binding.team_name);
+  if (!result.ok) {
+    throw new TeamInstanceError('team_instance_remove_failed', `merged_tip_refs_remove_failed:${result.reason}`);
+  }
 }
 
 function stableJson(value: unknown): string {
@@ -753,6 +761,9 @@ export async function releaseFailedStartupReservationUnderLock(
       fail('team_instance_remove_failed', 'empty_startup_root_remove_unverified');
     }
   }
+  if (await pathKind(binding.state_root) === 'missing') {
+    assertMergedTipRefsRemoved(binding);
+  }
   try {
     await unlink(reservation.reservation_path);
   } catch (error: unknown) {
@@ -888,6 +899,14 @@ async function resumeCleanupUnderLock(
     if (!alreadyRenamed) await renameIntoDetachedRoot(binding, options);
     receipt = transitionCleanupRecord(receipt, 'detached');
     await publishCleanupReceipt(receipt, options.io);
+  }
+
+  // The team state root holding auto-merge state has been removed for good. Remove its
+  // merged-tip refs before releasing the shared name; a replacement same-name instance
+  // keeping its own state root keeps its own refs. A failed removal keeps the reservation
+  // so a later retry completes cleanup before the name can be reused.
+  if (await pathKind(binding.state_root) === 'missing') {
+    assertMergedTipRefsRemoved(binding);
   }
 
   // Once the original root is durably detached, the shared name is safe for a

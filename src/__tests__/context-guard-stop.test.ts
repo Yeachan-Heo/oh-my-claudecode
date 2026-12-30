@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -132,6 +132,34 @@ describe('context-guard-stop context notice (issue #1373)', () => {
     expect(first.systemMessage).toBeUndefined();
 
     expect(runContextGuardStopWithEnv(input, env)).toEqual(noticeAt(85));
+  });
+
+  it('removes guard files older than 30 days, keeps recent ones and the current session file', () => {
+    const guardDir = join(tempDir, 'projects', '.omc-guards');
+    mkdirSync(guardDir, { recursive: true });
+    const oldFile = join(guardDir, 'context-guard-old.json');
+    const newFile = join(guardDir, 'context-guard-new.json');
+    writeFileSync(oldFile, JSON.stringify({ noticeShown: true }), 'utf-8');
+    writeFileSync(newFile, JSON.stringify({ noticeShown: true }), 'utf-8');
+    const thirtyOneDaysAgo = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    utimesSync(oldFile, thirtyOneDaysAgo, thirtyOneDaysAgo);
+    writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
+    const sessionId = `session-prune-${Date.now()}`;
+
+    const out = runContextGuardStopWithEnv(
+      {
+        session_id: sessionId,
+        transcript_path: transcriptPath,
+        cwd: tempDir,
+        stop_reason: 'normal',
+      },
+      { CLAUDE_CONFIG_DIR: tempDir },
+    );
+
+    expect(out).toEqual(noticeAt(85));
+    expect(existsSync(oldFile)).toBe(false);
+    expect(existsSync(newFile)).toBe(true);
+    expect(existsSync(join(guardDir, `context-guard-${sessionId}.json`))).toBe(true);
   });
 
   it('shows the notice from the HUD cache when transcript and hook payload omit context_window', () => {

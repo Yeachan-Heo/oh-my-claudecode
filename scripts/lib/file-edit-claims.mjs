@@ -118,12 +118,18 @@ export function fileClaimIsLive(record, now = Date.now()) {
   return now - record.renewed_at < record.lease_ms && hostAlive(record.host_pid);
 }
 
+/** The claim time as ISO text; a time that does not parse (a damaged record) reads as "an unknown time". */
+export function claimTime(value) {
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? 'an unknown time' : at.toISOString();
+}
+
 /** The one line that names the holder of a file: its agent or the main thread, its session, its branch and the time of the claim. */
 export function fileClaimWarning(filePath, holder) {
   const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
   const session = holder.owner.session_id || 'unknown';
   const branch = holder.branch ? `on branch ${holder.branch}` : 'with no branch';
-  return `[FILE LOCK] "${filePath.slice(0, 300)}" is also being edited by ${who} in session ${session} ${branch} since ${new Date(holder.claimed_at).toISOString()}. This is a warning only: the edit goes on.`;
+  return `[FILE LOCK] "${filePath.slice(0, 300)}" is also being edited by ${who} in session ${session} ${branch} since ${claimTime(holder.claimed_at)}. This is a warning only: the edit goes on.`;
 }
 
 function sameOwner(a, b) {

@@ -496,6 +496,26 @@ describe('tmux-detector', () => {
       }]);
     });
 
+    it('captures tmux stderr instead of writing it to the parent process stderr', () => {
+      vi.mocked(tmuxSpawn).mockReturnValue({
+        status: 0,
+        stdout: '/usr/bin/tmux',
+        stderr: '',
+        signal: null,
+        pid: 1234,
+        output: [],
+      });
+
+      vi.mocked(tmuxExec).mockReturnValue('main:0.0 %0 1 dev Claude\n');
+
+      listTmuxPanes();
+
+      expect(tmuxExec).toHaveBeenCalledWith(
+        expect.arrayContaining(['list-panes']),
+        expect.objectContaining({ stdio: 'pipe' })
+      );
+    });
+
     it('should return empty array when tmux not available', () => {
       vi.mocked(tmuxSpawn).mockReturnValue({
         status: 1,

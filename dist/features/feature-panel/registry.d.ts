@@ -8,7 +8,8 @@ export declare function variableOf(sw: Switch): string | undefined;
 export type Accepts = (value: string) => boolean;
 /**
  * The variables that omc loads from settings.json, each with the test of the values the registry knows. Only features outside the
- * `session` surface count, with their options. A `list` variable takes a comma-separated list of its known items.
+ * `session` surface count, with their options. A `list` variable takes a comma-separated list of its known items. A value setting
+ * or a manual switch with `readByOmc` takes any text that is not blank, and only when its feature is outside the `session` surface.
  * Config and manual switches name no value that the registry knows, so they load nothing. The loader and the panel share this test.
  */
 export declare function loadableVariables(features: readonly FeatureEntry[], settings: readonly SettingEntry[]): Map<string, Accepts>;

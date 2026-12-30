@@ -7,7 +7,7 @@ import { join, resolve } from 'path';
 import { Command } from 'commander';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
-import { listFileClaims, releaseFileClaim } from '../../../scripts/lib/file-edit-claims.mjs';
+import { claimTime, listFileClaims, releaseFileClaim } from '../../../scripts/lib/file-edit-claims.mjs';
 /**
  * The claims live under the state root of the hook: the worktree root of the directory (the git toplevel under OMC_STATE_DIR), and the
  * directory itself outside git. It never falls back to the process directory, which is another repository when the command runs elsewhere.
@@ -26,7 +26,7 @@ export function listLocks(options = {}) {
     }
     for (const claim of claims) {
         const owner = claim.owner.agent_id === 'main' ? 'main thread' : `agent ${claim.owner.agent_id}`;
-        console.log(`${claim.live ? 'live ' : 'stale'} ${claim.path}  ${owner}  since ${new Date(claim.claimed_at).toISOString()}`);
+        console.log(`${claim.live ? 'live ' : 'stale'} ${claim.path}  ${owner}  since ${claimTime(claim.claimed_at)}`);
     }
     return 0;
 }

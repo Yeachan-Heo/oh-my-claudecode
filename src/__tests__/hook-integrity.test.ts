@@ -245,6 +245,7 @@ describe('hook integrity baseline and verification', () => {
     expect(out.hookSpecificOutput.hookEventName).toBe('PreToolUse');
     expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain('differs from its baseline');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('omc hook-integrity store');
   });
 
   it('enforce: a tampered PostToolUse hook is skipped with a systemMessage and no permission decision', async () => {
@@ -256,6 +257,7 @@ describe('hook integrity baseline and verification', () => {
     const out = JSON.parse(run.stdout.trim());
     expect(out.continue).toBe(true);
     expect(out.systemMessage).toContain('skipped');
+    expect(out.systemMessage).toContain('omc hook-integrity store');
     expect(out.hookSpecificOutput).toBeUndefined();
     expect(run.stdout).not.toContain('permissionDecision');
   });

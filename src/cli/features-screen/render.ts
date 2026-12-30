@@ -5,34 +5,66 @@
  * makes some terminals wrap the line or lose the character.
  */
 
-import { Chalk } from 'chalk';
-import type { ChangeResult, Effect, EffectKind, FeatureView, Finding, PanelModel, SwitchView } from '../../features/feature-panel/types.js';
-import { padToWidth, sliceByWidth, stringWidth, stripAnsi, truncateToWidth } from '../../utils/string-width.js';
+import type { PanelModel } from '../../features/feature-panel/types.js';
+import { padToWidth, stringWidth, truncateToWidth } from '../../utils/string-width.js';
 import {
-  changeText,
+  aboutOf,
+  boardOf,
+  bundleRowsOf,
+  homeRows,
+  isSelectableBundle,
+  isSelectableHome,
+  pickRows,
+  placeOf,
+  selectableAt,
+  waitingOf,
+  type HomeRow,
+} from './rows.js';
+import {
   controlsOf,
-  EFFECT_ORDER,
-  effectsOf,
-  effectsWhen,
   featureById,
   featuresIn,
-  modeText,
-  needsCheck,
-  openConditions,
-  overviewScopes,
-  pendingChanges,
+  listItems,
   plural,
-  SOURCE_TEXT,
-  stateWord,
-  type Control,
   type Layout,
-  type LogEntry,
-  type PendingChange,
-  type ReadingView,
   type Scope,
   type ScreenState,
   type View,
 } from './state.js';
+import {
+  bundleAction,
+  bundleBody,
+  bundleLine,
+  bundleState,
+  foundBundleLine,
+} from './bundle.js';
+import {
+  WIDE,
+  aboutBelow,
+  aboutBeside,
+  bar,
+  clean,
+  clip,
+  fit,
+  isWide,
+  lookOf,
+  LOOKS,
+  painter,
+  pointer,
+  stateCell,
+  titleSpan,
+  widthOf,
+  wrap,
+  Page,
+  STATE_WIDTH,
+  TITLE_WIDTH,
+  NOTE_WIDTH,
+  type Body,
+  type Line,
+  type Span,
+  type Tone,
+} from './layout.js';
+import { readingBody, resultCount, resultLines } from './pages.js';
 
 export interface Size {
   columns: number;
@@ -47,226 +79,19 @@ export interface Frame {
 
 const MIN_COLUMNS = 40;
 const MIN_ROWS = 10;
-/** Below this many columns there are no descriptions and the states use short words. */
-const WIDE = 60;
-/** Below this many rows the rule under the title is dropped, then the description of the selected feature. */
+/** Below this many rows the rule under the title is dropped. */
 const RULE_ROWS = 14;
-const ABOUT_ROWS = 16;
-
-// ---- lines
-
-type Tone = 'dim' | 'strong' | 'good' | 'warn' | 'bad' | 'accent';
-type Span = string | readonly [text: string, ...tones: Tone[]];
-type Line = readonly Span[];
-
-/** One line of plain text: no escape sequence, control character or bidirectional mark reaches the terminal. */
-function clean(text: string): string {
-  return stripAnsi(text).replace(/[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+/gu, ' ');
-}
-
-function textOf(span: Span): string {
-  return clean(typeof span === 'string' ? span : span[0]);
-}
-
-function widthOf(line: Line): number {
-  return line.reduce((sum, span) => sum + stringWidth(textOf(span)), 0);
-}
-
-/** Turns a line into text of at most `width` columns. The text is cut first and coloured after, so a cut never leaves a colour open. */
-function painter(color: boolean): (line: Line, width: number) => string {
-  const chalk = new Chalk({ level: color ? 1 : 0 });
-  const tones: Record<Tone, (text: string) => string> = {
-    dim: chalk.dim,
-    strong: chalk.bold,
-    good: chalk.green,
-    warn: chalk.yellow,
-    bad: chalk.red,
-    accent: chalk.cyan,
-  };
-  return (line, width) => {
-    let left = width;
-    let out = '';
-    for (const span of line) {
-      if (left <= 0) break;
-      const text = truncateToWidth(textOf(span), left, '…');
-      left -= stringWidth(text);
-      const spanTones = typeof span === 'string' ? [] : (span.slice(1) as Tone[]);
-      out += spanTones.reduce((painted, tone) => tones[tone](painted), text);
-      if (text !== textOf(span)) break;
-    }
-    return out;
-  };
-}
-
-function wrap(text: string, width: number): string[] {
-  const lines: string[] = [];
-  let line = '';
-  for (const word of clean(text).split(' ').filter((part) => part !== '')) {
-    const joined = line === '' ? word : `${line} ${word}`;
-    if (stringWidth(joined) <= width) {
-      line = joined;
-      continue;
-    }
-    if (line !== '') lines.push(line);
-    line = word;
-    while (stringWidth(line) > width) {
-      const head = sliceByWidth(line, 0, width);
-      if (head === '') break;
-      lines.push(head);
-      line = line.slice(head.length);
-    }
-  }
-  if (line !== '' || lines.length === 0) lines.push(line);
-  return lines;
-}
-
-/** A line with something at its right edge. The left part is cut when both do not fit. */
-function bar(left: Line, right: Line, width: number): Line {
-  const rightWidth = widthOf(right);
-  if (rightWidth === 0) return left;
-  const room = width - rightWidth - 2;
-  const spans: Span[] = [];
-  let used = 0;
-  for (const span of left) {
-    const text = truncateToWidth(textOf(span), Math.max(0, room - used), '…');
-    used += stringWidth(text);
-    spans.push(typeof span === 'string' ? text : [text, ...(span.slice(1) as Tone[])]);
-  }
-  return [...spans, ' '.repeat(Math.max(2, width - used - rightWidth)), ...right];
-}
-
-/** The lines of a view that scrolls. */
-class Page {
-  readonly lines: Line[] = [];
-  readonly anchors: number[] = [];
-
-  constructor(readonly width: number) {}
-
-  get wide(): boolean {
-    return this.width >= WIDE - 1;
-  }
-
-  /** The next line is a switch or a menu option. */
-  anchor(): void {
-    this.anchors.push(this.lines.length);
-  }
-
-  line(...spans: Span[]): void {
-    this.lines.push(spans);
-  }
-
-  blank(): void {
-    if (this.lines.length > 0) this.lines.push([]);
-  }
-
-  /** Wrapped text at `indent`. `lead` stands in front of the first line, or above it when it is too wide. */
-  text(text: string, indent: number, lead: Line = [], ...tones: Tone[]): void {
-    const wrapped = wrap(text, Math.max(8, this.width - indent));
-    const leadWidth = widthOf(lead);
-    if (leadWidth > indent) {
-      this.lines.push(lead);
-      for (const part of wrapped) this.lines.push([' '.repeat(indent), [part, ...tones]]);
-      return;
-    }
-    wrapped.forEach((part, index) => {
-      const front: Line = index === 0 ? [...lead, ' '.repeat(indent - leadWidth)] : [' '.repeat(indent)];
-      this.lines.push([...front, [part, ...tones]]);
-    });
-  }
-}
-
-// ---- words and signs
-
-interface Look {
-  sign: string;
-  word: string;
-  /** For a narrow terminal. */
-  short: string;
-  tones: Tone[];
-}
-
-const LOOKS = {
-  on: { sign: '●', word: 'on', short: 'on', tones: ['good'] },
-  check: { sign: '!', word: 'check setup', short: 'check', tones: ['warn'] },
-  off: { sign: '○', word: 'off', short: 'off', tones: ['dim'] },
-  depends: { sign: '◐', word: 'depends', short: 'depends', tones: [] },
-  custom: { sign: '◆', word: 'set, custom', short: 'set', tones: ['accent'] },
-} satisfies Record<string, Look>;
-
-/** How a switch looks. A feature that is on but lacks something never gets the look of one that works. */
-function lookOf(control: Pick<Control, 'view' | 'feature' | 'isOption'>): Look {
-  const { view } = control;
-  if (view.state === 'on' && !control.isOption && needsCheck(control.feature)) return LOOKS.check;
-  return { ...LOOKS[view.state], word: stateWord(view) };
-}
-
-const PENDING_WORD = { on: 'turn on', off: 'turn off', reset: 'to default' } as const;
-
-function pendingLook(change: PendingChange): Look {
-  return { sign: '*', word: PENDING_WORD[change.to], short: change.to, tones: ['accent', 'strong'] };
-}
-
-const STATE_WIDTH = 15;
-const SHORT_STATE_WIDTH = 10;
-
-/** The sign and the word of a switch, or of the change that waits for it. */
-function stateCell(state: ScreenState, control: Control, wide: boolean): Span {
-  const change = state.pending.get(control.key);
-  const look = change === undefined ? lookOf(control) : pendingLook(change);
-  const width = wide ? STATE_WIDTH : SHORT_STATE_WIDTH;
-  const text = truncateToWidth(`${look.sign} ${wide ? look.word : look.short}`, width - 1, '…');
-  return [padToWidth(text, width), ...look.tones];
-}
-
-const EFFECT_TEXT: Record<EffectKind, string> = {
-  'costs-money': 'costs money',
-  'sends-data': 'sends data',
-  'removes-protection': 'removes protection',
-  blocks: 'blocks actions',
-  'git-or-github': 'uses git or GitHub',
-  'writes-files': 'writes files',
-  'runs-program': 'runs a program',
-  'less-context': 'shortens text',
-};
-
-const EFFECT_TONES: Record<EffectKind, Tone[]> = {
-  'costs-money': ['warn'],
-  'sends-data': ['warn'],
-  'removes-protection': ['warn'],
-  blocks: ['warn'],
-  'git-or-github': ['warn'],
-  'writes-files': [],
-  'runs-program': [],
-  'less-context': [],
-};
-
-function kindsText(effects: readonly Effect[]): string {
-  const kinds = EFFECT_ORDER.filter((kind) => effects.some((effect) => effect.kind === kind));
-  return kinds.length === 0 ? 'no side effects' : kinds.map((kind) => EFFECT_TEXT[kind]).join(' · ');
-}
-
-const APPLIES_TEXT: Record<FeatureView['appliesAfter'], string> = {
-  restart: 'after you restart Claude Code',
-  'next-command': 'with the next omc command',
-  now: 'at once',
-};
-
-function pointer(selected: boolean): Span {
-  return selected ? ['› ', 'accent', 'strong'] : '  ';
-}
-
-function titleSpan(text: string, selected: boolean): Span {
-  return selected ? [text, 'strong'] : text;
-}
+/** From this size on the description stands to the right of a list of LIST_COLUMNS columns. */
+const SIDE_COLUMNS = 110;
+const SIDE_ROWS = 20;
+const LIST_COLUMNS = 60;
+/** Under the list the description has six lines, three in a low terminal, and none below that. */
+const ABOUT_HEIGHTS = [
+  { rows: 24, lines: 6 },
+  { rows: 16, lines: 3 },
+] as const;
 
 // ---- lists
-
-interface Body {
-  lines: Line[];
-  layout: Omit<Layout, 'fits'>;
-  /** Shown at the right end of the title. */
-  position: string;
-}
 
 /** The part of a list around its cursor. The cursor keeps to the middle, so there is always something to see on both sides. */
 function listBody(rows: Line[], cursorLine: number, height: number, position: string): Body {
@@ -287,46 +112,79 @@ function scopeTitle(model: PanelModel, scope: Scope): string {
   }
 }
 
-/** The longest title of a feature, and of a group plus one space. */
-const TITLE_WIDTH = 40;
+/** The fewest columns that the place of a feature in a search needs; the title gives way to it. */
+const WHERE_WIDTH = 12;
 const NAME_WIDTH = 27;
 
-function groupsBody(state: ScreenState, cursor: number, width: number, height: number): Body {
-  const { model } = state;
-  const wide = width >= WIDE - 1;
-  const rows: Line[] = [];
-  let cursorLine = 0;
-  overviewScopes(model).forEach((scope, index) => {
-    const features = featuresIn(model, scope);
-    if (scope.kind === 'group' && index === 2) rows.push([]);
-    if (index === cursor) cursorLine = rows.length;
-    const selected = index === cursor;
-    const title = scopeTitle(model, scope);
-    if (scope.kind !== 'group') {
-      const look = scope.kind === 'on' ? LOOKS.on : LOOKS.check;
-      const tones: Tone[] = features.length === 0 ? ['dim'] : look.tones;
-      const count = String(features.length).padStart(3);
-      rows.push([pointer(selected), [`${look.sign} `, ...tones], titleSpan(padToWidth(title, NAME_WIDTH - 2), selected), [count, ...tones]]);
-      return;
+/** The home list: the two shortcuts, the starter section, then each area with its bundles. `top` is the first row on the screen. */
+function homeBody(state: ScreenState, view: Extract<View, { name: 'groups' }>, width: number, height: number, side: boolean): Body {
+  const rows = homeRows(state);
+  const at = selectableAt(rows, view.cursor, isSelectableHome);
+  const lines = rows.map((row, index): Line => homeLine(state, row, index === at, width, side));
+  const { groups } = state.model;
+  const area = rows.slice(0, at + 1).findLast((row) => row.kind === 'area');
+  const position =
+    area?.kind === 'area'
+      ? `area ${groups.findIndex((group) => group.id === area.id) + 1} of ${groups.length}`
+      : `${plural(state.catalog.bundles.length, 'bundle')}, ${plural(groups.length, 'area')}`;
+  return { lines: lines.slice(view.top, view.top + height), layout: { page: height, maxScroll: Math.max(0, lines.length - height), anchors: [] }, position };
+}
+
+function homeLine(state: ScreenState, row: HomeRow, selected: boolean, width: number, side: boolean): Line {
+  switch (row.kind) {
+    case 'gap':
+      return [];
+    case 'scope': {
+      const look = row.scope === 'on' ? LOOKS.on : LOOKS.check;
+      const tones: Tone[] = row.count === 0 ? ['dim'] : look.tones;
+      return [pointer(selected), [`${look.sign} `, ...tones], titleSpan(padToWidth(row.title, NAME_WIDTH - 2), selected), [String(row.count).padStart(3), ...tones]];
     }
-    const on = features.filter((feature) => feature.state === 'on').length;
-    const check = features.filter(needsCheck).length;
-    const count = wide ? `${String(on).padStart(3)} of ${String(features.length).padEnd(2)} on` : `${String(on).padStart(3)}/${features.length}`;
-    const tail: Span[] = check === 0 ? [] : [[wide ? `   ! ${check} to check` : ` !${check}`, 'warn']];
-    rows.push([pointer(selected), titleSpan(padToWidth(title, NAME_WIDTH), selected), [count, ...(on === 0 ? (['dim'] as const) : [])], ...tail]);
-  });
-  // A legend, when there is room for it.
-  if (wide && rows.length + 2 <= height) {
-    const legend = Object.values(LOOKS).map((look) => `${look.sign} ${look.word}`);
-    rows.push([], ['  ', [legend.join('   '), 'dim']]);
+    case 'starter':
+      return ['  ', [row.title, 'strong']];
+    case 'area': {
+      const count = isWide(width) ? `${String(row.on).padStart(3)} of ${String(row.total).padEnd(2)} on  ›` : `${String(row.on).padStart(3)}/${row.total}`;
+      return bar([pointer(selected), [row.title, 'strong', ...(selected ? (['accent'] as const) : [])]], [[count, ...(row.on === 0 ? (['dim'] as const) : [])]], side ? width - 1 : width);
+    }
+    case 'bundle':
+      return bundleLine(state, row.bundle, selected, width, side);
   }
-  return listBody(rows, cursorLine, height, plural(model.features.length, 'feature'));
+}
+
+/** The pick view: the routes that a question offers, ready ones first, then the ones that need setup. */
+function pickBody(state: ScreenState, view: Extract<View, { name: 'pick' }>, width: number, height: number): Body {
+  const rows = pickRows(state);
+  const { pick, options } = view.question;
+  const intro = `${pick === 'one' ? 'Pick one.' : 'Pick at least one.'} Space picks, Enter goes on.`;
+  const lines: Line[] = wrap(intro, width - 2).map((text): Line => ['  ', [text, 'dim']]);
+  if (view.typing || view.query !== '') lines.push(['  ', ['Filter: ', 'dim'], [view.query, 'strong'], [view.typing ? '_' : '', 'accent']]);
+  if (rows.length === 0) lines.push([], ['  ', ['Nothing matches. / changes the filter.', 'dim']]);
+  const titleWidth = Math.max(...options.map((option) => stringWidth(option.title))) + 2;
+  let cursorLine = 0;
+  let heading = '';
+  rows.forEach((row, index) => {
+    const next = row.ready ? 'Ready to use' : 'Needs setup first';
+    if (next !== heading) {
+      heading = next;
+      lines.push([], ['  ', [next, 'strong']]);
+    }
+    const selected = index === view.cursor;
+    if (selected) cursorLine = lines.length;
+    const mark = pick === 'one' ? (row.picked ? '(x)' : '( )') : row.picked ? '[x]' : '[ ]';
+    const room = width - 6 - titleWidth;
+    lines.push([
+      pointer(selected),
+      [`${mark} `, ...(row.picked ? (['good', 'strong'] as const) : [])],
+      titleSpan(padToWidth(row.title, titleWidth), selected || row.picked),
+      ...(row.missing === undefined || room < NOTE_WIDTH ? [] : [[row.missing, 'dim'] as const]),
+    ]);
+  });
+  return listBody(lines, cursorLine, height, `${view.picked.length} picked`);
 }
 
 function featuresBody(state: ScreenState, view: Extract<View, { name: 'list' }>, width: number, height: number): Body {
-  const features = featuresIn(state.model, view.scope);
-  const wide = width >= WIDE - 1;
-  if (features.length === 0) {
+  const items = listItems(state, view);
+  const wide = isWide(width);
+  if (items.length === 0) {
     const empty =
       view.scope.kind === 'search' && view.scope.query.trim() === ''
         ? 'Type a word: a name, a variable or what it does.'
@@ -336,298 +194,67 @@ function featuresBody(state: ScreenState, view: Extract<View, { name: 'list' }>,
     return listBody(wrap(empty, width - 2).map((text): Line => ['  ', [text, 'dim']]), 0, height, '');
   }
   const groupTitle = new Map(state.model.groups.map((group) => [group.id, group.title]));
-  const rows = features.map((feature, index): Line => {
+  const { views, homes } = boardOf(state);
+  const rows = items.map((item, index): Line => {
     const selected = index === view.cursor;
+    if (item.kind === 'bundle') {
+      const bundle = views.get(item.id);
+      return bundle === undefined ? [] : foundBundleLine(state, bundle, selected, width);
+    }
+    const { feature } = item;
     const [control] = controlsOf(feature);
     const row: Span[] = [pointer(selected), stateCell(state, control, wide)];
-    const room = width - 2 - STATE_WIDTH - TITLE_WIDTH - 2;
-    if (view.scope.kind === 'group' || room < 12) return [...row, titleSpan(feature.title, selected)];
-    return [...row, titleSpan(padToWidth(feature.title, TITLE_WIDTH + 2), selected), [groupTitle.get(feature.group) ?? '', 'dim']];
+    // The title gives way before the column that says where the feature lives: the title shortens down to make room for it.
+    const titleWidth = Math.min(TITLE_WIDTH, width - 2 - STATE_WIDTH - 2 - WHERE_WIDTH);
+    const room = width - 2 - STATE_WIDTH - titleWidth - 2;
+    if (view.scope.kind === 'group' || room < WHERE_WIDTH) return [...row, titleSpan(feature.title, selected)];
+    // In a search the column says where the feature lives: the bundle that lists it, or 'single feature'.
+    const where = view.scope.kind === 'search' ? (homes.get(feature.id) ?? 'single feature') : (groupTitle.get(feature.group) ?? '');
+    return [...row, titleSpan(padToWidth(truncateToWidth(feature.title, titleWidth, '…'), titleWidth + 2), selected), [truncateToWidth(where, room, '…'), 'dim']];
   });
-  return listBody(rows, view.cursor, height, `${view.cursor + 1} of ${features.length}`);
-}
-
-/** Two lines of description and one line about what matters next: what is missing, or what a change would do. */
-function aboutLines(state: ScreenState, feature: FeatureView, width: number): Line[] {
-  const summary = wrap(feature.summary, width - 2);
-  const lines: Line[] = [0, 1].map((index) => (summary[index] === undefined ? [] : ['  ', summary[index]]));
-  const change = state.pending.get(`feature:${feature.id}`);
-  if (change !== undefined) {
-    const { word } = lookOf({ view: feature, feature, isOption: false });
-    lines.push(['  ', [`* ${word} → ${changeText(change)}`, 'accent'], `: ${kindsText(effectsOf(change))}`]);
-  } else if (needsCheck(feature)) {
-    const more = feature.missing.length > 1 ? ` (+${feature.missing.length - 1} more)` : '';
-    lines.push(['  ', [`! ${feature.missing[0]}${more}`, 'warn']]);
-  } else if (!feature.canToggle) {
-    lines.push(['  ', ['Set by hand; Enter shows how.', 'dim']]);
-  } else if (feature.state === 'on') {
-    const off = effectsWhen(feature, 'off');
-    const text = off.length === 0 ? `While it is on: ${kindsText(effectsWhen(feature, 'on'))}` : `Turning it off: ${kindsText(off)}`;
-    lines.push(['  ', [text, 'dim']]);
-  } else {
-    lines.push(['  ', [`Turning it on: ${kindsText(effectsWhen(feature, 'on'))}`, 'dim']]);
-  }
-  return lines;
-}
-
-// ---- pages
-
-function effectLines(page: Page, effects: readonly Effect[], indent: number): void {
-  for (const effect of effects) {
-    const text = effect.mode === undefined ? effect.text : `Mode ${effect.mode}: ${effect.text}`;
-    const label: Line = [' '.repeat(indent), [EFFECT_TEXT[effect.kind], ...EFFECT_TONES[effect.kind]]];
-    page.text(text, page.wide ? indent + 20 : indent + 2, label);
-  }
-}
-
-/** Facts about a switch that its state word does not say. */
-function switchFacts(page: Page, view: SwitchView, indent: number, field: (name: string) => Line): void {
-  if (view.source !== 'default') page.text(SOURCE_TEXT[view.source], indent, field('Set in'));
-  const { whenUnset } = view;
-  page.text(whenUnset.state === 'depends' ? `depends. ${whenUnset.note}` : whenUnset.state, indent, field('Default'));
-  if (view.note !== undefined) page.text(view.note, indent, field('Note'));
-  if (!view.canToggle && view.howTo !== undefined) page.text(view.howTo, indent, field('By hand'));
-  (view.modes ?? []).forEach((mode, index) => page.text(modeText(mode), indent, field(index === 0 ? 'Modes' : '')));
-}
-
-function detailsPage(page: Page, state: ScreenState, view: Extract<View, { name: 'details' }>): void {
-  const feature = featureById(state.model, view.id);
-  if (feature === undefined) {
-    page.text('This feature is not in the list any more.', 2);
-    return;
-  }
-  const [own, ...options] = controlsOf(feature);
-  const indent = page.wide ? 17 : 11;
-  const field = (name: string): Line => ['  ', [name, 'dim']];
-  const heading = (text: string): void => {
-    page.blank();
-    page.line('  ', [text, 'strong']);
-  };
-
-  page.text(feature.summary, 2);
-  page.blank();
-  page.anchor();
-  page.line(pointer(view.cursor === 0), [padToWidth('State', indent - 2), 'dim'], stateCell(state, own, page.wide));
-  switchFacts(page, feature, indent, field);
-  page.text(`A change works ${APPLIES_TEXT[feature.appliesAfter]}.`, indent, field('Works'));
-
-  if (feature.missing.length > 0) {
-    heading(feature.state === 'on' ? 'On, but these are missing or not checked' : 'Missing or not checked');
-    for (const text of feature.missing) page.text(text, 4, ['  ', ['!', 'warn']]);
-  }
-  for (const when of ['on', 'off'] as const) {
-    const effects = effectsWhen(feature, when);
-    if (when === 'off' && effects.length === 0) continue;
-    heading(when === 'on' ? 'When it is on' : 'When it is off');
-    if (effects.length === 0) page.line('  No side effects.');
-    effectLines(page, effects, 2);
-  }
-  if (options.length > 0) heading('Settings');
-  options.forEach((option, index) => {
-    const selected = view.cursor === index + 1;
-    const left = page.wide ? STATE_WIDTH + 2 : SHORT_STATE_WIDTH + 2;
-    page.anchor();
-    page.line(pointer(selected), stateCell(state, option, page.wide), titleSpan(option.title, selected));
-    if (option.summary !== '' && page.wide) page.text(option.summary, left, [], 'dim');
-    if (option.view.note !== undefined) page.text(option.view.note, left);
-    if (!option.view.canToggle && option.view.howTo !== undefined) page.text(option.view.howTo, left);
-    if (option.view.effects.length > 0) page.text(kindsText(option.view.effects), left, [], 'dim');
-  });
-  const values = feature.settings.filter((setting) => setting.control === undefined);
-  if (values.length > 0) heading('Values you set in settings.json or in the shell');
-  for (const value of values) {
-    page.text(value.name, page.wide ? indent : 13, ['  ', value.isSet ? '◆ set' : ['○ not set', 'dim']]);
-  }
-  page.blank();
-  page.text(feature.searchNames.includes(feature.id) ? feature.searchNames.slice(0, 2).join(', ') : feature.id, indent, field('Name'));
-  page.text(feature.docs, indent, field('Docs'));
-}
-
-function confirmPage(page: Page, state: ScreenState): void {
-  const changes = pendingChanges(state);
-  page.text(kindsText(changes.flatMap(effectsOf)), 12, ['  ', ['Together', 'dim']]);
-  for (const change of changes) {
-    const { control } = change;
-    const { word } = lookOf(control);
-    const title = control.isOption ? `${control.feature.title}: ${control.title}` : control.title;
-    page.blank();
-    page.lines.push(bar(['  ', [title, 'strong']], [`${word} → `, [changeText(change), 'accent', 'strong']], page.width));
-    if (change.force) page.text('Replaces a value the panel does not know. It cannot be brought back here.', 6, ['    ', ['!', 'warn']]);
-    const effects = effectsOf(change);
-    if (effects.length === 0) page.line('    no side effects');
-    effectLines(page, effects, 4);
-    for (const { text, metBy, warning } of openConditions(state, change)) {
-      if (warning) page.text(text, 6, ['    ', ['!', 'warn']]);
-      else if (metBy === undefined) page.text(`Still missing: ${text}`, 6, ['    ', ['!', 'warn']]);
-      else page.text(`Needs ${metBy}: turned on in this save.`, 6, ['    ', ['✓', 'good']]);
-    }
-    const { whenUnset } = control.view;
-    if (change.to === 'reset' && whenUnset.state === 'depends') page.text(`Default: ${whenUnset.note}`, 4, [], 'dim');
-    if (control.view.note !== undefined) page.text(`Note: ${control.view.note}`, 4, [], 'dim');
-    page.text(`Works ${APPLIES_TEXT[control.feature.appliesAfter]}.`, 4, [], 'dim');
-  }
-}
-
-const RESULT_LOOKS: Record<ChangeResult['status'], { sign: string; word: string; tone: Tone }> = {
-  changed: { sign: '✓', word: 'saved', tone: 'good' },
-  unchanged: { sign: '=', word: 'no change', tone: 'dim' },
-  refused: { sign: '!', word: 'refused', tone: 'warn' },
-  failed: { sign: '✗', word: 'failed', tone: 'bad' },
-  skipped: { sign: '-', word: 'skipped', tone: 'warn' },
-};
-
-function resultLabel(status: ChangeResult['status']): Line {
-  const { sign, word, tone } = RESULT_LOOKS[status];
-  return ['  ', [padToWidth(`${sign} ${word}`, 13), tone]];
-}
-
-function wentThrough(entry: Pick<LogEntry, 'status'>): boolean {
-  return entry.status === 'changed' || entry.status === 'unchanged';
-}
-
-/** What happened to each change. The ones that did not go through come first. */
-function resultLines(page: Page, entries: readonly LogEntry[]): void {
-  for (const entry of [...entries.filter((item) => !wentThrough(item)), ...entries.filter(wentThrough)]) {
-    page.text(`${entry.title} → ${entry.change}`, 15, resultLabel(entry.status), 'strong');
-    if (entry.message !== '') page.text(entry.message, 15, [], ...(wentThrough(entry) ? (['dim'] as const) : []));
-    for (const note of entry.notes) page.text(note, 17, [' '.repeat(15), ['!', 'warn']]);
-  }
-  for (const applies of ['restart', 'next-command'] as const) {
-    const count = entries.filter((entry) => entry.status === 'changed' && entry.appliesAfter === applies).length;
-    if (count === 0) continue;
-    page.blank();
-    page.text(`${plural(count, 'saved change')} will work ${APPLIES_TEXT[applies]}.`, 2);
-  }
-}
-
-/** For example '2 saved, 1 refused'. */
-function resultCount(entries: ReadonlyArray<Pick<LogEntry, 'status'>>): string {
-  return (Object.keys(RESULT_LOOKS) as Array<ChangeResult['status']>)
-    .map((status) => ({ status, count: entries.filter((entry) => entry.status === status).length }))
-    .filter(({ count }) => count > 0)
-    .map(({ status, count }) => `${count} ${RESULT_LOOKS[status].word}`)
-    .join(', ');
-}
-
-/** The changes without a result are commands, which run one after another: the first of them is the one that runs now. */
-function savingPage(page: Page, view: Extract<View, { name: 'saving' }>): void {
-  let working = false;
-  for (const change of view.changes) {
-    const { control } = change;
-    const result = view.results.find((candidate) =>
-      'feature' in candidate.target ? `feature:${candidate.target.feature}` === control.key : `option:${candidate.target.option}` === control.key,
-    );
-    const label: Line =
-      result !== undefined ? resultLabel(result.status) : ['  ', [padToWidth(working ? '· waiting' : '… working', 13), working ? 'dim' : 'accent']];
-    if (result === undefined) working = true;
-    page.text(`${control.title} → ${changeText(change)}`, 15, label);
-  }
-}
-
-const FINDING_LOOKS: Record<Finding['status'], { sign: string; word: string; tone: Tone }> = {
-  ok: { sign: '✓', word: 'ok', tone: 'good' },
-  problem: { sign: '!', word: 'problem', tone: 'warn' },
-  unknown: { sign: '?', word: 'unknown', tone: 'accent' },
-};
-
-function diagnosisPage(page: Page, view: Extract<View, { name: 'diagnosis' }>): void {
-  if (view.failed) return page.text('The diagnosis ended with an error. Try it again, or run: omc doctor', 2);
-  if (view.findings === undefined) return page.text('Checking…', 2);
-  if (view.findings.length === 0) return page.text('Nothing to check.', 2);
-  for (const finding of view.findings) {
-    const { sign, word, tone } = FINDING_LOOKS[finding.status];
-    page.text(finding.message, 13, ['  ', [`${sign} ${word}`, tone]]);
-    if (finding.nextStep !== undefined) page.text(`Next: ${finding.nextStep}`, 13, [], 'strong');
-  }
-}
-
-const KEYS: ReadonlyArray<readonly [key: string, text: string]> = [
-  ['↑ ↓ or j k', 'move'],
-  ['PgUp PgDn', 'move by a page; Home and End go to the ends'],
-  ['Enter', 'open a group, a feature, or the choices of a switch'],
-  ['Space', 'change a switch; again takes the change back'],
-  ['Tab', 'next group; Shift+Tab goes to the previous one'],
-  ['/', 'search titles, names, variables and descriptions'],
-  ['d', 'diagnose the feature: why it does not work and what to do'],
-  ['s', 'review the waiting changes and save them'],
-  ['Esc', 'back'],
-  ['q or Ctrl+C', 'quit; asks when changes are not saved'],
-];
-
-const LEGEND: ReadonlyArray<readonly [look: Look, text: string]> = [
-  [LOOKS.on, 'on, and nothing it needs is known to be missing'],
-  [LOOKS.check, 'on, but something is missing or could not be checked'],
-  [LOOKS.off, 'off'],
-  [LOOKS.depends, 'nothing is set, and the default depends on something else'],
-  [LOOKS.custom, 'set to a value the panel does not know and does not show'],
-  [{ sign: '*', word: 'turn on', short: 'on', tones: ['accent', 'strong'] }, 'waits for you to save it'],
-];
-
-function helpPage(page: Page): void {
-  page.line('  ', ['Keys', 'strong']);
-  for (const [key, text] of KEYS) page.text(text, 17, ['  ', [key, 'accent']]);
-  page.blank();
-  page.line('  ', ['States', 'strong']);
-  for (const [look, text] of LEGEND) page.text(text, 17, ['  ', [`${look.sign} ${look.word}`, ...look.tones]]);
-  page.blank();
-  page.text('Nothing is saved until you confirm it. The confirmation lists every effect and everything still missing.', 2);
-}
-
-function menuPage(page: Page, view: Extract<View, { name: 'menu' }>): void {
-  for (const text of view.text) page.text(text, 2);
-  page.blank();
-  view.options.forEach((option, index) => {
-    const selected = index === view.cursor;
-    page.anchor();
-    page.text(option.label, 2, [pointer(selected)], ...(selected ? (['strong'] as const) : []));
-  });
-}
-
-function readingBody(state: ScreenState, view: ReadingView, width: number, height: number): Body {
-  const page = new Page(width);
-  switch (view.name) {
-    case 'details':
-      detailsPage(page, state, view);
-      break;
-    case 'menu':
-      menuPage(page, view);
-      break;
-    case 'confirm':
-      confirmPage(page, state);
-      break;
-    case 'saving':
-      savingPage(page, view);
-      break;
-    case 'results':
-      resultLines(page, view.entries);
-      break;
-    case 'diagnosis':
-      diagnosisPage(page, view);
-      break;
-    case 'help':
-      helpPage(page);
-      break;
-  }
-  const { lines, anchors } = page;
-  const maxScroll = Math.max(0, lines.length - height);
-  const scroll = Math.min(view.scroll, maxScroll);
-  const position = maxScroll === 0 ? '' : `lines ${scroll + 1}-${Math.min(scroll + height, lines.length)} of ${lines.length}`;
-  return { lines: lines.slice(scroll, scroll + height), layout: { page: height, maxScroll, anchors }, position };
+  return listBody(rows, view.cursor, height, `${view.cursor + 1} of ${items.length}`);
 }
 
 // ---- the frame
 
-function titleOf(state: ScreenState, wide: boolean): Line {
+/** A title under its parent. A parent that does not fit is shortened to its first words, then left out: the title itself is never cut for it. */
+function under(parent: string, title: string, room: number): Line {
+  const short = parent.replace(/ and .*$/, '');
+  const shown = [parent, short].find((text) => stringWidth(` ${text} › ${title}`) <= room);
+  return [' ', [shown === undefined ? '' : `${shown} › `, 'dim'], [title, 'strong']];
+}
+
+/** The first line of the frame: where the user is on the left, and `position` or the state of the bundle on the right. */
+function titleLine(state: ScreenState, position: string, width: number): Line {
+  const { view } = state;
+  const bundle = view.name === 'bundle' ? boardOf(state).views.get(view.id) : undefined;
+  const right: Line = bundle !== undefined ? bundleState(state, bundle, width - stringWidth(bundle.title) - 3) : position === '' ? [] : [[position, 'dim']];
+  const rightWidth = widthOf(right);
+  return bar(titleOf(state, rightWidth === 0 ? width : width - rightWidth - 2), right, width);
+}
+
+function titleOf(state: ScreenState, room: number): Line {
   const { view, model } = state;
-  const under = (parent: string, title: string): Line => [' ', [wide ? `${parent} › ` : '', 'dim'], [title, 'strong']];
+  const groupTitle = (id: string | undefined): string => model.groups.find((group) => group.id === id)?.title ?? 'OMC features';
   switch (view.name) {
-    case 'groups':
-      return [' ', ['OMC features', 'strong']];
+    case 'groups': {
+      const rows = homeRows(state);
+      const area = rows.slice(0, selectableAt(rows, view.cursor, isSelectableHome) + 1).findLast((row) => row.kind === 'area');
+      return area?.kind === 'area' ? under('OMC features', area.title, room) : [' ', ['OMC features', 'strong']];
+    }
+    case 'bundle':
+    case 'bundle-details': {
+      const bundle = boardOf(state).views.get(view.id);
+      return under(groupTitle(bundle?.group), bundle?.title ?? view.id, room);
+    }
+    case 'pick':
+      return under(boardOf(state).views.get(view.bundle)?.title ?? view.bundle, view.question.title, room);
     case 'list':
-      return view.typing ? [' ', [scopeTitle(model, view.scope), 'strong'], ['_', 'accent']] : under('OMC features', scopeTitle(model, view.scope));
+      return view.typing ? [' ', [scopeTitle(model, view.scope), 'strong'], ['_', 'accent']] : under('OMC features', scopeTitle(model, view.scope), room);
     case 'details': {
       const feature = featureById(model, view.id);
-      return feature === undefined ? under('OMC features', view.id) : under(scopeTitle(model, { kind: 'group', id: feature.group }), feature.title);
+      if (feature === undefined) return under('OMC features', view.id, room);
+      return under(placeOf(state.catalog, feature.id)?.bundle.title ?? groupTitle(feature.group), feature.title, room);
     }
     case 'menu':
       return [' ', [view.title, 'strong']];
@@ -638,7 +265,7 @@ function titleOf(state: ScreenState, wide: boolean): Line {
     case 'results':
       return [' ', [`Results: ${resultCount(view.entries)}`, 'strong']];
     case 'diagnosis':
-      return under('Diagnosis', featureById(model, view.id)?.title ?? view.id);
+      return under('Diagnosis', featureById(model, view.id)?.title ?? view.id, room);
     case 'help':
       return [' ', ['Help', 'strong']];
   }
@@ -647,19 +274,42 @@ function titleOf(state: ScreenState, wide: boolean): Line {
 type Hint = readonly [key: string, text: string];
 
 const HELP_HINT: Hint = ['?', 'help'];
-const TAB_HINT: Hint = ['Tab', 'next group'];
+const TAB_HINT: Hint = ['Tab', 'next area'];
 
 function hintsOf(state: ScreenState): Hint[] {
   const { view } = state;
   const save: Hint[] = state.pending.size === 0 ? [] : [['s', `save (${state.pending.size})`]];
   switch (view.name) {
-    case 'groups':
-      return [['Enter', 'open'], ...save, ['/', 'search'], ['q', 'quit'], HELP_HINT];
+    case 'groups': {
+      const rows = homeRows(state);
+      const row = rows[selectableAt(rows, view.cursor, isSelectableHome)];
+      const space: Hint[] = row?.kind === 'bundle' ? [['Space', bundleAction(state, row.bundle)]] : [];
+      return [['Enter', 'open'], ...space, ...save, ['/', 'search'], TAB_HINT, ['q', 'quit'], HELP_HINT];
+    }
+    case 'bundle': {
+      const rows = bundleRowsOf(state, view.id, view.expanded);
+      const kind = rows[selectableAt(rows, view.cursor, isSelectableBundle)]?.kind;
+      const space: Hint[] = kind === 'member' ? [['Space', 'change']] : kind === 'more' ? [['Space', 'show all']] : [];
+      return [
+        ...space,
+        ['a', waitingOf(state, view.id) === undefined ? 'whole bundle' : 'undo the bundle'],
+        ...save,
+        ['Enter', 'details'],
+        ['/', 'search'],
+        ['Esc', 'back'],
+        HELP_HINT,
+      ];
+    }
+    case 'bundle-details':
+      return [...save, ['Esc', 'back'], ['q', 'quit'], HELP_HINT];
+    case 'pick':
+      if (view.typing) return [['Enter', 'done'], ['Esc', 'done']];
+      return [['Space', 'pick'], ['Enter', 'go on'], ['/', 'filter'], ['Esc', 'back'], HELP_HINT];
     case 'list':
       if (view.typing) return [['Enter', 'done'], ['↑↓', 'move'], ['Esc', 'back']];
-      return [['Space', 'change'], ...save, ['Enter', 'details'],['/', 'search'], ['Esc', 'back'], ...(view.scope.kind === 'group' ? [TAB_HINT] : []), HELP_HINT];
+      return [['Space', 'change'], ...save, ['Enter', 'details'], ['/', 'search'], ['Esc', 'back'], ...(view.scope.kind === 'group' ? [TAB_HINT] : []), HELP_HINT];
     case 'details':
-      return [['Space', 'change'], ...save, ['Enter', 'choices'],['d', 'diagnose'], ['Esc', 'back'], HELP_HINT];
+      return [['Space', 'change'], ...save, ['Enter', 'choices'], ['d', 'diagnose'], ['Esc', 'back'], HELP_HINT];
     case 'menu':
       return [['Enter', 'choose'], ['↑↓', 'move'], ['Esc', 'back']];
     case 'confirm':
@@ -673,23 +323,31 @@ function hintsOf(state: ScreenState): Hint[] {
   }
 }
 
-/** The keys of the view. The ones before the last are dropped when they do not fit. */
+/** These go first when the keys do not fit. The ones that act on the row, and Esc, stay the longest. */
+const SPARE_KEYS: readonly string[] = ['/', 'Tab', 'd', '?', 'q', 'a'];
+
+/** The keys of the view, as many as fit. */
 function footerOf(state: ScreenState, width: number): Line {
-  const hints = hintsOf(state);
-  const lineOf = (items: Hint[]): Line => items.flatMap(([key, text], index): Span[] => [index === 0 ? ' ' : '   ', [key, 'accent'], [` ${text}`, 'dim']]);
-  while (hints.length > 1 && widthOf(lineOf(hints)) > width) hints.splice(-2, 1);
+  let hints = hintsOf(state);
+  let gap = '   ';
+  const lineOf = (items: Hint[]): Line => items.flatMap(([key, text], index): Span[] => [index === 0 ? ' ' : gap, [key, 'accent'], [` ${text}`, 'dim']]);
+  while (hints.length > 1 && widthOf(lineOf(hints)) > width) {
+    const spare = SPARE_KEYS.find((key) => hints.some(([shown]) => shown === key));
+    if (spare !== undefined) hints = hints.filter(([key]) => key !== spare);
+    else if (gap !== '  ') gap = '  ';
+    else hints = hints.filter((_, index) => index !== hints.length - 2);
+  }
   return lineOf(hints);
 }
 
 function statusOf(state: ScreenState, layout: Omit<Layout, 'fits'>): Line {
   const { view, pending } = state;
   if (view.name === 'saving' && view.stopping) return [' ', ['Stopping after the current step.', 'warn']];
-  if (state.message !== undefined) return [' ', [state.message, 'warn']];
   if (view.name === 'confirm') {
     const more = layout.maxScroll - view.scroll;
     return view.read ? [' Nothing is saved yet.'] : [' ', [`${plural(more, 'more line')} below; y saves at the end.`, 'warn']];
   }
-  if (view.name === 'groups' || view.name === 'list' || view.name === 'details') {
+  if (view.name !== 'menu' && view.name !== 'saving' && view.name !== 'results') {
     if (pending.size > 0) return [' ', [`* ${plural(pending.size, 'change')} waiting, not saved yet`, 'accent']];
   }
   return [];
@@ -727,27 +385,40 @@ export function render(state: ScreenState, size: Size, options: { color: boolean
     const texts = wrap(`Read only. ${model.problem}`, width - 3).slice(0, size.rows >= RULE_ROWS ? 3 : 1);
     head.push(...texts.map((text, index): Line => [index === 0 ? ' ! ' : '   ', [text, 'warn']]));
   }
-  let about: Line[] = [];
-  if (view.name === 'list' && size.columns >= WIDE && size.rows >= ABOUT_ROWS) {
-    const feature = featuresIn(model, view.scope)[view.cursor];
-    about = [rule, ...(feature === undefined ? [[], [], []] : aboutLines(state, feature, width))];
-  }
-  // One line each for the title, the status and the keys.
-  const height = size.rows - 3 - head.length - about.length;
-  const body =
-    view.name === 'groups'
-      ? groupsBody(state, view.cursor, width, height)
-      : view.name === 'list'
-        ? featuresBody(state, view, width, height)
-        : readingBody(state, view, width, height);
-  const lines = [
-    bar(titleOf(state, size.columns >= WIDE), body.position === '' ? [] : [[body.position, 'dim']], width),
-    ...head,
-    ...Array.from({ length: height }, (_, row): Line => body.lines[row] ?? []),
-    ...about,
-    statusOf(state, body.layout),
-    footerOf(state, width),
-  ];
+  const isList = view.name === 'groups' || view.name === 'list' || view.name === 'bundle' || view.name === 'pick';
+  const side = isList && size.columns >= SIDE_COLUMNS && size.rows >= SIDE_ROWS;
+  const aboutHeight = isList && !side && size.columns >= WIDE ? (ABOUT_HEIGHTS.find(({ rows }) => size.rows >= rows)?.lines ?? 0) : 0;
+  const about = side || aboutHeight > 0 ? aboutOf(state) : undefined;
+  // The body stands one column in from the left edge.
+  const inner = (side ? LIST_COLUMNS - 1 : width) - 1;
+  const described = aboutHeight === 0 || about === undefined ? [] : aboutBelow(about, inner, aboutHeight);
+  const below: Line[] = aboutHeight === 0 ? [] : [rule, ...Array.from({ length: aboutHeight }, (_, row): Line => [' ', ...(described[row] ?? [])])];
+  // A message can be longer than a line; the rest of it takes lines from the list.
+  const message = state.message === undefined || view.name === 'saving' ? [] : wrap(state.message, width - 1);
+  const status = message.length === 0 ? undefined : clip(message, size.rows >= RULE_ROWS ? 3 : 1, width - 1).map((text): Line => [' ', [text, 'warn']]);
+  // One line each for the title and the keys, and at least one for the status.
+  const height = size.rows - 2 - (status?.length ?? 1) - head.length - below.length;
+  const bodyOf = (): Body => {
+    switch (view.name) {
+      case 'groups':
+        return homeBody(state, view, inner, height, side);
+      case 'list':
+        return featuresBody(state, view, inner, height);
+      case 'bundle':
+        return bundleBody(state, view, inner, height);
+      case 'pick':
+        return pickBody(state, view, inner, height);
+      default:
+        return readingBody(state, view, inner, height);
+    }
+  };
+  const body = bodyOf();
+  const beside = side && about !== undefined ? aboutBeside(about, width - LIST_COLUMNS - 1, height) : [];
+  const rows = Array.from({ length: height }, (_, row): Line => {
+    const line: Line = [' ', ...(body.lines[row] ?? [])];
+    return side ? [...fit(line, LIST_COLUMNS - 1), ['│ ', 'dim'], ...(beside[row] ?? [])] : line;
+  });
+  const lines = [titleLine(state, body.position, width), ...head, ...rows, ...below, ...(status ?? [statusOf(state, body.layout)]), footerOf(state, width)];
   return finish(lines, { fits: true, ...body.layout });
 }
 

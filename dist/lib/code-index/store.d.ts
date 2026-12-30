@@ -21,13 +21,29 @@ export interface FileState {
     sha256: string;
 }
 export declare function fileStates(db: Database): Map<string, FileState>;
+/** The files whose parse child died, with the state they had when they were skipped. */
+export declare function skippedFileStates(db: Database): Map<string, FileState>;
 /**
  * Stores parsed files. A file whose sha256 did not change only gets its stat; a changed file replaces its rows.
  * Each batch is one transaction, so a failed batch leaves the previous rows in place.
  */
 export declare function applyParsed(db: Database, files: ParsedFile[]): void;
-/** Drops the rows of files that are gone from the repository or from the index scope. */
+/** A file whose parse child died, with the content it had: the content decides when it is parsed again. */
+export interface SkippedFile {
+    path: string;
+    sha256: string;
+    mtimeMs: number;
+    size: number;
+}
+/** Drops the rows of files that are gone from the repository or from the index scope, skipped ones included. */
 export declare function removeFiles(db: Database, paths: string[]): void;
+/**
+ * Records files whose parse child died. Their rows are dropped, so a changed file does not keep answering with its old
+ * definitions, and each is stored as skipped with the content it had.
+ */
+export declare function markSkipped(db: Database, files: SkippedFile[]): void;
+/** Stores the stat of skipped files whose content did not change, so they are not stat-ed as changed again. */
+export declare function touchSkipped(db: Database, files: SkippedFile[]): void;
 /** A definition or a text window. name, signature and parent are null for a window. */
 export interface ChunkRow {
     id: number;

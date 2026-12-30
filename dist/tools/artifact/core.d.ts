@@ -20,11 +20,11 @@ declare const bindingSchema: z.ZodObject<{
     migrations: z.ZodOptional<z.ZodArray<z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>, "many">>;
 }, "strict", z.ZodTypeAny, {
     name: string;
-    kind: "sqlite" | "kv" | "blob";
+    kind: "blob" | "sqlite" | "kv";
     migrations?: string[] | undefined;
 }, {
     name: string;
-    kind: "sqlite" | "kv" | "blob";
+    kind: "blob" | "sqlite" | "kv";
     migrations?: string[] | undefined;
 }>;
 declare const cronSchema: z.ZodObject<{
@@ -86,16 +86,16 @@ export declare const artifactReceiptSchema: z.ZodObject<{
     status: "published" | "local";
     id: string;
     target: string;
-    updated: string;
     objects: string[];
+    updated: string;
     state?: unknown;
 }, {
     provider: string;
     url: string;
     id: string;
     target: string;
-    updated: string;
     objects: string[];
+    updated: string;
     state?: unknown;
     status?: "published" | "local" | undefined;
 }>;

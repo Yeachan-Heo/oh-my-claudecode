@@ -226,7 +226,7 @@ import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
-import { askCommand, ASK_USAGE } from './ask.js';
+import { runAskCommand, ASK_USAGE } from './ask.js';
 import { codexDiscoveryWarnings, MODELS_USAGE, modelsCommand } from './commands/models.js';
 import { asideCommand } from './aside.js';
 import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
@@ -359,7 +359,7 @@ async function defaultAction() {
   // Defensive fallback: wrapper/bridge invocations must preserve explicit ask routing
   // so nested Claude launch checks only apply to actual Claude launches.
   if (args[0] === 'ask') {
-    await askCommand(args.slice(1));
+    await runAskCommand(args.slice(1));
     return;
   }
 
@@ -447,7 +447,7 @@ program
   .allowUnknownOption()
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
-    await askCommand(args || []);
+    await runAskCommand(args || []);
   });
 
 /**
@@ -2960,7 +2960,7 @@ ciEvidenceCmd
  */
 const ledgerCmd = program
   .command('ledger')
-  .description('Notification event ledger: status, query, verify');
+  .description('Log of sent notifications: status, query, verify');
 
 ledgerCmd
   .command('status')
@@ -4201,7 +4201,7 @@ operateCmd
  */
 const crashCmd = program
   .command('crash')
-  .description('Crash journal of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
+  .description('Log of OMC failures of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
 
 crashCmd
   .command('list')

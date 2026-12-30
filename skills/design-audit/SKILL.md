@@ -12,7 +12,7 @@ disable-model-invocation: true
 ## Do not use for
 
 - Routine UI code review: use `/oh-my-claudecode:review`.
-- Comparing one screenshot with a reference image: use `visual-verdict`.
+- Comparing one screenshot with a reference image: load and use `visual-verdict` through `skill-router`.
 - Ideation with no existing artifact: use `/oh-my-claudecode:plan` directly, or `loft` to shape a throwaway answer first.
 
 You are the orchestrator. You scope the audit, collect evidence through subagents, score the ten principles yourself, read the verdict off the script, and write the handoff. You do not write implementation code, and you do not change the design.

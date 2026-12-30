@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /* global process, console, Buffer */
 /**
- * Controlled browser for OMC: Playwright MCP driving a Chrome that this launcher owns or attaches to, or (browser "firefox")
- * a Firefox that Playwright MCP starts itself.
+ * Controlled browser for OMC: a Chrome or a Firefox that this launcher starts or attaches to, driven by the browser maker's MCP
+ * server (driver "native": chrome-devtools-mcp, @mozilla/firefox-mcp) or by Playwright MCP (driver "playwright").
  *
  *   run [--profile <name>]           serve MCP over stdio (the command `enable` registers)
  *   enable | disable                 add or remove the user-scope MCP server "omc-browser" (claude CLI)
@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import {
-  buildPlaywrightArgs,
+  buildMcpArgs,
   DEFAULT_PROFILE_NAME,
   profileWarnings,
   readBrowserProfiles,
@@ -30,7 +30,11 @@ import {
   browserDataDir,
   PLAYWRIGHT_MCP_VERSION,
 } from './lib/browser-profiles.mjs';
-import { findPlaywrightFirefox, profileExecutable } from './lib/browser-detect.mjs';
+import { findFirefox, findPlaywrightFirefox, isSnapFirefox, profileExecutable, snapFirefoxAdvice } from './lib/browser-detect.mjs';
+import { openFirefoxHubSession } from './lib/firefox-hub-client.mjs';
+import { openGeckodriverCache } from './lib/geckodriver-cache.mjs';
+import { closeTarget, listTargets, openSessionWindow, popupsOf } from './lib/browser-window.mjs';
+import { relayStdio } from './lib/browser-relay.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
 import {
@@ -81,6 +85,65 @@ function signalExitCode(signal) {
   return signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1;
 }
 
+// The MCP server runs with the launcher's environment. chrome-devtools-mcp is told not to check for updates when it starts.
+function serverEnv(profile, env) {
+  if (profile.driver !== 'native' || profile.browser === 'firefox') return env;
+  return { ...env, CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS: '1' };
+}
+
+// Only Chrome with the native driver gets a window per session. A playwright session keeps the tabs it already had.
+function opensWindow(profile) {
+  return profile.driver === 'native' && profile.browser === 'chrome';
+}
+
+// The window a session opened, with the endpoint it was opened on and the pages the session opens in it (tabs, filled by the
+// relay). A window that cannot be opened is reported, and the session goes on without one.
+async function openWindow(wsUrl) {
+  try {
+    return { wsUrl, targetId: await openSessionWindow(wsUrl), tabs: [] };
+  } catch (error) {
+    console.error(`omc-browser: cannot open a window for this session: ${redactUrl(error.message)}`);
+    return null;
+  }
+}
+
+// Closes the pages the session opened, then its window. In a browser the skill started (`withPopups`), the popups of the session's
+// pages are closed with the session too: a page opened from one of them (a window.open, a target=_blank link, or a Ctrl+click on a
+// link) has that page as its opener, and popupsOf finds it by the opener chain. A link the user clicks on a session page is closed
+// with the session in this case. In an attached browser (the user's own), the popups are left open: the user may be working in them.
+// Each target is closed on its own, so a failure is reported and the rest are still closed. Nothing else is closed: a page with no
+// opener in the session's chain is not the session's.
+async function closeWindow(sessionWindow, { withPopups }) {
+  if (sessionWindow === null) return;
+  if (withPopups) {
+    try {
+      const popups = popupsOf(await listTargets(sessionWindow.wsUrl), [sessionWindow.targetId, ...sessionWindow.tabs]);
+      for (const targetId of popups) if (!sessionWindow.tabs.includes(targetId)) sessionWindow.tabs.push(targetId);
+    } catch (error) {
+      console.error(`omc-browser: cannot look for the popups of this session: ${redactUrl(error.message)}`);
+    }
+  }
+  for (const targetId of sessionWindow.tabs) {
+    try {
+      await closeTarget(sessionWindow.wsUrl, targetId);
+    } catch (error) {
+      console.error(`omc-browser: cannot close a page of this session: ${redactUrl(error.message)}`);
+    }
+  }
+  try {
+    await closeTarget(sessionWindow.wsUrl, sessionWindow.targetId);
+  } catch (error) {
+    console.error(`omc-browser: cannot close the window of this session: ${redactUrl(error.message)}`);
+  }
+}
+
+// The Firefox a native Firefox profile starts, as the server would find it: the executablePath of the profile, else the firefox on
+// PATH or in a usual install folder. Null for other profiles, and when none is found.
+function nativeFirefoxPath(profile, env) {
+  if (profile.browser !== 'firefox' || profile.driver !== 'native') return null;
+  return findFirefox({ executablePath: profile.executablePath, env });
+}
+
 async function runSession({ profile, env }) {
   // Resolve npx before a browser is started, so a missing npx starts nothing that then has to be released.
   const npx = resolveNpx({ env });
@@ -88,24 +151,38 @@ async function runSession({ profile, env }) {
     console.error('omc-browser: npx not found; install Node.js with npm (on Windows, npm\'s npx-cli.js must sit next to node.exe)');
     return 1;
   }
+  // Refused before a browser is started: the Snap Firefox cannot read the profile dir.
+  const firefoxPath = nativeFirefoxPath(profile, env);
+  if (firefoxPath !== null && isSnapFirefox(firefoxPath)) {
+    console.error(`omc-browser: ${snapFirefoxAdvice(firefoxPath)}`);
+    return 1;
+  }
   const ownerPid = process.ppid;
   let acquired = false;
   let guard = null;
   let child = null;
   let requestedSignal = null;
+  let firefoxHub = null;
+  let geckodriverCache = null;
+  let sessionWindow = null;
+  let relay = null;
   const controller = new AbortController();
   const onSignal = (signal) => {
     if (requestedSignal !== null) return;
     requestedSignal = signal;
-    if (child !== null) child.kill(signal);
-    else controller.abort();
+    if (child !== null) {
+      child.kill(signal);
+      child.stdin?.end();
+    } else {
+      controller.abort();
+    }
   };
   const onSigint = () => onSignal('SIGINT');
   const onSigterm = () => onSignal('SIGTERM');
   process.on('SIGINT', onSigint);
   process.on('SIGTERM', onSigterm);
   try {
-    // A Firefox profile has no Chrome to acquire and no DevTools endpoint for the dialog guard: Playwright MCP starts Firefox.
+    // A Firefox profile has no Chrome to acquire and no DevTools endpoint for the dialog guard: its MCP server starts Firefox.
     let wsEndpoint;
     if (profile.browser !== 'firefox') {
       ({ wsEndpoint } = await acquireBrowser({ profile, ownerPid, env }));
@@ -126,20 +203,54 @@ async function runSession({ profile, env }) {
     }
     if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-    child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
+    if (opensWindow(profile)) {
+      sessionWindow = await openWindow(wsEndpoint);
+      if (requestedSignal !== null) return signalExitCode(requestedSignal);
+    }
+
+    // A native Firefox session talks to the Firefox hub that serves the profile: the hub gives it a Marionette port of its own.
+    // Each session has its own geckodriver cache folder, so two sessions do not download the program into one folder at once.
+    let marionettePort;
+    let childEnv = serverEnv(profile, env);
+    if (profile.browser === 'firefox' && profile.driver === 'native') {
+      try {
+        firefoxHub = await openFirefoxHubSession({ profile, env, firefoxPath, signal: controller.signal });
+      } catch (error) {
+        // A signal that ended the wait for the hub exits as it does everywhere else: the error of the aborted wait is not shown.
+        if (requestedSignal !== null) return signalExitCode(requestedSignal);
+        throw error;
+      }
+      marionettePort = firefoxHub.marionettePort;
+      geckodriverCache = openGeckodriverCache();
+      childEnv = { ...childEnv, ...geckodriverCache.env };
+      if (requestedSignal !== null) return signalExitCode(requestedSignal);
+    }
+
+    // A native Chrome server talks to the client through this launcher, which relays the messages (browser-relay.mjs).
+    const relayed = opensWindow(profile);
+    child = spawn(npx.command, [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, marionettePort })], {
+      stdio: relayed ? ['pipe', 'pipe', 'inherit'] : 'inherit',
+      env: childEnv,
+    });
+    if (relayed) relay = relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow });
     const code = await new Promise((resolveExit) => {
       child.on('error', (error) => {
         console.error(`omc-browser: cannot start npx: ${error.message}`);
         resolveExit(1);
       });
-      child.on('exit', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
+      child.on('close', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
     });
+    // The pages of the last new_page may still be opening: the session is cleaned up after they are recorded.
+    await relay?.drained;
     return code;
   } finally {
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
+    await firefoxHub?.close();
+    await geckodriverCache?.close();
     const guardClosed = guard ? guard.close() : Promise.resolve();
     try {
+      await closeWindow(sessionWindow, { withPopups: profile.mode !== 'attach' });
       if (acquired) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
     } finally {
       await guardClosed;
@@ -273,12 +384,18 @@ async function deepCheck({ profile, env, out, npx }) {
   const ownerPid = process.pid;
   const firefox = profile.browser === 'firefox';
   const wsEndpoint = firefox ? undefined : (await acquireBrowser({ profile, ownerPid, env })).wsEndpoint;
+  const sessionWindow = opensWindow(profile) ? await openWindow(wsEndpoint) : null;
+  const native = firefox && profile.driver === 'native';
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
+  let hub = null;
+  let cache = null;
   try {
+    hub = native ? await openFirefoxHubSession({ profile, env, firefoxPath: nativeFirefoxPath(profile, env) }) : null;
+    cache = native ? openGeckodriverCache() : null;
     await client.connect(new StdioClientTransport({
       command: npx.command,
-      args: [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })],
-      env,
+      args: [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, marionettePort: hub?.marionettePort })],
+      env: { ...serverEnv(profile, env), ...(cache?.env ?? {}) },
       stderr: 'ignore',
     }));
     const { tools } = await client.listTools();
@@ -291,6 +408,9 @@ async function deepCheck({ profile, env, out, npx }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
+    await hub?.close();
+    await cache?.close();
+    await closeWindow(sessionWindow, { withPopups: profile.mode !== 'attach' });
     if (!firefox) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
   }
 }
@@ -321,8 +441,14 @@ async function doctor({ profile, deep, env, out, problem }) {
   };
 
   if (problem !== null) report('fail', 'node', problem);
+  report('ok', 'driver', profile.driver);
 
-  if (profile.browser === 'firefox') {
+  if (profile.browser === 'firefox' && profile.driver === 'native') {
+    const firefox = findFirefox({ executablePath: profile.executablePath, env });
+    if (firefox !== null && isSnapFirefox(firefox)) report('fail', 'firefox', snapFirefoxAdvice(firefox));
+    else if (firefox !== null) report('ok', 'firefox', firefox);
+    else report('warn', 'firefox', 'no Firefox executable found: install Firefox, or set the executablePath of the profile to one');
+  } else if (profile.browser === 'firefox') {
     const folder = findPlaywrightFirefox({ env });
     if (folder !== null) report('ok', 'firefox', folder);
     else {

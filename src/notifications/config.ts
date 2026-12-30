@@ -52,6 +52,21 @@ function readRawConfig(): Record<string, unknown> | null {
   }
 }
 
+/**
+ * Whether the notifications file passes JSON.parse, the way the sender reads it: a file that does not is read as if it had no sections.
+ * A missing file passes. A file that cannot be read passes too, since it has no text to fail; its read problem is reported elsewhere.
+ */
+export function notificationsFileIsJson(): boolean {
+  const file = configFilePath();
+  if (!existsSync(file)) return true;
+  try {
+    JSON.parse(readFileSync(file, "utf-8"));
+    return true;
+  } catch (error) {
+    return !(error instanceof SyntaxError);
+  }
+}
+
 /** The legacy tagList of a stopHookCallbacks block, kept on the migrated platform config so the send still tags it. */
 function legacyTagList(block: Record<string, unknown>): { tagList?: string[] } {
   return Array.isArray(block.tagList)

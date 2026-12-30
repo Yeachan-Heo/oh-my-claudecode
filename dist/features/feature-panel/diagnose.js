@@ -16,7 +16,7 @@ import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey } from './config-store.js';
-import { activeLeafNeeds, checkResult, envNeedNames, missingNeeds } from './needs.js';
+import { activeLeafNeeds, checkResult, envNeedNames, missingGaps } from './needs.js';
 import { defaultDeps, loadPanelWith, locationOf } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import { leafNeeds, } from './types.js';
@@ -292,7 +292,9 @@ function keptUnderDisableOmc(hook, files) {
 function hookOff(entry, names, cause, step) {
     if (names.length === 0)
         return unknown(`${cause}. If ${entry.title} uses hooks, that part will not run.`, step);
-    return unknown(`${cause}, so the hooks ${names.join(', ')} do not run. The part of ${entry.title} that runs in hooks will not work.`, step);
+    const others = (entry.hooks ?? []).filter((hook) => !names.includes(hook));
+    const rest = others.length > 0 ? `Its part in ${others.join(', ')} is not affected.` : `The part of ${entry.title} that runs in hooks will not work.`;
+    return unknown(`${cause}, so the hooks ${names.join(', ')} do not run. ${rest}`, step);
 }
 /**
  * Hooks that are switched off, by DISABLE_OMC, disableAllHooks or OMC_SKIP_HOOKS, and a missing hook file. A command-line feature has
@@ -476,7 +478,7 @@ async function programFindings(run) {
     }
     return out;
 }
-/** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here; `sentence` is the one it gave for `need`. */
+/** What to do for a need that is not met. Only the gaps that `missingGaps` gives reach here; `sentence` is the text of its gap. */
 function stepOf(need, surface, sentence) {
     switch (need.kind) {
         case 'env': {
@@ -527,15 +529,10 @@ function needFindings(run) {
                 out.push(...checkFindings(run, need.check));
             continue;
         }
-        if (need.kind === 'any' && leafNeeds(need).some((leaf) => leaf.kind === 'command')) {
-            // The panel never sees a command as met, so an `any` with one is not known to be missing: the command may hold it.
-            for (const sentence of missingNeeds([need], needContextOf(run))) {
-                out.push(unknown(sentence, stepOf(need, run.entry.surface, sentence)));
-            }
-            continue;
-        }
-        for (const sentence of missingNeeds([need], needContextOf(run))) {
-            out.push(problem(sentence, stepOf(need, run.entry.surface, sentence)));
+        // A gap the panel cannot check (`unchecked`) is unknown, not a problem: a command, an `any` with one, or a feature the panel cannot see.
+        for (const gap of missingGaps([need], needContextOf(run), run.deps.registry)) {
+            const step = stepOf(need, run.entry.surface, gap.text);
+            out.push(gap.kind === 'unchecked' ? unknown(gap.text, step) : problem(gap.text, step));
         }
     }
     return out;

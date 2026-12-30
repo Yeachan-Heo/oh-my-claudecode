@@ -6,7 +6,7 @@
  * writes nothing: a file it reads is read as it is, with no pin or cache written on the way.
  */
 import type { ConfigRead } from './config-store.js';
-import type { CheckName, ConfigFile, Need } from './types.js';
+import type { CheckName, ConfigFile, Gap, Need, Registry, SwitchId } from './types.js';
 export interface NeedContext {
     /** The value a variable has in the first layer that sets it; undefined when no layer does. */
     envValue(name: string): string | undefined;
@@ -34,9 +34,27 @@ export declare function envNeedNames(need: Extract<Need, {
 /** The leaves of the needs whose conditions hold. An `any` is left out while its own condition does not hold, and each of its members is left out while the member's own condition does not hold. */
 export declare function activeLeafNeeds(needs: readonly Need[], context: NeedContext): Need[];
 /** The sentences of every need that is not met, in the order of `needs`. */
-export declare function missingNeeds(needs: readonly Need[], context: NeedContext): string[];
+export declare function missingNeeds(needs: readonly Need[], context: NeedContext, registry?: Registry): string[];
 /**
  * The alternatives of a need on other features: each list holds the ids of one need, and one id on is enough. An `any` gives
  * one list only when all of its members are `feature` needs; a mixed `any` names no alternative.
  */
 export declare function featureChoices(need: Need): string[][];
+/**
+ * The features that the active needs of a feature depend on, as alternative lists, for `requires`. A need of features alone gives one
+ * list. A need that mixes features with other needs gives its list only while those other needs are unmet: then turning the features
+ * off stops the feature; while one of them holds, it does not.
+ */
+export declare function requiredChoices(needs: readonly Need[], context: NeedContext, registry?: Registry): string[][];
+/**
+ * The switches that can meet a need by themselves: feature ids, or `option:<name>` for an option. An `env` need is met by a switch
+ * only when every one of its names has such a switch (and, with `values`, the switch turns on for that value). Empty when none.
+ */
+export declare function switchesOf(need: Need, registry: Registry): SwitchId[];
+/**
+ * The gaps of one need, with the kind of each: `unchecked` when the panel cannot see it, `switch` when a switch can meet it, else
+ * `missing`. The text of each gap is the sentence `missingOf` gives, so `gapsOf(...).map(g => g.text)` equals `missingNeeds`.
+ */
+export declare function gapsOf(need: Need, context: NeedContext, registry: Registry): Gap[];
+/** The gaps of every need that is not met, in the order of `needs`. `missingNeeds` gives their texts. */
+export declare function missingGaps(needs: readonly Need[], context: NeedContext, registry: Registry): Gap[];

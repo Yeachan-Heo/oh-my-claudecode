@@ -95,7 +95,7 @@ export function runFeaturesScreen(deps, io = processIo()) {
     return new Promise((resolve, reject) => {
         const color = wantsColor(io);
         const wasRaw = input.isRaw === true;
-        let state = initialState(deps.model);
+        let state = initialState(deps.model, deps.catalog);
         let drawn = [];
         let restored = false;
         let closed = false;

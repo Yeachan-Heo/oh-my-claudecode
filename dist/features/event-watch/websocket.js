@@ -108,6 +108,18 @@ export function runAdapter(argv, input) {
         child.stdin.end(JSON.stringify(input));
     });
 }
+/** The recorded states; a missing or damaged file counts as empty, so the next write repairs it. */
+function recordedStates(file) {
+    if (!existsSync(file))
+        return {};
+    try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        return parsed && typeof parsed === 'object' ? parsed : {};
+    }
+    catch {
+        return {};
+    }
+}
 /**
  * Writes one subscription's state into the file that `status` reads. A failed write is logged and does not stop
  * the subscription: the file is for display only.
@@ -115,9 +127,7 @@ export function runAdapter(argv, input) {
 function publishState(name, state, log) {
     try {
         const file = subscriptionStateFile();
-        const states = existsSync(file)
-            ? JSON.parse(readFileSync(file, 'utf8'))
-            : {};
+        const states = recordedStates(file);
         states[name] = state;
         mkdirSync(dirname(file), { recursive: true });
         atomicWriteFileSync(file, `${JSON.stringify(states)}\n`);

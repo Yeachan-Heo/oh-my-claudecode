@@ -212,7 +212,14 @@ describe('installer bundled + standalone skill sync', () => {
       });
       expect(run.status, `${id}: ${run.stderr}`).toBe(0);
       const { dispatch } = JSON.parse(run.stdout) as { dispatch: { skill: string; args: string } };
-      expect(dispatch).toEqual({ skill: owner === 'plan' ? 'omc-plan' : owner, args });
+      const ownerSource = readFileSync(join(process.cwd(), 'skills', owner, 'SKILL.md'), 'utf8');
+      const ownerName = /^name:\s*(\S+)\s*$/m.exec(ownerSource)?.[1] ?? owner;
+      const onDemand = /^omc-on-demand:\s*true\s*$/m.test(ownerSource)
+        && /^disable-model-invocation:\s*true\s*$/m.test(ownerSource);
+      const expected = onDemand
+        ? { skill: 'skill-router', args: `--load ${ownerName} -- ${args}` }
+        : { skill: ownerName, args };
+      expect(dispatch).toEqual(expected);
       // The target must be an installed user skill registered under that exact name.
       const target = readFileSync(join(claudeConfigDir, 'skills', dispatch.skill, 'SKILL.md'), 'utf8');
       expect(/^name:\s*(\S+)\s*$/m.exec(target)?.[1]).toBe(dispatch.skill);
@@ -317,11 +324,20 @@ describe('installer bundled + standalone skill sync', () => {
       });
       expect(run.status, `${id}: ${run.stderr}`).toBe(0);
       const { dispatch } = JSON.parse(run.stdout) as { dispatch: { skill: string; args: string } };
-      const expectedSkill = owner === 'plan' ? 'omc-plan' : owner;
-      expect(dispatch).toEqual({ skill: expectedSkill, args });
+      const ownerSource = readFileSync(join(process.cwd(), 'skills', owner, 'SKILL.md'), 'utf8');
+      const ownerName = /^name:\s*(\S+)\s*$/m.exec(ownerSource)?.[1] ?? owner;
+      const onDemand = /^omc-on-demand:\s*true\s*$/m.test(ownerSource)
+        && /^disable-model-invocation:\s*true\s*$/m.test(ownerSource);
+      const expected = onDemand
+        ? { skill: 'skill-router', args: `--load ${ownerName} -- ${args}` }
+        : { skill: ownerName, args };
+      expect(dispatch).toEqual(expected);
       // The fallback layout installs raw directories; discovery registers the frontmatter name.
       const installedSkill = readFileSync(join(claudeConfigDir, 'skills', owner, 'SKILL.md'), 'utf8');
-      expect(/^name:\s*(\S+)\s*$/m.exec(installedSkill)?.[1]).toBe(dispatch.skill);
+      expect(/^name:\s*(\S+)\s*$/m.exec(installedSkill)?.[1]).toBe(ownerName);
+      if (expected.skill === 'skill-router') {
+        expect(existsSync(join(claudeConfigDir, 'skills', 'skill-router', 'SKILL.md'))).toBe(true);
+      }
     }
   });
 

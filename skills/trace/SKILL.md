@@ -1,9 +1,11 @@
 ---
 name: trace
-description: "Evidence-driven tracing lane: competing tracer hypotheses in Claude built-in team mode."
+description: "Hunt down a bug, failure or surprising result to its root cause with competing hypotheses; evidence-driven tracing in team mode."
 argument-hint: "<observation to trace>"
 agent: tracer
 level: 2
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Trace Skill

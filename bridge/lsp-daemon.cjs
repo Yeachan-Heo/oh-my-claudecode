@@ -7309,6 +7309,16 @@ function processStartIdentity(pid, timeoutMs = 3e3) {
 var REGISTRY_DIR = "processes";
 var RECORD_VERSION = 1;
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+var FOREIGN_RETENTION_MS = 30 * 24 * 60 * 60 * 1e3;
+var PID_NAMESPACE = currentPidNamespace();
+function currentPidNamespace() {
+  if (process.platform !== "linux") return null;
+  try {
+    return (0, import_node_fs.readlinkSync)("/proc/self/ns/pid");
+  } catch {
+    return null;
+  }
+}
 var ownStartCache = null;
 function ownProcessStart() {
   if (ownStartCache === null) {
@@ -7321,7 +7331,7 @@ function ownProcessStart() {
 function isPid(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
-function isStartOrNull(value) {
+function isTextOrNull(value) {
   return value === null || typeof value === "string" && value !== "";
 }
 function readRecord(path7) {
@@ -7331,8 +7341,14 @@ function readRecord(path7) {
   } catch {
     return null;
   }
-  if (value?.version !== RECORD_VERSION || !isPid(value.pid) || value.pid === 1 || !isPid(value.parentPid) || !isStartOrNull(value.processStart) || !isStartOrNull(value.parentStart) || typeof value.kind !== "string" || typeof value.group !== "boolean" || typeof value.createdAt !== "string" || !Number.isFinite(Date.parse(value.createdAt))) return null;
+  if (value?.version !== RECORD_VERSION || !isPid(value.pid) || value.pid === 1 || !isPid(value.parentPid) || !isTextOrNull(value.processStart) || !isTextOrNull(value.parentStart) || !isTextOrNull(value.pidNamespace ?? null) || typeof value.kind !== "string" || typeof value.group !== "boolean") return null;
   return value;
+}
+function hasDate(record) {
+  return typeof record.createdAt === "string" && Number.isFinite(Date.parse(record.createdAt));
+}
+function foreignNamespace(record) {
+  return !("pidNamespace" in record) || record.pidNamespace !== PID_NAMESPACE;
 }
 function pidExists(pid) {
   try {
@@ -7391,6 +7407,7 @@ function registerOwned({ pid, kind, group }) {
       processStart,
       parentPid: process.pid,
       parentStart: ownProcessStart(),
+      pidNamespace: PID_NAMESPACE,
       kind: String(kind),
       group: group === true,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -7427,11 +7444,28 @@ function sweepGone() {
   for (const name of names) {
     const id = name.endsWith(".json") ? name.slice(0, -".json".length) : "";
     if (!UUID.test(id)) continue;
-    const record = readRecord((0, import_node_path2.join)(registryDir(), name));
-    if (!record || pidExists(record.pid)) continue;
+    const path7 = (0, import_node_path2.join)(registryDir(), name);
+    const record = readRecord(path7);
+    if (!record) continue;
+    if (foreignNamespace(record)) {
+      if (isExpired(record, path7)) removeRecord(id);
+      continue;
+    }
+    if (!hasDate(record) || pidExists(record.pid)) continue;
     if (record.group && groupAlive(record.pid)) continue;
     removeRecord(id);
   }
+}
+function isExpired(record, path7) {
+  let written = hasDate(record) ? Date.parse(record.createdAt) : Number.NaN;
+  if (!Number.isFinite(written)) {
+    try {
+      written = (0, import_node_fs.statSync)(path7).mtimeMs;
+    } catch {
+      return false;
+    }
+  }
+  return Date.now() - written > FOREIGN_RETENTION_MS;
 }
 
 // src/tools/lsp/client.ts

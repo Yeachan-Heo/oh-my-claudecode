@@ -19,6 +19,7 @@ function writePayloadTree(root: string, version = '9.9.9-test'): void {
   writeFile(join(root, 'bridge', 'claude-md-coordinator.cjs'), 'console.log("CLAUDE.md coordinator");\n');
   writeFile(join(root, 'hooks', 'hooks.json'), '{}\n');
   writeFile(join(root, 'scripts', 'run.cjs'), 'console.log("run");\n');
+  writeFile(join(root, 'native', 'contained-fs.c'), '/* contained-fs source */\n');
   writeFile(join(root, 'skills', 'plan', 'SKILL.md'), '# plan\n');
   writeFile(join(root, 'agents', 'executor.md'), '# executor\n');
   writeFile(join(root, 'commands', 'omc-setup.md'), 'Read skills/omc-setup/SKILL.md and pass $ARGUMENTS.\n');
@@ -50,6 +51,26 @@ describe('copyPluginSyncPayload license files', () => {
       expect(result.errors).toEqual([]);
       expect(existsSync(join(targetRoot, 'NOTICE-qwen-code.md'))).toBe(true);
       expect(existsSync(join(targetRoot, 'LICENSES', 'Apache-2.0.txt'))).toBe(true);
+    } finally {
+      rmSync(sourceRoot, { recursive: true, force: true });
+      rmSync(targetRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('copyPluginSyncPayload native addon payload', () => {
+  it('copies the contained-fs source and built addon so a repaired plugin cache can run team and graph', async () => {
+    vi.resetModules();
+    const { copyPluginSyncPayload } = await import('../index.js');
+    const sourceRoot = mkdtempSync(join(tmpdir(), 'omc-sync-native-src-'));
+    const targetRoot = mkdtempSync(join(tmpdir(), 'omc-sync-native-dst-'));
+    try {
+      writePayloadTree(sourceRoot);
+      writeFile(join(sourceRoot, 'native', 'contained-fs-darwin-arm64.node'), 'built addon');
+      const result = copyPluginSyncPayload(sourceRoot, [targetRoot]);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(join(targetRoot, 'native', 'contained-fs.c'))).toBe(true);
+      expect(existsSync(join(targetRoot, 'native', 'contained-fs-darwin-arm64.node'))).toBe(true);
     } finally {
       rmSync(sourceRoot, { recursive: true, force: true });
       rmSync(targetRoot, { recursive: true, force: true });

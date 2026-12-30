@@ -564,6 +564,30 @@ describe('SessionEnd durable worker', () => {
     expect(workerEnvironment()).toHaveProperty('OMC_TEMP_CLEANUP', 'track');
   });
 
+  it('keeps the metrics the session end recorded when the foreground cleanup runs again', async () => {
+    const directory = project();
+    const sessionId = 'metrics-second-run';
+    const recorded = { session_id: sessionId, started_at: '2026-12-29T09:00:00.000Z', ended_at: '2026-12-29T09:05:00.000Z', reason: 'other', agents_spawned: 2, agents_completed: 2, modes_used: ['ralph'], duration_ms: 300_000 };
+    const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
+    expect(prepareCoreManifest(directory, sessionId, { transcriptPath: input.transcript_path, cwd: directory, reason: 'other', input, metrics: recorded, initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    // The real runner arms the action before it runs; only an armed action may update the job.
+    actionRunner.runSessionEndAction.mockImplementation(async (context: unknown, execute: () => Promise<void>) => {
+      const run = context as { ownerNonce: string; actionName: Parameters<typeof markSessionEndActionRunner>[3]; runnerNonce: string };
+      for (const phase of ['started', 'armed'] as const) markSessionEndActionRunner(directory, sessionId, run.ownerNonce, run.actionName, run.runnerNonce, phase);
+      await execute();
+      return { code: 'completed', completed: true };
+    });
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actions.prepareSessionEndWorkerInput).toHaveBeenCalled();
+    expect(actions.exportSessionSummary).toHaveBeenCalledWith(directory, recorded);
+    expect(readSessionEndJob(directory, sessionId)?.actions['foreground-cleanup'].payload.metrics).toEqual(recorded);
+  });
+
   it('terminalizes a core-only manifest after three failed foreground cleanups without timer churn', async () => {
     vi.useFakeTimers();
     actionRunner.runSessionEndAction.mockResolvedValue({ code: 'foreground-cleanup-failed', completed: false });
@@ -602,6 +626,20 @@ describe('SessionEnd durable worker', () => {
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(actionRunner.runSessionEndAction).toHaveBeenCalledTimes(3);
+  });
+
+  it('forwards OMC_STATE_TMP_ROOTS_SENSITIVE from the worker to every action runner, so all of them resolve the same state root', () => {
+    vi.stubEnv('OMC_STATE_TMP_ROOTS_SENSITIVE', '1');
+    expect(workerEnvironment()).toHaveProperty('OMC_STATE_TMP_ROOTS_SENSITIVE', '1');
+    const saved = process.env;
+    try {
+      process.env = workerEnvironment();
+      for (const actionName of ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'reply-cleanup', 'callback', 'notification', 'spawn-next', 'openclaw']) {
+        expect(runnerEnvironment({ actionName, action: { payload: {} } } as unknown as Parameters<typeof runnerEnvironment>[0])).toHaveProperty('OMC_STATE_TMP_ROOTS_SENSITIVE', '1');
+      }
+    } finally {
+      process.env = saved;
+    }
   });
 
   it('retries a claim refused by a still-bounded orphaned runner once the runner deadline passes', async () => {

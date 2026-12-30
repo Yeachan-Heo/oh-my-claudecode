@@ -920,6 +920,14 @@ export function getWorkerEnv(teamName, workerName, agentType, env = process.env,
     if (env.OMC_TEAM_PR_FLOW === '1') {
         workerEnv.OMC_TEAM_PR_FLOW = '1';
     }
+    // The hooks of a worker save its work before each program call by default (workPointsOn in scripts/lib/auto-checkpoint-switch.mjs).
+    // The environment of the launching command does not reach the worker, so its opt-out is passed on.
+    if (env.OMC_PRESERVE_DIRTY === '0') {
+        workerEnv.OMC_PRESERVE_DIRTY = '0';
+    }
+    if (env.OMC_AUTO_CHECKPOINT === '0') {
+        workerEnv.OMC_AUTO_CHECKPOINT = '0';
+    }
     for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
         const value = env[key];
         if (typeof value === 'string' && value.length > 0) {

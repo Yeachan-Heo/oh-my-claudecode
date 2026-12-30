@@ -19,3 +19,7 @@ export const EFFECT_KINDS = [
 export function leafNeeds(need) {
     return need.kind === 'any' ? need.of.flatMap(leafNeeds) : [need];
 }
+export const STANDALONE_REASONS = [
+    'OWN_SERVICE', 'ONE_COMMAND', 'SINGLE_TOOL', 'GENERAL_RULE', 'OFF_SWITCH',
+    'CONFLICT', 'DEV_ONLY', 'DEPRECATED', 'OWN_CONSENT',
+];

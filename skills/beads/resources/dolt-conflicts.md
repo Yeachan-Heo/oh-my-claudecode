@@ -4,7 +4,7 @@
 
 Beads stores its issues in Dolt, which merges natively with a three-way merge, similar to git. When a pull leaves conflicts, resolve them table by table. Choose a side for each table after reading its rows, and take one side for a whole table only when that side wins every conflicting row of it. When the rows of one table have different winners, resolve them row by row (`UPDATE` or `DELETE` on `dolt_conflicts_<table>`).
 
-Do not resolve every table with one bulk `ours` or `theirs`: that chooses a winner, it does not resolve the conflict (see the `fix-merge-conflicts` skill).
+Do not resolve every table with one bulk `ours` or `theirs`: that chooses a winner, it does not resolve the conflict (see the `fix-merge-conflicts` skill, loaded through `skill-router`).
 
 ## 1. Check
 

@@ -445,6 +445,19 @@ describe('diagnoseJev', () => {
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no point is enabled' });
   });
 
+  it('says the key or the endpoint is the cause when a point is named but neither can be used, and sends nothing', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const message = 'no point is enabled: the key or the endpoint cannot be used (see the key check)';
+    const noKey = await diagnoseJev(envFor({ OMC_JEV: 'content-rule-judge', OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
+    expect(checkOf(noKey, 'points')).toMatchObject({ status: 'warn', message });
+    const blankKey = await diagnoseJev(envFor({ TYPESAFE_API_KEY: '', OMC_JEV: 'content-rule-judge', OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
+    expect(checkOf(blankKey, 'points')).toMatchObject({ status: 'warn', message });
+    const strict = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_SECURITY: 'strict', OMC_JEV: 'content-rule-judge', OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
+    expect(checkOf(strict, 'points')).toMatchObject({ status: 'warn', message });
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify([noKey, blankKey, strict])).not.toContain(KEY);
+  });
+
   it('names the removed points of OMC_JEV as ignored, with and without an enabled point', async () => {
     const { fetchFn } = fakeFetch(status(200));
     const env = { TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: ENDPOINT };

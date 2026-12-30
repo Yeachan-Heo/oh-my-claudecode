@@ -2,6 +2,8 @@
 name: release
 description: "Release assistant: caches repo release rules in .omc/RELEASE_RULE.md, then guides release."
 level: 3
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Release Skill

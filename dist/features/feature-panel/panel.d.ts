@@ -24,6 +24,21 @@ export declare function locationOf(path: string): string;
 export declare function loadPanel(): PanelModel;
 /** `loadPanel` with explicit dependencies: the tests point it at their own project, home and adapters. */
 export declare function loadPanelWith(deps: PanelDeps): PanelModel;
+/**
+ * In a Claude Code session, drops the shell values of switches that differ from settings.json, also when settings.json lacks them. The
+ * session keeps the environment it started with, so a shell value there is an earlier value, not the one the file holds. Outside a
+ * Claude Code session, or when settings.json cannot be read, nothing changes. `old` maps the variables that were dropped to their shell values.
+ * A shell value that a project file holds too is not an earlier value: it is dropped, but not put in `old`.
+ */
+export declare function withoutOldSessionValues(deps: PanelDeps): {
+    deps: PanelDeps;
+    old: ReadonlyMap<string, string>;
+};
+/**
+ * The panel model that the bundles and the screen read: `loadPanelWith` on the deps of `withoutOldSessionValues`, with each switch whose
+ * shell value was dropped marked `oldInSession`.
+ */
+export declare function loadBundlePanelWith(deps: PanelDeps): PanelModel;
 /** The place that keeps a feature in its state against a change, and the panel command that removes it when there is one. */
 export interface Keeper {
     /** A variable with its value, `item in VARIABLE` for a list item, or `VARIABLE without item`. */

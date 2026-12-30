@@ -181,6 +181,21 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
     expect(records()).toEqual([]);
   });
 
+  it.skipIf(copyOff)('keeps the records of two parallel Reads of different pictures apart when the calls carry no id', () => {
+    const sb = sandbox();
+    writeFileSync(join(sb.project, 'src', 'first.png'), picture(180));
+    writeFileSync(join(sb.project, 'src', 'second.png'), picture(90));
+    submit(sb, 'ralph fix src/first.png, ok?\n\n## CONTEXT\nRead `src/first.png`, `src/second.png` and `src/notes.md` before editing.\n');
+
+    // An empty id is a payload without one: both Reads are picked before either is read back.
+    const firstCopy = copyOf(preTool(sb, 'Read', { file_path: 'src/first.png' }, DOWNSCALE, ''));
+    const secondCopy = copyOf(preTool(sb, 'Read', { file_path: 'src/second.png' }, DOWNSCALE, ''));
+    expect(secondCopy).not.toBe(firstCopy);
+    postTool(sb, 'Read', { file_path: firstCopy }, DOWNSCALE, '');
+    postTool(sb, 'Read', { file_path: secondCopy }, DOWNSCALE, '');
+    expect(completedNames(stateOf(sb) as string)).toEqual(['first.png', 'second.png']);
+  });
+
   it.skipIf(copyOff)('leaves the Read on the original when its source cannot be recorded', () => {
     const sb = sandbox();
     writeFileSync(join(sb.project, 'src', 'first.png'), picture(180));
