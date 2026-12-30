@@ -13,7 +13,7 @@ import { basename, dirname } from 'path';
 
 const outfile = 'dist/hooks/memory-recall-bridge.cjs';
 // Written under its own name first and renamed into place, so a hook that loads the bundle during a rebuild never reads half of it.
-// The temporary file lives in .tmp at the repo root, not in dist/hooks: a copy of dist made meanwhile would list a file that is gone a moment later.
+// The temporary file lives in .tmp at the repo root, not in dist/hooks: a copy of dist made meanwhile would list a file that is gone a moment later. The rename needs .tmp and dist on one disk.
 const partial = `.tmp/${basename(outfile)}.${process.pid}.tmp`;
 
 await mkdir('.tmp', { recursive: true });

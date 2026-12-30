@@ -302,6 +302,7 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
       ['a run an hour old that names no session', 'ralph-state.json', { started_at: hoursAgo(1) }],
       ['a run state_write recorded an hour ago without a session', 'autopilot-state.json', { _meta: { updatedAt: hoursAgo(1) } }],
       ['a run of this session in a phase that has not ended', 'sessions/s1/autopilot-state.json', { session_id: 's1', started_at: hoursAgo(0), current_phase: 'execution' }],
+      ['a new run whose state still has the completion time of the last one', 'sessions/s1/team-state.json', { session_id: 's1', started_at: hoursAgo(0), current_phase: 'team-plan', completed_at: hoursAgo(1) }],
     ])('is saved in %s', async (_name, file, state) => {
       const dir = dirtyRepo();
       writeState(dir, file, { active: true, ...state });

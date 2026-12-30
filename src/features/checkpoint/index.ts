@@ -1432,16 +1432,18 @@ function identicalToCheckpoint(
 /** The intent-to-add and skip-worktree names that leave the index. `--index-info` restores their entries, but not these flags. */
 interface IndexFlags {
   /** Names of intent-to-add entries (`git add -N`). */
-  readonly intentToAdd: string[];
+  readonly intentToAdd: ReadonlySet<string>;
   /** Paths of skip-worktree entries, as raw bytes. */
   readonly skipWorktree: Buffer[];
 }
 
 /** The flags of the given names, read before their entries are removed from the index. */
 function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
-  const intentToAdd = nulRecords(gitBytes(repo, ["diff-files", "--name-only", "--diff-filter=A", "-z"], { detached: false }))
-    .map((record) => record.toString("utf8"))
-    .filter((file) => names.has(file));
+  const intentToAdd = new Set(
+    nulRecords(gitBytes(repo, ["diff-files", "--name-only", "--diff-filter=A", "-z"], { detached: false }))
+      .map((record) => record.toString("utf8"))
+      .filter((file) => names.has(file)),
+  );
   const skipWorktree = nulRecords(gitBytes(repo, ["ls-files", "-t", "-z"], { detached: false }))
     // "S " marks a skip-worktree entry; the path follows the two-byte tag.
     .filter((record) => record[0] === 0x53 && record[1] === 0x20)
@@ -1451,21 +1453,36 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
 }
 
 /**
- * Sets the flags back on the entries `--index-info` restored. Each step has its own try, so a failure of one does not skip the other.
- * An intent-to-add name whose file is gone stays as restored: `git add -N` fails on a missing file.
+ * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone stays out:
+ * it would come back as a staged empty file. Each flag has its own try, so a failure of one does not skip the other.
  */
-function restoreIndexFlags(repo: Repo, flags: IndexFlags): void {
+function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags): void {
+  const put = (records: readonly Buffer[]): void => {
+    if (records.length === 0) return;
+    gitBytes(repo, ["update-index", "-z", "--index-info"], {
+      input: Buffer.concat(records.flatMap((r) => [r, Buffer.from([0])])),
+      detached: false,
+    });
+  };
+  const nameOf = (record: Buffer): string => record.subarray(record.indexOf(0x09) + 1).toString("utf8");
+  put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
+  const intentToAdd = dropped.filter((record) => {
+    if (!flags.intentToAdd.has(nameOf(record))) return false;
+    const stats = lstatSync(join(repo.cwd, nameOf(record)), { throwIfNoEntry: false });
+    return stats !== undefined && (stats.isFile() || stats.isSymbolicLink());
+  });
   try {
-    const onDisk = flags.intentToAdd.filter((file) => lstatSync(join(repo.cwd, file), { throwIfNoEntry: false }));
-    if (onDisk.length > 0) {
-      gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
-        input: Buffer.from(onDisk.map((file) => `${file}\0`).join("")),
-        detached: false,
-      });
-      gitBytes(repo, ["add", "-N", "--", ...onDisk.map((file) => `:(literal)${file}`)], { detached: false });
+    // -f: the file may be ignored.
+    if (intentToAdd.length > 0) {
+      gitBytes(repo, ["add", "-N", "-f", "--", ...intentToAdd.map((record) => `:(literal)${nameOf(record)}`)], { detached: false });
     }
   } catch {
-    /* the first error is the one to report */
+    // An entry without the flag is better than none.
+    try {
+      put(intentToAdd);
+    } catch {
+      /* the first error is the one to report */
+    }
   }
   try {
     if (flags.skipWorktree.length > 0) {
@@ -1487,7 +1504,7 @@ function restoreIndexFlags(repo: Repo, flags: IndexFlags): void {
 function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void {
   const dropFromIndex = [...plan.remove, ...plan.kept];
   let dropped: Buffer[] = [];
-  let flags: IndexFlags = { intentToAdd: [], skipWorktree: [] };
+  let flags: IndexFlags = { intentToAdd: new Set(), skipWorktree: [] };
   if (dropFromIndex.length > 0) {
     // The kept files leave the index too, with the removed ones: a staged or committed kept file would otherwise be deleted by the restore,
     // which takes the index to the checkpoint's tree and, without overlay, deletes what that tree lacks. Only the index entry goes; the
@@ -1526,15 +1543,10 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
     }
     restore();
   } catch (error) {
-    // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back, and once they are back their
-    // intent-to-add and skip-worktree flags are set again, since --index-info drops those flags.
+    // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back, with their flags.
     if (dropped.length > 0) {
       try {
-        gitBytes(repo, ["update-index", "-z", "--index-info"], {
-          input: Buffer.concat(dropped.flatMap((r) => [r, Buffer.from([0])])),
-          detached: false,
-        });
-        restoreIndexFlags(repo, flags);
+        restoreIndexEntries(repo, dropped, flags);
       } catch {
         /* the first error is the one to report */
       }

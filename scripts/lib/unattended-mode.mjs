@@ -143,11 +143,14 @@ export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
 // States whose work has ended. Only strings count, so a field of another type never throws.
 const ENDED_PHASES = new Set(['complete', 'completed', 'done', 'all-done', 'all_done', 'failed', 'cancelled', 'canceled', 'aborted']);
 
-/** Whether a mode state has ended: it has a completion time, or its first non-empty phase or status is a final one. */
+/**
+ * Whether a mode state has ended: its first non-empty phase or status is a final one, or it names none and has a completion time.
+ * The phase goes first, because state_write merges a new team or autopilot run into the old state, which leaves its completed_at.
+ */
 function hasEnded(state) {
-  if (typeof state.completed_at === 'string' && state.completed_at !== '') return true;
   const named = [state.current_phase, state.phase, state.status].find((value) => typeof value === 'string' && value.trim() !== '');
-  return named !== undefined && ENDED_PHASES.has(named.trim().toLowerCase());
+  if (named !== undefined) return ENDED_PHASES.has(named.trim().toLowerCase());
+  return typeof state.completed_at === 'string' && state.completed_at !== '';
 }
 
 /**

@@ -223,12 +223,13 @@ describe('omc checkpoint rollback', () => {
     expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('v2\n');
   });
 
-  it('keeps the intent-to-add flag of a kept file when the restore fails after its index entry was dropped', async () => {
+  it('keeps the intent-to-add flag of a kept file, and no entry of a removed one, when the restore fails', async () => {
     const dir = makeRepo();
     writeFileSync(join(dir, 'big.bin'), '0123456789');
     recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
     const [entry] = listCheckpoints(dir);
-    git(dir, ['add', '-N', 'big.bin']);
+    writeFileSync(join(dir, 'new.txt'), 'new\n');
+    git(dir, ['add', '-N', 'big.bin', 'new.txt']);
     // A smudge filter that fails makes `git restore` stop after the rollback has dropped the index entries. big.bin is kept, not removed.
     writeFileSync(join(dir, '.git', 'info', 'attributes'), 'base.txt filter=failing\n');
     git(dir, ['config', 'filter.failing.clean', 'cat']);
@@ -243,5 +244,8 @@ describe('omc checkpoint rollback', () => {
     expect(output(error)).toContain('git restore failed');
     expect(git(dir, ['diff-files', '--name-only', '--diff-filter=A'])).toBe('big.bin');
     expect(existsSync(join(dir, 'big.bin'))).toBe(true);
+    // new.txt was removed before the restore failed. Its entry would come back as a staged empty file.
+    expect(existsSync(join(dir, 'new.txt'))).toBe(false);
+    expect(git(dir, ['ls-files', '--', 'new.txt'])).toBe('');
   });
 });
