@@ -8,7 +8,7 @@ const PROCESS_EXITING_FLAG = 0x4;
 
 export function readLinuxProcStat(
   pid: number,
-): { state: string; ppid: number; pgid: number; session: number; startTicks: number; exiting: boolean } | null {
+): { state: string; ppid: number; pgid: number; session: number; tty: number; startTicks: number; exiting: boolean } | null {
   const stat = (() => {
     try {
       return readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -26,12 +26,13 @@ export function readLinuxProcStat(
   const ppid = Number(fields[1]);
   const pgid = Number(fields[2]);
   const session = Number(fields[3]);
+  const tty = Number(fields[4]);
   const startTicks = Number(fields[19]);
-  if (!state || !Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isFinite(startTicks)) {
+  if (!state || !Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isInteger(tty) || !Number.isFinite(startTicks)) {
     throw new Error('invalid_linux_proc_stat');
   }
   const exiting = state === 'Z' || state === 'X' || (Number(fields[6]) & PROCESS_EXITING_FLAG) !== 0;
-  return { state, ppid, pgid, session, startTicks, exiting };
+  return { state, ppid, pgid, session, tty, startTicks, exiting };
 }
 
 /** The process groups of a scaling operation with that of this process, which its Git and hook children stay in. */
@@ -109,6 +110,22 @@ function linuxProcCwd(pid: number): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the process or one of its living ancestors has a terminal: a shell, a tmux pane, or a program one of them
+ * started. A hook that outlived its operation has neither. The search ends at the inspector, which can be the
+ * subreaper that adopted the hook.
+ */
+function belongsToTerminal(pid: number): boolean {
+  let current = pid;
+  while (current > 1 && current !== process.pid) {
+    const stat = readLinuxProcStat(current);
+    if (!stat) return false;
+    if (stat.tty !== 0) return true;
+    current = stat.ppid;
+  }
+  return false;
 }
 
 function normalizeProcessRoots(roots: readonly string[]): string[] {
@@ -299,17 +316,20 @@ function scanScaleUpDescendants(
       }
       continue;
     }
-    // A hook that called setsid left both the marker and the recorded groups. Retain it only when it
-    // still shows it belongs to this operation: a new session in a recorded workspace root or a team
-    // worktree. Everything else remains unrelated so cleanup can finish.
-    if (current.session === pid) {
+    // A hook that cleared its environment and called setsid left both the marker and the recorded groups. It still
+    // works in a root of this operation, in a session of its own, without a terminal. A session whose leader has
+    // exited counts too. Everything else is unrelated, so cleanup can finish while terminals are open in the repository.
+    try {
       const cwd = linuxProcCwd(pid);
-      const inWorktree = cwd !== null
-        && (cwd.includes(`${sep}.omc${sep}`) || cwd.includes(`${sep}worktrees${sep}`));
-      if (cwd !== null && (inWorktree || processRoots.some((root) => pathIsWithinRoot(cwd, root)))) {
+      if (cwd !== null && processRoots.some((root) => pathIsWithinRoot(cwd, root))
+        && (current.session === pid || readLinuxProcStat(current.session) === null)
+        && !belongsToTerminal(pid)) {
         unknown.push({ pid, reason: `proc_unmarked_in_operation_root:${pid}` });
         continue;
       }
+    } catch {
+      unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });
+      continue;
     }
     unrelated.add(pid);
   }

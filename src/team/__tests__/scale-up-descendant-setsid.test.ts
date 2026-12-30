@@ -127,6 +127,57 @@ describe('a setsid hook that clears its environment', () => {
   );
 
   it.skipIf(process.platform !== 'linux')(
+    'ignores a terminal opened in the repository and a program it started in a new session',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'omc-setsid-terminal-'));
+      dirs.push(root);
+      const pidFile = join(root, 'detached.pid');
+      // script(1) gives the shell a terminal; setsid --wait keeps the shell as the parent of the detached program.
+      const terminal = spawn('script', ['-qec', `setsid --wait sh -c 'echo $$ > ${pidFile}; exec sleep 60'; :`, '/dev/null'], {
+        cwd: root, stdio: ['pipe', 'ignore', 'ignore'], detached: true,
+      });
+      track(terminal);
+      let detachedPid = 0;
+      await vi.waitFor(() => {
+        detachedPid = Number(readFileSync(pidFile, 'utf8'));
+        expect(readLinuxProcStat(detachedPid)).toMatchObject({ session: detachedPid, tty: 0 });
+      }, { timeout: 5_000 });
+      try {
+        const shellPid = readLinuxProcStat(readLinuxProcStat(detachedPid)!.ppid)!.session;
+        expect(readLinuxProcStat(shellPid)).toMatchObject({ session: shellPid });
+        expect(readLinuxProcStat(shellPid)!.tty).not.toBe(0);
+        const state = inspectScaleUpDescendants(
+          `scale-up-terminal-${process.pid}`, testStartIdentity(), undefined, 'scale_up', [], [root],
+        );
+        const pids = 'pids' in state ? state.pids ?? [] : [];
+        expect(pids).not.toContain(shellPid);
+        expect(pids).not.toContain(detachedPid);
+      } finally {
+        process.kill(detachedPid, 'SIGKILL');
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'blocks on a hook whose session leader has exited',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'omc-setsid-orphan-'));
+      dirs.push(root);
+      const pidFile = join(root, 'orphan.pid');
+      const leader = spawn('setsid', ['env', '-i', '/bin/sh', '-c', `/bin/sleep 60 & echo $! > ${pidFile}`], { cwd: root, stdio: 'ignore' });
+      track(leader);
+      await new Promise<void>((done) => leader.once('exit', () => done()));
+      const orphan = Number(readFileSync(pidFile, 'utf8'));
+      try {
+        expect(inspectScaleUpDescendants(`scale-up-orphan-${process.pid}`, testStartIdentity(), undefined, 'scale_up', [], [root]))
+          .toMatchObject({ status: 'unknown', pids: expect.arrayContaining([orphan]) });
+      } finally {
+        process.kill(orphan, 'SIGKILL');
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
     'does not fail closed for unrelated processes with no surviving hook',
     async () => {
       const root = mkdtempSync(join(tmpdir(), 'omc-setsid-clean-'));
