@@ -320,8 +320,16 @@ export async function startHub({
 
   async function bringUp(agent) {
     // A Firefox that runs on the profile without this hub is taken over before a new one is started.
-    if (firefoxRunning(dataDir)) {
-      const taken = await adopt({ dataDir });
+    // The lock cannot be read on macOS, so a takeover is tried there anyway. Its failure is then no proof of a running Firefox.
+    const running = firefoxRunning(dataDir);
+    if (running || process.platform === 'darwin') {
+      let taken = null;
+      try {
+        taken = await adopt({ dataDir });
+      } catch (error) {
+        if (running) throw error;
+        console.error(`omc-browser: no Firefox was taken over: ${error.message}`);
+      }
       if (taken) {
         await setUp(taken, false);
         return taken;

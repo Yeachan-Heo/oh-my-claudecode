@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { connect as connectNet, createServer as createNetServer, type AddressInfo } from 'node:net';
+import { connect as connectNet, createServer as createNetServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -42,6 +42,7 @@ import {
 } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
 import { relayStdio } from '../../scripts/lib/browser-relay.mjs';
+import { EventEmitter } from 'node:events';
 import { popupsOf } from '../../scripts/lib/browser-window.mjs';
 import { isSnapFirefox } from '../../scripts/lib/browser-detect.mjs';
 import { claudeInvocation, main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
@@ -3920,6 +3921,38 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       run.kill();
     }
   }, 60_000);
+});
+
+describe('browser relay when the MCP server exits', () => {
+  it('ends the session when the server exits while a new_page waits for the browser', async () => {
+    // A browser that accepts connections and never answers, until the test drops them.
+    const sockets = new Set<Socket>();
+    const browser = createNetServer((socket) => { socket.on('error', () => {}); sockets.add(socket); });
+    await new Promise<void>((done) => browser.listen(0, '127.0.0.1', () => done()));
+    const { port } = browser.address() as AddressInfo;
+    const input = new PassThrough();
+    const server = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+    try {
+      const relay = relayStdio({
+        server: server as never, input: input as never, output: new PassThrough() as never,
+        sessionWindow: { wsUrl: `ws://127.0.0.1:${port}/devtools/browser/x`, targetId: 'T', tabs: [] } as never,
+      });
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'new_page', arguments: { url: 'https://example.com/' } } })}\n`);
+      await waitFor(() => sockets.size > 0);
+      server.emit('close', 0);
+      browser.close();
+      for (const socket of sockets) socket.destroy();
+      const ended = await Promise.race([
+        relay.drained.then(() => true),
+        new Promise<boolean>((done) => { setTimeout(() => done(false), 3000); }),
+      ]);
+      expect(ended).toBe(true);
+    } finally {
+      input.end();
+      browser.close();
+      for (const socket of sockets) socket.destroy();
+    }
+  });
 });
 
 describe('snap Firefox detection', () => {
