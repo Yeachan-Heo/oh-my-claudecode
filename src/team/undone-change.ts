@@ -180,8 +180,12 @@ function addedLines(repoRoot: string, from: string, to: string, gap = 0): string
   return Array.from(addedByFile(repoRoot, from, to, gap).values());
 }
 
-/** addedLines() by Git's header line for the file, which is the same in both directions. */
-function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths: string[] = []): Map<string, string[][]> {
+type LinesByFile = Map<string, string[][]>;
+
+/** addedLines() by Git's header line for the file, which is the same in both directions. Blank lines are left out unless `blank` is set. */
+function addedByFile(
+  repoRoot: string, from: string, to: string, gap = 0, paths: string[] = [], blank = false,
+): Map<string, string[][]> {
   const files = new Map<string, string[][]>();
   let hunks: string[][] = [];
   let inHunk = false;
@@ -196,7 +200,7 @@ function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths:
       inHunk = false;
       hunks = [];
       files.set(line, hunks);
-    } else if (inHunk && line.startsWith('+') && line.trim() !== '+') hunks.at(-1)!.push(line.slice(1).trim());
+    } else if (inHunk && line.startsWith('+') && (blank || line.trim() !== '+')) hunks.at(-1)!.push(line.slice(1).trim());
   }
   return files;
 }
@@ -315,9 +319,9 @@ export function dropsLinesOf(repoRoot: string, commit: string, base: string, lea
 }
 
 /** The lines that `to` added to `from` and `tip` still has where `to` has them, by the header line of the file. */
-function keptLines(repoRoot: string, from: string, to: string, tip: string): Array<[string, string]> {
-  const gone = lackedLines(repoRoot, to, tip);
-  return Array.from(lackedLines(repoRoot, to, from)).filter(([place]) => !gone.has(place))
+function keptLines(repoRoot: string, from: string, to: string, tip: string, blank = false): Array<[string, string]> {
+  const gone = lackedLines(repoRoot, to, tip, blank);
+  return Array.from(lackedLines(repoRoot, to, from, blank)).filter(([place]) => !gone.has(place))
     .map(([place, line]) => [place.slice(0, place.lastIndexOf('\0')), line]);
 }
 
@@ -330,22 +334,46 @@ function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunk
     && hasLine(repoRoot, leaderSha, line);
 }
 
+/** The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. */
+function inheritedLines(repoRoot: string, commit: string, tip: string): Set<string> {
+  const lines = new Set<string>();
+  for (const [path, { to }] of changedPaths(repoRoot, `${commit}^`, commit)) {
+    if (!to.mode.startsWith('100') || !hasPath(repoRoot, tip, path)) continue;
+    let mine = false;
+    for (const line of git(
+      repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', path,
+    ).toString('utf-8').split('\n')) {
+      if (line.startsWith('\t')) {
+        if (mine) lines.add(line.trim());
+      } else if (/^[0-9a-f]{40,64} \d+ \d+/.test(line)) mine = line.startsWith(`${commit} `);
+    }
+  }
+  return lines;
+}
+
 /**
  * Whether merging `tip` into the leader would add a line that this commit added, in the same place. One line is enough:
  * the worker can have kept a part of the commit where a later commit removed all of it. Lines without a letter or digit,
- * such as `}`, count only if the commit added no others. The same text in new code of the worker says nothing.
+ * such as `}`, count only if the commit added no others, and blank ones only if the worker has them from the commit. The
+ * same text in new code of the worker says nothing.
  * movesLinesOf() finds lines in other places, where one line can match by chance.
  */
 export function keepsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const added = addedByFile(repoRoot, base, tip);
-  const notInLeader = addedByFile(repoRoot, leaderSha, tip);
-  const own = addedByFile(repoRoot, `${commit}^`, commit);
+  const [added, notInLeader, own] = [[base, tip], [leaderSha, tip], [`${commit}^`, commit]]
+    .map(([from, to]) => addedByFile(repoRoot, from!, to!, 0, [], true)) as [LinesByFile, LinesByFile, LinesByFile];
   const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
-  return keptLines(repoRoot, `${commit}^`, commit, tip).some(([file, line]) => (
-    (word(line) || !own.get(file)?.flat().some(word))
-      && [added, notInLeader].every((lines) => lines.get(file)?.flat().includes(line))
-      && !isCommonLine(repoRoot, line, new Set(own.get(file)?.flat()), notInLeader.get(file)!, leaderSha)
-  ));
+  let inherited: Set<string> | undefined;
+  // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
+  const isInherited = (line: string, others: string[]): boolean => (
+    others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other))
+      && (inherited ??= inheritedLines(repoRoot, commit, tip)).has(line)
+  );
+  return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
+    const lines = own.get(file)?.flat() ?? [];
+    if (!word(line) && lines.some(line === '' ? (other) => other !== '' : word)) return false;
+    return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
+      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(line, lines));
+  });
 }
 
 /** Where a hunk changes the old file: the lines from `start` up to `end`, which are equal for an insertion. */

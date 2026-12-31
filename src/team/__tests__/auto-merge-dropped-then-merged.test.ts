@@ -389,6 +389,47 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
+  it.each([
+    ['a common line', 'const a = 1;', '  return null;', 'const b = 2;', 'function other() {\n  return null;\n}\n'],
+    ['a blank line', 'text: |', '', '  second', 'plain\n'],
+  ])('holds a worker that kept %s the leader added and removed, next to its own edit', async (_name, above, line, below, other) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'other.ts', other);
+    commit(config.repoRoot, 'x.ts', body(above, below));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body(above, line, below));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', body(above, below));
+    git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    commit(cwd, 'x.ts', body(above, line, `${below} edited`));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body(above, below).trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
+  });
+
+  it('releases a worker that wrote the same blank line itself', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'x.ts', body('one', 'two'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body('one', '', 'two'));
+    commit(config.repoRoot, 'x.ts', body('one', 'two'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', body('one', '', 'two edited'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('one', '', 'two edited').trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it('releases a worker that deleted another copy of a line after the leader dropped its removal and restoration', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const duplicate = 'const duplicate = 1;';
