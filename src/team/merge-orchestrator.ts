@@ -2305,7 +2305,14 @@ export async function startMergeOrchestrator(
         ? baseBelowPlainCommits({ baseSha: evidence.baseSha, originalSha: evidence.originalSha }, workerSha, leaderSha, worktreePath)
         : undefined;
       if (plain?.rewound) return baseOfOwnRewrite();
-      return plain?.base && plain.landed ? { base: plain.base } : { unproven: true };
+      if (!plain?.base || !plain.landed) return { unproven: true };
+      // A reset can leave removed published work staged, and the next commit then has it again.
+      const { originalSha, leaderSha: savedLeaderSha, leaderLog } = evidence;
+      if (savedLeaderSha && !options?.skipPublicationCheck && !isAncestor(originalSha, leaderSha)
+        && hasWorkAgain(originalSha, plain.base, workerSha)
+        && (publicationHidden
+          || workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha, leaderLog }, leaderSha))) return { unproven: true };
+      return { base: plain.base };
     }
     if (proof.amended) return baseOfOwnRewrite();
     // The last leader commit a rebase targeted that is still in the worker's history is the base the rewrite landed on.
@@ -2315,11 +2322,12 @@ export async function startMergeOrchestrator(
     }
     if (landed) {
       // The rebase can have copied work that was published and then removed from the leader. Only commits made on the
-      // landed target after the rebase are certain to be new.
+      // landed target after the rebase can be new, and only if they do not have that work again.
       const { originalSha, leaderSha: savedLeaderSha, leaderLog } = evidence;
       if (savedLeaderSha && !options?.skipPublicationCheck && !isAncestor(originalSha, leaderSha)) {
         const at = entries.map((entry) => entry.newSha).lastIndexOf(landed);
-        const onlyNew = at >= 0 && entries.slice(at + 1).every((entry) => /^commit(?::| \(amend\):)/.test(entry.message));
+        const onlyNew = at >= 0 && entries.slice(at + 1).every((entry) => /^commit(?::| \(amend\):)/.test(entry.message))
+          && !hasWorkAgain(originalSha, landed, workerSha);
         if (!onlyNew && (publicationHidden
           || workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha, leaderLog }, leaderSha))) return { unproven: true };
       }
@@ -2585,6 +2593,33 @@ export async function startMergeOrchestrator(
     }
     // Amending the leader's own commit would leave it out of the worker's history.
     return isAncestor(landed, workerSha) ? { base: landed, landed: true } : { unproven: true };
+  }
+
+  /**
+   * Whether the worker's changes on top of `landed` touch a file that the work of `originalSha` changed, or repeat one of
+   * its changed lines or files elsewhere, such as after a reset that left the work staged and a rename.
+   */
+  function hasWorkAgain(originalSha: string, landed: string, workerSha: string): boolean {
+    const changesOf = (range: string[]): Set<string> => {
+      const changes = new Set<string>();
+      const raw = gitOutput(config.repoRoot, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', ...range).split('\0');
+      for (let i = 0; i + 1 < raw.length; i += 2) {
+        const blob = raw[i]!.split(' ')[3]!;
+        changes.add(`path ${raw[i + 1]}`);
+        if (!/^0+$/.test(blob)) changes.add(`blob ${blob}`);
+      }
+      let inHunk = false;
+      const patch = gitOutput(config.repoRoot, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', ...range);
+      for (const line of patch.split('\n')) {
+        if (line.startsWith('diff --git ')) inHunk = false;
+        else if (line.startsWith('@@ ')) inHunk = true;
+        // Short lines such as `}` are the same in unrelated work.
+        else if (inHunk && /^[+-]/.test(line) && line.slice(1).trim().length >= 8) changes.add(line[0] + line.slice(1).trim());
+      }
+      return changes;
+    };
+    const work = changesOf([`${landed}...${originalSha}`]);
+    return Array.from(changesOf([landed, workerSha])).some((change) => work.has(change));
   }
 
   /** True when a merge on the worker branch brought in commits the leader no longer contains. */
