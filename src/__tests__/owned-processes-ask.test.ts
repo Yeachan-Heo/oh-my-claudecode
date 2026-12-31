@@ -53,6 +53,11 @@ const FAKE_WINDOWS_PRELOAD = [
   '  if (String(file).toLowerCase().includes("powershell")) appendFileSync(process.env.PS_LOG, `${file}\\n`);',
   '  return execFileSync.call(this, file, ...rest);',
   '};',
+  '// A shell spawn would start cmd.exe, which this Linux host lacks: every spawn runs without a shell.',
+  'const spawnSync = childProcess.spawnSync;',
+  'childProcess.spawnSync = function (file, args, options) {',
+  '  return spawnSync.call(this, file, args, { ...options, shell: false });',
+  '};',
   'syncBuiltinESMExports();',
   "Object.defineProperty(process, 'platform', { value: 'win32' });",
   '',
@@ -83,6 +88,13 @@ let savedSwitch: string | undefined;
 
 function registryOf(kind: string): OwnedProcess[] {
   return listOwned().processes.filter((entry) => entry.kind === kind);
+}
+
+/** Asserts that a record is due `limitMs` after it was created; the deadline is read a few milliseconds before the creation time is set. */
+function expectDeadlineWithin(entry: OwnedProcess, limitMs: number): void {
+  const span = Date.parse(entry.deadlineAt ?? '') - Date.parse(entry.createdAt);
+  expect(span).toBeGreaterThan(limitMs - 10_000);
+  expect(span).toBeLessThanOrEqual(limitMs);
 }
 
 async function waitFor(ready: () => boolean): Promise<void> {
@@ -185,6 +197,8 @@ describe.skipIf(!POSIX)('omc ask registers its run under the Claude session', ()
     const runs = registryOf('ask');
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ parentPid: session.pid, group: false, state: 'running' });
+    // The runner sets no limit for claude, so its record is due a day after the run starts.
+    expectDeadlineWithin(runs[0], 24 * 60 * 60 * 1000);
 
     session.kill('SIGKILL');
     await once(session, 'exit');
@@ -293,6 +307,8 @@ describe.skipIf(!POSIX)('omc infer registers its call under the Claude session',
     expect(registryOf('infer')).toMatchObject([
       { pid: process.pid, parentPid: session.pid, group: false, state: 'running' },
     ]);
+    // Without --timeout-ms the call has infer's default limit of 300 000 ms.
+    expectDeadlineWithin(registryOf('infer')[0], 300_000);
 
     session.kill('SIGKILL');
     await once(session, 'exit');

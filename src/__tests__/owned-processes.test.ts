@@ -350,6 +350,15 @@ describe('owned process registry', () => {
     expect(entry).toMatchObject({ state: 'running', strictStart: expect.stringMatching(/^linux:[^:]+:[1-9]\d*$/), parentStrictStart: expect.any(String), deadlineAt: null });
   });
 
+  it.skipIf(process.platform !== 'darwin')('writes the strict start identity, with the microseconds, of a new record on macOS', () => {
+    const child = sleeper();
+    const pid = child.pid as number;
+    expect(registerOwned({ pid, kind: 'test', group: false })).not.toBeNull();
+
+    const entry = listOwned().processes.find((p: { pid: number }) => p.pid === pid);
+    expect(entry).toMatchObject({ state: 'running', strictStart: expect.stringMatching(/^darwin:[1-9]\d*:[1-9]\d*$/) });
+  });
+
   it('writes nothing when the switch is unset', () => {
     delete process.env.OMC_PROCESS_REGISTRY;
     expect(registerOwned({ pid: sleeper().pid as number, kind: 'test', group: false })).toBeNull();
