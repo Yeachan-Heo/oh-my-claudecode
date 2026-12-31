@@ -1,6 +1,6 @@
 import type { CliHome } from '../shared/types.js';
 import { containerRuntimeOfBinary } from './container-launch.js';
-import { recordContainerLaunch } from './container-launch-record.js';
+import { assertHostRecordedLaunch, recordContainerLaunch } from './container-launch-record.js';
 import { removeWorkerContainer } from './model-contract.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
@@ -23,6 +23,7 @@ export type WorkerRestartError =
   | 'worker_not_found'
   | 'worker_liveness_unknown'
   | 'worker_stop_unverified'
+  | 'launch_descriptor_unresolvable'
   | 'stale_state_revision'
   | 'config_commit_failed';
 
@@ -82,6 +83,17 @@ async function loadWorkerAttempt(
   }
 }
 
+/**
+ * Removes the worker's container when its launch descriptor names a container runtime.
+ * A container that is already gone counts as removed; see removeWorkerContainer.
+ */
+function removeWorkerContainerIfAny(teamName: string, leaderCwd: string, worker: ProviderLivenessWorker): void {
+  const descriptor = worker.launch_descriptor;
+  if (descriptor && containerRuntimeOfBinary(descriptor.binary)) {
+    removeWorkerContainer(descriptor, teamName, worker.name, leaderCwd);
+  }
+}
+
 async function waitForProviderDeath(attempt: WorkerLaunchAttempt): Promise<boolean> {
   const deadlineAt = Date.now() + STOP_VERIFY_TIMEOUT_MS;
   for (;;) {
@@ -110,16 +122,21 @@ export async function stopWorkerProvider(
   const attempt = await loadWorkerAttempt(teamName, cwd, config.instance_id, worker);
   if (!attempt) return { ok: false, error: 'worker_liveness_unknown' };
   const liveness = await observeWorkerLaunchProvider(attempt);
-  if (liveness === 'dead') return { ok: true };
+  if (liveness === 'dead') {
+    // A dead runtime client does not prove that its container stopped, so the container is removed here too.
+    try {
+      removeWorkerContainerIfAny(teamName, config.leader_cwd ?? cwd, worker);
+    } catch {
+      return { ok: false, error: 'worker_stop_unverified' };
+    }
+    return { ok: true };
+  }
   if (liveness !== 'alive') return { ok: false, error: 'worker_liveness_unknown' };
 
   // A refused fence or an unverified termination is left to the death check below.
   try {
     await withWorkerLaunchAttemptFence(attempt, () => terminateWorkerLaunchProvider(attempt));
-    const descriptor = worker.launch_descriptor;
-    if (descriptor && containerRuntimeOfBinary(descriptor.binary)) {
-      removeWorkerContainer(descriptor, teamName, worker.name, config.leader_cwd ?? cwd);
-    }
+    removeWorkerContainerIfAny(teamName, config.leader_cwd ?? cwd, worker);
   } catch {
     return { ok: false, error: 'worker_stop_unverified' };
   }
@@ -130,7 +147,9 @@ export async function stopWorkerProvider(
 
 /**
  * Replaces the launch fields of one worker under the team lifecycle lock and the config revision check.
- * A container launch record is written before the config, because a host start refuses an unrecorded container launch.
+ * A current container launch must match its host record, or nothing is written. A new container launch is recorded
+ * only when the change carries a launch descriptor, before the config, because a host start refuses an unrecorded
+ * container launch.
  * Lock timeouts propagate to the caller.
  */
 export async function updateWorkerLaunch(
@@ -147,6 +166,17 @@ export async function updateWorkerLaunch(
       if (blocker) return { ok: false, error: blocker };
       const existing = current.config.workers.find(w => w.name === workerName);
       if (!existing) return { ok: false, error: 'worker_not_found' };
+      const leaderCwd = current.config.leader_cwd ?? cwd;
+
+      // The config is writable from inside a container, so a container launch must match its host record before any write.
+      const existingDescriptor = existing.launch_descriptor;
+      if (existingDescriptor && containerRuntimeOfBinary(existingDescriptor.binary)) {
+        try {
+          assertHostRecordedLaunch(existingDescriptor, teamName, workerName, leaderCwd);
+        } catch {
+          return { ok: false, error: 'launch_descriptor_unresolvable' };
+        }
+      }
 
       const worker: WorkerInfo = {
         ...existing,
@@ -154,9 +184,9 @@ export async function updateWorkerLaunch(
         ...(change.cli_home ? { cli_home: change.cli_home } : {}),
         ...(change.assigned_tasks ? { assigned_tasks: change.assigned_tasks } : {}),
       };
-      const descriptor = worker.launch_descriptor;
-      if (descriptor && containerRuntimeOfBinary(descriptor.binary)) {
-        recordContainerLaunch(current.config.leader_cwd ?? cwd, teamName, workerName, descriptor);
+      const launched = change.launch_descriptor;
+      if (launched && containerRuntimeOfBinary(launched.binary)) {
+        recordContainerLaunch(leaderCwd, teamName, workerName, launched);
       }
 
       const next: TeamConfig = {

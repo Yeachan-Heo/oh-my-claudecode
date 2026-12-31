@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { removeWorkerContainer } from '../model-contract.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
-import { recordContainerLaunch } from '../container-launch-record.js';
+import { assertHostRecordedLaunch, recordContainerLaunch } from '../container-launch-record.js';
 import type {
   TeamConfig,
   TeamRecoveryAttempt,
@@ -36,6 +36,7 @@ vi.mock('../team-instance.js', async (importOriginal) => ({
 
 vi.mock('../container-launch-record.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../container-launch-record.js')>()),
+  assertHostRecordedLaunch: vi.fn(),
   recordContainerLaunch: vi.fn(),
 }));
 
@@ -208,6 +209,29 @@ describe('stopWorkerProvider', () => {
     expect(vi.mocked(terminateWorkerLaunchProvider).mock.invocationCallOrder[0]!)
       .toBeLessThan(vi.mocked(removeWorkerContainer).mock.invocationCallOrder[0]!);
   });
+
+  it('dead container worker is stopped only after its container is removed', async () => {
+    const containerWorker = worker({ launch_descriptor: containerDescriptor() });
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(observeWorkerLaunchProvider).mockResolvedValue('dead');
+    const result = await stopWorkerProvider(TEAM, CWD, config(), containerWorker);
+    expect(result).toEqual({ ok: true });
+    expect(removeWorkerContainer).toHaveBeenCalledWith(containerWorker.launch_descriptor, TEAM, 'worker-1', CWD);
+    expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('dead container worker whose container cannot be removed is reported unverified', async () => {
+    const containerWorker = worker({ launch_descriptor: containerDescriptor() });
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(observeWorkerLaunchProvider).mockResolvedValue('dead');
+    vi.mocked(removeWorkerContainer).mockImplementationOnce(() => {
+      throw new Error('team_container_remove_failed: team-worker-1');
+    });
+    const result = await stopWorkerProvider(TEAM, CWD, config(), containerWorker);
+    expect(result).toEqual({ ok: false, error: 'worker_stop_unverified' });
+    expect(removeWorkerContainer).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('updateWorkerLaunch', () => {
@@ -259,5 +283,52 @@ describe('updateWorkerLaunch', () => {
     expect(recordContainerLaunch).toHaveBeenCalledWith(CWD, TEAM, 'worker-1', containerDesc);
     expect(vi.mocked(recordContainerLaunch).mock.invocationCallOrder[0]!)
       .toBeLessThan(vi.mocked(saveTeamConfigAtRevision).mock.invocationCallOrder[0]!);
+  });
+
+  it('changing only assigned_tasks on a container worker writes no launch record', async () => {
+    const containerDesc = containerDescriptor();
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({
+      config: config({ workers: [worker({ launch_descriptor: containerDesc })] }),
+      stateRevision: 4,
+    });
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(true);
+
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { assigned_tasks: ['2'] });
+
+    expect(result).toEqual({ ok: true });
+    expect(assertHostRecordedLaunch).toHaveBeenCalledWith(containerDesc, TEAM, 'worker-1', CWD);
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
+    const [savedConfig] = vi.mocked(saveTeamConfigAtRevision).mock.calls[0]!;
+    expect(savedConfig.workers[0]!.assigned_tasks).toEqual(['2']);
+  });
+
+  it('a container launch that differs from the host record is refused before any write', async () => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({
+      config: config({ workers: [worker({ launch_descriptor: containerDescriptor() })] }),
+      stateRevision: 4,
+    });
+    vi.mocked(assertHostRecordedLaunch).mockImplementationOnce(() => {
+      throw new Error('team_container_launch_unrecorded: team/worker-1');
+    });
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { assigned_tasks: ['2'] }))
+      .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
+  });
+
+  it('a replaced launch of a tampered container worker is refused before the new launch is recorded', async () => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({
+      config: config({ workers: [worker({ launch_descriptor: containerDescriptor() })] }),
+      stateRevision: 4,
+    });
+    vi.mocked(assertHostRecordedLaunch).mockImplementationOnce(() => {
+      throw new Error('team_container_launch_unrecorded: team/worker-1');
+    });
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: containerDescriptor() }))
+      .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
   });
 });
