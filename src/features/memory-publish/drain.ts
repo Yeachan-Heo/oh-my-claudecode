@@ -2,7 +2,7 @@
  * Drains the publish queue into the sinks. Each sink runs its own loop over the entries that name it, oldest first. The entry files are
  * rewritten or removed only after every loop has finished, so two loops never edit one file.
  */
-import { existsSync, rmSync } from 'node:fs';
+import { rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { checkOutwardEntry } from './guard.js';
@@ -59,9 +59,17 @@ export interface DrainReport {
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** Whether the exclude list holds back the entries of a project. A folder that is gone cannot be compared with the list, so it is held back too. */
 function heldBack(project: string, env: NodeJS.ProcessEnv): boolean {
-  return publishExcludedBy(project, env) !== undefined || (Boolean(env.OMC_MEMORY_PUBLISH_EXCLUDE?.trim()) && !existsSync(project));
+  return publishExcludedBy(project, env) !== undefined || (/[^,\s]/.test(env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '') && !isDirectory(project));
 }
 
 /**

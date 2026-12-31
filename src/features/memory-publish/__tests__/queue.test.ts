@@ -454,10 +454,12 @@ describe('drainPublishQueue', () => {
   it.each([
     ['of an excluded project', 'sibling', 'sibling', 1],
     ['of a project whose folder is gone, while there is an exclude list', 'gone', 'other', 1],
-    ['of a project whose folder is gone, without an exclude list', 'gone', '', 0],
+    ['of a project whose folder is a file now, while there is an exclude list', 'file', 'other', 1],
+    ['of a project whose folder is gone, without an exclude list', 'gone', ' , ', 0],
   ])('looks at the project of each entry in a shared queue: %s', async (_name, folder, exclude, left) => {
     enqueuePublish(project, [entry('a.md'), entry('b.md')]);
     mkdirSync(join(project, 'sibling'));
+    writeFileSync(join(project, 'file'), '');
     const [name] = listPublishQueue(project);
     const file = join(publishQueueDir(project), name);
     writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), project: join(project, folder) }));
