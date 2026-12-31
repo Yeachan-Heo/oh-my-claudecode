@@ -22,11 +22,13 @@ import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
+import { nextLeaderProcess, type LeaderReading } from './team-leader.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
   TeamInstancePendingConfig,
   TeamManifestV2,
+  TeamLeaderProcess,
   TmuxServerIdentity,
   WorkerStatus,
   WorkerHeartbeat,
@@ -209,7 +211,8 @@ function isWorkerParked(value: unknown): boolean {
 function isLeaderProcess(value: unknown): boolean {
   return isRecord(value) && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.start_identity)
     && (value.boot_id === null || isNonEmptyString(value.boot_id))
-    && (value.pid_namespace === null || isNonEmptyString(value.pid_namespace));
+    && (value.pid_namespace === null || isNonEmptyString(value.pid_namespace))
+    && (value.machine_id === undefined || value.machine_id === null || isNonEmptyString(value.machine_id));
 }
 
 /** A takeover keeps at most this many former leader sessions. */
@@ -895,22 +898,44 @@ export async function saveTeamConfigAtRevision(
 }
 
 /**
- * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
+ * Whether two recorded leader processes name the same process: pid, start identity, boot and pid namespace equal, and the machine ids
+ * equal where both are known. A record without a machine id (or with null) is not compared on it, so an unchanged process writes nothing.
+ */
+function sameLeaderProcess(a: TeamLeaderProcess | undefined, b: TeamLeaderProcess | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.pid === b.pid && a.start_identity === b.start_identity && a.boot_id === b.boot_id && a.pid_namespace === b.pid_namespace
+    && (typeof a.machine_id !== 'string' || typeof b.machine_id !== 'string' || a.machine_id === b.machine_id);
+}
+
+/**
+ * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor, and records the leader
+ * process from `reading` in the same write. A same-session call (from === to) refreshes only that process; it moves nothing.
+ * A same-session call whose process is unchanged writes nothing and does not bump state_revision.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
- * Returns false when the team already has another leader (nothing to move). Throws when the leader cannot be moved:
- * the config is missing or not revisioned, or every attempt lost a revision race.
+ * Returns false when the team already has another leader (nothing to move) or when a same-session call has nothing to write.
+ * Throws when the leader cannot be moved: the config is missing or not revisioned, or every attempt lost a revision race.
  * The config lock is bounded by PROCESS_START_PROBE_TIMEOUT_MS for its wait and its process-start reads, so the SessionStart
  * hook finishes in its budget; a lock that cannot be checked in time throws and the caller keeps its marker.
  */
 const REBIND_LEADER_ATTEMPTS = 3;
 
-export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
+export async function rebindTeamLeaderSession(
+  teamName: string,
+  cwd: string,
+  fromSessionId: string,
+  toSessionId: string,
+  reading: LeaderReading,
+): Promise<boolean> {
   for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
     // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
     const current = await readRevisionedTeamConfig(teamName, cwd);
     if (!current) throw new Error('team config is missing or not revisioned; the leader was not moved');
     if (current.config.leader_session_id !== fromSessionId) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+    const leaderProcess = nextLeaderProcess(current.config, reading, fromSessionId === toSessionId);
+    if (fromSessionId === toSessionId && sameLeaderProcess(current.config.leader_process, leaderProcess)) return false;
+    if (leaderProcess) proposed.leader_process = leaderProcess;
+    else delete proposed.leader_process;
     if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
       leaderSessionRebind: { from: fromSessionId },
       lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
