@@ -2314,6 +2314,15 @@ export async function startMergeOrchestrator(
       if (isAncestor(target, workerSha)) landed = target;
     }
     if (landed) {
+      // The rebase can have copied work that was published and then removed from the leader. Only commits made on the
+      // landed target after the rebase are certain to be new.
+      const { originalSha, leaderSha: savedLeaderSha, leaderLog } = evidence;
+      if (savedLeaderSha && !options?.skipPublicationCheck && !isAncestor(originalSha, leaderSha)) {
+        const at = entries.map((entry) => entry.newSha).lastIndexOf(landed);
+        const onlyNew = at >= 0 && entries.slice(at + 1).every((entry) => /^commit(?::| \(amend\):)/.test(entry.message));
+        if (!onlyNew && (publicationHidden
+          || workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha, leaderLog }, leaderSha))) return { unproven: true };
+      }
       return { landedOnto: landed, ...(proof.allProven ? { base: landed } : {}) };
     }
     if (!proof.allProven) return {};
