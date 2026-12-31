@@ -49,6 +49,9 @@ describe('dropped leader work in the history of a worker', () => {
   }
 
   it.each([
+    ['a setting that it edited twice', list(), list('mode: fast'), [list('mode: medium'), list('mode: slow')], list('mode: slow'), []],
+    ['a setting that it turned into a comment and set again', list(), list('mode: fast'), [list('# mode: fast'), list('mode: slow')], list('mode: slow'), []],
+    ['a setting that it edited while it added one above', list(), list('mode: fast'), [list('size: big', 'mode: slow')], list('size: big', 'mode: slow'), []],
     ['an entry that it edited twice', list(), list('- fast'), [list('- medium'), list('- slow')], list('- slow'), []],
     ['an entry of a JSON array', list(), list('  "fast",'), [list('  "slow",')], list('  "slow",'), []],
     ['a number in a JSON array', list(), list('  100,'), [list('  250,')], list('  250,'), []],
@@ -77,6 +80,7 @@ describe('dropped leader work in the history of a worker', () => {
   it.each([
     ['edited an equal entry elsewhere, and wrote its own entry after the undo', list('- keep', '- fast'), list('- fast', '- keep', '- fast'),
       [], list('- keep', '- fast'), [list('- keep', '- slow'), list('- slow', '- keep', '- slow')]],
+    ['set the same name itself after the undo', list(), list('mode: fast'), [], list(), [list('mode: slow')]],
     ['wrote its own JSON entry after the undo', list(), list('  "fast",'), [], list(), [list('  "slow",')]],
     ['replaced the entry with a comment, and wrote two of its own later', list(), list('- fast'), [list('# note')], list('# note'),
       [list('# note', '- slow', '- own')]],

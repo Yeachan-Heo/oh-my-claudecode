@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { blobHunksOf, hasEditedEntryOf, linesSince, parseHunks, settingOf, type Place } from './line-history.js';
+import { blobHunksOf, hasEditedEntryOf, hasEditedSettingOf, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -361,13 +361,34 @@ function keptLines(repoRoot: string, from: string, to: string, tip: string, blan
 
 /**
  * Whether `tip` has a line that this commit added, in the place where the commit has it, and `base` does not. An equal line
- * elsewhere, such as an import in a new file, is the worker's own.
+ * elsewhere, such as an import in a new file, is the worker's own. A file that the worker renamed or copied is compared
+ * under its new name too.
  */
 export function keepsAddedLinesOf(repoRoot: string, commit: string, base: string, tip: string): boolean {
   const added = Array.from(lackedLines(repoRoot, commit, `${commit}^`));
   const counts = added.some(([, line]) => isTelling(line)) ? isTelling : (): boolean => true;
   const [inBase, inTip] = [lackedLines(repoRoot, commit, base), lackedLines(repoRoot, commit, tip)];
-  return added.some(([place, line]) => counts(line) && inBase.has(place) && !inTip.has(place));
+  const missing = added.filter(([place, line]) => counts(line) && inBase.has(place));
+  if (missing.some(([place]) => !inTip.has(place))) return true;
+  if (missing.length === 0) return false;
+  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { to }]) => to.mode.startsWith('100'));
+  const renames = renamesSince(repoRoot, commit, tip, files.map(([path]) => path));
+  return files.some(([path, { to }]) => Array.from(renames.get(path) ?? []).some((name) => {
+    const [mine, theirs] = [entryAt(repoRoot, tip, name), entryAt(repoRoot, base, name)];
+    if (!mine?.mode.startsWith('100')) return false;
+    const [header] = addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).keys();
+    const lacks = (sha: string): ((line: number) => boolean) => {
+      const hunks = blobHunksOf(repoRoot, to.sha, sha);
+      return (line) => hunks.some(({ start, end }) => start <= line && line < end);
+    };
+    const tipLacks = lacks(mine.sha);
+    const baseLacks = theirs?.mode.startsWith('100') ? lacks(theirs.sha) : (): boolean => true;
+    return missing.some(([place]) => {
+      const at = place.lastIndexOf('\0');
+      const line = Number(place.slice(at + 1));
+      return place.slice(0, at) === header && !tipLacks(line) && baseLacks(line);
+    });
+  }));
 }
 
 /**
@@ -492,7 +513,7 @@ function namesTheSame(line: string, own: string): boolean {
 
 /**
  * Whether `mine` has an edited form of a line that `theirs` adds. Lines that share a word and differ only in a value are one,
- * such as `timeout: 100` and `timeout: 250`, and so are lines that set the same name, such as `mode: fast` and `mode: slow`. So is one that still names the same things, the first one first,
+ * such as `timeout: 100` and `timeout: 250`. So is one that still names the same things, the first one first,
  * such as `const limit = 250; // max`. Otherwise more than half of the words must be the same, and one of them must not be
  * in the leader's file, which can have common words such as `const` too. Equal lines are not edited.
  */
@@ -502,9 +523,7 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
     const [words, ownWords] = [wordsOf(line), wordsOf(own)];
     const shared = Array.from(words).filter((word) => ownWords.has(word));
-    const setting = settingOf(line);
     return namesTheSame(line, own) || (shared.length > 0 && withoutValues(line) === withoutValues(own))
-      || (setting !== undefined && setting === settingOf(own))
       || (shared.length * 2 > words.size && shared.some((word) => !known.has(word)));
   }));
 }
@@ -532,7 +551,7 @@ function editsSpaces(mine: Place, theirs: Place): boolean {
 /**
  * Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. With `since`, a
  * dropped commit that had the file as `path` and is in the history of `tip`, which has it as `name`, a list entry that the history put in
- * place of a dropped one counts too, whatever its text is.
+ * place of a dropped one counts too, whatever its text is, and a setting of the same name counts only if the history edited the dropped one.
  */
 function editsHunksOf(
   repoRoot: string, leaderSha: string, tip: string, path: string, hunks: Place[], mine = hunksOf(repoRoot, leaderSha, tip, path),
@@ -544,8 +563,10 @@ function editsHunksOf(
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
   return pairs.some(([own, theirs]) => theirs.start < theirs.end
-    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs))
-    || (since !== undefined && hasEditedEntryOf(repoRoot, since.commit, since.path, tip, since.name, pairs));
+    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs)
+    || (since === undefined && setsTheSame(own, theirs)))
+    || (since !== undefined && (hasEditedEntryOf(repoRoot, since.commit, since.path, tip, since.name, pairs)
+      || hasEditedSettingOf(repoRoot, since.commit, since.path, tip, since.name, pairs)));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
@@ -679,7 +700,7 @@ function addsEditedCopy(repoRoot: string, formerTip: string, base: string, tip: 
   if (pairs.length === 0) return false;
   const { mode, sha } = changedPaths(repoRoot, base, tip).get(path)!.from;
   const known = wordsOf(/^100/.test(mode) ? git(repoRoot, 'cat-file', 'blob', sha).toString('utf-8') : '');
-  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known));
+  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known) || setsTheSame(mine, theirs));
 }
 
 /**

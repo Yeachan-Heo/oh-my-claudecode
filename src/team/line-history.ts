@@ -37,6 +37,16 @@ const linesWith = (hunk: Place, sign: '+' | '-'): string[] => (
   hunk.text.split('\n').filter((line) => line.startsWith(sign)).map((line) => line.slice(1).trim())
 );
 
+/** Whether `mine` sets a name that `theirs` sets too, to another value, such as `mode: slow` and `mode: fast`. */
+export function setsTheSame(mine: Place, theirs: Place): boolean {
+  const own = linesWith(mine, '+');
+  const names = new Set(own.map(settingOf));
+  return linesWith(theirs, '+').some((line) => {
+    const name = settingOf(line);
+    return name !== undefined && names.has(name) && !own.includes(line);
+  });
+}
+
 /** The last entry of a list gets a comma when another one follows it, and is still the same entry. */
 const withoutComma = (line: string): string => line.replace(/\s*,$/, '');
 
@@ -53,11 +63,13 @@ type Lines = ReadonlyMap<number, string>;
 
 /**
  * Where these lines are after the hunks. An entry stays in its place when as many other ones replaced its hunk. With another number of
- * lines, nothing shows which new entry is the edited one and which was added next to it, so each of them counts.
+ * lines, nothing shows which new entry is the edited one and which was added next to it, so each of them counts. A setting such as
+ * `mode: fast` stays where a new line of its hunk has the name, also in a comment.
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
   const moved = new Map<number, string>();
   for (const [line, text] of lines) {
+    const name = isEntry(text) ? undefined : settingOf(text)?.slice(0, -1).replace(/["'`]/g, '');
     let shift = 0;
     let places = [line];
     for (const hunk of hunks) {
@@ -71,6 +83,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         );
         const same = to.findIndex((next) => isSame(next, from[at]!));
         if (same >= 0) places = [hunk.to + same];
+        else if (name) places = to.flatMap((next, i) => (next.includes(name) ? [hunk.to + i] : []));
         else if (from.length === to.length && [...from, ...to].every(isEntry) && isEdit(to[at]!)) places = [hunk.to + at];
         else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
         shift = 0;
@@ -195,5 +208,29 @@ export function hasEditedEntryOf(
   return pairs.some(([mine]) => linesWith(mine, '+').some((line, i) => {
     const dropped = kept.get(mine.to + i);
     return dropped !== undefined && line !== '' && line !== dropped;
+  }));
+}
+
+/**
+ * Whether `tip` still has a setting that a dropped commit added, with another value. The pairs are those of hasEditedEntryOf(). A worker
+ * that took the removal of the setting and set the name again later has its own setting. Where the history does not have the file all the
+ * way, the equal name decides.
+ */
+export function hasEditedSettingOf(
+  repoRoot: string, commit: string, path: string, tip: string, name: string, pairs: ReadonlyArray<readonly [Place, Place]>,
+): boolean {
+  const same = pairs.filter(([mine, theirs]) => setsTheSame(mine, theirs));
+  if (same.length === 0) return false;
+  const lines = new Map<number, string>();
+  for (const [, theirs] of same) {
+    linesWith(theirs, '+').forEach((line, i) => {
+      if (settingOf(line) !== undefined) lines.set(theirs.to + i, line);
+    });
+  }
+  const kept = linesSince(repoRoot, commit, path, lines, tip, name);
+  if (!kept) return true;
+  return same.some(([mine]) => linesWith(mine, '+').some((line, i) => {
+    const dropped = kept.get(mine.to + i);
+    return dropped !== undefined && line !== dropped && settingOf(line) === settingOf(dropped);
   }));
 }

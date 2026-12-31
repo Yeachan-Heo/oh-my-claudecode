@@ -40,6 +40,37 @@ describe('dropped leader commits', () => {
     },
   );
 
+  const BLOCK = ['function leaderBlock(items) {', '  const leaderFirst = items[0];', '  const leaderSecond = items[1];', '  return leaderFirst + leaderSecond;', '}'];
+  it.each([
+    ['kept every second line of it', [BLOCK[0]!, '  const mineA = items.at(0);', BLOCK[2]!, '  return mineA * 2;', '}'], false],
+    ['kept one line of it', ['function mine(list) {', '  const mineA = list.at(0);', BLOCK[2]!, '  return mineA * 2;', '}'], false],
+    ['took it out', [], true],
+    ['took it out and has its own function there', ['function workerOwn() {', '  workerOwnWork();', '}'], true],
+  ] as Array<[string, string[], boolean]>)(
+    'when the leader drops a block, handles a worker that %s and squashed its work with a rename of the file', async (_name, block, expected) => {
+      const cwd = fixture.workers[0]!.worktreePath;
+      const lines = Array.from({ length: 40 }, (_, i) => `const line${i} = ${i};`);
+      const body = (inside: string[]): string => `${[...lines.slice(0, 20), ...inside, ...lines.slice(20)].join('\n')}\n`;
+      commit(config.repoRoot, 'x.ts', body([]));
+      git(cwd, 'reset', '--hard', config.leaderBranch);
+      const base = fixture.getBranchSha(config.leaderBranch);
+      const handle = await start(base);
+      commit(config.repoRoot, 'x.ts', body(BLOCK));
+      git(cwd, 'merge', '--ff-only', config.leaderBranch);
+      git(cwd, 'reset', '--soft', base);
+      git(cwd, 'mv', 'x.ts', 'y.ts');
+      commit(cwd, 'y.ts', body(block));
+      git(cwd, 'reset', '--soft', base);
+      commit(cwd, 'own.ts', 'own();\n');
+      git(config.repoRoot, 'reset', '--hard', base);
+      await poll(handle);
+
+      expect(leaderFiles().includes('own.ts')).toBe(expected);
+      expect(spawnSync('git', ['grep', '-q', 'leaderSecond = items', config.leaderBranch], { cwd: config.repoRoot }).status).toBe(1);
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+    },
+  );
+
   it.each([
     ['a new file with the same import', 'other.ts', false, true],
     ['a new function with the same return line in that file', 'tool.ts', false, true],
