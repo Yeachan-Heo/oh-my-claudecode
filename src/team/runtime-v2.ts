@@ -1794,7 +1794,7 @@ function requireTmuxServerIdentity(
   return identity;
 }
 
-function configuredPaneOwnership(
+export function configuredPaneOwnership(
   config: TeamConfig,
   worker: Pick<WorkerInfo, "pane_id">,
 ): WorkerPaneOwnership | null {
