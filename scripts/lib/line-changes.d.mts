@@ -23,7 +23,7 @@ export function changedLines(before: string, after: string): { removed: string[]
 
 /**
  * Takes the change `hunks` back on `current`. `later` holds the blocks of each later change of the text, oldest first.
- * With appendAtEnd, a removed block that a later change cut through is added at the end of the text instead.
+ * With appendAtEnd, a block that only removes lines and that a later change cut through is added at the end of the text instead, all its lines in order, even where the same lines are already there. Other such blocks still give 'later'.
  */
 export function undoChange(
   current: string,
