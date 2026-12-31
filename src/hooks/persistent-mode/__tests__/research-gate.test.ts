@@ -14,6 +14,11 @@ const RUN_ID = 'run-gate';
 const RUN_B = 'run-gate-b';
 const CELL = { cell_type: 'code', id: 'cell', execution_count: null, metadata: {}, source: 'print(1)', outputs: [] };
 
+/** The compile cache is off: the hook's detached notifier writes it under HOME after the hook ended, while the test deletes HOME. */
+const hookEnv = (home: string): Record<string, string> => ({
+  PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, NODE_DISABLE_COMPILE_CACHE: '1',
+});
+
 async function initRepo(): Promise<string> {
   const cwd = await mkdtemp(join(tmpdir(), 'omc-research-gate-'));
   execFileSync('git', ['init'], { cwd, stdio: 'ignore' });
@@ -117,7 +122,7 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     execFileSync(process.execPath, [join(root, 'scripts/post-tool-verifier.mjs')], {
       cwd: repo,
       input: JSON.stringify({ cwd: repo, tool_name: toolName, tool_input: toolInput, tool_response: 'ok', session_id: sessionId }),
-      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, OMC_RESEARCH_GATE: '1' },
+      env: { ...hookEnv(repo), OMC_RESEARCH_GATE: '1' },
       encoding: 'utf8',
     });
   }
@@ -128,7 +133,7 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
       const result = await checkPersistentModes(id, repo, context);
       return { shouldBlock: result.shouldBlock, message: result.message, systemMessage: undefined as string | undefined };
     }
-    const env: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo };
+    const env = hookEnv(repo);
     if (entry === 'registered') env.CLAUDE_PLUGIN_ROOT = root;
     if (gate) env.OMC_RESEARCH_GATE = '1';
     const output = JSON.parse(execFileSync(command, args, {
@@ -410,7 +415,7 @@ describe('research gate with its library file missing from an installed hooks/li
     const output = execFileSync(process.execPath, [join(hooks, 'persistent-mode.mjs')], {
       cwd: repo,
       input: JSON.stringify({ hook_event_name: 'Stop', cwd: repo, session_id: sessionId, stop_hook_active: false }),
-      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, ...env },
+      env: { ...hookEnv(repo), ...env },
       encoding: 'utf8',
     });
     return JSON.parse(output) as { continue?: boolean; decision?: string };
@@ -497,7 +502,7 @@ describe('research gate marker written by the installed PostToolUse template', (
     execFileSync(process.execPath, [join(hooks, 'post-tool-use.mjs')], {
       cwd: repo,
       input: JSON.stringify({ cwd: repo, tool_name: 'mcp__t__research_start', tool_input: { researchSessionID: runId }, tool_response: 'ok', session_id: sessionId }),
-      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, OMC_RESEARCH_GATE: '1' },
+      env: { ...hookEnv(repo), OMC_RESEARCH_GATE: '1' },
       encoding: 'utf8',
     });
     const marker = JSON.parse(await readFile(join(repo, '.omc', 'state', 'sessions', sessionId, 'research-gate-state.json'), 'utf8'));
@@ -506,7 +511,7 @@ describe('research gate marker written by the installed PostToolUse template', (
     const output = JSON.parse(execFileSync(process.execPath, [join(hooks, 'persistent-mode.mjs')], {
       cwd: repo,
       input: JSON.stringify({ hook_event_name: 'Stop', cwd: repo, session_id: sessionId, stop_hook_active: false }),
-      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, OMC_RESEARCH_GATE: '1' },
+      env: { ...hookEnv(repo), OMC_RESEARCH_GATE: '1' },
       encoding: 'utf8',
     }));
     expect(output.decision).toBe('block');
