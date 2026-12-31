@@ -94,6 +94,29 @@ describe('omc recover offers', () => {
     expect(startedSessions(f)).toEqual(['omc-recover-late']);
   });
 
+  it('auto does not count the new activity of a session restarted after the scan toward the cohort verdicts', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'restarted', {}, boot - 3600);
+    sessionRow(f, 'victim', {}, boot - 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    let changed = false;
+    const lookup: ProcessLookup = (pid) => {
+      if (pid === 4242 && !changed) {
+        changed = true;
+        // Another window starts it with OMC_RECOVER off: the host is cleared, the old boot time stays, and its transcript is written.
+        sessionRow(f, 'restarted', { hostPid: null, hostStart: null }, boot - 60);
+      }
+      return null;
+    };
+    const io = captured();
+    await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: lookup }, io.out);
+    expect(changed).toBe(true);
+    expect(io.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+  });
+
   it('auto does not record the activity of a host-exited session of the current start: the idle session of that start resumes after the restart', async () => {
     const f = fixture();
     const boot = 2_000_000_000;

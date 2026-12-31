@@ -23,6 +23,7 @@ import {
   type DismissResult,
   dismissOffers,
   interruptionOf,
+  interruptionOfRecord,
   type OfferTarget,
   offerOfInterruption,
   offersUnreadableMessage,
@@ -234,8 +235,12 @@ function ageVerdicts(
   savedCutoffs: readonly AgeCutoff[],
 ): { verdicts: Map<string, AgeVerdict>; rows: AgeRow[] } {
   const rows: AgeRow[] = candidates.flatMap((candidate) => {
+    // Another window may have started the session since the scan: its record no longer names this interruption, so its new
+    // activity is not part of the cohort.
+    const record = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId);
+    if (interruptionOfRecord(record) !== candidate.interruption) return [];
     const at = lastActivityMs(candidate);
-    const recordedBoot = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId)?.bootTime;
+    const recordedBoot = record?.bootTime;
     const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
     return at === undefined ? [] : [{ candidate, at, boot }];
   });
