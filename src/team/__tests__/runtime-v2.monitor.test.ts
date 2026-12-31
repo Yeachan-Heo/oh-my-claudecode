@@ -136,6 +136,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     taskStatus: 'pending' | 'in_progress' = 'pending',
     instanceId = TEAM_INSTANCE_ID,
     reserve = true,
+    workerCli?: string,
   ): Promise<void> {
     if (reserve) await reserveTeamInstance({ teamName: 'demo-team', cwd, instanceId });
     const teamRoot = teamStateRoot(cwd, 'demo-team');
@@ -156,6 +157,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
         assigned_tasks: ['1'],
         pane_id: '%2',
         working_dir: cwd,
+        ...(workerCli ? { worker_cli: workerCli } : {}),
       }],
       created_at: new Date().toISOString(),
       tmux_session: 'demo-session:0',
@@ -214,6 +216,29 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     expect(snapshot?.recommendations).toContain(
       `Investigate worker-1: assigned work but no work-start evidence; pane is ${waitsAt}`,
     );
+  });
+
+  const monitorCursorPane = async (capture: string) => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-cursor-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'cursor');
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
+      { stdout: args[0] === 'capture-pane' ? capture : '', stderr: '' }
+    ));
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    return monitorTeamV2('demo-team', cwd);
+  };
+
+  it('reads a Cursor worker with the Cursor prompt and flags it when no work started', async () => {
+    const snapshot = await monitorCursorPane('→ ready\n');
+
+    expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+  });
+
+  it('does not flag a Cursor worker whose pane shows the stop hint', async () => {
+    const snapshot = await monitorCursorPane('→ ready\nctrl+c to stop\n');
+
+    expect(snapshot?.nonReportingWorkers).toEqual([]);
   });
 
   it('does not flag a busy pane, even one whose output quotes a trust dialog', async () => {
