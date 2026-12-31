@@ -132,7 +132,7 @@ describe('treeId', () => {
     git(dir, ['checkout', '-q', 'main']);
     writeFileSync(join(dir, 'a.txt'), 'ours\n');
     commitAll(dir, 'ours');
-    expect(() => git(dir, ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'merge', '-q', 'other'])).toThrow();
+    expect(() => git(dir, ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'merge', '--no-ff', '-q', 'other'])).toThrow();
     expect(git(dir, ['ls-files', '-u']).trim()).not.toBe('');
 
     expect(treeId(dir)).toBeNull();

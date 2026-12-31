@@ -497,6 +497,221 @@ describe('planChecks scope', () => {
   });
 });
 
+describe('planChecks commands', () => {
+  const crate = (name: string): string => `[package]\nname = "${name}"\nversion = "0.1.0"\n`;
+  const cargoTest = { name: 'tests', argv: ['cargo', 'test', '--workspace'], fullArgv: ['cargo', 'test', '--workspace'] };
+
+  it.each([
+    ['a blank line above [workspace]', '\n[workspace]\nmembers = ["crates/core"]\n'],
+    ['CRLF line endings', '[workspace]\r\nmembers = ["crates/core"]\r\n'],
+    [
+      'comments on the header and in the array',
+      '[workspace] # the crates\nmembers = [\n  "crates/core", # the core crate\n  # "crates/gone",\n]\n',
+    ],
+  ])('reaches a Cargo member from the root with %s', (_label, cargoToml) => {
+    const root = repo({
+      'Cargo.toml': cargoToml,
+      'crates/core/Cargo.toml': crate('core'),
+      'crates/core/src/lib.rs': 'pub fn a() {}\n',
+    });
+    write(root, { 'crates/core/src/lib.rs': 'pub fn b() {}\n' });
+    expect(planChecks(root).checks).toEqual([{ ...cargoTest, cwd: root, fullArgv: cargoTest.fullArgv, scope: 'full' }]);
+  });
+
+  it('does not read a member named only in a comment', () => {
+    const root = repo({
+      'Cargo.toml': '[workspace]\nmembers = [\n  "crates/core", # "crates/gone"\n]\n',
+      'crates/core/Cargo.toml': crate('core'),
+      'crates/core/src/lib.rs': 'pub fn a() {}\n',
+      'crates/gone/Cargo.toml': crate('gone'),
+      'crates/gone/src/lib.rs': 'pub fn a() {}\n',
+    });
+    write(root, { 'crates/gone/src/lib.rs': 'pub fn b() {}\n' });
+    expect(planChecks(root).checks).toEqual([
+      { name: 'tests', cwd: join(root, 'crates/gone'), argv: ['cargo', 'test'], fullArgv: ['cargo', 'test'], scope: 'full' },
+    ]);
+  });
+
+  it('runs a Cargo member its own npm test script as well as the root cargo test', () => {
+    const root = repo({
+      'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+      'crates/core/Cargo.toml': crate('core'),
+      'crates/core/package.json': packageJson({ test: 'vitest run' }),
+      'crates/core/src/lib.rs': 'pub fn a() {}\n',
+    });
+    write(root, { 'crates/core/src/lib.rs': 'pub fn b() {}\n' });
+    expect(planChecks(root).checks).toEqual([
+      { ...cargoTest, cwd: root, fullArgv: cargoTest.fullArgv, scope: 'full' },
+      { name: 'tests', cwd: join(root, 'crates/core'), argv: ['npm', 'run', 'test'], fullArgv: ['npm', 'run', 'test'], scope: 'full' },
+    ]);
+  });
+
+  it('runs a Cargo member its own pytest as well as the root cargo test', () => {
+    const root = repo({
+      'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+      'crates/py/Cargo.toml': crate('py'),
+      'crates/py/pyproject.toml': '[tool.pytest.ini_options]\n',
+      'crates/py/x.py': 'x = 1\n',
+    });
+    write(root, { 'crates/py/x.py': 'x = 2\n' });
+    expect(planChecks(root).checks).toEqual([
+      { ...cargoTest, cwd: root, fullArgv: cargoTest.fullArgv, scope: 'full' },
+      { name: 'tests', cwd: join(root, 'crates/py'), argv: ['pytest'], fullArgv: ['pytest'], scope: 'full' },
+    ]);
+  });
+
+  it.each([
+    { manager: 'npm', lockFile: null, before: ['npm', 'run', 'test', '--', '--changed'] },
+    { manager: 'pnpm', lockFile: 'pnpm-lock.yaml', before: ['pnpm', 'run', 'test', '--changed'] },
+    { manager: 'yarn', lockFile: 'yarn.lock', before: ['yarn', 'run', 'test', '--changed'] },
+    { manager: 'bun', lockFile: 'bun.lock', before: ['bun', 'run', 'test', '--changed'] },
+  ])('passes the related vitest arguments to $manager', ({ manager, lockFile, before }) => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      ...(lockFile === null ? {} : { [lockFile]: '' }),
+      'src/a.ts': 'a\n',
+    });
+    write(root, { 'src/a.ts': 'b\n' });
+    expect(planChecks(root).checks).toEqual([
+      {
+        name: 'tests',
+        cwd: root,
+        argv: [...before, mainSha(root)],
+        fullArgv: [manager, 'run', 'test'],
+        scope: 'related',
+      },
+    ]);
+  });
+
+  it('passes --changedSince to jest through pnpm without `--`', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'jest' }), 'pnpm-lock.yaml': '', 'src/a.ts': 'a\n' });
+    write(root, { 'src/a.ts': 'b\n' });
+    expect(planChecks(root).checks[0]).toMatchObject({
+      argv: ['pnpm', 'run', 'test', `--changedSince=${mainSha(root)}`],
+      scope: 'related',
+    });
+  });
+
+  it('runs the related lint when the changed file outside the lint paths has an extension the script does not name', () => {
+    const root = repo({
+      'package.json': packageJson({ lint: 'eslint src --ext .js' }),
+      'src/a.js': 'a\n',
+      'tools/b.ts': 'b\n',
+    });
+    write(root, { 'src/a.js': 'a2\n', 'tools/b.ts': 'b2\n' });
+    expect(planChecks(root).checks).toEqual([
+      {
+        name: 'lint',
+        cwd: root,
+        argv: ['npx', '--no-install', 'eslint', '--ext', '.js', './src/a.js'],
+        fullArgv: ['npm', 'run', 'lint'],
+        scope: 'related',
+      },
+    ]);
+  });
+
+  it('lists a changed non-JS file as uncovered when an eslint script is quoted', () => {
+    const root = repo({ 'package.json': packageJson({ lint: "eslint 'src'" }), 'src/a.ts': 'a\n', 'src/x.rb': 'x\n' });
+    write(root, { 'src/a.ts': 'a2\n', 'src/x.rb': 'x2\n' });
+    expect(planChecks(root).uncovered).toEqual(['src/x.rb']);
+  });
+
+  it.each([
+    { manager: 'npm', lockFile: null, bin: ['npx', '--no-install', 'eslint'] },
+    { manager: 'pnpm', lockFile: 'pnpm-lock.yaml', bin: ['pnpm', 'exec', 'eslint'] },
+    { manager: 'yarn', lockFile: 'yarn.lock', bin: ['yarn', 'eslint'] },
+    { manager: 'bun', lockFile: 'bun.lock', bin: ['bunx', '--no-install', 'eslint'] },
+  ])('runs the eslint binary of a $manager project through its package manager', ({ manager, lockFile, bin }) => {
+    const root = repo({
+      'package.json': packageJson({ lint: 'eslint src' }),
+      ...(lockFile === null ? {} : { [lockFile]: '' }),
+      'src/a.ts': 'a\n',
+    });
+    write(root, { 'src/a.ts': 'b\n' });
+    expect(planChecks(root).checks).toEqual([
+      { name: 'lint', cwd: root, argv: [...bin, './src/a.ts'], fullArgv: [manager, 'run', 'lint'], scope: 'related' },
+    ]);
+  });
+
+  it('runs the eslint binary of a yarn project from node_modules when a script has its name', () => {
+    const root = repo({
+      'package.json': packageJson({ lint: 'eslint src', eslint: 'eslint --version' }),
+      'yarn.lock': '',
+      '.gitignore': 'node_modules/\n',
+      'node_modules/.bin/eslint': '',
+      'src/a.ts': 'a\n',
+    });
+    write(root, { 'src/a.ts': 'b\n' });
+    expect(planChecks(root).checks).toEqual([
+      {
+        name: 'lint',
+        cwd: root,
+        argv: ['node_modules/.bin/eslint', './src/a.ts'],
+        fullArgv: ['yarn', 'run', 'lint'],
+        scope: 'related',
+      },
+    ]);
+  });
+
+  it.each(['src/b.js', 'src/c.mjs', 'src/d.cjs'])('leaves %s out of a bare tsc run without allowJs', file => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'tsconfig.json': '{}\n',
+      '.gitignore': 'node_modules/\n',
+      'node_modules/.bin/tsc': '',
+      'src/a.ts': 'a\n',
+      [file]: 'b\n',
+    });
+    write(root, { [file]: 'b2\n' });
+    expect(planChecks(root).notes).toContain(`No types command covers: ${file}`);
+  });
+
+  it.each(['src/b.js', 'src/c.mjs', 'src/d.cjs'])('checks %s with tsc when allowJs is set', file => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'tsconfig.json': '{"compilerOptions":{"allowJs":true}}\n',
+      '.gitignore': 'node_modules/\n',
+      'node_modules/.bin/tsc': '',
+      'src/a.ts': 'a\n',
+      [file]: 'b\n',
+    });
+    write(root, { [file]: 'b2\n' });
+    const plan = planChecks(root);
+    expect(plan.notes.join('\n')).not.toContain('No types command covers');
+    expect(plan.checks).toContainEqual({
+      name: 'types',
+      cwd: root,
+      argv: ['npx', '--no-install', 'tsc', '--noEmit'],
+      fullArgv: ['npx', '--no-install', 'tsc', '--noEmit'],
+      scope: 'full',
+    });
+  });
+
+  it.each(['src/App.vue', 'src/Widget.svelte'])('never checks %s with a bare tsc run, even with allowJs', file => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'tsconfig.json': '{"compilerOptions":{"allowJs":true}}\n',
+      '.gitignore': 'node_modules/\n',
+      'node_modules/.bin/tsc': '',
+      [file]: '<template />\n',
+    });
+    write(root, { [file]: '<template><p /></template>\n' });
+    expect(planChecks(root).notes).toContain(`No types command covers: ${file}`);
+  });
+
+  it('counts a changed file that a test runs in full as covered', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'lib/x.rb': 'x = 1\n',
+      'tests/run.test.ts': "spawnSync('ruby', [join(root, 'lib/x.rb')]);\n",
+    });
+    write(root, { 'lib/x.rb': 'x = 2\n' });
+    const plan = planChecks(root);
+    expect(plan.uncovered).toEqual([]);
+    expect(plan.notes.join('\n')).not.toContain('No tests command covers');
+  });
+});
+
 describe('judgeRelated and ranTests', () => {
   it('judges a related run by its exit code and its output', () => {
     expect(judgeRelated(0, 'No test files found')).toBe('run-full');

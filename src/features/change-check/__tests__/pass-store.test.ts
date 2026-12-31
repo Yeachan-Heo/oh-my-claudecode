@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { forgetPass, PASS_FORMAT_VERSION, passKey, readPass, runInputState, writePass } from '../pass-store.js';
+import { forgetPass, PASS_FORMAT_VERSION, passKey, readPass, readRunPoint, writePass } from '../pass-store.js';
 import { treeId } from '../tree-id.js';
 
 const WINDOWS = process.platform === 'win32';
@@ -67,6 +67,11 @@ function workspace(): string {
 
 function keyOf(dir: string, treeIdValue: string | null, argv: string[], cwd = dir, earlier?: string[]): string | null {
   return passKey({ root: dir, treeId: treeIdValue, argv, cwd, earlier });
+}
+
+/** The digest of the run inputs of `cwd` (lock files and `.env*` files), or null when they cannot be read. */
+function stateOf(dir: string, cwd: string): string | null {
+  return readRunPoint(dir, cwd)?.state ?? null;
 }
 
 /** A `go` program that answers `go version` with `text` and fails any other argument. */
@@ -159,22 +164,45 @@ describe('passKey', () => {
     expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
   });
 
-  it('reads .env files by size and modification time, not by contents', () => {
+  it('reads .env files by their contents, not by modification time', () => {
     const dir = makeRepo(join(workspace(), 'repo'));
     const tree = treeId(dir);
     const env = join(dir, '.env.local');
     const when = new Date('2026-12-30T10:00:00.000Z');
+    const later = new Date('2026-12-31T10:00:00.000Z');
 
     writeFileSync(env, 'A=1\n');
     utimesSync(env, when, when);
     const first = keyOf(dir, tree, ['npm', 'run', 'test']);
 
-    writeFileSync(env, 'A=2\n');
-    utimesSync(env, when, when);
+    // The same contents at a later modification time: the same key.
+    utimesSync(env, later, later);
     expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
 
-    writeFileSync(env, 'A=22\n');
+    // Other contents of the same size, at the same modification time: another key.
+    writeFileSync(env, 'A=2\n');
+    utimesSync(env, later, later);
     expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
+  });
+
+  it('does not read the .env files under node_modules', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    mkdirSync(join(dir, 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'pkg', '.env'), 'A=1\n');
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    writeFileSync(join(dir, 'node_modules', 'pkg', '.env'), 'A=2\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
+  });
+
+  it.skipIf(WINDOWS)('a dangling .env link is a state of the run, not an error', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    symlinkSync(join(dir, 'no-such-target'), join(dir, '.env.link'));
+
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBeNull();
+    expect(stateOf(dir, dir)).not.toBeNull();
   });
 
   it('changes with an ignored .env file of another folder and with one of the root', () => {
@@ -216,6 +244,29 @@ describe('passKey', () => {
     expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
   });
 
+  it('changes with SESSION_DRIVER and RATE_LIMIT_WINDOW_MS, which a check can read', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    vi.stubEnv('SESSION_DRIVER', 'file');
+    const withSession = keyOf(dir, tree, ['npm', 'run', 'test']);
+    expect(withSession).not.toBe(first);
+
+    vi.stubEnv('RATE_LIMIT_WINDOW_MS', '60000');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(withSession);
+  });
+
+  it('does not change with the identity of a team worker', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    vi.stubEnv('OMC_TEAM_WORKER', 'team-a/worker-1');
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    vi.stubEnv('OMC_TEAM_WORKER', 'team-a/worker-2');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
+  });
+
   it.skipIf(WINDOWS)('reads the version of go through go version', () => {
     const dir = makeRepo(join(workspace(), 'repo'));
     const bin = join(workspace(), 'bin');
@@ -232,16 +283,16 @@ describe('passKey', () => {
   });
 });
 
-describe('runInputState', () => {
+describe('readRunPoint', () => {
   it('is the same while the .env files and lock files stay, and differs once one of them changes', () => {
     const dir = makeRepo(join(workspace(), 'repo'));
     writeFileSync(join(dir, '.env.local'), 'A=1\n');
-    const before = runInputState(dir, dir);
+    const before = stateOf(dir, dir);
     expect(before).not.toBeNull();
-    expect(runInputState(dir, dir)).toBe(before);
+    expect(stateOf(dir, dir)).toBe(before);
 
     writeFileSync(join(dir, '.env.local'), 'A=22\n');
-    expect(runInputState(dir, dir)).not.toBe(before);
+    expect(stateOf(dir, dir)).not.toBe(before);
   });
 
   it('changes with a lock file of the command directory', () => {
@@ -249,23 +300,23 @@ describe('runInputState', () => {
     const web = join(dir, 'web');
     mkdirSync(join(web, 'node_modules'), { recursive: true });
     writeFileSync(join(web, 'node_modules', '.package-lock.json'), '{"lockfileVersion":3}\n');
-    const before = runInputState(dir, web);
+    const before = stateOf(dir, web);
 
     writeFileSync(join(web, 'node_modules', '.package-lock.json'), '{"lockfileVersion":4}\n');
-    expect(runInputState(dir, web)).not.toBe(before);
+    expect(stateOf(dir, web)).not.toBe(before);
   });
 
   it('ignores the caches that a run creates', () => {
     const dir = makeRepo(join(workspace(), 'repo'));
-    const before = runInputState(dir, dir);
+    const before = stateOf(dir, dir);
 
     mkdirSync(join(dir, 'dist'));
     writeFileSync(join(dir, 'dist', 'out.js'), 'x\n');
-    expect(runInputState(dir, dir)).toBe(before);
+    expect(stateOf(dir, dir)).toBe(before);
   });
 
   it('is null outside a repository', () => {
-    expect(runInputState(workspace(), workspace())).toBeNull();
+    expect(readRunPoint(workspace(), workspace())).toBeNull();
   });
 });
 

@@ -22,28 +22,32 @@ const MANY_RUNS_MS = 90_000;
 const DEFAULT_SCRIPTS = { test: 'jest', typecheck: 'node scripts/check-types.mjs' };
 
 /**
- * The fake jest: counts its run, fails on demand, and prints a Tests line like Jest does. With `--changedSince=` and
- * FIXTURE_NO_RELATED it prints nothing, as a Jest run finds no related test.
+ * The fake jest: counts its run, fails on demand, and prints a Tests line like Jest does. Each switch is a marker file in
+ * FIXTURE_DIR, outside the repository, so every run sees the same environment. With `--changedSince=` and the `no-related`
+ * marker it prints nothing, as a Jest run finds no related test. The `hold` marker keeps a run going until `release` exists.
  */
 const TEST_PROGRAM = [
-  "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
+  "import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';",
   "import { spawn } from 'node:child_process';",
+  "import { join } from 'node:path';",
   '',
   'const env = process.env;',
+  'const marked = (name) => existsSync(join(env.FIXTURE_DIR, name));',
   "appendFileSync(env.FIXTURE_COUNTER, 'run\\n');",
-  "if (env.FIXTURE_WRITE_ENV === '1') writeFileSync('.env', 'RUN=1\\n');",
-  'if (env.FIXTURE_SLOW) {',
+  "if (marked('write-env')) writeFileSync('.env', 'RUN=1\\n');",
+  "if (marked('hold')) while (!marked('release')) await new Promise((resolve) => setTimeout(resolve, 25));",
+  "if (marked('slow')) {",
   '  // A grandchild in the same process group: a stop has to end it as well.',
   "  const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
-  "  writeFileSync(env.FIXTURE_SLOW, String(grandchild.pid) + '\\n');",
+  "  writeFileSync(join(env.FIXTURE_DIR, 'slow.pid'), String(grandchild.pid) + '\\n');",
   '  setInterval(() => {}, 1000);',
-  "} else if (env.FIXTURE_NO_RELATED === '1' && process.argv.some((arg) => arg.startsWith('--changedSince='))) {",
+  "} else if (marked('no-related') && process.argv.some((arg) => arg.startsWith('--changedSince='))) {",
   '  // Prints no Tests line: the related run reports that no related test ran.',
-  "} else if (env.FIXTURE_FAIL === '1' || readFileSync('src/a.ts', 'utf8').includes('BROKEN')) {",
+  "} else if (marked('fail') || readFileSync('src/a.ts', 'utf8').includes('BROKEN')) {",
   "  console.log('Tests  1 failed (1)');",
   '  process.exitCode = 1;',
   '} else {',
-  "  if (env.FIXTURE_MUTATE === '1') appendFileSync('src/a.ts', 'export const mutated = true;\\n');",
+  "  if (marked('mutate')) appendFileSync('src/a.ts', 'export const mutated = true;\\n');",
   "  console.log('Tests  1 passed (1)');",
   '}',
   '',
@@ -74,10 +78,9 @@ beforeEach(() => {
   vi.stubEnv('OMC_HOME', join(sandbox, 'omc'));
   vi.stubEnv('OMC_CHECK_REUSE', '1');
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(sandbox, 'claude'));
+  // The markers and the counter are files in the sandbox, outside the repository: the environment is the same in every run.
+  vi.stubEnv('FIXTURE_DIR', sandbox);
   vi.stubEnv('FIXTURE_COUNTER', join(sandbox, 'runs.txt'));
-  for (const name of ['FIXTURE_FAIL', 'FIXTURE_MUTATE', 'FIXTURE_NO_RELATED', 'FIXTURE_SLOW', 'FIXTURE_WRITE_ENV']) {
-    vi.stubEnv(name, '');
-  }
   vi.stubEnv('npm_config_update_notifier', 'false');
   vi.stubEnv('npm_config_fund', 'false');
   vi.stubEnv('npm_config_audit', 'false');
@@ -147,6 +150,13 @@ function onFeature(dir: string): void {
 function runCount(): number {
   const file = join(sandbox, 'runs.txt');
   return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter((line) => line !== '').length : 0;
+}
+
+/** Turns a switch of the fake jest on or off: its marker is a file in the sandbox, outside the repository. */
+function mark(name: string, on = true): void {
+  const file = join(sandbox, name);
+  if (on) writeFileSync(file, '');
+  else rmSync(file, { force: true });
 }
 
 /** Runs `omc check` through the registered command, with `dir` as the working directory. */
@@ -366,7 +376,7 @@ describe('omc check: reuse of passes', () => {
       const dir = makeRepo();
       onFeature(dir);
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
-      vi.stubEnv('FIXTURE_NO_RELATED', '1');
+      mark('no-related');
 
       const first = await omcCheck(dir);
       expect(first.exitCode).toBe(0);
@@ -389,14 +399,14 @@ describe('omc check: reuse of passes with inputs outside the tree', () => {
       const dir = makeRepo();
       onFeature(dir);
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
-      vi.stubEnv('FIXTURE_WRITE_ENV', '1');
+      mark('write-env');
 
       const first = await omcCheck(dir);
       expect(first.exitCode).toBe(0);
       expect(runCount()).toBe(1);
 
       // The .env file the first run wrote is an input of the second run, which changes nothing and is remembered.
-      vi.stubEnv('FIXTURE_WRITE_ENV', '');
+      mark('write-env', false);
       const second = await omcCheck(dir);
       expect(second.exitCode).toBe(0);
       expect(runCount()).toBe(2);
@@ -406,6 +416,34 @@ describe('omc check: reuse of passes with inputs outside the tree', () => {
       expect(third.exitCode).toBe(0);
       expect(runCount()).toBe(2);
       expect(text(third)).toMatch(/^  tests\s+reused\s/m);
+    },
+    MANY_RUNS_MS,
+  );
+  it(
+    'a change to the tree while another run holds the lock is not reused',
+    async () => {
+      const dir = makeRepo();
+      onFeature(dir);
+      writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
+      mark('hold');
+
+      const holder = startCheckProcess(dir);
+      const holderDone = finished(holder);
+      await waitFor(() => runCount() === 1, 'the first run to start');
+      const waiter = startCheckProcess(dir);
+      const waiterDone = finished(waiter);
+
+      // The tree changes while the waiter is in line for the lock. The holder's run then ends on another tree and records
+      // nothing, so the waiter has no pass to reuse on the tree it sees now.
+      writeRepoFile(dir, 'src/a.ts', 'export const a = 3;\n');
+      mark('release');
+
+      const [held, waited] = await Promise.all([holderDone, waiterDone]);
+      expect(held.code).toBe(0);
+      expect(waited.code).toBe(0);
+      expect(runCount()).toBe(2);
+      expect(waited.out).toMatch(/^  tests\s+passed\s/m);
+      expect(waited.out).not.toMatch(/^  tests\s+reused\s/m);
     },
     MANY_RUNS_MS,
   );
@@ -449,7 +487,7 @@ describe('omc check: outcomes', () => {
       const dir = makeRepo();
       onFeature(dir);
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
-      vi.stubEnv('FIXTURE_FAIL', '1');
+      mark('fail');
 
       const first = await omcCheck(dir);
       expect(first.exitCode).toBe(1);
@@ -473,12 +511,41 @@ describe('omc check: outcomes', () => {
       expect(runCount()).toBe(1);
 
       // --fresh runs the command although the pass is there; the run fails on the tree the pass was recorded for.
-      vi.stubEnv('FIXTURE_FAIL', '1');
+      mark('fail');
       const failed = await omcCheck(dir, ['--fresh']);
       expect(failed.exitCode).toBe(1);
       expect(runCount()).toBe(2);
 
-      vi.stubEnv('FIXTURE_FAIL', '');
+      mark('fail', false);
+      const after = await omcCheck(dir);
+      expect(after.exitCode).toBe(0);
+      expect(runCount()).toBe(3);
+      expect(text(after)).not.toMatch(/^  tests\s+reused\s/m);
+    },
+    MANY_RUNS_MS,
+  );
+
+  it(
+    'a failure that leaves an ignored .env file removes the pass of the state it started from',
+    async () => {
+      const dir = makeRepo();
+      onFeature(dir);
+      writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
+      await omcCheck(dir);
+      expect(runCount()).toBe(1);
+
+      // The failing run writes .env, an ignored file that the keys of the pass read: the pass is removed all the same.
+      mark('fail');
+      mark('write-env');
+      const failed = await omcCheck(dir, ['--fresh']);
+      expect(failed.exitCode).toBe(1);
+      expect(runCount()).toBe(2);
+      expect(existsSync(join(dir, '.env'))).toBe(true);
+
+      // Back to the state that the pass was recorded for: nothing may be reused.
+      rmSync(join(dir, '.env'));
+      mark('fail', false);
+      mark('write-env', false);
       const after = await omcCheck(dir);
       expect(after.exitCode).toBe(0);
       expect(runCount()).toBe(3);
@@ -493,7 +560,7 @@ describe('omc check: outcomes', () => {
       const dir = makeRepo();
       onFeature(dir);
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
-      vi.stubEnv('FIXTURE_MUTATE', '1');
+      mark('mutate');
 
       const first = await omcCheck(dir);
       expect(first.exitCode).toBe(0);
@@ -501,7 +568,7 @@ describe('omc check: outcomes', () => {
 
       // Back to the tree the run started from: a pass recorded under it would be reused now.
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
-      vi.stubEnv('FIXTURE_MUTATE', '');
+      mark('mutate', false);
 
       const second = await omcCheck(dir);
       expect(second.exitCode).toBe(0);
@@ -524,7 +591,7 @@ describe('omc check: outcomes', () => {
       onFeature(dir);
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
       const pidFile = join(sandbox, 'slow.pid');
-      vi.stubEnv('FIXTURE_SLOW', pidFile);
+      mark('slow');
 
       const run = await omcCheck(dir, ['--timeout', '10']);
 
@@ -545,7 +612,7 @@ describe('omc check: outcomes', () => {
       onFeature(dir);
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
       const pidFile = join(sandbox, 'slow.pid');
-      vi.stubEnv('FIXTURE_SLOW', pidFile);
+      mark('slow');
 
       const child = startCheckProcess(dir);
       const done = finished(child);

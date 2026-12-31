@@ -121,7 +121,9 @@ function computeTreeId(root: string): string {
   for (const path of untracked) {
     const stat = lstatIfPresent(join(top, path));
     if (stat === undefined) throw new Error(`untracked file disappeared: ${path}`);
-    hashed.push({ path, mode: fileMode(path, stat) });
+    const worktreeMode = fileMode(path, stat);
+    // With core.filemode=false git adds a new file as 100644, whatever its worktree mode.
+    hashed.push({ path, mode: trustExecBit ? worktreeMode : '100644' });
   }
 
   // A line break in a name would make two different trees produce the same text, and hash-object reads one name per line.

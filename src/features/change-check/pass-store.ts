@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, type Stats, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { spawnSpecFor } from '../../../scripts/lib/auto-check-config.mjs';
 import { sha256 } from '../../lib/stable-hash.js';
@@ -14,7 +14,7 @@ import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { gitText, nulRecords } from './tree-id.js';
 
 /** Version of the key and of the record. A change to what a key covers changes this number. */
-export const PASS_FORMAT_VERSION = 2;
+export const PASS_FORMAT_VERSION = 3;
 const PASS_TTL_MS = 24 * 60 * 60 * 1000;
 const VERSION_TIMEOUT_MS = 5_000;
 const IGNORED_TIMEOUT_MS = 10_000;
@@ -22,12 +22,55 @@ const KEY_PATTERN = /^[0-9a-f]{64}$/;
 const NPM_COMMANDS = new Set(['npm', 'npx']);
 /** Ignored names that a check leaves behind as caches; they do not change its result, so they do not tie a key to one copy. */
 const CACHE_NAMES = new Set(['.omc', '.eslintcache', '.cache', '.turbo', '.nx', '.vitest', 'coverage', '.DS_Store']);
+/** Folders whose `.env*` files are not run inputs: dependencies, build output and caches, which are large. */
+const ENV_SKIPPED_DIRS = ['node_modules', '.venv', 'venv', 'target', '.omc', '.cache', '.turbo', '.nx', '.vitest', 'coverage'];
 /**
- * Variables that change between shells, terminals and windows without changing a check. They are left out of the
- * environment digest, so that a pass made in one terminal is found from another.
+ * Variables that change between shells, terminals, windows and logins without changing a check, and the identity of a team
+ * worker. They are left out of the environment digest, so that a pass made in one terminal is found from another. Exact
+ * names only: a variable that merely contains a word such as SESSION or WINDOW (SESSION_DRIVER) can change a check.
  */
-const VOLATILE_ENV =
-  /^(PWD|OLDPWD|SHLVL|_|STY|WINDOWID|WINDOWPATH|SESSIONNAME|COLUMNS|LINES|COLORTERM|SSH_CLIENT|SSH_CONNECTION|SSH_TTY|XDG_VTNR)$|(^|_)(SESSION|WINDOW|TERM|TERMINAL|TMUX|GHOSTTY|WT)(_|$)/;
+const VOLATILE_ENV = new Set([
+  'PWD',
+  'OLDPWD',
+  'SHLVL',
+  '_',
+  'COLORTERM',
+  'COLUMNS',
+  'LINES',
+  'STY',
+  'WINDOWID',
+  'WINDOWPATH',
+  'SESSIONNAME',
+  'TERM',
+  'TERM_PROGRAM',
+  'TERM_PROGRAM_VERSION',
+  'TERM_SESSION_ID',
+  'GHOSTTY_RESOURCES_DIR',
+  'GHOSTTY_BIN_DIR',
+  'WT_SESSION',
+  'WT_PROFILE_ID',
+  'TMUX',
+  'TMUX_PANE',
+  'WEZTERM_PANE',
+  'WEZTERM_UNIX_SOCKET',
+  'KITTY_PID',
+  'KITTY_WINDOW_ID',
+  'ALACRITTY_SOCKET',
+  'HERDR_PANE_ID',
+  'ITERM_SESSION_ID',
+  'VSCODE_IPC_HOOK_CLI',
+  'SSH_AUTH_SOCK',
+  'SSH_CLIENT',
+  'SSH_CONNECTION',
+  'SSH_TTY',
+  'XDG_SESSION_ID',
+  'XDG_VTNR',
+  'OMC_TEAM_WORKER',
+  'OMC_TEAM_NAME',
+  'OMC_TEAM_ROLE',
+  'OMC_WORKER_AGENT_TYPE',
+  'OMC_TEAM_WORKTREE_PATH',
+]);
 
 export interface PassRecord {
   version: number;
@@ -43,29 +86,44 @@ export interface PassKeyInput {
   cwd: string;
   /** Command texts that ran earlier in the same run and may have changed ignored files, for example `npm run build`. */
   earlier?: readonly string[];
+  /** The run point of `cwd` that the key reads. Read now when omitted; null when it cannot be read, so there is no key. */
+  point?: RunPoint | null;
 }
 
-interface RunInputs {
+/** The inputs that a run reads from outside the tree: the lock files and the `.env*` files of the repository and of `cwd`. */
+export interface RunInputs {
   /** Digests of the dependency lock files of the repository and of the command directory. */
   locks: (string | null)[];
-  /** The `.env*` files as path, size and modification time. Contents are not read. */
-  env: [string, number, number][];
+  /** The `.env*` files as path and digest of their contents. A link that dangles is the marker `missing`. */
+  env: [string, string][];
+}
+
+/**
+ * What a check run reads outside the tree at one point of the run: the ignored entries of the repository and the inputs. It
+ * is read once per point and shared by every key made there.
+ */
+export interface RunPoint {
+  /** The ignored entries of the repository, as listIgnored gives them. */
+  ignored: string[];
+  inputs: RunInputs;
+  /** Digest of `inputs`. Equal states before and after a run mean that the run left them unchanged. */
+  state: string;
 }
 
 /**
  * The memory key of one check run, or null when the run cannot be keyed: no tree id, a build command, or a program that
  * does not answer its version command.
  */
-export function passKey({ root, treeId, argv, cwd, earlier = [] }: PassKeyInput): string | null {
+export function passKey({ root, treeId, argv, cwd, earlier = [], point }: PassKeyInput): string | null {
   if (treeId === null || argv.length === 0 || isBuildCommand(argv)) return null;
   try {
     const repo = resolve(root);
     const dir = resolve(cwd);
     const relCwd = posixRelative(repo, dir);
+    const at = point === undefined ? readRunPoint(repo, dir) : point;
+    if (at === null) return null;
     const program = argv[0];
     const npm = NPM_COMMANDS.has(program);
-    const ignored = listIgnored(repo);
-    const inputs = runInputs(repo, dir);
     const parts: unknown[] = [
       PASS_FORMAT_VERSION,
       process.platform,
@@ -76,11 +134,11 @@ export function passKey({ root, treeId, argv, cwd, earlier = [] }: PassKeyInput)
       relCwd,
       earlier,
       treeId,
-      inputs.locks,
-      inputs.env,
+      at.inputs.locks,
+      at.inputs.env,
     ];
     // A copy of the repository that has ignored files beyond the known caches differs from its siblings, so its key names it.
-    if (!npm || ignored.some((entry) => !isKnownIgnored(entry, relCwd))) parts.push(repo);
+    if (!npm || at.ignored.some((entry) => !isKnownIgnored(entry, relCwd))) parts.push(repo);
     if (!npm) parts.push(programVersion(program, dir));
     return sha256(JSON.stringify(parts));
   } catch {
@@ -89,14 +147,14 @@ export function passKey({ root, treeId, argv, cwd, earlier = [] }: PassKeyInput)
 }
 
 /**
- * A digest of the inputs that a check run can change under its feet: the `.env*` files and the dependency lock files of
- * the repository and of `cwd`. Equal digests before and after a run mean that the run left them unchanged. Null when they
- * cannot be read; a null before or after the run must count as a change.
+ * The run point of `cwd` in the repository at `root`: what a run reads outside the tree. Null when it cannot be read; a null
+ * before or after a run must count as a change.
  */
-export function runInputState(root: string, cwd: string): string | null {
+export function readRunPoint(root: string, cwd: string): RunPoint | null {
   try {
     const repo = resolve(root);
-    return sha256(JSON.stringify(runInputs(repo, resolve(cwd))));
+    const inputs = runInputs(repo, resolve(cwd));
+    return { ignored: listIgnored(repo), inputs, state: sha256(JSON.stringify(inputs)) };
   } catch {
     return null;
   }
@@ -167,31 +225,41 @@ function runInputs(repo: string, dir: string): RunInputs {
       if (isEnvName(name)) envPaths.add(posixRelative(repo, join(base, name)));
     }
   }
-  const env: [string, number, number][] = [];
-  for (const path of [...envPaths].sort()) {
-    const stat = statSync(join(repo, path));
-    if (stat.isFile()) env.push([path, stat.size, stat.mtimeMs]);
-  }
+  const env = [...envPaths].sort().map((path): [string, string] => [path, envFileDigest(join(repo, path))]);
   return { locks, env };
+}
+
+/**
+ * The digest of the contents of a `.env*` file. A link that dangles, or a file removed meanwhile, is the marker `missing`;
+ * a file that is not regular is the marker `not-a-file`.
+ */
+function envFileDigest(file: string): string {
+  let stat: Stats;
+  try {
+    stat = statSync(file);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
+    throw error;
+  }
+  return stat.isFile() ? sha256(readFileSync(file, 'utf8')) : 'not-a-file';
 }
 
 function isEnvName(name: string): boolean {
   return name.startsWith('.env');
 }
 
-/** The ignored `.env*` files of the repository at any depth. Folders that hold only ignored files are walked, not listed. */
+/** The ignored `.env*` files of the repository at any depth, except in the folders of ENV_SKIPPED_DIRS. */
 function listEnvFiles(repo: string): string[] {
-  return nulRecords(
-    gitText(repo, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ':(glob)**/.env*'], {
-      timeoutMs: IGNORED_TIMEOUT_MS,
-    }),
-  );
+  const skipped = ENV_SKIPPED_DIRS.map((name) => `:(exclude,glob)**/${name}/**`);
+  const args = ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ':(glob)**/.env*', ...skipped];
+  return nulRecords(gitText(repo, args, { timeoutMs: IGNORED_TIMEOUT_MS }));
 }
 
 /** A digest of the environment without the volatile variables. The values are hashed, not kept. */
 function environmentDigest(): string {
   const entries = Object.entries(process.env)
-    .filter(([name]) => !VOLATILE_ENV.test(name))
+    .filter(([name]) => !VOLATILE_ENV.has(name))
     .map(([name, value]) => `${name}=${value ?? ''}`)
     .sort();
   return sha256(JSON.stringify(entries));
@@ -252,7 +320,8 @@ function usableKey(key: string | null): key is string {
   return key !== null && KEY_PATTERN.test(key);
 }
 
-function reuseEnabled(): boolean {
+/** Whether passes are read and written: OMC_CHECK_REUSE is not 0. */
+export function reuseEnabled(): boolean {
   return process.env.OMC_CHECK_REUSE !== '0';
 }
 

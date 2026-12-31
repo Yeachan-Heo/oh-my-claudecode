@@ -82,6 +82,8 @@ const MAX_RELATED_FILES = 200;
 const MAX_RELATED_ARGV_CHARS = 7000;
 const JS_TS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'vue', 'svelte']);
 const DOCS = new Set(['md', 'rst', 'adoc']);
+const TSC_FILES = new Set(['ts', 'tsx', 'mts', 'cts']);
+const TSC_JS_FILES = new Set(['js', 'jsx', 'mjs', 'cjs']);
 const OTHER_CODE = new Set(['py', 'go', 'rs', 'rb']);
 const ESLINT_EXTENSIONS = ['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts'];
 const MARKER_FILES = new Set(['pyproject.toml', 'go.mod', 'Cargo.toml', 'package.json']);
@@ -290,18 +292,28 @@ function scriptArgv(pm: PackageManager, name: string): string[] {
   return [pm, 'run', name];
 }
 
-/** The argv that runs the project's binary `bin` with `pm`: npx without an install for npm, the exec form for the others. */
-function binArgv(pm: PackageManager, bin: string): string[] {
+/** The argv that runs the project's binary `bin` in `dir` with `pm`: npx without an install for npm, the exec form for the others. */
+function binArgv(repo: Repo, dir: string, pm: PackageManager, bin: string): string[] {
   switch (pm) {
     case 'npm':
       return ['npx', '--no-install', bin];
     case 'pnpm':
       return ['pnpm', 'exec', bin];
     case 'yarn':
-      return ['yarn', bin];
+      // `yarn <name>` runs a script of that name before it runs a binary, so a script named like the binary runs the script.
+      return scriptText(repo, dir, bin) === null ? ['yarn', bin] : [binPath(repo, dir, bin)];
     case 'bun':
-      return ['bunx', bin];
+      return ['bunx', '--no-install', bin];
   }
+}
+
+/** The path of the binary `bin` relative to `dir`, in the nearest node_modules/.bin at or above `dir`. */
+function binPath(repo: Repo, dir: string, bin: string): string {
+  let current = dir;
+  while (current !== '.' && !existsSync(join(repo.root, current, 'node_modules', '.bin', bin))) {
+    current = posix.dirname(current);
+  }
+  return posix.join(posix.relative(dir, current), 'node_modules', '.bin', bin);
 }
 
 /** A directory that owns the files under it: it has a Python, Go or Rust project file, or a package.json with a `scripts` field. */
@@ -358,12 +370,35 @@ function expandBraces(pattern: string): string[] {
 
 /** The members and excluded paths of the Cargo workspace at the root, or null when the root Cargo.toml has no `[workspace]` table. */
 function cargoWorkspaceOf(root: string): { include: RegExp[]; exclude: RegExp[] } | null {
-  const text = readText(join(root, 'Cargo.toml'));
-  const header = text.search(/^\s*\[workspace\]\s*$/m);
-  if (header < 0) return null;
-  // The table runs up to the next table header.
-  const table = text.slice(header).split(/\n\s*\[/)[0];
+  const text = readText(join(root, 'Cargo.toml')).replace(/\r\n/g, '\n');
+  const header = /^[ \t]*\[workspace\][ \t]*(?:#.*)?$/m.exec(text);
+  if (header === null) return null;
+  // The table runs from its header to the next table header.
+  const body = text.slice(header.index + header[0].length).split(/^[ \t]*\[/m)[0];
+  const table = stripTomlComments(body);
   return { include: globsOf(tomlStrings(table, 'members')), exclude: globsOf(tomlStrings(table, 'exclude')) };
+}
+
+/** The TOML text with its comments removed: a `#` outside a string starts a comment that runs to the end of its line. */
+function stripTomlComments(text: string): string {
+  return text
+    .split('\n')
+    .map(line => {
+      let quote = '';
+      for (let i = 0; i < line.length; i++) {
+        const char = line.charAt(i);
+        if (quote !== '') {
+          if (char === '\\' && quote === '"') i++;
+          else if (char === quote) quote = '';
+        } else if (char === '"' || char === "'") {
+          quote = char;
+        } else if (char === '#') {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    })
+    .join('\n');
 }
 
 /** The quoted strings of the array `key = [...]` in a TOML table. */
@@ -425,15 +460,16 @@ function eslintCommand(repo: Repo, dir: string, script: string): Command | null 
   const bases = paths.length > 0 ? paths.map(path => trimSlashes(posix.join(dir, path))) : [dir];
   const exts = extensions.length > 0 ? extensions : ESLINT_EXTENSIONS;
   const pm = packageManagerOf(repo, dir);
+  const bin = binArgv(repo, dir, pm, 'eslint');
   return {
     full: scriptArgv(pm, 'lint'),
     covers: file => exts.includes(extOf(file)) && bases.some(base => under(file, base)),
-    // Code the script may check but not with these extensions, such as .vue or .svelte: the whole script runs.
-    unhandled: file => isJsTs(file) && !exts.includes(extOf(file)),
+    // A file under the lint paths that the extensions do not name, such as .vue or .svelte: the whole script runs.
+    unhandled: file => isJsTs(file) && !exts.includes(extOf(file)) && bases.some(base => under(file, base)),
     related: (files, cwd) => {
       const noWarnIgnored = readdirSync(join(repo.root, cwd)).some(name => name.startsWith('eslint.config.'));
       return [
-        ...binArgv(pm, 'eslint'),
+        ...bin,
         ...flags,
         ...(noWarnIgnored ? ['--no-warn-ignored'] : []),
         ...files.map(file => `./${relativeTo(cwd, file)}`),
@@ -445,36 +481,31 @@ function eslintCommand(repo: Repo, dir: string, script: string): Command | null 
 function lintCommand(repo: Repo, dir: string): Command | null {
   const script = scriptText(repo, dir, 'lint');
   if (script !== null) {
-    return eslintCommand(repo, dir, script) ?? { full: scriptArgv(packageManagerOf(repo, dir), 'lint'), covers: isCode };
+    // An eslint script that cannot be filtered runs in full, and it checks JS and TS files only.
+    const runsEslint = /(?:^|[\s&|;(])eslint(?:\s|$)/.test(script);
+    const fallback: Command = { full: scriptArgv(packageManagerOf(repo, dir), 'lint'), covers: runsEslint ? isJsTs : isCode };
+    return eslintCommand(repo, dir, script) ?? fallback;
   }
   switch (presetOf(repo, dir)) {
     case 'ruff':
-      return {
-        full: ['ruff', 'check'],
-        covers: file => extOf(file) === 'py',
-        related: (files, cwd) => ['ruff', 'check', ...files.map(file => relativeTo(cwd, file))],
-      };
+      return { full: ['ruff', 'check'], covers: file => extOf(file) === 'py' };
     case 'rubocop':
-      return {
-        full: ['rubocop'],
-        covers: file => extOf(file) === 'rb',
-        related: (files, cwd) => ['rubocop', ...files.map(file => relativeTo(cwd, file))],
-      };
+      return { full: ['rubocop'], covers: file => extOf(file) === 'rb' };
     case 'golangci-lint':
-      return {
-        full: ['golangci-lint', 'run'],
-        covers: file => extOf(file) === 'go',
-        related: () => ['golangci-lint', 'run', `--new-from-rev=${repo.sha}`],
-      };
+      return { full: ['golangci-lint', 'run'], covers: file => extOf(file) === 'go' };
     default:
       return null;
   }
 }
 
-/** Whether the project's tsconfig.json has no `references` and no empty `files`, so a plain `tsc --noEmit` checks it. */
-function tsconfigQualifies(repo: Repo, dir: string): boolean {
+/** The project's tsconfig.json, or null when it is missing or is not an object. */
+function tsconfigOf(repo: Repo, dir: string): Record<string, unknown> | null {
   const config: unknown = parseJsonc(readText(join(repo.root, dir, 'tsconfig.json')));
-  if (!isObject(config)) return false;
+  return isObject(config) ? config : null;
+}
+
+/** Whether the tsconfig has no `references` and no empty `files`, so a plain `tsc --noEmit` checks it. */
+function tsconfigQualifies(config: Record<string, unknown>): boolean {
   const { references, files } = config;
   return references === undefined && !(Array.isArray(files) && files.length === 0);
 }
@@ -493,12 +524,20 @@ function localTsc(repo: Repo, dir: string): boolean {
 function typesCommand(repo: Repo, dir: string): Command | null {
   const pm = packageManagerOf(repo, dir);
   if (scriptText(repo, dir, 'typecheck') !== null) return { full: scriptArgv(pm, 'typecheck'), covers: isJsTs };
-  if (!tsconfigQualifies(repo, dir) || !localTsc(repo, dir)) return null;
-  return { full: [...binArgv(pm, 'tsc'), '--noEmit'], covers: isJsTs };
+  const config = tsconfigOf(repo, dir);
+  if (config === null || !tsconfigQualifies(config) || !localTsc(repo, dir)) return null;
+  // A bare tsc checks .ts files, and .js files only with allowJs. It never checks .vue or .svelte files.
+  const compilerOptions = config.compilerOptions;
+  const allowJs = isObject(compilerOptions) && compilerOptions.allowJs === true;
+  const covers = (file: string): boolean => TSC_FILES.has(extOf(file)) || (allowJs && TSC_JS_FILES.has(extOf(file)));
+  return { full: [...binArgv(repo, dir, pm, 'tsc'), '--noEmit'], covers };
 }
 
 function scriptTestCommand(repo: Repo, dir: string, name: string, text: string): Command {
-  const run = scriptArgv(packageManagerOf(repo, dir), name);
+  const pm = packageManagerOf(repo, dir);
+  const run = scriptArgv(pm, name);
+  // npm needs `--` before the arguments of the script; pnpm, yarn and bun pass them on without it.
+  const separator = pm === 'npm' ? ['--'] : [];
   const tokens = text.trim().split(/\s+/);
   const runner = tokens[0];
   // vitest and jest check the JS and TS files they find; any other script is taken to check all code.
@@ -509,10 +548,10 @@ function scriptTestCommand(repo: Repo, dir: string, name: string, text: string):
     return {
       full: run,
       covers,
-      related: () => [...run, '--', ...(runsAlready ? [] : ['--run']), '--changed', repo.sha],
+      related: () => [...run, ...separator, ...(runsAlready ? [] : ['--run']), '--changed', repo.sha],
     };
   }
-  return { full: run, covers, related: () => [...run, '--', `--changedSince=${repo.sha}`] };
+  return { full: run, covers, related: () => [...run, ...separator, `--changedSince=${repo.sha}`] };
 }
 
 function pytestConfigured(repo: Repo, dir: string): boolean {
@@ -539,7 +578,8 @@ function testsCommand(repo: Repo, dir: string): Command | null {
     if (text !== null && !/no test specified/.test(text)) return scriptTestCommand(repo, dir, name, text);
   }
   if (hasFile(repo, dir, 'go.mod')) return { full: ['go', 'test', './...'], covers: file => extOf(file) === 'go' };
-  if (hasFile(repo, dir, 'Cargo.toml')) return cargoTestCommand(repo, dir);
+  // A member of a Cargo workspace that the root test command reaches is tested by it; the member's own command still runs.
+  if (hasFile(repo, dir, 'Cargo.toml') && !(dir !== '.' && reachedByRootTests(repo, dir))) return cargoTestCommand(repo, dir);
   if (pytestConfigured(repo, dir)) return { full: ['pytest'], covers: file => extOf(file) === 'py' };
   return null;
 }
@@ -623,17 +663,24 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
   const dirsOf = (file: string): Set<string> => owners.get(file) ?? new Set<string>();
   const touched = [...new Set([...owners.values()].flatMap(set => [...set]))].sort();
 
-  // The root command of `kind` checks `dir` when the root covers it, when the user's test command runs everywhere, or when the
-  // root test command reaches it (a member of a Cargo workspace).
+  // The root command of `kind` covers `dir` through the root package, or through the user's test command for tests.
   const coveredByRoot = (dir: string, kind: CheckKind): boolean =>
-    coversDir(repo, dir) ||
-    (kind === 'tests' && repo.userTest !== null) ||
-    (commandOf(repo, '.', kind)?.reaches?.(dir) ?? false);
-  // The command that checks `dir` for `kind`: the root command when the root covers the directory, else the directory's own.
-  const commandFor = (dir: string, kind: CheckKind): Command | null =>
-    (coveredByRoot(dir, kind) ? commandOf(repo, '.', kind) : null) ?? commandOf(repo, dir, kind);
+    coversDir(repo, dir) || (kind === 'tests' && repo.userTest !== null);
+  // The root test command also checks a member of a Cargo workspace that it reaches; the member's own command still runs.
+  const checkedByRoot = (dir: string, kind: CheckKind): boolean =>
+    coveredByRoot(dir, kind) || (kind === 'tests' && reachedByRootTests(repo, dir));
+  // The commands that check `dir` for `kind`: the root command when the root checks it, and the directory's own command unless
+  // the root command covers the directory.
+  const commandsFor = (dir: string, kind: CheckKind): Command[] => {
+    const atRoot = commandOf(repo, '.', kind);
+    const own = commandOf(repo, dir, kind);
+    const commands: Command[] = [];
+    if (atRoot !== null && checkedByRoot(dir, kind)) commands.push(atRoot);
+    if (own !== null && !(atRoot !== null && coveredByRoot(dir, kind))) commands.push(own);
+    return commands;
+  };
   const filesFor = (dir: string, kind: CheckKind): string[] =>
-    changed.filter(path => [...dirsOf(path)].some(d => (dir === '.' ? coveredByRoot(d, kind) : d === dir)));
+    changed.filter(path => [...dirsOf(path)].some(d => (dir === '.' ? checkedByRoot(d, kind) : d === dir)));
 
   const checks: PlannedCheck[] = [];
   const emit = (dir: string, kind: CheckKind, command: Command, files: string[]): boolean => {
@@ -656,7 +703,7 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
   const notes: string[] = [];
   for (const kind of KINDS) {
     const rootCommand = commandOf(repo, '.', kind);
-    if (rootCommand && (touched.some(dir => coveredByRoot(dir, kind)) || options.full || base.full)) {
+    if (rootCommand && (touched.some(dir => checkedByRoot(dir, kind)) || options.full || base.full)) {
       emit('.', kind, rootCommand, filesFor('.', kind));
     }
     let coveredWithoutRootCommand = false;
@@ -687,16 +734,21 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
     if (idle.length > 0) notes.push(`Separate projects that did not run: ${idle.join(', ')}.`);
   }
 
+  // A test that names the file runs in full (a named file makes the whole run), so the file is covered by that test's command.
+  const namedByRunningTest = (path: string, kind: CheckKind): boolean =>
+    kind === 'tests' &&
+    pairs.some(pair => pair.file === path && commandsFor(ownerOf(repo, pair.test), 'tests').length > 0);
+
   const uncovered: string[] = [];
   const missing = new Map<CheckKind, string[]>();
   for (const path of changed) {
     if (!isCode(path)) continue;
     const kinds = KINDS.filter(kind => kind !== 'types' || isJsTs(path));
     const reached = (kind: CheckKind): boolean =>
-      [...dirsOf(path)].some(dir => {
-        const command = commandFor(dir, kind);
-        return command !== null && (command.covers(path) || (command.unhandled?.(path) ?? false));
-      });
+      namedByRunningTest(path, kind) ||
+      [...dirsOf(path)].some(dir =>
+        commandsFor(dir, kind).some(command => command.covers(path) || (command.unhandled?.(path) ?? false)),
+      );
     if (kinds.every(kind => !reached(kind))) {
       uncovered.push(path);
       continue;

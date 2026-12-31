@@ -12,7 +12,16 @@ import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../../lib
 import { sha256 } from '../../lib/stable-hash.js';
 import { killProcessTree } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { forgetPass, passDirectory, passKey, readPass, runInputState, writePass } from './pass-store.js';
+import {
+  forgetPass,
+  passDirectory,
+  passKey,
+  readPass,
+  readRunPoint,
+  reuseEnabled,
+  type RunPoint,
+  writePass,
+} from './pass-store.js';
 import { judgeRelated, planChecks, type CheckKind, type ChecksPlan, type PlannedCheck } from './plan.js';
 import { gitText, treeId } from './tree-id.js';
 
@@ -93,10 +102,15 @@ export interface CommandRun {
   log: string;
 }
 
-/** The state a run starts from: the tree id and the inputs outside it. Either is null when it cannot be read. */
+/**
+ * The state a run starts from: the tree id, the run point of its directory, and the keys of both commands of the check at that
+ * state. Either of the first two is null when it cannot be read; then no key is made and nothing is remembered.
+ */
 interface RunStart {
   tree: string | null;
-  inputs: string | null;
+  point: RunPoint | null;
+  /** Read before the run, so a failure removes the passes of the state the run started from, whatever it left behind. */
+  forget: string[];
 }
 
 interface RunContext {
@@ -266,28 +280,33 @@ function stopGroup(child: ChildProcess): void {
 
 async function runPlanned(check: PlannedCheck, ctx: RunContext): Promise<CheckOutcome | null> {
   if (ctx.stop.signal !== null) return null;
+  // With OMC_CHECK_REUSE=0 there is no tree id, no key and no lock: every command runs.
+  if (!reuseEnabled()) return execute(check, ctx, null);
   const tree = treeId(ctx.root);
   if (!ctx.fresh) {
     const reused = findPass(check, ctx, tree);
     if (reused !== null) return reused;
   }
   // A second agent that runs the same check waits here, then takes the pass that the first one records.
-  const key = keyOf(ctx, check.argv, check.cwd, tree);
+  const key = keyOf(ctx, check.argv, check.cwd, tree, pointOf(ctx, check.cwd, tree));
   const handle = key === null ? null : await acquireLock(key, ctx);
   try {
     if (ctx.stop.signal !== null) return null;
+    // The tree may have changed while this process waited for the lock: the pass and the run use the tree as it is now.
+    const locked = treeId(ctx.root);
     if (handle !== null && !ctx.fresh) {
-      const reused = findPass(check, ctx, tree);
+      const reused = findPass(check, ctx, locked);
       if (reused !== null) return reused;
     }
-    return await execute(check, ctx, tree);
+    return await execute(check, ctx, locked);
   } finally {
     if (handle !== null) releaseFileLock(handle);
   }
 }
 
 async function execute(check: PlannedCheck, ctx: RunContext, tree: string | null): Promise<CheckOutcome | null> {
-  const start: RunStart = { tree, inputs: runInputState(ctx.root, check.cwd) };
+  const point = pointOf(ctx, check.cwd, tree);
+  const start: RunStart = { tree, point, forget: keysOf(ctx, check, tree, point) };
   let run = await runCheckCommand(check.argv, check.cwd, ctx.timeoutMs);
   if (ctx.stop.signal !== null) return null;
   if (run.error !== null || run.timedOut) return unknownOutcome(check, ctx, check.argv, check.scope, run);
@@ -316,12 +335,10 @@ function outcomeOf(
   remember: boolean,
 ): CheckOutcome {
   const passed = run.exitCode === 0;
-  if (passed && remember && unchangedSince(ctx, check.cwd, start)) {
-    writePass(keyOf(ctx, argv, check.cwd, start.tree), run.durationMs);
-  }
   if (!passed) {
-    forgetPass(keyOf(ctx, check.argv, check.cwd, start.tree));
-    forgetPass(keyOf(ctx, check.fullArgv, check.cwd, start.tree));
+    for (const key of start.forget) forgetPass(key);
+  } else if (remember && unchangedSince(ctx, check, start)) {
+    writePass(keyOf(ctx, argv, check.cwd, start.tree, start.point), run.durationMs);
   }
   return {
     ...baseOf(check, ctx, argv, scope),
@@ -335,13 +352,10 @@ function outcomeOf(
 }
 
 /** Whether the tree and the inputs outside it are still the ones the run started from. */
-function unchangedSince(ctx: RunContext, cwd: string, start: RunStart): boolean {
-  return (
-    start.tree !== null &&
-    start.inputs !== null &&
-    treeId(ctx.root) === start.tree &&
-    runInputState(ctx.root, cwd) === start.inputs
-  );
+function unchangedSince(ctx: RunContext, check: PlannedCheck, start: RunStart): boolean {
+  if (start.tree === null || start.point === null || treeId(ctx.root) !== start.tree) return false;
+  const end = readRunPoint(ctx.root, check.cwd);
+  return end !== null && end.state === start.point.state;
 }
 
 function unknownOutcome(
@@ -366,8 +380,9 @@ function unknownOutcome(
 function findPass(check: PlannedCheck, ctx: RunContext, tree: string | null): CheckOutcome | null {
   const candidates: { argv: string[]; scope: PlannedCheck['scope'] }[] = [{ argv: check.fullArgv, scope: 'full' }];
   if (check.scope === 'related') candidates.push({ argv: check.argv, scope: 'related' });
+  const point = pointOf(ctx, check.cwd, tree);
   for (const candidate of candidates) {
-    const record = readPass(keyOf(ctx, candidate.argv, check.cwd, tree));
+    const record = readPass(keyOf(ctx, candidate.argv, check.cwd, tree, point));
     if (record !== null) {
       return {
         ...baseOf(check, ctx, candidate.argv, candidate.scope),
@@ -400,8 +415,26 @@ async function acquireLock(key: string, ctx: RunContext): Promise<FileLockHandle
   }
 }
 
-function keyOf(ctx: RunContext, argv: readonly string[], cwd: string, tree: string | null): string | null {
-  return passKey({ root: ctx.root, treeId: tree, argv, cwd, earlier: [] });
+/** The pass key of `argv` in `cwd` for the tree `tree` and the state at `point`. Null when the run cannot be keyed. */
+function keyOf(
+  ctx: RunContext,
+  argv: readonly string[],
+  cwd: string,
+  tree: string | null,
+  point: RunPoint | null,
+): string | null {
+  return passKey({ root: ctx.root, treeId: tree, argv, cwd, point });
+}
+
+/** The run point of `cwd`, read once for the keys made now. Without a tree id no key is made, so none is read. */
+function pointOf(ctx: RunContext, cwd: string, tree: string | null): RunPoint | null {
+  return tree === null ? null : readRunPoint(ctx.root, cwd);
+}
+
+/** The keys of both commands of `check` at the state `point`: a failed run removes these passes. */
+function keysOf(ctx: RunContext, check: PlannedCheck, tree: string | null, point: RunPoint | null): string[] {
+  const keys = [check.argv, check.fullArgv].map((argv) => keyOf(ctx, argv, check.cwd, tree, point));
+  return [...new Set(keys.filter((key): key is string => key !== null))];
 }
 
 function baseOf(
@@ -422,7 +455,10 @@ function logPathOf(argv: readonly string[], cwd: string): string {
   return getGlobalOmcStatePath('check', `${name}-${sha256(JSON.stringify([cwd, argv])).slice(0, 12)}-${process.pid}.log`);
 }
 
-/** Removes the logs in `dir` that were last written more than a day ago. A file still in use is left alone. */
+/**
+ * Removes the logs in `dir` that were last written more than a day ago. A log that cannot be removed, such as one still open
+ * on Windows, is left for a later run.
+ */
 function pruneOldLogs(dir: string, now: number): void {
   let names: string[];
   try {
