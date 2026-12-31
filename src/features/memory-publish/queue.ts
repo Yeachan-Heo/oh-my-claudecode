@@ -5,9 +5,11 @@
  * temporary file and a rename, so a drain never reads half an entry. Publishing is off unless `OMC_MEMORY_PUBLISH=1`.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, join } from 'node:path';
-import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { atomicWriteFileSync, fileIdentityOf, sameFileIdentity } from '../../lib/atomic-write.js';
+import { safeRealpath } from '../../lib/safe-realpath.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { startPublishDrain } from './drainer.js';
 import { allowedSinks, outwardEntry } from './guard.js';
@@ -42,11 +44,70 @@ export interface PublishEntry {
   notionPage?: string;
 }
 
-/** Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and the project is not in `OMC_MEMORY_PUBLISH_EXCLUDE` (a path or a name). */
+/**
+ * The path an exclude entry stands for: absolute for a full path or a leading `~`, else the last parts of a project path, without a
+ * leading `./` or `../` and without a trailing separator. A name is the shortest case: `foo`, `foo/` and `./foo` all give `foo`.
+ * A full path keeps its `..` parts: after a symlink they lead somewhere else than the text says.
+ */
+function excludePath(entry: string, env: NodeJS.ProcessEnv): string {
+  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir();
+  const path = entry === '~' || entry.startsWith('~/') || entry.startsWith(`~${sep}`) ? `${home}${entry.slice(1)}` : entry;
+  if (isAbsolute(path)) return path;
+  let tail = normalize(path);
+  while (tail.startsWith(`..${sep}`)) tail = tail.slice(`..${sep}`.length);
+  return tail.endsWith(sep) ? tail.slice(0, -1) : tail;
+}
+
+/**
+ * Whether two paths lead to the same folder. The volume and the file number decide: one folder can have two real paths, as with a bind mount.
+ * Where the volume is unknown (0, on Windows), or both folders are missing, the real paths decide. Throws when a folder cannot be resolved.
+ */
+function samePlace(a: string, b: string): boolean {
+  const [one, other] = [a, b].map(path => statSync(path, { bigint: true, throwIfNoEntry: false }));
+  if (!one !== !other) return false;
+  if (one && other && one.dev !== 0n && other.dev !== 0n) return one.dev === other.dev && one.ino === other.ino;
+  const [real, otherReal] = [a, b].map(path => safeRealpath(path, { native: true, strict: one !== undefined }));
+  return real === otherReal;
+}
+
+/**
+ * Whether two names in one folder name the same entry of it: the file system decides whether another letter case or Unicode form does. The
+ * entry itself is compared, not what a symlink leads to, so an unrelated entry beside the project never matches and is never followed.
+ */
+function sameName(folder: string, a: string, b: string): boolean {
+  if (a === b) return true;
+  const [one, other] = [a, b].map(name => lstatSync(`${folder}${sep}${name}`, { bigint: true, throwIfNoEntry: false }));
+  return one !== undefined && other !== undefined && sameFileIdentity(fileIdentityOf(one), fileIdentityOf(other));
+}
+
+/**
+ * The first entry of `OMC_MEMORY_PUBLISH_EXCLUDE` that matches a project, as the user wrote it, or undefined. It does not look at
+ * `OMC_MEMORY_PUBLISH`. A full path matches the folder it leads to, so a symlink on either side matches. A name or a relative path is
+ * compared with the end of the project path and never with the current directory, which differs between a hook and the drain. An
+ * entry that cannot be compared, such as a path without read permission, counts as a match: in doubt nothing is sent.
+ */
+export function publishExcludedBy(project: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const entries = (env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '').split(',').map(part => part.trim()).filter(Boolean);
+  return entries.find(entry => {
+    if (entry === project || entry === basename(project)) return true;
+    try {
+      const path = excludePath(entry, env);
+      if (isAbsolute(path)) return samePlace(path, project);
+      const tail = path.split(sep);
+      return [resolve(project), safeRealpath(project, { native: true, strict: true })].some(dir => {
+        const parts = dir.split(sep);
+        const start = parts.length - tail.length;
+        return start > 0 && tail.every((name, i) => sameName(parts.slice(0, start + i).join(sep), name, parts[start + i]));
+      });
+    } catch {
+      return true;
+    }
+  });
+}
+
+/** Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and no entry of `OMC_MEMORY_PUBLISH_EXCLUDE` matches it. */
 export function publishEnabled(project: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.OMC_MEMORY_PUBLISH !== '1') return false;
-  const excluded = (env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '').split(',').map(part => part.trim()).filter(Boolean);
-  return !excluded.includes(project) && !excluded.includes(basename(project));
+  return env.OMC_MEMORY_PUBLISH === '1' && publishExcludedBy(project, env) === undefined;
 }
 
 /** The sinks whose own switch is on. */

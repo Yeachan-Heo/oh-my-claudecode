@@ -2,9 +2,9 @@
  * The publish queue: entries on disk, the drain with its retries, and the hooks that queue a stored page or note.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
@@ -12,17 +12,28 @@ import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { REGISTRY } from '../../../features/feature-panel/registry.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { setSecret } from '../../../../scripts/lib/secret-store.mjs';
+import { safeRealpath } from '../../../lib/safe-realpath.js';
 import { drainPublishQueue, type PublishResult, type PublishSink } from '../drain.js';
 import {
   PUBLISH_QUEUE_MAX,
   enabledSinks,
   enqueuePublish,
   listPublishQueue,
+  publishEnabled,
+  publishExcludedBy,
   publishQueueDir,
   type PublishEntry,
 } from '../queue.js';
 
 vi.mock('../drainer.js', async importOriginal => ({ ...(await importOriginal<typeof import('../drainer.js')>()), startPublishDrain: () => {} }));
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, statSync: vi.fn(actual.statSync) };
+});
+vi.mock('../../../lib/safe-realpath.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../lib/safe-realpath.js')>();
+  return { ...actual, safeRealpath: vi.fn(actual.safeRealpath) };
+});
 
 let project: string;
 
@@ -107,6 +118,187 @@ describe('publish queue hooks', () => {
     const last = JSON.parse(readFileSync(join(publishQueueDir(project), names[1]), 'utf8')) as PublishEntry;
     expect(last.kind).toBe('note');
     expect(last.body).toBe('Use Postgres.');
+  });
+});
+
+describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
+  let base: string;
+  let secret: string;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'omc-publish-exclude-'));
+    secret = join(base, 'work', 'secret');
+    mkdirSync(secret, { recursive: true });
+    vi.stubEnv('HOME', base);
+    vi.stubEnv('USERPROFILE', base);
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  function enabledWith(exclude: string, root = secret): boolean {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', exclude);
+    return publishEnabled(root);
+  }
+
+  it('matches the exact path and the folder name', () => {
+    expect(enabledWith(`other, ${secret}`)).toBe(false);
+    expect(enabledWith('other, secret')).toBe(false);
+  });
+
+  it('ignores trailing separators of a path and of a name', () => {
+    expect(enabledWith(`${secret}/`)).toBe(false);
+    expect(enabledWith(`${secret}//`)).toBe(false);
+    expect(enabledWith('secret/')).toBe(false);
+  });
+
+  it('expands a leading ~', () => {
+    expect(enabledWith('~/work/secret')).toBe(false);
+    expect(enabledWith('~/work/secret/')).toBe(false);
+    expect(enabledWith('~', base)).toBe(false);
+    expect(enabledWith('~/', base)).toBe(false);
+  });
+
+  it('matches through a symlink on either side', () => {
+    const link = join(base, 'link');
+    symlinkSync(secret, link, 'junction');
+    expect(enabledWith(link)).toBe(false);
+    expect(enabledWith('~/link/')).toBe(false);
+    expect(enabledWith(secret, link)).toBe(false);
+    // Both the name the project was opened by and the name of the real folder match.
+    expect(enabledWith('link', link)).toBe(false);
+    expect(enabledWith('secret', link)).toBe(false);
+  });
+
+  it('matches a relative path with the end of the project path, wherever the process runs', () => {
+    expect(enabledWith('work/secret')).toBe(false);
+    expect(enabledWith('./secret')).toBe(false);
+    expect(enabledWith('../work/secret/')).toBe(false);
+    expect(enabledWith('ork/secret')).toBe(true);
+    expect(enabledWith('other/secret')).toBe(true);
+  });
+
+  it('keeps publishing on when no entry matches', () => {
+    expect(enabledWith(`other, ${base}, ${join(base, 'work', 'secret-2')}, ${join(secret, 'sub')}, ~/secret, ecret, /, ., ..`)).toBe(true);
+  });
+
+  it('does not throw on a path that does not exist, and still reads the entries after it', () => {
+    const missing = join(base, 'missing', 'project');
+    expect(enabledWith(`${missing}, ~/missing/, ~nobody/x`)).toBe(true);
+    expect(enabledWith(`${missing}, ${secret}/`)).toBe(false);
+    expect(enabledWith(`${missing}/`, missing)).toBe(false);
+  });
+
+  it('resolves no path while publishing is off or the list is empty', () => {
+    vi.mocked(safeRealpath).mockClear();
+    expect(enabledWith(' , ')).toBe(true);
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '');
+    expect(enabledWith(`${secret}/`)).toBe(false);
+    expect(safeRealpath).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['one volume and file number: one folder under two real paths', [7n, 1n], [7n, 1n], false],
+    ['one file number on two volumes: two folders', [7n, 1n], [8n, 1n], true],
+    ['an unknown volume: the real paths differ', [0n, 1n], [0n, 1n], true],
+  ])('compares %s', (_name, project_, entry_, enabled) => {
+    const other = join(base, 'mount');
+    mkdirSync(other);
+    const real = vi.mocked(statSync).getMockImplementation()!;
+    vi.mocked(statSync).mockImplementation(((path: string, options: object) => {
+      const id = path === secret ? project_ : path === other ? entry_ : undefined;
+      return id === undefined ? real(path, options) : { dev: id[0], ino: id[1] };
+    }) as unknown as typeof statSync);
+    try {
+      expect(enabledWith(other)).toBe(enabled);
+    } finally {
+      vi.mocked(statSync).mockImplementation(real);
+    }
+  });
+
+  it('counts the project as excluded when a path cannot be worked out', () => {
+    const loop = join(base, 'loop');
+    symlinkSync(loop, loop, 'junction');
+    expect(enabledWith(loop)).toBe(false);
+    expect(enabledWith(join(loop, 'project'))).toBe(false);
+    // The real name of the project is not known here, so a name in the list may be it.
+    expect(enabledWith('other', loop)).toBe(false);
+  });
+
+  it('matches another letter case only where the file system does', () => {
+    const caseSensitive = !existsSync(join(base, 'WORK'));
+    for (const entry of ['Secret', 'Work/SECRET', join(base, 'work', 'Secret')]) expect(enabledWith(entry), entry).toBe(caseSensitive);
+  });
+
+  it('matches another Unicode form of a name only where the file system does', () => {
+    const cafe = join(base, 'work', 'cafe\u0301');
+    mkdirSync(cafe);
+    const distinct = !existsSync(join(base, 'work', 'caf\u00e9'));
+    for (const entry of ['caf\u00e9', 'work/caf\u00e9', join(base, 'work', 'caf\u00e9')]) expect(enabledWith(entry, cafe), entry).toBe(distinct);
+    // The micro sign and the capital mu are one letter to a file system that ignores case, but not to toLowerCase().
+    const micro = join(base, 'work', '\u00b5service');
+    mkdirSync(micro);
+    expect(enabledWith('\u039cSERVICE', micro)).toBe(!existsSync(join(base, 'work', '\u039cSERVICE')));
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps a backslash as a part of a name', () => {
+    const odd = join(base, 'work', '..\\secret');
+    mkdirSync(odd);
+    expect(enabledWith('..\\secret/', odd)).toBe(false);
+    expect(enabledWith('..\\secret/')).toBe(true);
+  });
+
+  it('does not take a file or a broken symlink beside the project for a match', () => {
+    writeFileSync(join(base, 'notes'), '');
+    symlinkSync(join(base, 'missing'), join(base, 'work', 'gone'), 'junction');
+    expect(enabledWith(`notes/secret, gone, ${join(base, 'notes', 'secret')}, ${join(base, 'work', 'gone')}`)).toBe(true);
+  });
+
+  it('does not follow a symlink beside the project', () => {
+    const loop = join(base, 'work', 'loop');
+    symlinkSync(loop, loop, 'junction');
+    symlinkSync(secret, join(base, 'work', 'alias'), 'junction');
+    expect(enabledWith('loop, loop/secret, alias')).toBe(true);
+  });
+
+  it('does not look up a relative path with more parts than the project path in the current directory', () => {
+    const deep = [...secret.split(sep).map(() => 'up'), 'secret'].join(sep);
+    mkdirSync(join(base, dirname(deep)), { recursive: true });
+    symlinkSync(secret, join(base, deep), 'junction');
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(base);
+    try {
+      expect(enabledWith(deep)).toBe(true);
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('names the first matching entry as it was written, also while publishing is off', () => {
+    const env = { OMC_MEMORY_PUBLISH_EXCLUDE: ` other, ./secret/ ,secret, ${secret}` };
+    expect(publishExcludedBy(secret, env)).toBe('./secret/');
+    expect(publishExcludedBy(join(base, 'work'), env)).toBeUndefined();
+  });
+
+  it('does not take a missing folder after a symlink and .. for the folder that the text names', () => {
+    mkdirSync(join(base, 'elsewhere', 'other'), { recursive: true });
+    symlinkSync(join(base, 'elsewhere', 'other'), join(base, 'work', 'link'), 'junction');
+    // POSIX: the entry leads to elsewhere/secret, which does not exist. Windows drops `link\\..` from the text first.
+    expect(enabledWith(`${base}/work/link/../secret`)).toBe(process.platform !== 'win32');
+  });
+
+  it('follows a symlink before the .. after it', () => {
+    mkdirSync(join(base, 'work', 'other'));
+    symlinkSync(join(base, 'work', 'other'), join(base, 'link'), 'junction');
+    // POSIX goes up from the target of the link; Windows drops `link\\..` from the text first.
+    const enabled = process.platform === 'win32';
+    expect(enabledWith(`${base}/link/../secret`)).toBe(enabled);
+    expect(enabledWith('~/link/../secret')).toBe(enabled);
+  });
+
+  it('expands ~ with the environment it was given', () => {
+    const env = { OMC_MEMORY_PUBLISH: '1', OMC_MEMORY_PUBLISH_EXCLUDE: '~/secret', HOME: join(base, 'work'), USERPROFILE: join(base, 'work') };
+    expect(publishEnabled(secret, env)).toBe(false);
   });
 });
 
