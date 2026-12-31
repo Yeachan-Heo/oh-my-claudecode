@@ -70,23 +70,46 @@ function telegramCall(request: HttpRequest): Promise<HttpResponse> {
   return new Promise((resolve, reject) => {
     // Before the connection is up the message cannot have reached the chat; after it, the outcome is unknown.
     let connected = false;
-    const retry = (): RetryHint => ({ delivered: connected ? 'unknown' : 'no' });
+    // Kept as soon as the answer arrives, so a stalled or aborted body still classifies by its status and headers.
+    let responseStatus: number | undefined;
+    let responseRetryAfter: string | undefined;
+    const retry = (): RetryHint => ({ delivered: connected || responseStatus !== undefined ? 'unknown' : 'no' });
+    const settle = (error: string): void => {
+      // A received non-2xx status is a known refusal: expose it with its headers, as fetchCall does.
+      if (responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)) {
+        resolve({ status: responseStatus, body: '', retryAfter: responseRetryAfter });
+        return;
+      }
+      reject(new SendNetworkError(error, retry()));
+    };
     const req = httpsRequest(telegramApiRequestOptions(`${url.pathname}${url.search}`, Buffer.byteLength(body)), (res) => {
+      responseStatus = res.statusCode;
+      const retryAfter = res.headers?.['retry-after'];
+      responseRetryAfter = typeof retryAfter === 'string' ? retryAfter : undefined;
       const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('end', () => {
-        const retryAfter = res.headers?.['retry-after'];
-        resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf-8'), retryAfter: typeof retryAfter === 'string' ? retryAfter : undefined });
+        resolve({ status: responseStatus ?? 0, body: Buffer.concat(chunks).toString('utf-8'), retryAfter: responseRetryAfter });
+      });
+      // A response that ends before its body is complete never emits end: settle on the abort instead.
+      const onResponseAborted = (): void => {
+        req.destroy();
+        settle('Response aborted');
+      };
+      res.on('aborted', onResponseAborted);
+      res.on('error', onResponseAborted);
+      res.on('close', () => {
+        if (!res.complete) onResponseAborted();
       });
     });
     req.on('socket', (socket) => {
       if (socket.connecting) socket.once('secureConnect', () => { connected = true; });
       else connected = true;
     });
-    req.on('error', (error) => reject(new SendNetworkError(error.message, retry())));
+    req.on('error', (error) => settle(error.message));
     req.on('timeout', () => {
       req.destroy();
-      reject(new SendNetworkError('Request timeout', retry()));
+      settle('Request timeout');
     });
     req.end(body);
   });
@@ -121,6 +144,11 @@ async function fetchCall(request: HttpRequest): Promise<HttpResponse> {
 /** Retry hint for a body that did not parse: a successful status may already have accepted the request. */
 function malformedReplyRetry(status: number, response: HttpResponse): RetryHint | undefined {
   return httpRetry(status, response) ?? (status >= 200 && status < 300 ? { delivered: 'unknown' } : undefined);
+}
+
+/** Retry hint for a 2xx reply whose `ok` is neither true nor false: the request may already have been accepted. */
+function unrecognizedSuccessRetry(status: number, ok: boolean | undefined): RetryHint | undefined {
+  return status >= 200 && status < 300 && typeof ok !== 'boolean' ? { delivered: 'unknown' } : undefined;
 }
 
 interface TelegramReply {
@@ -161,7 +189,10 @@ export function telegramDestination(config: { botToken: string; chatId: string }
       throw new ChannelApiError(`telegram ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
     }
     if (response.status < 200 || response.status >= 300 || reply.ok !== true) {
-      throw new ChannelApiError(`telegram ${method}: ${reply.description ?? `HTTP ${response.status}`}`, httpRetry(response.status, response));
+      throw new ChannelApiError(
+        `telegram ${method}: ${reply.description ?? `HTTP ${response.status}`}`,
+        httpRetry(response.status, response) ?? unrecognizedSuccessRetry(response.status, reply.ok),
+      );
     }
     return reply.result;
   };
@@ -251,7 +282,10 @@ export function slackDestination(config: { botToken: string; channelId: string }
       throw new ChannelApiError(`slack ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
     }
     if (response.status < 200 || response.status >= 300 || reply.ok !== true) {
-      throw new ChannelApiError(`slack ${method}: ${reply.error ?? `HTTP ${response.status}`}`, slackRetry(reply.error, response.retryAfter) ?? httpRetry(response.status, response));
+      throw new ChannelApiError(
+        `slack ${method}: ${reply.error ?? `HTTP ${response.status}`}`,
+        slackRetry(reply.error, response.retryAfter) ?? httpRetry(response.status, response) ?? unrecognizedSuccessRetry(response.status, reply.ok),
+      );
     }
     return reply;
   };

@@ -459,6 +459,24 @@ describe('channel stream over Discord and Slack', () => {
   });
 });
 
+describe('telegram destination target', () => {
+  it('is the bot id and the chat id, never the token', () => {
+    const http = vi.fn(fakeHttp);
+    const destination = telegramDestination({ botToken: '123456:ABCdef', chatId: '999' }, http);
+    expect(destination.target).toBe('123456:999');
+    expect(destination.target).not.toContain('ABCdef');
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it('is an empty bot id before the chat id when the token has no colon, so the token never becomes a target', () => {
+    const http = vi.fn(fakeHttp);
+    const destination = telegramDestination({ botToken: 'malformedtoken', chatId: '999' }, http);
+    expect(destination.target).toBe(':999');
+    expect(destination.target).not.toContain('malformedtoken');
+    expect(http).not.toHaveBeenCalled();
+  });
+});
+
 describe('chat text masking on the send path', () => {
   const sendMasked = async (text: string): Promise<string> => {
     await telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp).sendText(text, false);
@@ -887,6 +905,18 @@ describe('channel transport failure hints', () => {
       .then(() => undefined, (error: unknown) => error);
     expect(discord).toBeInstanceOf(ChannelApiError);
     expect((discord as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
+  });
+
+  it.each([
+    ['Telegram', () => telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, async (): Promise<HttpResponse> => ({ status: 200, body: '{}' }))],
+    ['Slack', () => slackDestination({ botToken: 'xoxb-1', channelId: 'C1' }, async (): Promise<HttpResponse> => ({ status: 200, body: '{}' }))],
+  ])('marks a 2xx %s reply without ok as possibly delivered', async (_platform, destination) => {
+    const failure = await destination()
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ChannelApiError);
+    expect((failure as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
   });
 
   it('keeps a malformed 400 answer as a permanent refusal', async () => {
