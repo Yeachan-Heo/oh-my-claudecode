@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { EventEmitter } from 'events';
@@ -38,15 +38,18 @@ const TEST_MS = 30_000;
 
 describe('daemon handoff to newer installed code', () => {
   const originalEnv = { ...process.env };
-  const testDir = join(tmpdir(), `omc-daemon-handoff-test-${Date.now()}`);
+  // realpath: the daemon compares paths it reads back, and a symlinked tmp root (macOS) would differ from them.
+  const testDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-daemon-handoff-test-')));
   const stateFile = join(testDir, 'state.json');
   const pidFile = join(testDir, 'daemon.pid');
   const logFile = join(testDir, 'daemon.log');
-  const config: DaemonConfig = {
+  const config: Required<DaemonConfig> = {
     stateFilePath: stateFile,
     pidFilePath: pidFile,
     logFilePath: logFile,
     pollIntervalMs: 1234,
+    paneLinesToCapture: 15,
+    verbose: false,
   };
   const newRoot = join(testDir, 'new-root');
   const newDaemon = join(newRoot, 'dist', 'features', 'rate-limit-wait', 'daemon.js');
@@ -120,6 +123,7 @@ describe('daemon handoff to newer installed code', () => {
     delete process.env.OMC_SERVICE_NAME;
     delete process.env.OMC_SERVICE_LAUNCHER;
     // Credentials from the host would change the usage profile the daemon scopes its state to.
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
     delete process.env.ANTHROPIC_BASE_URL;
     delete process.env.ANTHROPIC_AUTH_TOKEN;
     delete process.env.ANTHROPIC_API_KEY;

@@ -15,6 +15,15 @@ const EVENT_WATCH = 'omc event-watch still runs the code from before this update
 const PR_WATCH = 'omc pr-watch daemon still runs the code from before this update. Restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start';
 const OTHER_VERSION = '0.0.0-other';
 
+// Notes for a running version other than the installed one: both versions are named, and the PATH step comes first.
+function eventWatchOtherVersion(running: string, installed: string): string {
+  return `omc event-watch still runs OMC ${running}, but the installed version is ${installed}. Make sure \`omc\` on PATH runs ${installed}, then restart it once: omc event-watch stop, then omc event-watch start with the same options`;
+}
+
+function prWatchOtherVersion(running: string, installed: string): string {
+  return `omc pr-watch daemon still runs OMC ${running}, but the installed version is ${installed}. Make sure \`omc\` on PATH runs ${installed}, then restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start`;
+}
+
 let home = '';
 let savedEnv: NodeJS.ProcessEnv = {};
 let mod: DaemonCodeModule;
@@ -502,7 +511,17 @@ describe('unversionedDaemons', () => {
   it('names event-watch and pr-watch records that name another version than the installed one', () => {
     writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: OTHER_VERSION }));
     writeFile(stateFile('pr-watch', 'daemon.pid'), JSON.stringify({ pid: process.pid, startToken: 'token', version: OTHER_VERSION }));
-    expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH, PR_WATCH]);
+    expect(mod.unversionedDaemons()).toEqual([
+      eventWatchOtherVersion(OTHER_VERSION, mod.RUNNING_VERSION),
+      prWatchOtherVersion(OTHER_VERSION, mod.RUNNING_VERSION),
+    ]);
+  });
+
+  it('names both the running and the installed version when an older package leaves the daemon on its version', () => {
+    const npm = packageRoot(join(home, 'npm'), '999.0.0');
+    expect(mod.announceDaemonCode(npm)).toBe('written');
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: mod.RUNNING_VERSION }));
+    expect(mod.unversionedDaemons()).toEqual([eventWatchOtherVersion(mod.RUNNING_VERSION, '999.0.0')]);
   });
 
   it('leaves out an omc wait record that names another version, because omc wait moves itself', () => {
@@ -514,7 +533,7 @@ describe('unversionedDaemons', () => {
     const npm = packageRoot(join(home, 'npm'), '999.0.0');
     expect(mod.announceDaemonCode(npm)).toBe('written');
     writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: mod.RUNNING_VERSION }));
-    expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH]);
+    expect(mod.unversionedDaemons()).toEqual([eventWatchOtherVersion(mod.RUNNING_VERSION, '999.0.0')]);
     writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: '999.0.0' }));
     expect(mod.unversionedDaemons()).toEqual([]);
   });
@@ -524,7 +543,7 @@ describe('unversionedDaemons', () => {
     writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: mod.RUNNING_VERSION }));
     expect(mod.unversionedDaemons()).toEqual([]);
     writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: OTHER_VERSION }));
-    expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH]);
+    expect(mod.unversionedDaemons()).toEqual([eventWatchOtherVersion(OTHER_VERSION, mod.RUNNING_VERSION)]);
   });
 
   it('leaves out a recorded process that is no longer alive', () => {

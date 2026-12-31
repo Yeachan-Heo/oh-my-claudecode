@@ -335,11 +335,22 @@ function isUnversionedLive(record: Record<string, unknown> | null): boolean {
 }
 
 /**
- * A live event-watch or pr-watch process that does not run the installed version: its record has no version field, or
- * names another one. Neither daemon moves itself to newer code.
+ * The note for a live event-watch or pr-watch process that does not run the installed version, or null. Its record has no
+ * version field (the process runs code from before the update) or names another one. Neither daemon moves itself to newer
+ * code. A named version is spelled out with the installed one, because a restart with an older `omc` on PATH leaves the
+ * process on the old version and the note would stay.
  */
-function isStaleLive(record: Record<string, unknown> | null, installed: string): boolean {
-  return record !== null && record.version !== installed && isLiveRecord(record);
+function staleNote(
+  record: Record<string, unknown> | null,
+  installed: string,
+  daemon: string,
+  restart: string,
+): string | null {
+  if (record === null || record.version === installed || !isLiveRecord(record)) return null;
+  if (record.version === undefined) {
+    return `${daemon} still runs the code from before this update. Restart it once: ${restart}`;
+  }
+  return `${daemon} still runs OMC ${String(record.version)}, but the installed version is ${installed}. Make sure \`omc\` on PATH runs ${installed}, then restart it once: ${restart}`;
 }
 
 /**
@@ -354,11 +365,19 @@ export function unversionedDaemons(): string[] {
   if (isUnversionedLive(jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')))) {
     notes.push('omc wait still runs the code from before this update. Restart it once: omc wait --stop, then omc wait --start');
   }
-  if (isStaleLive(jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json')), installed)) {
-    notes.push('omc event-watch still runs the code from before this update. Restart it once: omc event-watch stop, then omc event-watch start with the same options');
-  }
-  if (isStaleLive(jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')), installed)) {
-    notes.push('omc pr-watch daemon still runs the code from before this update. Restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start');
-  }
+  const eventWatch = staleNote(
+    jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json')),
+    installed,
+    'omc event-watch',
+    'omc event-watch stop, then omc event-watch start with the same options',
+  );
+  if (eventWatch !== null) notes.push(eventWatch);
+  const prWatch = staleNote(
+    jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')),
+    installed,
+    'omc pr-watch daemon',
+    'omc pr-watch daemon stop, then omc pr-watch daemon start',
+  );
+  if (prWatch !== null) notes.push(prWatch);
   return notes;
 }
