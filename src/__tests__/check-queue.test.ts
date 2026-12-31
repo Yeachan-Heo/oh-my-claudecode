@@ -12,6 +12,7 @@ import { acquireCheckSlot, checkQueueSlots, listCheckTickets } from '../../scrip
 const queueLock = vi.hoisted(() => ({ broken: false }));
 
 vi.mock('../../scripts/lib/state-lock.mjs', async (importOriginal) => {
+  // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
   const actual = await importOriginal<typeof import('../../scripts/lib/state-lock.mjs')>();
   return {
     ...actual,

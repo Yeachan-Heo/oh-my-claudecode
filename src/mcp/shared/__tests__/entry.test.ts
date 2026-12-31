@@ -197,7 +197,7 @@ describe('omc-mcp-shared command line', () => {
       expect(options.input).toBe(stdin);
       expect(options.output).toBe(io.stdout);
 
-      await options.open();
+      await options.open(() => undefined);
       expect(openSharedSocket).toHaveBeenCalledWith(
         expect.objectContaining({
           name: 'linear',

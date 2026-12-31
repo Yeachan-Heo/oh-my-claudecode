@@ -14,6 +14,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCurrentProcessStartTime } from '../../tools/python-repl/session-lock.js';
 import { getGlobalOmcConfigRoot, getGlobalOmcStatePath } from '../../utils/paths.js';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { connect } from './bridge.js';
 import { resolveSharedDefinition, type SharedDefinition } from './definition.js';
 import {
@@ -346,6 +347,7 @@ function isEntryPoint(): boolean {
 }
 
 if (isEntryPoint()) {
+  hardenWindowsExeSearch();
   void runSharedMcpCli(process.argv.slice(2), {
     stdin: process.stdin,
     stdout: process.stdout,

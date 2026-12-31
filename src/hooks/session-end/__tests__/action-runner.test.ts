@@ -123,7 +123,7 @@ function context(directory: string, actionName: 'foreground-cleanup' | 'callback
     sessionId: 'fast-exit',
     job: { jobId: 'job-id' },
     actionName,
-    action: { attempts: 1, idempotencyKey: 'action-key' },
+    action: { attempts: 1, idempotencyKey: 'action-key', payload: {} },
     ownerNonce: 'owner',
     runnerNonce: 'runner',
     deadlineAt: Date.now() + 5_000,

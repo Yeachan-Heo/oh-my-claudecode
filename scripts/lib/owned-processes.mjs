@@ -194,11 +194,12 @@ function classify(record) {
   if (current === 'absent') return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
   if (current === null || record.processStart === null) return 'unknown';
   if (current !== record.processStart) return 'gone';
-  // A record written after the boot id was added: the same pid and start tick under another boot is another process.
-  if (record.bootId !== null) {
+  // A record written before the boot id was added has none: it reads as null, as a Windows record does. The same pid and start tick under another boot is another process.
+  const recordedBoot = record.bootId ?? null;
+  if (recordedBoot !== null) {
     const bootId = readBootId();
     if (bootId === null) return 'unknown';
-    if (bootId !== record.bootId) return 'gone';
+    if (bootId !== recordedBoot) return 'gone';
   }
   const parent = processStartIdentity(record.parentPid);
   if (parent === 'absent') return 'orphan';

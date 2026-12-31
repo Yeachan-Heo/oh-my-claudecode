@@ -201,7 +201,7 @@ export const bundles: readonly BundleEntry[] = [
       },
       {
         feature: 'daemon-handoff',
-        without: 'After an OMC update, omc wait and the detached event-watch and pr-watch daemons stay on the old version until you restart them.',
+        without: 'After an OMC update, omc wait and detached event-watch and pr-watch stay on the old version until restarted.',
         startsOff: 'It is of use only while omc wait or another OMC watcher runs in the background.',
       },
       {

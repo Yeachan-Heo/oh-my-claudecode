@@ -52,6 +52,7 @@ const uid = process.getuid?.() ?? 0;
 
 let home: string;
 const servers: net.Server[] = [];
+const connections: net.Socket[] = [];
 const socketPaths: string[] = [];
 const ownDirs: string[] = [];
 
@@ -73,6 +74,7 @@ function pathsOf(target: SharedTarget): SharedPaths {
 /** Stands in for a running shared process: it reads the bridge's first line into `seen` and answers with `reply`. */
 function listenAt(socketPath: string, reply: string, seen: string[] = []): Promise<void> {
   const server = net.createServer((socket) => {
+    connections.push(socket);
     let buffered = '';
     socket.on('error', () => undefined);
     socket.on('data', (chunk: Buffer) => {
@@ -100,10 +102,8 @@ afterEach(() => {
   linkFault.state.code = null;
   linkFault.state.afterRead = null;
   for (const dir of ownDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  for (const server of servers.splice(0)) {
-    server.close();
-    server.closeAllConnections();
-  }
+  for (const socket of connections.splice(0)) socket.destroy();
+  for (const server of servers.splice(0)) server.close();
   for (const socketPath of socketPaths.splice(0)) rmSync(socketPath, { force: true });
   rmSync(home, { recursive: true, force: true });
   vi.unstubAllEnvs();

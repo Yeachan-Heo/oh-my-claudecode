@@ -2125,7 +2125,7 @@ export async function readWorkerLaunchProviderProcess(
   attempt: WorkerLaunchAttempt,
 ): Promise<{ pid: number; process_start_identity: string } | null> {
   const started = await readValidProviderStarted(attempt);
-  if (started?.pid === undefined || started.process_start_identity === undefined) return null;
+  if (started?.pid === undefined || started.pid === null || started.process_start_identity === undefined) return null;
   return { pid: started.pid, process_start_identity: started.process_start_identity };
 }
 
