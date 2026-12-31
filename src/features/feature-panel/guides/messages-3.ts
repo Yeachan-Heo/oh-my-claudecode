@@ -26,7 +26,7 @@ export const guide: GuideFile = {
       does: 'Your answer in the chat is typed into the Claude session that sent the notice. You use the reply function of the chat app, so OMC knows which session you mean. A small background program, the reply listener, reads the chat while sessions are open.',
       when: 'Claude stopped with a question while you are on the train, and a short answer from your phone would let it go on.',
       example: 'Telegram says that Claude is waiting. You reply to that message: use the second option and run the tests. The session goes on with your text.',
-      after: 'People you allow can steer Claude. The session must run in tmux or Herdr, which keep terminals open. Permission prompts cannot be answered this way. Long replies are saved to a file. For ntfy, SMS, IRC and some others also add a chat route: see the Docs page below. New settings count after all sessions end.',
+      after: 'People you allow can steer Claude. The session must run in tmux or Herdr, which keep terminals open. Permission prompts cannot be answered this way. Replies are cut at 500 characters. For ntfy, SMS, IRC and some others also add a chat route: see the Docs page below. New settings count after all sessions end.',
       with: [
         { feature: 'notify', why: 'Sends the notices that you reply to.' },
         { feature: 'telegram', why: 'The quickest start: a private chat with your bot needs no list of allowed people.' },
