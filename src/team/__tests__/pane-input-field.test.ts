@@ -378,6 +378,12 @@ describe('readPaneInputField', () => {
     expect(readPaneInputField(`output\n${RULE}\n❯ quoted`)).toEqual({ kind: 'unknown' });
   });
 
+  it('reports an incomplete Claude field as unknown instead of reading a Codex-shaped draft row', () => {
+    const field = readPaneInputField(`${RULE}\n❯ first\n› quoted`);
+    expect(field).toEqual({ kind: 'unknown' });
+    expect(inputFieldIsExactly(field, 'quoted')).toBe(false);
+  });
+
   it.each(['❯', '>'])('reads a bare %s marker with no space after it as an empty field', (marker) => {
     expect(readPaneInputField(`${RULE}\n${marker}\n${RULE}`)).toEqual({ kind: 'empty', agent: 'claude', shell: false });
   });
@@ -490,6 +496,7 @@ const ESCAPE_CASES: [name: string, content: string, text: string | null][] = [
   ['a charset designation takes one more character', '\x1b(Bhello\x1b)0', 'hello'],
   ['a two-character escape takes no more', '\x1b=hello', 'hello'],
   ['a CSI sequence that is not SGR is skipped', 'hel\x1b[Klo', 'hello'],
+  ['SGR colon subparameters on underline do not hide typed text', 'hello\x1b[4:2m world\x1b[0m', 'hello world'],
 ];
 
 describe('readPaneInputField other escapes', () => {
@@ -504,6 +511,12 @@ describe('readPaneInputField other escapes', () => {
     expect(field).toEqual(text === null
       ? { kind: 'empty', agent: 'claude', shell: false }
       : { kind: 'text', agent: 'claude', shell: false, text, styled: true });
+  });
+
+  it('does not match a field as exactly shorter text when a double-underline SGR follows it', () => {
+    const field = readPaneInputField(`${RULE}\n❯ hello\x1b[4:2m world\x1b[0m\n${RULE}`);
+    expect(inputFieldIsExactly(field, 'hello')).toBe(false);
+    expect(inputFieldIsExactly(field, 'hello world')).toBe(true);
   });
 
   it.each([

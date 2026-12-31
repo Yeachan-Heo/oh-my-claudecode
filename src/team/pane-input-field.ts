@@ -123,11 +123,12 @@ function skipEscape(chars: string[], start: number, style: Style): number {
   return '()*+'.includes(next) ? start + 3 : start + 2;
 }
 
-/** Applies one SGR sequence. `:` and `;` separators are read the same way. */
+/** Applies one SGR sequence. `;` separates parameters and `:` groups a parameter's subparameters. */
 function applySgr(style: Style, params: string): void {
-  const tokens = params.split(/[;:]/u);
-  for (let k = 0; k < tokens.length; k += 1) {
-    const code = tokens[k] === '' ? 0 : Number(tokens[k]);
+  const groups = params.split(';');
+  for (let k = 0; k < groups.length; k += 1) {
+    const parts = groups[k].split(':');
+    const code = parts[0] === '' ? 0 : Number(parts[0]);
     if (code === 0) {
       style.faint = false;
       style.inverse = false;
@@ -139,17 +140,20 @@ function applySgr(style: Style, params: string): void {
     else if (code === 90) style.gray = true;
     else if (code === 39 || (code >= 30 && code <= 37) || (code >= 91 && code <= 97)) style.gray = false;
     else if (code === 38 || code === 48) {
-      // Extended colour: 5;n or 2;r;g;b. The empty colour-space slot of 38:2::r:g:b is skipped.
-      const mode = tokens[k + 1];
+      // Extended colour: 5;n or 2;r;g;b, or the colon forms 38:5:n and 38:2::r:g:b.
+      // Keep subparameter groups whole so typography such as 4:2 is not read as faint.
+      const colon = parts.length > 1;
+      const mode = colon ? parts[1] : groups[k + 1];
       if (mode === '5') {
-        const index = Number(tokens[k + 2]);
+        const index = Number(colon ? parts[2] : groups[k + 2]);
         if (code === 38) style.gray = index === 8 || (index >= 238 && index <= 250);
-        k += 2;
+        if (!colon) k += 2;
       } else if (mode === '2') {
-        let at = k + 2;
-        if (tokens[at] === '') at += 1;
-        if (code === 38) style.gray = isGrey(Number(tokens[at]), Number(tokens[at + 1]), Number(tokens[at + 2]));
-        k = at + 2;
+        let at = colon ? 2 : k + 2;
+        const values = colon ? parts : groups;
+        if (values[at] === '') at += 1;
+        if (code === 38) style.gray = isGrey(Number(values[at]), Number(values[at + 1]), Number(values[at + 2]));
+        if (!colon) k = at + 2;
       }
     }
   }
@@ -172,9 +176,10 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
     if (lines.slice(1, prompt).some((line, index) => CLAUDE_PROMPT.test(line) && RULE.test(lines[index]))) return 'unknown';
     if (isInCodexDraft(lines, prompt - 1)) return 'unknown';
     // A draft can hold divider rows too: the field ends at the last one on the screen
-    // that is not a row of a lower Codex draft.
+    // that is not a row of a lower Codex draft. Without a lower divider the capture
+    // ended before the field was closed; do not let the Codex fallback claim a draft row.
     const bottom = lastRuleRow(rows);
-    if (bottom <= prompt) continue;
+    if (bottom <= prompt) return 'unknown';
     if (lines.slice(bottom + 1).some(line => CLAUDE_CHOICE_FOOTER.test(line))) return 'unknown';
     const marker = markerIndex(rows[prompt]);
     return {
