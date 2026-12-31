@@ -33,7 +33,6 @@ export function sessionDir(omcRoot: string, sid: string): string;
 export function recoverIndexPath(globalRoot?: string): string;
 export function resumeLogPath(globalRoot?: string): string;
 export function readJsonLinesFile(path: string): unknown[];
-export function parseJsonLines(text: string): unknown[];
 export function recoverRecordPath(omcRoot: string, sid: string): string;
 export function appendJsonLine(path: string, row: unknown): void;
 export function recordProject(globalRoot: string, entry: { projectRoot: string; omcRoot: string; ts: string }): void;

@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ProcessLookup } from '../../features/session-recovery/scan.js';
+import { type ProcessLookup, scanSessions } from '../../features/session-recovery/scan.js';
 
 /** Runs once, just before the state path of this mode is looked up for this session. */
 const race = vi.hoisted(() => ({ mode: '', sessionId: '', resume: null as ((path: string) => void) | null }));
@@ -118,6 +118,29 @@ describe('omc recover auto while another window resumes the newest session', () 
     const again = captured();
     await recoverAutoCommand(settings, again.out);
     expect(again.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
+    expect(startedSessions(f)).toHaveLength(1);
+  });
+
+  it.each([
+    ['project index', (f: Fixture) => join(f.globalRoot, 'recover', 'projects.jsonl')],
+    ['run ledger', (f: Fixture) => join(f.omcRoot, 'state', 'runs', 'ledger.jsonl')],
+  ])('resumes nothing while the %s has a cut-off line, and still lists the other sessions', async (_name, pathOf) => {
+    const f = fixture();
+    sessionRow(f, 'early', {}, BOOT - 3600 - 60 * 60);
+    useFake(f);
+    const path = pathOf(f);
+    const whole = readFileSync(path, 'utf-8');
+    writeFileSync(path, `${whole}{"ts":"2026-12-16T08:0`);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive };
+    const blocked = captured();
+    expect(await recoverAutoCommand(settings, blocked.out)).toBe(1);
+    expect(blocked.lines).toEqual([`could not be read: ${path}: line 2 is not JSON`, 'the scan is not complete; nothing resumed']);
+    expect(startedSessions(f)).toEqual([]);
+    expect(existsSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'))).toBe(false);
+    expect(scanSessions(settings).candidates.map((candidate) => candidate.sessionId)).toEqual(['early']);
+
+    writeFileSync(path, whole);
+    await recoverAutoCommand(settings, captured().out);
     expect(startedSessions(f)).toHaveLength(1);
   });
 

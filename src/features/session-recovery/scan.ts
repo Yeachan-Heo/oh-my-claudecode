@@ -20,7 +20,6 @@ import {
   isSafeSessionId,
   type ProcessInfo,
   processInfo,
-  parseJsonLines,
   recoverIndexPath,
   type RecoverRecord,
   recoverRecordPath,
@@ -92,8 +91,18 @@ class ScanReader {
     }
   }
 
+  /** The rows of a JSONL file. A line that is not JSON, such as one a crash cut off, is noted; the other rows still count. */
   rows(path: string): unknown[] {
-    return this.read(path, (file) => parseJsonLines(readFileSync(file, 'utf8'))) ?? [];
+    const lines = this.read(path, (file) => readFileSync(file, 'utf8'))?.split('\n') ?? [];
+    return lines.flatMap((line, index) => {
+      if (line.trim() === '') return [];
+      try {
+        return [JSON.parse(line) as unknown];
+      } catch {
+        this.unreadable.push(`${path}: line ${index + 1} is not JSON`);
+        return [];
+      }
+    });
   }
 
   object(path: string): JsonObject | undefined {
