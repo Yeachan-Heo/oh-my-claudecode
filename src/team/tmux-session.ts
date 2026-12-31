@@ -128,6 +128,7 @@ import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
+import { paneTreeKillEnabled } from "./pane-tree-switch.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -4753,7 +4754,7 @@ export async function capturePaneProcessTree(
   paneId: string,
   dependencies: PaneProcessTreeDependencies = {},
 ): Promise<PaneProcessTree | null> {
-  if (process.env.OMC_TEAM_KILL_PANE_TREE !== "1") return null;
+  if (!paneTreeKillEnabled()) return null;
   try {
     // The pane's root process as tmux reports it now: its PID, or null when the pane is dead or cannot be read.
     const readPaneRoot = async (): Promise<number | null> => {

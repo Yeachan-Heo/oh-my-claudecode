@@ -214,6 +214,7 @@ import {
   serializePaneTree,
   uniquePaneTrees,
 } from "./pane-tree-read.js";
+import { paneTreeCaptureRequired, paneTreeKillEnabled } from "./pane-tree-switch.js";
 import { resolveStartupReadyTimeoutMs } from "./ready-timeout.js";
 import { herdrWorkspaceIdFromSessionTarget, herdrCloseWorkspace } from "./herdr-session.js";
 import {
@@ -1908,10 +1909,10 @@ export function paneTreeFence(
       // what an earlier run (or the caller, before the requests to exit) persisted is kept: the provider may be gone. The pane is read again
       // all the same: the provider may still be live (its termination failed) and have started descendants since.
       // (a capture left by a run with the switch on is not used with it off: nothing is signalled then)
-      const kept = process.env.OMC_TEAM_KILL_PANE_TREE === "1" ? revivePaneTrees(persisted) : [];
+      const kept = paneTreeKillEnabled() ? revivePaneTrees(persisted) : [];
       let fresh: PaneProcessTree | null = null;
       if (
-        process.env.OMC_TEAM_KILL_PANE_TREE === "1" &&
+        paneTreeKillEnabled() &&
         ownership?.tmuxServerIdentity &&
         (!proved || (await proved()))
       )
@@ -13205,8 +13206,7 @@ async function shutdownTeamState(
       /* reading a tree must not hold up the shutdown: the read before the launch fence is still taken */
     }
   };
-  const treeKillSwitch = process.env.OMC_TEAM_KILL_PANE_TREE === "1";
-  if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
+  if (paneTreeKillEnabled()) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
   const preserveForUnsavedCapture = async (): Promise<ShutdownTeamV2Result> => {
     // The tree of a worker that follows the request to exit is then in memory only: a leader interrupted after the worker exited would
     // retry with neither a live pane to read nor a persisted tree. The shutdown is preserved for a retry.
@@ -13220,7 +13220,10 @@ async function shutdownTeamState(
       workers: [...captureUnsaved],
     };
   };
-  if (captureUnsaved.length > 0) return preserveForUnsavedCapture(); // nothing was requested yet
+  if (captureUnsaved.length > 0 && paneTreeCaptureRequired()) return preserveForUnsavedCapture(); // nothing was requested yet
+  // Not required by the switch: the trees stay in memory, and the shutdown goes on with them (they are written again at the next read).
+  for (const name of captureUnsaved)
+    console.warn(`[OMC] The process list of ${name} could not be saved; closing continues.`);
 
   // 2. Send shutdown request to each worker
   const shutdownRequestTimes = new Map<string, string>();
@@ -13380,42 +13383,41 @@ async function shutdownTeamState(
 
   // A tree read while the workers were waited for that could not be written (and not at a later read either) is not a reason to stop: the
   // requests are out, and the trees are held here, signalled in step 4 and written with the fence, which stops before it terminates a
-  // provider when it cannot write them.
+  // provider when it cannot write them and the switch requires it.
   config = await revalidateShutdownFence();
   // 4. Force kill remaining tmux panes
   const recordedWorkerPaneIds = config.workers
     .map((w) => w.pane_id)
     .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
-  const providerCleanupFailures: string[] = [];
-  const paneCleanupAlive: string[] = [];
-  const paneCleanupUnknown: string[] = [];
-  for (const worker of config.workers) {
+  // Each worker is closed on its own (closeWorker): an error in one does not stop the others. The outcomes are read in config.workers order
+  // below, so the lists of workers that were not closed do not depend on which worker finished first.
+  type WorkerCloseOutcome = { name: string; providerFailed: boolean; pane: "alive" | "unknown" | null };
+  const closeWorker = async (worker: (typeof config.workers)[number]): Promise<WorkerCloseOutcome> => {
+    const outcome: WorkerCloseOutcome = { name: worker.name, providerFailed: false, pane: null };
     // A stopped worker is counted as stopped with or without --force; its old pane is not touched.
-    if (isStoppedParkedWorker(worker)) continue;
+    if (isStoppedParkedWorker(worker)) return outcome;
     if (!worker.pane_id) {
       // Issue #4261: No pane_id recorded means this worker never got a pane.
       // When --force is used, allow cleanup to proceed (nothing to verify).
       // Otherwise, preserve state (pane may have been orphaned).
-      if (!options.force) {
-        providerCleanupFailures.push(worker.name);
-      }
-      continue;
+      outcome.providerFailed = !options.force;
+      return outcome;
     }
     if (!worker.launch_attempt_id) {
       if (worker.proven_unspawned_pane === true) {
         const ownership = configuredPaneOwnership(config, worker);
-        if (ownership && (await cleanupProvenUnspawnedPane(ownership))) continue;
+        if (ownership && (await cleanupProvenUnspawnedPane(ownership))) return outcome;
       }
       // Provider termination cannot be proven without its exact launch
       // attempt. Preserve this worker rather than deriving authority from a
       // pane alone.
-      providerCleanupFailures.push(worker.name);
-      continue;
+      outcome.providerFailed = true;
+      return outcome;
     }
     const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
     if (!provider || !config.tmux_session) {
-      providerCleanupFailures.push(worker.name);
-      continue;
+      outcome.providerFailed = true;
+      return outcome;
     }
     const initialOwnership = configuredPaneOwnership(config, worker);
     const initialPaneLiveness = initialOwnership
@@ -13429,10 +13431,8 @@ async function shutdownTeamState(
       if (!ownership.ok) {
         // Issue #4261: When ownership cannot be verified (pane doesn't exist),
         // allow --force cleanup to proceed. Otherwise preserve state.
-        if (!options.force) {
-          providerCleanupFailures.push(worker.name);
-        }
-        continue;
+        outcome.providerFailed = !options.force;
+        return outcome;
       }
       paneOwnership = ownership.ownership;
     }
@@ -13485,14 +13485,13 @@ async function shutdownTeamState(
               lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
               if (lastLiveness === "dead") return true;
             }
-            if (lastLiveness === "alive") paneCleanupAlive.push(worker.name);
-            else paneCleanupUnknown.push(worker.name);
+            outcome.pane = lastLiveness === "alive" ? "alive" : "unknown";
             return false;
           } catch (err) {
             process.stderr.write(
               `[team/runtime-v2] worker pane cleanup failed for ${worker.name}: ${err instanceof Error ? err.message : String(err)}\n`,
             );
-            paneCleanupUnknown.push(worker.name);
+            outcome.pane = "unknown";
             return false;
           } finally {
             warnPaneTreeSurvivors(worker.name, results);
@@ -13506,8 +13505,18 @@ async function shutdownTeamState(
         },
       ))
     )
-      providerCleanupFailures.push(worker.name);
-  }
+      outcome.providerFailed = true;
+    return outcome;
+  };
+  const settled = await Promise.allSettled(config.workers.map((worker) => closeWorker(worker)));
+  // The first failure, in config.workers order, is thrown once every worker has been closed.
+  const closed = settled.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+  const providerCleanupFailures = closed.filter((o) => o.providerFailed).map((o) => o.name);
+  const paneCleanupAlive = closed.filter((o) => o.pane === "alive").map((o) => o.name);
+  const paneCleanupUnknown = closed.filter((o) => o.pane === "unknown").map((o) => o.name);
   if (paneCleanupAlive.length > 0) {
     if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
     return {

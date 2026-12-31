@@ -744,6 +744,13 @@ describe('SessionEnd durable worker', () => {
     expect(workerEnvironment()).toHaveProperty('OMC_TEMP_CLEANUP', 'track');
   });
 
+  it('forwards OMC_TEAM_KILL_PANE_TREE 0 and 1 into the worker environment', () => {
+    for (const value of ['0', '1']) {
+      vi.stubEnv('OMC_TEAM_KILL_PANE_TREE', value);
+      expect(workerEnvironment()).toHaveProperty('OMC_TEAM_KILL_PANE_TREE', value);
+    }
+  });
+
   it('keeps the metrics the session end recorded when the foreground cleanup runs again', async () => {
     const directory = project();
     const sessionId = 'metrics-second-run';

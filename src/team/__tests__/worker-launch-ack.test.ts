@@ -1038,6 +1038,7 @@ describe('worker launch acknowledgement', () => {
   });
 
   it('replaces the persisted capture with what the hook returns, and does not terminate the provider when that cannot be written', async () => {
+    vi.stubEnv('OMC_TEAM_KILL_PANE_TREE', '1'); // restored by the afterEach of this file
     const launchAttempt = await attempt();
     const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8'));
     await writeFile(launchAttempt.ackPath, JSON.stringify({ ...expected, kind: 'worker_launch_ack', written_at: new Date().toISOString() }), 'utf8');
