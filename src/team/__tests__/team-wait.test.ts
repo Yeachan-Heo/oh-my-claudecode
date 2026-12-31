@@ -132,11 +132,32 @@ function waitedMs(result: TeamWaitResult): number {
   return result.ok ? result.waited_ms : Number.NaN;
 }
 
+// Outside a git repository the team state and the instance registry live under HOME/.omc, so each test gets its own HOME.
+function isolateFixtureRoot(root: string): () => void {
+  const previousHome = process.env.HOME;
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousOmcStateDir = process.env.OMC_STATE_DIR;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
+  delete process.env.OMC_STATE_DIR;
+
+  return () => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousOmcStateDir;
+  };
+}
+
 let cwd = '';
 let root = '';
+let restoreFixtureEnv: (() => void) | undefined;
 
 beforeEach(async () => {
   cwd = mkdtempSync(join(tmpdir(), 'team-wait-'));
+  restoreFixtureEnv = isolateFixtureRoot(cwd);
   root = absPath(cwd, TeamPaths.root(TEAM));
   await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE });
   mkdirSync(root, { recursive: true });
@@ -144,6 +165,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  restoreFixtureEnv?.();
+  restoreFixtureEnv = undefined;
   rmSync(cwd, { recursive: true, force: true });
 });
 
