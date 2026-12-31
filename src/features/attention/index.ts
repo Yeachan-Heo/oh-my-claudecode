@@ -88,6 +88,11 @@ export interface CollectAttentionOptions {
    * ultragoal item of a directory whose omc root differs from the one of `cwd` gets a `cd` command as its action.
    */
   directories?: string[];
+  /**
+   * Whether a mission file of the legacy location is copied into its session before it is read (OMC_MIGRATE_LEGACY_STATE=1).
+   * Readers that write nothing pass false. Defaults to true.
+   */
+  migrateLegacyMissions?: boolean;
 }
 
 /** The host read gets this long; a host that takes longer is reported as `timeout`. */
@@ -325,11 +330,17 @@ async function ultragoalItems(cwd: string, location: string): Promise<AttentionI
  * only if the host lists its session: a session that has ended drops out of the queue. While the host does not answer,
  * the blocked missions stay listed, with a note that the liveness of their session was not checked.
  */
-function missionItems(cwd: string, location: string, host: HostRead, hasPanel: (sessionId: string) => boolean): AttentionItem[] {
+function missionItems(
+  cwd: string,
+  location: string,
+  host: HostRead,
+  hasPanel: (sessionId: string) => boolean,
+  migrateLegacy: boolean,
+): AttentionItem[] {
   const owners = new Map<string, string>();
   const states: MissionBoardState[] = [];
   for (const sessionId of listMissionBoardSessionIds(cwd)) {
-    const state = readMissionBoardState(cwd, sessionId);
+    const state = readMissionBoardState(cwd, sessionId, { migrateLegacy });
     if (!state) continue;
     states.push(state);
     for (const mission of state.missions) owners.set(mission.id, sessionId);
@@ -462,11 +473,12 @@ function missionItemsOf(
   host: HostRead,
   hasPanel: (sessionId: string) => boolean,
   guarded: boolean,
+  migrateLegacy: boolean,
 ): AttentionItem[] {
   const items: AttentionItem[] = [];
   for (const { dir, location } of read) {
     try {
-      items.push(...missionItems(dir, location, host, hasPanel));
+      items.push(...missionItems(dir, location, host, hasPanel, migrateLegacy));
     } catch (error) {
       if (!guarded) throw error;
     }
@@ -516,7 +528,8 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
     if (entry) hostItems.push(entry);
   }
 
-  const items = [...hostItems, ...ultragoal, ...missionItemsOf(read, host, hasPanel, guarded), ...(await recoverItems(env))]
+  const missions = missionItemsOf(read, host, hasPanel, guarded, options.migrateLegacyMissions !== false);
+  const items = [...hostItems, ...ultragoal, ...missions, ...(await recoverItems(env))]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   let wishes: AttentionWish[] = [];

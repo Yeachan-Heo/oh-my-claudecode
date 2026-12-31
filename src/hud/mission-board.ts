@@ -309,10 +309,15 @@ function recalcSessionMission(mission: MissionBoardMission): void {
   mission.status = deriveSessionStatus(mission);
 }
 
-export function readMissionBoardState(directory: string, sessionId?: string): MissionBoardState | null {
+export interface MissionBoardReadOptions {
+  /** Copy the legacy file into the session before the read when OMC_MIGRATE_LEGACY_STATE=1 (the default). A reader that writes nothing passes false. */
+  migrateLegacy?: boolean;
+}
+
+export function readMissionBoardState(directory: string, sessionId?: string, options: MissionBoardReadOptions = {}): MissionBoardState | null {
   const effectiveSessionId = sessionId ?? getProcessSessionId();
   const paths = resolveSessionStatePaths('mission-state', effectiveSessionId, directory);
-  maybeMigrateLegacy(paths);
+  if (options.migrateLegacy !== false) maybeMigrateLegacy(paths);
 
   if (effectiveSessionId) {
     // Session-scoped read: read sessionScoped path EXCLUSIVELY (no legacy fallback).

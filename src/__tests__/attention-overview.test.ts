@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { cdCommand } from '../../scripts/lib/wishlist.mjs';
@@ -15,7 +15,7 @@ import {
   type Overview,
   type OverviewRow,
 } from '../features/attention/overview.js';
-import { getWorktreeRoot } from '../lib/worktree-paths.js';
+import { getWorktreeRoot, resolveSessionStatePaths } from '../lib/worktree-paths.js';
 import { ultragoalGoalsPath } from '../ultragoal/artifacts.js';
 
 const NOW = '2026-12-18T10:00:00.000Z';
@@ -83,6 +83,33 @@ function writeUltragoalPlan(goals: Record<string, unknown>[]): void {
   );
 }
 
+/** Writes one blocked mission of a session in the state file the mission board reads, under the repository's state root. */
+function writeBlockedMission(sessionId: string, name: string): void {
+  const path = resolveSessionStatePaths('mission-state', sessionId, repo).sessionScoped;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({
+      updatedAt: NOW,
+      missions: [
+        {
+          id: `session:${sessionId}:ultrawork:0`,
+          source: 'session',
+          name,
+          objective: 'Ship the login',
+          createdAt: NOW,
+          updatedAt: NOW,
+          status: 'blocked',
+          workerCount: 1,
+          taskCounts: { total: 1, pending: 0, blocked: 1, inProgress: 0, completed: 0, failed: 0 },
+          agents: [],
+          timeline: [],
+        },
+      ],
+    }),
+  );
+}
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'attention-overview-'));
   repo = join(root, 'repo');
@@ -100,6 +127,7 @@ beforeEach(() => {
   process.env.CLAUDE_CONFIG_DIR = configDir;
   process.env.OMC_JEV_LOG_DIR = jevDir;
   env = { ...process.env, PATH: `${bin}:${saved.get('PATH') ?? ''}`, OMC_ATTENTION: '1' };
+  delete env.OMC_OFF_RECORD;
 });
 
 afterEach(() => {
@@ -179,7 +207,7 @@ describe('collectOverview: host sessions', () => {
   });
 
   it('maps failed to dead, whatever the status says', async () => {
-    hostRows([{ sessionId: 'd-1', kind: 'interactive', status: 'busy', state: 'failed', name: 'dead', cwd: repo }]);
+    hostRows([{ sessionId: 'd-1', kind: 'interactive', status: 'busy', state: 'failed', pid: 4242, name: 'dead', cwd: repo }]);
     const overview = await collectOverview({ cwd: repo, env });
     expect(overview.rows[0]?.state).toBe('dead');
   });
@@ -204,7 +232,7 @@ describe('collectOverview: host sessions', () => {
     const id = 'off-session-0001';
     writeTranscript(id, [answerRecord(id, '2026-12-30T09:01:00.000Z', 'Secret answer')]);
     hostRows([{ sessionId: id, kind: 'interactive', status: 'idle', name: 'secret-name', cwd: repo }]);
-    expect(setOffRecord({ sessionId: id, offRecord: true }, env)).toBe(true);
+    expect(setOffRecord({ sessionId: id, offRecord: true }, { ...env, OMC_OFF_RECORD: '1' })).toBe(true);
 
     const shown = await collectOverview({ cwd: repo, env });
     expect(shown.rows[0]).toMatchObject({ name: 'secret-name', last_answer: null });
@@ -220,7 +248,7 @@ describe('collectOverview: host sessions', () => {
 
   it('counts a finished session without a pid and an old transcript as hidden, and shows one with a pid', async () => {
     writeTranscript('old-1', [answerRecord('old-1', OLD, 'Old.')]);
-    writeTranscript('live-1', [answerRecord('live-1', new Date().toISOString(), 'Live.')]);
+    writeTranscript('live-1', [answerRecord('live-1', OLD, 'Live.')]);
     hostRows([
       { sessionId: 'old-1', kind: 'interactive', state: 'done', name: 'old', cwd: repo },
       { sessionId: 'live-1', kind: 'interactive', state: 'done', pid: 4242, name: 'live', cwd: repo },
@@ -263,6 +291,25 @@ describe('collectOverview: host sessions', () => {
     const overview = await collectOverview({ cwd: home, env });
     const item = overview.items.find((entry) => entry.summary === 'Ship login');
     expect(item?.recommended_action).toBe(cdCommand(getWorktreeRoot(repo) ?? repo, 'omc ultragoal status'));
+  });
+
+  it('lists a blocked mission of another directory under also waiting for you, with the action of its session', async () => {
+    writeBlockedMission('ship-1', 'Ship login');
+    hostRows([{ sessionId: 'ship-1', kind: 'interactive', status: 'busy', name: 'ship', cwd: repo }]);
+    const overview = await collectOverview({ cwd: home, env });
+    const item = overview.items.find((entry) => entry.source === 'mission');
+    expect(item).toMatchObject({
+      kind: 'worker-blocked',
+      session_id: 'ship-1',
+      summary: 'Ship login',
+      recommended_action: 'answer in the session terminal',
+    });
+    const lines = renderOverviewText(overview).split('\n');
+    expect(lines.slice(lines.indexOf('also waiting for you'))).toEqual([
+      'also waiting for you',
+      '  medium worker-blocked ship-1 -> answer in the session terminal',
+      '      Ship login',
+    ]);
   });
 });
 
@@ -312,6 +359,18 @@ describe('overview text and clipping', () => {
     const text = renderOverviewText(overviewWith([{ ...row, since: null, waiting_on: null, last_answer: null }]));
     expect(text).toContain('since unknown');
     expect(renderOverviewText(overviewWith([]))).toBe('(no agents found)');
+  });
+
+  it('prints the teams that cannot be read under their own heading, with the reason', () => {
+    const overview: Overview = {
+      ...overviewWith([]),
+      unreadable_teams: [{ team_name: 'add-search', cwd: '/home/me/web', reason: 'the team state is damaged' }],
+    };
+    expect(renderOverviewText(overview).split('\n')).toEqual([
+      '(no agents found)',
+      'teams that cannot be read',
+      '  add-search  /home/me/web  the team state is damaged',
+    ]);
   });
 
   it('lays out an item as the attention lines do', () => {
@@ -435,7 +494,7 @@ describe('omc attention: the command', () => {
     const id = 'off-cli-0001';
     writeTranscript(id, [answerRecord(id, '2026-12-30T09:01:00.000Z', 'Secret answer')]);
     hostRows([{ sessionId: id, kind: 'interactive', status: 'idle', name: 'cli-secret', cwd: repo }]);
-    expect(setOffRecord({ sessionId: id, offRecord: true }, env)).toBe(true);
+    expect(setOffRecord({ sessionId: id, offRecord: true }, { ...env, OMC_OFF_RECORD: '1' })).toBe(true);
 
     const text = await attentionCommand({ agents: true, excludeOffRecord: true }, { cwd: repo, env });
     expect(text.stdout).not.toContain(id);

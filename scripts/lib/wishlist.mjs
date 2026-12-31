@@ -19,14 +19,18 @@ import { redactToolResponse } from './tool-output-redact.mjs';
 const PLAIN_WORD = /^[A-Za-z0-9_./:-]+$/;
 const PLAIN_WIN32_WORD = /^[A-Za-z0-9_./:\\-]+$/;
 
+/** The single quotes PowerShell reads as one: ASCII apostrophe, left and right single quotation marks, low-9 and high-reversed-9. */
+const POWERSHELL_QUOTE = /['\u2018\u2019\u201A\u201B]/g;
+
 /**
  * A shell command that changes to `directory` and then runs `command`: `cd <dir> && <command>`, or `cd <dir>; <command>`
- * on win32. A directory with any other character is single-quoted (an apostrophe becomes `'\''` in POSIX shells and `''`
- * in PowerShell).
+ * on win32. A directory with any other character is single-quoted (an apostrophe becomes `'\''` in POSIX shells; on win32 each
+ * PowerShell single quote is doubled, `''`).
  */
 export function cdCommand(directory, command, platform = process.platform) {
   if (platform === 'win32') {
-    const word = PLAIN_WIN32_WORD.test(directory) ? directory : `'${directory.replaceAll("'", "''")}'`;
+    const quoted = directory.replaceAll(POWERSHELL_QUOTE, (quote) => quote + quote);
+    const word = PLAIN_WIN32_WORD.test(directory) ? directory : `'${quoted}'`;
     return `cd ${word}; ${command}`;
   }
   const word = PLAIN_WORD.test(directory) ? directory : `'${directory.replaceAll("'", "'\\''")}'`;

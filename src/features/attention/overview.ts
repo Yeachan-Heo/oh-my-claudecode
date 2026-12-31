@@ -24,8 +24,7 @@ import {
   type ProviderStateRecord,
 } from '../../team/provider-state.js';
 import { classifyPane, observePane, paneHasChoiceDialog, type PaneSignals, type PaneState } from '../../team/pane-readiness.js';
-import { readWorkerConversation, type WorkerConversation } from '../../team/worker-conversation.js';
-import { claudeTranscriptPath, readWorkerEntries, type WorkerReadResult } from '../../team/worker-read.js';
+import { claudeTranscriptPath, conversationOf, readWorkerEntries, type ReadConversation, type WorkerReadResult } from '../../team/worker-read.js';
 import type { WorkerInfo, WorkerStatus } from '../../team/types.js';
 import {
   collectAttention,
@@ -91,8 +90,35 @@ const EMPTY_STATUS: WorkerStatus = { state: 'unknown', updated_at: '' };
 type Tail = Awaited<ReturnType<typeof readTranscriptTail>>;
 type Entries = Tail['entries'];
 
-/** A value that a read gives, or `fallback` when the read fails or runs past READ_LIMIT_MS. */
-function bounded<T>(read: () => Promise<T> | T, fallback: T): Promise<T> {
+/** The reads that run at once; a read past this many waits for a slot in line. */
+const READ_CONCURRENCY = 6;
+let readsRunning = 0;
+const readsWaiting: Array<() => void> = [];
+
+/** Takes a read slot, or waits in line for one. */
+function takeReadSlot(): Promise<void> {
+  if (readsRunning < READ_CONCURRENCY) {
+    readsRunning += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveSlot) => {
+    readsWaiting.push(() => resolveSlot());
+  });
+}
+
+/** Hands the slot to the next read in line, or frees it when none waits. */
+function releaseReadSlot(): void {
+  const next = readsWaiting.shift();
+  if (next === undefined) readsRunning -= 1;
+  else next();
+}
+
+/**
+ * A value that a read gives, or `fallback` when the read fails or runs past READ_LIMIT_MS counted from its own start. A read
+ * waits for a slot of READ_CONCURRENCY first; the slot is given back once the read settles or its limit passes.
+ */
+async function bounded<T>(read: () => Promise<T> | T, fallback: T): Promise<T> {
+  await takeReadSlot();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<T>((resolveLimit) => {
     timer = setTimeout(() => resolveLimit(fallback), READ_LIMIT_MS);
@@ -100,7 +126,12 @@ function bounded<T>(read: () => Promise<T> | T, fallback: T): Promise<T> {
   const work = Promise.resolve()
     .then(read)
     .catch(() => fallback);
-  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+  try {
+    return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+    releaseReadSlot();
+  }
 }
 
 function textOrNull(value: unknown): string | null {
@@ -201,7 +232,8 @@ interface WorkerFacts {
   record: ProviderStateRecord | null;
   status: WorkerStatus;
   providerError: WorkerProviderError | null;
-  conversation: WorkerConversation | null;
+  /** The conversation the read follows (see conversationOf), or null when it is not known. */
+  conversation: ReadConversation | null;
   /** The host row of the worker's own session, when the host lists it. */
   host: HostInfo | undefined;
   entries: WorkerReadResult | null;
@@ -221,7 +253,7 @@ async function factsOf(team: LocalTeam, worker: WorkerInfo, hostInfos: HostInfo[
   const cwd = team.cwd;
   const ownership = ownershipOf(team, worker);
   const [conversation, providerLiveness, status, record0, providerError, paneLiveness] = await Promise.all([
-    bounded<WorkerConversation | null>(() => readWorkerConversation(name, worker.name, cwd), null),
+    bounded<ReadConversation | null>(() => conversationOf(team.config, worker, cwd, false).then((found) => found.conversation), null),
     bounded<WorkerProviderLiveness>(() => getWorkerProviderLiveness(name, cwd, team.config.instance_id, worker), 'unknown'),
     bounded<WorkerStatus>(() => readWorkerStatus(name, worker.name, cwd), EMPTY_STATUS),
     bounded<ProviderStateRecord | null>(
@@ -310,7 +342,7 @@ function verdictOf(facts: WorkerFacts, now: number): Verdict {
     return verdict('waiting', `the provider returned ${providerError.error}`, null, timeOf(providerError.at));
   }
   if (status.state === 'blocked' || status.state === 'failed') {
-    const reason = status.reason?.trim() ? status.reason : `the worker reported ${status.state} without a reason`;
+    const reason = textOrNull(status.reason) ?? `the worker reported ${status.state} without a reason`;
     return verdict('waiting', reason, null, timeOf(status.updated_at));
   }
   if (host !== undefined && (host.state === 'working' || host.state === 'idle')) {
@@ -390,7 +422,7 @@ function groupResolver(): (directory: string) => string {
 /**
  * The overview of the agents of this computer: the Claude sessions of the host, the team workers of this directory and of
  * the directories of the teams and the host sessions. With `excludeOffRecord`, the rows, items and questions of a session
- * that was switched off-record are left out and counted in `hidden_off_record`.
+ * that was switched off-record are left out and counted in `hidden_off_record`, and so are the items of the host rows left out.
  */
 export async function collectOverview(options: {
   cwd: string;
@@ -430,7 +462,15 @@ export async function collectOverview(options: {
     ...workers.flatMap(({ team, worker }) => [worker.worktree_path, worker.working_dir, team.cwd]),
   ].filter((directory): directory is string => typeof directory === 'string' && directory !== '' && existsSync(directory));
   const directories = [...new Set(candidates.map((directory) => getWorktreeRoot(directory) ?? directory))];
-  const attention = await collectAttention({ cwd, all: true, env, hasPanel, hostRead: host, directories });
+  const attention = await collectAttention({
+    cwd,
+    all: true,
+    env,
+    hasPanel,
+    hostRead: host,
+    directories,
+    migrateLegacyMissions: false,
+  });
 
   let hiddenFinished = 0;
   let hiddenOffRecord = 0;
@@ -438,11 +478,22 @@ export async function collectOverview(options: {
     workerFacts.flatMap((facts) => (facts.conversation === null ? [] : [facts.conversation.session_id])),
   );
   const rows: OverviewRow[] = [];
+  /** A host row left out as off-record: one without a full id, which cannot be told apart, or one whose session is off. */
+  const hiddenHost = (info: HostInfo): boolean =>
+    excludeOffRecord && (!info.hasFullId || (info.sessionId !== null && isOff(info.sessionId)));
+  // The ids of the host rows left out: their items go too.
+  const hiddenIds = new Set<string>();
+  for (const info of hostInfos) {
+    if (!hiddenHost(info)) continue;
+    if (info.sessionId !== null) hiddenIds.add(info.sessionId);
+    const shortId = textOrNull(info.row.id);
+    if (shortId !== null) hiddenIds.add(shortId);
+  }
 
   for (const info of hostInfos) {
     const { row } = info;
     if (info.sessionId !== null && workerSessionIds.has(info.sessionId)) continue;
-    if (excludeOffRecord && (!info.hasFullId || (info.sessionId !== null && isOff(info.sessionId)))) {
+    if (hiddenHost(info)) {
       hiddenOffRecord += 1;
       continue;
     }
@@ -504,7 +555,11 @@ export async function collectOverview(options: {
 
   const items: AttentionItem[] = [];
   for (const item of attention.items) {
-    if (excludeOffRecord && item.session_id !== null && isOff(item.session_id)) {
+    // An item of an off-record session goes, and so does one of a host row left out. A host item without a session id can
+    // only come from such a row (a row with no id is always left out).
+    const offItem =
+      item.session_id === null ? item.source === 'host' : hiddenIds.has(item.session_id) || isOff(item.session_id);
+    if (excludeOffRecord && offItem) {
       hiddenOffRecord += 1;
       continue;
     }

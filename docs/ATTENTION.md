@@ -25,7 +25,7 @@
 Each row shows:
 
 - `state`: `waiting` (it waits for a person), `dead`, `working`, `idle`, or `unknown`.
-- `since`: the time of the entry that sets the state (the last user message while `working`, the last entry otherwise), or `since unknown`.
+- `since`: for a session, the time of the entry that sets the state (the last user message while `working`, the last entry otherwise). For a team worker, the time its state was written: when it was put to sleep or stopped by a restart, the last entry of its session, its own status, or its provider state. `since unknown` when no such time is known.
 - `waiting_on`: what the row waits for, for example `permission prompt`, `trust dialog`, or `omc team wake <team>`.
 - `last:`: the last answer, one line of at most 200 characters. It comes from the transcript when there is one; a team worker without a transcript shows the last three non-empty lines of its pane.
 
@@ -46,6 +46,7 @@ teams that cannot be read
 ```
 
 - Items of the queue whose source is not the host (ultragoal, missions, recovery) are listed under `also waiting for you`. Host sessions are shown by their row instead.
+- The `also waiting for you` items come from every directory of the listed sessions and teams, not only the current one. An ultragoal goal of a directory with another omc root gets `cd <dir> && omc ultragoal status` as its action, so the command runs in the directory of the goal. A mission takes the action of its session.
 - Team workers are read from their team state; a worker that is parked by a sleep is `idle` and one stopped by a restart is `waiting` until `omc team wake <team>`.
 - A session that has finished (`done`, `failed` or `stopped`) and has no process id, with its last entry older than 24 hours or unreadable, is not listed; it is counted in `N finished sessions not shown`.
 - A session switched off-record is listed with no last answer. The hidden flag `--exclude-off-record` leaves it out and counts it in `N off-record not shown`.
