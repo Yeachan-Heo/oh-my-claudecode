@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { teamCommand } from '../team.js';
+import type { ScaleReleaseResult } from '../../../team/scaling.js';
 
 const releaseMocks = vi.hoisted(() => ({
   readTeamConfig: vi.fn(),
@@ -34,7 +35,7 @@ function teamConfig(workers: string[], lifecycleState?: 'active' | 'shutting_dow
   };
 }
 
-function releaseResult(overrides: Record<string, unknown>) {
+function releaseResult(overrides: Partial<ScaleReleaseResult>): ScaleReleaseResult {
   return {
     ok: true,
     removedWorkers: ['worker-2'],

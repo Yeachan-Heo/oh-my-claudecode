@@ -264,7 +264,7 @@ export interface ScaleDownKeptWorktree {
   reason: string;
 }
 
-/** The release fields (returnedTaskIds, keptWorktrees, releaseRecordPath) are set only when ScaleDownOptions.release was given. */
+/** Without ScaleDownOptions.release the release fields are absent; with it `scaleDown` returns a ScaleReleaseResult. */
 export interface ScaleDownResult {
   ok: true;
   removedWorkers: string[];
@@ -272,6 +272,13 @@ export interface ScaleDownResult {
   returnedTaskIds?: string[];
   keptWorktrees?: ScaleDownKeptWorktree[];
   releaseRecordPath?: string;
+}
+
+/** The result of a release (`release: true`): the release fields are always present. */
+export interface ScaleReleaseResult extends ScaleDownResult {
+  returnedTaskIds: string[];
+  keptWorktrees: ScaleDownKeptWorktree[];
+  releaseRecordPath: string;
 }
 
 export interface ScaleError {
@@ -2087,6 +2094,18 @@ export interface ScaleDownOptions {
  * Sets targeted workers to 'draining' status, waits for them to finish
  * current work (or force kills), then removes tmux panes and updates config.
  */
+export function scaleDownOwned(
+  teamName: string,
+  cwd: string,
+  options: ScaleDownOptions & { release: true },
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleReleaseResult | ScaleError>;
+export function scaleDownOwned(
+  teamName: string,
+  cwd: string,
+  options?: ScaleDownOptions,
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleDownResult | ScaleError>;
 export async function scaleDownOwned(
   teamName: string,
   cwd: string,
@@ -2425,6 +2444,10 @@ export async function scaleDownOwned(
         !identitiesMatch(targetWorkers, activeFence.workers)
       ) {
         return { ok: false, error: "team_mutation_busy" };
+      }
+      // A resumed attempt keeps the worker set it was persisted with; a release needs exactly one of them, before any effect.
+      if (options.release && targetWorkers.length !== 1) {
+        return { ok: false, error: "release_requires_one_worker" };
       }
 
       const markScaleDownFailed = async (reason: string): Promise<void> => {
@@ -3198,6 +3221,18 @@ export async function scaleUp(
 /**
  * Public scale-down facade; force and drain behavior are delegated unchanged.
  */
+export function scaleDown(
+  teamName: string,
+  cwd: string,
+  options: ScaleDownOptions & { release: true },
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleReleaseResult | ScaleError>;
+export function scaleDown(
+  teamName: string,
+  cwd: string,
+  options?: ScaleDownOptions,
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleDownResult | ScaleError>;
 export async function scaleDown(
   teamName: string,
   cwd: string,
