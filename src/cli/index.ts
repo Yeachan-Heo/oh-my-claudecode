@@ -1195,18 +1195,37 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
+  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running')
   .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:
   $ omc update                   Check and install updates
   $ omc update --check           Only check, don't install
   $ omc update --force           Force reinstall
-  $ omc update --standalone      Force npm update in plugin context`)
+  $ omc update --standalone      Force npm update in plugin context
+  $ omc update --agents          Update the idle agent CLIs (add --check to only list them)`)
   .action(async (options) => {
     if (options.background) {
       // Started detached by the standalone SessionStart hook: prints nothing, and silentAutoUpdate() writes its own log.
       // It repeats the opt-in and security checks and takes the update lock.
       await silentAutoUpdate().catch(() => null);
+      return;
+    }
+    if (options.agents) {
+      const { updateAgents } = await import('../features/agent-cli-updates/install.js');
+      let result: Awaited<ReturnType<typeof updateAgents>>;
+      try {
+        result = await updateAgents({ check: Boolean(options.check) });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(chalk.red(`Update failed: ${message}`));
+        process.exit(1);
+      }
+      for (const line of result.lines) {
+        if (result.failed) console.error(line);
+        else if (!options.quiet) console.log(line);
+      }
+      if (result.failed) process.exit(1);
       return;
     }
     if (!options.quiet) {

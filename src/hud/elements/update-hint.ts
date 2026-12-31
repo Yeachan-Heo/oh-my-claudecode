@@ -120,7 +120,7 @@ export function renderUpdateHints(input: UpdateHintInput): string[] {
   }
 
   const agentLine = input.agentCliUpdates ? updatesLine(input.agentCliUpdates) : null;
-  if (agentLine) lines.push(`${YELLOW}${BOLD}[!] ${agentLine}${RESET}`);
+  if (agentLine) lines.push(`${YELLOW}${BOLD}[!] ${agentLine} - paste: ! omc update --agents${RESET}`);
 
   return lines;
 }

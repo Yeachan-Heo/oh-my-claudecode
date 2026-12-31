@@ -268,13 +268,13 @@ describe('agent CLI update switch', () => {
         createMinimalConfig(),
       ),
     );
-    expect(shown).toContain('[!] codex 0.180.0 (installed 0.177.0)');
-    expect(shown).not.toContain('omc update --agents');
+    expect(shown).toContain('[!] codex 0.180.0 (installed 0.177.0) - paste: ! omc update --agents');
 
     const off = stripAnsi(
       await render(createMinimalContext({ agentCliUpdates: null }), createMinimalConfig()),
     );
     expect(off).not.toContain('installed 0.177.0');
+    expect(off).not.toContain('omc update --agents');
   });
 });
 

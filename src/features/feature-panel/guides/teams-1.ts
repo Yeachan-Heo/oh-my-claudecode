@@ -186,11 +186,12 @@ export const guide: GuideFile = {
       does: 'At most once a day, OMC looks up the newest version of each agent program a team used in the last 30 days, such as Codex or Gemini, and compares it with the installed one; an agent the last check did not cover is checked at once. The status line names what is behind.',
       when: 'You start teams with Codex or Gemini and want to hear about a newer release without checking each program by hand.',
       example: 'Codex 0.180.0 is published and 0.177.0 is installed, so the status line shows: codex 0.180.0 (installed 0.177.0).',
-      after: 'Nothing updates itself; you update each program with its own command. The check runs after a team or session start, at most once a day, and at once for an agent the last check did not cover. A program no longer installed drops off the list. An unreadable source keeps the last answer. Claude Code is not checked here.',
+      after: 'Run omc update --agents to update the programs that are not running. The check runs after a team or session start, at most once a day, and at once for an agent the last check did not cover. A program no longer installed drops off the list. An unreadable source keeps the last answer. Claude Code is not checked here.',
       with: [],
     },
   },
   options: {
+    OMC_AGENT_CLI_AUTO_UPDATE: 'Off unless OMC_AGENT_CLI_AUTO_UPDATE=1 is set together with OMC_AGENT_CLI_UPDATE_CHECK=1. Then an out-of-date agent program that is not running is updated after the check finds it. On Windows only the install command is printed.',
     OMC_HOST_LOAD_GATE_DISABLED: 'For a start that must go through although the check is set to refuse. Set OMC_HOST_LOAD_GATE_DISABLED=1 in your terminal; any value counts, even 0. Remove it afterwards, or no later start is checked.',
     OMC_KEEP_TEAMS_AFTER_RESTART: 'Off by default. Set it to 1 and the cleanup of an old session leaves its team in place while the computer shuts down and after it restarted. Off, the team is shut down. On macOS and Windows it works only after the restart.',
     OMC_TEAM_ALLOW_KILL_CURRENT_SESSION: 'For people who work inside the team\'s own tmux session and want cleanup to close it. Your terminal there closes as well, with everything that runs in it. Off, cleanup refuses to end the session you are in.',

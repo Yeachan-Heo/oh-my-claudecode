@@ -924,7 +924,7 @@ const features: FeatureEntry[] = [
     id: 'agent-cli-updates',
     group: 'teams',
     title: 'Check agent programs for new versions',
-    summary: 'Shows the agent programs your teams use that have a newer version. Nothing updates itself.',
+    summary: 'Shows agent programs your teams use with a newer version. OMC_AGENT_CLI_AUTO_UPDATE=1 updates them.',
     switch: { kind: 'env', env: 'OMC_AGENT_CLI_UPDATE_CHECK', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1053,6 +1053,22 @@ const settings: SettingEntry[] = [
     feature: 'acp',
   },
   // agent CLI version check
+  {
+    kind: 'option',
+    name: 'OMC_AGENT_CLI_AUTO_UPDATE',
+    feature: 'agent-cli-updates',
+    title: 'Update agent programs by themselves',
+    summary: 'Updates an out-of-date agent program by itself when it is not running, after the check finds it.',
+    switch: { kind: 'env', env: 'OMC_AGENT_CLI_AUTO_UPDATE', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'Runs the install command of each out-of-date agent program that is not running. On Windows it only prints the command.',
+      },
+    ],
+  },
   {
     kind: 'value',
     name: 'OMC_UPDATE_REGISTRY_BASE',

@@ -42,7 +42,7 @@ function input(workers: PreflightInput['workers']): PreflightInput {
 const claudeWorkers: PreflightInput['workers'] = [{ name: 'worker-1', agentType: 'claude' }];
 
 function rootCheck(env: NodeJS.ProcessEnv, workers = claudeWorkers) {
-  return localFindings(input(workers), { env, platform: 'linux', uid: 0 });
+  return localFindings(input(workers), { env, platform: 'linux', uid: 0, agentCliUpdating: false });
 }
 
 const SECRET = 'sekret-9d1c';
@@ -72,7 +72,10 @@ function requiresCheck(
   env: NodeJS.ProcessEnv,
   worktrees = false,
 ): PreflightFinding[] {
-  return localFindings({ teamName: 'team', cwd: dir, worktrees, workers, missingBinaries: [] }, { env, platform: 'linux', uid: 1000 });
+  return localFindings(
+    { teamName: 'team', cwd: dir, worktrees, workers, missingBinaries: [] },
+    { env, platform: 'linux', uid: 1000, agentCliUpdating: false },
+  );
 }
 
 function codesOf(findings: PreflightFinding[]): string[] {
@@ -202,7 +205,7 @@ describe('start preflight: requires section', () => {
     const onRoot = (env: NodeJS.ProcessEnv) =>
       localFindings(
         { teamName: 'team', cwd: dir, worktrees: false, workers: [claudeWorker], missingBinaries: [] },
-        { env: hostEnv(dir, env), platform: 'linux', uid: 0 },
+        { env: hostEnv(dir, env), platform: 'linux', uid: 0, agentCliUpdating: false },
       );
     expect(codesOf(onRoot({ OMC_TEAM_PREFLIGHT_SKIP: 'env_missing' }))).toEqual(['claude_root_bypass']);
     // Skipping the root refusal leaves the missing variable blocking the start.
@@ -231,7 +234,7 @@ describe('start preflight: claude as root', () => {
   });
 
   it('reports nothing for the same worker on a regular user', () => {
-    expect(localFindings(input(claudeWorkers), { env: {}, platform: 'linux', uid: 1000 })).toEqual([]);
+    expect(localFindings(input(claudeWorkers), { env: {}, platform: 'linux', uid: 1000, agentCliUpdating: false })).toEqual([]);
   });
 
   it('reports nothing on root when the workers run under the guarded profile', () => {
@@ -402,7 +405,7 @@ describe('start preflight: model and effort of each worker', () => {
 
   it('carries the worker lines into the error that blocks the start', () => {
     const blocked: PreflightInput = { ...input([codexWorker]), missingBinaries: [{ agentType: 'codex', reason: 'not on PATH.' }] };
-    const findings = localFindings(blocked, { env: {}, platform: 'linux', uid: 1000 });
+    const findings = localFindings(blocked, { env: {}, platform: 'linux', uid: 1000, agentCliUpdating: false });
     const workers: PreflightWorker[] = [
       { name: 'worker-2', agent_type: 'codex', role: 'executor', model: 'gpt-5.5', effort: 'high', effort_source: 'role' },
     ];
@@ -454,6 +457,32 @@ describe('start preflight: effort of a Claude worker by backend', () => {
     ]);
     expect(formatPreflight(2, [], env, workers)).toContain('  worker-1: claude critic, model default of the CLI, effort unknown, because OMC_TEAM_EXECUTION_BACKEND is invalid');
     expect(JSON.stringify(workers)).not.toContain('low');
+  });
+});
+
+describe('start preflight: agent CLI update', () => {
+  const updating = { env: {}, platform: 'linux' as const, uid: 1000, agentCliUpdating: true };
+
+  it('warns with the update lines while an agent CLI update holds the lock, and does not block the start', () => {
+    const findings = localFindings(input(claudeWorkers), updating);
+    expect(findings).toEqual([
+      {
+        level: 'warning',
+        code: 'agent_cli_updating',
+        message: 'An agent CLI update is running.',
+        fix: 'Wait until omc update --agents finishes.',
+      },
+    ]);
+    expect(() => assertNoPreflightProblems(input(claudeWorkers), findings, {})).not.toThrow();
+  });
+
+  it('removes the warning when OMC_TEAM_PREFLIGHT_SKIP names agent_cli_updating', () => {
+    const env = { OMC_TEAM_PREFLIGHT_SKIP: 'agent_cli_updating' };
+    expect(localFindings(input(claudeWorkers), { ...updating, env })).toEqual([]);
+  });
+
+  it('reports nothing when no agent CLI update holds the lock', () => {
+    expect(localFindings(input(claudeWorkers), { ...updating, agentCliUpdating: false })).toEqual([]);
   });
 });
 

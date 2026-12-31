@@ -3,20 +3,23 @@
  *
  * A team start records the agents it used. A detached child reads the installed and latest version of each agent used in
  * the last 30 days: at most once a day, and at once for an agent the last check did not cover. The HUD shows the agents
- * that are behind; the team start does not show them.
+ * that are behind; the team start does not show them. With OMC_AGENT_CLI_AUTO_UPDATE=1 the detached child updates them
+ * instead (install.ts).
  */
 
 import { spawn, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isAutoUpdateDisabled } from '../../lib/security-config.js';
 import { probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
-import { isBuiltinAgentType, type BuiltinAgentType } from '../../team/providers.js';
+import { BUILTIN_AGENT_TYPES, isBuiltinAgentType, type BuiltinAgentType } from '../../team/providers.js';
 import { childEnv } from '../../utils/windows-search.js';
 import { defaultReleaseDeps, isReleaseSourceAgent, latestRelease, type ReleaseDeps } from './releases.js';
 import { readAgentCliUpdateState, updateAgentCliUpdateState, type AgentCliUpdateState, type AgentCliVersions } from './state.js';
 
 export const AGENT_CLI_UPDATE_CHECK_ENV = 'OMC_AGENT_CLI_UPDATE_CHECK';
+export const AGENT_CLI_AUTO_UPDATE_ENV = 'OMC_AGENT_CLI_AUTO_UPDATE';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const USED_WINDOW_MS = 30 * DAY_MS;
@@ -26,6 +29,10 @@ export interface AgentCliCheckOptions {
   now?: number;
   probe?: (agent: BuiltinAgentType) => CliProbeResult;
   release?: ReleaseDeps;
+  /** Runs even when OMC_AGENT_CLI_UPDATE_CHECK is off: the manual `omc update --agents` check. */
+  force?: boolean;
+  /** Checks these agents instead of the ones used in the last 30 days. */
+  agents?: readonly BuiltinAgentType[];
 }
 
 export interface AgentCliSpawnChild {
@@ -37,6 +44,10 @@ export type AgentCliSpawn = (command: string, args: string[], options: SpawnOpti
 
 export function agentCliUpdateCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[AGENT_CLI_UPDATE_CHECK_ENV] === '1';
+}
+
+export function agentCliAutoUpdateEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[AGENT_CLI_AUTO_UPDATE_ENV] === '1';
 }
 
 /** Records that a team start used these agents. Built-in names only; custom providers have no source. */
@@ -60,9 +71,18 @@ function checkTargets(state: AgentCliUpdateState, now: number): BuiltinAgentType
     .map(([agent]) => agent as BuiltinAgentType);
 }
 
+/**
+ * The agents `omc update --agents` checks: the ones a team used in the last 30 days, or when there are none, every built-in
+ * agent with a release source (the ones not installed drop out of the check).
+ */
+export function manualCheckTargets(state: AgentCliUpdateState, now: number): BuiltinAgentType[] {
+  const used = checkTargets(state, now);
+  return used.length > 0 ? used : BUILTIN_AGENT_TYPES.filter((agent) => isReleaseSourceAgent(agent));
+}
+
 // A release candidate keeps its suffix (0.180.0-alpha.1). cursor adds a build hash after its date (2026.12.29-c9d2c23) that
 // the registry does not list, so only the date is kept for cursor.
-function installedVersion(agent: BuiltinAgentType, result: CliProbeResult): string | undefined {
+export function installedVersion(agent: BuiltinAgentType, result: CliProbeResult): string | undefined {
   const version = /\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?/.exec(result.version ?? '')?.[0];
   if (version === undefined) return undefined;
   return agent === 'cursor' ? version.replace(/-.*$/, '') : version;
@@ -73,9 +93,9 @@ function installedVersion(agent: BuiltinAgentType, result: CliProbeResult): stri
  * longer used, loses its entry. A source that cannot be read keeps the previous entry.
  */
 export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Promise<void> {
-  const { env = process.env, now = Date.now(), probe = probeTeamCli, release = defaultReleaseDeps } = options;
-  if (!agentCliUpdateCheckEnabled(env)) return;
-  const targets = checkTargets(readAgentCliUpdateState(), now);
+  const { env = process.env, now = Date.now(), probe = probeTeamCli, release = defaultReleaseDeps, force = false, agents } = options;
+  if (!force && !agentCliUpdateCheckEnabled(env)) return;
+  const targets = agents ? [...agents] : checkTargets(readAgentCliUpdateState(), now);
   // Null means not installed: the entry is removed. A missing key means the probe or the source failed: the entry stays.
   const results: Record<string, AgentCliVersions | null> = {};
   for (const agent of targets) {
@@ -118,8 +138,11 @@ function builtCheckPath(): string | undefined {
   }
 }
 
-function childSource(check: string): string {
-  return `import(${JSON.stringify(pathToFileURL(check).href)}).then((m) => m.runAgentCliCheck()).catch(() => {});`;
+// With auto update the child calls updateAgents, which checks the versions itself first, so the check runs once.
+function childSource(check: string, autoUpdate: boolean): string {
+  if (!autoUpdate) return `import(${JSON.stringify(pathToFileURL(check).href)}).then((m) => m.runAgentCliCheck()).catch(() => {});`;
+  const install = pathToFileURL(join(dirname(check), 'install.js')).href;
+  return `import(${JSON.stringify(install)}).then((m) => m.updateAgents({ auto: true })).catch(() => {});`;
 }
 
 /**
@@ -143,9 +166,11 @@ export function scheduleAgentCliCheck(options: { env?: NodeJS.ProcessEnv; now?: 
   if (!dailyDue && !newAgent) return false;
   const check = checkPath ?? builtCheckPath();
   if (check === undefined) return false;
+  // The auto update is skipped where security config disables it: the child then only checks.
+  const autoUpdate = agentCliAutoUpdateEnabled(env) && !isAutoUpdateDisabled();
   updateAgentCliUpdateState((current) => ({ ...current, checkedAt: now, checkedAgents: targets }));
   try {
-    const child = spawnFn(process.execPath, ['--input-type=module', '-e', childSource(check)], {
+    const child = spawnFn(process.execPath, ['--input-type=module', '-e', childSource(check, autoUpdate)], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
