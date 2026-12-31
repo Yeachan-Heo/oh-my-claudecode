@@ -951,15 +951,15 @@ const features: FeatureEntry[] = [
   {
     id: 'daemon-handoff',
     group: 'long-running',
-    title: 'Keep omc wait up to date',
-    summary: 'After an OMC update, omc wait in the background switches to the installed version by itself.',
+    title: 'Keep background daemons up to date',
+    summary: 'After an OMC update, background omc wait, event-watch and pr-watch daemons switch to the installed version.',
     switch: { kind: 'env', env: 'OMC_DAEMON_HANDOFF', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'After an update, omc wait checks that the new version loads, starts a new copy of itself and ends. If the new copy does not start, the old one keeps running.',
+        text: 'After an update, each background daemon checks that the new version loads, starts a new copy of itself and ends. If the new copy does not start, the old one keeps running.',
       },
       {
         kind: 'writes-files',
@@ -1090,6 +1090,10 @@ const settings: SettingEntry[] = [
 ];
 
 const internal: GroupFile['internal'] = [
+  {
+    name: 'OMC_DAEMON_DETACHED',
+    reason: 'Set by omc on the detached event-watch process it starts itself; the user does not set it.',
+  },
   {
     name: 'OMC_ESCALATION_ENABLED',
     reason: retiredReason('OMC_ESCALATION_ENABLED'),
