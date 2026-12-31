@@ -363,16 +363,20 @@ function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunk
 }
 
 /** The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. */
-function inheritedLines(repoRoot: string, commit: string, tip: string): Set<string> {
-  const lines = new Set<string>();
+function inheritedLines(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
+  const lines = new Map<string, Set<string>>();
   for (const [path, { to }] of changedPaths(repoRoot, `${commit}^`, commit)) {
     if (!to.mode.startsWith('100') || !hasPath(repoRoot, tip, path)) continue;
+    const header = git(
+      repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames',
+      '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', `${commit}^`, commit, '--', path,
+    ).toString('utf-8').split('\n')[0]!;
     let mine = false;
     for (const line of git(
       repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', path,
     ).toString('utf-8').split('\n')) {
       if (line.startsWith('\t')) {
-        if (mine) lines.add(line.trim());
+        if (mine) lines.set(header, (lines.get(header) ?? new Set()).add(line.trim()));
       } else if (/^[0-9a-f]{40,64} \d+ \d+/.test(line)) mine = line.startsWith(`${commit} `);
     }
   }
@@ -390,18 +394,19 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   const [added, notInLeader, own] = [[base, tip], [leaderSha, tip], [`${commit}^`, commit]]
     .map(([from, to]) => addedByFile(repoRoot, from!, to!, 0, [], true)) as [LinesByFile, LinesByFile, LinesByFile];
   const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
-  let inherited: Set<string> | undefined;
+  let inherited: Map<string, Set<string>> | undefined;
   // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
   // A blank line has no text that could match: blame alone tells whether the worker has it from the commit.
-  const isInherited = (line: string, others: string[]): boolean => (
+  const isInherited = (file: string, line: string, others: string[]): boolean => (
     (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other)))
-      && (inherited ??= inheritedLines(repoRoot, commit, tip)).has(line)
+      && (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
   );
   return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
     const lines = own.get(file)?.flat() ?? [];
     if (line !== '' && !word(line) && lines.some(word)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
-      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(line, lines));
+      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha))
+        || isInherited(file, line, lines));
   });
 }
 
@@ -452,15 +457,16 @@ function samePlace(mine: Place, theirs: Place): boolean {
 const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$]+/gu));
 
 /**
- * Whether `mine` has an edited form of a line that `theirs` adds: more than half of its words are the same, and one of
- * them is not in the leader's file, which has only common words such as `const` in both. Equal lines are not edited.
+ * Whether `mine` has an edited form of a line that `theirs` adds: more than half of its words are the same. Equal lines
+ * are not edited. The shared words need not be new to the leader's file: an identifier such as `limit` can occur in
+ * another function already.
  */
-function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
+function editsLineOf(mine: Place, theirs: Place): boolean {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
   const lines = added(mine);
   return added(theirs).filter((line) => !lines.includes(line)).map(wordsOf).some((words) => lines.map(wordsOf).some((own) => {
     const shared = Array.from(words).filter((word) => own.has(word));
-    return shared.length * 2 > words.size && shared.some((word) => !known.has(word));
+    return shared.length * 2 > words.size;
   }));
 }
 
@@ -478,10 +484,8 @@ function editsHunksOf(
 ): boolean {
   const pairs = mine.flatMap((own) => hunks.filter((theirs) => samePlace(own, theirs)).map((theirs) => [own, theirs] as const));
   if (pairs.length === 0) return false;
-  const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
-  const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
-  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known) || editsWordless(own, theirs));
+  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs) || editsWordless(own, theirs));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
@@ -581,9 +585,7 @@ function addsEditedCopy(repoRoot: string, formerTip: string, base: string, tip: 
   const pairs = hunksOf(repoRoot, base, tip, path).flatMap((mine) => hunksOf(repoRoot, base, formerTip, path)
     .filter((theirs) => mine.start <= theirs.end && theirs.start <= mine.end).map((theirs) => [mine, theirs] as const));
   if (pairs.length === 0) return false;
-  const { mode, sha } = changedPaths(repoRoot, base, tip).get(path)!.from;
-  const known = wordsOf(/^100/.test(mode) ? git(repoRoot, 'cat-file', 'blob', sha).toString('utf-8') : '');
-  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known));
+  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs));
 }
 
 /**

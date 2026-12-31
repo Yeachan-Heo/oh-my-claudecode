@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { editsPlaceOf, movesLinesOf, remerge } from '../undone-change.js';
+import { editsPlaceOf, keepsLinesOf, movesLinesOf, remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
@@ -191,6 +191,32 @@ describe('remerge', () => {
     const objects = git('count-objects', '-v');
     expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe('altered');
     expect(git('count-objects', '-v')).toBe(objects);
+  });
+
+  it('recognizes an edited dropped addition whose identifiers are already elsewhere in the leader file', () => {
+    const body = (addition?: string): string => {
+      const lines = text().trimEnd().split('\n');
+      if (addition !== undefined) lines.splice(14, 0, addition);
+      return `${lines.join('\n')}\nfunction other() {\n  const limit = 1;\n  return limit;\n}\n`;
+    };
+    base = commit({ 'src/a.txt': body() });
+    const dropped = commit({ 'src/a.txt': body('const limit = 100;') });
+    commit({ 'src/a.txt': body() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const tip = commit({ 'src/a.txt': body('const limit = 250;') });
+    expect(editsPlaceOf(repo, dropped, git('rev-parse', 'lead'), base, tip)).toBe(true);
+  });
+
+  it('scopes inherited blank-line provenance to the file of the dropped commit', () => {
+    base = commit({ 'x.txt': 'alpha\nbeta\n', 'y.txt': 'gamma\ndelta\n' });
+    const dropped = commit({ 'x.txt': 'alpha\n\nbeta\n', 'y.txt': 'gamma\n\ndelta\n' });
+    const cleared = commit({ 'x.txt': 'alpha\nbeta\n' });
+    git('checkout', '-q', '-b', 'worker', cleared);
+    const tip = commit({ 'x.txt': 'alpha\n\nbeta edited\n' });
+    git('checkout', '-q', 'lead');
+    git('reset', '-q', '--hard', base);
+    const leader = commit({ 'y.txt': 'gamma\n\ndelta\n' });
+    expect(keepsLinesOf(repo, dropped, base, leader, tip)).toBe(false);
   });
 
   it.each([
