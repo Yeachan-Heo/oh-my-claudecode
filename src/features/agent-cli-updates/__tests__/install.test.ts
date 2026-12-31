@@ -25,7 +25,9 @@ const LOCK_NAME = 'agent-cli-update.lock';
 const NPM_ROOT = '/usr/lib/node_modules';
 const CODEX_REAL = '/usr/lib/node_modules/@openai/codex/bin/codex';
 const GEMINI_REAL = '/usr/lib/node_modules/@google/gemini-cli/bin/gemini.js';
-const VOLTA_CODEX = '/home/u/.volta/tools/image/node/22/lib/node_modules/@openai/codex/bin/codex';
+const VOLTA_SHIM = '/home/u/.volta/bin/volta-shim';
+const VOLTA_CELLAR = '/opt/homebrew/Cellar/volta/1.1.1/bin/volta-shim';
+const MISE_CELLAR = '/opt/homebrew/Cellar/mise/2026.12.1/bin/mise';
 const OK: CommandResult = { status: 0, stderr: '' };
 const UP_TO_DATE = 'All agent CLIs are up to date.';
 const CODEX_SKIPPED = 'codex: skipped, it is running; run omc update --agents again when it is idle';
@@ -111,12 +113,14 @@ beforeEach(() => {
     OMC_HOME: process.env.OMC_HOME,
     CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
     OMC_SECURITY: process.env.OMC_SECURITY,
+    PNPM_HOME: process.env.PNPM_HOME,
   };
   process.env.HOME = tmp;
   process.env.USERPROFILE = tmp;
   process.env.OMC_HOME = join(tmp, 'omc');
   process.env.CLAUDE_CONFIG_DIR = join(tmp, 'claude');
   delete process.env.OMC_SECURITY;
+  delete process.env.PNPM_HOME;
   clearSecurityConfigCache();
   versions = {};
 });
@@ -132,37 +136,48 @@ afterEach(() => {
 
 describe('updatePlan', () => {
   it('installs an npm global program with npm', () => {
-    expect(updatePlan('codex', CODEX_REAL, '0.177.0', NPM_ROOT)).toEqual(['npm', 'install', '-g', '@openai/codex@latest']);
+    expect(updatePlan('codex', '/usr/bin/codex', CODEX_REAL, '0.177.0', NPM_ROOT)).toEqual(['npm', 'install', '-g', '@openai/codex@latest']);
   });
 
   it('uses the package of opencode by its major version', () => {
-    expect(updatePlan('opencode', '/usr/lib/node_modules/opencode-ai/bin/opencode', '1.9.0', NPM_ROOT)).toEqual(['npm', 'install', '-g', 'opencode-ai@latest']);
-    expect(updatePlan('opencode', '/usr/lib/node_modules/@opencode/cli/bin/opencode', '2.1.0', NPM_ROOT)).toEqual(['npm', 'install', '-g', '@opencode/cli@latest']);
+    expect(updatePlan('opencode', '/usr/bin/opencode', '/usr/lib/node_modules/opencode-ai/bin/opencode', '1.9.0', NPM_ROOT)).toEqual(['npm', 'install', '-g', 'opencode-ai@latest']);
+    expect(updatePlan('opencode', '/usr/bin/opencode', '/usr/lib/node_modules/@opencode/cli/bin/opencode', '2.1.0', NPM_ROOT)).toEqual(['npm', 'install', '-g', '@opencode/cli@latest']);
   });
 
   it('upgrades a Homebrew formula and a Homebrew cask', () => {
-    expect(updatePlan('codex', '/opt/homebrew/Cellar/codex/0.177.0/bin/codex', '0.177.0')).toEqual(['brew', 'upgrade', 'codex']);
-    expect(updatePlan('codex', '/opt/homebrew/Caskroom/codex/0.177.0/bin/codex', '0.177.0')).toEqual(['brew', 'upgrade', '--cask', 'codex']);
+    expect(updatePlan('codex', '/opt/homebrew/bin/codex', '/opt/homebrew/Cellar/codex/0.177.0/bin/codex', '0.177.0')).toEqual(['brew', 'upgrade', 'codex']);
+    expect(updatePlan('codex', '/opt/homebrew/bin/codex', '/opt/homebrew/Caskroom/codex/0.177.0/bin/codex', '0.177.0')).toEqual(['brew', 'upgrade', '--cask', 'codex']);
   });
 
   it('upgrades openhands installed by uv', () => {
-    expect(updatePlan('openhands', '/root/.local/share/uv/tools/openhands/bin/openhands', '1.0.0')).toEqual(['uv', 'tool', 'upgrade', 'openhands']);
+    expect(updatePlan('openhands', '/root/.local/bin/openhands', '/root/.local/share/uv/tools/openhands/bin/openhands', '1.0.0')).toEqual(['uv', 'tool', 'upgrade', 'openhands']);
   });
 
-  it('gives no command for a program another tool installed', () => {
-    expect(updatePlan('codex', VOLTA_CODEX, '0.177.0', NPM_ROOT)).toBeUndefined();
-    expect(updatePlan('codex', VOLTA_CODEX, '0.177.0')).toBeUndefined();
+  it.each([
+    ['mise from Homebrew', '/home/u/.local/share/mise/shims/codex', MISE_CELLAR],
+    ['mise without Homebrew', '/home/u/.local/share/mise/shims/codex', '/home/u/.local/bin/mise'],
+    ['Volta from Homebrew', '/home/u/.volta/bin/codex', VOLTA_CELLAR],
+    ['Volta', '/home/u/.volta/bin/codex', VOLTA_SHIM],
+    ['a pnpm global script', '/home/u/.local/share/pnpm/codex', '/home/u/.local/share/pnpm/codex'],
+    ['a pnpm global script on macOS', '/Users/u/Library/pnpm/codex', '/Users/u/Library/pnpm/codex'],
+  ])('gives no command for %s', (_name, binaryPath, realPath) => {
+    expect(updatePlan('codex', binaryPath, realPath, '0.177.0', NPM_ROOT)).toBeUndefined();
+  });
+
+  it('gives no command for a program in PNPM_HOME', () => {
+    process.env.PNPM_HOME = '/opt/pnpm';
+    expect(updatePlan('codex', '/opt/pnpm/codex', '/opt/pnpm/codex', '0.177.0')).toBeUndefined();
   });
 
   it('uses the own update command of an agent in the table and gives none for the rest', () => {
-    expect(updatePlan('cursor', '/root/.local/share/cursor-agent/versions/1.2/cursor-agent', '2026.12.29')).toEqual(['cursor-agent', 'update']);
-    expect(updatePlan('antigravity', '/home/u/.local/bin/agy', '1.0.0')).toEqual(['agy', 'update']);
-    expect(updatePlan('gemini', '/home/u/bin/gemini', '1.2.0')).toBeUndefined();
+    expect(updatePlan('cursor', '/root/.local/bin/cursor-agent', '/root/.local/share/cursor-agent/versions/1.2/cursor-agent', '2026.12.29')).toEqual(['cursor-agent', 'update']);
+    expect(updatePlan('antigravity', '/home/u/.local/bin/agy', '/home/u/.local/bin/agy', '1.0.0')).toEqual(['agy', 'update']);
+    expect(updatePlan('gemini', '/home/u/bin/gemini', '/home/u/bin/gemini', '1.2.0')).toBeUndefined();
   });
 
   it('gives codex its own update command from 0.126.0 on', () => {
-    expect(updatePlan('codex', '/home/u/bin/codex', '0.177.0')).toEqual(['codex', 'update']);
-    expect(updatePlan('codex', '/home/u/bin/codex', '0.125.0')).toBeUndefined();
+    expect(updatePlan('codex', '/home/u/bin/codex', '/home/u/bin/codex', '0.177.0')).toEqual(['codex', 'update']);
+    expect(updatePlan('codex', '/home/u/bin/codex', '/home/u/bin/codex', '0.125.0')).toBeUndefined();
   });
 });
 
@@ -315,9 +330,12 @@ describe('updateAgents', () => {
     expect(log).toContain('codex: updated 0.177.0 -> 0.180.0');
   });
 
-  it('gives the message and no command for a program another tool installed', async () => {
+  it.each([
+    ['Volta', VOLTA_SHIM],
+    ['mise from Homebrew', MISE_CELLAR],
+  ])('gives the message and no command for a program installed by %s', async (_name, realPath) => {
     seed({ codex: { installed: '0.177.0', latest: '0.180.0' } });
-    const { deps, runs } = makeDeps(undefined, { realpath: () => VOLTA_CODEX, npmGlobalRoot: () => undefined });
+    const { deps, runs } = makeDeps(undefined, { realpath: () => realPath, npmGlobalRoot: () => undefined });
     expect(await updateAgents({}, deps)).toEqual({ lines: ['codex: installed by another tool; update it there'], failed: false });
     expect(runs).toEqual([]);
   });

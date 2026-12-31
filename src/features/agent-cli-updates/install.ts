@@ -188,11 +188,22 @@ function windowsUpdateCommand(agent: BuiltinAgentType, installed: string): strin
   return ownUpdate(agent, installed)?.join(' ');
 }
 
+/** True when mise, Volta or pnpm installed the program: its file is their shim or their script, so no update command fits. */
+function managedByOtherTool(binaryPath: string, realPath: string): boolean {
+  const name = normalize(realPath).split('/').pop();
+  if (name === 'mise' || name === 'volta-shim') return true;
+  const path = normalize(binaryPath);
+  const pnpmHome = process.env.PNPM_HOME;
+  if (pnpmHome && path.startsWith(`${normalize(pnpmHome).replace(/\/+$/, '')}/`)) return true;
+  return path.includes('/shims/') || path.includes('/.volta/') || path.includes('/pnpm/');
+}
+
 /**
  * The command that updates the agent, as an argv, or undefined when another tool installed it (Volta, mise, pnpm, bun) or
  * no command is known.
  */
-export function updatePlan(agent: BuiltinAgentType, realPath: string, installed: string, npmRoot?: string): string[] | undefined {
+export function updatePlan(agent: BuiltinAgentType, binaryPath: string, realPath: string, installed: string, npmRoot?: string): string[] | undefined {
+  if (managedByOtherTool(binaryPath, realPath)) return undefined;
   const layout = layoutOf(realPath, npmRoot);
   switch (layout.kind) {
     case 'npm': {
@@ -310,7 +321,7 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
       }
       const binaryPath = probed.path;
       const realPath = deps.realpath(binaryPath);
-      const argv = updatePlan(agent, realPath, installed, npmRoot);
+      const argv = updatePlan(agent, binaryPath, realPath, installed, npmRoot);
       if (argv === undefined) {
         lines.push(`${agent}: installed by another tool; update it there`);
         continue;
