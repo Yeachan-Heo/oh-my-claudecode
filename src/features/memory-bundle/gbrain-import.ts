@@ -1,7 +1,7 @@
 /**
  * Imports gbrain pages into the project wiki (`omc memory import --from gbrain`). The listing comes from `gbrain list`, each page from
  * `gbrain get --json`. A preview only counts; `--apply` writes pages, oldest update first, up to a limit. The state file
- * `<omcRoot>/state/memory-import/gbrain.json` records every page taken in, by source, slug and update time, so a repeat run takes the
+ * `<memory .omc>/state/memory-import/gbrain.json` records every page taken in, by source, slug and update time, so a repeat run takes the
  * next pages and a changed page is taken again. Pages under the publish prefix are never read: they are this project's own exports.
  *
  * A written page carries the sources tag `import:gbrain:<digest>` of its gbrain page. A later run replaces that page when gbrain changed
@@ -14,7 +14,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   appendLogUnsafe,
   extractWikiLinkNames,
@@ -28,6 +27,7 @@ import {
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type GbrainCommandResult, type GbrainCommandRunner, runGbrainCommand } from '../memory-publish/gbrain.js';
 import { GBRAIN_IMPORT_SOURCE_PREFIX } from '../memory-publish/queue.js';
+import { memoryOmcRootOf } from './collect.js';
 import { importText, normalizedDigest } from './imported.js';
 
 /** Pages taken per run when `--limit` is not given. */
@@ -161,7 +161,7 @@ function sourceTagOf(page: ListedPage): string {
 }
 
 function stateFile(projectRoot: string): string {
-  return join(getOmcRoot(projectRoot), 'state', 'memory-import', 'gbrain.json');
+  return join(memoryOmcRootOf(projectRoot), 'state', 'memory-import', 'gbrain.json');
 }
 
 /**

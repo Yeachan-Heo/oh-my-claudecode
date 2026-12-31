@@ -63,9 +63,18 @@ export interface WikiPageFrontmatter {
   recall?: boolean;
   /** The approved text the recall hook injects for this page */
   recall_summary?: string;
+  /** Who wrote the page: the owner, an agent, an import or the team */
+  origin?: WikiOrigin;
+  /** Short quote or link the page rests on */
+  evidence?: string;
+  /** Files, issue numbers or components the page is about; matched exactly */
+  about?: string[];
   /** Raw frontmatter lines of keys this version does not know, written back unchanged */
   extra?: string[];
 }
+
+/** Who wrote a page. */
+export type WikiOrigin = 'owner' | 'agent' | 'imported' | 'team';
 
 /** Lifecycle of a page: active, replaced by another page, or withdrawn. */
 export type WikiLifecycle = 'active' | 'superseded' | 'withdrawn';

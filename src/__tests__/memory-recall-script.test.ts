@@ -77,6 +77,14 @@ describe('scripts/memory-recall.mjs', () => {
     expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
   });
 
+  it('keeps the recall off when OMC_MEMORY_RECALL=off is set beside OMC_MEMORY=1', () => {
+    const cwd = tempDir('recall-script-umbrella-off-');
+    writeDeployPage(cwd);
+    const result = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-7', cwd, prompt: PAST_PROMPT }, { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'off' });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
+  });
+
   it('skips system-generated prompts before any search', () => {
     const cwd = tempDir('recall-script-system-');
     writeDeployPage(cwd);

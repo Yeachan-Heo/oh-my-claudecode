@@ -6,6 +6,10 @@
 import path from "path";
 import { contextCollector } from "../../features/context-injector/collector.js";
 import { findProjectRoot } from "../rules-injector/finder.js";
+import { isHomeOrFilesystemRoot } from "../../lib/memory-location.js";
+import { memorySwitch } from "../../../scripts/lib/memory-switch.cjs";
+import { withWriteOrigin } from "../../lib/write-origin.js";
+import { resolveHookMemoryRoot } from "./root.js";
 import {
   loadProjectMemory,
   saveProjectMemory,
@@ -14,6 +18,7 @@ import {
 } from "./storage.js";
 import { detectProjectEnvironment } from "./detector.js";
 import { formatContextSummary } from "./formatter.js";
+import { hotPathScopeOf } from "./hot-path-tracker.js";
 import type { ProjectMemory } from "./types.js";
 
 /**
@@ -50,12 +55,24 @@ function applyRescanMerge(
 const sessionCaches = new Map<string, Set<string>>();
 const MAX_SESSIONS = 100;
 
+/**
+ * Registers the project context of the session for the directory it runs in. The session directory is the write origin of the
+ * memory writes it makes (a rescan), so they publish with the external switch of that directory.
+ */
 export async function registerProjectMemoryContext(
   sessionId: string,
   workingDirectory: string,
   deadline = Infinity,
 ): Promise<boolean> {
-  const projectRoot = findProjectRoot(workingDirectory);
+  return withWriteOrigin(path.resolve(workingDirectory), () => registerSessionContext(sessionId, workingDirectory, deadline));
+}
+
+async function registerSessionContext(
+  sessionId: string,
+  workingDirectory: string,
+  deadline: number,
+): Promise<boolean> {
+  const projectRoot = resolveHookMemoryRoot(workingDirectory);
   if (!projectRoot) {
     return false;
   }
@@ -84,7 +101,7 @@ export async function registerProjectMemoryContext(
     if (!memory || shouldRescan(memory)) {
       if (Date.now() >= deadline) return false;
       const existing = memory;
-      const detected = await detectProjectEnvironment(projectRoot);
+      const detected = await detectProjectEnvironment(scanRootOf(projectRoot));
       if (Date.now() >= deadline) return false;
       // Detection is slow, so a locked writer (addCustomNote,
       // learnFromToolOutput) may persist user data after the read above.
@@ -104,7 +121,7 @@ export async function registerProjectMemoryContext(
     }
 
     const content = formatContextSummary(memory, {
-      workingDirectory: path.relative(projectRoot, workingDirectory),
+      workingDirectory: hotPathScopeOf(projectRoot, workingDirectory),
       scopeKey,
     });
 
@@ -141,7 +158,7 @@ export async function rescanProjectEnvironment(
   projectRoot: string,
 ): Promise<void> {
   const existing = await loadProjectMemory(projectRoot);
-  const detected = await detectProjectEnvironment(projectRoot);
+  const detected = await detectProjectEnvironment(scanRootOf(projectRoot));
   // Same concurrency contract as registerProjectMemoryContext: detection runs
   // unlocked, but the merge-and-save must re-read the latest state under the
   // lock so concurrent locked writes survive.
@@ -151,6 +168,16 @@ export async function rescanProjectEnvironment(
     const memory = base ? applyRescanMerge(detected, base) : detected;
     await saveProjectMemory(projectRoot, memory);
   });
+}
+
+/**
+ * The directory the detector scans for a memory root: its nearest project marker, which may sit above the root. Under
+ * OMC_MEMORY=1 a marker at the home directory or a filesystem root is not a project, so the scan stays at the root.
+ */
+function scanRootOf(memoryRoot: string): string {
+  const marker = findProjectRoot(memoryRoot);
+  if (marker === null) return memoryRoot;
+  return memorySwitch("memory", process.env) && isHomeOrFilesystemRoot(marker) ? memoryRoot : marker;
 }
 
 function getScopeKey(projectRoot: string, workingDirectory: string): string {

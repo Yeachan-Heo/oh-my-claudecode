@@ -13,6 +13,7 @@ import { ensureGithubAccountEnv } from './lib/github-account.mjs';
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
 import { homedir } from 'os';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { spawn } from 'child_process';
 
@@ -23,6 +24,8 @@ const __dirname = dirname(__filename);
 const { getClaudeConfigDir, getUpdateCheckCachePath } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
 const configDir = getClaudeConfigDir();
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { memoryOmcRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-root.mjs')).href);
+const { memorySwitch } = createRequire(import.meta.url)('./lib/memory-switch.cjs');
 const { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } = await import(pathToFileURL(join(__dirname, 'lib', 'cache-occupancy.mjs')).href);
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -1187,11 +1190,11 @@ const PRIORITY_HEADER = '## Priority Context';
 const WORKING_MEMORY_HEADER = '## Working Memory';
 
 /**
- * Get notepad path in .omc directory
+ * Get notepad path in .omc directory. Under OMC_MEMORY=1 it is in the memory location of the directory; null when that is refused.
  */
 async function getNotepadPath(directory) {
-  const omcRoot = await resolveOmcStateRoot(directory);
-  return join(omcRoot, NOTEPAD_FILENAME);
+  const omcRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : await resolveOmcStateRoot(directory);
+  return omcRoot === null ? null : join(omcRoot, NOTEPAD_FILENAME);
 }
 
 /**
@@ -1199,7 +1202,7 @@ async function getNotepadPath(directory) {
  */
 async function readNotepad(directory) {
   const notepadPath = await getNotepadPath(directory);
-  if (!existsSync(notepadPath)) {
+  if (notepadPath === null || !existsSync(notepadPath)) {
     return null;
   }
   try {
@@ -1381,7 +1384,20 @@ async function main() {
       startSilentAutoUpdateInBackground(rawDirectory);
       refreshUpdateCacheInBackground();
       const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
-      const additionalContext = beadsContext ? buildSessionStartAdditionalContext([beadsContext]) : '';
+      // The notepad of a directory outside a workspace is read only under OMC_MEMORY=1, from its memory location (getNotepadPath).
+      const noWorkspaceNotepadContext = memorySwitch('memory', process.env) ? await formatNotepadContext(rawDirectory) : null;
+      const noWorkspaceNotepadMessage = noWorkspaceNotepadContext ? `<session-restore>
+
+[NOTEPAD PRIORITY CONTEXT LOADED]
+
+${noWorkspaceNotepadContext}
+
+</session-restore>
+
+---
+` : null;
+      const noWorkspaceMessages = [beadsContext, noWorkspaceNotepadMessage].filter(Boolean);
+      const additionalContext = noWorkspaceMessages.length > 0 ? buildSessionStartAdditionalContext(noWorkspaceMessages) : '';
       console.log(JSON.stringify({
         continue: true,
         ...(githubAccountWarning ? { systemMessage: githubAccountWarning } : {}),

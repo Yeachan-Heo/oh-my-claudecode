@@ -18,6 +18,7 @@ import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './
 import { advisoryMarkClaimed, claimAdvisoryMark, clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { memoryOmcRoot, memoryProjectRootOf } from './lib/memory-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
@@ -53,7 +54,7 @@ import { referenceContextBlock, startReferenceSyncInBackground } from './lib/ref
 import { askStartText, sharedProjectDir, wishSummary } from './lib/wishlist.mjs';
 import { isNonClaudeModelName, isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { autoMemoryDir, autoMemoryEnabled, autoMemoryProjectOf, draftCount, readSummary, startedToday } from './lib/auto-memory-store.mjs';
+import { autoMemoryEnabled, draftCount, readSummary, startedToday, storeLocationOf } from './lib/auto-memory-store.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import {
   claimMcpHealthRefresh,
@@ -73,6 +74,8 @@ import { clearBridgeContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
+import { MEMORY_REFRESH_FLAG, requestMemoryRefresh, runMemoryRefresh } from './lib/memory-refresh.mjs';
+import { memorySwitch } from './lib/memory-switch.cjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
@@ -1054,15 +1057,14 @@ function hasProjectMemoryContent(memory) {
   );
 }
 
-async function resolveProjectMemorySummary(directory, projectMemoryModules) {
+async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory) {
   const {
-    findProjectRoot,
     formatContextSummary,
     isTunerOn,
     loadProjectMemory,
   } = projectMemoryModules;
 
-  const projectRoot = findProjectRoot?.(directory);
+  // The root is resolved once per start (projectMemoryRoot); null when the memory location is refused, so nothing is injected.
   if (!projectRoot) {
     return '';
   }
@@ -1076,7 +1078,8 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
 
   // With the offline tuner on, the summary shows the provisional corrections of the directives, marked (provisional). With it off
   // the formatter is called as before (no context argument).
-  const tunerArgs = isTunerOn?.(projectRoot) === true ? [{ tunerOn: true }] : [];
+  // The tuner switch is read for the directory of this session: a linked worktree keeps its own switch (see startTunerInBackground).
+  const tunerArgs = isTunerOn?.(directory) === true ? [{ tunerOn: true }] : [];
   // With the cleaning switch on the formatter writes hot paths and commands exactly (escaped, not cleaned) and fits the summary
   // by whole lines; a built formatter without the third parameter ignores it and the summary is cleaned as a block below.
   const summary = contextText
@@ -1211,6 +1214,29 @@ function validateCwd(candidate) {
     `[OMC] session-start: refusing to use cwd '${candidate}' as workspace anchor (no .omc-workspace or .git marker)\n`
   );
   return null;
+}
+
+// The Priority Context of a notepad file as the message the session starts with, or null when it has none (the file is missing,
+// unreadable, or its section is empty).
+function notepadPriorityMessage(notepadPath) {
+  if (!existsSync(notepadPath)) return null;
+  try {
+    const notepadContent = readFileSync(notepadPath, 'utf-8');
+    // The section ends at the next line that starts with `## `: `###`
+    // subheadings and `##` inside a line are part of the Priority Context.
+    const priorityMatch = notepadContent.match(/^## Priority Context\r?\n([\s\S]*?)(?=^## [^#]|(?![\s\S]))/m);
+    if (!priorityMatch || !priorityMatch[1].trim()) return null;
+    // Only inject if there's actual content (not just the placeholder comment)
+    const cleanContent = priorityMatch[1].trim().replace(/<!--[\s\S]*?-->/g, '').trim();
+    if (!cleanContent) return null;
+    return `<notepad-context>
+[NOTEPAD - Priority Context]
+${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
+</notepad-context>`;
+  } catch {
+    // Silently ignore notepad read errors
+    return null;
+  }
 }
 
 // isTruthyProviderFlag is imported from ./lib/provider-env-helpers.mjs
@@ -1782,19 +1808,11 @@ async function runUpdateChecks(options = {}) {
 // registry cannot delay the SessionStart response (the hook budget is 5s).
 // Autonomous memory (see autoMemoryEnabled): the rebuild runs as a detached child and this hook does not wait for it. It is started by
 // a main session's startup or resume only (not after /clear or compaction, not by subagents or workers, see the call), and at most once a
-// day per project: this hook spawns nothing for a day that already began, and the child checks the day again under the project lease.
-function startAutoMemoryInBackground(directory, sessionId, omcRoot) {
-  if (!autoMemoryEnabled(process.env, directory) || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
-  try {
-    // The day is read here with the state root of this start, so a start on a day that already began spawns nothing; the child checks
-    // the day again under the lease. A different root can only make this check spawn a child that then finds the day marked.
-    // A linked worktree has a state root of its own, so this check finds no mark there: the child then finds the day marked under the
-    // project lease and exits without a run.
-    const projectRoot = autoMemoryProjectOf(directory);
-    if (startedToday(autoMemoryDir(omcRoot, projectRoot), Date.now())) return;
-  } catch {
-    return;
-  }
+// day per project: this hook spawns nothing for a day that already began or for a refused memory location, and the child checks the day
+// again under the project lease.
+async function startAutoMemoryInBackground(directory, sessionId, store) {
+  // The store is read once per start (autoMemoryStoreOf): null when the feature is off for this directory or its location is refused.
+  if (!store || process.env.OMC_HOOK_BACKGROUND_CHILD === '1' || startedToday(store.dir, Date.now())) return;
   const args = [join(__dirname, 'auto-memory.mjs'), '--rebuild', '--daily', '--project', directory];
   if (sessionId) args.push('--exclude-session', sessionId);
   try {
@@ -1808,6 +1826,16 @@ function startAutoMemoryInBackground(directory, sessionId, omcRoot) {
     child.unref();
   } catch {
     // Best-effort: a failed start leaves the stored summary as it was.
+  }
+}
+
+// The store of the autonomous memory of a directory, read once per start: null when the feature is off for it or its location is refused.
+async function autoMemoryStoreOf(directory) {
+  if (!autoMemoryEnabled(process.env, directory)) return null;
+  try {
+    return await storeLocationOf(directory, process.env);
+  } catch {
+    return null;
   }
 }
 
@@ -2467,7 +2495,7 @@ const indivisibleMessages = new Set();
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories. The external context is a remote request that does not read the
 // memory: it starts before the rescan, so the rescan does not take its time from the budget.
-async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline }) {
+async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline }) {
   // A lean worker start (leanWorkerStart) skips auto memory and the observation index here; the wiki index is skipped in absorbedWikiIndex.
   const lean = leanWorkerStart(process.env);
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
@@ -2497,9 +2525,9 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   }
   const [wiki, summary, autoMemory, tree, repoMap, observations, external] = await Promise.all([
     settledStep(absorbedWikiIndex(data, rescanChild)),
-    projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
-    lean ? null : autoMemoryMessage(directory),
-    treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
+    projectMemoryModules ? projectMemorySummaryMessage(projectMemoryRoot, projectMemoryModules, directory) : null,
+    lean ? null : autoMemoryMessage(autoStore),
+    treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryRoot, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
     lean ? null : observationIndexMessage(omcRoot, directory),
     externalPending,
@@ -2551,23 +2579,22 @@ function workspaceTreeEnabled(source) {
   return enabled && (source === 'startup' || source === 'clear');
 }
 
-// The Hot Paths the memory summary lists (the same top entries); the tree leaves them out so it does not repeat them.
-async function hotPathSkipPaths(directory, projectMemoryModules) {
-  if (!projectMemoryModules) return [];
+// The Hot Paths the memory summary lists (the same top entries); the tree leaves them out so it does not repeat them. They are resolved
+// against the directory of this session (its worktree): the memory root is shared by the linked worktrees of a repository.
+async function hotPathSkipPaths(directory, projectRoot, projectMemoryModules) {
+  if (!projectMemoryModules || !projectRoot) return [];
   try {
-    const projectRoot = projectMemoryModules.findProjectRoot?.(directory);
-    if (!projectRoot) return [];
     const memory = await projectMemoryModules.loadProjectMemory?.(projectRoot);
     const shown = projectMemoryModules.getTopHotPaths?.(memory?.hotPaths, 3) ?? [];
-    return shown.map((hotPath) => resolve(projectRoot, hotPath.path));
+    return shown.map((hotPath) => resolve(directory, hotPath.path));
   } catch {
     return [];
   }
 }
 
 // One bounded child step with the tree budget. A step that fails or runs past the process budget adds no block.
-async function workspaceTreeBlock(directory, projectMemoryModules) {
-  const skipPaths = await hotPathSkipPaths(directory, projectMemoryModules);
+async function workspaceTreeBlock(directory, projectRoot, projectMemoryModules) {
+  const skipPaths = await hotPathSkipPaths(directory, projectRoot, projectMemoryModules);
   const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
   return tree?.full ? tree : null;
 }
@@ -2634,13 +2661,11 @@ function settledStep(step) {
 // transcripts, which carry tool output and web text, so it is always framed as untrusted transcript text (the framing does not
 // depend on the envelope switch; the project memory frame covers only the project memory block). Its closing tag is escaped, so the
 // summary cannot end the block early. The block also counts the skill drafts that wait for approval: they are not shown and not active.
-async function autoMemoryMessage(directory) {
-  if (!autoMemoryEnabled(process.env, directory)) return null;
+async function autoMemoryMessage(store) {
+  if (!store) return null;
   try {
-    const projectRoot = autoMemoryProjectOf(directory);
-    const dir = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
-    const summary = readSummary(dir);
-    const drafts = draftCount(dir);
+    const summary = readSummary(store.dir);
+    const drafts = draftCount(store.dir);
     if (!summary && drafts === 0) return null;
     const { untrustedEnvelope } = await import(pathToFileURL(join(__dirname, 'lib', 'context-text-sanitize.mjs')).href);
     const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
@@ -2689,9 +2714,9 @@ async function whatsNewNoticeMessage() {
   }
 }
 
-async function projectMemorySummaryMessage(directory, projectMemoryModules) {
+async function projectMemorySummaryMessage(projectRoot, projectMemoryModules, directory) {
   try {
-    const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
+    const summary = await resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory);
     if (!summary) return null;
     return `<project-memory-context>
 
@@ -2865,6 +2890,12 @@ async function main() {
       // OpenClaw wake for session-start outside a workspace (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). This path returns before the wake below.
       if (noWorkspaceSessionId && !noWorkspaceOffRecord && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: noWorkspaceSessionId, projectPath: rawDirectory }), () => {});
       if (!noWorkspaceOffRecord) refreshUpdateCacheInBackground();
+      // Autonomous memory outside a workspace, under OMC_MEMORY=1 only: the steps of a workspace, from the folder's memory location (a home
+      // directory is refused there, so nothing starts). Without the switch nothing here is read or started, as before.
+      const noWorkspaceStore = memorySwitch('memory', process.env) ? await autoMemoryStoreOf(rawDirectory) : null;
+      if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !noWorkspaceOffRecord) await startAutoMemoryInBackground(rawDirectory, noWorkspaceSessionId, noWorkspaceStore);
+      // A lean worker start leaves the memory block out, as the workspace path does (workspaceAdvisoryMessages).
+      const noWorkspaceAutoMemory = leanWorkerStart(process.env) ? null : await autoMemoryMessage(noWorkspaceStore);
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
@@ -2895,7 +2926,10 @@ async function main() {
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', ...advisories].filter(Boolean);
+      // The notepad of a directory outside a workspace is read only under OMC_MEMORY=1, from its memory location; without the switch none is.
+      const noWorkspaceNotepadRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(rawDirectory) : null;
+      const noWorkspaceNotepadBlock = noWorkspaceNotepadRoot === null ? null : notepadPriorityMessage(join(noWorkspaceNotepadRoot, 'notepad.md'));
+      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', noWorkspaceNotepadBlock, noWorkspaceAutoMemory, ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
@@ -2934,6 +2968,11 @@ async function main() {
     // OpenClaw wake for session-start (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
     if (sessionId && !offRecord && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId, projectPath: directory }), () => {});
     const omcRoot = await resolveOmcStateRoot(directory);
+    // The memory's .omc root, read once per start: under OMC_MEMORY=1 the one beside the memory location (it holds the index lock and
+    // the notepad), else the state root. Null when the location is refused, so neither is read or written then.
+    const memoryOmc = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : omcRoot;
+    // The autonomous memory store of this directory, read once for the whole start (autoMemoryStoreOf).
+    const autoStore = await autoMemoryStoreOf(directory);
     keepOmcOutOfGitOnCreate(omcRoot);
     // Retention of the full-text indexes (scripts/lib/fts-store.mjs): loaded only when an index exists; a failure leaves session start unchanged.
     if (existsSync(join(omcRoot, 'state', 'fts'))) {
@@ -2973,15 +3012,21 @@ async function main() {
     await recordMemoryHistoryAtStart(directory, sessionId);
     // Only a main session starts it: after /clear or compaction, or in a subagent or worker, nothing starts. An off-record session sends
     // nothing out, and the rebuild sends transcripts to a model.
-    if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) startAutoMemoryInBackground(directory, sessionId, omcRoot);
+    if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) await startAutoMemoryInBackground(directory, sessionId, autoStore);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
-    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    // The snapshots live beside the memory (memoryOmc), where the CLI writes them; a refused memory location starts none.
+    startMemoryBackupInBackground({ projectRoot: directory, memoryOmc });
     startWatchRootsInBackground({ directory });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
+    // The memory index is refreshed in a detached child while OMC_MEMORY_INDEX is on. An off-record session refreshes nothing.
+    // The lock sits beside the index: the memory's .omc (memoryOmc). A refused memory location has no index, so nothing is refreshed there.
+    if (!offRecord && memorySwitch('index', process.env) && memoryOmc !== null) {
+      requestMemoryRefresh(directory, process.env, { lockPath: join(memoryOmc, 'state', 'index', 'memory-refresh.lock'), script: __filename });
+    }
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
     // The version check reads installed and latest CLI versions over the network, so an off-record or lean start does not run it.
@@ -3150,6 +3195,11 @@ async function main() {
       }
     } catch { /* non-fatal — dist unavailable or no workspace anchor */ }
     const projectMemoryModules = await loadProjectMemoryModules();
+    // The project root the memory summary and the hot paths read, resolved once per start: under OMC_MEMORY=1 the root the tools address
+    // (memoryProjectRootOf), else the nearest project marker. Null when the location is refused, so no memory is read.
+    const projectMemoryRoot = memorySwitch('memory', process.env)
+      ? memoryProjectRootOf(directory)
+      : (projectMemoryModules?.findProjectRoot?.(directory) ?? null);
 
     // Issue #3995: single occupancy resolution per session start; assigned in
     // the plugin-root branch below, consumed by the stale-cache GC scan below.
@@ -3409,29 +3459,9 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 `);
     }
 
-    // Check for notepad Priority Context
-    const notepadPath = join(omcRoot, 'notepad.md');
-    if (existsSync(notepadPath)) {
-      try {
-        const notepadContent = readFileSync(notepadPath, 'utf-8');
-        // The section ends at the next line that starts with `## `: `###`
-        // subheadings and `##` inside a line are part of the Priority Context.
-        const priorityMatch = notepadContent.match(/^## Priority Context\r?\n([\s\S]*?)(?=^## [^#]|(?![\s\S]))/m);
-        if (priorityMatch && priorityMatch[1].trim()) {
-          const priorityContext = priorityMatch[1].trim();
-          // Only inject if there's actual content (not just the placeholder comment)
-          const cleanContent = priorityContext.replace(/<!--[\s\S]*?-->/g, '').trim();
-          if (cleanContent) {
-            messages.push(`<notepad-context>
-[NOTEPAD - Priority Context]
-${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
-</notepad-context>`);
-          }
-        }
-      } catch (err) {
-        // Silently ignore notepad read errors
-      }
-    }
+    // Check for notepad Priority Context: the memory's notepad (memoryOmc), else the state root's.
+    const notepadBlock = memoryOmc === null ? null : notepadPriorityMessage(join(memoryOmc, 'notepad.md'));
+    if (notepadBlock) messages.push(notepadBlock);
 
     // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
     if (process.env.OMC_WISHLIST === '1' && !leanStart) {
@@ -3781,7 +3811,7 @@ ${framed}
     // context, restore included, still fits, so a slow or failing step drops only its own text.
     // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
     const batchLine = batchCollectMessage(directory);
-    const { advisories: workspaceAdvisories, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline: sessionStartDeadline });
+    const { advisories: workspaceAdvisories, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline: sessionStartDeadline });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     const batchNotice = await batchLine;
@@ -3985,6 +4015,11 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     ? Math.min(requestedWindow, TOOL_FAILURE_CLEANUP_STABILIZATION_MS)
     : TOOL_FAILURE_CLEANUP_STABILIZATION_MS;
   stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, toolFailureCleanupMaxLifetimeMs(stabilizationMs, Number(process.argv[5])))
+    .catch(() => {})
+    .finally(() => process.exit(0));
+} else if (process.argv[2] === MEMORY_REFRESH_FLAG) {
+  // The detached memory index refresh of requestMemoryRefresh. The bridge loads here, not at the session start.
+  runMemoryRefresh({ directory: process.argv[3], lockPath: process.argv[4], bridge: loadRecallBridge() })
     .catch(() => {})
     .finally(() => process.exit(0));
 } else if (process.argv[2] === SKILL_CURATOR_FLAG) {

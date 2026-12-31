@@ -1,0 +1,534 @@
+{
+  "language": "en",
+  "entries": [
+    {
+      "id": "en-e01",
+      "project": "port-booking",
+      "title": "Berth allocation by vessel length",
+      "body": "Vessels up to 10 m go to pontoon B. Longer vessels go to pontoon D. Length comes from the registration document, not from the booking form.",
+      "tags": ["berths", "allocation", "pontoon"],
+      "created": "2026-03-04"
+    },
+    {
+      "id": "en-e02",
+      "project": "port-booking",
+      "title": "Gate code for late arrivals",
+      "body": "Guests arriving after 22:00 receive the gate code by SMS two hours before arrival. The code works only on the day of arrival.",
+      "tags": ["gate", "sms", "arrival"],
+      "created": "2026-04-11"
+    },
+    {
+      "id": "en-e03",
+      "project": "port-booking",
+      "title": "Cancellation fee for berth bookings",
+      "body": "Cancelling less than 48 hours before arrival costs half of the berth fee. Earlier cancellations are refunded in full.",
+      "tags": ["cancellation", "fees"],
+      "created": "2026-02-02",
+      "validFrom": "2026-02-02"
+    },
+    {
+      "id": "en-e04",
+      "project": "port-booking",
+      "title": "Cancellation fee moved to 72 hours",
+      "body": "From 15 September, cancelling less than 72 hours before arrival costs half of the berth fee. Earlier cancellations are refunded in full. This replaces the February rule.",
+      "tags": ["cancellation", "fees"],
+      "created": "2026-09-15",
+      "validFrom": "2026-09-15",
+      "supersedes": "en-e03"
+    },
+    {
+      "id": "en-e05",
+      "project": "port-booking",
+      "title": "Tide table import on Mondays",
+      "body": "A cron job imports the tide table CSV every Monday at 06:00. If the import fails, yesterday's table stays in place and the duty officer gets an email.",
+      "tags": ["tides", "import", "cron"],
+      "created": "2026-05-20"
+    },
+    {
+      "id": "en-e06",
+      "project": "port-booking",
+      "title": "Incident: double booking on pontoon D",
+      "body": "Situation: two bookings took the same berth because the lock was not held during payment. Action: a row lock is now taken before the payment call. Result: no duplicates since then. Lesson: take the lock before payment, never after.",
+      "tags": ["incident", "double-booking", "locks"],
+      "created": "2026-06-08"
+    },
+    {
+      "id": "en-e07",
+      "project": "port-booking",
+      "title": "Payment webhook retries",
+      "body": "Payment provider events are idempotent by event ID. Repeated deliveries are ignored, so a retry never creates a second booking.",
+      "tags": ["payments", "webhooks"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "en-e08",
+      "project": "port-booking",
+      "title": "Winter office hours",
+      "body": "From November to March the office is open 09:00 to 15:00. Saturdays are closed all winter.",
+      "tags": ["hours", "winter"],
+      "created": "2026-10-01"
+    },
+    {
+      "id": "en-e09",
+      "project": "port-booking",
+      "title": "Shore power billed per kWh",
+      "body": "Shore power at each berth is billed by the kWh read from the pedestal meter, not as a flat fee.",
+      "tags": ["power", "billing"],
+      "created": "2026-03-19"
+    },
+    {
+      "id": "en-e10",
+      "project": "port-booking",
+      "title": "Dogs on pontoons",
+      "body": "Dogs may walk on the pontoons only on a leash. Dogs are not allowed inside the reception building.",
+      "tags": ["rules", "pets"],
+      "created": "2026-04-02"
+    },
+    {
+      "id": "en-e11",
+      "project": "port-booking",
+      "title": "Guest insurance certificate",
+      "body": "Guests upload their third-party liability certificate before arrival. It is required for vessels longer than 8 m.",
+      "tags": ["insurance", "documents"],
+      "created": "2026-07-07"
+    },
+    {
+      "id": "en-e12",
+      "project": "port-booking",
+      "title": "Freshwater tap test schedule",
+      "body": "Freshwater taps are shut off on the first Tuesday of each month for a pressure test. Staff post a notice the day before.",
+      "tags": ["maintenance", "water"],
+      "created": "2026-08-12"
+    },
+    {
+      "id": "en-e13",
+      "project": "port-booking",
+      "title": "Booking confirmation email",
+      "body": "The confirmation email shows the berth number, the expected arrival time and the VHF channel for contacting the harbour.",
+      "tags": ["email", "template"],
+      "created": "2026-06-30"
+    },
+    {
+      "id": "en-e14",
+      "project": "port-booking",
+      "title": "Storm closure refunds",
+      "body": "When the harbour closes because of a storm, the refund is automatic. The guest does not need to send a request.",
+      "tags": ["refund", "storm"],
+      "created": "2026-11-03"
+    },
+    {
+      "id": "en-e15",
+      "project": "port-booking",
+      "title": "Ferry timetable cross-check, still open",
+      "body": "The ferry timetable still needs checking against the harbour master's notice. Nobody has confirmed the winter sailings yet.",
+      "tags": ["ferry", "notes"],
+      "created": "2026-10-20"
+    },
+    {
+      "id": "en-e16",
+      "project": "bakery",
+      "title": "Sourdough baking days: Tuesday and Friday",
+      "body": "Sourdough is baked on Tuesdays and Fridays. Wednesday baking was stopped in February.",
+      "tags": ["sourdough", "schedule"],
+      "created": "2026-02-10",
+      "validFrom": "2026-02-10"
+    },
+    {
+      "id": "en-e17",
+      "project": "bakery",
+      "title": "Sourdough baking moved to Tuesday, Thursday and Saturday",
+      "body": "From 1 July sourdough is baked on Tuesday, Thursday and Saturday. This replaces the February schedule, and Friday baking is switched off.",
+      "tags": ["sourdough", "schedule"],
+      "created": "2026-07-01",
+      "validFrom": "2026-07-01",
+      "supersedes": "en-e16"
+    },
+    {
+      "id": "en-e18",
+      "project": "bakery",
+      "title": "Allergen labels must name sesame",
+      "body": "Since the March inspection every bread label has to list sesame, even when the recipe does not contain it.",
+      "tags": ["allergens", "labels"],
+      "created": "2026-03-03"
+    },
+    {
+      "id": "en-e19",
+      "project": "bakery",
+      "title": "Gluten-free bakes run on their own trays",
+      "body": "Gluten-free loaves use separate trays and their own shelf. They never share an oven slot with wheat bakes.",
+      "tags": ["gluten-free", "oven"],
+      "created": "2026-01-20"
+    },
+    {
+      "id": "en-e20",
+      "project": "bakery",
+      "title": "Incident: oven 2 thermostat drifted low",
+      "body": "Situation: rolls came out underbaked because the thermostat on oven 2 read low. Action: calibrate every week and write it in the log. Result: no repeat so far. Lesson: the weekly thermostat check is not optional.",
+      "tags": ["incident", "oven", "calibration"],
+      "created": "2026-05-14"
+    },
+    {
+      "id": "en-e21",
+      "project": "bakery",
+      "title": "Morning deliveries to cafes, 07:00 to 09:30",
+      "body": "Cafe deliveries arrive between 07:00 and 09:30. Bread that reaches a cafe after 09:30 goes on the next route.",
+      "tags": ["delivery", "cafes"],
+      "created": "2026-04-27"
+    },
+    {
+      "id": "en-e22",
+      "project": "bakery",
+      "title": "Loyalty card: ten stamps for a free loaf",
+      "body": "Ten stamps earn one free loaf. Stamps expire one year after the first stamp on the card.",
+      "tags": ["loyalty", "card"],
+      "created": "2026-02-25"
+    },
+    {
+      "id": "en-e23",
+      "project": "bakery",
+      "title": "Flour orders close Monday noon",
+      "body": "Flour orders close on Monday at 12:00 for Thursday delivery. The mill sometimes runs late, so keep one spare sack.",
+      "tags": ["supplier", "orders"],
+      "created": "2026-06-03"
+    },
+    {
+      "id": "en-e24",
+      "project": "bakery",
+      "title": "Rye dough proofing time",
+      "body": "Rye dough proofs for 45 minutes at 24 C, no longer. Over-proofed rye collapses in the oven.",
+      "tags": ["rye", "dough"],
+      "created": "2026-03-28"
+    },
+    {
+      "id": "en-e25",
+      "project": "bakery",
+      "title": "Wedding cake deposit",
+      "body": "Wedding cakes need a deposit of one third, paid online before production starts.",
+      "tags": ["orders", "deposit"],
+      "created": "2026-08-09"
+    },
+    {
+      "id": "en-e26",
+      "project": "bakery",
+      "title": "Closed on two holidays only",
+      "body": "The bakery is closed on 1 January and 25 December. It opens on all other public holidays.",
+      "tags": ["holidays", "hours"],
+      "created": "2026-11-20"
+    },
+    {
+      "id": "en-e27",
+      "project": "bakery",
+      "title": "Vegan croissant trial ended",
+      "body": "The vegan croissant trial is over. We are not continuing because the butter substitute costs too much per batch.",
+      "tags": ["vegan", "trial"],
+      "created": "2026-09-02"
+    },
+    {
+      "id": "en-e28",
+      "project": "bakery",
+      "title": "New till and old data retention",
+      "body": "The old till was replaced. Its sales exports are kept in the archive for two years.",
+      "tags": ["till", "data"],
+      "created": "2026-07-22"
+    },
+    {
+      "id": "en-e29",
+      "project": "bakery",
+      "title": "Bread labels printed in the shop",
+      "body": "Product labels are printed in the shop. The print file must be ready by 05:00.",
+      "tags": ["labels", "printing"],
+      "created": "2026-05-29"
+    },
+    {
+      "id": "en-e30",
+      "project": "bakery",
+      "title": "Complaints about soft crust",
+      "body": "Situation: customers reported soft crust on rolls. Action: cooling moved to open racks instead of paper bags. Result: complaints stopped. Lesson: bread cools on a rack, not in a bag.",
+      "tags": ["complaints", "crust"],
+      "created": "2026-10-14"
+    },
+    {
+      "id": "en-e31",
+      "project": "weather-station",
+      "title": "Tipping bucket rain gauge calibration",
+      "body": "Calibrate the rain gauge with a 100 ml test: one tip counts as 0.2 mm, with a tolerance of 3 percent.",
+      "tags": ["rain", "calibration"],
+      "created": "2026-02-14"
+    },
+    {
+      "id": "en-e32",
+      "project": "weather-station",
+      "title": "Anemometer bearing replaced",
+      "body": "Situation: wind readings stayed flat for six hours. Action: replaced the anemometer bearing. Result: readings came back. Lesson: review wind readings every day so a flat line is noticed quickly.",
+      "tags": ["wind", "bearing", "incident"],
+      "created": "2026-03-07"
+    },
+    {
+      "id": "en-e33",
+      "project": "weather-station",
+      "title": "Logging interval: every 5 minutes",
+      "body": "The logger writes a reading every five minutes.",
+      "tags": ["logging", "interval"],
+      "created": "2026-01-05",
+      "validFrom": "2026-01-05"
+    },
+    {
+      "id": "en-e34",
+      "project": "weather-station",
+      "title": "Logging interval changed to 60 seconds",
+      "body": "From 18 August the logger writes a reading every 60 seconds. This replaces the five-minute interval.",
+      "tags": ["logging", "interval"],
+      "created": "2026-08-18",
+      "validFrom": "2026-08-18",
+      "supersedes": "en-e33"
+    },
+    {
+      "id": "en-e35",
+      "project": "weather-station",
+      "title": "Solar panel tilt for winter",
+      "body": "From October to March the solar panels are set to a 60 degree tilt.",
+      "tags": ["solar", "winter"],
+      "created": "2026-10-02"
+    },
+    {
+      "id": "en-e36",
+      "project": "weather-station",
+      "title": "Battery voltage alarm threshold",
+      "body": "Raise the alarm when the battery stays below 11.8 V for more than 30 minutes.",
+      "tags": ["battery", "alarm"],
+      "created": "2026-04-17"
+    },
+    {
+      "id": "en-e37",
+      "project": "weather-station",
+      "title": "Humidity sensor froze after frost",
+      "body": "Situation: the humidity sensor read 100 percent after a frosty night. Action: moved it into a shield with a drain. Result: readings are normal again. Lesson: the shield must drain water away.",
+      "tags": ["sensor", "frost", "shield"],
+      "created": "2026-12-01"
+    },
+    {
+      "id": "en-e38",
+      "project": "weather-station",
+      "title": "Logger clock drift",
+      "body": "The logger lost 14 seconds a month. A daily NTP sync was added to correct it.",
+      "tags": ["time", "ntp"],
+      "created": "2026-06-12"
+    },
+    {
+      "id": "en-e39",
+      "project": "weather-station",
+      "title": "MQTT broker moved to the home server",
+      "body": "The broker now runs on the home server with TLS. The cloud broker was switched off.",
+      "tags": ["mqtt", "server"],
+      "created": "2026-07-30"
+    },
+    {
+      "id": "en-e40",
+      "project": "weather-station",
+      "title": "Raw reading retention",
+      "body": "Raw readings are kept for 13 months. Hourly averages are kept indefinitely.",
+      "tags": ["data", "retention"],
+      "created": "2026-05-05"
+    },
+    {
+      "id": "en-e41",
+      "project": "weather-station",
+      "title": "Station position and mounting height",
+      "body": "The station stands 1.5 m above the lawn, north of the garden shed.",
+      "tags": ["mounting", "location"],
+      "created": "2026-02-02"
+    },
+    {
+      "id": "en-e42",
+      "project": "weather-station",
+      "title": "Lightning damaged the power supply",
+      "body": "Situation: the station's power supply died after a July storm. Action: a surge protector was fitted on the mains input. Result: no failure in later storms. Lesson: surge protection on the power input is required.",
+      "tags": ["storm", "power", "surge"],
+      "created": "2026-09-28"
+    },
+    {
+      "id": "en-e43",
+      "project": "weather-station",
+      "title": "Weekly rainfall email",
+      "body": "An email goes out on Mondays at 07:00 with last week's rainfall total.",
+      "tags": ["report", "email"],
+      "created": "2026-03-22"
+    },
+    {
+      "id": "en-e44",
+      "project": "weather-station",
+      "title": "No snow depth sensor",
+      "body": "Snow depth is not measured. The sensor purchase is postponed until next year's budget.",
+      "tags": ["snow", "budget"],
+      "created": "2026-11-11"
+    },
+    {
+      "id": "en-e45",
+      "project": "weather-station",
+      "title": "Publishing readings publicly, undecided",
+      "body": "Idea: publish the readings on the neighbourhood page. No decision has been made.",
+      "tags": ["idea", "publishing"],
+      "created": "2026-12-05"
+    },
+    {
+      "id": "en-e46",
+      "project": "choir-site",
+      "title": "Rehearsals in the parish hall",
+      "body": "Tuesday rehearsals are held in the parish hall, room B, at 19:00.",
+      "tags": ["rehearsal", "venue"],
+      "created": "2026-01-12"
+    },
+    {
+      "id": "en-e47",
+      "project": "choir-site",
+      "title": "Annual membership fee 40 EUR",
+      "body": "The annual membership fee is 40 EUR per member, due by the end of January.",
+      "tags": ["fees", "membership"],
+      "created": "2026-01-20",
+      "validFrom": "2026-01-20"
+    },
+    {
+      "id": "en-e48",
+      "project": "choir-site",
+      "title": "Membership fee 45 EUR from September",
+      "body": "From 1 September 2026 the annual membership fee is 45 EUR. This replaces the rate set in January.",
+      "tags": ["fees", "membership"],
+      "created": "2026-08-21",
+      "validFrom": "2026-08-20",
+      "supersedes": "en-e47"
+    },
+    {
+      "id": "en-e49",
+      "project": "choir-site",
+      "title": "Photo consent before the spring concert",
+      "body": "Members sign a photo consent form before the spring concert. The forms are kept in a shared folder with restricted access.",
+      "tags": ["consent", "photos", "privacy"],
+      "created": "2026-02-18"
+    },
+    {
+      "id": "en-e50",
+      "project": "choir-site",
+      "title": "Sheet music kept in the members-only area",
+      "body": "Scores are uploaded to the members-only area of the site, never to the public pages.",
+      "tags": ["sheet music", "site"],
+      "created": "2026-03-11"
+    },
+    {
+      "id": "en-e51",
+      "project": "choir-site",
+      "title": "Easter concert date",
+      "body": "The Easter concert is on the Saturday before Palm Sunday, starting at 19:30.",
+      "tags": ["concert", "easter"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "en-e52",
+      "project": "choir-site",
+      "title": "Incident: ticket page crashed at sales opening",
+      "body": "Situation: over 300 people tried to buy tickets in the first minute. Action: added a queue page. Result: no crash since. Lesson: ticket sales for more than 100 people need a queue.",
+      "tags": ["tickets", "incident"],
+      "created": "2026-06-22"
+    },
+    {
+      "id": "en-e53",
+      "project": "choir-site",
+      "title": "Reminder email sent twice",
+      "body": "Situation: after a retry, the reminder reached 400 people twice. Action: deduplication by message ID. Result: no repeats. Lesson: every send carries a message ID and is checked before a retry.",
+      "tags": ["mailing", "incident"],
+      "created": "2026-05-27"
+    },
+    {
+      "id": "en-e54",
+      "project": "choir-site",
+      "title": "Voice part chosen at the trial rehearsal",
+      "body": "New members choose their voice part at the trial rehearsal, not on the sign-up form.",
+      "tags": ["signup", "voices"],
+      "created": "2026-04-09"
+    },
+    {
+      "id": "en-e55",
+      "project": "choir-site",
+      "title": "Accompanist paid per concert",
+      "body": "The accompanist is paid per concert. The invoice is due within 14 days of the concert.",
+      "tags": ["finance", "accompanist"],
+      "created": "2026-10-05"
+    },
+    {
+      "id": "en-e56",
+      "project": "choir-site",
+      "title": "Choir site on parish hosting",
+      "body": "The site runs on the parish shared hosting. The renewal is due in March.",
+      "tags": ["hosting", "site"],
+      "created": "2026-03-02"
+    },
+    {
+      "id": "en-e57",
+      "project": "choir-site",
+      "title": "Stage seating plan, draft",
+      "body": "Sopranos stand stage left and basses stand stage right. This is a draft and is not approved.",
+      "tags": ["stage", "draft"],
+      "created": "2026-11-16"
+    },
+    {
+      "id": "en-e58",
+      "project": "choir-site",
+      "title": "Summer break",
+      "body": "There are no rehearsals in July and August. The break is announced in June.",
+      "tags": ["summer", "rehearsal"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "en-e59",
+      "project": "choir-site",
+      "title": "Musical questions go to the deputy director",
+      "body": "From October, questions about the music go to the deputy director, not to the main director.",
+      "tags": ["contact", "director"],
+      "created": "2026-09-10"
+    },
+    {
+      "id": "en-e60",
+      "project": "choir-site",
+      "title": "Rehearsal room accessibility",
+      "body": "There is a ramp at the side entrance. There is no hearing loop in the room.",
+      "tags": ["accessibility", "room"],
+      "created": "2026-07-03"
+    }
+  ],
+  "queries": [
+    { "id": "en-q01", "project": "port-booking", "text": "berth allocation by vessel length", "kind": "same-words", "expected": ["en-e01"], "split": "tune" },
+    { "id": "en-q02", "project": "bakery", "text": "gluten-free trays oven slot", "kind": "same-words", "expected": ["en-e19"], "split": "eval" },
+    { "id": "en-q03", "project": "weather-station", "text": "rain gauge calibration tipping bucket", "kind": "same-words", "expected": ["en-e31"], "split": "tune" },
+    { "id": "en-q04", "project": "choir-site", "text": "photo consent forms before concert", "kind": "same-words", "expected": ["en-e49"], "split": "eval" },
+    { "id": "en-q05", "project": "port-booking", "text": "late arrival gate code SMS", "kind": "same-words", "expected": ["en-e02"], "split": "tune" },
+
+    { "id": "en-q06", "project": "bakery", "text": "allergen labelling sesmae", "kind": "inflection-typo", "expected": ["en-e18"], "split": "tune" },
+    { "id": "en-q07", "project": "weather-station", "text": "anemometer bearing replacing", "kind": "inflection-typo", "expected": ["en-e32"], "split": "eval" },
+    { "id": "en-q08", "project": "choir-site", "text": "sheet musci hosted privately", "kind": "inflection-typo", "expected": ["en-e50"], "split": "tune" },
+    { "id": "en-q09", "project": "port-booking", "text": "tidal tabels imported every Mondey", "kind": "inflection-typo", "expected": ["en-e05"], "split": "eval" },
+    { "id": "en-q10", "project": "choir-site", "text": "parrish halls rehearsals", "kind": "inflection-typo", "expected": ["en-e46"], "split": "eval" },
+
+    { "id": "en-q11", "project": "port-booking", "text": "which pontoon for a yacht of twenty feet", "kind": "other-words", "expected": ["en-e01"], "split": "tune" },
+    { "id": "en-q12", "project": "bakery", "text": "rolls that came out undercooked", "kind": "other-words", "expected": ["en-e20"], "split": "tune" },
+    { "id": "en-q13", "project": "weather-station", "text": "protecting the power unit from thunderstorms", "kind": "other-words", "expected": ["en-e42"], "split": "eval" },
+    { "id": "en-q14", "project": "choir-site", "text": "who to ask about music questions", "kind": "other-words", "expected": ["en-e59"], "split": "tune" },
+    { "id": "en-q15", "project": "port-booking", "text": "sending the entry code by text message", "kind": "other-words", "expected": ["en-e02"], "split": "eval" },
+
+    { "id": "en-q16", "project": "port-booking", "text": "oven thermostat drift and calibration checks", "kind": "other-project", "expected": ["en-e20"], "split": "tune" },
+    { "id": "en-q17", "project": "bakery", "text": "cancellation fee when a booking changes late", "kind": "other-project", "expected": ["en-e04"], "split": "eval" },
+    { "id": "en-q18", "project": "weather-station", "text": "photo consent for the spring event", "kind": "other-project", "expected": ["en-e49"], "split": "eval" },
+    { "id": "en-q19", "project": "choir-site", "text": "lightning strike and surge protector", "kind": "other-project", "expected": ["en-e42"], "split": "tune" },
+    { "id": "en-q20", "project": "weather-station", "text": "Monday import job for the tide CSV", "kind": "other-project", "expected": ["en-e05"], "split": "eval" },
+
+    { "id": "en-q21", "project": "port-booking", "text": "what is the cancellation fee now", "kind": "changed-decision", "expected": ["en-e04"], "split": "tune" },
+    { "id": "en-q22", "project": "port-booking", "text": "cancellation fee for berth bookings", "asOf": "2026-05-01", "kind": "changed-decision", "expected": ["en-e03"], "split": "eval" },
+    { "id": "en-q23", "project": "bakery", "text": "when do we bake sourdough", "kind": "changed-decision", "expected": ["en-e17"], "split": "eval" },
+    { "id": "en-q24", "project": "bakery", "text": "sourdough baking days", "asOf": "2026-04-01", "kind": "changed-decision", "expected": ["en-e16"], "split": "tune" },
+    { "id": "en-q25", "project": "choir-site", "text": "what is the membership fee", "kind": "changed-decision", "expected": ["en-e48"], "split": "eval" },
+
+    { "id": "en-q26", "project": "port-booking", "text": "is the restaurant open on Sunday evenings", "kind": "no-answer", "expected": [], "split": "tune" },
+    { "id": "en-q27", "project": "bakery", "text": "gluten-free bread price increase", "kind": "no-answer", "expected": [], "split": "tune" },
+    { "id": "en-q28", "project": "weather-station", "text": "wind gust maximum alarm threshold", "kind": "no-answer", "expected": [], "split": "eval" },
+    { "id": "en-q29", "project": "choir-site", "text": "wheelchair access to the stage", "kind": "no-answer", "expected": [], "split": "eval" },
+    { "id": "en-q30", "project": "port-booking", "text": "fuel dock opening times", "kind": "no-answer", "expected": [], "split": "tune" }
+  ]
+}

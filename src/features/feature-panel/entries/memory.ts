@@ -714,20 +714,57 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEMORY_RECALL_GATE',
       feature: 'memory-recall',
-      title: 'Look for notes with every message',
-      summary: 'Look for saved notes with every message, not only when you ask about the past.',
-      switch: { kind: 'env', env: 'OMC_MEMORY_RECALL_GATE', on: 'always', off: 'escalate' },
-      whenUnset: { state: 'off' },
+      title: 'When to search saved notes',
+      summary: 'Search saved notes for every message or only for questions about the past. Off uses the default gate.',
+      switch: {
+        kind: 'env',
+        env: 'OMC_MEMORY_RECALL_GATE',
+        on: 'always',
+        off: 'auto',
+        modes: [
+          { value: 'always', label: 'Every message, judge and reranker included' },
+          { value: 'local', label: 'Every message, on this computer only' },
+          { value: 'escalate', label: 'Only questions about the past, judge and reranker included' },
+        ],
+      },
+      whenUnset: {
+        state: 'depends',
+        note: 'Local with OMC_MEMORY=1 and no external memory server with autoRecall: the prompt search sends nothing off this computer. Otherwise escalate: with prompt recall on, a past question can go to a judge, reranker, embedding or external memory server that is set, or start a paid Claude call with async delivery and OMC_MEMORY_SELECTOR=model.',
+      },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With a judge, reranker, embedding or external memory server set, the text of each prompt can go there, not only for questions about the past.',
+          mode: 'always',
+          text: 'With prompt recall on and a judge, reranker, embedding or external memory server set, the text of each prompt can go there, not only for questions about the past.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          mode: 'escalate',
+          text: 'With prompt recall on and a judge, reranker, embedding or external memory server set, the text of a question about the past can go there.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'off',
+          text: 'Off is the default. With OMC_MEMORY=1 and no external memory server with autoRecall, the prompt search sends nothing off this computer. Otherwise, with prompt recall on, a question about the past can go to a judge, reranker, embedding or external memory server that is set.',
         },
         {
           kind: 'costs-money',
           when: 'on',
+          mode: 'always',
           text: 'With async delivery and OMC_MEMORY_SELECTOR=model, each prompt can start a paid Claude call that gets the prompt text and note summaries.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          mode: 'escalate',
+          text: 'With async delivery and OMC_MEMORY_SELECTOR=model, a question about the past can start a paid Claude call that gets the prompt text and note summaries.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'off',
+          text: 'Off is the default. Without OMC_MEMORY=1, or with an external memory server that has autoRecall, a question about the past can start a paid Claude call with async delivery and OMC_MEMORY_SELECTOR=model.',
         },
       ],
     },
@@ -736,24 +773,24 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_SELECTOR',
       feature: 'memory-recall',
       title: 'Let a model pick more notes',
-      summary: 'With Pick notes in the background on, a Claude model also picks notes, on top of word matching.',
+      summary: 'Lets a Claude model pick notes too. Needs Pick notes in the background and the escalate or always gate.',
       switch: { kind: 'env', env: 'OMC_MEMORY_SELECTOR', on: 'model', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With async delivery, the question and the titles and summaries of approved notes go to a model call that picks the notes.',
+          text: 'With async delivery and the escalate or always gate, the question and the titles and summaries of approved notes go to a model call that picks the notes. Escalate sends only questions about the past.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'With async delivery, a Claude child process runs for each question about the past that the worker checks.',
+          text: 'With async delivery and the escalate or always gate, a Claude child process can run for each prompt the worker checks; escalate checks only questions about the past.',
         },
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'With async delivery, each such question starts one model call, which uses your Claude usage.',
+          text: 'With async delivery and the escalate or always gate, each such check can start one model call, which uses your Claude usage.',
         },
       ],
     },
@@ -913,6 +950,10 @@ const memory: GroupFile = {
     },
   ],
   internal: [
+    {
+      name: 'OMC_MEMORY',
+      reason: 'Umbrella switch read by scripts/lib/memory-switch.cjs: with it set to 1, the index, recall, recall search, wiki history and off-record commands are on unless their own variable is set. No panel entry shows it yet; the panel lists the single switches.',
+    },
     {
       name: 'OMC_RECALL_WORKER',
       reason: 'Set to 1 by the recall worker process itself (src/hooks/memory-recall/async.ts); users do not set it.',

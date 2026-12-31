@@ -12,6 +12,8 @@ export interface BackupHeader {
   createdAt: string;
   omcVersion: string;
   projectId: string;
+  /** The checkout identity the backup was taken in, as checkoutIdentityOf names it (`.` or `worktrees/<name>`), when the backup is per checkout (memory snapshots). Absent otherwise. */
+  checkout?: string;
 }
 
 /** The places a backup reads from. */

@@ -140,6 +140,7 @@ import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
+  commandMemoryRoot,
   memoryDiagnoseCommand,
   memoryHistoryCommand,
   memoryReportCommand,
@@ -365,6 +366,22 @@ installCrashHandlers('cli');
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
 warnIfWin32();
 
+// Commands registered only with their switch on (the registrations below). Switched off, the name is an unknown command: the default
+// action would otherwise pass its words to Claude as the prompt. Keep this list in step with those registrations.
+const SWITCHED_COMMANDS: ReadonlySet<string> = new Set([
+  'integration-branch',
+  'cron',
+  'team-report',
+  'tracker',
+  'plans',
+  'mobile',
+  'refine',
+  'gate',
+  'board',
+  'resources',
+  'usage',
+]);
+
 // Default action when running 'omc' with no subcommand
 // Forwards all args to launchCommand so 'omc --notify false --madmax' etc. work directly
 async function defaultAction() {
@@ -378,8 +395,8 @@ async function defaultAction() {
     return;
   }
 
-  // `refine`, `gate`, `board`, `resources` and `usage` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1, OMC_RESOURCES=1, OMC_USAGE_REPORT=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
-  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board' || args[0] === 'resources' || args[0] === 'usage') {
+  // A switched-off command word is an unknown command, not a prompt for Claude. With its switch on the command parser takes the word before this action.
+  if (SWITCHED_COMMANDS.has(args[0])) {
     console.error(`error: unknown command '${args[0]}'`);
     process.exit(1);
   }
@@ -1998,6 +2015,18 @@ recoverCmd
     process.exitCode = await recoverAutoCommand({});
   });
 
+/** The project memory root of this working directory without OMC_MEMORY=1. */
+const memoryProjectRoot = (): string => resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd()));
+
+/**
+ * Runs an auto-memory command in the current directory. Under OMC_MEMORY=1 a directory whose memory location is refused prints the
+ * reason and exits with code 1 before the script runs, so nothing is read there. The script keeps addressing process.cwd().
+ */
+const runAutoMemoryGated = (args: string[]): void => {
+  if (commandMemoryRoot(() => process.cwd()) === null) process.exit(1);
+  process.exit(runAutoMemoryCommand(args));
+};
+
 /**
  * Queue command - the shared pool of check slots; `queue run -- <command...>` waits for a free slot
  */
@@ -2046,7 +2075,9 @@ memoryCmd
   .command('status')
   .description('Show the memory index switch, the index file and the vector state')
   .action(async () => {
-    await memoryStatusCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    await memoryStatusCommand(root);
   });
 
 memoryCmd
@@ -2054,7 +2085,9 @@ memoryCmd
   .description('Build or refresh the memory index')
   .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
   .action(async (options) => {
-    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), { force: options.force });
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    const exitCode = await memoryIndexCommand(root, { force: options.force });
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2062,7 +2095,9 @@ memoryCmd
   .command('reset')
   .description('Delete the memory index; wiki pages and notes are kept')
   .action(async () => {
-    await memoryResetCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    await memoryResetCommand(root);
   });
 
 memoryCmd
@@ -2073,8 +2108,10 @@ memoryCmd
   .option('--json', 'Output as JSON')
   .action(async (query: string, options) => {
     const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
     const exitCode = await memorySearchCommand(
-      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
+      root,
       query,
       { kinds, limit: options.limit, json: options.json },
     );
@@ -2087,8 +2124,10 @@ memoryCmd
   .requiredOption('--session <id>', 'Session id to forget')
   .option('--dry-run', 'List the pages without deleting them')
   .action(async (options) => {
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
     const exitCode = await memoryForgetCommand(
-      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
+      root,
       { session: options.session, dryRun: options.dryRun },
     );
     if (exitCode !== 0) process.exit(exitCode);
@@ -2098,7 +2137,9 @@ memoryCmd
   .command('diagnose')
   .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
   .action(async () => {
-    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    const exitCode = await memoryDiagnoseCommand(root);
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2108,8 +2149,10 @@ memoryCmd
   .option('--as-of <time>', 'World time (ISO): whether the version selected by --known-as-of (or the current one) holds then, by its valid_from and valid_until')
   .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant selects the version to read')
   .action(async (slug: string, options) => {
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
     const exitCode = await memoryHistoryCommand(
-      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
+      root,
       slug,
       { asOf: options.asOf, knownAsOf: options.knownAsOf },
     );
@@ -2120,7 +2163,9 @@ memoryCmd
   .command('report')
   .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
   .action(async () => {
-    const exitCode = await memoryReportCommand(resolveReportRoot(process.cwd()));
+    const root = commandMemoryRoot(() => resolveReportRoot(process.cwd()));
+    if (root === null) process.exit(1);
+    const exitCode = await memoryReportCommand(root);
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2129,7 +2174,9 @@ memoryCmd
   .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
   .option('--tail [count]', 'Rows to show, the last 20 by default')
   .action((options: { tail?: string | boolean }) => {
-    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    process.exit(memoryRecallLogCommand(root, options));
   });
 
 memoryCmd
@@ -2137,7 +2184,9 @@ memoryCmd
   .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
   .option('--json', 'Print the projection as JSON')
   .action((options: { json?: boolean }) => {
-    process.exit(memoryUtilityCommand(resolveMemoryUtilityRoot(process.cwd()), options));
+    const root = commandMemoryRoot(() => resolveMemoryUtilityRoot(process.cwd()));
+    if (root === null) process.exit(1);
+    process.exit(memoryUtilityCommand(root, options));
   });
 
 memoryCmd
@@ -2146,7 +2195,9 @@ memoryCmd
   .option('--out <file>', 'Where to write the page; by default under .omc/memory/palace/')
   .option('--people', 'Add the people view: git author names and files changed together')
   .action(async (options: { out?: string; people?: boolean }) => {
-    const exitCode = await memoryPalaceCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options);
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    const exitCode = await memoryPalaceCommand(root, options);
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2194,28 +2245,28 @@ memoryCmd
   .action((options: { limit?: string }) => {
     const args = ['--rebuild'];
     if (options.limit) args.push('--limit', options.limit);
-    process.exit(runAutoMemoryCommand(args));
+    runAutoMemoryGated(args);
   });
 
 memoryCmd
   .command('view')
   .description('Print the autonomous memory summary of this project')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['view']));
+    runAutoMemoryGated(['view']);
   });
 
 memoryCmd
   .command('clear')
   .description('Delete the autonomous memory of this project only')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['clear']));
+    runAutoMemoryGated(['clear']);
   });
 
 memoryCmd
   .command('gaps')
   .description('List the earlier sessions of this project that have no autonomous memory extract yet')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['gaps']));
+    runAutoMemoryGated(['gaps']);
   });
 
 const memorySkillsCmd = memoryCmd
@@ -2226,7 +2277,7 @@ memorySkillsCmd
   .command('list')
   .description('List the skill drafts of this project')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['skills', 'list']));
+    runAutoMemoryGated(['skills', 'list']);
   });
 
 registerMemoryCorpusCommand(memoryCmd);
@@ -2244,7 +2295,7 @@ memorySkillsCmd
   .action((name: string, options: { force?: boolean }) => {
     const args = ['skills', 'promote', name];
     if (options.force) args.push('--force');
-    process.exit(runAutoMemoryCommand(args));
+    runAutoMemoryGated(args);
   });
 
 /**

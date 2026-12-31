@@ -36,7 +36,7 @@
   },
   "src/lib/memory-guard/conflicts.ts": {
     "no-restricted-imports": {
-      "count": 5
+      "count": 4
     }
   },
   "src/lib/memory-guard/guard.ts": {

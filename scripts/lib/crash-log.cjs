@@ -16,6 +16,7 @@ const { createHash, randomBytes } = require('crypto');
 const fs = require('fs');
 const { homedir } = require('os');
 const { basename, dirname, join } = require('path');
+const { memorySwitch } = require('./memory-switch.cjs');
 
 const FILE_NAME = 'crashes.jsonl';
 // The journal holds command output and paths: owner-only, on creation (the umask cannot widen it).
@@ -143,10 +144,11 @@ function markerStands(path) {
   }
 }
 
-// The off-record marker of a session, read by the rule of lib/off-record-gate.mjs. True only with the switch on
-// (OMC_OFF_RECORD=1), a session id, and its marker standing or unreadable in <Jev log directory>/off-record.
+// The off-record marker of a session, read by the rule of lib/off-record-gate.mjs. True only with the off-record switch on
+// (memorySwitch('offRecord'): OMC_OFF_RECORD=1, or OMC_MEMORY=1 with OMC_OFF_RECORD unset), a session id, and its marker
+// standing or unreadable in <Jev log directory>/off-record.
 function isOffRecordSession(sessionId, env = process.env) {
-  if (String(env.OMC_OFF_RECORD ?? '').trim() !== '1' || !sessionId) return false;
+  if (!memorySwitch('offRecord', env) || !sessionId) return false;
   const logDir = env.OMC_JEV_LOG_DIR || (userHomeDir(env) ? join(userHomeDir(env), '.omc', 'state', 'jev') : undefined);
   if (!logDir) return false;
   return markerStands(join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)));

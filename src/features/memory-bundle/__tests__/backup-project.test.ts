@@ -1,15 +1,16 @@
 /**
  * Restore of a snapshot taken in another project: refused with both project identifiers, taken over with the other-project option.
  */
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { parseBackup } from '../../backup/index.js';
+import { eventsDbPath } from '../../../../scripts/lib/observation-store.mjs';
 import { runMemoryBackup, snapshotDir } from '../backup.js';
-import { note, tempDir, writeProjectMemory } from './test-helpers.js';
+import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 describe('omc memory restore of a snapshot taken in another project', () => {
   let errored: string[];
@@ -41,5 +42,23 @@ describe('omc memory restore of a snapshot taken in another project', () => {
 
     expect(await memoryRestoreCommand(snap.name, { project: b, otherProject: true })).toBe(0);
     expect((await loadProjectMemory(b))?.customNotes.map((entry) => entry.content)).toEqual(['written in A']);
+  });
+
+  it('restores the skills and the events database of a project moved to another path', async () => {
+    const from = tempDir('omc-moved-from-');
+    await writeProjectMemory(from, [note('written before the move')]);
+    writeText(join(from, '.omc', 'skills', 'review.md'), 'skill v1\n');
+    writeText(eventsDbPath(getOmcRoot(from)), 'events v1\n');
+    const snap = runMemoryBackup({ projectRoot: from, now: new Date('2026-12-20T10:00:00.000Z') });
+
+    const moved = join(tempDir('omc-moved-parent-'), 'project');
+    renameSync(from, moved);
+    writeText(join(moved, '.omc', 'skills', 'review.md'), 'skill v2\n');
+    writeText(eventsDbPath(getOmcRoot(moved)), 'events v2\n');
+
+    expect(await memoryRestoreCommand(snap.name, { project: moved, otherProject: true })).toBe(0);
+    expect(readFileSync(join(moved, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill v1\n');
+    expect(readFileSync(eventsDbPath(getOmcRoot(moved)), 'utf8')).toBe('events v1\n');
+    expect((await loadProjectMemory(moved))?.customNotes.map((entry) => entry.content)).toEqual(['written before the move']);
   });
 });

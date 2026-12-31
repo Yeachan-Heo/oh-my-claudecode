@@ -10,6 +10,8 @@ import os from 'os';
 import {
   getWikiDir,
   ensureWikiDir,
+  isActivePage,
+  resolvePageFilenameInDir,
   parseFrontmatter,
   serializePage,
   readPage,
@@ -126,6 +128,122 @@ describe('Wiki Storage', () => {
       const content = fs.readFileSync(path.join(omcDir, '.gitignore'), 'utf-8');
       const matches = content.match(/wiki\//g);
       expect(matches?.length).toBe(1);
+    });
+  });
+
+  describe('memory location (OMC_MEMORY=1)', () => {
+    let previousMemory: string | undefined;
+    let previousHistory: string | undefined;
+
+    beforeEach(() => {
+      previousMemory = process.env.OMC_MEMORY;
+      previousHistory = process.env.OMC_WIKI_HISTORY;
+      process.env.OMC_MEMORY = '1';
+      delete process.env.OMC_WIKI_HISTORY;
+    });
+
+    afterEach(() => {
+      if (previousMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = previousMemory;
+      if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+      else process.env.OMC_WIKI_HISTORY = previousHistory;
+    });
+
+    it('puts the wiki of a folder outside git under that folder', () => {
+      const project = path.join(tempDir, 'project');
+      fs.mkdirSync(project);
+      expect(getWikiDir(project)).toBe(path.join(fs.realpathSync(project), '.omc', 'wiki'));
+    });
+
+    it('keeps the pages of two folders outside git apart', () => {
+      const a = path.join(tempDir, 'a');
+      const b = path.join(tempDir, 'b');
+      fs.mkdirSync(a);
+      fs.mkdirSync(b);
+
+      writePage(a, makePage({ filename: 'only-a.md' }));
+
+      expect(listPages(a)).toEqual(['only-a.md']);
+      expect(listPages(b)).toEqual([]);
+    });
+
+    it('refuses the home directory as the project', () => {
+      expect(() => getWikiDir(tempDir)).toThrow(/Memory location refused/);
+    });
+
+    it('ignores wiki/ in the .omc of the folder', () => {
+      const project = path.join(tempDir, 'project');
+      fs.mkdirSync(project);
+
+      ensureWikiDir(project);
+
+      expect(fs.readFileSync(path.join(project, '.omc', '.gitignore'), 'utf-8')).toContain('wiki/');
+    });
+  });
+
+  describe('isActivePage', () => {
+    let previousMemory: string | undefined;
+    let previousHistory: string | undefined;
+
+    beforeEach(() => {
+      previousMemory = process.env.OMC_MEMORY;
+      previousHistory = process.env.OMC_WIKI_HISTORY;
+      delete process.env.OMC_MEMORY;
+      delete process.env.OMC_WIKI_HISTORY;
+    });
+
+    afterEach(() => {
+      if (previousMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = previousMemory;
+      if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+      else process.env.OMC_WIKI_HISTORY = previousHistory;
+    });
+
+    it('does not serve a superseded or withdrawn page while the history switch is off', () => {
+      const frontmatter = makePage().frontmatter;
+      expect(isActivePage(makePage({ frontmatter: { ...frontmatter, lifecycle: 'superseded' as const, superseded_by: 'new.md' } }))).toBe(false);
+      expect(isActivePage(makePage({ frontmatter: { ...frontmatter, lifecycle: 'withdrawn' as const } }))).toBe(false);
+      expect(isActivePage(makePage())).toBe(true);
+    });
+  });
+
+  describe('resolvePageFilenameInDir', () => {
+    it('finds a page saved under the name an older version gave it', () => {
+      const title = 'JWT 만료 정책';
+      writePage(tempDir, makePage({ filename: 'jwt.md', frontmatter: { ...makePage().frontmatter, title } }));
+
+      expect(resolvePageFilenameInDir(path.join(tempDir, '.omc', 'wiki'), title)).toBe('jwt.md');
+    });
+
+    it('gives the current name for a title with no page yet', () => {
+      const title = 'JWT 만료 정책';
+
+      expect(resolvePageFilenameInDir(path.join(tempDir, '.omc', 'wiki'), title)).toBe(titleToSlug(title));
+    });
+  });
+
+  describe('frontmatter lines the serializer does not write', () => {
+    it('keeps a block-scalar evidence and a nested title under about as raw lines, byte for byte', () => {
+      const extra = ['evidence: |', '  a quoted line', 'about:', '  title: Wrong'];
+      const raw = serializePage(makePage({ frontmatter: { ...makePage().frontmatter, title: 'Right', extra } }));
+
+      const parsed = parseFrontmatter(raw);
+      if (parsed === null) throw new Error('frontmatter did not parse');
+      expect(parsed.frontmatter.title).toBe('Right');
+      expect(parsed.frontmatter.evidence).toBeUndefined();
+      expect(parsed.frontmatter.about).toBeUndefined();
+      expect(parsed.frontmatter.extra).toEqual(extra);
+      expect(serializePage({ filename: 'test-page.md', frontmatter: parsed.frontmatter, content: parsed.content })).toBe(raw);
+    });
+
+    it('reads a block list under about as the list', () => {
+      const raw = '---\ntitle: "Right"\nabout:\n  - "Deploy"\n---\nbody\n';
+
+      const parsed = parseFrontmatter(raw);
+      if (parsed === null) throw new Error('frontmatter did not parse');
+      expect(parsed.frontmatter.title).toBe('Right');
+      expect(parsed.frontmatter.about).toEqual(['Deploy']);
+      expect(serializePage({ filename: 'test-page.md', frontmatter: parsed.frontmatter, content: parsed.content })).toContain('about: ["Deploy"]');
     });
   });
 

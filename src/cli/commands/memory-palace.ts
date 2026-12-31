@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { collectPalaceData } from '../../features/memory-palace/collect.js';
 import { renderPalaceHtml } from '../../features/memory-palace/render.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
 
 interface LoggerLike {
   log: (message?: unknown) => void;
@@ -33,7 +33,15 @@ export async function memoryPalaceCommand(
     logger.error('omc memory palace needs OMC_MEMORY_PALACE=1');
     return 1;
   }
-  const defaultDir = join(getOmcRoot(root), 'memory', 'palace');
+  let stateRoot: string;
+  try {
+    stateRoot = memoryStateRoot(root);
+  } catch (error) {
+    // A refused location is reported before any file is created.
+    logger.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+  const defaultDir = join(stateRoot, 'memory', 'palace');
   const file = options.out ? resolve(options.out) : join(defaultDir, `palace-${now.toISOString().slice(0, 10)}.html`);
   const data = await collectPalaceData(root, { people: options.people === true });
 

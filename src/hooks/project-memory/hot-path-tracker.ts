@@ -3,7 +3,10 @@
  * Tracks frequently accessed files and directories
  */
 
+import { realpathSync } from "fs";
 import path from "path";
+import { resolveMemoryLocation } from "../../lib/memory-location.js";
+import { findWorkspaceRoot, getGitTopLevel } from "../../lib/worktree-paths.js";
 import { HotPath, ProjectMemoryContext } from "./types.js";
 
 const MAX_HOT_PATHS = 50;
@@ -11,7 +14,7 @@ const MAX_HOT_PATHS = 50;
 const ACCESS_HALF_LIFE_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Track file or directory access
+ * Track file or directory access. The path is stored relative to root (see hotPathRootOf); a path outside root is not tracked.
  */
 export function trackAccess(
   hotPaths: HotPath[] | null | undefined,
@@ -19,18 +22,12 @@ export function trackAccess(
   projectRoot: string,
   type: "file" | "directory",
 ): HotPath[] {
-  // path.relative() returns the platform separator (backslashes on Windows).
-  // Store hot paths with forward slashes so the persisted data, the rendered
-  // output, and the scope-affinity comparison are identical on every OS
-  // (a no-op on POSIX, where paths already use forward slashes).
-  const relativePath = (
-    path.isAbsolute(filePath) ? path.relative(projectRoot, filePath) : filePath
-  ).replace(/\\/g, "/");
+  const relativePath = hotPathOf(filePath, projectRoot);
 
   const normalizedHotPaths = ensureHotPathList(hotPaths);
   const now = Date.now();
 
-  if (relativePath.startsWith("..") || shouldIgnorePath(relativePath)) {
+  if (relativePath === null || shouldIgnorePath(relativePath)) {
     return normalizedHotPaths;
   }
 
@@ -61,6 +58,72 @@ export function trackAccess(
   return normalizedHotPaths;
 }
 
+
+/**
+ * The root the hot paths of a session are relative to. A session in a linked worktree of the repository that projectRoot names
+ * counts its paths from that worktree's top level, so the same file read from two worktrees is one entry. Every other session
+ * counts from projectRoot: a main checkout, a workspace repository, a folder outside git, or a worktree of another repository.
+ */
+export function hotPathRootOf(projectRoot: string, directory?: string): string {
+  const top = directory ? getGitTopLevel(directory) : null;
+  if (top === null || canonical(top) === canonical(projectRoot)) return projectRoot;
+  // A repository that a workspace marker anchors counts from projectRoot, as the workspace does.
+  if (findWorkspaceRoot(top) !== null) return projectRoot;
+  // The owner is the one the memory location gives the worktree, so the paths and the memory agree on the root.
+  const location = resolveMemoryLocation(top);
+  return location.ok && canonical(location.projectRoot) === canonical(projectRoot) ? top : projectRoot;
+}
+
+/**
+ * The directory of a session relative to the root its hot paths count from (see hotPathRootOf), with forward slashes. Empty for
+ * that root itself.
+ */
+export function hotPathScopeOf(projectRoot: string, directory: string): string {
+  const root = hotPathRootOf(projectRoot, directory);
+  return path.relative(canonical(root), canonical(directory)).split(path.sep).join("/");
+}
+
+/**
+ * The stored form of a path: relative to root, with forward slashes. Null for a path outside root, and for root itself. A relative
+ * path is taken as the caller wrote it.
+ */
+function hotPathOf(filePath: string, root: string): string | null {
+  // path.relative() returns the platform separator (backslashes on Windows). Store hot paths with forward slashes so the persisted
+  // data, the rendered output, and the scope-affinity comparison are identical on every OS (a no-op on POSIX).
+  const relative = path.isAbsolute(filePath) ? relativeOf(root, filePath) : filePath;
+  if (escapes(relative)) return null;
+  const stored = relative.replace(/\\/g, "/");
+  if (stored === "") return null;
+  return stored;
+}
+
+/**
+ * The path of filePath relative to root. A path that root does not hold is taken again by real paths, so a symlinked root or file
+ * still names the same path. A symlink inside root keeps the name it has there, as it did before the real paths were compared.
+ */
+function relativeOf(root: string, filePath: string): string {
+  const direct = path.relative(root, filePath);
+  return escapes(direct) ? path.relative(canonical(root), canonical(filePath)) : direct;
+}
+
+/** Whether a relative path leaves its root: an absolute one (another drive on Windows), or one that starts with `..`. */
+function escapes(relative: string): boolean {
+  return path.isAbsolute(relative) || relative === ".." || relative.startsWith("../") || relative.startsWith("..\\");
+}
+
+/**
+ * The real path of a path that exists. One that does not yet (a file being written) keeps the real path of its nearest existing
+ * ancestor, so a symlinked folder still names the same file.
+ */
+function canonical(target: string): string {
+  const absolute = path.resolve(target);
+  try {
+    return realpathSync.native(absolute);
+  } catch {
+    const parent = path.dirname(absolute);
+    return parent === absolute ? absolute : path.join(canonical(parent), path.basename(absolute));
+  }
+}
 
 function ensureHotPathList(hotPaths: HotPath[] | null | undefined): HotPath[] {
   return Array.isArray(hotPaths) ? hotPaths : [];
