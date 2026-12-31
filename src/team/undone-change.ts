@@ -52,12 +52,12 @@ function remergeFile(repoRoot: string, leader: string, base: string, changed: st
 }
 
 /** Merges files that have the same path on the leader. Used only when Git cannot merge without a checkout. */
-function remergePaths(repoRoot: string, base: string, commit: string, leaderSha: string): PlainMerge {
+function remergePaths(repoRoot: string, base: string, commit: string, leaderSha: string, ignored?: Set<string>): PlainMerge {
   const conflicts: string[] = [];
   const missing = changedPaths(repoRoot, leaderSha, commit);
   for (const [path, change] of changedPaths(repoRoot, base, commit)) {
     const leader = missing.get(path)?.from;
-    if (!leader) continue;
+    if (!leader || ignored?.has(path)) continue;
     if (leader.mode === change.from.mode && (leader.sha === change.from.sha || change.to.mode !== change.from.mode
       && change.to.mode !== '000000')) return { altered: true, conflicts };
     const regular = [change.from, change.to, leader].every((side) => side.mode.startsWith('100'));
@@ -72,7 +72,9 @@ function remergePaths(repoRoot: string, base: string, commit: string, leaderSha:
  * Git's own merge of the change into the leader, so files that either side renamed are followed. It runs in an empty repository that only borrows the objects: attributes, merge drivers and settings of the
  * checkout do not count, and nothing is written to the team's repository. Undefined when Git is older than 2.38.
  */
-function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: string): PlainMerge | undefined {
+function remergeTree(
+  repoRoot: string, base: string, commit: string, leaderSha: string, ignored?: Set<string>,
+): PlainMerge | undefined {
   const objects = resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'objects').toString('utf-8').replace(/\r?\n$/, ''));
   const dir = mkdtempSync(join(tmpdir(), 'omc-undone-'));
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
@@ -116,8 +118,8 @@ function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: 
     const [tree, ...conflicts] = merged.split('\0').filter(Boolean);
     const conflicted = new Set(conflicts);
     const altered = run('diff-tree', '-r', '-z', '--name-only', '--no-renames', '--ignore-submodules=none', ours, tree!)
-      .split('\0').some((path) => path !== '' && !conflicted.has(path));
-    return { altered, conflicts: [...conflicted] };
+      .split('\0').some((path) => path !== '' && !conflicted.has(path) && !ignored?.has(path));
+    return { altered, conflicts: conflicts.filter((path) => !ignored?.has(path)) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -173,13 +175,13 @@ function addedLines(repoRoot: string, from: string, to: string, gap = 0): string
 }
 
 /** addedLines() by Git's header line for the file, which is the same in both directions. */
-function addedByFile(repoRoot: string, from: string, to: string, gap = 0): Map<string, string[][]> {
+function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths: string[] = []): Map<string, string[][]> {
   const files = new Map<string, string[][]>();
   let hunks: string[][] = [];
   let inHunk = false;
   for (const line of git(
-    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', `--inter-hunk-context=${gap}`, '--no-renames', '--no-ext-diff', '--no-textconv',
-    '--no-color', '--ignore-submodules=none', from, to,
+    repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', `--inter-hunk-context=${gap}`, '--no-renames',
+    '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', from, to, '--', ...paths,
   ).toString('utf-8').split('\n')) {
     if (line.startsWith('@@')) {
       inHunk = true;
@@ -232,27 +234,43 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
   }
 }
 
-/** The lines that `to` lacks of `from`, each as the file it was in and the line. */
-function removedLines(repoRoot: string, from: string, to: string): [file: string, line: string][] {
-  return Array.from(addedByFile(repoRoot, to, from)).flatMap(([file, hunks]) => (
-    hunks.flat().map((line): [string, string] => [file, line])
-  ));
+/**
+ * Whether merging `tip` into the leader would remove a line that this commit removed. The worker's history does not tell
+ * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker.
+ */
+export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+  const removed = new Set(addedLines(repoRoot, commit, `${commit}^`).flat(2));
+  if (removed.size === 0) return false;
+  const inLeader = new Set(addedLines(repoRoot, tip, leaderSha).flat(2));
+  return addedLines(repoRoot, tip, base).flat(2).some((line) => removed.has(line) && inLeader.has(line));
 }
 
+/** So many paths in conflict are not compared line by line: Git takes them as arguments, which have a limited size. */
+const MAX_COMPARED_PATHS = 500;
+
 /**
- * Whether merging `tip` into the leader would remove a line that this commit removed. A removal that one of the worker's
- * own commits made in that file does not count. One that is only in a merge does: the worker kept it from the commit.
+ * Whether a worker that merged `base`, the leader's later version, has it in place of the dropped commits that end in
+ * `formerTip`. Files that only the leader changed since are not compared, and an edit of the worker next to the leader's
+ * lines conflicts here without meaning anything. In both cases the lines must show that nothing of the commits is left.
  */
-export function dropsLinesOf(
-  repoRoot: string, commit: string, base: string, leaderSha: string, tip: string, ownCommits: string[],
-): boolean {
-  const removed = new Set(removedLines(repoRoot, `${commit}^`, commit).map(([, line]) => line));
-  if (removed.size === 0) return false;
-  const inLeader = new Set(removedLines(repoRoot, leaderSha, tip).map(([, line]) => line));
-  const kept = removedLines(repoRoot, base, tip).filter(([, line]) => removed.has(line) && inLeader.has(line));
-  if (kept.length === 0) return false;
-  const own = new Set(ownCommits.flatMap((sha) => removedLines(repoRoot, `${sha}^`, sha)).map((entry) => entry.join('\0')));
-  return kept.some((entry) => !own.has(entry.join('\0')));
+export function tookVersionOf(repoRoot: string, commits: string[], formerTip: string, base: string, tip: string): boolean {
+  const touched = new Set(commits.flatMap((commit) => Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys())));
+  const ignored = new Set(Array.from(changedPaths(repoRoot, formerTip, base).keys()).filter((path) => !touched.has(path)));
+  const { altered, conflicts } = remergeTree(repoRoot, formerTip, base, tip, ignored)
+    ?? remergePaths(repoRoot, formerTip, base, tip, ignored);
+  if (altered) return false;
+  if (ignored.size === 0 && conflicts.length === 0) return true;
+  // Short lines count too: only here, nothing but the lines tells what the worker kept.
+  const dropped = new Set([...commits.map((commit) => [`${commit}^`, commit]), [base, formerTip]]
+    .flatMap(([from, to]) => addedLines(repoRoot, from!, to!).flat(2)));
+  if (addedLines(repoRoot, base, tip).flat(2).some((line) => dropped.has(line))) return false;
+  if (conflicts.length === 0) return true;
+  if (conflicts.length > MAX_COMPARED_PATHS || driverSettles(repoRoot, conflicts, tip)) return false;
+  const changes = changedPaths(repoRoot, base, tip);
+  if (conflicts.some((path) => changes.get(path)?.from.mode !== changes.get(path)?.to.mode)) return false;
+  const lines = (from: string, to: string): string[] => Array.from(addedByFile(repoRoot, from, to, 0, conflicts).values()).flat(2);
+  const lacks = new Set(lines(tip, base));
+  return !lines(formerTip, base).some((line) => lacks.has(line));
 }
 
 /**

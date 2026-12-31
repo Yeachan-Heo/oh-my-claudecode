@@ -227,9 +227,11 @@ export function gitConfigParameterWord(text: string): string {
  * With `source`, a hook missing from the checkout Git runs in (for example
  * the merger worktree, which has only tracked files) also falls back to the
  * source checkout. The hook path is followed up to the first missing part. If
- * `leaderSha` lacks that part, it is an untracked file, folder or link in the
- * leader, and the leader's hook runs. If `leaderSha` has it, the merge deleted
- * the hook and nothing runs. A dangling link that differs from the leader's
+ * neither `leaderSha` nor the source's own commit has that part, it is an
+ * untracked file, folder or link, and the source's hook runs. If `leaderSha`
+ * has it, the merge deleted the hook. If only the source's commit has it, which
+ * can be a detached checkout of another commit, the leader does not have the
+ * hook. In both cases nothing runs. A dangling link that differs from the leader's
  * fails the merge if either link leads to a file in the leader.
  * `hookNames` selects other hooks to
  * forward.
@@ -333,8 +335,8 @@ export function createPostMergeSuppressedHookDir(
           '    fi',
           '  done',
           '}',
-          'omc_type_in_leader() {',
-          '  (cd "$omc_leader_root" 2>/dev/null && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_CONFIG_PARAMETERS && git cat-file -t "$omc_leader_sha:$1" 2>/dev/null)',
+          'omc_type_in() {',
+          '  (cd "$omc_leader_root" 2>/dev/null && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_CONFIG_PARAMETERS && git cat-file -t "$1:$2" 2>/dev/null)',
           '}',
           'if [ -e "$hook" ]; then',
           `  ${executableCheck}`,
@@ -359,7 +361,8 @@ export function createPostMergeSuppressedHookDir(
           `  echo "omc: refusing hook ${name}: dangling symlink in the merge checkout differs from the leader: $hook" >&2`,
           '  exit 1',
           'fi',
-          // Anything the leader commit has on this path was deleted or replaced by the merge; the first part it lacks is untracked.
+          // Anything the leader commit has on this path was deleted or replaced by the merge, and anything only the
+          // source's commit has is not the leader's. The first part that both lack is untracked.
           'omc_path=',
           'omc_rest=$omc_inside',
           'while [ -n "$omc_rest" ]; do',
@@ -372,8 +375,13 @@ export function createPostMergeSuppressedHookDir(
           '    ..) case "$omc_path" in */*) omc_path=${omc_path%/*} ;; *) omc_path= ;; esac; continue ;;',
           '  esac',
           '  omc_path="${omc_path:+$omc_path/}$omc_part"',
-          '  omc_type=$(omc_type_in_leader "$omc_path") || break',
-          '  [ "$omc_type" = tree ] || exit 0',
+          '  omc_type=$(omc_type_in "$omc_leader_sha" "$omc_path")',
+          '  omc_source_type=$(omc_type_in HEAD "$omc_path")',
+          '  case "$omc_type,$omc_source_type" in',
+          '    ,) break ;;',
+          '    tree,|,tree|tree,tree) ;;',
+          '    *) exit 0 ;;',
+          '  esac',
           'done',
           leaderExecutableCheck,
           'exec "$omc_leader_hook" "$@"',

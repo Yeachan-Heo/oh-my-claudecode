@@ -139,6 +139,32 @@ describe.skipIf(process.platform === 'win32')('dangling hook links through the m
     expect(readFileSync(log, 'utf8')).toBe('validator\n');
   });
 
+  it.each([
+    ['nothing for a hook that only the commit of the source has', 'hook', 0],
+    ['nothing for a hook behind a folder link that only the commit of the source has', 'link', 0],
+    ['an untracked hook beside a file that only the commit of the source has', 'untracked', 1],
+  ])('runs %s, when the source is detached at an older commit than the leader', (_name, how, status) => {
+    const { leader, scratch, log } = initLeader();
+    const hook = join(leader, how === 'link' ? 'tools' : '.hooks', 'pre-merge-commit');
+    if (how === 'link') link(leader, 'tools', '.hooks');
+    if (how === 'untracked') {
+      mkdirSync(join(leader, '.hooks'));
+      writeFileSync(join(leader, '.hooks', 'README'), 'hooks\n');
+    } else {
+      writeValidator(hook, log);
+    }
+    commitLeader(leader, scratch);
+    git(leader, 'checkout', '-q', '--detach');
+    if (how === 'untracked') writeValidator(hook, log);
+    git(scratch, 'rm', '-qr', '.hooks');
+    git(scratch, 'commit', '-qm', 'delete the hooks');
+
+    const result = runWrapper(leader, git(scratch, 'rev-parse', 'HEAD'), scratch);
+
+    expect(result.status).toBe(status);
+    expect(existsSync(log)).toBe(status === 1);
+  });
+
   it('runs nothing when the merge replaces a hooks folder link with a folder without the hook', () => {
     const { leader, scratch, log } = initLeader();
     link(leader, 'private-hooks', '.hooks');
@@ -401,6 +427,29 @@ describe.skipIf(process.platform === 'win32')('dangling hook links through the f
     expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
     expect(readFileSync(log, 'utf8')).toBe('validator\n');
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('merges when the leader deleted a rejecting hook that a detached main checkout still has', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'deleted-validator.log');
+    writeValidator(join(repoRoot, '.hooks', 'pre-merge-commit'), log);
+    git(repoRoot, 'add', '--', '.hooks');
+    git(repoRoot, 'commit', '-m', 'track hook');
+    const old = git(repoRoot, 'rev-parse', 'HEAD');
+    git(repoRoot, 'rm', '-qr', '.hooks');
+    git(repoRoot, 'commit', '-m', 'delete hook');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    git(repoRoot, 'checkout', '--detach', old);
+    git(repoRoot, 'config', 'core.hooksPath', '.hooks');
+
+    const handle = await start();
+    await handle.registerWorker(worker.name, git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`));
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(existsSync(log)).toBe(false);
   });
 
   it('runs a tracked hooks folder link to an untracked validator and blocks the merge', async () => {
