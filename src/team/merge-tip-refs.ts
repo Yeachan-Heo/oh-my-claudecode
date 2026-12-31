@@ -16,6 +16,9 @@
 // without its change, because the merged worker had reverted it.
 //
 // <team>/held/<worker> records that a worker is held for withdrawn work. Its history can stop showing that after a rebase.
+//
+// <team>/dropped/<sha> records a leader commit whose work the leader dropped and that a worker was held for carrying,
+// so the hold survives the leader reflog expiring.
 
 import { execFileSync } from 'node:child_process';
 
@@ -157,6 +160,33 @@ export function loadHeldWorkers(cwd: string, teamName: string): string[] {
   const prefix = heldWorkerRefPrefix(cwd, teamName);
   return gitOutput(cwd, 'for-each-ref', '--format=%(refname)', prefix).split('\n')
     .map((ref) => ref.trim().slice(prefix.length)).filter(Boolean);
+}
+
+function droppedLeaderCommitRefPrefix(cwd: string, teamName: string): string {
+  return `${mergedTipRefPrefix(cwd, teamName)}dropped/`;
+}
+
+/** Leader-dropped commits recorded for held workers. Throws when Git cannot list them. */
+export function loadDroppedLeaderCommits(cwd: string, teamName: string): string[] {
+  const prefix = droppedLeaderCommitRefPrefix(cwd, teamName);
+  const shas = gitOutput(cwd, 'for-each-ref', '--format=%(refname)', prefix).split('\n')
+    .map((ref) => ref.trim().slice(prefix.length)).filter((sha) => MERGED_TIP_SHA.test(sha));
+  const missing = missingObjects(cwd, shas);
+  return shas.filter((sha) => !missing.has(sha));
+}
+
+/** Records dropped leader commits for a held worker independently of reflog retention. Throws when Git refuses. */
+export function pinDroppedLeaderCommits(cwd: string, teamName: string, shas: string[]): void {
+  const unique = Array.from(new Set(shas));
+  if (unique.length === 0) return;
+  const prefix = droppedLeaderCommitRefPrefix(cwd, teamName);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd,
+    input: unique.map((sha) => `update ${prefix}${sha} ${sha}\n`).join(''),
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
 }
 
 /** Records that a worker is held. Returns false when Git refuses the ref, so the caller can try again. */

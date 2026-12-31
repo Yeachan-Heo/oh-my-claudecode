@@ -3156,4 +3156,38 @@ describe('M6: restart recovery', () => {
       unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
     });
   });
+
+  it('keeps holding an established reset --soft worker after the leader reflog expires', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, base);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker own work\n');
+    commit(config.repoRoot, 'removed.txt', 'leader work later dropped\n');
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    git(worker.worktreePath, 'reset', '--soft', base);
+    git(worker.worktreePath, 'commit', '-m', 'worker commit keeping removed.txt');
+    expect(refHasFile(worker.branch, 'removed.txt')).toBe(true);
+    git(config.repoRoot, 'reset', '--hard', base);
+
+    await initial.pollOnce();
+    expect(withdrawnNoticeCount()).toBe(1);
+    expect(await drain(initial)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+
+    git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    await restarted.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(refHasFile(config.leaderBranch, 'removed.txt')).toBe(false);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    expect(withdrawnNoticeCount()).toBe(2);
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
 });

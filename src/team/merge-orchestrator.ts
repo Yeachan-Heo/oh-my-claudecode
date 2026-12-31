@@ -82,8 +82,8 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import {
-  loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinHeldWorker, pinMergedTip, pinPendingMergedTip,
-  pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
+  loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinDroppedLeaderCommits,
+  pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
@@ -748,6 +748,8 @@ export async function startMergeOrchestrator(
   const mergedTips = new Set<string>(loadMergedTips(config.repoRoot, config.teamName, leaderBranchName));
   // Their tip is in the leader again, so mergedTips no longer shows that the leader withdrew them.
   const withdrawnCommits = new Set<string>(loadWithdrawnCommits(config.repoRoot, config.teamName));
+  // Dropped leader commits recorded when a worker was held for carrying them, so the hold outlives the leader reflog.
+  const recordedDroppedCommits = new Set<string>(loadDroppedLeaderCommits(config.repoRoot, config.teamName));
   // Workers held for withdrawn work until they are released, by sanitized name, and whether that is saved as a ref.
   const heldWorkers = new Map<string, boolean>(loadHeldWorkers(config.repoRoot, config.teamName).map((name) => [name, true]));
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
@@ -907,6 +909,16 @@ export async function startMergeOrchestrator(
       heldWorkers.set(heldName, saved);
       if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
     }
+    const carriedDropped = carriedDroppedLeaderCommits(tips)
+      .filter((sha) => !recordedDroppedCommits.has(sha));
+    if (carriedDropped.length > 0) {
+      try {
+        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
+        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
+      } catch {
+        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
+      }
+    }
     if (entry.withdrawnReported) return;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
@@ -1025,6 +1037,26 @@ export async function startMergeOrchestrator(
     }
   }
 
+  /** True when a leader reflog tip is no longer on the leader and the leader still lacks its change. */
+  function isDroppedLeaderCommit(sha: string, leaderSha: string): boolean {
+    if (!OBJECT_SHA.test(sha) || sha === leaderSha) return false;
+    try {
+      if (isAncestor(sha, leaderSha)) return false;
+    } catch (err) {
+      if (isMissingObject(sha)) return false;
+      throw err;
+    }
+    let parent: string;
+    try {
+      parent = gitOutput(config.repoRoot, 'rev-parse', '--verify', '--quiet', `${sha}^`).trim();
+    } catch (err) {
+      if ((err as { status?: number }).status === 1 || isMissingObject(sha)) return false;
+      throw err;
+    }
+    if (!OBJECT_SHA.test(parent)) return false;
+    return remerge(config.repoRoot, parent, sha, leaderSha) !== 'same';
+  }
+
   /**
    * Commits that were leader tips in its reflog and are no longer reachable from the leader branch, whose change the
    * leader no longer has. The worker can carry such a change under a new commit id, for example after
@@ -1045,46 +1077,44 @@ export async function startMergeOrchestrator(
       const sha = line.trim();
       if (!OBJECT_SHA.test(sha) || sha === leaderSha || seen.has(sha)) continue;
       seen.add(sha);
-      let ancestor: boolean;
-      try {
-        ancestor = isAncestor(sha, leaderSha);
-      } catch (err) {
-        if (isMissingObject(sha)) continue;
-        throw err;
-      }
-      if (ancestor) continue;
-      let parent: string;
-      try {
-        parent = gitOutput(config.repoRoot, 'rev-parse', '--verify', '--quiet', `${sha}^`).trim();
-      } catch (err) {
-        if ((err as { status?: number }).status === 1 || isMissingObject(sha)) continue;
-        throw err;
-      }
-      if (!OBJECT_SHA.test(parent)) continue;
-      if (remerge(config.repoRoot, parent, sha, leaderSha) === 'same') continue;
+      if (!isDroppedLeaderCommit(sha, leaderSha)) continue;
       commits.push(sha);
     }
     droppedLeaderCache = { key, commits };
     return commits;
   }
 
+  /** Dropped leader commits from the reflog and from the records kept when a worker was held for carrying them. */
+  function droppedLeaderEvidence(leaderSha: string): string[] {
+    const commits = new Set(droppedLeaderCommits(leaderSha));
+    for (const sha of recordedDroppedCommits) {
+      if (!commits.has(sha) && isDroppedLeaderCommit(sha, leaderSha)) commits.add(sha);
+    }
+    return Array.from(commits);
+  }
+
   /**
-   * True when the worker has the change of a commit the leader dropped, under any commit id. Merging it again would
-   * bring back work the leader removed.
+   * Commits the leader dropped whose change the worker has under any commit id and still adds to the merge base.
+   * Merging it again would bring back work the leader removed.
    */
-  function carriesDroppedLeaderWork({ workerSha, leaderSha }: WorkerTips): boolean {
-    const dropped = droppedLeaderCommits(leaderSha);
-    if (dropped.length === 0) return false;
+  function carriedDroppedLeaderCommits({ workerSha, leaderSha }: WorkerTips): string[] {
+    const dropped = droppedLeaderEvidence(leaderSha);
+    if (dropped.length === 0) return [];
+    const carried: string[] = [];
     let bases: string[] | undefined;
     for (const sha of dropped) {
       if (remerge(config.repoRoot, `${sha}^`, sha, workerSha) !== 'same') continue;
       bases ??= mergeBases(workerSha, leaderSha);
       // Work already in the merge base is not added again by merging the worker.
       if (bases.length === 0 || bases.some((base) => remerge(config.repoRoot, `${sha}^`, sha, base) !== 'same')) {
-        return true;
+        carried.push(sha);
       }
     }
-    return false;
+    return carried;
+  }
+
+  function carriesDroppedLeaderWork(tips: WorkerTips): boolean {
+    return carriedDroppedLeaderCommits(tips).length > 0;
   }
 
   // The dropped leader commits for the last reflog content seen.
