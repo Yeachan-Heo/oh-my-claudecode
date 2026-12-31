@@ -433,7 +433,7 @@ import {
   readWorkerProviderError,
   type WorkerProviderError,
 } from "./worker-provider-error.js";
-import { readCodexWorkerLimit } from "./codex-usage-limit.js";
+import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
 import { isProcessIdentityLive } from "../platform/process-utils.js";
 import {
   activateTeamInstanceUnderLock,
@@ -11964,6 +11964,21 @@ function startCodexConversationLookup(cwd: string, teamName: string, worker: Wor
 }
 
 /**
+ * The usage limit of a Codex worker's current conversation, read only once that conversation is recorded for the worker's
+ * current launch attempt. Before that, the limit read would search the rollouts again on every poll, outside the lookup's
+ * interval. Its failure is no limit: it must not fail the snapshot.
+ */
+async function readRecordedCodexLimit(
+  config: Pick<TeamConfig, "name" | "instance_id">,
+  cwd: string,
+  worker: WorkerInfo,
+): Promise<CodexUsageLimit | null> {
+  const recorded = await readWorkerConversation(config.name, worker.name, cwd);
+  if (!recorded || recorded.launch_attempt_id !== worker.launch_attempt_id) return null;
+  return readCodexWorkerLimit(config, worker, cwd, Date.now());
+}
+
+/**
  * Take a single monitor snapshot of team state.
  * Caller drives the loop (e.g., runtime-cli poll interval or event trigger).
  */
@@ -12060,7 +12075,7 @@ export async function monitorTeamV2(
         !providerFailure &&
         inProgressByOwner.has(worker.name) &&
         (!observePane(paneCapture, providerName).busy || providerLiveness === "dead")
-          ? await readCodexWorkerLimit(config, worker, cwd, Date.now())
+          ? await readRecordedCodexLimit(config, cwd, worker).catch(() => null)
           : null;
       return {
         worker,

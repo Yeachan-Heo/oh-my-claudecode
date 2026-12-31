@@ -28,10 +28,19 @@ async function rollout(lines: string[], name = ROLLOUT): Promise<string> {
 
 describe('readCodexRolloutTail', () => {
   it('is null for a relative path, another file name, or a missing file', async () => {
-    const path = await rollout([event(0, { type: 'task_started', turn_id: 't1' })]);
-    await writeFile(join(dir, 'notes.jsonl'), `${event(0, { type: 'task_started', turn_id: 't1' })}\n`);
+    const line = event(0, { type: 'task_started', turn_id: 't1' });
+    await writeFile(join(dir, 'notes.jsonl'), `${line}\n`);
+    // The rollout sits under the working directory, so its relative path exists on any drive; the temp directory may not.
+    const local = await mkdtemp(join(process.cwd(), 'omc-codex-tail-relative-'));
+    try {
+      const path = join(local, ROLLOUT);
+      await writeFile(path, `${line}\n`);
 
-    expect(readCodexRolloutTail(relative(process.cwd(), path))).toBeNull();
+      expect(readCodexRolloutTail(path)).not.toBeNull();
+      expect(readCodexRolloutTail(relative(process.cwd(), path))).toBeNull();
+    } finally {
+      await rm(local, { recursive: true, force: true });
+    }
     expect(readCodexRolloutTail(join(dir, 'notes.jsonl'))).toBeNull();
     expect(readCodexRolloutTail(join(dir, 'rollout-missing.jsonl'))).toBeNull();
   });

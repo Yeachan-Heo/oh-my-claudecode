@@ -1,11 +1,11 @@
 import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readCodexRolloutTail } from '../codex-rollout-tail.js';
 import {
+  codexUsageLimitOf,
   findCodexConversationFiles,
-  readCodexUsageLimit,
   readCodexWorkerLimit,
   readCodexWorkerTail,
 } from '../codex-usage-limit.js';
@@ -79,14 +79,14 @@ async function rolloutFile(lines: string[], name = ROLLOUT): Promise<string> {
   return rolloutAt(join(dir, name), lines);
 }
 
-describe('readCodexUsageLimit', () => {
+describe('codexUsageLimitOf', () => {
   it('reads the latest reset of the full windows when a failed turn hits the limit', async () => {
     const path = await rolloutFile([
       ev(iso(9, 10), limits(window(100, iso(10)), window(100, iso(12)))),
       usageError(iso(9, 30)),
     ]);
 
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: NOW })).toEqual({
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: NOW })).toEqual({
       limited: true,
       at: iso(9, 30),
       resetsAt: iso(12),
@@ -99,7 +99,7 @@ describe('readCodexUsageLimit', () => {
       usageError(iso(9, 30)),
     ]);
 
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: true, at: iso(9, 30) });
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: true, at: iso(9, 30) });
   });
 
   it('takes the fullest window from 90% up when no window is full', async () => {
@@ -108,7 +108,7 @@ describe('readCodexUsageLimit', () => {
       usageError(iso(9, 30)),
     ]);
 
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: NOW })).toEqual({
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: NOW })).toEqual({
       limited: true,
       at: iso(9, 30),
       resetsAt: iso(12),
@@ -122,19 +122,19 @@ describe('readCodexUsageLimit', () => {
       ev(iso(9, 35), { type: 'task_complete', turn_id: 't1' }),
     ]);
 
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: true, at: iso(9, 30) });
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: true, at: iso(9, 30) });
   });
 
   it('is not a limit once the turn starts again after it', async () => {
     const path = await rolloutFile([usageError(iso(9, 30)), ev(iso(9, 40), { type: 'task_started', turn_id: 't2' })]);
 
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: false });
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: false });
   });
 
   it('is not a limit when it was hit before the start of the launch', async () => {
     const path = await rolloutFile([usageError(iso(8, 0))]);
 
-    expect(readCodexUsageLimit(path, { startedAtMs: Date.parse(iso(9, 45)), nowMs: NOW })).toEqual({ limited: false });
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: Date.parse(iso(9, 45)), nowMs: NOW })).toEqual({ limited: false });
   });
 
   it('is not a limit when its reset is already in the past', async () => {
@@ -143,7 +143,7 @@ describe('readCodexUsageLimit', () => {
       usageError(iso(9, 30)),
     ]);
 
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: Date.parse(iso(10, 5)) })).toEqual({ limited: false });
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: Date.parse(iso(10, 5)) })).toEqual({ limited: false });
   });
 
   it('is not a limit when a turn started earlier ends with it: the running turn is the one that counts', async () => {
@@ -153,14 +153,14 @@ describe('readCodexUsageLimit', () => {
     ]);
 
     expect(readCodexRolloutTail(path)?.state).toBe('running');
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: false });
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: false });
   });
 
   it('is not a limit when the rollout holds no turn event', async () => {
     const path = await rolloutFile([ev(iso(9, 30), { type: 'agent_message', message: 'hi' })]);
 
     expect(readCodexRolloutTail(path)?.state).toBeNull();
-    expect(readCodexUsageLimit(path, { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: false });
+    expect(codexUsageLimitOf(readCodexRolloutTail(path), { startedAtMs: STARTED, nowMs: NOW })).toEqual({ limited: false });
   });
 });
 
@@ -178,7 +178,7 @@ describe('findCodexConversationFiles', () => {
     }
     const home = join(dir, 'codex');
 
-    expect(findCodexConversationFiles(home, SESSION).map((path) => path.split('/').pop()).sort()).toEqual([
+    expect(findCodexConversationFiles(home, SESSION).map((path) => basename(path)).sort()).toEqual([
       `rollout-2026-12-31T09-00-00-${SESSION}.jsonl`,
       `rollout-2026-12-31T09-00-00-${SESSION}.jsonl.zst`,
       `rollout-2026-12-31T09-00-00-${SESSION}_${PART}.jsonl`,

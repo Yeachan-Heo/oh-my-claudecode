@@ -96,7 +96,7 @@ export async function readCodexWorkerLimit(
   if (found === null) return { limited: false };
   const startedAtMs = await currentLaunchStartMs(config, worker, cwd);
   if (startedAtMs === undefined) return { limited: false };
-  return readCodexUsageLimit(found.path, { startedAtMs, nowMs });
+  return codexUsageLimitOf(found.tail, { startedAtMs, nowMs });
 }
 
 /** When the worker's current launch attempt was created; undefined when that attempt cannot be loaded. */
@@ -126,15 +126,15 @@ async function currentLaunchStartMs(
 }
 
 /**
- * A usage limit the rollout's turn ran into at or after `startedAtMs`: a failed turn or a separate error event with the
- * usage-limit code. The reset is the latest reset of the windows that were full at the error (or the fullest one from 90%
- * up); it is absent when a selected window has no reset time. A reset that is already past means no limit.
+ * A usage limit the rollout's turn ran into at or after `startedAtMs`, from its already read tail: a failed turn or a separate
+ * error event with the usage-limit code. The reset is the latest reset of the windows that were full at the error (or the
+ * fullest one from 90% up); it is absent when a selected window has no reset time. A reset that is already past means no
+ * limit. A null tail (no rollout could be read) is no limit.
  */
-export function readCodexUsageLimit(
-  rolloutPath: string,
+export function codexUsageLimitOf(
+  tail: CodexRolloutTail | null,
   { startedAtMs, nowMs }: { startedAtMs: number; nowMs: number },
 ): CodexUsageLimit {
-  const tail = readCodexRolloutTail(rolloutPath);
   if (tail === null) return { limited: false };
   const hits = [
     tail.state === 'failed' && tail.error === USAGE_LIMIT_CODE ? tail.at : null,
