@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFi
 import { join, win32 } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../../scripts/lib/team-api-text-command.mjs';
 
 const require = createRequire(import.meta.url);
 const GUARD = join(process.cwd(), 'scripts', 'provider', 'provider-bash-guard.cjs');
@@ -900,6 +901,27 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(no)).toEqual([]);
     expect(why(`omc team api send-message --input "$(kill 1)"`)).toMatch(/omc team api/);
     expect(why('kill 12345678')).toMatch(/from 2 to 9999999/); // the refusal names the bound it enforces
+  });
+  it('(26a-stdin) the worker channel exemption recognizes both rendered stdin forms under both prefixes, and refuses other here-documents and appended commands', () => {
+    const prefixes = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const payload = 'tmux pane is healthy\nDo not kill the worker';
+    for (const prefix of prefixes) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: payload });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: payload } });
+      expect(respond(text), text).toBe(null);
+      expect(respond(json), json).toBe(null);
+      expect(respond(`${prefix} team api send-message --input '${js({ ...input, body: payload })}' --json`)).toBe(null);
+      for (const command of [
+        text.replace("<<'OMC_TEXT'", '<<OMC_TEXT'),
+        json.replace("<<'OMC_TEXT'", '<<OMC_TEXT'),
+        `${text}\nkill 4242`,
+        `${json}\nkill 4242`,
+        `echo x && ${text}`,
+        `echo x && ${json}`,
+        text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT trailing'),
+      ]) expect(denied(respond(command)), command).toBe(true);
+    }
   });
   it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX and TMUX_PANE are set', () => {
     const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
