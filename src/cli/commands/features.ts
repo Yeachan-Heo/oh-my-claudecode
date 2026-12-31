@@ -34,6 +34,7 @@ import type {
   SwitchView,
   WhenUnset,
 } from '../../features/feature-panel/types.js';
+import { effectsOfChange, modeOfChange } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
 import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
@@ -331,34 +332,6 @@ interface Intent {
   force: boolean;
 }
 
-/** The value that a plain `on` writes to the variable of a switch: the on value of an env switch, or of the env of a command switch. */
-function onValueOf(sw: Switch | undefined): string | undefined {
-  if (sw?.kind === 'env') return sw.on;
-  if (sw?.kind === 'command') return sw.env?.on;
-  return undefined;
-}
-
-/** The mode a change turns on: the one it names, or for a plain `on` its on value when that value is one of the modes. */
-function modeOfIntent(intent: Intent): string | undefined {
-  if (intent.mode !== undefined || intent.to !== 'on') return intent.mode;
-  const onValue = onValueOf(intent.sw);
-  return intent.view.modes?.some((mode) => mode.value === onValue) === true ? onValue : undefined;
-}
-
-/**
- * The effects of the change: those of the state it leads to. A reset leads to the default. A plain `on` writes the on value of the switch,
- * so it keeps only the effects of that value's mode and the effects of no mode.
- */
-function effectsOf(intent: Intent): Effect[] {
-  const { whenUnset } = intent.view;
-  const states: Array<'on' | 'off'> =
-    intent.to === 'reset' ? (whenUnset.state === 'depends' ? ['on', 'off'] : [whenUnset.state]) : [intent.to];
-  const mode = intent.mode ?? (intent.to === 'on' ? onValueOf(intent.sw) : undefined);
-  return intent.view.effects.filter(
-    (effect) => states.includes(effect.when) && (effect.mode === undefined || mode === undefined || effect.mode === mode),
-  );
-}
-
 /** The default after a reset: the code default that the report also uses, with the note of a switch that depends on something else. */
 function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' | undefined): string {
   if (codeDefault === undefined) return defaultText(whenUnset);
@@ -367,9 +340,10 @@ function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' |
 
 function previewLines(intent: Intent, codeDefault: 'on' | 'off' | undefined): string[] {
   const target = intent.to === 'reset' ? 'its default' : intent.to;
-  const named = modeOfIntent(intent);
+  const named = modeOfChange(intent.view, intent.to, intent.mode);
   const mode = named === undefined ? '' : ` (mode ${named})`;
-  const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effectsOf(intent))];
+  const effects = effectsOfChange(intent.view, intent.to, intent.mode);
+  const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effects)];
   if (intent.to === 'reset') lines.push(`Default after reset: ${defaultAfterResetText(intent.view.whenUnset, codeDefault)}`);
   lines.push(...missingLines(intent.missing));
   return lines;
@@ -516,9 +490,10 @@ async function change(intent: Intent): Promise<void> {
     reportKeptBy(deps, intent, after, wanted);
     return;
   }
-  // A mode that was asked for is compared too: a shell or file value can keep another mode on.
-  if (intent.mode !== undefined && after.mode !== intent.mode) {
-    say(`${intent.label}: the mode is ${after.mode ?? 'not set'}, not ${intent.mode}, from ${SOURCE_TEXT[after.source]}.`);
+  // The mode that the change leaves on is compared too: a shell or file value can keep another mode on, also after a plain `on`.
+  const named = modeOfChange(intent.view, intent.to, intent.mode);
+  if (named !== undefined && after.mode !== named) {
+    say(`${intent.label}: the mode is ${after.mode ?? 'not set'}, not ${named}, from ${SOURCE_TEXT[after.source]}.`);
   }
 }
 

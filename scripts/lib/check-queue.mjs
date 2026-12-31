@@ -202,9 +202,9 @@ function processStartedAt(pid) {
 }
 
 // Whether a holding ticket holds a slot for a process above this one. A process holder is such a process. A tool holder is the session process
-// of a Bash or Monitor call: the shell of that call is its child, starts after the grant, and its command line holds the call's command, so a
+// of a Bash or Monitor call: the shell of that call is its child, starts after the grant, and its command line runs the call's command, so a
 // command run by that shell is the call's own command and does not wait. A child that started before the grant, whose command line does not
-// hold the call's command (a parallel call of the same session), or whose command line cannot be read, belongs to another run and waits.
+// run the call's command (a parallel call of the same session), or whose command line cannot be read, belongs to another run and waits.
 function holdsAbove(ticket, ancestors) {
   const index = ancestors.indexOf(ticket.holder.pid);
   if (index < 0 || compareStartIdentity(ticket.holder.pid, ticket.holder.start) !== 'same') return false;
@@ -388,9 +388,13 @@ export async function acquireCheckSlot({ command, cwd = process.cwd(), onWait, s
 // Tool tickets: one per Bash or Monitor call that runs a heavy check. The file id comes from the call, so the hooks of the call find it.
 const TOOL_PREFIX = 'tool-';
 const TOOL_ID_HEX = 32;
-const COMMAND_PREFIX_CHARS = 80;
-const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/;
+// A row of `ps -axo pid=,ppid=,etime=`: the command line is read separately, since it can span several lines.
+const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/;
 const PS_ELAPSED = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d{2})$/;
+// The `eval ` of a command line: at the start, or after a space, a bracket or an operator. APOSTROPHE_ESCAPE is how the Bash tool writes an
+// apostrophe inside its single-quoted eval argument.
+const EVAL_WORD = /(?:^|[\s;&|(])eval /g;
+const APOSTROPHE_ESCAPE = `'"'"'`;
 
 /** The file id of the tool ticket of a call: `tool-` and 32 hex digits of SHA-256 over the session id and the tool use id. */
 export function toolTicketId(sessionId, toolUseId) {
@@ -431,23 +435,19 @@ function elapsedSeconds(text) {
   return Number(match[1] ?? 0) * 86400 + Number(match[2] ?? 0) * 3600 + Number(match[3]) * 60 + Number(match[4]);
 }
 
-// The first 80 characters of the first line of the command, trimmed.
-function commandPrefix(command) {
-  return String(command ?? '').split('\n')[0].trim().slice(0, COMMAND_PREFIX_CHARS);
-}
-
 function sha256Of(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-// The command as a shell command line shows it: without quotes and backslashes, since the shell of a Bash call quotes the command in eval.
-function shellText(text) {
-  return text.replace(/["'\\]/g, '');
+// The command as the shell line of a Bash call shows it, for matching. The shell of the call quotes the command in eval and adds `< /dev/null`
+// after it, so quotes, backslashes and that redirection are dropped, and every run of whitespace is one space. Both sides are normalized alike.
+function normalizeCommand(text) {
+  return String(text ?? '').replace(/["'\\]/g, '').replace(/<\s*\/dev\/null/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-// The length and SHA-256 of the shell text of the command's prefix, without the text. Null for an empty prefix.
+// The length and SHA-256 of the normalized command, without the text. Null for an empty command.
 function commandDigest(command) {
-  const text = shellText(commandPrefix(command));
+  const text = normalizeCommand(command);
   return text === '' ? null : { length: text.length, sha256: sha256Of(text) };
 }
 
@@ -456,46 +456,106 @@ function isCommandDigest(value) {
     typeof value.sha256 === 'string' && /^[0-9a-f]{64}$/.test(value.sha256);
 }
 
-// The command line of a process as ps shows it, or null when ps cannot read it.
+// The command line of a process, or null when it cannot be read. Linux reads /proc, elsewhere ps.
 function commandLineOf(pid) {
+  if (process.platform === 'linux') {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+    } catch {
+      return null;
+    }
+  }
   const ps = spawnSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 });
   return ps.status === 0 && typeof ps.stdout === 'string' ? ps.stdout : null;
 }
 
-// Whether the command line of pid holds the command of the digest, compared without quotes and backslashes. Unreadable text counts as no.
-function runsDigestedCommand(pid, digest) {
-  const line = commandLineOf(pid);
-  if (line === null) return false;
-  const text = shellText(line);
-  for (let start = 0; start + digest.length <= text.length; start++) {
-    if (sha256Of(text.slice(start, start + digest.length)) === digest.sha256) return true;
+// The index of the apostrophe that closes single-quoted text whose content starts at `from`, or -1. An apostrophe written as APOSTROPHE_ESCAPE
+// is part of the text.
+function singleQuoteEnd(line, from) {
+  for (let i = from; i < line.length; i++) {
+    if (line.startsWith(APOSTROPHE_ESCAPE, i)) i += APOSTROPHE_ESCAPE.length - 1;
+    else if (line[i] === "'") return i;
+  }
+  return -1;
+}
+
+// The index of the double quote that closes double-quoted text whose content starts at `from`, or -1.
+function doubleQuoteEnd(line, from) {
+  for (let i = from; i < line.length; i++) {
+    if (line[i] === '\\') i += 1;
+    else if (line[i] === '"') return i;
+  }
+  return -1;
+}
+
+// The end of the eval argument that starts at `start`, read the way the shell reads a word: quoted text is kept as it is, and an unquoted
+// argument ends at the first `;`, `|`, `<`, `>` (not `>&`), `&` (not `>&` or `<&`) or newline. Null when a quote is not closed.
+function evalArgumentEnd(line, start) {
+  for (let i = start; i < line.length;) {
+    const c = line[i];
+    if (c === "'") {
+      const close = singleQuoteEnd(line, i + 1);
+      if (close < 0) return null;
+      i = close + 1;
+    } else if (c === '"') {
+      const close = doubleQuoteEnd(line, i + 1);
+      if (close < 0) return null;
+      i = close + 1;
+    } else if (c === '\\') {
+      i += 2;
+    } else if (c === ';' || c === '|' || c === '<' || c === '\n' || (c === '>' && line[i + 1] !== '&') ||
+      (c === '&' && line[i - 1] !== '>' && line[i - 1] !== '<')) {
+      return i;
+    } else {
+      i += 1;
+    }
+  }
+  return line.length;
+}
+
+// Whether a command line runs the command of the digest: the argument of an `eval ` in the raw line, normalized, is that command, compared
+// whole. A command that only begins with the digested text does not match.
+function lineRunsDigest(line, digest) {
+  for (const match of line.matchAll(EVAL_WORD)) {
+    const start = match.index + match[0].length;
+    const end = evalArgumentEnd(line, start);
+    if (end === null) continue;
+    const text = normalizeCommand(line.slice(start, end));
+    if (text.length === digest.length && sha256Of(text) === digest.sha256) return true;
   }
   return false;
 }
 
-// The one child of sessionPid that started at or after `since` and whose command line holds `text`, compared without quotes and backslashes
-// as runsDigestedCommand compares. Null when there is not exactly one such child, when the text is empty, or when ps fails.
-function soleCommandChild(sessionPid, since, text) {
-  const needle = shellText(text);
-  if (needle === '') return null;
-  const ps = spawnSync('ps', ['-axww', '-o', 'pid=,ppid=,etime=,args='], { encoding: 'utf8', timeout: 2000 });
+// Whether the command line of pid runs the command of the digest. Unreadable text counts as no.
+function runsDigestedCommand(pid, digest) {
+  const line = commandLineOf(pid);
+  return line !== null && lineRunsDigest(line, digest);
+}
+
+// The one child of sessionPid that started at or after `since` and whose command line runs the command, as runsDigestedCommand decides. Null
+// when there is not exactly one such child, when the command is empty, or when ps fails. ps lists the children without their command lines,
+// since a command line can span several lines; each one is read on its own.
+function soleCommandChild(sessionPid, since, command) {
+  const digest = commandDigest(command);
+  if (digest === null) return null;
+  const ps = spawnSync('ps', ['-axo', 'pid=,ppid=,etime='], { encoding: 'utf8', timeout: 2000 });
   if (ps.status !== 0 || typeof ps.stdout !== 'string') return null;
   const now = Date.now();
   const found = [];
   for (const row of ps.stdout.split('\n')) {
     const match = PS_ROW.exec(row);
-    if (match === null || Number(match[2]) !== sessionPid || !shellText(match[4]).includes(needle)) continue;
+    if (match === null || Number(match[2]) !== sessionPid) continue;
     const seconds = elapsedSeconds(match[3]);
-    if (seconds !== null && now - seconds * 1000 >= since - CLOCK_TOLERANCE_MS) found.push(Number(match[1]));
+    if (seconds === null || now - seconds * 1000 < since - CLOCK_TOLERANCE_MS) continue;
+    if (runsDigestedCommand(Number(match[1]), digest)) found.push(Number(match[1]));
   }
   return found.length === 1 ? found[0] : null;
 }
 
 /**
  * Settles the tool ticket of a Bash or Monitor call when the call returns. A foreground call frees its slot. A background call keeps the
- * slot for the one command it started: the single child of the session that started after the grant and whose command line holds the
- * first 80 characters of this command, compared without quotes and backslashes. That child then holds the slot as a process. Any other
- * outcome frees the slot.
+ * slot for the one command it started: the single child of the session that started after the grant and whose command line runs this
+ * command (see commandDigest). That child then holds the slot as a process. Any other outcome frees the slot.
  */
 export function settleToolTicket({ sessionId, toolUseId, command, background }) {
   const id = toolTicketId(sessionId, toolUseId);
@@ -503,7 +563,7 @@ export function settleToolTicket({ sessionId, toolUseId, command, background }) 
   if (!existsSync(path)) return;
   const ticket = readTicket(path, `${id}.json`);
   const toolHolding = ticket?.state === 'holding' && ticket.holder.kind === 'tool';
-  const child = background && toolHolding ? soleCommandChild(ticket.holder.pid, ticket.granted_at, commandPrefix(command)) : null;
+  const child = background && toolHolding ? soleCommandChild(ticket.holder.pid, ticket.granted_at, command) : null;
   if (child === null) {
     removeCheckTicket({ id });
     return;

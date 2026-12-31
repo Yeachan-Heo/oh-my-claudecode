@@ -232,6 +232,8 @@ export interface SwitchView {
   canToggle: boolean;
   /** False when the panel refuses a reset of this switch: a command switch has none. */
   canReset: boolean;
+  /** The value a plain `on` writes to the variable of the switch: the on value of an env switch, or of the variable of a command switch. */
+  onValue?: string;
   /** The instruction when the panel cannot switch the feature itself. */
   howTo?: string;
   /** True when settings.json holds a value the panel does not know and the state shown comes from another layer, not custom. */
@@ -252,6 +254,46 @@ export interface SwitchView {
 
 /** A place other than the switch's own variable that keeps its feature on. `off` only when the value off turns the feature off too. */
 export type SecondSource = { offWorks: true } | { offWorks: false; note: string };
+
+/** The most serious kinds first: the order in which the effects of a switch are listed. */
+export const EFFECT_ORDER: readonly EffectKind[] = [
+  'costs-money',
+  'sends-data',
+  'removes-protection',
+  'blocks',
+  'git-or-github',
+  'writes-files',
+  'runs-program',
+  'less-context',
+];
+
+/** The effects of a view that hold in the state `when`, the most serious kinds first. */
+export function effectsWhen(view: SwitchView, when: 'on' | 'off'): Effect[] {
+  return view.effects
+    .filter((effect) => effect.when === when)
+    .sort((a, b) => EFFECT_ORDER.indexOf(a.kind) - EFFECT_ORDER.indexOf(b.kind));
+}
+
+/** The mode a change leaves on: the mode it names, or for a plain `on` the on value when that value is one of the modes of the switch. */
+export function modeOfChange(view: SwitchView, to: ViewState | Change['to'], mode: string | undefined): string | undefined {
+  if (mode !== undefined || to !== 'on') return mode;
+  const { onValue } = view;
+  return onValue !== undefined && view.modes?.some((candidate) => candidate.value === onValue) === true ? onValue : undefined;
+}
+
+/**
+ * The effects of the state that a change leads to. A reset leads to the default, where the variable is not set: its `on` state has the
+ * mode of the on value, as a plain `on` does. An effect of one mode is left out when the state has another mode; no mode keeps all.
+ */
+export function effectsOfChange(view: SwitchView, to: Change['to'], mode: string | undefined): Effect[] {
+  const states: Array<'on' | 'off'> =
+    to === 'reset' ? (view.whenUnset.state === 'depends' ? ['on', 'off'] : [view.whenUnset.state]) : [to];
+  const named = to === 'reset' ? undefined : mode;
+  return states.flatMap((when) => {
+    const shown = named ?? (when === 'on' ? view.onValue : undefined);
+    return effectsWhen(view, when).filter((effect) => effect.mode === undefined || shown === undefined || effect.mode === shown);
+  });
+}
 
 export interface SettingView {
   name: string;

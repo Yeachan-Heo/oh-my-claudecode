@@ -6,9 +6,11 @@ import {
   EFFECT_KINDS,
   type Catalog,
   type ChangeResult,
+  type Effect,
   type FeatureView,
   type Gap,
   type GroupId,
+  type Mode,
   type PanelModel,
   type SettingView,
   type SwitchView,
@@ -122,17 +124,66 @@ const GUARD = feature('guard', 'Guard with modes', {
     { kind: 'writes-files', when: 'on', mode: 'shadow', text: 'Writes a log.' },
   ],
 });
-// A registry switch whose on value is a mode: the plain `On` entry is the `queue` mode, and mode 1 adds the heavy commands of Claude.
+// A switch whose on value is a mode: the plain `On` entry is the `queue` mode, and mode 1 adds the heavy commands of Claude.
+const QUEUE_MODES: Mode[] = [
+  { value: 'queue', label: 'only omc queue run commands wait' },
+  { value: '1', label: "also Claude's heavy commands wait" },
+];
+const QUEUE_EFFECTS: Effect[] = [
+  { kind: 'blocks', when: 'on', text: 'Commands run with omc queue run wait for a free check slot.' },
+  { kind: 'blocks', when: 'on', mode: '1', text: "Claude's heavy commands wait too." },
+];
 const CHECK_QUEUE = feature('check-queue', 'Take turns on heavy checks', {
   source: 'settings',
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+// The same switch on by default: with no variable set, its `queue` entry is the one that is now.
+const QUEUE_BY_DEFAULT = feature('queue-default', 'Queue on by default', {
+  source: 'default',
+  state: 'on',
+  whenUnset: { state: 'on' },
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+// Mode 1, and a reset to the default, which is on: the reset shows the effects of the queue mode, not those of mode 1.
+const QUEUE_RESET = feature('queue-reset', 'Queue with a reset', {
+  source: 'settings',
+  state: 'on',
+  mode: '1',
+  whenUnset: { state: 'on' },
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+// A switch that depends on the repository: its on value is the `deny` mode, which the cursor starts on, not the first mode.
+const GUARD_DEPENDS = feature('guard-depends', 'Guard inside repositories', {
+  source: 'default',
+  whenUnset: { state: 'depends', note: 'On only inside a git repository.' },
+  state: 'depends',
+  onValue: 'deny',
   modes: [
-    { value: 'queue', label: 'only omc queue run commands wait' },
-    { value: '1', label: "also Claude's heavy commands wait" },
+    { value: 'shadow', label: 'log only' },
+    { value: 'deny', label: 'refuse the call' },
   ],
   effects: [
-    { kind: 'blocks', when: 'on', text: 'Commands run with omc queue run wait for a free check slot.' },
-    { kind: 'blocks', when: 'on', mode: '1', text: "Claude's heavy commands wait too." },
+    { kind: 'blocks', when: 'on', mode: 'deny', text: 'Refuses calls inside repositories.' },
+    { kind: 'writes-files', when: 'on', mode: 'shadow', text: 'Writes a log inside repositories.' },
   ],
+});
+// A switch with modes that another feature needs: "Also turn on" turns it on with a plain `on`, which writes its on value.
+const QUEUE_NEEDED = feature('queue-needed', 'Queue switch that is needed', {
+  source: 'settings',
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+const NEEDS_QUEUE = feature('needs-queue', 'Needs the queue switch', {
+  group: 'messages',
+  missing: ['Turn on queue-needed first.'],
+  gaps: [switchGap('Turn on queue-needed first.', 'queue-needed')],
 });
 const CUSTOM = feature('custom', 'Custom value', { state: 'custom', source: 'settings' });
 const BY_HAND = feature('by-hand', 'Set by hand', { canToggle: false, howTo: 'Run `omc sample init` in your shell.' });
@@ -239,6 +290,9 @@ class Driver {
 const rowOf = (driver: Driver, title: string): string => driver.lines().find((line) => line.includes(title)) ?? '';
 /** One line without the breaks that wrapping puts into a sentence. */
 const flat = (text: string): string => text.replace(/\s+/g, ' ');
+
+/** The menu line under the cursor. */
+const cursorLine = (driver: Driver): string | undefined => driver.lines().find((line) => line.startsWith(' › '));
 
 describe('features screen: the lists', () => {
   it('starts with the groups, their counters and the number of features to check', () => {
@@ -361,13 +415,13 @@ describe('features screen: details', () => {
     expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'guard' }, to: 'on', mode: 'deny', expected: SECRET }]);
   });
 
-  it('shows the on value of a registry switch as one entry, saves that value, and shows only its effects', () => {
+  it('shows the on value of a switch as one entry, saves that value, and shows only its effects', () => {
     const driver = new Driver(sample({ features: [...sample().features, CHECK_QUEUE] })).find('check-queue').press(' ');
     const menu = flat(driver.text());
     expect(menu).not.toContain('On, standard mode');
     expect(menu).toContain('On, queue: only omc queue run commands wait');
     expect(menu).toContain("On, 1: also Claude's heavy commands wait");
-    driver.press('enter', 's');
+    driver.press('home', 'enter', 's');
     const confirm = flat(driver.wholeText());
     expect(confirm).toContain('Commands run with omc queue run wait for a free check slot.');
     expect(confirm).not.toContain('wait too.');
@@ -377,10 +431,50 @@ describe('features screen: details', () => {
 
   it('saves mode 1 as 1, and shows the effects of mode 1', () => {
     const driver = new Driver(sample({ features: [...sample().features, CHECK_QUEUE] })).find('check-queue').press(' ');
-    driver.press('down', 'enter', 's');
+    driver.press('home', 'down', 'enter', 's');
     expect(flat(driver.wholeText())).toContain("Claude's heavy commands wait too.");
     driver.press('y');
     expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'check-queue' }, to: 'on', mode: '1', expected: SECRET }]);
+  });
+
+  it('puts the cursor and the (now) mark on the mode that a switch on by default gives, and choosing it saves nothing', () => {
+    const driver = new Driver(withFeatures(QUEUE_BY_DEFAULT)).find('queue-default').press('enter', 'enter');
+    expect(cursorLine(driver)).toContain('On, queue: only omc queue run commands wait (now)');
+    driver.press('enter');
+    expect(driver.state.pending.size).toBe(0);
+    expect(driver.saves()).toEqual([]);
+  });
+
+  it('puts the cursor on the on value of a switch that depends on something, not on its first mode', () => {
+    const driver = new Driver(withFeatures(GUARD_DEPENDS)).find('guard-depends').press(' ');
+    expect(cursorLine(driver)).toContain('On, deny: refuse the call');
+    const confirm = flat(driver.press('enter', 's').wholeText());
+    expect(confirm).toContain('depends → on, deny');
+    expect(confirm).toContain('Refuses calls inside repositories.');
+    expect(confirm).not.toContain('Writes a log inside repositories.');
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'guard-depends' }, to: 'on', mode: 'deny', expected: SECRET }]);
+  });
+
+  it('shows the mode that a waiting plain on gives, in the label, the menu and the screen state', () => {
+    const driver = new Driver(withFeatures(QUEUE_NEEDED, NEEDS_QUEUE)).find('needs-queue').press(' ', 'enter');
+    const waiting = driver.state.pending.get('feature:queue-needed');
+    expect(waiting).toMatchObject({ to: 'on' });
+    expect(waiting?.mode).toBeUndefined();
+    expect(withPending(driver.state.model, driver.state.pending).features.find((feature) => feature.id === 'queue-needed')).toMatchObject({
+      state: 'on',
+      mode: 'queue',
+    });
+    expect(cursorLine(driver.find('queue-needed').press('enter', 'enter'))).toContain('On, queue');
+    expect(flat(driver.press('escape', 'escape', 's').wholeText())).toContain('→ on, queue');
+  });
+
+  it('shows only the effects of the mode that a reset gives, when the default is on', () => {
+    const driver = new Driver(withFeatures(QUEUE_RESET)).find('queue-reset').press('enter', 'enter', 'home', 'down', 'down', 'down', 'enter', 's');
+    const text = flat(driver.wholeText());
+    expect(text).toContain('default (on)');
+    expect(text).toContain('Commands run with omc queue run wait for a free check slot.');
+    expect(text).not.toContain("Claude's heavy commands wait too.");
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'queue-reset' }, to: 'reset', expected: SECRET }]);
   });
 
   it('switches a setting of a feature', () => {

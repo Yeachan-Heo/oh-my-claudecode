@@ -189,7 +189,7 @@ The full list of advisor variables is in [REFERENCE.md](REFERENCE.md#environment
 | `1` | waits for a slot | waits for a slot (`check-queue-hook.mjs`) |
 | `0` | starts at once | starts at once |
 
-Any value other than `0` keeps `omc queue run` on the queue; only `1` turns on the hook. The panel's standard choice writes `queue` (no hook); its mode 1 writes `1`. Both are bypassed when `CI` is set to a non-empty value, and on Windows.
+Any value other than `0` keeps `omc queue run` on the queue; only `1` turns on the hook. The panel's `On, queue` choice writes `queue` (no hook); its `1` mode writes `1`. Both are bypassed when `CI` is set to a non-empty value, and on Windows.
 
 ### `check-queue-hook.mjs` (PreToolUse)
 
@@ -199,8 +199,8 @@ Plugin only. The hook is registered in `hooks/hooks.json` on `PreToolUse` for th
 - A wait longer than 5 seconds adds `[OMC] This command waited <n>s for a check slot (started at position <p>).` to the context.
 - The hook never denies the call and never changes its input. A failure at any step lets the call start without a slot.
 - A call that runs inside a slot already held (`OMC_CHECK_QUEUE_HELD=1` in its environment, as `omc queue run` gives its command) takes no ticket and starts at once.
-- The ticket is `tool-<id>.json` in `check-queue/` under the OMC state root. `<id>` is the first 32 hex digits of the SHA-256 of `session_id:tool_use_id`. The ticket keeps only the length and the SHA-256 of the call's command: its first line, the first 80 characters, with quotes and backslashes removed. Never the command text.
-- A process below the call's shell starts at once only when that shell started after the slot was granted and its command line holds the call's command, compared as the digest is. An `omc queue run` nested in the call is such a process. A parallel call of the same session runs another command, so it waits.
+- The ticket is `tool-<id>.json` in `check-queue/` under the OMC state root. `<id>` is the first 32 hex digits of the SHA-256 of `session_id:tool_use_id`. The ticket keeps only the length and the SHA-256 of the call's command, normalized the way the shell line of the call shows it: quotes, backslashes and `< /dev/null` removed, and each run of whitespace one space. The whole command counts, not only its first line. Never the command text.
+- A process below the call's shell starts at once only when that shell started after the slot was granted and its command line runs the call's command. The argument of the `eval` in that command line, read as the shell reads it (quoted text kept; an apostrophe written as `'"'"'` is part of the text; an unquoted argument ends at the first unquoted operator), is compared whole with the call's command, after the same normalization. An `omc queue run` nested in the call is such a process. A parallel call of the same session runs another command, so it waits, also when its command begins with the call that holds the slot: `npm test` does not match `npm test && npm run lint`, in either direction.
 - Once granted, the session process holds the slot until the call settles (see below).
 
 ### `check-queue-release.mjs`
@@ -218,7 +218,7 @@ A subagent's tool tickets are freed by `subagent-tracker.mjs stop` after the tra
 
 ### Settling a tool ticket (PostToolUse)
 
-`post-tool-verifier.mjs` frees the ticket of a `Bash` or `Monitor` call when the call returns. A background call (`run_in_background: true`, a `backgroundTaskId` in the result, or any `Monitor` call) keeps the slot for the one command it started: the only child process of the session that started after the slot was granted and whose command line holds the first 80 characters of the command's first line, compared with quotes and backslashes removed, so an apostrophe that the shell writes as `'"'"'` still matches. Zero or several matches free the slot. The command line is read with `ps` and never stored. A failed call (`post-tool-use-failure.mjs`) frees its ticket outright, without that check.
+`post-tool-verifier.mjs` frees the ticket of a `Bash` or `Monitor` call when the call returns. A background call (`run_in_background: true`, a `backgroundTaskId` in the result, or any `Monitor` call) keeps the slot for the one command it started: the only child process of the session that started after the slot was granted and whose command line runs the command as the previous section matches it, so an apostrophe that the shell writes as `'"'"'` still matches. Zero or several matches free the slot. The command line is read from `/proc` on Linux and with `ps` elsewhere, and never stored. A failed call (`post-tool-use-failure.mjs`) frees its ticket outright, without that check.
 
 A holding tool ticket ends when its session process ends, and 30 minutes after the slot was granted. A waiting one ends 30 minutes after it was created. The slot of a background command ends with that command's process, and in any case 30 minutes after the slot was granted.
 

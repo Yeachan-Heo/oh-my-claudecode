@@ -272,9 +272,10 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const teamApiCommand = formatOmcCliInvocation('team api');
   const teamCommand = formatOmcCliInvocation('team');
   // With the check queue on (OMC_CHECK_QUEUE set to any value but 0), heavy checks take a shared slot through `omc queue run`, which waits inside the Bash call.
-  // A Claude worker is not told: its PreToolUse check queue hook waits outside the Bash call limit, and only the value 1 turns that hook on.
+  // A Claude worker with the value 1 is not told: its PreToolUse check queue hook waits for the slot outside the Bash call limit, and only the value 1 turns that hook on.
   const checkQueueOn = process.env.OMC_CHECK_QUEUE !== undefined && process.env.OMC_CHECK_QUEUE !== '0';
-  const checkQueueSection = checkQueueOn && agentType !== 'claude'
+  const hookWaitsForClaude = agentType === 'claude' && process.env.OMC_CHECK_QUEUE === '1';
+  const checkQueueSection = checkQueueOn && !hookWaitsForClaude
     ? `## Check Queue\nRun full test suites, builds and type checks through: \`${formatOmcCliInvocation('queue run -- <command>')}\`. Waiting for a free slot can take up to 10 minutes before the command starts, so give that Bash call a time limit long enough for the wait and the run.\n\n`
     : '';
   // A read role may not run mkdir or touch, and it changes its protocol files with Edit, which takes a bare absolute path.

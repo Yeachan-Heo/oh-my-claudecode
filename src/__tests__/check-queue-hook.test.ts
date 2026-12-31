@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -251,7 +251,7 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
   it('a background command keeps the slot as its own process until that process ends', async () => {
     const command = 'npm test -- omc-bg-marker-1';
     expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', command))).toEqual({ code: 0, stdout: '' });
-    const background = spawnChild([...IDLE, command]);
+    const background = spawnChild([...IDLE, 'eval', command]);
     await runHook('post-tool-verifier.mjs', postToolUse(bashCall('s1', 't1', command), {
       tool_input: { command, run_in_background: true },
       tool_response: { backgroundTaskId: 'b1' },
@@ -270,12 +270,20 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     const command = `npm test -- "it's" omc-quote-marker-7`;
     const snapshot = join(home, 'snapshot.sh');
     writeFileSync(snapshot, 'true\n');
-    // The Bash tool runs the command with eval in its own shell, which writes each apostrophe of the command as '"'"' on the command line.
-    // `: ` makes the eval'd text a no-op that names the command, and `read` keeps the shell alive until its stdin is closed.
-    const evalText = `: ${command}; read -r _`;
-    const line = `source ${snapshot} && eval '${evalText.replace(/'/g, `'"'"'`)}'`;
+    // The npm of the command is a stub that lasts while the hold file exists: the command runs with its stdin on /dev/null, so it cannot wait on stdin.
+    const hold = join(home, 'hold');
+    writeFileSync(hold, '');
+    const bin = join(home, 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'npm'), `#!/bin/sh\nwhile [ -e '${hold}' ]; do sleep 0.1; done\n`);
+    chmodSync(join(bin, 'npm'), 0o755);
+    // The Bash tool evals the command in its own shell, as `eval '<command>' < /dev/null && pwd -P`, and writes each apostrophe of the command as '"'"'.
+    const line = `source ${snapshot} && eval '${command.replace(/'/g, `'"'"'`)}' < /dev/null && pwd -P >| ${join(home, 'pwd')}`;
     expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', command))).toEqual({ code: 0, stdout: '' });
-    const shell = spawn('/bin/bash', ['-c', line], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const shell = spawn('/bin/bash', ['-c', line], {
+      env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
     children.push(shell);
     await runHook('post-tool-verifier.mjs', postToolUse(bashCall('s1', 't1', command), {
       tool_input: { command, run_in_background: true },
@@ -289,6 +297,7 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     await once(shell, 'exit');
     await vi.waitFor(() => expect(holdingIds()).toEqual(['t2']), { timeout: 15_000 });
     expect((await second.result).code).toBe(0);
+    rmSync(hold, { force: true });
   }, 30_000);
 
   it('a background call with no child of the session frees its slot', async () => {
@@ -304,8 +313,8 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
   it('a background call with two children that match frees its slot', async () => {
     const command = 'npm test -- omc-bg-marker-3';
     expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', command))).toEqual({ code: 0, stdout: '' });
-    const first = spawnChild([...IDLE, command]);
-    const second = spawnChild([...IDLE, command]);
+    const first = spawnChild([...IDLE, 'eval', command]);
+    const second = spawnChild([...IDLE, 'eval', command]);
     await runHook('post-tool-verifier.mjs', postToolUse(bashCall('s1', 't1', command), {
       tool_input: { command, run_in_background: true },
       tool_response: { backgroundTaskId: 'b3' },

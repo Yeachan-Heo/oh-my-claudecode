@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireCheckSlot, checkQueueSlots, listCheckTickets, toolTicketId } from '../../scripts/lib/check-queue.mjs';
@@ -86,9 +86,10 @@ function writeHoldingTicket(pid: number, start: string | null): void {
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(ticket));
 }
 
-// The digest the queue keeps for the command of a call: its first line without quotes and backslashes, as length and SHA-256.
+// The digest the queue keeps for the command of a call: the whole command with quotes, backslashes and `< /dev/null` removed and each run of
+// whitespace as one space, as length and SHA-256.
 function commandDigest(command: string): { length: number; sha256: string } {
-  const text = command.split('\n')[0].trim().slice(0, 80).replace(/["'\\]/g, '');
+  const text = command.replace(/["'\\]/g, '').replace(/<\s*\/dev\/null/g, ' ').replace(/\s+/g, ' ').trim();
   return { length: text.length, sha256: createHash('sha256').update(text).digest('hex') };
 }
 
@@ -131,20 +132,33 @@ function writeToolHoldingTicket({
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(ticket));
 }
 
-// Runs `omc queue run` the way a Bash call does: a shell child of the test process runs it, and the command line of that shell holds the
-// command of the call, which is passed as its last argument.
-function runCallShell(call: string): { status: string; reason?: string } {
-  const command = [
+// Quotes text for sh the way the Bash tool quotes a command in eval: single quotes, each apostrophe written as '"'"'.
+function shQuote(text: string): string {
+  return `'${text.replace(/'/g, `'"'"'`)}'`;
+}
+
+// An `omc` in a bin folder of the test home: it runs acquireCheckSlot in node, so the command of the call is a process of the call's shell.
+function omcShim(): string {
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const script = [
     `const { acquireCheckSlot } = await import(${JSON.stringify(LIB_URL)});`,
     `const slot = await acquireCheckSlot({ command: ['omc-queue-run'], maxWaitMs: 1000 });`,
     `process.stdout.write(JSON.stringify({ status: slot.status, reason: slot.reason }));`,
   ].join('\n');
-  const shell = [
-    `const { spawnSync } = await import('node:child_process');`,
-    `const run = spawnSync(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(command)}], { encoding: 'utf8' });`,
-    `process.stdout.write(run.stdout);`,
-  ].join('\n');
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', shell, call], { encoding: 'utf8' });
+  writeFileSync(join(bin, 'omc'), `#!/bin/sh\nexec ${shQuote(process.execPath)} --input-type=module -e ${shQuote(script)}\n`);
+  chmodSync(join(bin, 'omc'), 0o755);
+  return bin;
+}
+
+// Runs the call the way the Bash tool does: `sh -c` evals the call and then runs the `< /dev/null` and `pwd -P` that the tool adds, so the
+// command line of that shell holds `eval '<call>' < /dev/null && pwd -P`. `evalText` is what the eval runs where it differs from the call; `quoted`
+// false writes the eval argument without quotes.
+function runCallShell(call: string, evalText = call, quoted = true): { status: string; reason?: string } {
+  const argument = quoted ? shQuote(evalText) : evalText;
+  const script = `eval ${argument} < /dev/null && pwd -P >| ${shQuote(join(home, 'pwd'))}`;
+  const env = { ...process.env, PATH: `${omcShim()}${delimiter}${process.env.PATH ?? ''}` };
+  const result = spawnSync('/bin/sh', ['-c', script], { encoding: 'utf8', env });
   return JSON.parse(result.stdout);
 }
 
@@ -212,19 +226,60 @@ describe('acquireCheckSlot', () => {
   });
 
   it.skipIf(process.platform !== 'linux')('runs at once for the command of the call that holds a tool slot, run by its shell', () => {
-    // The session process starts the shell of the call after the grant, and the command line of that shell holds the call's command.
-    const call = 'omc queue run -- npm test && npm run "build"';
+    // The session process starts the shell of the call after the grant, and the command line of that shell runs the call's command.
+    const call = 'omc queue run -- "npm" test && true';
     writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
     expect(runCallShell(call)).toEqual({ status: 'bypassed', reason: 'held by this session' });
   });
 
+  it.skipIf(process.platform !== 'linux')('runs at once for a call whose eval has `< /dev/null` inside it, as older shells wrote it', () => {
+    const call = 'omc queue run -- npm test 2>&1 | tail -5';
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
+    expect(runCallShell(call, 'omc queue run -- npm test 2>&1 < /dev/null | tail -5')).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('runs at once for a call whose first line is empty', () => {
+    const call = '\nomc queue run -- npm test && true';
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
+    expect(runCallShell(call)).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('runs at once for a multi-line call, and a parallel call with the same first line waits', () => {
+    const call = 'omc queue run -- npm test &&\n:';
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
+    expect(runCallShell(call)).toEqual({ status: 'bypassed', reason: 'held by this session' });
+    expect(runCallShell('omc queue run -- npm test &&\ntrue')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+  });
+
   it.skipIf(process.platform !== 'linux')('makes a parallel call of the same session wait for the slot of the other call', () => {
     writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'npm run build' });
+    expect(runCallShell('omc queue run -- npm test && true')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('makes a parallel call wait when its command only starts with the command of the other call', () => {
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'npm test' });
+    expect(runCallShell('omc queue run -- npm test -w pkg && true')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('takes the command of a call only when the whole eval argument is that command, in both directions', () => {
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'omc queue run -- npm test' });
+    expect(runCallShell('omc queue run -- npm test && true')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'omc queue run -- npm test && true' });
     expect(runCallShell('omc queue run -- npm test')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
   });
 
+  it.skipIf(process.platform !== 'linux')('takes the command of a call with an apostrophe, as the Bash tool writes the apostrophe in eval', () => {
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: `omc queue run -- "it's" && true` });
+    expect(runCallShell(`omc queue run -- "it's" && true`)).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('takes the command of an unquoted eval argument, up to the redirection', () => {
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'omc queue run -- npm test' });
+    expect(runCallShell('omc queue run -- npm test', 'omc queue run -- npm test', false)).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  });
+
   it.skipIf(process.platform !== 'linux')('makes the shell of the holder call wait when that shell started before the slot was granted', () => {
-    const call = 'omc queue run -- npm test && npm run build';
+    const call = 'omc queue run -- npm test && true';
     writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call, grantedAt: Date.now() + 10_000 });
     expect(runCallShell(call)).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
   });

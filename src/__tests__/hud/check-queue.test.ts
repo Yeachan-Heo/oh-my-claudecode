@@ -23,6 +23,7 @@ function ticket(id: string, sessionId: string, state: 'waiting' | 'holding' = 'w
     session_id: sessionId,
     agent_id: null,
     tool_use_id: null,
+    command_digest: null,
     owner: { pid: 1, start: null },
     holder: null,
     created_at: 0,

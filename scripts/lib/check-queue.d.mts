@@ -23,7 +23,7 @@ export interface CheckTicket {
   session_id: string | null;
   agent_id: string | null;
   tool_use_id: string | null;
-  /** The length and SHA-256 of the command of a tool ticket's call (its first line, without quotes); null for other tickets. */
+  /** The length and SHA-256 of the command of a tool ticket's call (the whole command, normalized: quotes, backslashes and `< /dev/null` removed, whitespace runs collapsed to one space); null for other tickets. */
   command_digest: { length: number; sha256: string } | null;
   owner: CheckTicketIdentity;
   holder: CheckTicketHolder | null;

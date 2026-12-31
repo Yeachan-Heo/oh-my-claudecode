@@ -473,8 +473,17 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('time limit long enough for the wait and the run');
     });
 
-    it.each(['1', 'queue'])('leaves the instruction out of a claude worker when OMC_CHECK_QUEUE is %s, since its hook waits', (value) => {
-      process.env.OMC_CHECK_QUEUE = value;
+    it('tells a claude worker to run heavy checks through omc queue run when OMC_CHECK_QUEUE is queue, since its hook is off', () => {
+      process.env.OMC_CHECK_QUEUE = 'queue';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+      expect(overlay).toContain('## Check Queue');
+      expect(overlay).toContain(sentence);
+      expect(overlay).toContain('queue run -- <command>');
+      expect(overlay).toContain('can take up to 10 minutes before the command starts');
+    });
+
+    it('leaves the instruction out of a claude worker when OMC_CHECK_QUEUE is 1, since its PreToolUse hook waits', () => {
+      process.env.OMC_CHECK_QUEUE = '1';
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
       expect(overlay).not.toContain(sentence);
       expect(overlay).not.toContain('queue run -- <command>');

@@ -488,15 +488,36 @@ describe('omc features', () => {
   });
 
   describe('effects of a mode', () => {
-    it('enable without --mode shows the effects of each mode, each with the mode it belongs to', async () => {
+    it('enable without --mode shows the effects of the mode it saves, and not the effects of another mode', async () => {
       const entry = featureEntry('budget-enforce');
-      const modeEffect = entry.effects.find((effect) => effect.mode !== undefined && effect.when === 'on');
-      if (modeEffect === undefined) throw new Error('budget-enforce is expected to have an effect of a mode');
+      if (entry.switch.kind !== 'env') throw new Error('budget-enforce is expected to be an env switch');
+      const onMode = entry.switch.on;
+      const ownEffect = entry.effects.find((effect) => effect.mode === onMode && effect.when === 'on');
+      if (ownEffect === undefined) throw new Error(`budget-enforce is expected to have an effect of mode ${onMode}`);
+      const otherEffects = entry.effects.filter((effect) => effect.mode !== undefined && effect.mode !== onMode);
+      expect(otherEffects.length).toBeGreaterThan(0);
       await run('enable', 'budget-enforce');
       expect(exitCodeNow()).toBe(0);
+      expect(settingsEnv().OMC_BUDGET_ENFORCE).toBe(onMode);
       const text = stdout.join('\n');
-      expect(text).toContain(modeEffect.text);
-      expect(text).toContain(`mode ${modeEffect.mode}`);
+      expect(text).toContain(ownEffect.text);
+      expect(text).toContain(`mode ${onMode}`);
+      for (const effect of otherEffects) expect(text).not.toContain(effect.text);
+    });
+
+    it('enable check-queue saves queue, shows the effects of queue, and not the effects of mode 1', async () => {
+      const entry = featureEntry('check-queue');
+      const queueEffects = entry.effects.filter((effect) => effect.when === 'on' && effect.mode === undefined);
+      const mode1Effects = entry.effects.filter((effect) => effect.mode === '1');
+      expect(queueEffects.length).toBeGreaterThan(0);
+      expect(mode1Effects.length).toBeGreaterThan(0);
+      await run('enable', 'check-queue');
+      expect(exitCodeNow()).toBe(0);
+      expectPreviewBeforeSave();
+      expect(settingsEnv().OMC_CHECK_QUEUE).toBe('queue');
+      const text = stdout.join('\n');
+      for (const effect of queueEffects) expect(text).toContain(effect.text);
+      for (const effect of mode1Effects) expect(text).not.toContain(effect.text);
     });
   });
 
