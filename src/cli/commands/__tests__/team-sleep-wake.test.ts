@@ -707,7 +707,7 @@ describe('omc team status with a sleeping team', () => {
       teamName: 'api',
       phase: 'executing',
       workers: [],
-      tasks: { total: 0, pending: 0, blocked: 0, in_progress: 0, completed: 0, failed: 0 },
+      tasks: { total: 0, pending: 0, blocked: 0, in_progress: 0, completed: 0, failed: 0, items: [] },
     });
     mocks.readTeamConfig.mockResolvedValue(config({
       sleep: { phase: 'asleep', reason: 'user', owner: { pid: 1, process_started_at: 'x' }, requested_at: 'a', updated_at: 'b' },

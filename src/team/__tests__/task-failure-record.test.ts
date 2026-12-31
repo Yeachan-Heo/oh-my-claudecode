@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { notifyTaskBlocked } from '../task-failure-notice.js';
+import { teamListMailbox } from '../team-ops.js';
 import {
   readTaskFailureRecord,
   recordTaskFailure,
@@ -13,11 +14,6 @@ import {
 } from '../state/task-failures.js';
 import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
 import type { TeamTask, TeamTaskFailureRecord } from '../types.js';
-
-vi.mock('../api-interop.js', async (importOriginal) => {
-  const original = await importOriginal<typeof import('../api-interop.js')>();
-  return { ...original, executeTeamApiOperation: vi.fn(original.executeTeamApiOperation) };
-});
 
 const TEAM = 'task-failure-record-team';
 const WORKER = 'worker-1';
@@ -283,12 +279,8 @@ describe('renderTaskFailureLines', () => {
 });
 
 describe('notifyTaskBlocked', () => {
-  beforeEach(() => {
-    vi.mocked(executeTeamApiOperation).mockClear();
-  });
-
-  function sendCalls(): unknown[][] {
-    return vi.mocked(executeTeamApiOperation).mock.calls.filter(([operation]) => operation === 'send-message');
+  function leaderMailbox() {
+    return teamListMailbox(TEAM, 'leader-fixed', cwd);
   }
 
   async function setTaskFailureLimit(limit: number): Promise<void> {
@@ -298,27 +290,20 @@ describe('notifyTaskBlocked', () => {
   }
 
   it('sends the leader one notice with the reasons and the override command at the limit', async () => {
-    vi.mocked(executeTeamApiOperation).mockResolvedValueOnce({ ok: true, operation: 'send-message', data: {} });
-
     await notifyTaskBlocked(TEAM, failedTask('4', ['tests red', 'lint red', 'types red']), cwd);
 
-    expect(sendCalls()).toEqual([[
-      'send-message',
-      {
-        team_name: TEAM,
-        from_worker: WORKER,
-        to_worker: 'leader-fixed',
-        body: `Task 4 failed 3 times and is not handed out again. Reasons: 1) tests red 2) lint red 3) types red `
-          + `Decide with: ${retryCommand("4 --override '<why it can work now>'")}`,
-      },
-      cwd,
-    ]]);
+    expect(await leaderMailbox()).toEqual([expect.objectContaining({
+      from_worker: WORKER,
+      to_worker: 'leader-fixed',
+      body: `Task 4 failed 3 times and is not handed out again. Reasons: 1) tests red 2) lint red 3) types red `
+        + `Decide with: ${retryCommand("4 --override '<why it can work now>'")}`,
+    })]);
   });
 
   it('sends nothing while the task is under the limit', async () => {
     await notifyTaskBlocked(TEAM, failedTask('4', ['tests red']), cwd);
 
-    expect(sendCalls()).toEqual([]);
+    expect(await leaderMailbox()).toEqual([]);
   });
 
   it('reads the limit from the team config, so a limit of 0 sends nothing', async () => {
@@ -326,19 +311,16 @@ describe('notifyTaskBlocked', () => {
 
     await notifyTaskBlocked(TEAM, failedTask('4', ['a', 'b', 'c']), cwd);
 
-    expect(sendCalls()).toEqual([]);
+    expect(await leaderMailbox()).toEqual([]);
   });
 
   it('logs a refused notice and resolves, so the task write stands', async () => {
-    vi.mocked(executeTeamApiOperation).mockResolvedValueOnce({
-      ok: false,
-      operation: 'send-message',
-      error: { code: 'invalid_input', message: 'boom' },
-    });
+    // An owner that is not a valid worker name makes send-message answer ok: false (operation_failed) before anything is written.
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      await expect(notifyTaskBlocked(TEAM, failedTask('4', ['a', 'b', 'c']), cwd)).resolves.toBeUndefined();
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('boom'));
+      await expect(notifyTaskBlocked(TEAM, failedTask('4', ['a', 'b', 'c'], 'Bad_Worker'), cwd)).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Invalid from_worker: "Bad_Worker"'));
+      expect(await leaderMailbox()).toEqual([]);
     } finally {
       warn.mockRestore();
     }

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,13 +15,29 @@ const WORKER = 'worker-1';
 const ATTEMPT = 'attempt-hook';
 
 let cwd = '';
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
+let previousOmcStateDir: string | undefined;
 
+// A directory outside git has its state root under HOME, so HOME is this test's own directory: no record outlives its test.
 beforeEach(async () => {
-  cwd = await mkdtemp(join(tmpdir(), 'omc-provider-state-hook-'));
+  cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-provider-state-hook-')));
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  previousOmcStateDir = process.env.OMC_STATE_DIR;
+  process.env.HOME = cwd;
+  process.env.USERPROFILE = cwd;
+  delete process.env.OMC_STATE_DIR;
   await mkdir(join(teamStateRoot(cwd, TEAM), 'workers', WORKER), { recursive: true });
 });
 
 afterEach(async () => {
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
+  if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = previousOmcStateDir;
   await rm(cwd, { recursive: true, force: true });
 });
 

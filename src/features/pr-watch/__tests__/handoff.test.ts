@@ -44,6 +44,8 @@ interface PidRecord {
   pid: number;
   startToken: string;
   version?: string;
+  // Written by every start and handoff; 2 is START_TOKEN_FORMAT in daemon.ts.
+  tokenFormat: number;
 }
 
 describe('pr-watch daemon handoff to newer installed code', () => {
@@ -62,7 +64,7 @@ describe('pr-watch daemon handoff to newer installed code', () => {
 
   // The record the start path writes for this process while OMC_DAEMON_HANDOFF=1.
   function ownRecord(): PidRecord {
-    return { pid: process.pid, startToken: processStartToken(process.pid) ?? '', version: RUNNING_VERSION };
+    return { pid: process.pid, startToken: processStartToken(process.pid) ?? '', version: RUNNING_VERSION, tokenFormat: 2 };
   }
 
   function readPidFile(): PidRecord {
@@ -207,7 +209,7 @@ describe('pr-watch daemon handoff to newer installed code', () => {
     const pid = child.pid;
     if (pid === undefined) throw new Error('stand-in daemon did not start');
     successors.push(pid);
-    writeFileSync(join(root, 'daemon.pid'), JSON.stringify({ pid, startToken: processStartToken(pid) ?? '' }));
+    writeFileSync(join(root, 'daemon.pid'), JSON.stringify({ pid, startToken: processStartToken(pid) ?? '', tokenFormat: 2 }));
 
     const lock = acquireFileLockSync(join(root, 'daemon.lock'));
     if (!lock) throw new Error('start lock not acquired');
