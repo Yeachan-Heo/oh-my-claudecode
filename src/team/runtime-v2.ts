@@ -141,6 +141,7 @@ import {
   containerNameFor,
   containerRuntimeOfDescriptor,
   isContainerLaunch,
+  resolveExecutionBackend,
 } from "./container-launch.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import {
@@ -229,6 +230,7 @@ import {
 import {
   composeInitialInbox,
   ensureWorkerStateDir,
+  packagesNeedInstallNote,
   writeWorkerOverlay,
   generateTriggerMessage,
   generatePromptModeStartupPrompt,
@@ -10046,6 +10048,9 @@ export async function startTeamV2(
               "OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it",
             );
           }
+          // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
+          const linkPackages =
+            pluginCfg.team?.ops?.linkNodeModules === true && resolveExecutionBackend(process.env) === "host";
           for (const workerName of workerNames) {
             const worktree = ensureWorkerWorktree(
               sanitized,
@@ -10055,6 +10060,7 @@ export async function startTeamV2(
                 mode: worktreeMode,
                 requireCleanLeader: true,
                 ...(resumeBranch ? { resumeBranch } : {}),
+                ...(linkPackages ? { linkNodeModules: true } : {}),
               },
             );
             if (worktree) workerWorktrees.set(workerName, worktree);
@@ -10164,6 +10170,7 @@ export async function startTeamV2(
           i,
           prepared.role,
         );
+        const worktree = workerWorktrees.get(wName);
         const overlayPath = await writeWorkerOverlay({
           teamName: sanitized,
           workerName: wName,
@@ -10185,8 +10192,9 @@ export async function startTeamV2(
             : {}),
           ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
           readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole),
+          // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
+          ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
         });
-        const worktree = workerWorktrees.get(wName);
         if (worktree) {
           const overlayContent = await readFile(overlayPath, "utf-8");
           installWorktreeRootAgents(

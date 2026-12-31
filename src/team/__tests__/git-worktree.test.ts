@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from 'fs';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync, lstatSync, unlinkSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -15,6 +15,25 @@ import {
   workerWorktreeChanged,
   composeRootAgents,
 } from '../git-worktree.js';
+
+// The host git configuration must not change what these tests see, as in external-push-guard.test.ts.
+const NULL_CONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
+const savedGitEnv = {
+  GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+  GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM,
+};
+beforeAll(() => {
+  process.env.GIT_CONFIG_GLOBAL = NULL_CONFIG;
+  process.env.GIT_CONFIG_SYSTEM = NULL_CONFIG;
+});
+afterAll(() => {
+  for (const [name, value] of Object.entries(savedGitEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+
+const itPosix = process.platform === 'win32' ? it.skip : it;
 
 describe('git-worktree', () => {
   let repoDir: string;
@@ -711,6 +730,132 @@ describe('git-worktree', () => {
       const byName = new Map(listTeamWorktrees(teamName, repoDir).map(w => [w.workerName, w] as const));
       expect(byName.get('worker1')?.path).toBe('/canonical/worker1');
       expect(byName.get('worker2')?.path).toBe('/legacy/worker2');
+    });
+  });
+
+  describe('linkNodeModules option', () => {
+    const leaderPadPath = () => join(repoDir, 'node_modules', 'left-pad', 'index.js');
+    const leaderPadSource = "module.exports = 'left-pad';\n";
+
+    beforeEach(() => {
+      writeFileSync(join(repoDir, '.gitignore'), 'node_modules/\n');
+      writeFileSync(join(repoDir, 'package.json'), '{"name":"app"}\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add package files'], { cwd: repoDir, stdio: 'pipe' });
+      mkdirSync(join(repoDir, 'node_modules', 'left-pad'), { recursive: true });
+      writeFileSync(leaderPadPath(), leaderPadSource);
+    });
+
+    it('links the leader packages into a new worktree and keeps them when the worktree is removed', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-linked', repoDir, { mode: 'named', linkNodeModules: true });
+      const wtPath = info!.path;
+      expect(info?.packagesNotLinked).toBeUndefined();
+      expect(lstatSync(join(wtPath, 'node_modules', 'left-pad')).isSymbolicLink()).toBe(true);
+
+      expect(() => removeWorkerWorktree(teamName, 'worker-linked', repoDir)).not.toThrow();
+
+      expect(existsSync(wtPath)).toBe(false);
+      expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
+    });
+
+    it('creates a plain worktree without the packages when linkNodeModules is not set', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-plain', repoDir, { mode: 'named' });
+
+      expect(existsSync(join(info!.path, 'node_modules'))).toBe(false);
+      expect(info?.packagesNotLinked).toBeUndefined();
+    });
+
+    it('keeps the leader packages when the worker installed its own or replaced a link', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-replaced', repoDir, { mode: 'named', linkNodeModules: true });
+      const wtPath = info!.path;
+      const outside = mkdtempSync(join(tmpdir(), 'git-worktree-replaced-'));
+      try {
+        writeFileSync(join(outside, 'keep.txt'), 'keep\n');
+        unlinkSync(join(wtPath, 'node_modules', 'left-pad'));
+        symlinkSync(outside, join(wtPath, 'node_modules', 'left-pad'), 'dir');
+        mkdirSync(join(wtPath, 'node_modules', 'own'));
+        writeFileSync(join(wtPath, 'node_modules', 'own', 'index.js'), 'own\n');
+
+        expect(() => removeWorkerWorktree(teamName, 'worker-replaced', repoDir)).not.toThrow();
+
+        expect(existsSync(wtPath)).toBe(false);
+        expect(readFileSync(join(outside, 'keep.txt'), 'utf-8')).toBe('keep\n');
+        expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    /** Commits a node_modules/.bin link into the leader, so every copy made from HEAD tracks it. */
+    const trackBinLinkIntoLeader = (name: string): void => {
+      mkdirSync(join(repoDir, 'node_modules', '.bin'), { recursive: true });
+      symlinkSync(join(repoDir, 'node_modules', 'left-pad', 'index.js'), join(repoDir, 'node_modules', '.bin', name));
+      execFileSync('git', ['add', '-f', `node_modules/.bin/${name}`], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', `Track bin link ${name}`], { cwd: repoDir, stdio: 'pipe' });
+    };
+
+    itPosix('removes a copy that tracks a node_modules/.bin link into the leader when the option is off', () => {
+      trackBinLinkIntoLeader('x');
+      const info = ensureWorkerWorktree(teamName, 'worker-tracked', repoDir, { mode: 'named' });
+      expect(lstatSync(join(info!.path, 'node_modules', '.bin', 'x')).isSymbolicLink()).toBe(true);
+
+      expect(() => removeWorkerWorktree(teamName, 'worker-tracked', repoDir)).not.toThrow();
+
+      expect(existsSync(info!.path)).toBe(false);
+      expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
+    });
+
+    itPosix('refuses on Windows to remove a copy while a tracked link into the leader remains', () => {
+      trackBinLinkIntoLeader('x');
+      const info = ensureWorkerWorktree(teamName, 'worker-win', repoDir, { mode: 'named' });
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      try {
+        expect(() => removeWorkerWorktree(teamName, 'worker-win', repoDir)).toThrow(
+          /worktree_package_links_remain: .*links into the leader's node_modules, or directories that could not be read, remain .*rmdir <path>, never recursively/,
+        );
+      } finally {
+        Object.defineProperty(process, 'platform', platform!);
+      }
+
+      expect(existsSync(info!.path)).toBe(true);
+      expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
+    });
+
+    it('removes a dirty linked copy with OMC_PRESERVE_DIRTY, keeps its changes in the snapshot and the leader packages', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-dirty-linked', repoDir, { mode: 'named', linkNodeModules: true });
+      writeFileSync(join(info!.path, 'dirty.txt'), 'kept\n');
+      process.env.OMC_PRESERVE_DIRTY = '1';
+      try {
+        expect(() => removeWorkerWorktree(teamName, 'worker-dirty-linked', repoDir)).not.toThrow();
+      } finally {
+        delete process.env.OMC_PRESERVE_DIRTY;
+      }
+
+      expect(existsSync(info!.path)).toBe(false);
+      const [snapshot] = readdirSync(join(repoDir, '.git', 'omc-preserve'));
+      const snapshotDir = join(repoDir, '.git', 'omc-preserve', snapshot!);
+      expect(readFileSync(join(snapshotDir, 'untracked', 'dirty.txt'), 'utf-8')).toBe('kept\n');
+      expect(existsSync(join(snapshotDir, 'untracked', 'node_modules', 'left-pad'))).toBe(false);
+      expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
+    });
+
+    it('says the package links were removed when the removal is rejected after the unlink', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-rejected', repoDir, { mode: 'named', linkNodeModules: true });
+      writeFileSync(join(info!.path, 'dirty.txt'), 'kept\n');
+      process.env.OMC_PRESERVE_DIRTY = 'require';
+      process.env.OMC_PRESERVE_MAX_BYTES = '1';
+      try {
+        expect(() => removeWorkerWorktree(teamName, 'worker-rejected', repoDir)).toThrow(
+          /worktree_preserve_incomplete.*the links to the leader's packages were removed first/,
+        );
+      } finally {
+        delete process.env.OMC_PRESERVE_DIRTY;
+        delete process.env.OMC_PRESERVE_MAX_BYTES;
+      }
+
+      expect(existsSync(join(info!.path, 'node_modules', 'left-pad'))).toBe(false);
+      expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
     });
   });
 
