@@ -191,6 +191,52 @@ describe('runtime-cli v2 terminal decision', () => {
     expect(nudges.filter((event) => event.reason?.startsWith('no_alive_workers'))).toHaveLength(0);
   });
 
+  it('logs worker attention with the reason and since time while waiting', async () => {
+    await writeTeam();
+    const waiting = {
+      ...snapshot({ pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0 }, 'executing', [{
+        name: 'worker-1', alive: false, liveness: 'dead', providerLiveness: 'dead',
+        status: { state: 'working', updated_at: '' }, heartbeat: null, assignedTasks: ['1'], turnsWithoutProgress: 0,
+      }]),
+      tasks: {
+        total: 2, pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0,
+        items: [{ id: '1', status: 'in_progress', owner: 'worker-1' }],
+      },
+    } as unknown as TeamSnapshotV2;
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(waiting)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).toContain(
+      '[runtime-cli/v2] attention worker=worker-1 kind=dead tasks=1 since=unknown reason="the worker process has exited"',
+    );
+  });
+
+  it('logs attention for an unowned pending task assigned to a dead worker while waiting', async () => {
+    await writeTeam();
+    const waiting = {
+      ...snapshot({ pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0 }, 'executing', [{
+        name: 'worker-1', alive: false, liveness: 'dead', providerLiveness: 'dead',
+        status: { state: 'working', updated_at: '' }, heartbeat: null, assignedTasks: ['1'], turnsWithoutProgress: 0,
+      }]),
+      tasks: {
+        total: 2, pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0,
+        items: [{ id: '1', status: 'pending' }],
+      },
+    } as unknown as TeamSnapshotV2;
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(waiting)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).toContain(
+      '[runtime-cli/v2] attention worker=worker-1 kind=dead tasks=1 since=unknown reason="the worker process has exited"',
+    );
+  });
+
   it('counts blocked tasks as outstanding instead of failing fast on a task-count mismatch', async () => {
     await writeTeam();
     const blocked = snapshot({ pending: 0, blocked: 1, in_progress: 1, completed: 0, failed: 0 }, 'executing');
@@ -214,7 +260,10 @@ describe('runtime-cli v2 terminal decision', () => {
     }));
     const deadWorkers = {
       ...snapshot({ pending: 0, blocked: 2, in_progress: 0, completed: 0, failed: 0 }, 'executing'),
-      workers: [{ liveness: 'dead', providerLiveness: 'dead' }],
+      workers: [{
+        name: 'worker-1', alive: false, liveness: 'dead', providerLiveness: 'dead',
+        status: { state: 'unknown', updated_at: '' }, heartbeat: null, assignedTasks: ['1'], turnsWithoutProgress: 0,
+      }],
     } as unknown as TeamSnapshotV2;
     vi.mocked(monitorTeamV2)
       .mockResolvedValueOnce(deadWorkers)

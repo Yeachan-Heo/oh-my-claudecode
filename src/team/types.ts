@@ -869,6 +869,13 @@ export interface TeamMonitorSnapshotState {
   workerStateByName: Record<string, string>;
   workerTurnCountByName: Record<string, number>;
   workerTaskIdByName: Record<string, string>;
+  /** Task and turn count per worker from which turns without progress are counted; kept while no new turns arrive. */
+  workerTurnBaselineByName?: Record<string, { task_id: string; turn_count: number }>;
+  /**
+   * Pane activity digest per worker and when it last changed; unset when no pane read succeeded yet. `status` is the last
+   * status that could be read.
+   */
+  workerActivityByName?: Record<string, { digest: string; changed_at: string; status?: string }>;
   mailboxNotifiedByMessageId: Record<string, string>;
   completedEventTaskIds: Record<string, boolean>;
   monitorTimings?: {

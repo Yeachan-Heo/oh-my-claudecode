@@ -14,6 +14,7 @@ import { basename, join } from 'path';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
 import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
+import { deriveWorkerAttention, formatWorkerAttention } from './worker-attention.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
@@ -1208,6 +1209,9 @@ export async function main(): Promise<void> {
       );
       for (const recommendation of snap.recommendations) {
         process.stderr.write(`[runtime-cli/v2] recommendation=${recommendation}\n`);
+      }
+      for (const entry of deriveWorkerAttention(snap)) {
+        process.stderr.write(`[runtime-cli/v2] ${formatWorkerAttention(entry)}\n`);
       }
       if (leaderGuidance.nextAction === 'keep-checking-status') {
         lastLeaderNudgeReason = '';
