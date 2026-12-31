@@ -11,6 +11,7 @@ import {
 import {
   dismissOffers,
   interruptionOf,
+  markLaunching,
   type OfferTarget,
   offersPath,
   type ReservationOwner,
@@ -422,6 +423,59 @@ describe('omc recover offers', () => {
     expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], OWNER_ALIVE, now)).toEqual({ held: ['abc'], changed: [] });
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved' }]);
     expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now).outcome).toBe('held');
+  });
+
+  it('a reservation holds after its owner died while tmux started the session, until it expires', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target: OfferTarget = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    const now = Date.now();
+    const reserve = (at: number) => reserveOffer(f.globalRoot, f.omcRoot, target, GONE, at);
+
+    const first = ownerOf(reserve(now));
+    // Its owner is gone before the launch: free at once.
+    const second = ownerOf(reserve(now));
+    expect(second).toEqual(first);
+    expect(markLaunching(f.globalRoot, target, { pid: 777, start: 'OTHER' }, now)).toBe(false);
+    expect(reserve(now).outcome).toBe('reserved');
+
+    expect(markLaunching(f.globalRoot, target, second, now)).toBe(true);
+    expect(reserve(now + 1).outcome).toBe('held');
+    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], GONE, now + 1).held).toEqual(['abc']);
+    expect(reserve(now + 10 * 60_000).outcome).toBe('reserved');
+  });
+
+  it('a failed launch ends the reservation marked as launching', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target: OfferTarget = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    const now = Date.now();
+    const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, now));
+    expect(markLaunching(f.globalRoot, target, mine, now)).toBe(true);
+    settleOffer(f.globalRoot, target, mine, 'tmux failed', now);
+    const [saved] = (JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf8')) as { offers: Array<Record<string, unknown>> }).offers;
+    expect(saved).toMatchObject({ state: 'failed', owner_pid: null, reason: 'tmux failed' });
+    expect(saved).not.toHaveProperty('launching');
+  });
+
+  it('resume marks the reservation as launching before tmux runs', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const bin = join(f.globalRoot, 'launch-bin');
+    const copy = join(f.globalRoot, 'offers-at-launch.json');
+    mkdirSync(bin, { recursive: true });
+    for (const [name, body] of [
+      ['claude', 'exit 0'],
+      ['tmux', `case " $* " in *" new-session "*) cp '${offersPath(f.globalRoot)}' '${copy}';; esac; exit 0`],
+    ]) {
+      writeFileSync(join(bin, name!), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(bin, name!), 0o755);
+    }
+    useFake(f, bin);
+    expect(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out)).toBe(0);
+    expect(JSON.parse(readFileSync(copy, 'utf8'))).toMatchObject({
+      offers: [{ session_id: 'abc', state: 'reserved', owner_pid: process.pid, launching: true }],
+    });
   });
 
   it('reserveOffer reports a record that no longer names the interruption as changed, and writes nothing', () => {
