@@ -50,7 +50,7 @@ import {
   serviceUpdate,
   watchSuccessor,
 } from "../lib/daemon-code.js";
-import { acquireFileLockSync, releaseFileLockSync } from "../lib/file-lock.js";
+import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from "../lib/file-lock.js";
 import {
   capturePaneContent,
   sendToPane,
@@ -342,6 +342,10 @@ const STATE_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener-state.json");
 const LOG_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.log");
 /** Held while a listener starts or moves to newer code, so only one of them launches a listener at a time. */
 const START_LOCK_PATH = join(DEFAULT_STATE_DIR, "reply-listener-start.lock");
+/** The start lock is taken at once from an owner that is dead; a live owner keeps it whatever the age of the lock. */
+const START_LOCK_OPTIONS = { staleLockMs: 0, incompleteGraceMs: 30_000 } as const;
+/** The start lock a handoff holds, so a shutdown during the handoff can release it. */
+let handoffLock: FileLockHandle | null = null;
 /** How long a handoff waits for the listener to go idle, and how often it checks. */
 const HANDOFF_QUIET_MS = 10_000;
 const HANDOFF_QUIET_STEP_MS = 250;
@@ -3691,6 +3695,10 @@ export async function pollFeishu(
 let historyReads: Promise<boolean> = Promise.resolve(true);
 /** The read that waits in the chain and has not started: a request meanwhile gets this read, so events that come together read once */
 let historyReadWaiting: Promise<boolean> | null = null;
+/** History reads not finished yet: waiting, or fetching, also after their time limit gave them up. A handoff waits for them. */
+let historyReadsOpen = 0;
+/** Set while a handoff stops the inputs: no new history read starts until they are restarted. */
+let historyReadsHeld = false;
 /** When the last history read started; while the realtime consumer runs, the history is read this often */
 let lastHistoryReadAt = 0;
 const LARK_HISTORY_LIVE_READ_MS = 30_000;
@@ -3704,6 +3712,8 @@ function readHistory(
   target: FeishuTarget,
 ): Promise<boolean> {
   if (historyReadWaiting !== null) return historyReadWaiting;
+  if (historyReadsHeld) return Promise.resolve(false);
+  historyReadsOpen++;
   const read = historyReads.then(() => {
     historyReadWaiting = null;
     lastHistoryReadAt = Date.now();
@@ -3750,7 +3760,11 @@ function readHistoryWithLimit(
     },
   };
   attempt.progressed();
-  return Promise.race([readFeishuHistory(config, state, rateLimiter, target, attempt), limit]).finally(() => clearTimeout(timer));
+  // The count drops when the read really ends, which can be after the time limit has given it up
+  const work = readFeishuHistory(config, state, rateLimiter, target, attempt).finally(() => {
+    historyReadsOpen--;
+  });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
 }
 
 /** Reads the chat from the saved cursor and hands each new message to its handler. The first run only sets the cursor. */
@@ -4731,12 +4745,14 @@ async function pollLoop(): Promise<void> {
   // Whether the inputs are stopped for a handoff that has not restarted them yet.
   let inputsStopped = false;
   const restartInputs = async (): Promise<void> => {
+    historyReadsHeld = false;
     stopInputs = await startInputs();
     inputsStopped = false;
   };
 
   // Waits, delivering the routed messages that are due, until nothing is in progress. False when the wait runs out.
   const quietInputs = async (): Promise<boolean> => {
+    historyReadsHeld = true;
     stopInputs();
     inputsStopped = true;
     const deadline = Date.now() + HANDOFF_QUIET_MS;
@@ -4763,23 +4779,26 @@ async function pollLoop(): Promise<void> {
     }
     if (process.env.OMC_SERVICE === "1") {
       log(`OMC ${next.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
+      // The stopped state is written from a copy: when a write fails, the live state still runs and the inputs restart.
+      writeDaemonState({ ...state, isRunning: false, pid: null });
+      removePidFile();
       state.isRunning = false;
       state.pid = null;
-      writeDaemonState(state);
-      removePidFile();
       return SERVICE_RESTART_EXIT;
     }
     writeDaemonState(state);
     handedOff = true;
     let launched: LaunchedListener | null = null;
     try {
-      launched = launchListener(modulePath, launchEnv, state, next.version);
+      launched = launchListener(modulePath, launchEnv, state, next.version, { command: process.execPath, cwd: existingCwd() });
     } catch (error) {
       log(`Could not start OMC ${next.version}: ${errorText(error)}`);
     }
     const outcome = launched === null ? "failed" : await watchSuccessor(launched.child);
     if (launched === null || outcome === "failed") {
       handedOff = false;
+      // A successor that failed may have taken rows of the durable queue: they are queued again before the inputs restart.
+      requeueHeldInbound();
       // A successor that failed may have saved cursors: they are taken, and this listener's own PID is restored.
       const saved = readDaemonState();
       if (saved !== null) adoptCursors(state, saved);
@@ -4820,8 +4839,9 @@ async function pollLoop(): Promise<void> {
       rejectDaemonCode(next.version);
       return null;
     }
-    const lock = acquireFileLockSync(START_LOCK_PATH);
+    const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
     if (lock === null) return null;
+    handoffLock = lock;
     try {
       return await handOver(next, modulePath);
     } catch (error) {
@@ -4830,12 +4850,14 @@ async function pollLoop(): Promise<void> {
       if (inputsStopped) await restartInputs();
       return null;
     } finally {
-      releaseFileLockSync(lock);
+      releaseHandoffLock();
     }
   };
 
   // Graceful shutdown handlers
   const shutdown = () => {
+    // A handoff in progress holds the start lock: it is released here, since process.exit skips the handoff's cleanup.
+    releaseHandoffLock();
     // Once a successor runs, the PID and state files belong to it: this process leaves them as they are.
     if (handedOff) process.exit(0);
     stopInputs();
@@ -4860,11 +4882,13 @@ async function pollLoop(): Promise<void> {
   const durableInboundActive = platformAdapters().some(
     (adapter) => adapter.durableInbound === true && isAdapterActivated(adapter.id),
   );
-  if (durableInboundActive) {
-    // A message held in memory by the previous daemon was never injected: its row is due again.
+  // A message held in memory by an earlier run was never injected: its row is due again.
+  const requeueHeldInbound = (): void => {
+    if (!durableInboundActive) return;
     const requeued = ingress().releaseHeld();
     if (requeued > 0) log(`${requeued} inbound message(s) held by the previous run are queued again`);
-  }
+  };
+  requeueHeldInbound();
   // The chat queue's worker: started now, then from the loop every CHAT_WORKER_CHECK_MS. A no-op with the outbox off.
   ensureChatWorker();
   let lastChatWorkerAt = Date.now();
@@ -4983,14 +5007,34 @@ async function trackInbound<T>(work: () => T | Promise<T>): Promise<T> {
 /** Set when this process has started its successor: its shutdown leaves the PID and state files to the successor. */
 let handedOff = false;
 
+/** Releases the start lock a handoff holds. Called when the handoff ends and by a shutdown; only the first call releases it. */
+function releaseHandoffLock(): void {
+  if (handoffLock === null) return;
+  releaseFileLockSync(handoffLock);
+  handoffLock = null;
+}
+
+/** The directory a successor starts in: this process's own when it still exists, otherwise the home directory. */
+function existingCwd(): string {
+  try {
+    const cwd = process.cwd();
+    if (existsSync(cwd)) return cwd;
+  } catch {
+    // The working directory was removed: process.cwd() throws.
+  }
+  return homedir();
+}
+
 /**
  * Whether the listener has work in progress that a handoff must not cut off: a chat turn, an X poll, a Feishu message,
- * a routed message still waiting, a chat message whose handler runs, or a voice call.
+ * a routed message still waiting, a chat message whose handler runs, a history read of Lark, or a voice call.
+ * @internal Exported for testing only.
  */
-function listenerBusy(): boolean {
+export function listenerBusy(): boolean {
   return (
     busyChatCount() > 0 ||
     feishuQueued > 0 ||
+    historyReadsOpen > 0 ||
     xPolling ||
     (routing?.batcher.waiting ?? 0) > 0 ||
     inboundInFlight > 0 ||
@@ -5038,8 +5082,17 @@ export function adoptCursors(state: ReplyListenerState, saved: ReplyListenerStat
   ) {
     state.feishuLastCreateTimeMs = saved.feishuLastCreateTimeMs;
     state.feishuLastMessageIds = saved.feishuLastMessageIds;
-    state.feishuHandledMessageIds = saved.feishuHandledMessageIds;
   }
+  // The handled ids are taken whatever the cursors say: a message handled by either listener is not handled again.
+  if (saved.feishuHandledMessageIds !== undefined) {
+    state.feishuHandledMessageIds = mergeHandledFeishu(state.feishuHandledMessageIds, saved.feishuHandledMessageIds);
+  }
+}
+
+/** The handled Feishu message ids of two listeners: the saved ones last, and at most HANDLED_FEISHU_MESSAGE_LIMIT of them. */
+function mergeHandledFeishu(mine: string[] | undefined, saved: string[]): string[] {
+  const savedIds = new Set(saved);
+  return [...(mine ?? []).filter((id) => !savedIds.has(id)), ...saved].slice(-HANDLED_FEISHU_MESSAGE_LIMIT);
 }
 
 /** A listener process started by launchListener, with the state it was recorded with. */
@@ -5051,8 +5104,9 @@ interface LaunchedListener {
 /**
  * Starts a listener from `modulePath` and records it: the PID record with a new generation, and the state the listener
  * continues from. `carried` is the state it takes over, or only its cursors, or null to start from zero. `env` goes to the
- * child alone: nothing taken from it is written to the state, the PID record or the log. Returns null when the spawn gives
- * no PID. A record that cannot be written stops the child before the error is rethrown, so no second listener runs.
+ * child alone: nothing taken from it is written to the state, the PID record or the log. `spawnFrom` names the binary and the
+ * directory the child starts from. Returns null when the spawn gives no PID. A record that cannot be written stops the child
+ * before the error is rethrown, so no second listener runs.
  * @internal Exported for testing only.
  */
 export function launchListener(
@@ -5060,6 +5114,7 @@ export function launchListener(
   env: NodeJS.ProcessEnv,
   carried: Partial<ReplyListenerState> | null,
   version: string | undefined,
+  spawnFrom: { command: string; cwd: string } = { command: "node", cwd: process.cwd() },
 ): LaunchedListener | null {
   const moduleUrl = pathToFileURL(modulePath).href;
   const daemonScript = `
@@ -5067,13 +5122,15 @@ export function launchListener(
       return pollLoop();
     }).catch((err) => { console.error('[reply-listener] Fatal:', err instanceof Error ? err.message : 'unknown error'); process.exit(1); });
   `;
-  const child = spawn("node", ["-e", daemonScript], {
+  const child = spawn(spawnFrom.command, ["-e", daemonScript], {
     detached: true,
     stdio: "ignore",
-    cwd: process.cwd(),
+    cwd: spawnFrom.cwd,
     env: childEnv(env),
   });
   child.unref();
+  // A spawn that fails (no such binary or directory) reports it after this call, when there is no PID to return.
+  child.on("error", (error) => log("Listener spawn failed: " + errorText(error)));
 
   const pid = child.pid;
   if (!pid) return null;
@@ -5140,7 +5197,7 @@ export function startReplyListener(
   if (!handoffEnabled()) return startReplyListenerLocked();
   // A start and a handoff never run at once. A start that finds the lock held does not wait for it: the listener is
   // being replaced, and the handoff starts the one that serves.
-  const lock = acquireFileLockSync(START_LOCK_PATH);
+  const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
   if (lock === null) return { success: true, message: "Reply listener is being replaced" };
   try {
     return startReplyListenerLocked();
