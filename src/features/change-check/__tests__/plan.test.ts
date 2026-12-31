@@ -122,6 +122,17 @@ describe('namedByTests', () => {
     expect(namedByTests(root, ['scripts/x.mjs'])).toEqual([]);
   });
 
+  it('reads the names of many changed files from stdin, not from the command line', () => {
+    const root = repo({
+      'scripts/target.mjs': 'export const a = 1;\n',
+      'tests/run.test.mjs': "const file = join(root, 'scripts/target.mjs');\n",
+    });
+    const names = Array.from({ length: 1500 }, (_, i) => `generated-file-${i}-${'x'.repeat(20)}.ts`);
+    expect(namedByTests(root, [...names, 'scripts/target.mjs'])).toEqual([
+      { file: 'scripts/target.mjs', test: 'tests/run.test.mjs' },
+    ]);
+  });
+
   it('pairs a file named by a URL built from import.meta.url', () => {
     const root = repo({
       'scripts/x.mjs': 'export const a = 1;\n',
@@ -247,6 +258,52 @@ describe('planChecks scope', () => {
     ]);
   });
 
+  it.each(['App.vue', 'Widget.svelte'])('runs the whole lint script for a changed %s', file => {
+    const root = repo({ 'package.json': packageJson({ lint: 'eslint .' }), [file]: '<template />\n' });
+    write(root, { [file]: '<template><p /></template>\n' });
+    const plan = planChecks(root);
+    expect(plan.checks).toEqual([
+      { name: 'lint', cwd: root, argv: ['npm', 'run', 'lint'], fullArgv: ['npm', 'run', 'lint'], scope: 'full' },
+    ]);
+    expect(plan.notes.join('\n')).not.toContain('No lint command');
+  });
+
+  it.each(["eslint 'src'", 'eslint --ext ".ts,.tsx" src'])('runs the whole lint script when it quotes its arguments (%s)', script => {
+    const root = repo({ 'package.json': packageJson({ lint: script }), 'src/a.ts': 'a\n' });
+    write(root, { 'src/a.ts': 'a2\n' });
+    expect(planChecks(root).checks).toEqual([
+      { name: 'lint', cwd: root, argv: ['npm', 'run', 'lint'], fullArgv: ['npm', 'run', 'lint'], scope: 'full' },
+    ]);
+  });
+
+  it('leaves a changed file outside the paths of the lint script uncovered', () => {
+    const root = repo({ 'package.json': packageJson({ lint: 'eslint src' }), 'src/a.ts': 'a\n', 'tools/b.ts': 'b\n' });
+    write(root, { 'src/a.ts': 'a2\n', 'tools/b.ts': 'b2\n' });
+    const plan = planChecks(root);
+    expect(plan.checks.map(check => check.argv)).toEqual([['npx', '--no-install', 'eslint', './src/a.ts']]);
+    expect(plan.uncovered).toEqual(['tools/b.ts']);
+  });
+
+  it('lists a changed Python file that the lint script of a JS project does not check as uncovered', () => {
+    const root = repo({
+      'package.json': packageJson({ lint: 'eslint .' }),
+      'pyproject.toml': '[tool.ruff]\n',
+      'app.py': 'x = 1\n',
+    });
+    write(root, { 'app.py': 'x = 2\n' });
+    expect(planChecks(root).uncovered).toEqual(['app.py']);
+  });
+
+  it('does not count a root vitest run as the test of a changed Python file', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'api/requirements.txt': 'flask\n',
+      'api/main.py': 'x = 1\n',
+    });
+    write(root, { 'api/main.py': 'x = 2\n' });
+    expect(planChecks(root).uncovered).toEqual(['api/main.py']);
+  });
+
   it('runs the root test command once for changed packages that the root covers', () => {
     const root = repo({
       'package.json': JSON.stringify({ workspaces: ['packages/*'], scripts: { test: 'vitest run' } }),
@@ -366,6 +423,77 @@ describe('planChecks scope', () => {
       { name: 'tests', cwd: root, argv: ['npm', 'run', 'test'], fullArgv: ['npm', 'run', 'test'], scope: 'full' },
     ]);
     expect(plan.notes).toContain('Separate projects that did not run: web.');
+  });
+
+  it('runs cargo test --workspace at the root for a changed member of the Cargo workspace', () => {
+    const root = repo({
+      'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+      'crates/core/Cargo.toml': '[package]\nname = "core"\nversion = "0.1.0"\n',
+      'crates/core/src/lib.rs': 'pub fn a() {}\n',
+      'crates/cli/Cargo.toml': '[package]\nname = "cli"\nversion = "0.1.0"\n',
+      'crates/cli/src/main.rs': 'fn main() {}\n',
+    });
+    write(root, { 'crates/core/src/lib.rs': 'pub fn b() {}\n' });
+    const plan = planChecks(root);
+    expect(plan.checks).toEqual([
+      {
+        name: 'tests',
+        cwd: root,
+        argv: ['cargo', 'test', '--workspace'],
+        fullArgv: ['cargo', 'test', '--workspace'],
+        scope: 'full',
+      },
+    ]);
+    expect(plan.notes.join('\n')).not.toMatch(/did not run|no changed file belongs/);
+    expect(planChecks(root, { full: true }).notes.join('\n')).not.toContain('Separate projects');
+  });
+
+  it('matches a workspace pattern with braces against the packages it names', () => {
+    const root = repo({
+      'package.json': JSON.stringify({ workspaces: ['{apps,packages}/*'], scripts: { test: 'vitest run' } }),
+      'apps/web/package.json': packageJson({ test: 'vitest run' }),
+      'apps/web/x.ts': 'x\n',
+    });
+    write(root, { 'apps/web/x.ts': 'x2\n' });
+    expect(planChecks(root).checks.map(check => check.cwd)).toEqual([root]);
+  });
+
+  it('runs the whole lint script when the related arguments would overflow the Windows command line', () => {
+    const files = Object.fromEntries(
+      Array.from({ length: 150 }, (_, i) => [`src/feature-${i}-with-a-long-descriptive-name-for-the-check.ts`, 'a\n']),
+    );
+    const root = repo({ 'package.json': packageJson({ lint: 'eslint src' }), ...files });
+    write(root, Object.fromEntries(Object.keys(files).map(path => [path, 'b\n'])));
+    expect(planChecks(root).checks).toEqual([
+      { name: 'lint', cwd: root, argv: ['npm', 'run', 'lint'], fullArgv: ['npm', 'run', 'lint'], scope: 'full' },
+    ]);
+  });
+
+  it.each([
+    ['pnpm-lock.yaml', 'pnpm'],
+    ['yarn.lock', 'yarn'],
+    ['bun.lock', 'bun'],
+    ['package-lock.json', 'npm'],
+  ])('runs the test script with the package manager of the %s', (lockFile, manager) => {
+    const root = repo({ 'package.json': packageJson({ test: 'vitest run' }), [lockFile]: '', 'src/a.ts': 'a\n' });
+    write(root, { 'src/a.ts': 'b\n' });
+    expect(planChecks(root).checks[0]).toMatchObject({ fullArgv: [manager, 'run', 'test'] });
+  });
+
+  it('takes the package manager from the packageManager field before a lock file', () => {
+    const root = repo({
+      'package.json': JSON.stringify({ packageManager: 'pnpm@9.0.0', scripts: { test: 'vitest run' } }),
+      'yarn.lock': '',
+      'src/a.ts': 'a\n',
+    });
+    write(root, { 'src/a.ts': 'b\n' });
+    expect(planChecks(root).checks[0]).toMatchObject({ fullArgv: ['pnpm', 'run', 'test'] });
+  });
+
+  it('runs the eslint binary of a yarn project through yarn', () => {
+    const root = repo({ 'package.json': packageJson({ lint: 'eslint src' }), 'yarn.lock': '', 'src/a.ts': 'a\n' });
+    write(root, { 'src/a.ts': 'b\n' });
+    expect(planChecks(root).checks[0]?.argv.slice(0, 2)).toEqual(['yarn', 'eslint']);
   });
 });
 

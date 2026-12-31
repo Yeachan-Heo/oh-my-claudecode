@@ -1,12 +1,12 @@
 /**
- * `omc check` end to end, in temporary git repositories. The checks are small node programs run through npm, so no real
- * test runner decides an outcome. Each run of the test program is counted in a file outside the repository, and the stored
+ * `omc check` end to end, in temporary git repositories. The test command is a fake `jest` in node_modules/.bin, so a
+ * change gets the related run that a Jest repository gets; no real test runner decides an outcome. Each run of the test program is counted in a file outside the repository, and the stored
  * passes live under a temporary OMC_HOME. The two-process and SIGINT cases start `omc check` in a child process that loads
  * the TypeScript sources through tsx, a dependency of the repository.
  */
 
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,15 +19,19 @@ const ORCA_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '
 const RUN_MODULE = pathToFileURL(join(ORCA_ROOT, 'src', 'features', 'change-check', 'run.ts')).href;
 /** Time limit of a test that runs `omc check` several times; each run starts npm. */
 const MANY_RUNS_MS = 90_000;
-const DEFAULT_SCRIPTS = { test: 'node scripts/check-tests.mjs', typecheck: 'node scripts/check-types.mjs' };
+const DEFAULT_SCRIPTS = { test: 'jest', typecheck: 'node scripts/check-types.mjs' };
 
-/** The test command: counts its run, fails on demand, and prints a Tests line like Vitest does. */
+/**
+ * The fake jest: counts its run, fails on demand, and prints a Tests line like Jest does. With `--changedSince=` and
+ * FIXTURE_NO_RELATED it prints nothing, as a Jest run finds no related test.
+ */
 const TEST_PROGRAM = [
   "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
   "import { spawn } from 'node:child_process';",
   '',
   'const env = process.env;',
   "appendFileSync(env.FIXTURE_COUNTER, 'run\\n');",
+  "if (env.FIXTURE_WRITE_ENV === '1') writeFileSync('.env', 'RUN=1\\n');",
   'if (env.FIXTURE_SLOW) {',
   '  // A grandchild in the same process group: a stop has to end it as well.',
   "  const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
@@ -71,7 +75,9 @@ beforeEach(() => {
   vi.stubEnv('OMC_CHECK_REUSE', '1');
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(sandbox, 'claude'));
   vi.stubEnv('FIXTURE_COUNTER', join(sandbox, 'runs.txt'));
-  for (const name of ['FIXTURE_FAIL', 'FIXTURE_MUTATE', 'FIXTURE_NO_RELATED', 'FIXTURE_SLOW']) vi.stubEnv(name, '');
+  for (const name of ['FIXTURE_FAIL', 'FIXTURE_MUTATE', 'FIXTURE_NO_RELATED', 'FIXTURE_SLOW', 'FIXTURE_WRITE_ENV']) {
+    vi.stubEnv(name, '');
+  }
   vi.stubEnv('npm_config_update_notifier', 'false');
   vi.stubEnv('npm_config_fund', 'false');
   vi.stubEnv('npm_config_audit', 'false');
@@ -101,6 +107,18 @@ function writeRepoFile(dir: string, rel: string, text: string): void {
   writeFileSync(join(dir, rel), text);
 }
 
+/** The launchers of the fake jest in node_modules/.bin: a POSIX script and a Windows .cmd file, both run TEST_PROGRAM. */
+const FAKE_JEST_POSIX = ['#!/bin/sh', 'exec node "$(dirname "$0")/../fake-jest/index.mjs" "$@"', ''].join('\n');
+const FAKE_JEST_CMD = ['@ECHO off', 'node "%~dp0\\..\\fake-jest\\index.mjs" %*', ''].join('\r\n');
+
+/** Writes the fake jest that `npm run test` finds through node_modules/.bin, as an installed Jest would be. */
+function writeFakeJest(dir: string): void {
+  writeRepoFile(dir, 'node_modules/fake-jest/index.mjs', TEST_PROGRAM);
+  writeRepoFile(dir, 'node_modules/.bin/jest', FAKE_JEST_POSIX);
+  chmodSync(join(dir, 'node_modules', '.bin', 'jest'), 0o755);
+  writeRepoFile(dir, 'node_modules/.bin/jest.cmd', FAKE_JEST_CMD);
+}
+
 /** A repository on `main` with one commit. `scripts: null` gives a repository without a package.json. */
 function makeRepo(scripts: Record<string, string> | null = DEFAULT_SCRIPTS): string {
   const dir = join(sandbox, 'repo');
@@ -110,9 +128,10 @@ function makeRepo(scripts: Record<string, string> | null = DEFAULT_SCRIPTS): str
   git(dir, ['config', 'core.autocrlf', 'false']);
   if (scripts !== null) {
     writeRepoFile(dir, 'package.json', `${JSON.stringify({ name: 'fixture', private: true, scripts }, null, 2)}\n`);
-    writeRepoFile(dir, 'scripts/check-tests.mjs', TEST_PROGRAM);
     writeRepoFile(dir, 'scripts/check-types.mjs', TYPECHECK_PROGRAM);
+    writeFakeJest(dir);
   }
+  writeRepoFile(dir, '.gitignore', 'node_modules/\n.env\n');
   writeRepoFile(dir, 'src/a.ts', 'export const a = 1;\n');
   writeRepoFile(dir, 'README.md', '# fixture\n');
   commit(dir, 'init');
@@ -363,6 +382,35 @@ describe('omc check: reuse of passes', () => {
   );
 });
 
+describe('omc check: reuse of passes with inputs outside the tree', () => {
+  it(
+    'a change to an .env file during the run is not remembered',
+    async () => {
+      const dir = makeRepo();
+      onFeature(dir);
+      writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
+      vi.stubEnv('FIXTURE_WRITE_ENV', '1');
+
+      const first = await omcCheck(dir);
+      expect(first.exitCode).toBe(0);
+      expect(runCount()).toBe(1);
+
+      // The .env file the first run wrote is an input of the second run, which changes nothing and is remembered.
+      vi.stubEnv('FIXTURE_WRITE_ENV', '');
+      const second = await omcCheck(dir);
+      expect(second.exitCode).toBe(0);
+      expect(runCount()).toBe(2);
+      expect(text(second)).not.toMatch(/^  tests\s+reused\s/m);
+
+      const third = await omcCheck(dir);
+      expect(third.exitCode).toBe(0);
+      expect(runCount()).toBe(2);
+      expect(text(third)).toMatch(/^  tests\s+reused\s/m);
+    },
+    MANY_RUNS_MS,
+  );
+});
+
 describe('omc check: outcomes', () => {
   it(
     'a repository with only main fails a broken test after a commit',
@@ -416,6 +464,30 @@ describe('omc check: outcomes', () => {
   );
 
   it(
+    'a failure removes the pass that was remembered for the same tree',
+    async () => {
+      const dir = makeRepo();
+      onFeature(dir);
+      writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
+      await omcCheck(dir);
+      expect(runCount()).toBe(1);
+
+      // --fresh runs the command although the pass is there; the run fails on the tree the pass was recorded for.
+      vi.stubEnv('FIXTURE_FAIL', '1');
+      const failed = await omcCheck(dir, ['--fresh']);
+      expect(failed.exitCode).toBe(1);
+      expect(runCount()).toBe(2);
+
+      vi.stubEnv('FIXTURE_FAIL', '');
+      const after = await omcCheck(dir);
+      expect(after.exitCode).toBe(0);
+      expect(runCount()).toBe(3);
+      expect(text(after)).not.toMatch(/^  tests\s+reused\s/m);
+    },
+    MANY_RUNS_MS,
+  );
+
+  it(
     'a command that changes a tracked file is not remembered',
     async () => {
       const dir = makeRepo();
@@ -427,10 +499,20 @@ describe('omc check: outcomes', () => {
       expect(first.exitCode).toBe(0);
       expect(runCount()).toBe(1);
 
+      // Back to the tree the run started from: a pass recorded under it would be reused now.
+      writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
+      vi.stubEnv('FIXTURE_MUTATE', '');
+
       const second = await omcCheck(dir);
       expect(second.exitCode).toBe(0);
       expect(runCount()).toBe(2);
       expect(text(second)).not.toMatch(/^  tests\s+reused\s/m);
+
+      // The run that changed nothing is remembered.
+      const third = await omcCheck(dir);
+      expect(third.exitCode).toBe(0);
+      expect(runCount()).toBe(2);
+      expect(text(third)).toMatch(/^  tests\s+reused\s/m);
     },
     MANY_RUNS_MS,
   );
@@ -557,6 +639,24 @@ describe('omc check: outcomes', () => {
 
       expect(run.exitCode).toBe(0);
       expect(text(run)).toContain('No changes since main: nothing was checked.');
+      expect(runCount()).toBe(0);
+    },
+    MANY_RUNS_MS,
+  );
+
+  it(
+    'a --timeout above 2147483 seconds is a usage error with exit 2, and 2147483 is accepted',
+    async () => {
+      const dir = makeRepo();
+      onFeature(dir);
+
+      // The branch has no change, so the accepted limit runs nothing.
+      const accepted = await omcCheck(dir, ['--timeout', '2147483']);
+      expect(accepted.exitCode).toBe(0);
+
+      const refused = await omcCheck(dir, ['--timeout', '2147484']);
+      expect(refused.exitCode).toBe(2);
+      expect(text(refused)).toContain('omc check: --timeout must be at most 2147483 seconds.');
       expect(runCount()).toBe(0);
     },
     MANY_RUNS_MS,

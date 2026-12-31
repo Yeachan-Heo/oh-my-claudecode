@@ -351,4 +351,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'Needs only your own script when the output stays in a file; for messages, connect a chat.',
   },
+  {
+    feature: 'check-reuse',
+    kind: 'GENERAL_RULE',
+    reason: 'Changes only omc check runs; the other commands and sessions stay as they are.',
+  },
 ];

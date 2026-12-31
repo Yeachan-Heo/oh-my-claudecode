@@ -50,7 +50,8 @@ describe('runCheckCommand', () => {
   it('stops a command that exceeds its time limit', async () => {
     const run = await runCheckCommand([process.execPath, '-e', 'setTimeout(() => {}, 60_000)'], workspace(), 300);
     expect(run.timedOut).toBe(true);
-    expect(run.exitCode).toBeNull();
+    // On Windows taskkill without /F does not end a console process, so the forced kill ends it with exit code 1, not by a signal.
+    if (process.platform !== 'win32') expect(run.exitCode).toBeNull();
     expect(run.durationMs).toBeLessThan(30_000);
   });
 });

@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PASS_FORMAT_VERSION, passKey, readPass, writePass } from '../pass-store.js';
+import { forgetPass, PASS_FORMAT_VERSION, passKey, readPass, runInputState, writePass } from '../pass-store.js';
 import { treeId } from '../tree-id.js';
 
+const WINDOWS = process.platform === 'win32';
 const HOUR_MS = 60 * 60 * 1000;
 const KEY = 'a'.repeat(64);
 const OTHER_KEY = 'b'.repeat(64);
@@ -52,7 +53,7 @@ function makeRepo(dir: string): string {
   mkdirSync(dir, { recursive: true });
   git(dir, ['init', '-q', '-b', 'main']);
   writeFileSync(join(dir, 'src.ts'), 'export const a = 1;\n');
-  writeFileSync(join(dir, '.gitignore'), 'dist/\nnode_modules/\n');
+  writeFileSync(join(dir, '.gitignore'), 'dist/\nnode_modules/\n.env*\n');
   git(dir, ['add', '-A']);
   git(dir, ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init']);
   return dir;
@@ -66,6 +67,12 @@ function workspace(): string {
 
 function keyOf(dir: string, treeIdValue: string | null, argv: string[], cwd = dir, earlier?: string[]): string | null {
   return passKey({ root: dir, treeId: treeIdValue, argv, cwd, earlier });
+}
+
+/** A `go` program that answers `go version` with `text` and fails any other argument. */
+function writeFakeGo(file: string, text: string): void {
+  writeFileSync(file, `#!/bin/sh\n[ "$1" = version ] && echo "${text}" && exit 0\nexit 2\n`);
+  chmodSync(file, 0o755);
 }
 
 describe('passKey', () => {
@@ -168,6 +175,115 @@ describe('passKey', () => {
 
     writeFileSync(env, 'A=22\n');
     expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
+  });
+
+  it('changes with an ignored .env file of another folder and with one of the root', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const web = join(dir, 'packages', 'web');
+    mkdirSync(web, { recursive: true });
+    mkdirSync(join(dir, 'packages', 'api'), { recursive: true });
+    const tree = treeId(dir);
+    const before = keyOf(dir, tree, ['npm', 'run', 'test'], web);
+
+    writeFileSync(join(dir, 'packages', 'api', '.env'), 'API=1\n');
+    const withApi = keyOf(dir, tree, ['npm', 'run', 'test'], web);
+    expect(withApi).not.toBe(before);
+
+    writeFileSync(join(dir, 'packages', 'api', '.env'), 'API=22\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'], web)).not.toBe(withApi);
+
+    const withApiAgain = keyOf(dir, tree, ['npm', 'run', 'test'], web);
+    writeFileSync(join(dir, '.env'), 'ROOT=1\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'], web)).not.toBe(withApiAgain);
+  });
+
+  it('changes with an environment variable and not with a volatile one', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    vi.stubEnv('PWD', '/somewhere/else');
+    vi.stubEnv('OLDPWD', '/somewhere');
+    vi.stubEnv('SHLVL', '7');
+    vi.stubEnv('_', '/usr/bin/omc');
+    vi.stubEnv('WINDOWID', '4194305');
+    vi.stubEnv('TERM_SESSION_ID', 'w0t1p0:ABC');
+    vi.stubEnv('XDG_SESSION_ID', '42');
+    vi.stubEnv('TERM_PROGRAM', 'ghostty');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
+
+    vi.stubEnv('OMC_PASS_TEST_FLAG', '1');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
+  });
+
+  it.skipIf(WINDOWS)('reads the version of go through go version', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const bin = join(workspace(), 'bin');
+    mkdirSync(bin);
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+    const go = join(bin, 'go');
+    const tree = treeId(dir);
+    writeFakeGo(go, 'go version go1.0 test/fake');
+    const first = keyOf(dir, tree, ['go', 'test', './...']);
+    expect(first).not.toBeNull();
+
+    writeFakeGo(go, 'go version go2.0 test/fake');
+    expect(keyOf(dir, tree, ['go', 'test', './...'])).not.toBe(first);
+  });
+});
+
+describe('runInputState', () => {
+  it('is the same while the .env files and lock files stay, and differs once one of them changes', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    writeFileSync(join(dir, '.env.local'), 'A=1\n');
+    const before = runInputState(dir, dir);
+    expect(before).not.toBeNull();
+    expect(runInputState(dir, dir)).toBe(before);
+
+    writeFileSync(join(dir, '.env.local'), 'A=22\n');
+    expect(runInputState(dir, dir)).not.toBe(before);
+  });
+
+  it('changes with a lock file of the command directory', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const web = join(dir, 'web');
+    mkdirSync(join(web, 'node_modules'), { recursive: true });
+    writeFileSync(join(web, 'node_modules', '.package-lock.json'), '{"lockfileVersion":3}\n');
+    const before = runInputState(dir, web);
+
+    writeFileSync(join(web, 'node_modules', '.package-lock.json'), '{"lockfileVersion":4}\n');
+    expect(runInputState(dir, web)).not.toBe(before);
+  });
+
+  it('ignores the caches that a run creates', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const before = runInputState(dir, dir);
+
+    mkdirSync(join(dir, 'dist'));
+    writeFileSync(join(dir, 'dist', 'out.js'), 'x\n');
+    expect(runInputState(dir, dir)).toBe(before);
+  });
+
+  it('is null outside a repository', () => {
+    expect(runInputState(workspace(), workspace())).toBeNull();
+  });
+});
+
+describe('forgetPass', () => {
+  it('removes the stored pass of its key and keeps the others', () => {
+    writePass(KEY, 1);
+    writePass(OTHER_KEY, 2);
+
+    forgetPass(KEY);
+
+    expect(readPass(KEY)).toBeNull();
+    expect(readPass(OTHER_KEY)).toMatchObject({ durationMs: 2 });
+  });
+
+  it('does nothing for a null key, a malformed key or a key without a pass', () => {
+    expect(() => forgetPass(null)).not.toThrow();
+    expect(() => forgetPass('../escape')).not.toThrow();
+    expect(() => forgetPass(KEY)).not.toThrow();
   });
 });
 

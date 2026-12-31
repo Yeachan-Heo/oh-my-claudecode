@@ -132,7 +132,8 @@ describe('treeId', () => {
     git(dir, ['checkout', '-q', 'main']);
     writeFileSync(join(dir, 'a.txt'), 'ours\n');
     commitAll(dir, 'ours');
-    expect(() => git(dir, ['merge', '-q', 'other'])).toThrow();
+    expect(() => git(dir, ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'merge', '-q', 'other'])).toThrow();
+    expect(git(dir, ['ls-files', '-u']).trim()).not.toBe('');
 
     expect(treeId(dir)).toBeNull();
   });
@@ -159,11 +160,35 @@ describe('treeId', () => {
     expect(treeId(dir)).toBeNull();
   });
 
+  it.skipIf(WINDOWS)('returns null for a committed symbolic link, whose target is not part of the id', () => {
+    const dir = repo(join(workspace(), 'repo'));
+    symlinkSync('a.txt', join(dir, 'link'));
+    commitAll(dir, 'link');
+
+    expect(treeId(dir)).toBeNull();
+  });
+
   it.skipIf(WINDOWS)('returns null for a file name with a line break', () => {
     const dir = repo(join(workspace(), 'repo'));
     writeFileSync(join(dir, 'a\nb.txt'), 'x\n');
 
     expect(treeId(dir)).toBeNull();
+  });
+
+  it.skipIf(WINDOWS)('keeps the index mode of a changed file when core.filemode is false', () => {
+    const dir = repo(join(workspace(), 'repo'));
+    writeFileSync(join(dir, 'run.sh'), 'echo one\n');
+    chmodSync(join(dir, 'run.sh'), 0o755);
+    commitAll(dir, 'script');
+    git(dir, ['config', 'core.filemode', 'false']);
+
+    writeFileSync(join(dir, 'run.sh'), 'echo two\n');
+    chmodSync(join(dir, 'run.sh'), 0o644);
+    const before = treeId(dir);
+    expect(before).not.toBeNull();
+
+    git(dir, ['add', 'run.sh']);
+    expect(treeId(dir)).toBe(before);
   });
 
   it.skipIf(WINDOWS)('tells an executable worktree file from one that is not', () => {

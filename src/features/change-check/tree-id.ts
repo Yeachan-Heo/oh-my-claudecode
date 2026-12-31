@@ -16,7 +16,8 @@ const TREE_ID_BUDGET_MS = 10_000;
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 /** One record of `git ls-files --stage -v -z`: tag, mode, blob, stage and path. */
 const INDEX_RECORD = /^(\S) (\d{6}) ([0-9a-f]+) (\d)\t([\s\S]*)$/;
-const PLAIN_MODES = new Set(['100644', '100755', '120000']);
+// Links (120000) and submodules (160000) are not plain files, so an entry with another mode cannot be named.
+const PLAIN_MODES = new Set(['100644', '100755']);
 const LINE_BREAK = /\n/;
 const HEX = /^[0-9a-f]+$/;
 /** Variables that point git at another repository or object store. A git hook exports them for its own checkout. */
@@ -86,6 +87,7 @@ function computeTreeId(root: string): string {
   const top = gitText(root, ['rev-parse', '--show-toplevel'], { timeoutMs: remainingMs(deadline) }).replace(/\r?\n$/, '');
   const git = (args: readonly string[], input?: string): string =>
     gitText(top, args, { input, timeoutMs: remainingMs(deadline) });
+  const trustExecBit = git(['config', '--get', '--type=bool', '--default=true', 'core.filemode']).trim() === 'true';
 
   const indexed = new Map<string, { mode: string; blob: string }>();
   for (const record of nulRecords(git(['ls-files', '--stage', '-v', '-z']))) {
@@ -109,7 +111,12 @@ function computeTreeId(root: string): string {
   for (const path of changed) {
     const stat = lstatIfPresent(join(top, path));
     // A file removed from the worktree is no longer part of the repository content.
-    if (stat !== undefined) hashed.push({ path, mode: fileMode(path, stat) });
+    if (stat === undefined) continue;
+    const worktreeMode = fileMode(path, stat);
+    const entry = indexed.get(path);
+    if (entry === undefined) throw new Error(`changed file is not in the index: ${path}`);
+    // With core.filemode=false git keeps the index mode, so a mode seen in the worktree is not a change.
+    hashed.push({ path, mode: trustExecBit ? worktreeMode : entry.mode });
   }
   for (const path of untracked) {
     const stat = lstatIfPresent(join(top, path));

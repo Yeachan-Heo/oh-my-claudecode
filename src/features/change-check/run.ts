@@ -5,14 +5,14 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { spawnSpecFor } from '../../../scripts/lib/auto-check-config.mjs';
 import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../../lib/file-lock.js';
 import { sha256 } from '../../lib/stable-hash.js';
 import { killProcessTree } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { passDirectory, passKey, readPass, writePass } from './pass-store.js';
+import { forgetPass, passDirectory, passKey, readPass, runInputState, writePass } from './pass-store.js';
 import { judgeRelated, planChecks, type CheckKind, type ChecksPlan, type PlannedCheck } from './plan.js';
 import { gitText, treeId } from './tree-id.js';
 
@@ -20,6 +20,8 @@ const KILL_AFTER_MS = 5_000;
 /** How long one wait for a pass lock lasts before a stop signal is looked at again. */
 const LOCK_POLL_MS = 200;
 const TAIL_LINES = 80;
+/** How long a log of an earlier run is kept; each process writes its own log, so they would pile up otherwise. */
+const LOG_TTL_MS = 24 * 60 * 60 * 1000;
 /** Document extensions, as plan.ts counts them: a change to these files alone checks nothing. */
 const DOC_EXTENSIONS = new Set(['md', 'rst', 'adoc']);
 const AGO_MINUTE_MS = 60_000;
@@ -89,6 +91,12 @@ export interface CommandRun {
   error: string | null;
   durationMs: number;
   log: string;
+}
+
+/** The state a run starts from: the tree id and the inputs outside it. Either is null when it cannot be read. */
+interface RunStart {
+  tree: string | null;
+  inputs: string | null;
 }
 
 interface RunContext {
@@ -207,6 +215,7 @@ export function runCheckCommand(argv: string[], cwd: string, timeoutMs: number):
   if ('missing' in spec || 'refused' in spec) return Promise.resolve(startFailed());
 
   mkdirSync(dirname(log), { recursive: true });
+  pruneOldLogs(dirname(log), Date.now());
   const fd = openSync(log, 'w');
   let child: ChildProcess | null = null;
   try {
@@ -278,6 +287,7 @@ async function runPlanned(check: PlannedCheck, ctx: RunContext): Promise<CheckOu
 }
 
 async function execute(check: PlannedCheck, ctx: RunContext, tree: string | null): Promise<CheckOutcome | null> {
+  const start: RunStart = { tree, inputs: runInputState(ctx.root, check.cwd) };
   let run = await runCheckCommand(check.argv, check.cwd, ctx.timeoutMs);
   if (ctx.stop.signal !== null) return null;
   if (run.error !== null || run.timedOut) return unknownOutcome(check, ctx, check.argv, check.scope, run);
@@ -287,23 +297,31 @@ async function execute(check: PlannedCheck, ctx: RunContext, tree: string | null
     if (ctx.stop.signal !== null) return null;
     if (run.error !== null || run.timedOut) return unknownOutcome(check, ctx, check.fullArgv, 'full', run);
     // A run of the full command is never remembered: only the command that was asked for is.
-    return outcomeOf(check, ctx, check.fullArgv, 'full', run, null);
+    return outcomeOf(check, ctx, check.fullArgv, 'full', run, start, false);
   }
-  return outcomeOf(check, ctx, check.argv, check.scope, run, tree);
+  return outcomeOf(check, ctx, check.argv, check.scope, run, start, true);
 }
 
-/** The outcome of a finished run. A pass is remembered under `argv` only when the tree did not change during the run. */
+/**
+ * The outcome of a finished run. A pass is remembered under `argv` only when `remember` is set and nothing the run depends on
+ * changed during it. A failure forgets the passes of both commands for the state the run started from.
+ */
 function outcomeOf(
   check: PlannedCheck,
   ctx: RunContext,
   argv: string[],
   scope: PlannedCheck['scope'],
   run: CommandRun,
-  tree: string | null,
+  start: RunStart,
+  remember: boolean,
 ): CheckOutcome {
   const passed = run.exitCode === 0;
-  if (passed && tree !== null && treeId(ctx.root) === tree) {
-    writePass(keyOf(ctx, argv, check.cwd, tree), run.durationMs);
+  if (passed && remember && unchangedSince(ctx, check.cwd, start)) {
+    writePass(keyOf(ctx, argv, check.cwd, start.tree), run.durationMs);
+  }
+  if (!passed) {
+    forgetPass(keyOf(ctx, check.argv, check.cwd, start.tree));
+    forgetPass(keyOf(ctx, check.fullArgv, check.cwd, start.tree));
   }
   return {
     ...baseOf(check, ctx, argv, scope),
@@ -314,6 +332,16 @@ function outcomeOf(
     output: passed ? [] : tailOf(readLog(run.log)),
     log: run.log,
   };
+}
+
+/** Whether the tree and the inputs outside it are still the ones the run started from. */
+function unchangedSince(ctx: RunContext, cwd: string, start: RunStart): boolean {
+  return (
+    start.tree !== null &&
+    start.inputs !== null &&
+    treeId(ctx.root) === start.tree &&
+    runInputState(ctx.root, cwd) === start.inputs
+  );
 }
 
 function unknownOutcome(
@@ -385,10 +413,32 @@ function baseOf(
   return { name: check.name, argv: [...argv], dir: dirOf(ctx.root, check.cwd), scope };
 }
 
-/** The log of one command: its name is its argv and its directory, so two commands never share a file. */
+/**
+ * The log of one run: its name is its argv and its directory, and the process id, so no other process writes to it or reads
+ * its output.
+ */
 function logPathOf(argv: readonly string[], cwd: string): string {
   const name = argv.join(' ').replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60);
-  return getGlobalOmcStatePath('check', `${name}-${sha256(JSON.stringify([cwd, argv])).slice(0, 12)}.log`);
+  return getGlobalOmcStatePath('check', `${name}-${sha256(JSON.stringify([cwd, argv])).slice(0, 12)}-${process.pid}.log`);
+}
+
+/** Removes the logs in `dir` that were last written more than a day ago. A file still in use is left alone. */
+function pruneOldLogs(dir: string, now: number): void {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.endsWith('.log')) continue;
+    const file = join(dir, name);
+    try {
+      if (now - statSync(file).mtimeMs > LOG_TTL_MS) rmSync(file, { force: true });
+    } catch {
+      // Removed by another process, or locked by one on Windows: it is tried again next time.
+    }
+  }
 }
 
 function readLog(log: string): string {
@@ -426,8 +476,9 @@ function agoText(ms: number): string {
 function printSummary(result: CheckResult, print: (line: string) => void): void {
   if (result.status === 'passed') {
     for (const note of result.notes) print(`  note: ${note}`);
-    // Only the tests that ran in full earn the plain line; related checks leave the full suite to CI.
-    const testsFull = result.checks.some((check) => check.name === 'tests' && check.scope === 'full');
+    // The note on related checks is left out only when every test command ran in full; otherwise it says the full suite is in CI.
+    const tests = result.checks.filter((check) => check.name === 'tests');
+    const testsFull = tests.length > 0 && tests.every((check) => check.scope === 'full');
     const related = !testsFull && result.checks.some((check) => check.scope === 'related');
     print(`omc check: passed.${related ? ' Only checks related to the change ran; the full suite stays in CI.' : ''}`);
     return;

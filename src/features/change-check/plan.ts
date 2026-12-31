@@ -56,8 +56,12 @@ interface Command {
   full: string[];
   /** Whether a changed file is checked by this command in a related run. */
   covers: (file: string) => boolean;
+  /** Whether a changed file is code that a related run cannot check, so the command runs in full. */
+  unhandled?: (file: string) => boolean;
   /** The argv for the covered files of a related run, relative to `dir`. Without it the command runs in full. */
   related?: (files: string[], dir: string) => string[];
+  /** Whether a run of this command in its own directory also checks the package in `dir` (a member of a Cargo workspace). */
+  reaches?: (dir: string) => boolean;
 }
 
 interface Repo {
@@ -74,11 +78,24 @@ interface Repo {
 const KINDS: readonly CheckKind[] = ['lint', 'types', 'tests'];
 const BASE_CANDIDATES = ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'];
 const MAX_RELATED_FILES = 200;
+// cmd.exe refuses a command line longer than 8191 characters, so a related run with a longer argv runs the whole command.
+const MAX_RELATED_ARGV_CHARS = 7000;
 const JS_TS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'vue', 'svelte']);
 const DOCS = new Set(['md', 'rst', 'adoc']);
 const OTHER_CODE = new Set(['py', 'go', 'rs', 'rb']);
 const ESLINT_EXTENSIONS = ['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts'];
 const MARKER_FILES = new Set(['pyproject.toml', 'go.mod', 'Cargo.toml', 'package.json']);
+const PACKAGE_MANAGERS = ['npm', 'pnpm', 'yarn', 'bun'] as const;
+type PackageManager = (typeof PACKAGE_MANAGERS)[number];
+// The lock file of each package manager. Without a `packageManager` field, the first lock file found names the manager.
+const LOCKFILES: ReadonlyArray<[string, PackageManager]> = [
+  ['pnpm-lock.yaml', 'pnpm'],
+  ['yarn.lock', 'yarn'],
+  ['bun.lock', 'bun'],
+  ['bun.lockb', 'bun'],
+  ['package-lock.json', 'npm'],
+  ['npm-shrinkwrap.json', 'npm'],
+];
 // Config files that change how the checks run. package.json, lock files and tsconfig are JSON-like, so they count as non-code.
 const CHECK_CONFIG = /^(?:vitest\.(?:config|workspace)|jest\.config|eslint\.config)\.[^/]+$|^\.eslintrc(?:\.[^/]+)?$/;
 // A path written after an import, require or mock call. The path there is an import, not a read of the file.
@@ -86,6 +103,7 @@ const IMPORT_PATH = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|\b(?:vi|je
 // Shell syntax in a script: such a script runs more than one command, so it has no related form.
 const SHELL_SYNTAX = /[&|;<>$()`]/;
 const GLOB_SYNTAX = /[*?[\]{}!]/;
+const QUOTE_SYNTAX = /['"\\]/;
 const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
 const TESTS_LINE = /^\s*Tests:?\s.*\b[1-9]\d* (?:passed|failed)\b/m;
 
@@ -99,6 +117,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 const relativeTo = (dir: string, file: string): string => (dir === '.' ? file : posix.relative(dir, file));
 const trimSlashes = (path: string): string => path.replace(/\/+$/, '') || '.';
 const under = (file: string, base: string): boolean => base === '.' || file === base || file.startsWith(`${base}/`);
+const argvChars = (argv: readonly string[]): number => argv.reduce((total, arg) => total + arg.length + 1, 0);
 
 interface GitRun {
   status: number;
@@ -106,16 +125,17 @@ interface GitRun {
   stderr: string;
 }
 
-/** Runs git without the variables that would point it at another repository or index. */
-function git(root: string, args: readonly string[]): GitRun {
+/** Runs git without the variables that would point it at another repository or index. `input`, when given, is its stdin. */
+function git(root: string, args: readonly string[], input?: string): GitRun {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[key];
   const run = spawnSync('git', [...args], {
     cwd: root,
     encoding: 'utf8',
     env,
+    input,
     maxBuffer: 64 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     timeout: 60_000,
     windowsHide: true,
   });
@@ -185,18 +205,9 @@ export function changeSince(root: string, sha: string): ChangedPath[] {
 export function namedByTests(root: string, files: readonly string[]): NamedByTest[] {
   const sources = files.filter(file => !isTestFile(file));
   if (sources.length === 0) return [];
+  // The names go in on stdin: one command-line argument per name overflows the limit on Windows.
   const names = [...new Set(sources.map(file => posix.basename(file)))];
-  const run = git(root, [
-    'grep',
-    '--untracked',
-    '-I',
-    '-z',
-    '-F',
-    ...names.flatMap(name => ['-e', name]),
-    '--',
-    '*.test.*',
-    '*.spec.*',
-  ]);
+  const run = git(root, ['grep', '--untracked', '-I', '-z', '-F', '-f', '-', '--', '*.test.*', '*.spec.*'], `${names.join('\n')}\n`);
   if (run.status === 1) return [];
   if (run.status !== 0) throw new Error(run.stderr.trim() || 'git grep failed');
   const pairs = new Map<string, NamedByTest>();
@@ -262,6 +273,37 @@ function scriptText(repo: Repo, dir: string, name: string): string | null {
   return typeof text === 'string' ? text : null;
 }
 
+/** The package manager of the package in `dir`: from the `packageManager` field or a lock file of `dir`, else of the nearest directory above it. npm when none. */
+function packageManagerOf(repo: Repo, dir: string): PackageManager {
+  for (let current = dir; ; current = posix.dirname(current)) {
+    const declared = packageOf(repo, current)?.packageManager;
+    const name = typeof declared === 'string' ? declared.split('@')[0] : '';
+    const named = PACKAGE_MANAGERS.find(manager => manager === name);
+    if (named !== undefined) return named;
+    for (const [file, manager] of LOCKFILES) if (hasFile(repo, current, file)) return manager;
+    if (current === '.') return 'npm';
+  }
+}
+
+/** The argv that runs the package script `name` with the package manager `pm`. */
+function scriptArgv(pm: PackageManager, name: string): string[] {
+  return [pm, 'run', name];
+}
+
+/** The argv that runs the project's binary `bin` with `pm`: npx without an install for npm, the exec form for the others. */
+function binArgv(pm: PackageManager, bin: string): string[] {
+  switch (pm) {
+    case 'npm':
+      return ['npx', '--no-install', bin];
+    case 'pnpm':
+      return ['pnpm', 'exec', bin];
+    case 'yarn':
+      return ['yarn', bin];
+    case 'bun':
+      return ['bunx', bin];
+  }
+}
+
 /** A directory that owns the files under it: it has a Python, Go or Rust project file, or a package.json with a `scripts` field. */
 function isMarker(repo: Repo, dir: string): boolean {
   return (
@@ -290,15 +332,44 @@ function workspaceMatchers(root: string): { include: RegExp[]; exclude: RegExp[]
   } catch {
     // No pnpm workspace file, or one that does not parse: it gives no patterns.
   }
-  const include: RegExp[] = [];
-  const exclude: RegExp[] = [];
-  for (const pattern of patterns) {
-    if (typeof pattern !== 'string') continue;
-    const negated = pattern.startsWith('!');
-    const path = (negated ? pattern.slice(1) : pattern).replace(/^\.\//, '').replace(/\/$/, '');
-    (negated ? exclude : include).push(globToRegExp(path));
-  }
-  return { include, exclude };
+  const strings = patterns.filter((pattern): pattern is string => typeof pattern === 'string');
+  return {
+    include: globsOf(strings.filter(pattern => !pattern.startsWith('!'))),
+    exclude: globsOf(strings.filter(pattern => pattern.startsWith('!')).map(pattern => pattern.slice(1))),
+  };
+}
+
+/** One expression per path that the workspace patterns name; each `{a,b}` alternative is a path of its own. */
+function globsOf(patterns: readonly string[]): RegExp[] {
+  return patterns.flatMap(pattern =>
+    expandBraces(pattern.replace(/^\.\//, '').replace(/\/$/, '')).map(path => globToRegExp(path)),
+  );
+}
+
+/** The patterns that a glob with `{a,b}` alternatives stands for. A brace without a comma is part of a name and stays. */
+function expandBraces(pattern: string): string[] {
+  const match = /\{([^{}]*,[^{}]*)\}/.exec(pattern);
+  if (match === null) return [pattern];
+  const [whole, body] = match;
+  const before = pattern.slice(0, match.index);
+  const after = pattern.slice(match.index + whole.length);
+  return body.split(',').flatMap(option => expandBraces(before + option + after));
+}
+
+/** The members and excluded paths of the Cargo workspace at the root, or null when the root Cargo.toml has no `[workspace]` table. */
+function cargoWorkspaceOf(root: string): { include: RegExp[]; exclude: RegExp[] } | null {
+  const text = readText(join(root, 'Cargo.toml'));
+  const header = text.search(/^\s*\[workspace\]\s*$/m);
+  if (header < 0) return null;
+  // The table runs up to the next table header.
+  const table = text.slice(header).split(/\n\s*\[/)[0];
+  return { include: globsOf(tomlStrings(table, 'members')), exclude: globsOf(tomlStrings(table, 'exclude')) };
+}
+
+/** The quoted strings of the array `key = [...]` in a TOML table. */
+function tomlStrings(table: string, key: string): string[] {
+  const array = new RegExp(`^\\s*${key}\\s*=\\s*\\[([^\\]]*)\\]`, 'm').exec(table);
+  return [...(array?.[1] ?? '').matchAll(/["']([^"']*)["']/g)].map(match => match[1]);
 }
 
 /** Whether the root package covers `dir`: the root itself, or a package.json directory that matches a workspace pattern. */
@@ -317,9 +388,9 @@ function presetOf(repo: Repo, dir: string): string | null {
   return preset;
 }
 
-/** The eslint lint script when it has the form the related run can filter: flags from a fixed list and plain paths. */
+/** The eslint lint script when it has the form the related run can filter: flags from a fixed list and plain paths, no quotes. */
 function eslintCommand(repo: Repo, dir: string, script: string): Command | null {
-  if (SHELL_SYNTAX.test(script)) return null;
+  if (SHELL_SYNTAX.test(script) || QUOTE_SYNTAX.test(script)) return null;
   const tokens = script.trim().split(/\s+/);
   if (tokens[0] !== 'eslint') return null;
   const flags: string[] = [];
@@ -353,15 +424,16 @@ function eslintCommand(repo: Repo, dir: string, script: string): Command | null 
   }
   const bases = paths.length > 0 ? paths.map(path => trimSlashes(posix.join(dir, path))) : [dir];
   const exts = extensions.length > 0 ? extensions : ESLINT_EXTENSIONS;
+  const pm = packageManagerOf(repo, dir);
   return {
-    full: ['npm', 'run', 'lint'],
+    full: scriptArgv(pm, 'lint'),
     covers: file => exts.includes(extOf(file)) && bases.some(base => under(file, base)),
+    // Code the script may check but not with these extensions, such as .vue or .svelte: the whole script runs.
+    unhandled: file => isJsTs(file) && !exts.includes(extOf(file)),
     related: (files, cwd) => {
       const noWarnIgnored = readdirSync(join(repo.root, cwd)).some(name => name.startsWith('eslint.config.'));
       return [
-        'npx',
-        '--no-install',
-        'eslint',
+        ...binArgv(pm, 'eslint'),
         ...flags,
         ...(noWarnIgnored ? ['--no-warn-ignored'] : []),
         ...files.map(file => `./${relativeTo(cwd, file)}`),
@@ -372,7 +444,9 @@ function eslintCommand(repo: Repo, dir: string, script: string): Command | null 
 
 function lintCommand(repo: Repo, dir: string): Command | null {
   const script = scriptText(repo, dir, 'lint');
-  if (script !== null) return eslintCommand(repo, dir, script) ?? { full: ['npm', 'run', 'lint'], covers: isCode };
+  if (script !== null) {
+    return eslintCommand(repo, dir, script) ?? { full: scriptArgv(packageManagerOf(repo, dir), 'lint'), covers: isCode };
+  }
   switch (presetOf(repo, dir)) {
     case 'ruff':
       return {
@@ -417,24 +491,28 @@ function localTsc(repo: Repo, dir: string): boolean {
 }
 
 function typesCommand(repo: Repo, dir: string): Command | null {
-  if (scriptText(repo, dir, 'typecheck') !== null) return { full: ['npm', 'run', 'typecheck'], covers: isJsTs };
+  const pm = packageManagerOf(repo, dir);
+  if (scriptText(repo, dir, 'typecheck') !== null) return { full: scriptArgv(pm, 'typecheck'), covers: isJsTs };
   if (!tsconfigQualifies(repo, dir) || !localTsc(repo, dir)) return null;
-  return { full: ['npx', '--no-install', 'tsc', '--noEmit'], covers: isJsTs };
+  return { full: [...binArgv(pm, 'tsc'), '--noEmit'], covers: isJsTs };
 }
 
-function scriptTestCommand(repo: Repo, name: string, text: string): Command {
-  const full = ['npm', 'run', name];
+function scriptTestCommand(repo: Repo, dir: string, name: string, text: string): Command {
+  const run = scriptArgv(packageManagerOf(repo, dir), name);
   const tokens = text.trim().split(/\s+/);
-  if (SHELL_SYNTAX.test(text) || (tokens[0] !== 'vitest' && tokens[0] !== 'jest')) return { full, covers: isCode };
-  if (tokens[0] === 'vitest') {
+  const runner = tokens[0];
+  // vitest and jest check the JS and TS files they find; any other script is taken to check all code.
+  const covers = runner === 'vitest' || runner === 'jest' ? isJsTs : isCode;
+  if (SHELL_SYNTAX.test(text) || (runner !== 'vitest' && runner !== 'jest')) return { full: run, covers };
+  if (runner === 'vitest') {
     const runsAlready = tokens.includes('run') || tokens.includes('--run');
     return {
-      full,
-      covers: isCode,
-      related: () => ['npm', 'run', name, '--', ...(runsAlready ? [] : ['--run']), '--changed', repo.sha],
+      full: run,
+      covers,
+      related: () => [...run, '--', ...(runsAlready ? [] : ['--run']), '--changed', repo.sha],
     };
   }
-  return { full, covers: isCode, related: () => ['npm', 'run', name, '--', `--changedSince=${repo.sha}`] };
+  return { full: run, covers, related: () => [...run, '--', `--changedSince=${repo.sha}`] };
 }
 
 function pytestConfigured(repo: Repo, dir: string): boolean {
@@ -442,15 +520,27 @@ function pytestConfigured(repo: Repo, dir: string): boolean {
   return /^\s*\[tool\.pytest/m.test(readText(join(repo.root, dir, 'pyproject.toml')));
 }
 
+/** `cargo test` in a crate. At the root of a Cargo workspace it is `cargo test --workspace`, which also tests every member. */
+function cargoTestCommand(repo: Repo, dir: string): Command {
+  const covers = (file: string): boolean => extOf(file) === 'rs';
+  const workspace = dir === '.' ? cargoWorkspaceOf(repo.root) : null;
+  if (workspace === null) return { full: ['cargo', 'test'], covers };
+  return {
+    full: ['cargo', 'test', '--workspace'],
+    covers,
+    reaches: path => workspace.include.some(re => re.test(path)) && !workspace.exclude.some(re => re.test(path)),
+  };
+}
+
 function testsCommand(repo: Repo, dir: string): Command | null {
   if (dir === '.' && repo.userTest !== null) return { full: repo.userTest, covers: isCode };
   for (const name of ['test', 'test:run']) {
     const text = scriptText(repo, dir, name);
-    if (text !== null && !/no test specified/.test(text)) return scriptTestCommand(repo, name, text);
+    if (text !== null && !/no test specified/.test(text)) return scriptTestCommand(repo, dir, name, text);
   }
-  if (hasFile(repo, dir, 'go.mod')) return { full: ['go', 'test', './...'], covers: isCode };
-  if (hasFile(repo, dir, 'Cargo.toml')) return { full: ['cargo', 'test'], covers: isCode };
-  if (pytestConfigured(repo, dir)) return { full: ['pytest'], covers: isCode };
+  if (hasFile(repo, dir, 'go.mod')) return { full: ['go', 'test', './...'], covers: file => extOf(file) === 'go' };
+  if (hasFile(repo, dir, 'Cargo.toml')) return cargoTestCommand(repo, dir);
+  if (pytestConfigured(repo, dir)) return { full: ['pytest'], covers: file => extOf(file) === 'py' };
   return null;
 }
 
@@ -470,13 +560,18 @@ function commandOf(repo: Repo, dir: string, kind: CheckKind): Command | null {
   return command;
 }
 
+/** Whether the root test command reaches `dir` without being its package: a member of a Cargo workspace that the root runs. */
+function reachedByRootTests(repo: Repo, dir: string): boolean {
+  return commandOf(repo, '.', 'tests')?.reaches?.(dir) ?? false;
+}
+
 /** Every package directory of the repository that has a marker file and is not covered by the root package. */
 function separateProjects(repo: Repo): string[] {
   const dirs = new Set<string>();
   for (const path of gitOk(repo.root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).split('\0')) {
     if (!MARKER_FILES.has(posix.basename(path))) continue;
     const dir = posix.dirname(path);
-    if (dir !== '.' && !coversDir(repo, dir) && isMarker(repo, dir)) dirs.add(dir);
+    if (dir !== '.' && !coversDir(repo, dir) && isMarker(repo, dir) && !reachedByRootTests(repo, dir)) dirs.add(dir);
   }
   return [...dirs].sort();
 }
@@ -528,9 +623,15 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
   const dirsOf = (file: string): Set<string> => owners.get(file) ?? new Set<string>();
   const touched = [...new Set([...owners.values()].flatMap(set => [...set]))].sort();
 
-  // The root command of `kind` reaches `dir` when the root covers it; the user's test command reaches every directory.
+  // The root command of `kind` checks `dir` when the root covers it, when the user's test command runs everywhere, or when the
+  // root test command reaches it (a member of a Cargo workspace).
   const coveredByRoot = (dir: string, kind: CheckKind): boolean =>
-    coversDir(repo, dir) || (kind === 'tests' && repo.userTest !== null);
+    coversDir(repo, dir) ||
+    (kind === 'tests' && repo.userTest !== null) ||
+    (commandOf(repo, '.', kind)?.reaches?.(dir) ?? false);
+  // The command that checks `dir` for `kind`: the root command when the root covers the directory, else the directory's own.
+  const commandFor = (dir: string, kind: CheckKind): Command | null =>
+    (coveredByRoot(dir, kind) ? commandOf(repo, '.', kind) : null) ?? commandOf(repo, dir, kind);
   const filesFor = (dir: string, kind: CheckKind): string[] =>
     changed.filter(path => [...dirsOf(path)].some(d => (dir === '.' ? coveredByRoot(d, kind) : d === dir)));
 
@@ -540,9 +641,11 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
     let scope: PlannedCheck['scope'] = 'full';
     if (!fullScope) {
       const covered = files.filter(command.covers);
-      if (covered.length === 0) return false;
-      if (command.related) {
-        argv = command.related(covered, dir);
+      const unhandled = files.some(file => command.unhandled?.(file) ?? false);
+      if (covered.length === 0 && !unhandled) return false;
+      const related = unhandled || command.related === undefined ? null : command.related(covered, dir);
+      if (related !== null && argvChars(related) <= MAX_RELATED_ARGV_CHARS) {
+        argv = related;
         scope = 'related';
       }
     }
@@ -590,10 +693,10 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
     if (!isCode(path)) continue;
     const kinds = KINDS.filter(kind => kind !== 'types' || isJsTs(path));
     const reached = (kind: CheckKind): boolean =>
-      [...dirsOf(path)].some(
-        dir =>
-          (commandOf(repo, '.', kind) !== null && coveredByRoot(dir, kind)) || commandOf(repo, dir, kind) !== null,
-      );
+      [...dirsOf(path)].some(dir => {
+        const command = commandFor(dir, kind);
+        return command !== null && (command.covers(path) || (command.unhandled?.(path) ?? false));
+      });
     if (kinds.every(kind => !reached(kind))) {
       uncovered.push(path);
       continue;
