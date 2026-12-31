@@ -24,8 +24,8 @@ const INDEX_KEY_LENGTH = 24;
 const ROLE_ASSIGNMENT_OPENING = /^(You are (the|a|an|one|on|in) |Task: |Branch: )/;
 const MEMORY_TAG_BLOCK = /<(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)>[\s\S]*?<\/\1>/g;
 // Records the host, the desktop app or another agent writes as user text, not the owner: task and teammate messages, interrupts, local command
-// output, side-session, CI and scheduled-task events.
-const HOST_RECORD_PREFIXES = ['<task-notification', '<teammate-message', '<agent-message', '<cross-session-message', '<system-reminder', '<local-command-stdout', '<local-command-stderr', '[Request interrupted by user', 'Another Claude session sent a message:', '<side-sessions-event', '<ci-monitor-event', '<scheduled-task'];
+// output, side-session, CI and scheduled-task events, and the shell-command and editor-context blocks the host writes as user text without isMeta.
+const HOST_RECORD_PREFIXES = ['<task-notification', '<teammate-message', '<agent-message', '<cross-session-message', '<system-reminder', '<local-command-stdout', '<local-command-stderr', '<bash-input', '<bash-stdout', '<bash-stderr', '<ide_opened_file', '<ide_selection', '[Request interrupted by user', 'Another Claude session sent a message:', '<side-sessions-event', '<ci-monitor-event', '<scheduled-task'];
 const COMMAND_RECORD_PREFIXES = ['<command-name>', '<command-message>'];
 const COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
 

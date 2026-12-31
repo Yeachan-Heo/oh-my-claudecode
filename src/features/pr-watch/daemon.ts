@@ -45,6 +45,8 @@ export interface CycleReport {
 }
 
 const MAX_BACKOFF_MS = 5 * 60_000;
+/** The format of startToken in daemon.pid: 2 is the token read in the fixed zone and language. A record without it predates that. */
+const START_TOKEN_FORMAT = 2;
 const PID_FILE = 'daemon.pid';
 const START_LOCK_FILE = 'daemon.lock';
 const LOG_FILE = 'daemon.log';
@@ -219,8 +221,10 @@ export function runDaemonProcess(): Promise<void> {
 /**
  * The start time of a process, so a pid the OS later hands to another process is not taken for the daemon.
  * Linux reads /proc, Windows asks PowerShell, other systems ask ps. Undefined when it cannot be read.
+ * ps prints the time in the zone and language of the reader, so it is read in a fixed one, unless `inCallerLocale` asks
+ * for the reader's own (only to match a record written before the fixed zone). Linux and Windows read the same either way.
  */
-export function processStartToken(pid: number): string | undefined {
+export function processStartToken(pid: number, inCallerLocale = false): string | undefined {
   try {
     if (process.platform === 'linux') {
       // /proc/<pid>/stat: the command name sits in parentheses; after it, starttime is field 22 (index 19 from the state).
@@ -229,7 +233,12 @@ export function processStartToken(pid: number): string | undefined {
     }
     const output = process.platform === 'win32'
       ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
-      : execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 15_000 });
+      : execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 15_000,
+        // lstart is printed in the caller's zone and language; a fixed one keeps the token equal between start and check.
+        env: inCallerLocale ? undefined : { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
+      });
     return output.trim() || undefined;
   } catch {
     return undefined;
@@ -239,6 +248,8 @@ export function processStartToken(pid: number): string | undefined {
 interface PidRecord {
   readonly pid: number;
   readonly startToken: string;
+  /** START_TOKEN_FORMAT, or undefined for a record written before the format was recorded. */
+  readonly tokenFormat: number | undefined;
 }
 
 /** The pid file: the daemon's pid and its start time. A file in any other shape (an older bare pid) identifies no daemon. */
@@ -246,9 +257,13 @@ function readPidRecord(root: string): PidRecord | undefined {
   const file = join(root, PID_FILE);
   if (!existsSync(file)) return undefined;
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { pid?: unknown; startToken?: unknown };
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { pid?: unknown; startToken?: unknown; tokenFormat?: unknown };
     if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0 && typeof parsed.startToken === 'string') {
-      return { pid: parsed.pid, startToken: parsed.startToken };
+      return {
+        pid: parsed.pid,
+        startToken: parsed.startToken,
+        tokenFormat: parsed.tokenFormat === START_TOKEN_FORMAT ? START_TOKEN_FORMAT : undefined,
+      };
     }
   } catch {
     // Unreadable: no daemon can be identified from it.
@@ -263,7 +278,9 @@ function isOwnDaemon(record: PidRecord): boolean {
   } catch {
     return false;
   }
-  return processStartToken(record.pid) === record.startToken;
+  // A record without the format was written with the reader's own zone and language, so it is matched the same way.
+  const token = processStartToken(record.pid, record.tokenFormat !== START_TOKEN_FORMAT);
+  return token === record.startToken;
 }
 
 export interface DaemonStatus {
@@ -320,7 +337,7 @@ function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath
   }
   // The version is recorded only while OMC_DAEMON_HANDOFF=1; the daemon runs this same code.
   const version = env.OMC_DAEMON_HANDOFF === '1' ? { version: RUNNING_VERSION } : {};
-  writeFileSync(join(root, PID_FILE), JSON.stringify({ pid: child.pid, startToken, ...version }), { mode: 0o600 });
+  writeFileSync(join(root, PID_FILE), JSON.stringify({ pid: child.pid, startToken, tokenFormat: START_TOKEN_FORMAT, ...version }), { mode: 0o600 });
   return { success: true, message: `pr-watch daemon started (pid ${child.pid})`, pid: child.pid };
 }
 

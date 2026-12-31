@@ -9,7 +9,7 @@ import { AFK_INCLUDE_USER_SETTINGS_ENV } from '../../hooks/session-end/spawn-nex
 import { getSessionStateDir } from '../../lib/worktree-paths.js';
 import { getPrdPath, type PRD } from '../../hooks/ralph/prd.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
-import { feedbackApprovalCode, loopGateCommands, prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
+import { feedbackApprovalCode, hardBudgetRefusal, loopGateCommands, prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
 import { carryLoopState, claudeCmdInvocation, parseReviewVerdict, parseSessionTimeoutMs, ralphLoopCommand, type RalphLoopDeps } from '../commands/ralph-loop.js';
 
 type SessionCall = {
@@ -165,6 +165,7 @@ function deps(): RalphLoopDeps {
   return {
     workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
     prepareSkill: prepareRalphSkill,
+    hardBudgetRefusal,
     gateCommands: () => ({ commands: ['npm test'], prd: gatePrd() }),
     verify,
     feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
@@ -345,6 +346,35 @@ describe('omc ralph loop', () => {
     expect(argOf(reviewer.args, '--model')).toBe('reviewer-model');
     expect(workers[0].args).not.toContain('--tools');
     expect(argOf(workers[0].args, '--model')).toBe('worker-model');
+  }, 20_000);
+
+  it('refuses a hard budget without user settings before any session starts', async () => {
+    writeFakeClaude(bin, ALWAYS_SHIP);
+    vi.stubEnv('OMC_BUDGET_ENFORCE', 'hard');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await runLoop(['add tests', '--yes', '--max-iterations', '1']);
+      expect(process.exitCode).toBe(1);
+      expect(errorSpy.mock.calls.flat().join('\n')).toContain('OMC_AFK_INCLUDE_USER_SETTINGS=1');
+    } finally {
+      errorSpy.mockRestore();
+    }
+    expect(existsSync(logPath)).toBe(false);
+    expect(existsSync(join(project, '.omc', 'ralph-loop'))).toBe(false);
+    expect(verify).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it('starts with a hard budget when user settings are opted in, and gives the reviewer the user source too', async () => {
+    writeFakeClaude(bin, ALWAYS_SHIP);
+    vi.stubEnv('OMC_BUDGET_ENFORCE', 'hard');
+    vi.stubEnv(AFK_INCLUDE_USER_SETTINGS_ENV, '1');
+    await runLoop(['add tests', '--yes', '--max-iterations', '1']);
+
+    expect(process.exitCode).toBe(0);
+    const { workers, reviewers } = splitCalls(logPath);
+    expect(workers).toHaveLength(1);
+    expect(reviewers).toHaveLength(1);
+    expect(argOf(reviewers[0].args, '--setting-sources')).toBe('user,project,local');
   }, 20_000);
 
   it('takes the worker model from OMC_RALPH_WORKER_MODEL when the flag is absent', async () => {

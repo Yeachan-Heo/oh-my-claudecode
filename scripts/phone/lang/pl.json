@@ -1,0 +1,47 @@
+{
+  "verified": true,
+  "texts": {
+    "greeting": "Cześć, tu OMC. Jestem na linii.",
+    "call_time_limit": "Kończę rozmowę, bo minął limit czasu. Do usłyszenia.",
+    "bridge_announce": "Sekunda, sprawdzam.",
+    "bridge_still_checking": "Jeszcze sprawdzam.",
+    "bridge_no_session": "Nie mam teraz połączenia ze swoją sesją. Zadzwoń za chwilę jeszcze raz.",
+    "bridge_long_task": "To potrwa dłużej. Powiem ci, jak będę miał wynik.",
+    "not_ready_untrusted": "Katalog telefonu nie jest zaufany.",
+    "not_ready_limit": "Limit subskrypcji Claude jest wyczerpany, więc nie mogę teraz rozmawiać.",
+    "not_ready_blocked": "Sesja jest zablokowana i nie odbiera. Sprawdź ją przy komputerze.",
+    "not_ready_busy": "Sesja jest zajęta. Zadzwoń za chwilę.",
+    "not_ready_start_failed": "Nie udało się uruchomić sesji.",
+    "not_ready_claude_too_old": "Zaktualizuj Claude Code.",
+    "hangup_done": "Rozłączono.",
+    "hangup_failed": "Nie udało się rozłączyć. Nie obiecuj tego drugi raz."
+  },
+  "voicemail_phrases": [
+    "poczta głosowa",
+    "poczty głosowej",
+    "zostaw wiadomość",
+    "nagraj wiadomość",
+    "po sygnale",
+    "usłyszeniu sygnału",
+    "abonent jest",
+    "abonent nie",
+    "numer jest nieosiągalny"
+  ],
+  "greeting_words": ["halo", "tak", "jestem", "słucham", "cześć", "hej", "no", "dzień dobry"],
+  "stop_words": ["stop", "dość", "wystarczy", "nie teraz"],
+  "keywords": ["OMC", "Claude", "sesja"],
+  "pronunciation": {
+    "OMC": "o em ce",
+    "OMC-u": "o em ce",
+    "OMC-owi": "o em ce",
+    "PR": "pull request",
+    "PR-y": "pull requesty",
+    "PR-ów": "pull requestów",
+    "PR-a": "pull requesta",
+    "PR-ach": "pull requestach",
+    "PR-om": "pull requestom",
+    "gjc": "gie jot ce",
+    "GJC": "gie jot ce",
+    "Gjc": "gie jot ce"
+  }
+}

@@ -655,7 +655,7 @@ Parse `{{ARGUMENTS}}` to determine:
    cd "$source_repo"
    if [[ -d "$worktree_path" ]]; then
      status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal) || exit 1
-     blocking=$(printf '%s\n' "$status_out" | grep -vE '^!! (\.psm/|\.psm-session\.json|(.*/)?node_modules/|dist/|build/|coverage/|\.turbo/|\.next/|\.omc/)$')
+     blocking=$(printf '%s\n' "$status_out" | grep -vE '^!! (\.psm/|\.psm-session\.json|(.*/)?node_modules/?|dist/|build/|coverage/|\.turbo/|\.next/|\.omc/)$')
      if [[ -n "$blocking" ]]; then
        echo "Changes or ignored user files in $worktree_path: stop and ask the user"
        echo "$blocking"

@@ -88,7 +88,8 @@ function serversOf(document: JsonObject | null): JsonObject {
   return servers !== null && typeof servers === 'object' && !Array.isArray(servers) ? (servers as JsonObject) : {};
 }
 
-function managedSettingsSources(root: string): SettingsSource[] {
+/** The managed settings sources of a root, highest precedence first. Only these: a check of the managed settings reads no other file. */
+export function managedSettingsSources(root: string): SettingsSource[] {
   const sources: SettingsSource[] = [];
   const dropInDir = join(root, 'managed-settings.d');
   if (existsSync(dropInDir) && statSync(dropInDir).isDirectory()) {

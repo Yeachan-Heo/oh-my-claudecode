@@ -1,0 +1,47 @@
+{
+  "verified": false,
+  "texts": {
+    "greeting": "Hi, this is OMC. I'm on the line.",
+    "call_time_limit": "I'm ending the call because the time limit has passed. Goodbye.",
+    "bridge_announce": "One moment, checking.",
+    "bridge_still_checking": "Still checking.",
+    "bridge_no_session": "I can't reach my session right now. Please call back in a moment.",
+    "bridge_long_task": "This will take a while. I'll tell you when I have the result.",
+    "not_ready_untrusted": "The phone's folder is not trusted.",
+    "not_ready_limit": "The Claude subscription limit is used up, so I can't talk right now.",
+    "not_ready_blocked": "The session is blocked and not answering. Please check it at the computer.",
+    "not_ready_busy": "The session is busy. Please call back in a moment.",
+    "not_ready_start_failed": "The session could not be started.",
+    "not_ready_claude_too_old": "Please update Claude Code.",
+    "hangup_done": "Hung up.",
+    "hangup_failed": "I could not hang up. Don't promise that again."
+  },
+  "voicemail_phrases": [
+    "voicemail",
+    "voice mail",
+    "leave a message",
+    "record a message",
+    "after the tone",
+    "after the signal",
+    "the subscriber is",
+    "the subscriber is not",
+    "number is unavailable"
+  ],
+  "greeting_words": ["hello", "yes", "i am", "speaking", "hi", "hey", "yeah", "good morning"],
+  "stop_words": ["stop", "enough", "that is enough", "not now"],
+  "keywords": ["OMC", "Claude", "session"],
+  "pronunciation": {
+    "OMC": "oh em see",
+    "OMC-u": "oh em see",
+    "OMC-owi": "oh em see",
+    "PR": "pull request",
+    "PR-y": "pull requests",
+    "PR-ów": "pull requests",
+    "PR-a": "pull request",
+    "PR-ach": "pull requests",
+    "PR-om": "pull requests",
+    "gjc": "gee jay see",
+    "GJC": "gee jay see",
+    "Gjc": "gee jay see"
+  }
+}

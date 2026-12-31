@@ -1025,8 +1025,9 @@ function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
 
 /**
  * Under a guarded or probe worker permission switch the project file cannot choose a worker's provider. A provider
- * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType` and the `roleRouting` of a
- * project model profile are read from the user config only: the project copies are dropped with a warning.
+ * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType`, the `roleRouting` of a
+ * project model profile and `autopilot.team.agentTypes` are read from the user config only: the project copies are
+ * dropped with a warning.
  */
 function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
   const permissions = process.env.OMC_TEAM_WORKER_PERMISSIONS?.trim().toLowerCase();
@@ -1054,6 +1055,12 @@ function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
         delete profileTeam.roleRouting;
       }
     }
+  }
+  const autopilot = record.autopilot as Record<string, unknown> | undefined;
+  const autopilotTeam = autopilot && typeof autopilot === "object" ? (autopilot.team as Record<string, unknown> | undefined) : undefined;
+  if (autopilotTeam && typeof autopilotTeam === "object" && autopilotTeam.agentTypes !== undefined) {
+    console.warn(`[OMC] project autopilot.team.agentTypes ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+    delete autopilotTeam.agentTypes;
   }
 }
 

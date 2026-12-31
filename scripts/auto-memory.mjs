@@ -13,7 +13,7 @@
 //        auto-memory.mjs gaps [--project DIR] [--exclude-session ID]
 // --daily (the session start) runs at most once per local day and project; a manual rebuild has no daily limit.
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -690,7 +690,17 @@ async function main(argv, env) {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// import.meta.url is the real path of this file, so argv[1] is compared through realpath: a symlinked plugin or script
+// directory on the path is still the entry.
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntry()) {
   main(process.argv.slice(2), process.env).then(
     (code) => { process.exitCode = code; },
     (error) => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; },

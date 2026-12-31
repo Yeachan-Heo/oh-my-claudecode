@@ -54,13 +54,27 @@ function jobIdOf(response) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * The state root that holds the job: the one of the calling directory, else the one of CLAUDE_PROJECT_DIR. The server writes the job
+ * under the project of its own working directory, which differs from the calling directory when the call comes from another worktree.
+ * null when neither root holds it.
+ */
+async function jobRootOf(jobId, cwd) {
+  const cwdRoot = await resolveOmcStateRoot(cwd);
+  if (readJob(cwdRoot, jobId)) return cwdRoot;
+  if (!process.env.CLAUDE_PROJECT_DIR) return null;
+  const projectRoot = await resolveOmcStateRoot(process.env.CLAUDE_PROJECT_DIR);
+  return readJob(projectRoot, jobId) ? projectRoot : null;
+}
+
 async function main() {
   const input = parseJson(await readStdin()) ?? {};
   if (NO_WAIT_ACTIONS.includes(input.tool_input?.action)) return 0;
   const jobId = jobIdOf(input.tool_response);
   if (!jobId) return 0;
 
-  const stateRoot = await resolveOmcStateRoot(input.cwd || process.cwd());
+  const stateRoot = await jobRootOf(jobId, input.cwd || process.cwd());
+  if (!stateRoot) return 0;
   const deadline = Date.now() + WAIT_BUDGET_MS;
   for (;;) {
     const job = readJob(stateRoot, jobId);

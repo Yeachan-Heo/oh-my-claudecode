@@ -482,7 +482,7 @@ Ask user to provide either:
 
 **Scanned import (only when `printenv OMC_SKILL_SCAN` prints `1`):**
 
-1. For a URL, download it with `curl -fsSL -o <temp file> <url>`. Do not use WebFetch and do not read the file first.
+1. For a URL, create a new temp directory (`mktemp -d`) and download into `<temp file>` = `<temp dir>/SKILL.md`: `curl -fsSL -o <temp file> <url>`. The name must end in `.md`: the scanner reads frontmatter and commands only from `.md` files. Do not use WebFetch and do not read the file first.
 2. Run `omc skills scan <temp file>` and show the result: findings, what can run without a prompt, and what was not read. Say that no findings do not prove the package is safe.
 3. Ask the user whether to import. Exit 2 (scan incomplete) also needs an explicit user decision; never treat it as clean.
 4. Only after the user agrees, read the file, validate it and save it as described below.

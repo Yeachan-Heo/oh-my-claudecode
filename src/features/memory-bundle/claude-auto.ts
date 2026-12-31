@@ -3,9 +3,10 @@
  * or the `autoMemoryDirectory` of the settings) and the watch roots (OMC_MEMORY_WATCH_ROOTS). The sources are only read. Nothing here
  * calls a model.
  */
+import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { type ImportItem, importText, importedVersions, isImported, normalizedDigest, storeImported } from './imported.js';
@@ -87,6 +88,25 @@ export function autoMemoryDirOf(projectRoot: string): string {
 }
 
 /**
+ * The root of the main checkout that a worktree belongs to: the parent of the common git directory, which every worktree shares.
+ * Outside a repository, and in a repository whose common directory is not a `.git` directory (a submodule, a bare repository), it is the project root.
+ */
+function mainCheckoutRootOf(projectRoot: string): string {
+  const result = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    cwd: projectRoot,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  if (result.error || result.status !== 0) return projectRoot;
+  const commonDir = result.stdout.trim();
+  if (basename(commonDir) !== '.git') return projectRoot;
+  const main = dirname(commonDir);
+  // The main checkout reached through a symbolic link keeps the project root as it was given.
+  return realOrNull(main) === realOrNull(projectRoot) ? projectRoot : main;
+}
+
+/**
  * Checks a source directory: its real path must lie in the projects directory or be the `autoMemoryDirectory`. A link that leads out
  * is refused.
  */
@@ -146,7 +166,7 @@ function sourcesFor(projectRoot: string, source: string | undefined, all: boolea
   }
   const setting = autoMemoryDirectorySetting();
   if (setting !== null && existsSync(setting)) return { dirs: [checkAutoMemorySource(setting)], refused: [] };
-  const own = autoMemoryDirOf(projectRoot);
+  const own = autoMemoryDirOf(mainCheckoutRootOf(projectRoot));
   return { dirs: existsSync(own) ? [checkAutoMemorySource(own)] : [], refused: [] };
 }
 

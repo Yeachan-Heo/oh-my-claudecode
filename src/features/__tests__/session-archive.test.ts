@@ -29,7 +29,7 @@ import {
   sessionRestoreCommand,
 } from '../../cli/commands/session-archive.js';
 import { runSessionArchiveHook } from '../session-archive/hook.js';
-import { archiveTranscripts, listArchives, listTranscripts, prunePlan } from '../session-archive/store.js';
+import { archiveSession, archiveTranscripts, listArchives, listTranscripts, prunePlan } from '../session-archive/store.js';
 import { searchSessionHistory } from '../session-history-search/index.js';
 
 const DAY_MS = 86_400_000;
@@ -77,6 +77,12 @@ function writeTranscript(sessionId: string, ageDays: number, text = 'plain'): st
   return file;
 }
 
+// Writes a transcript from the given rows as they are, so a test controls every flag of every record.
+function writeRawTranscript(sessionId: string, rows: Array<Record<string, unknown>>): void {
+  mkdirSync(projectDir, { recursive: true });
+  writeFileSync(join(projectDir, `${sessionId}.jsonl`), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+}
+
 function writeSettings(cleanupPeriodDays: number): void {
   mkdirSync(claudeDir, { recursive: true });
   writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays }));
@@ -91,6 +97,26 @@ function logger() {
 }
 
 describe('omc session archive, archived, restore', () => {
+  it('titles an archive with the first prompt the user typed, not a host entry', () => {
+    writeRawTranscript(SESSION, [
+      { type: 'user', isMeta: true, sessionId: SESSION, message: { role: 'user', content: 'Caveat: the messages below were written by the user' } },
+      { type: 'user', sessionId: SESSION, message: { role: 'user', content: '<command-name>/clear</command-name>\n<command-message>clear</command-message>' } },
+      { type: 'user', sessionId: SESSION, message: { role: 'user', content: '<local-command-stdout></local-command-stdout>' } },
+      { type: 'user', isCompactSummary: true, sessionId: SESSION, message: { role: 'user', content: 'summary of the earlier conversation' } },
+      { type: 'user', isSidechain: true, sessionId: SESSION, message: { role: 'user', content: 'prompt of a subagent' } },
+      { type: 'user', sessionId: SESSION, message: { role: 'user', content: 'real  prompt\nover two lines' } },
+    ]);
+    expect(archiveSession(SESSION).title).toBe('real prompt over two lines');
+  });
+
+  it('leaves the title empty when the transcript holds only host entries', () => {
+    writeRawTranscript(SESSION, [
+      { type: 'user', isMeta: true, sessionId: SESSION, message: { role: 'user', content: 'Caveat: the messages below were written by the user' } },
+      { type: 'user', sessionId: SESSION, message: { role: 'user', content: '<command-name>/clear</command-name>' } },
+    ]);
+    expect(archiveSession(SESSION).title).toBeNull();
+  });
+
   it('copies an old transcript to a gzip archive with metadata and keeps the original', () => {
     const original = writeTranscript(SESSION, 25);
     expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);

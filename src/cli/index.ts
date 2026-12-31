@@ -272,6 +272,9 @@ import { registerTermCommand } from './commands/term.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { voiceCommand } from './commands/voice-serve.js';
+import { phoneCommand } from './commands/phone.js';
+import { createClaudeDriver } from '../phone/drivers/claude.js';
+import { bridgeAccess } from '../phone/drivers/bridge-access.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
 import { commitmentsCommand } from './commands/commitments.js';
@@ -291,6 +294,7 @@ import { ledgerQueryCommand, ledgerStatusCommand, ledgerVerifyCommand } from './
 import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
 import { relayCommand } from './commands/relay.js';
 import { addConfigSchema } from './config-schema.js';
+import { suggestCommand } from './command-typo.js';
 
 hardenWindowsExeSearch();
 
@@ -369,6 +373,15 @@ async function defaultAction() {
   // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
   if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
     console.error(`error: unknown command '${args[0]}'`);
+    process.exit(1);
+  }
+
+  // A single word close to a command name is a mistyped command, not a prompt for Claude.
+  const visibleNames = program.createHelp().visibleCommands(program).flatMap((command) => [command.name(), ...command.aliases()]);
+  const suggestion = suggestCommand(args, [...visibleNames, 'help']);
+  if (suggestion) {
+    console.error(`error: unknown command '${args[0]}'. Did you mean 'omc ${suggestion}'?`);
+    console.error(`To start Claude with this word as the prompt, run: omc launch ${args[0]}`);
     process.exit(1);
   }
 
@@ -4500,6 +4513,7 @@ if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 if (trackerSwitchOn(process.env)) program.addCommand(trackerCommand());
 program.addCommand(toolsCommand());
 program.addCommand(voiceCommand());
+program.addCommand(phoneCommand({ driver: createClaudeDriver({ starter: 'claude', access: bridgeAccess }) }));
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(buildPolicyCommand());

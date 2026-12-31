@@ -73,7 +73,7 @@ describe('GitHubProvider', () => {
 
       expect(mockExecFileSync).toHaveBeenCalledWith(
         'gh',
-        ['pr', 'view', '42', '--json', 'title,headRefName,baseRefName,body,url,author'],
+        ['pr', 'view', '42', '--json', 'title,headRefName,baseRefName,body,url,author,isCrossRepository,headRepository,headRepositoryOwner,maintainerCanModify'],
         expect.objectContaining({ encoding: 'utf-8' }),
       );
       expect(result).toEqual({
@@ -100,7 +100,7 @@ describe('GitHubProvider', () => {
 
       expect(mockExecFileSync).toHaveBeenCalledWith(
         'gh',
-        ['pr', 'view', '1', '--repo', 'owner/repo', '--json', 'title,headRefName,baseRefName,body,url,author'],
+        ['pr', 'view', '1', '--repo', 'owner/repo', '--json', 'title,headRefName,baseRefName,body,url,author,isCrossRepository,headRepository,headRepositoryOwner,maintainerCanModify'],
         expect.any(Object),
       );
     });
@@ -111,6 +111,61 @@ describe('GitHubProvider', () => {
       });
 
       expect(provider.viewPR(1)).toBeNull();
+    });
+
+    it('reports a cross-repository head with its repository and maintainer edit rights', () => {
+      mockExecFileSync.mockReturnValue(JSON.stringify({
+        title: 'PR',
+        headRefName: 'topic',
+        baseRefName: 'main',
+        body: '',
+        url: '',
+        author: { login: 'alice' },
+        isCrossRepository: true,
+        headRepository: { name: 'repo' },
+        headRepositoryOwner: { login: 'alice' },
+        maintainerCanModify: true,
+      }));
+
+      expect(provider.viewPR(42)?.head).toEqual({
+        repository: 'alice/repo',
+        crossRepository: true,
+        maintainerCanModify: true,
+      });
+    });
+
+    it('reports a head without repository when headRepository is null', () => {
+      mockExecFileSync.mockReturnValue(JSON.stringify({
+        title: 'PR',
+        headRefName: 'topic',
+        baseRefName: 'main',
+        body: '',
+        url: '',
+        isCrossRepository: true,
+        headRepository: null,
+        headRepositoryOwner: { login: 'alice' },
+        maintainerCanModify: false,
+      }));
+
+      const head = provider.viewPR(42)?.head;
+      expect(head).toEqual({ crossRepository: true, maintainerCanModify: false });
+      expect(head).not.toHaveProperty('repository');
+    });
+
+    it('leaves head undefined when isCrossRepository is not a boolean', () => {
+      mockExecFileSync.mockReturnValue(JSON.stringify({
+        title: 'PR',
+        headRefName: 'topic',
+        baseRefName: 'main',
+        body: '',
+        url: '',
+        isCrossRepository: 'true',
+        headRepository: { name: 'repo' },
+        headRepositoryOwner: { login: 'alice' },
+        maintainerCanModify: true,
+      }));
+
+      expect(provider.viewPR(42)?.head).toBeUndefined();
     });
 
     it('returns null for invalid number', () => {

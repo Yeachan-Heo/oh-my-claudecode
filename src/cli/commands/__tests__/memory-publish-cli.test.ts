@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
-import { listPages } from '../../../hooks/wiki/storage.js';
+import { getWikiDir, listPages } from '../../../hooks/wiki/storage.js';
 import { listPublishQueue, projectSegment, publishQueueDir } from '../../../features/memory-publish/queue.js';
 import { memoryImportFromCommand } from '../memory-bundle.js';
 import { memoryPublishDrainCommand, memoryPublishObsidianCommand } from '../memory-publish.js';
@@ -180,5 +180,39 @@ describe('memory publish obsidian', () => {
     const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project, pages: names });
     expect(code).toBe(1);
     expect(existsSync(join(vault, 'OMC'))).toBe(false);
+  });
+
+  it('publishes the wiki of the git repository from a subdirectory of it', async () => {
+    const subdir = join(project, 'packages', 'api');
+    mkdirSync(subdir, { recursive: true });
+    ingestKnowledge(project, { title: 'Auth', content: 'Token rules.', tags: [], category: 'reference', sources: [] });
+    const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project: subdir });
+    expect(code).toBe(0);
+    expect(JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])).created).toHaveLength(1);
+    const folder = join(vault, 'OMC', 'laptop', projectSegment(project));
+    expect(readdirSync(folder).filter(name => name.endsWith('.md'))).toHaveLength(1);
+  });
+
+  it('a --project outside git is that directory, not the repository of the process cwd', async () => {
+    ingestKnowledge(project, { title: 'Auth', content: 'Token rules.', tags: [], category: 'reference', sources: [] });
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+    const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project: outside });
+    expect(code).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls.at(-1)?.[0])).toContain('the project has no wiki pages to publish');
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
+  });
+
+  it('skips a page without readable frontmatter when --pages is not given, and still fails on it when it is named', async () => {
+    ingestKnowledge(project, { title: 'Auth', content: 'Token rules.', tags: [], category: 'reference', sources: [] });
+    writeFileSync(join(getWikiDir(project), 'broken.md'), '# Hand-written page without frontmatter\n');
+    const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project });
+    expect(code).toBe(0);
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain('skipped broken.md');
+    expect(JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])).created).toHaveLength(1);
+    const named = await memoryPublishObsidianCommand({ vault, source: 'laptop', project, pages: 'broken.md' });
+    expect(named).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls.at(-1)?.[0])).toContain('no readable wiki page broken.md');
   });
 });

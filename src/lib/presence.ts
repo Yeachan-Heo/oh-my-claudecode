@@ -364,8 +364,8 @@ function commandOutput(file: string, args: string[], timeout: number): string | 
 }
 
 /**
- * The session loginctl is asked about: the user's display session, so an SSH login is never taken for the desktop.
- * XDG_SESSION_ID is used when the user has no display session.
+ * The session loginctl is asked about: the user's display session, or XDG_SESSION_ID when the user has none. loginctl
+ * reports an SSH login as a display session too, so probeLinux checks the session type as well.
  */
 function linuxSessionId(): string | undefined {
   const uid = process.getuid?.();
@@ -383,8 +383,14 @@ function linuxSessionId(): string | undefined {
 function probeLinux(): ScreenLockReading {
   const session = linuxSessionId();
   if (session === undefined) return { state: "unknown" };
-  const output = commandOutput("loginctl", ["show-session", session, "-p", "LockedHint"], LOCK_PROBE_TIMEOUT_MS);
+  const output = commandOutput(
+    "loginctl",
+    ["show-session", session, "-p", "LockedHint", "-p", "Type"],
+    LOCK_PROBE_TIMEOUT_MS,
+  );
   if (output === undefined) return { state: "unknown" };
+  // Only a graphical session has a screen. An SSH or console session reports LockedHint=no with no screen behind it.
+  if (!/^Type=(x11|wayland|mir)$/m.test(output)) return { state: "unknown" };
   if (/^LockedHint=no$/m.test(output)) return { state: "unlocked" };
   if (!/^LockedHint=yes$/m.test(output)) return { state: "unknown" };
   // LockedHint is the whole answer. IdleSinceHint is not read: it is the last change of idleness, not the lock start.
@@ -399,9 +405,9 @@ function probeDarwin(): ScreenLockReading {
 }
 
 /**
- * Screen state for the handoff gate. Linux: loginctl LockedHint of the session. macOS: ioreg lists
- * CGSSessionScreenIsLocked while the screen is locked. Other platforms and probes that fail report `unknown`. The
- * answer is reused for LOCK_CACHE_MS.
+ * Screen state for the handoff gate. Linux: loginctl LockedHint of a graphical session (Type x11, wayland or mir).
+ * macOS: ioreg lists CGSSessionScreenIsLocked while the screen is locked. Other platforms and probes that fail report
+ * `unknown`. The answer is reused for LOCK_CACHE_MS.
  */
 export function readScreenLock(platform: NodeJS.Platform = process.platform): ScreenLockReading {
   const now = Date.now();

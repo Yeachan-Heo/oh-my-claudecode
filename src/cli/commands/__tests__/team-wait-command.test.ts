@@ -140,4 +140,26 @@ describe('omc team wait', () => {
       silenceMs: 0,
     });
   });
+
+  // Fails on the code before the default: the wait used to get no timeout at all (timeoutMs undefined).
+  it('waits 90 minutes when --timeout is not given, and the run ends like a timeout with exit 0', async () => {
+    waitMocks.waitForTeam.mockResolvedValue(ENDED_RESULT);
+
+    await teamCommand(['wait', 'my-team', '--json']);
+
+    expect(waitMocks.waitForTeam).toHaveBeenCalledWith('my-team', expect.any(String), expect.objectContaining({
+      timeoutMs: 90 * 60_000,
+    }));
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('keeps an explicit --timeout above the 90 minute default', async () => {
+    waitMocks.waitForTeam.mockResolvedValue(ENDED_RESULT);
+
+    await teamCommand(['wait', 'my-team', '--timeout', '180', '--json']);
+
+    expect(waitMocks.waitForTeam).toHaveBeenCalledWith('my-team', expect.any(String), expect.objectContaining({
+      timeoutMs: 180 * 60_000,
+    }));
+  });
 });

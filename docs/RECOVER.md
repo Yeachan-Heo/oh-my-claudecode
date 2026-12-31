@@ -143,7 +143,7 @@ now belongs to another process), leaves the record unreadable, never a host of a
 interrupted, and `resume` and `auto` never resume it, with one exception: after a restart (the boot time changed by more than 120 s)
 it is listed with reason `boot-changed` and `auto` resumes it, because the restart ended its host. A clock step of more than 120 s
 reads as a restart too, and then a live session with an unreadable host is resumed as a duplicate. The scan does not compare the
-transcript time against the boot time, so this limit stands. The JSON output lists only the interrupted sessions.
+transcript time against the boot time, so this limit stands. A record written while the machine id could not be read is listed the same way (`unknown  host-unreadable`) while its host name is the same. It is never resumed, not even after a restart; after a restart its activity counts toward the age limit of its start. The JSON output lists only the interrupted sessions.
 
 ## Exit codes
 
@@ -172,4 +172,4 @@ transcript time against the boot time, so this limit stands. The JSON output lis
 - How the host answers an unclosed `tool_use` on resume is not verified on a live host.
 - A session resumed by hand without the OMC hooks (for example with `DISABLE_OMC=1`, or with the plugin not loaded) is listed while it runs, as described above. Not verified on a live host.
 - A container restart (devcontainer, WSL2) keeps the machine id and gets a new pid namespace. That namespace is not compared after a boot-time change, so the host start time decides. The identifiers after a restart are not verified on a live container.
-- Where there is no `/etc/machine-id` or `/var/lib/dbus/machine-id`, the host name is the machine id. If one exists but cannot be read, `auto` resumes nothing, and SessionStart records the host name; a host name change makes the records foreign, so they are not listed. Records written before this change have no machine id or host name and are not listed until the session starts again.
+- Where there is no `/etc/machine-id` or `/var/lib/dbus/machine-id`, the host name is the machine id. If a file exists but cannot be read, the next file is tried, and the read error counts only when neither gives an id. Then `auto` resumes nothing, and SessionStart records no machine id, only `machineIdUnreadable: true` and the host name. Such a record is listed as unknown (see above) while the host name stays the same, and it is never resumed, not even after a restart. Records written before this change have no machine id or host name and are not listed until the session starts again.

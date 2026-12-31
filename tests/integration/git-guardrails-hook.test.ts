@@ -3117,6 +3117,25 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(JSON.stringify(manifestOf(repo))).toContain('ignored.log');
   });
 
+  it('copies the work tree that git worktree remove --force names by the end of its path', async () => {
+    const root = freshGitDir();
+    const main = join(root, 'main');
+    mkdirSync(main);
+    gitInit(main);
+    writeFileSync(join(main, 'tracked.txt'), 'one\n');
+    git(main, ['add', 'tracked.txt']);
+    git(main, ['commit', '-q', '-m', 'init']);
+    git(main, ['worktree', 'add', '-q', '-b', 'feature', '../wt/feature']);
+    writeFileSync(join(root, 'wt', 'feature', 'unsaved.txt'), 'only in the worktree\n');
+
+    const result = await runHook('git worktree remove --force feature', { OMC_GIT_GUARDRAILS: '0', ...preserve }, main);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(main)).toHaveLength(1);
+    const [name] = snapshots(main);
+    expect(existsSync(join(main, '.git', 'omc-preserve', name, 'untracked', 'unsaved.txt'))).toBe(true);
+  });
+
   it('skips the ignored dependency directories of a removed worktree, copies its other ignored files and nested repositories', async () => {
     const repo = dirtyRepo();
     const wt = join(repo, 'wt');

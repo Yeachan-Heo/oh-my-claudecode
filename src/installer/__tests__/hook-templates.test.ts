@@ -1374,6 +1374,189 @@ describe('workflow profile runtime packaged artifacts (#3487)', () => {
 
 });
 
+describe('standalone persistent-mode template: a background omc team wait ends the turn', () => {
+  const templatePath = join(packageRoot, 'templates', 'hooks', 'persistent-mode.mjs');
+  const SESSION = 'standalone-team-wait';
+  const roots: string[] = [];
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  // A project with a team in team-exec for the session; the Stop payload names the directory.
+  function teamProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'persistent-mode-team-wait-'));
+    roots.push(dir);
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    const sessionDir = join(dir, '.omc', 'state', 'sessions', SESSION);
+    mkdirSync(sessionDir, { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(join(sessionDir, 'team-state.json'), JSON.stringify({
+      active: true,
+      session_id: SESSION,
+      current_phase: 'team-exec',
+      started_at: now,
+      last_checked_at: now,
+    }));
+    return dir;
+  }
+
+  function stopWith(dir: string, background_tasks: unknown[]) {
+    return runPersistentModeHook(templatePath, { cwd: dir, directory: dir, session_id: SESSION, background_tasks });
+  }
+
+  it('lets the turn end while a running omc team wait holds the background list', () => {
+    const dir = teamProject();
+    const output = stopWith(dir, [{ id: 'b1', type: 'shell', status: 'running', command: 'omc team wait alpha' }]);
+
+    expect(output.continue).toBe(true);
+    expect(output.decision).toBeUndefined();
+  });
+
+  it('blocks in team-exec when the only background job is a running npm test', () => {
+    const dir = teamProject();
+    const output = stopWith(dir, [{ id: 'b2', type: 'shell', status: 'running', command: 'npm test' }]);
+
+    expect(output.decision).toBe('block');
+    expect(String(output.reason)).toContain('[TEAM - Phase: team-exec]');
+  });
+
+  it('blocks in team-exec when the omc team wait has already completed', () => {
+    const dir = teamProject();
+    const output = stopWith(dir, [{ id: 'b3', type: 'shell', status: 'completed', command: 'omc team wait alpha' }]);
+
+    expect(output.decision).toBe('block');
+    expect(String(output.reason)).toContain('[TEAM - Phase: team-exec]');
+  });
+});
+
+describe('standalone persistent-mode template: a background omc team wait refreshes the live modes', () => {
+  const templatePath = join(packageRoot, 'templates', 'hooks', 'persistent-mode.mjs');
+  const SESSION = 'standalone-team-wait-heartbeat';
+  const roots: string[] = [];
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+  // A project with a git root; the Stop payload names the directory, so state is read from <dir>/.omc/state/sessions/<SESSION>.
+  function waitProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'persistent-mode-team-wait-heartbeat-'));
+    roots.push(dir);
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    return dir;
+  }
+
+  function stateFile(dir: string, name: string): string {
+    return join(dir, '.omc', 'state', 'sessions', SESSION, name);
+  }
+
+  function writeState(dir: string, name: string, value: Record<string, unknown>): void {
+    mkdirSync(dirname(stateFile(dir, name)), { recursive: true });
+    writeFileSync(stateFile(dir, name), JSON.stringify(value));
+  }
+
+  function ralph(startedAt: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      active: true,
+      session_id: SESSION,
+      iteration: 3,
+      max_iterations: 100,
+      prompt: 'ship it',
+      started_at: startedAt,
+      updated_at: startedAt,
+      last_checked_at: startedAt,
+      ...extra,
+    };
+  }
+
+  function waitStop(dir: string) {
+    return runPersistentModeHook(templatePath, {
+      cwd: dir,
+      directory: dir,
+      session_id: SESSION,
+      background_tasks: [{ id: 'b1', type: 'shell', status: 'running', command: 'omc team wait alpha' }],
+    });
+  }
+
+  it('stamps a ralph state 90 minutes old with a new last_checked_at and keeps its other fields', () => {
+    const dir = waitProject();
+    const old = minutesAgo(90);
+    const before = ralph(old);
+    writeState(dir, 'ralph-state.json', before);
+
+    const output = waitStop(dir);
+
+    expect(output.continue).toBe(true);
+    const after = JSON.parse(readFileSync(stateFile(dir, 'ralph-state.json'), 'utf-8')) as Record<string, unknown>;
+    expect(Date.parse(String(after.last_checked_at))).toBeGreaterThan(Date.parse(old));
+    expect({ ...after, last_checked_at: old }).toEqual(before);
+  });
+
+  it('stamps a team state in team-exec 90 minutes old and keeps its other fields', () => {
+    const dir = waitProject();
+    const old = minutesAgo(90);
+    const before = { active: true, session_id: SESSION, current_phase: 'team-exec', started_at: old, last_checked_at: old };
+    writeState(dir, 'team-state.json', before);
+
+    waitStop(dir);
+
+    const after = JSON.parse(readFileSync(stateFile(dir, 'team-state.json'), 'utf-8')) as Record<string, unknown>;
+    expect(Date.parse(String(after.last_checked_at))).toBeGreaterThan(Date.parse(old));
+    expect({ ...after, last_checked_at: old }).toEqual(before);
+  });
+
+  it('leaves a ralph state three hours old untouched', () => {
+    const dir = waitProject();
+    writeState(dir, 'ralph-state.json', ralph(minutesAgo(180)));
+    const before = readFileSync(stateFile(dir, 'ralph-state.json'), 'utf-8');
+
+    waitStop(dir);
+
+    expect(readFileSync(stateFile(dir, 'ralph-state.json'), 'utf-8')).toBe(before);
+  });
+
+  it('leaves an inactive ralph state untouched', () => {
+    const dir = waitProject();
+    writeState(dir, 'ralph-state.json', ralph(minutesAgo(90), { active: false }));
+    const before = readFileSync(stateFile(dir, 'ralph-state.json'), 'utf-8');
+
+    waitStop(dir);
+
+    expect(readFileSync(stateFile(dir, 'ralph-state.json'), 'utf-8')).toBe(before);
+  });
+
+  it("leaves another session's ralph state untouched", () => {
+    const dir = waitProject();
+    const path = join(dir, '.omc', 'state', 'sessions', 'other-session', 'ralph-state.json');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(ralph(minutesAgo(90), { session_id: 'other-session' })));
+    const before = readFileSync(path, 'utf-8');
+
+    waitStop(dir);
+
+    expect(readFileSync(path, 'utf-8')).toBe(before);
+  });
+
+  it('leaves a live ralph state untouched while a cancel signal is in progress', () => {
+    const dir = waitProject();
+    writeState(dir, 'ralph-state.json', ralph(minutesAgo(90)));
+    const now = Date.now();
+    writeState(dir, 'cancel-signal-state.json', {
+      active: true,
+      requested_at: new Date(now).toISOString(),
+      expires_at: new Date(now + 20_000).toISOString(),
+    });
+    const before = readFileSync(stateFile(dir, 'ralph-state.json'), 'utf-8');
+
+    waitStop(dir);
+
+    expect(readFileSync(stateFile(dir, 'ralph-state.json'), 'utf-8')).toBe(before);
+  });
+});
+
 describe('standalone state-lock bridge contract', () => {
   it('keeps the source template fail-closed and exposes installer provisioning separately', async () => {
     const template = readFileSync(join(packageRoot, 'templates', 'hooks', 'lib', 'state-lock.mjs'), 'utf8');

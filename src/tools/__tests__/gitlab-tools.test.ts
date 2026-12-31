@@ -354,6 +354,50 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(now - T0).toBe(100_000);
   }, 30_000);
 
+  it('names the job id of a job and the downstream pipeline and project of a trigger job in pipeline_view', async () => {
+    setRoutes([
+      ...baseRoutes(),
+      { re: `^projects/${PROJECT}/pipelines/77$`, out: json({ id: 77, status: 'failed', ref: SOURCE_BRANCH }) },
+      {
+        re: `^projects/${PROJECT}/pipelines/77/jobs`,
+        out: json([
+          { id: 9, name: 'unit', stage: 'test', status: 'failed' },
+          { name: 'lint', stage: 'test', status: 'success' },
+        ]),
+      },
+      {
+        re: `^projects/${PROJECT}/pipelines/77/bridges`,
+        out: json([{ id: 12, name: 'child', stage: 'deploy', status: 'failed', downstream_pipeline: { id: 88, project_id: 42, status: 'failed' } }]),
+      },
+    ]);
+    const result = await tool.handler({ op: 'pipeline_view', project: 'g/s/p', pipeline_id: 77 });
+    expect(result.isError).toBeFalsy();
+    const lines = textOf(result).split('\n');
+    expect(lines).toContain('  test/unit failed (job_id 9)');
+    expect(lines).toContain('  test/lint success');
+    expect(lines).toContain('  deploy/child failed (downstream pipeline_id 88, project 42, failed)');
+    expect(textOf(result)).not.toContain('job_id 12');
+  });
+
+  it('says a trigger job without a downstream pipeline has none, and leaves out the project when GitLab gives none', async () => {
+    setRoutes([
+      ...baseRoutes(),
+      { re: `^projects/${PROJECT}/pipelines/77$`, out: json({ id: 77, status: 'manual', ref: SOURCE_BRANCH }) },
+      { re: `^projects/${PROJECT}/pipelines/77/jobs`, out: json([]) },
+      {
+        re: `^projects/${PROJECT}/pipelines/77/bridges`,
+        out: json([
+          { id: 12, name: 'child', stage: 'deploy', status: 'manual', downstream_pipeline: null },
+          { id: 13, name: 'child2', stage: 'deploy', status: 'running', downstream_pipeline: { id: 89, status: 'running' } },
+        ]),
+      },
+    ]);
+    const result = await tool.handler({ op: 'pipeline_view', project: 'g/s/p', pipeline_id: 77 });
+    const lines = textOf(result).split('\n');
+    expect(lines).toContain('  deploy/child manual (no downstream pipeline)');
+    expect(lines).toContain('  deploy/child2 running (downstream pipeline_id 89, running)');
+  });
+
   it('answers an error for a watch timeout above 1800 s, before glab runs', async () => {
     const result = await tool.handler({ op: 'pipeline_watch', project: 'g/s/p', iid: 5, timeout_s: 2000 });
     expect(result.isError).toBe(true);
