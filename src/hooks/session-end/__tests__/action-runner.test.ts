@@ -284,7 +284,7 @@ describe('SessionEnd action runner', () => {
       const { runSessionEndNotifications } = await import('../index.js');
       const alert = { purpose: 'alert' as const, platform: 'telegram' as const, target: '123:42' };
       chat.enqueueChat({ ...alert, event: 'ask-user-question', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Which?'] });
-      chat.enqueueChat({ ...alert, event: 'turn-failed', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Failed'] });
+      chat.enqueueChat({ ...alert, event: 'session-stop', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Stopped'] });
       chat.enqueueChat({ ...alert, event: 'approval-request', ownerSessionId: 'run1', sessionIds: ['run1', 's1'], parts: ['Approve?'] });
       chat.enqueueChat({ ...alert, purpose: 'reply', event: 'channel-block', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Blocked'] });
 
@@ -297,7 +297,7 @@ describe('SessionEnd action runner', () => {
     });
 
     expect(queued).toEqual(expect.arrayContaining([
-      expect.objectContaining({ purpose: 'alert', event: 'turn-failed', ownerSessionId: 's1' }),
+      expect.objectContaining({ purpose: 'alert', event: 'session-stop', ownerSessionId: 's1' }),
       expect.objectContaining({ purpose: 'alert', event: 'approval-request', ownerSessionId: 'run1', sessionIds: ['run1', 's1'] }),
       expect.objectContaining({ purpose: 'reply', event: 'channel-block', ownerSessionId: 's1' }),
     ]));
