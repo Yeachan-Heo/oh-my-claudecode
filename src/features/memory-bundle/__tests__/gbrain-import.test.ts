@@ -297,9 +297,10 @@ describe('importGbrainPages', () => {
       expect(storedText()).not.toMatch(/hidden|private>/i);
     });
 
-    it('in a slug leave the page out, and it counts as not read', async () => {
+    it.each(['slug', 'source_id'])('in a %s leave the page out, and it counts as not read', async (field) => {
       vi.stubEnv('OMC_PRIVATE_TAGS', '1');
-      listing([{ slug: 'ana<private>hidden</private>', updated: '2026-12-01T10:00:00.000Z', title: 'Ana' }]);
+      const row = { slug: 'ana', source_id: 'main', type: 'person', title: 'Ana', updated_at_iso: at(1) };
+      writeFileSync(join(fakeDir, 'list.json'), JSON.stringify([{ ...row, [field]: 'x<private>hidden</private>' }]));
       expect(await importGbrainPages({ ...base(), apply: true })).toMatchObject({ failed: 1, wikiPagesWritten: 0 });
       expect(wikiTitles()).toEqual([]);
       expect(calls().some(line => line.startsWith('get '))).toBe(false);
@@ -329,16 +330,16 @@ describe('importGbrainPages', () => {
       expect(calls()).toHaveLength(1);
     });
 
-    it('leave no space at the end of a title, so the page keeps its file', async () => {
+    it('leave no extra space in a title, so the page keeps its file', async () => {
       const importTitled = async (minute: number, title: string): Promise<void> => {
         pageFile('tokyo', `Text ${minute}.`, '', title);
         listing([{ slug: 'tokyo', updated: at(minute), title }]);
         await importGbrainPages({ ...base(), apply: true });
       };
       vi.stubEnv('OMC_PRIVATE_TAGS', '1');
-      await importTitled(1, '東京 <private>details</private>');
+      await importTitled(1, '東京 <private>details</private> 支店 <private>more</private>');
       const [file] = wikiTitles();
-      await importTitled(2, '東京');
+      await importTitled(2, '東京 支店');
       expect(wikiTitles()).toEqual([file]);
     });
 

@@ -227,7 +227,7 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
 /** A title without its private blocks and the space beside them: the name of the wiki file depends on every character. */
 function openTitle(title: string): string {
   const open = importText(title);
-  return open === title ? title : open.trim();
+  return open === title ? title : open.replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -353,8 +353,8 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
   let readFailures = 0;
   for (const page of fresh) {
     if (taken >= limit) break;
-    // The slug names the page in the wiki and in its sources, so a private block in it cannot be left out.
-    if (importText(page.slug) !== page.slug) {
+    // Both name the page, for gbrain and in the wiki, so a private block in them cannot be left out.
+    if ([page.slug, page.sourceId].some(name => importText(name) !== name)) {
       report.failed += 1;
       continue;
     }
