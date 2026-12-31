@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GOOGLE_API_KEY, OPENAI_PROJECT_KEY, ORDINARY_SENTENCES } from '../../../__tests__/helpers/credential-shapes.js';
 import { collectRules, renderRuleLines } from '../rules.js';
 import { directiveFixture, memoryFixture, noteFixture } from './helpers.js';
@@ -6,6 +6,15 @@ import { directiveFixture, memoryFixture, noteFixture } from './helpers.js';
 const NOW = 10_000;
 
 describe('collectRules', () => {
+  // The switch masks more, also in ordinary text.
+  beforeEach(() => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', '');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('keeps active high-priority explicit directives and manual notes, with stable ids', () => {
     const memory = memoryFixture(
       '/project',
@@ -58,6 +67,20 @@ describe('collectRules', () => {
     const memory = memoryFixture('/project', [], [noteFixture(sentence)]);
 
     expect(collectRules(memory, NOW).map((rule) => rule.text)).toEqual([sentence]);
+  });
+
+  it('masks a known key shape also with OMC_REDACT_KEY_SHAPES=1', () => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', '1');
+    const memory = memoryFixture('/project', [], [noteFixture(`Use ${GOOGLE_API_KEY.value} only`)]);
+
+    expect(collectRules(memory, NOW)[0].text).not.toContain(GOOGLE_API_KEY.value);
+  });
+
+  it('keeps the header of a private key block, so the check of the file refuses the rule', () => {
+    const header = `-----BEGIN ${'PRIVATE'} KEY-----`;
+    const memory = memoryFixture('/project', [], [noteFixture(`SIGNING_TOKEN=${header} ${'a'.repeat(64)}`)]);
+
+    expect(collectRules(memory, NOW)[0].text).toContain(header);
   });
 
   it('keeps ordinary words after Bot and Bearer, and still masks a token-shaped value', () => {

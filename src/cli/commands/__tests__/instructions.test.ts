@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { OPENAI_PROJECT_KEY } from '../../../__tests__/helpers/credential-shapes.js';
 import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { instructionsInstallWorkflowCommand, instructionsPlanCommand } from '../instructions.js';
+import { INSTRUCTIONS_END, INSTRUCTIONS_START } from '../../../lib/instructions/file.js';
 import {
   captureLogger,
   createSandbox,
@@ -118,6 +120,30 @@ describe('omc instructions plan', () => {
     const output = logger.logs.join('\n');
     expect(output).toContain('ghp_****');
     expect(output).not.toContain(token);
+  });
+
+  it('masks a key in the old line of a rule that it replaces', async () => {
+    await writeMemory(sandbox.root, [directiveFixture(`Use ${OPENAI_PROJECT_KEY.value} only`, 'dir-1a2b3c4d')], []);
+    const block = [INSTRUCTIONS_START, `- Use ${OPENAI_PROJECT_KEY.value} only <!-- omc:dir-1a2b3c4d -->`, INSTRUCTIONS_END, ''].join('\n');
+    writeFileSync(join(sandbox.root, 'AGENTS.md'), block);
+    const logger = captureLogger();
+
+    const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.logs.some((line) => line.startsWith('-- Use '))).toBe(true);
+    expect(logger.logs.join('\n')).not.toContain(OPENAI_PROJECT_KEY.value);
+  });
+
+  it('refuses a rule with a private key after a token name with exit 3', async () => {
+    const key = 'a'.repeat(64);
+    await writeMemory(sandbox.root, [directiveFixture(`SIGNING_TOKEN=-----BEGIN ${'PRIVATE'} KEY----- ${key}`, 'dir-1a2b3c4d')], []);
+    const logger = captureLogger();
+
+    const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(3);
+    expect([...logger.logs, ...logger.errors].join('\n')).not.toContain(key);
   });
 
   it('exits 2 outside a git repository', async () => {

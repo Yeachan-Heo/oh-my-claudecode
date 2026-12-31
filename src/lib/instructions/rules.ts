@@ -7,6 +7,7 @@ import { createHash } from 'crypto';
 import { redactTokens } from '../../notifications/redact.js';
 import { directiveId, isDirectiveActive } from '../../hooks/project-memory/directive-lifecycle.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
+import { PRIVATE_KEY_BLOCK } from './file.js';
 import { maskCredentialShapesExceptBearer } from '../../../scripts/lib/credential-shapes.mjs';
 
 export interface InstructionRule {
@@ -23,16 +24,24 @@ function sha1(text: string): string {
 }
 
 /**
- * One line, without comment delimiters (they would hide or fake a marker), with secrets masked. A Bearer or Bot word is
- * masked only before a token-shaped value, so prose such as `The Bot account must not push` stays. Other secrets are
- * found by the shape of a known key, not by a name before them: `Tests must pass: run npm test` stays. Delimiters are
- * removed until none is left: one pass would join the pieces of a nested one (`<!<!---->--` becomes `<!--`).
+ * `line` with secrets masked. A Bearer or Bot word is masked only before a token-shaped value, so prose such as `The Bot
+ * account must not push` stays. Other secrets are found by the shape of a known key, not by a name before them: `Tests must
+ * pass: run npm test` stays. A line with a private key block skips the shapes: they could mask the header alone, and
+ * checkInstructionBytes would then let the key through.
+ */
+export function maskRuleSecrets(line: string): string {
+  const masked = redactTokens(line, { tokenShapedAuthorization: true });
+  return PRIVATE_KEY_BLOCK.test(masked) ? masked : maskCredentialShapesExceptBearer(masked);
+}
+
+/**
+ * One line, without comment delimiters (they would hide or fake a marker), with secrets masked. Delimiters are removed
+ * until none is left: one pass would join the pieces of a nested one (`<!<!---->--` becomes `<!--`).
  */
 function sanitizeRuleText(text: string): string {
   let stripped = text.replace(/<!--|-->/g, '');
   while (/<!--|-->/.test(stripped)) stripped = stripped.replace(/<!--|-->/g, '');
-  const line = stripped.replace(/\s+/g, ' ').trim();
-  return maskCredentialShapesExceptBearer(redactTokens(line, { tokenShapedAuthorization: true }));
+  return maskRuleSecrets(stripped.replace(/\s+/g, ' ').trim());
 }
 
 /**
