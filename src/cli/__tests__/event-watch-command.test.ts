@@ -57,12 +57,12 @@ function writeRuleRuns(rows: object[]): void {
 
 /** A `started` row of a rule session at `at`, for the watcher that started at the record's time. */
 function startedRow(run: string, at: string): object {
-  return { type: 'started', at, run, rule: 'pr-rule', key: `k-${run}`, title: 'Change', sessionId: `s-${run}`, cwd: '/repo', worktree: null };
+  return { type: 'started', at, run, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}`, title: 'Change', sessionId: `s-${run}`, cwd: '/repo', worktree: null, pid: null, start: null };
 }
 
 /** A `copying` row of a rule session at `at`: the copy of its repository is in progress, no process is started yet. */
 function copyingRow(run: string, at: string): object {
-  return { type: 'copying', at, run, rule: 'pr-rule', key: `k-${run}` };
+  return { type: 'copying', at, run, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}` };
 }
 
 /** What `omc event-watch status` prints, one entry per console line. */

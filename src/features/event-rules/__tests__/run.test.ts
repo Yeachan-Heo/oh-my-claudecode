@@ -3,19 +3,42 @@ import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readJsonlRows } from '../../../lib/bounded-jsonl.js';
 import type { ClaudeOnce, ClaudeOnceResult } from '../../../lib/claude-once.js';
 import { getProcessStartIdentitySync } from '../../../platform/process-utils.js';
 import type { GhResult, GhRunner } from '../../pr-watch/gh.js';
-import { addRule, enableRule, listRules, type NewRule } from '../rules.js';
-import { createRuleRunner, type RuleRunner, type RuleRunnerOptions, ruleRunsFile, ruleStatusFile } from '../run.js';
+import { addRule, enableRule, type NewRule, removeRule } from '../rules.js';
+import { createRuleRunner, type RuleRunner, type RuleRunnerOptions, retainedRow, ruleRunsFile, ruleStatusFile } from '../run.js';
 import type { RuleRow, RuleStatus } from '../types.js';
 
 const T = Date.parse('2026-12-31T12:00:00.000Z');
 const MIN = 60_000;
 const SHA = 'a'.repeat(40);
 const POSIX = process.platform !== 'win32';
+const DAY = 24 * 60 * MIN;
+
+/** Faults a test switches on: failed writes of the runs file, and failed reads of a process's start identity. Off otherwise. */
+const faults = vi.hoisted(() => ({ writes: false, identity: false }));
+
+vi.mock('../../../lib/bounded-jsonl.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/bounded-jsonl.js')>();
+  return {
+    ...actual,
+    appendBoundedJsonl: (...args: Parameters<typeof actual.appendBoundedJsonl>) => {
+      if (faults.writes) throw new Error('disk full');
+      return actual.appendBoundedJsonl(...args);
+    },
+  };
+});
+
+vi.mock('../../../platform/process-utils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../platform/process-utils.js')>();
+  return {
+    ...actual,
+    getProcessStartIdentitySync: (pid: number) => (faults.identity ? null : actual.getProcessStartIdentitySync(pid)),
+  };
+});
 
 let dir: string;
 let file: string;
@@ -33,6 +56,8 @@ beforeEach(() => {
   now = T;
   logs = [];
   notices = [];
+  faults.writes = false;
+  faults.identity = false;
 });
 
 afterEach(() => {
@@ -249,6 +274,24 @@ function writeRows(rows: unknown[]): void {
   writeFileSync(ruleRunsFile(stateDir), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
 }
 
+/** Leaves the claim of an event pending with an owner that has exited, as a watcher that died mid-run did. The claim is old enough to have expired. */
+function leaveDeadClaim(ruleId: string, key: string): void {
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, 'claimed-events.txt'), `pending\t${T - MIN}\t${dead}\t\trule:${ruleId}:${key}\n`);
+  now += 3 * MIN;
+}
+
+/** Ticks `runner` and closes it once the copy has begun; the worktree add that makes the copy runs after a delay. POSIX only. */
+async function stopDuringCopy(runner: RuleRunner, marker?: string): Promise<void> {
+  await withGitShim({ delaySec: 1, marker }, async () => {
+    const ticking = runner.tick();
+    await waitFor(() => existsSync(join(stateDir, 'worktrees')), 5_000);
+    await runner.close();
+    await ticking;
+  });
+}
+
 /** A sleep in a group of its own, as a session is, with its start identity. POSIX only. */
 function sleeper(): { pid: number; start: string } {
   const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
@@ -258,13 +301,20 @@ function sleeper(): { pid: number; start: string } {
   return { pid, start: getProcessStartIdentitySync(pid)! };
 }
 
-/** Runs `body` with a git first on PATH: `--version` answers `version`, and `worktree` waits `delaySec` before the real git runs. POSIX only. */
-async function withGitShim(options: { version?: string; delaySec?: number }, body: () => Promise<void>): Promise<void> {
+/**
+ * Runs `body` with a git first on PATH. `--version` answers `version`. `worktree` waits `delaySec` before the real git runs, and
+ * touches `marker` when it runs. POSIX only.
+ */
+async function withGitShim(options: { version?: string; delaySec?: number; marker?: string }, body: () => Promise<void>): Promise<void> {
   const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
   const shimDir = join(dir, 'git-shim');
   mkdirSync(shimDir, { recursive: true });
   const version = options.version === undefined ? '' : `if [ "$1" = "--version" ]; then echo "git version ${options.version}"; exit 0; fi`;
-  const delay = options.delaySec === undefined ? '' : `case " $* " in *" worktree "*) sleep ${options.delaySec} ;; esac`;
+  const steps = [
+    options.delaySec === undefined ? '' : `sleep ${options.delaySec}`,
+    options.marker === undefined ? '' : `touch '${options.marker}'`,
+  ].filter((step) => step !== '');
+  const delay = steps.length === 0 ? '' : `case " $* " in *" worktree "*) ${steps.join('; ')} ;; esac`;
   const shim = join(shimDir, 'git');
   writeFileSync(shim, `#!/bin/sh\n${version}\n${delay}\nexec '${realGit}' "$@"\n`);
   chmodSync(shim, 0o755);
@@ -577,7 +627,7 @@ describe('event rule runs', () => {
 
   it.skipIf(!POSIX)('an earlier run whose pid now has another start identity is not signalled, and its row is closed', async () => {
     const other = sleeper();
-    writeRows([{ type: 'started', at: iso(T - MIN), run: 'old', rule: 'review', key: 'k', title: 't', sessionId: 's', cwd: dir, worktree: null, pid: other.pid, start: 'another process' }]);
+    writeRows([{ type: 'started', at: iso(T - MIN), run: 'old', ruleId: 'r', rule: 'review', key: 'k', title: 't', sessionId: 's', cwd: dir, worktree: null, pid: other.pid, start: 'another process' }]);
     const runner = runnerWith({ gh: fakeGh({}) });
     await runner.tick();
     await runner.close();
@@ -588,20 +638,21 @@ describe('event rule runs', () => {
 
   it.skipIf(!POSIX)('an earlier run past the time limit is killed, and its row is closed as timed out', async () => {
     const old = sleeper();
-    writeRows([{ type: 'started', at: iso(T - 61 * MIN), run: 'old', rule: 'review', key: 'k', title: 't', sessionId: 's', cwd: dir, worktree: null, pid: old.pid, start: old.start }]);
+    writeRows([{ type: 'started', at: iso(T - 61 * MIN), run: 'old', ruleId: 'r', rule: 'review', key: 'k', title: 't', sessionId: 's', cwd: dir, worktree: null, pid: old.pid, start: old.start }]);
     const runner = runnerWith({ gh: fakeGh({}) });
     await runner.tick();
     await waitFor(() => !processExists(old.pid), 5_000);
 
     expect(processExists(old.pid)).toBe(false);
-    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: 'old', ok: false, reason: 'timed out after 60 min' })]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: 'old', ok: false, reason: 'timed out after 60 min', spawned: true })]);
+    expect(notices).toEqual(['Rule review failed for k: timed out after 60 min. Details: omc event-rules runs']);
     await runner.close();
   }, 20_000);
 
   it.skipIf(!POSIX)('two live runs of an earlier watcher fill the limit until one of them ends', async () => {
     const first = sleeper();
     const second = sleeper();
-    writeRows([first, second].map((old, index) => ({ type: 'started', at: iso(T - MIN), run: `old-${index}`, rule: 'other', key: `k${index}`, title: 't', sessionId: 's', cwd: dir, worktree: null, pid: old.pid, start: old.start })));
+    writeRows([first, second].map((old, index) => ({ type: 'started', at: iso(T - MIN), run: `old-${index}`, ruleId: 'other-id', rule: 'other', key: `k${index}`, title: 't', sessionId: 's', cwd: dir, worktree: null, pid: old.pid, start: old.start })));
     enable(readRule('review'), T - 60 * MIN);
     const claude = fakeClaude();
     const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
@@ -625,16 +676,14 @@ describe('event rule runs', () => {
     enable(readRule('fix', { target: { kind: 'new', cwd: clone, access: 'edit', commands: [], remote: 'origin', maxUsd: 1, claude: '/fake/claude' } }), T - 60 * MIN);
     const claude = fakeClaude();
     const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN, sha)] }), runClaude: claude.run });
-    await withGitShim({ delaySec: 1 }, async () => {
-      const ticking = runner.tick();
-      await waitFor(() => rowsOf('copying').length > 0, 5_000);
-      await runner.close();
-      await ticking;
-    });
+    const marker = join(dir, 'worktree-ran');
+    await stopDuringCopy(runner, marker);
 
+    // The worktree add ran, so the stop landed during the copy, and the copy was removed afterwards.
+    expect(existsSync(marker)).toBe(true);
     expect(claude.calls).toEqual([]);
     expect(rowsOf('started')).toEqual([]);
-    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, reason: 'stopped' })]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, reason: 'stopped', spawned: false })]);
     expect(git(clone, 'worktree', 'list').split('\n')).toHaveLength(1);
     expect(git(clone, 'branch', '--list', 'omc-event/*')).toBe('');
   }, 20_000);
@@ -655,7 +704,7 @@ describe('event rule runs', () => {
 
     expect(git(clone, 'worktree', 'list').split('\n')).toHaveLength(1);
     expect(git(clone, 'branch', '--list', 'omc-event/*')).toBe('');
-    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, reason: 'cannot start claude (ENOENT)' })]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, reason: 'cannot start claude (ENOENT)', spawned: false })]);
   }, 20_000);
 
   it.skipIf(!POSIX)('an edit session is refused when git is older than 2.31, with the reason, and no claude starts', async () => {
@@ -734,14 +783,13 @@ describe('event rule runs', () => {
     await earlier.close();
     expect(first.calls).toHaveLength(1);
 
-    // The earlier watcher died before it recorded the delivery: only its copy row is left, and its claim is pending with no live owner.
+    // The earlier watcher died after its started row, before the delivery was recorded: its rows are left with no done row, and its
+    // claim is pending with no live owner.
+    const copying = rowsOf('copying')[0] as Extract<RuleRow, { type: 'copying' }>;
+    const spawning = rowsOf('spawning')[0] as Extract<RuleRow, { type: 'spawning' }>;
     const started = rowsOf('started')[0] as Extract<RuleRow, { type: 'started' }>;
-    writeRows([{ type: 'copying', at: started.at, run: started.run, rule: 'review', key: started.key }]);
-    const ruleId = listRules(file).rules[0]!.id;
-    // The pid of a process that has already exited: no live owner.
-    const dead = spawnSync(process.execPath, ['-e', '']).pid;
-    writeFileSync(join(stateDir, 'claimed-events.txt'), `pending\t${Date.parse(started.at)}\t${dead}\t\trule:${ruleId}:${started.key}\n`);
-    now += 3 * MIN;
+    writeRows([copying, spawning, started]);
+    leaveDeadClaim(started.ruleId, started.key);
 
     const second = fakeClaude();
     const later = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: second.run });
@@ -769,6 +817,185 @@ describe('event rule runs', () => {
 
     expect(second.calls).toEqual([]);
     expect(rowsOf('started')).toHaveLength(1);
+  });
+
+  it.skipIf(!POSIX)('a stop during the copy, then a new watcher, starts claude once', async () => {
+    const root = join(dir, 'repo');
+    mkdirSync(root, { recursive: true });
+    const { origin, sha } = makeOrigin(root);
+    const clone = cloneOf(root, origin);
+    enable(readRule('fix', { target: { kind: 'new', cwd: clone, access: 'edit', commands: [], remote: 'origin', maxUsd: 1, claude: '/fake/claude' } }), T - 60 * MIN);
+    const gh = fakeGh({ pulls: [pull(12, T - 5 * MIN, sha)] });
+    const claude = fakeClaude();
+    await stopDuringCopy(runnerWith({ gh, runClaude: claude.run }));
+    expect(claude.calls).toEqual([]);
+
+    const restarted = runnerWith({ gh, runClaude: claude.run });
+    await restarted.tick();
+    await restarted.close();
+
+    expect(claude.calls).toHaveLength(1);
+    expect(rowsOf('done')).toEqual([
+      expect.objectContaining({ ok: false, reason: 'stopped', spawned: false }),
+      expect.objectContaining({ ok: true, spawned: true }),
+    ]);
+  }, 20_000);
+
+  it.skipIf(!POSIX)('a watcher that died during the copy leaves an event that runs again', async () => {
+    const root = join(dir, 'repo');
+    mkdirSync(root, { recursive: true });
+    const { origin, sha } = makeOrigin(root);
+    const clone = cloneOf(root, origin);
+    enable(readRule('fix', { target: { kind: 'new', cwd: clone, access: 'edit', commands: [], remote: 'origin', maxUsd: 1, claude: '/fake/claude' } }), T - 60 * MIN);
+    const gh = fakeGh({ pulls: [pull(12, T - 5 * MIN, sha)] });
+    await stopDuringCopy(runnerWith({ gh, runClaude: fakeClaude().run }));
+
+    // The watcher died during the copy: only its copying row is left, and its claim is pending with no live owner.
+    const copying = rowsOf('copying')[0] as Extract<RuleRow, { type: 'copying' }>;
+    writeRows([copying]);
+    leaveDeadClaim(copying.ruleId, copying.key);
+
+    const claude = fakeClaude();
+    const later = runnerWith({ gh, runClaude: claude.run });
+    await later.tick();
+    await later.close();
+    expect(claude.calls).toHaveLength(1);
+  }, 20_000);
+
+  it('a failed start, then a restart, starts claude once', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const gh = fakeGh({ pulls: [pull(12, T - 5 * MIN)] });
+    const refused = async (request: ClaudeOnce): Promise<ClaudeOnceResult> => {
+      request.onSpawn?.(new EventEmitter() as unknown as ChildProcess);
+      throw Object.assign(new Error('spawn claude ENOENT'), { code: 'ENOENT' });
+    };
+    const failing = runnerWith({ gh, runClaude: refused });
+    await failing.tick();
+    await failing.close();
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, reason: 'cannot start claude (ENOENT)', spawned: false })]);
+
+    const claude = fakeClaude();
+    const restarted = runnerWith({ gh, runClaude: claude.run });
+    await restarted.tick();
+    await restarted.close();
+    expect(claude.calls).toHaveLength(1);
+  });
+
+  it('a watcher that died after its spawning row does not start a second session', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const first = fakeClaude();
+    const earlier = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: first.run });
+    await earlier.tick();
+    await waitFor(() => rowsOf('done').length > 0, 2_000);
+    await earlier.close();
+    expect(first.calls).toHaveLength(1);
+
+    // The watcher died after the spawning row: its copy and spawning rows are left with no done row, and its claim is pending.
+    const copying = rowsOf('copying')[0] as Extract<RuleRow, { type: 'copying' }>;
+    const spawning = rowsOf('spawning')[0] as Extract<RuleRow, { type: 'spawning' }>;
+    writeRows([copying, spawning]);
+    leaveDeadClaim(spawning.ruleId, spawning.key);
+
+    const second = fakeClaude();
+    const later = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: second.run });
+    await later.tick();
+    await later.close();
+
+    expect(second.calls).toEqual([]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: spawning.run, ok: false, reason: 'stopped', spawned: true })]);
+    expect(logs.some((line) => line.includes('already has a run in the runs file'))).toBe(true);
+  });
+
+  it('a runs file that cannot be written starts no claude, and the event runs once the file can be written', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
+    faults.writes = true;
+    await runner.tick();
+    expect(claude.calls).toEqual([]);
+    expect(logs.some((line) => line.includes('cannot start for #12: cannot write the runs file'))).toBe(true);
+
+    faults.writes = false;
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+    expect(claude.calls).toHaveLength(1);
+  });
+
+  it('a run whose start row could not be written still counts against the daily limit', async () => {
+    enable(readRule('review', { maxRunsPerDay: 1 }), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({
+      gh: fakeGh({ pulls: [pull(12, T - 10 * MIN), pull(13, T - 5 * MIN)] }),
+      runClaude: async (request) => {
+        // Once claude has spawned, the runs file is lost and cannot be written: the start row and the done row are both missing.
+        faults.writes = true;
+        rmSync(ruleRunsFile(stateDir), { force: true });
+        return claude.run(request);
+      },
+    });
+    await runner.tick();
+    await runner.close();
+
+    expect(claude.calls).toHaveLength(1);
+    expect(logs.some((line) => line.includes('cannot write'))).toBe(true);
+  });
+
+  it('a rule with the name of a removed rule, on another repository, runs the same event', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const first = fakeClaude();
+    const earlier = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: first.run });
+    await earlier.tick();
+    await waitFor(() => rowsOf('done').length > 0, 2_000);
+    await earlier.close();
+    expect(first.calls).toHaveLength(1);
+
+    removeRule('review', file);
+    enable(readRule('review', { repo: 'acme/other' }), T - 60 * MIN);
+    const second = fakeClaude();
+    const later = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: second.run });
+    await later.tick();
+    await later.close();
+    expect(second.calls).toHaveLength(1);
+  });
+
+  it.skipIf(!POSIX)('an earlier run whose identity cannot be read now stays open until the next check', async () => {
+    const old = sleeper();
+    writeRows([{ type: 'started', at: iso(T - MIN), run: 'old', ruleId: 'r', rule: 'review', key: 'k', title: 't', sessionId: 's', cwd: dir, worktree: null, pid: old.pid, start: old.start }]);
+    const runner = runnerWith({ gh: fakeGh({}) });
+    faults.identity = true;
+    await runner.tick();
+    expect(rowsOf('done')).toEqual([]);
+
+    faults.identity = false;
+    process.kill(old.pid, 'SIGKILL');
+    await waitFor(() => !processExists(old.pid), 5_000);
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: 'old', ok: false, reason: 'stopped', spawned: true })]);
+  }, 20_000);
+
+  it.skipIf(!POSIX)('close stops a live session whose identity cannot be read', async () => {
+    faults.identity = true;
+    enable(readRule('review', { target: { kind: 'new', cwd: dir, access: 'read', commands: [], maxUsd: 1, claude: claudeScript('claude-sleep', 'sleep 10') } }), T - 60 * MIN);
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }) });
+    await runner.tick();
+    expect(rowsOf('started')[0]).toEqual(expect.objectContaining({ pid: expect.any(Number), start: null }));
+
+    await runner.close();
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, reason: 'stopped', spawned: true })]);
+  }, 20_000);
+
+  it('the cap keeps the runs of the day and the truncated reads, whatever their age', () => {
+    const date = new Date(T);
+    const today = `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+    const base = { run: 'r', ruleId: 'x', rule: 'review', key: 'k' };
+    expect(retainedRow({ type: 'spawning', at: iso(T), ...base }, today)).toBe(true);
+    expect(retainedRow({ type: 'done', at: iso(T), run: 'r', ok: true, reason: null, spawned: true }, today)).toBe(true);
+    expect(retainedRow({ type: 'started', at: iso(T - 3 * DAY), title: 't', sessionId: 's', cwd: dir, worktree: null, pid: null, start: null, ...base }, today)).toBe(false);
+    expect(retainedRow({ type: 'truncated', at: iso(T - 3 * DAY), repo: 'acme/app', kind: 'pr-merged' }, today)).toBe(true);
+    expect(retainedRow({ type: 'failed', at: iso(T), ruleId: 'x', rule: 'review', key: 'k', reason: 'x' }, today)).toBe(false);
   });
 
 });

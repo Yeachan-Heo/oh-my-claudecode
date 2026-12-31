@@ -1,9 +1,11 @@
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ruleRunsFile } from '../../features/event-rules/run.js';
 import { listRules } from '../../features/event-rules/rules.js';
+import { isProcessAlive, runningDaemon, startBackground } from '../../features/event-watch/daemon.js';
 import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
 import type { GhResult, GhRunner } from '../../features/pr-watch/gh.js';
 import { type AddOptions, type EventRulesDeps, eventRulesCommand, runEventRules } from '../commands/event-rules.js';
@@ -14,6 +16,8 @@ const CLAUDE_MISSING = 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or 
 let root: string;
 let state: string;
 let file: string;
+let child: ChildProcess;
+let livePid: number;
 let logs: string[];
 let errors: string[];
 let ghCalls: string[][];
@@ -21,6 +25,9 @@ let previousHome: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-event-rules-cli-'));
+  // A live process stands in for the watcher: the record names it, and a stop signals only this child, never the test runner.
+  child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  livePid = child.pid as number;
   state = join(root, 'state');
   file = join(state, 'rules.json');
   logs = [];
@@ -39,6 +46,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  child.kill();
   if (previousHome === undefined) delete process.env.OMC_HOME;
   else process.env.OMC_HOME = previousHome;
   rmSync(root, { recursive: true, force: true });
@@ -84,8 +92,8 @@ function deps(extra: Partial<EventRulesDeps> = {}): EventRulesDeps {
     checkGh: () => undefined,
     claude: () => '/usr/bin/claude',
     gh: fakeGh(),
-    // enable starts a watcher: the stub detaches no process. The record it leaves is under OMC_HOME.
-    spawn: () => process.pid,
+    // enable starts a watcher: the stub detaches no process and answers with the live child. The record is under OMC_HOME.
+    spawn: () => livePid,
     ...extra,
   };
 }
@@ -330,11 +338,11 @@ describe('omc event-rules command', () => {
 
   it('turns a rule on and starts the watcher that runs it', async () => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
-    const spawn = vi.fn((_argv: string[]) => process.pid);
-    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps({ spawn }))).toBe(0);
+    const spawnStub = vi.fn((_argv: string[]) => livePid);
+    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps({ spawn: spawnStub }))).toBe(0);
     expect(logs.at(-1)).toBe('rule pr-rule is on; the background watcher runs it');
-    expect(spawn).toHaveBeenCalledTimes(1);
-    expect(spawn.mock.calls[0][0]).toEqual(expect.arrayContaining(['event-watch', '--foreground', '--rules-only']));
+    expect(spawnStub).toHaveBeenCalledTimes(1);
+    expect(spawnStub.mock.calls[0][0]).toEqual(expect.arrayContaining(['event-watch', '--foreground', '--rules-only']));
     const [rule] = listRules(file).rules;
     expect(rule.enabled).toBe(true);
     expect(rule.enabledAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
@@ -356,6 +364,23 @@ describe('omc event-rules command', () => {
       `pr-rule  off  acme/shop  pr-merged  pr #12  new in ${repo}, read  runs today 0`,
       `ci-rule  on  acme/shop  ci-passed  author alice, branch main  new in ${repo}, read  runs today 0`,
     ]);
+  });
+
+  it('counts runs today by rule id, and not a run whose claude never started', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    const [rule] = listRules(file).rules;
+    const at = new Date().toISOString();
+    const rows = [
+      { type: 'started', at, run: 'a', ruleId: rule.id, rule: 'renamed', key: 'k1', title: 't', sessionId: 's1', cwd: root, worktree: null, pid: null, start: null },
+      { type: 'spawning', at, run: 'b', ruleId: rule.id, rule: 'pr-rule', key: 'k2' },
+      { type: 'done', at, run: 'b', ok: false, reason: 'cannot start claude', spawned: false },
+      { type: 'started', at, run: 'c', ruleId: 'other-id', rule: 'pr-rule', key: 'k3', title: 't', sessionId: 's3', cwd: root, worktree: null, pid: null, start: null },
+    ];
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    logs.length = 0;
+    expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
+    expect(logs.find((line) => line.startsWith('pr-rule'))).toMatch(/runs today 1$/);
   });
 
   it('says how to start the watcher when an enabled rule has none running', async () => {
@@ -389,8 +414,9 @@ describe('omc event-rules command', () => {
   it('turns a rule off and clears enabledAt', async () => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
+    logs.length = 0;
     expect(await runEventRules({ action: 'disable', name: 'pr-rule' }, deps())).toBe(0);
-    expect(logs.at(-1)).toBe('rule pr-rule is off');
+    expect(logs).toEqual(['rule pr-rule is off', `the rules-only watcher (pid ${livePid}) is stopped: no rule is on`]);
     const [rule] = listRules(file).rules;
     expect(rule.enabled).toBe(false);
     expect(rule).not.toHaveProperty('enabledAt');
@@ -406,6 +432,74 @@ describe('omc event-rules command', () => {
 
   it('registers the seven subcommands', () => {
     expect(eventRulesCommand().commands.map((command) => command.name())).toEqual(['add', 'test', 'enable', 'runs', 'list', 'disable', 'remove']);
+  });
+});
+
+describe('omc event-rules disable and remove stop the rules-only watcher', () => {
+  /** Writes rule-runs.jsonl under OMC_HOME, one row per entry. */
+  function writeRuleRows(rows: object[]): void {
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+  }
+
+  /** A started row of pr-rule. Its pid is the live child, so a stop of the session would signal only the child. */
+  function startedRow(run: string, at: string): object {
+    return { type: 'started', at, run, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}`, title: 'Change 12', sessionId: 'sess-7', cwd: root, worktree: null, pid: livePid, start: null };
+  }
+
+  /** Saves pr-rule and turns it on: the enable starts the rules-only watcher on the live child. */
+  async function enabledRule(): Promise<void> {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
+    logs.length = 0;
+  }
+
+  it.each(['disable', 'remove'] as const)('stops the rules-only watcher when %s leaves no rule on', async (action) => {
+    await enabledRule();
+    expect(await runEventRules({ action, name: 'pr-rule' }, deps())).toBe(0);
+    expect(logs).toEqual([
+      action === 'disable' ? 'rule pr-rule is off' : 'rule pr-rule removed',
+      `the rules-only watcher (pid ${livePid}) is stopped: no rule is on`,
+    ]);
+    expect(runningDaemon()).toBeNull();
+  });
+
+  it.each(['disable', 'remove'] as const)('keeps the rules-only watcher on %s while a session an earlier watcher left runs', async (action) => {
+    await enabledRule();
+    // Opened before this watcher started: an earlier watcher left it, and this one took it over.
+    writeRuleRows([startedRow('taken', new Date(Date.now() - 60_000).toISOString())]);
+    expect(await runEventRules({ action, name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
+    expect(logs.at(-1)).toBe(`the rules-only watcher (pid ${livePid}) stays while its rule session runs; then run: OMC_EVENT_WATCH=1 omc event-watch stop`);
+    expect(runningDaemon()?.pid).toBe(livePid);
+    expect(isProcessAlive(livePid)).toBe(true);
+  });
+
+  it('stops the watcher when the only session it left has its done row', async () => {
+    await enabledRule();
+    const at = new Date(Date.now() - 60_000).toISOString();
+    writeRuleRows([startedRow('closed', at), { type: 'done', at, run: 'closed', ok: true, reason: null, spawned: true }]);
+    expect(await runEventRules({ action: 'disable', name: 'pr-rule' }, deps())).toBe(0);
+    expect(logs.at(-1)).toBe(`the rules-only watcher (pid ${livePid}) is stopped: no rule is on`);
+    expect(runningDaemon()).toBeNull();
+  });
+
+  it.each([
+    ['linux', 'run: OMC_EVENT_WATCH=1 omc event-watch stop'],
+    ['win32', `run in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, or in PowerShell: $env:OMC_EVENT_WATCH='1'; omc event-watch stop`],
+  ] as const)('prints the stop command for %s', async (platform, hint) => {
+    await enabledRule();
+    writeRuleRows([startedRow('taken', new Date(Date.now() - 60_000).toISOString())]);
+    expect(await runEventRules({ action: 'disable', name: 'pr-rule' }, deps({ platform }))).toBe(0);
+    expect(logs.at(-1)).toBe(`the rules-only watcher (pid ${livePid}) stays while its rule session runs; then ${hint}`);
+  });
+
+  it.each(['disable', 'remove'] as const)('leaves a watcher that also runs the watchers alone on %s', async (action) => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    startBackground(['event-watch'], () => livePid, { rules: 'with-watch' });
+    expect(await runEventRules({ action, name: 'pr-rule' }, deps())).toBe(0);
+    expect(logs).toEqual([action === 'disable' ? 'rule pr-rule is off' : 'rule pr-rule removed']);
+    expect(runningDaemon()?.pid).toBe(livePid);
+    expect(isProcessAlive(livePid)).toBe(true);
   });
 });
 

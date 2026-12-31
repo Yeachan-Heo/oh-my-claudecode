@@ -196,16 +196,20 @@ function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: Event
 
 /**
  * A full watcher replaces a rules-only one: the rules-only process is stopped first and must exit within 10 s.
- * Refused while one of its rule sessions runs; sessions of an earlier watcher do not count. Returns the reason, or
- * undefined when the way is clear.
+ * Refused while any rule session runs, including one an earlier watcher left open and this one took over, and a copy in
+ * progress. Returns the reason, or undefined when the way is clear.
  */
 async function stopRulesOnlyWatcher(): Promise<string | undefined> {
   const running = runningDaemon();
   if (running?.rules !== 'only') return undefined;
-  if (ruleSessionRunning(Date.parse(running.startedAt))) {
-    return 'A rule session is running. Try again when it ends: omc event-rules runs';
+  if (ruleSessionRunning(0)) {
+    return 'A rule session is running. Try again when it ends. A run that is still copying is listed by omc event-rules runs only after its session starts.';
   }
-  stopBackground();
+  try {
+    stopBackground();
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
   const deadline = Date.now() + RULES_ONLY_STOP_MS;
   while (isProcessAlive(running.pid)) {
     if (Date.now() >= deadline) return `the rules-only watcher (pid ${running.pid}) did not stop within 10 s`;
@@ -235,7 +239,12 @@ export async function runEventWatch(
   }
 
   if (action === 'stop') {
-    console.log(stopBackground() === 'stopped' ? 'event-watch stopped' : 'event-watch is not running');
+    try {
+      console.log(stopBackground() === 'stopped' ? 'event-watch stopped' : 'event-watch is not running');
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
     return 0;
   }
   if (action === 'status') {

@@ -1,19 +1,31 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withFileLockSync } from '../../../lib/file-lock.js';
 import { isEventWatchEvent } from '../../../notifications/config.js';
+import * as processUtils from '../../../platform/process-utils.js';
+import { stopBackground } from '../daemon.js';
 import { emitWatchEvent } from '../emit.js';
 import { createGithubState, githubWebhookEvent, observeGithub } from '../github.js';
-import { claimEventId } from '../register.js';
+import { eventWatchDaemonFile } from '../paths.js';
+import { CLAIM_EXPIRY_MS, CLAIM_MAX_AGE_MS, claimEventId, recordEventDelivered, releaseEventId } from '../register.js';
 import { FatalWatchError, type WatchEvent } from '../types.js';
 import { runAdapter } from '../websocket.js';
 
 vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/file-lock.js')>();
   return { ...actual, withFileLockSync: vi.fn(actual.withFileLockSync) };
+});
+
+vi.mock('../../../platform/process-utils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../platform/process-utils.js')>();
+  return {
+    ...actual,
+    getProcessStartIdentitySync: vi.fn(actual.getProcessStartIdentitySync),
+    killProcessTreeSync: vi.fn(actual.killProcessTreeSync),
+  };
 });
 
 /** Ids are unique per run: the claimed-ids file lives in the isolated state directory and persists across tests. */
@@ -342,6 +354,143 @@ describe('websocket adapter exit status', () => {
     const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
     expect(await runAdapter(hang, {})).toEqual({ ok: false, reason: 'did not finish within 10 s' });
   }, 20_000);
+});
+
+describe('claim memory and owner checks', () => {
+  const start = 1_000_000;
+
+  it('frees its own claim at the next claim after a failed release, and holds it again after that', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-release-fail-'));
+    try {
+      expect(claimEventId('test:release-fail', dir, start)).toBe('claimed');
+      vi.mocked(withFileLockSync).mockImplementationOnce(() => {
+        throw new Error('lock busy');
+      });
+      expect(() => releaseEventId('test:release-fail', dir, start)).toThrow('lock busy');
+      expect(claimEventId('test:release-fail', dir, start + 1_000)).toBe('claimed');
+      expect(claimEventId('test:release-fail', dir, start + 2_000)).toBe('busy');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports an id as delivered at the next claim after its delivered record failed to write', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-record-fail-'));
+    try {
+      expect(claimEventId('test:record-fail', dir, start)).toBe('claimed');
+      vi.mocked(withFileLockSync).mockImplementationOnce(() => {
+        throw new Error('lock busy');
+      });
+      expect(() => recordEventDelivered('test:record-fail', dir, start + 1_000)).toThrow('lock busy');
+      expect(claimEventId('test:record-fail', dir, start + 2_000)).toBe('delivered');
+      expect(claimEventId('test:record-fail', dir, start + 3_000)).toBe('delivered');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('frees a claim whose pid is alive again under another start identity', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-reused-pid-'));
+    try {
+      writeFileSync(join(dir, 'claimed-events.txt'), `pending\t${start}\t${process.pid}\tticks:1\ttest:reused-pid\n`);
+      expect(claimEventId('test:reused-pid', dir, start + CLAIM_EXPIRY_MS - 1)).toBe('busy');
+      expect(claimEventId('test:reused-pid', dir, start + CLAIM_EXPIRY_MS)).toBe('claimed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('holds a claim of a live owner for 24 h at most, then frees it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-max-age-'));
+    try {
+      expect(claimEventId('test:max-age', dir, start)).toBe('claimed');
+      expect(claimEventId('test:max-age', dir, start + CLAIM_MAX_AGE_MS - 1)).toBe('busy');
+      expect(claimEventId('test:max-age', dir, start + CLAIM_MAX_AGE_MS)).toBe('claimed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads the own start identity again after a failed read instead of keeping the failed read', async () => {
+    vi.resetModules();
+    const freshProcessUtils = await import('../../../platform/process-utils.js');
+    const fresh = await import('../register.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-identity-'));
+    const file = join(dir, 'claimed-events.txt');
+    try {
+      vi.mocked(freshProcessUtils.getProcessStartIdentitySync).mockReturnValueOnce(null);
+      expect(fresh.claimEventId('test:identity-first', dir, start)).toBe('claimed');
+      expect(readFileSync(file, 'utf8')).toBe(`pending\t${start}\t${process.pid}\t\ttest:identity-first\n`);
+      expect(fresh.claimEventId('test:identity-second', dir, start)).toBe('claimed');
+      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`test:identity-second\\n$`));
+      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`pending\\t${start}\\t${process.pid}\\t[^\\t\\n]+\\ttest:identity-second`));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('stopBackground on Windows', () => {
+  let home: string;
+  let previousHome: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-event-watch-stop-'));
+    previousHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = home;
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** Runs `action` with process.platform reported as win32; the real value comes back afterwards. */
+  function asWindows<T>(action: () => T): T {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      return action();
+    } finally {
+      if (real !== undefined) Object.defineProperty(process, 'platform', real);
+    }
+  }
+
+  /** A process this test does not own as a child: the shell that starts it exits, so init reaps it once it is killed. */
+  function detachedSleeper(): number {
+    const out = spawnSync('sh', ['-c', `"${process.execPath}" -e 'setTimeout(() => {}, 60000)' & echo $!`], { encoding: 'utf8' });
+    return Number(out.stdout.trim());
+  }
+
+  function writeRecord(pid: number): void {
+    mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
+    writeFileSync(eventWatchDaemonFile(), JSON.stringify({ pid, startedAt: new Date().toISOString() }));
+  }
+
+  it('keeps the record and fails when the daemon is still alive after the kill', () => {
+    const pid = detachedSleeper();
+    try {
+      writeRecord(pid);
+      vi.mocked(processUtils.killProcessTreeSync).mockImplementationOnce(() => false);
+      expect(() => asWindows(() => stopBackground())).toThrow(/still running/);
+      expect(existsSync(eventWatchDaemonFile())).toBe(true);
+      expect(processUtils.isProcessAlive(pid)).toBe(true);
+    } finally {
+      process.kill(pid, 'SIGKILL');
+    }
+  }, 10_000);
+
+  it('removes the record once the daemon is gone', () => {
+    const pid = detachedSleeper();
+    writeRecord(pid);
+    vi.mocked(processUtils.killProcessTreeSync).mockImplementationOnce((target: number) => {
+      process.kill(target, 'SIGKILL');
+      return true;
+    });
+    expect(asWindows(() => stopBackground())).toBe('stopped');
+    expect(existsSync(eventWatchDaemonFile())).toBe(false);
+  }, 10_000);
 });
 
 describe('event-watch chat replies', () => {

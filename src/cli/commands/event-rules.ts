@@ -14,7 +14,7 @@ import {
 } from '../../features/event-watch/daemon.js';
 import { createEventsState, readRepoEvents } from '../../features/event-rules/github-events.js';
 import { mismatch } from '../../features/event-rules/match.js';
-import { ruleRunOutputFile, ruleStatusFile } from '../../features/event-rules/run.js';
+import { ruleRunOutputFile, ruleStatusFile, runsTodayByRule } from '../../features/event-rules/run.js';
 import {
   addRule,
   disableRule,
@@ -98,6 +98,8 @@ export interface EventRulesDeps {
   file?: string;
   /** Environment for OMC_EVENT_WATCH and CLAUDE_CODE_SESSION_ID. Defaults to process.env. */
   env?: NodeJS.ProcessEnv;
+  /** The platform whose shell syntax the printed commands follow. Defaults to process.platform. */
+  platform?: NodeJS.Platform;
   gh?: GhRunner;
   /** Returns why gh cannot read GitHub, or undefined when it can. */
   checkGh?: () => string | undefined;
@@ -187,6 +189,7 @@ export async function runEventRules(request: EventRulesRequest, deps: EventRules
     return 1;
   }
   const file = deps.file ?? eventRulesFile();
+  const platform = deps.platform ?? process.platform;
   try {
     switch (request.action) {
       case 'add':
@@ -196,19 +199,19 @@ export async function runEventRules(request: EventRulesRequest, deps: EventRules
       case 'enable':
         return await enableCommand(request.name, file, deps);
       case 'runs':
-        return runsCommand(request.name, file);
+        return runsCommand(request.name, file, platform);
       case 'list':
         return listCommand(file);
       case 'disable': {
         const rule = disableRule(request.name, file);
         console.log(`rule ${rule.name} is off`);
-        stopIdleRulesWatcher(file);
+        stopIdleRulesWatcher(file, platform);
         return 0;
       }
       case 'remove':
         removeRule(request.name, file);
         console.log(`rule ${request.name} removed`);
-        stopIdleRulesWatcher(file);
+        stopIdleRulesWatcher(file, platform);
         return 0;
     }
   } catch (error) {
@@ -446,15 +449,11 @@ function listCommand(file: string): number {
     console.log('No event rules yet. Add one with: omc event-rules add <name> --repo <owner/repo> --on <event> --prompt <text> --new --max-usd <n>');
     return 0;
   }
-  const today = dayOf(new Date().toISOString());
-  const runsToday = new Map<string, number>();
-  for (const row of readRuleRuns()) {
-    if (row.type === 'started' && dayOf(row.at) === today) runsToday.set(row.rule, (runsToday.get(row.rule) ?? 0) + 1);
-  }
+  const runsToday = runsTodayByRule(readRuleRuns(), Date.now());
   const repoErrors = readRepoStatus();
   const watcher = runningDaemon();
   for (const rule of rules) {
-    console.log(listLine(rule, runsToday.get(rule.name) ?? 0));
+    console.log(listLine(rule, runsToday.get(rule.id) ?? 0));
     if (!rule.enabled) continue;
     const error = repoErrors[rule.repo];
     if (error !== undefined) console.log(`  last read error ${localStamp(error.at)}: ${terminalText(error.error)}`);
@@ -473,11 +472,6 @@ function listCommand(file: string): number {
 function listLine(rule: EventRule, runsToday: number): string {
   const parts = [rule.name, rule.enabled ? 'on' : 'off', rule.repo, rule.on, filterText(rule.filter), targetText(rule.target), `runs today ${runsToday}`];
   return parts.map((part) => terminalText(part)).join('  ');
-}
-
-/** The local day of an ISO time as YYYY-MM-DD, the prefix of localStamp. */
-function dayOf(iso: string): string {
-  return localStamp(iso).slice(0, 10);
 }
 
 /** The last read error of each repository, from rule-status.json. Empty when the file is missing or unreadable. */
@@ -523,17 +517,35 @@ async function enableCommand(name: string, file: string, deps: EventRulesDeps): 
 
 /**
  * Once no rule is on, a rules-only watcher has nothing to run: it is stopped, or, while one of its rule sessions runs,
- * the command that stops it is printed. A watcher that also runs the watchers is left alone.
+ * the command that stops it is printed. A session that an earlier watcher left open and this one took over counts too:
+ * stopping this watcher would leave its claude without anyone to end it. A watcher that also runs the watchers is left alone.
  */
-function stopIdleRulesWatcher(file: string): void {
+function stopIdleRulesWatcher(file: string, platform: NodeJS.Platform): void {
   const watcher = runningDaemon();
   if (watcher?.rules !== 'only' || listRules(file).rules.some((rule) => rule.enabled)) return;
-  if (ruleSessionRunning(Date.parse(watcher.startedAt))) {
-    console.log(`the rules-only watcher (pid ${watcher.pid}) stays while its rule session runs; then run: OMC_EVENT_WATCH=1 omc event-watch stop`);
+  if (ruleSessionRunning(0)) {
+    console.log(`the rules-only watcher (pid ${watcher.pid}) stays while its rule session runs; then ${stopHintOf(platform)}`);
     return;
   }
-  stopBackground();
+  try {
+    stopBackground();
+  } catch (error) {
+    // The rule is off either way. Say what is left: a watcher that still runs keeps its record, a stopped one may leave runs open.
+    const stillRunning = runningDaemon() !== null;
+    console.error(`the rules-only watcher (pid ${watcher.pid}) ${stillRunning ? 'is still running' : 'has stopped'}: ${messageOf(error)}`);
+    if (stillRunning) console.error(`then ${stopHintOf(platform)}`);
+    return;
+  }
   console.log(`the rules-only watcher (pid ${watcher.pid}) is stopped: no rule is on`);
+}
+
+/**
+ * The command that stops a watcher, in the shell syntax of `platform`. cmd needs the quoted set form: an unquoted value would
+ * keep the space before `&&`, and the watcher checks for exactly "1".
+ */
+function stopHintOf(platform: NodeJS.Platform): string {
+  if (platform !== 'win32') return 'run: OMC_EVENT_WATCH=1 omc event-watch stop';
+  return 'run in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, or in PowerShell: $env:OMC_EVENT_WATCH=\'1\'; omc event-watch stop';
 }
 
 /** Whether GitHub reports pull request `number` of `repo` as merged. A failed read throws. */
@@ -545,14 +557,14 @@ async function prMerged(repo: string, number: number, deps: EventRulesDeps): Pro
 }
 
 /** `runs`: the last runs, or the runs of one rule, each with its outcome, its reply and how to resume its session. */
-function runsCommand(name: string | undefined, file: string): number {
+function runsCommand(name: string | undefined, file: string, platform: NodeJS.Platform): number {
   const rule = name === undefined ? undefined : findRule(name, file);
   const entries = runEntries(readRuleRuns(), rule);
   if (entries.length === 0) {
     console.log(rule === undefined ? 'No rule runs yet.' : `No runs of ${rule.name} yet.`);
     return 0;
   }
-  for (const entry of entries.slice(-RUNS_SHOWN)) printEntry(entry);
+  for (const entry of entries.slice(-RUNS_SHOWN)) printEntry(entry, platform);
   return 0;
 }
 
@@ -575,7 +587,7 @@ function runEntries(rows: RuleRow[], rule: EventRule | undefined): RunEntry[] {
   return entries;
 }
 
-function printEntry(entry: RunEntry): void {
+function printEntry(entry: RunEntry, platform: NodeJS.Platform): void {
   if (entry.kind === 'truncated') {
     console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.repo)}  ${terminalText(entry.row.kind)}`);
     console.log('  More events than one read can hold; older ones were skipped.');
@@ -592,7 +604,7 @@ function printEntry(entry: RunEntry): void {
   if (reply !== undefined) {
     for (const line of reply.trimEnd().split(/\r?\n/)) console.log(`  ${terminalText(line.replace(/\t/g, '    '))}`);
   }
-  for (const line of resumeLinesOf(started.worktree ?? started.cwd, started.sessionId)) {
+  for (const line of resumeLinesOf(started.worktree ?? started.cwd, started.sessionId, platform)) {
     console.log(`  ${terminalText(line)}`);
   }
 }
@@ -613,10 +625,13 @@ function replyOf(run: string): string | undefined {
   return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
 }
 
-/** The commands that resume a run's session in its directory. POSIX shells quote the path with single quotes; Windows gets two lines. */
-function resumeLinesOf(dir: string, sessionId: string): string[] {
+/**
+ * The lines that resume a run's session in its directory. POSIX shells get one line with a single-quoted cd. Windows gets
+ * two lines, pushd and then the resume, which cmd and PowerShell both run; pushd also changes the drive, cd does not in cmd.
+ */
+function resumeLinesOf(dir: string, sessionId: string, platform: NodeJS.Platform): string[] {
   const resume = `claude --resume ${sessionId}`;
-  if (process.platform === 'win32') return [`cd "${dir}"`, resume];
+  if (platform === 'win32') return [`pushd "${dir}"`, resume];
   return [`cd '${dir.replace(/'/g, "'\\''")}' && ${resume}`];
 }
 

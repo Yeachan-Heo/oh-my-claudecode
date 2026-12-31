@@ -371,7 +371,7 @@ export function unversionedDaemons(): string[] {
     installed,
     'omc event-watch',
     eventWatchRecord?.rules === 'only'
-      ? 'omc event-watch stop, then omc event-rules enable <name>'
+      ? 'omc event-watch stop, then omc event-watch start --rules-only'
       : 'omc event-watch stop, then omc event-watch start with the same options',
   );
   if (eventWatch !== null) notes.push(eventWatch);

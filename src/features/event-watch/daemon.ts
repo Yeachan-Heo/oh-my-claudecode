@@ -7,7 +7,7 @@ import { RUNNING_VERSION } from '../../lib/daemon-code.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getProcessStartIdentitySync, killProcessTreeSync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { ruleRunsFile } from '../event-rules/run.js';
+import { RUNS_KEEP, retainedRow, ruleRunsFile } from '../event-rules/run.js';
 import type { RuleRow } from '../event-rules/types.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
@@ -17,6 +17,8 @@ import type { SubscriptionState } from './websocket.js';
 const FOREGROUND_POLL_MS = 1000;
 /** Waits for another `event-watch start` to finish writing its record. */
 const START_LOCK_TIMEOUT_MS = 5000;
+/** How long a stopped daemon may take to exit on Windows; past it the stop is reported as failed. */
+const EXIT_WAIT_MS = 2000;
 /** A rule session with no `done` row this long after its start is taken as lost with its watcher. */
 export const RULE_SESSION_LIMIT_MS = 61 * 60_000;
 
@@ -166,11 +168,11 @@ export function readRuleRuns(file: string = ruleRunsFile()): RuleRow[] {
   return rows;
 }
 
-/** The `copying` and `started` rows at or after `sinceMs` that have no `done` row, in file order. */
-function openRuleRuns(sinceMs: number): Extract<RuleRow, { type: 'copying' | 'started' }>[] {
-  const open = new Map<string, Extract<RuleRow, { type: 'copying' | 'started' }>>();
+/** The `copying`, `spawning` and `started` rows at or after `sinceMs` that have no `done` row, in file order. */
+function openRuleRuns(sinceMs: number): Extract<RuleRow, { type: 'copying' | 'spawning' | 'started' }>[] {
+  const open = new Map<string, Extract<RuleRow, { type: 'copying' | 'spawning' | 'started' }>>();
   for (const row of readRuleRuns()) {
-    if (row.type === 'copying' || row.type === 'started') {
+    if (row.type === 'copying' || row.type === 'spawning' || row.type === 'started') {
       if (Date.parse(row.at) >= sinceMs) open.set(row.run, row);
     } else if (row.type === 'done') {
       open.delete(row.run);
@@ -181,15 +183,12 @@ function openRuleRuns(sinceMs: number): Extract<RuleRow, { type: 'copying' | 'st
 
 /**
  * True while a rule session that started at or after `sinceMs` has no `done` row and has not yet passed
- * RULE_SESSION_LIMIT_MS. A session counts from its `copying` row, so a copy in progress blocks as a running session does.
+ * RULE_SESSION_LIMIT_MS. A session counts from its first row (`copying`, `spawning` or `started`), so a copy in progress blocks as a running session does.
  * Rows of an earlier watcher are not counted: a watcher that crashed leaves its rows open.
  */
 export function ruleSessionRunning(sinceMs: number, nowMs: number = Date.now()): boolean {
   return openRuleRuns(sinceMs).some((row) => nowMs - Date.parse(row.at) < RULE_SESSION_LIMIT_MS);
 }
-
-/** The cap of rule-runs.jsonl as run.ts writes it: 400 rows, with the truncated reads and the starts of today always kept. */
-const RULE_RUNS_KEEP = 400;
 
 /** The local day of a time, the key run.ts counts the day's starts by. */
 function localDay(ms: number): string {
@@ -197,39 +196,65 @@ function localDay(ms: number): string {
   return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
 }
 
-/** Writes a `done` row with reason `stopped` for each rule session of the watcher that has none. */
+/**
+ * Writes a `done` row with reason `stopped` for each rule session of the watcher that has none. The rows are kept as run.ts
+ * keeps them, so a copy in progress keeps its trace. A failed write is reported with the run it was for.
+ */
 function stopOpenRuleRuns(sinceMs: number): void {
   const now = Date.now();
   const day = localDay(now);
   const at = new Date(now).toISOString();
-  const retain = (value: unknown): boolean => {
-    const row = value as RuleRow;
-    return row.type === 'truncated' || (row.type === 'started' && localDay(Date.parse(row.at)) === day);
-  };
-  for (const row of openRuleRuns(sinceMs)) {
-    appendBoundedJsonl(
-      ruleRunsFile(),
-      { type: 'done', at, run: row.run, ok: false, reason: 'stopped' },
-      { keep: RULE_RUNS_KEEP, retain },
-    );
+  const retain = (value: unknown): boolean => retainedRow(value as RuleRow, day);
+  let run = '';
+  try {
+    for (const row of openRuleRuns(sinceMs)) {
+      run = row.run;
+      // claude may have started for a spawning or started row; a copy alone has not started it.
+      const spawned = row.type !== 'copying';
+      appendBoundedJsonl(ruleRunsFile(), { type: 'done', at, run, ok: false, reason: 'stopped', spawned }, { keep: RUNS_KEEP, retain });
+    }
+  } catch (error) {
+    throw new Error(`could not write the stop of rule run ${run} to ${ruleRunsFile()}: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+/** A small sleep the synchronous stop can wait in. */
+const SLEEP_CELL = new Int32Array(new SharedArrayBuffer(4));
+
+/** Waits up to `ms` for the process to exit; true when it has. */
+function exitedWithin(pid: number, ms: number): boolean {
+  const deadline = Date.now() + ms;
+  while (isProcessAlive(pid)) {
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(SLEEP_CELL, 0, 0, 50);
+  }
+  return true;
 }
 
 /**
  * SIGTERM to the live daemon and removal of its record. On Windows SIGTERM ends the process at once, without its
- * close(), so its process tree is killed here and its open rule sessions get their `done` rows.
+ * close(), so its process tree is killed here, the kill is checked, and its open rule sessions get their `done` rows.
+ * Throws when a Windows daemon is still alive after the kill: its record stays, so the next stop tries again.
  */
 export function stopBackground(): 'stopped' | 'not-running' {
   const record = readDaemonRecord();
   if (record === null) return 'not-running';
-  const alive = isDaemonAlive(record);
-  if (alive) {
-    if (process.platform === 'win32') killProcessTreeSync(record.pid, 'SIGKILL');
-    else process.kill(record.pid, 'SIGTERM');
+  if (!isDaemonAlive(record)) {
+    rmSync(eventWatchDaemonFile(), { force: true });
+    return 'not-running';
+  }
+  if (process.platform !== 'win32') {
+    process.kill(record.pid, 'SIGTERM');
+    rmSync(eventWatchDaemonFile(), { force: true });
+    return 'stopped';
+  }
+  killProcessTreeSync(record.pid, 'SIGKILL');
+  if (!exitedWithin(record.pid, EXIT_WAIT_MS)) {
+    throw new Error(`event-watch did not stop: pid ${record.pid} is still running; its record is kept`);
   }
   rmSync(eventWatchDaemonFile(), { force: true });
-  if (alive && process.platform === 'win32') stopOpenRuleRuns(Date.parse(record.startedAt));
-  return alive ? 'stopped' : 'not-running';
+  stopOpenRuleRuns(Date.parse(record.startedAt));
+  return 'stopped';
 }
 
 /**

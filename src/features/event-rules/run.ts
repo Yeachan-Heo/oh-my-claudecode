@@ -37,7 +37,7 @@ const READ_OVERLAP_MS = 10 * 60_000;
 const MAX_SESSIONS = 2;
 const SESSION_LIMIT_MS = 60 * 60_000;
 const START_TRIES = 3;
-const RUNS_KEEP = 400;
+export const RUNS_KEEP = 400;
 const OUTPUTS_KEEP = 50;
 const STOP_GRACE_MS = 5_000;
 const STOP_WAIT_MS = 2_000;
@@ -124,17 +124,22 @@ interface Outcome {
   readonly reason: string | null;
 }
 
-/** A process group of a session: its leader's pid and start identity, taken right after the spawn. */
+/** A process group of a session: its leader's pid and start identity, taken right after the spawn; null where the read failed. */
 interface Member {
   readonly pid: number;
-  readonly start: string;
+  readonly start: string | null;
 }
 
-/** A run that an earlier watcher opened and did not close. `member` is its process group, when the start row had one. */
+/**
+ * A run that an earlier watcher opened and did not close. `spawned` says claude may have started (a spawning or started row);
+ * `member` is its process group, when the started row had one.
+ */
 interface Orphan {
   readonly run: string;
   readonly rule: string;
+  readonly key: string;
   readonly at: number;
+  readonly spawned: boolean;
   readonly member: Member | null;
 }
 
@@ -185,28 +190,31 @@ function groupAlive(pid: number): boolean {
   }
 }
 
+/** Whether a process group is the run's: `own`, another process's `foreign`, or not tellable yet (`unknown`). */
+type Ownership = 'own' | 'foreign' | 'unknown';
+
 /**
- * Whether `member` is still the process group it was when it started. While the leader lives its start identity must match,
- * so a reused pid is never taken for the run. Once the leader is gone its group id is in use only while the group has members,
- * and those are the run's own. Windows has no groups: only the leader's identity counts there.
+ * Whether `member` is still the process group it was when it started. While the leader lives its start identity must match, so a
+ * reused pid is never taken for the run. A failed identity read while the leader lives is `unknown`: the group is checked again later.
+ * Once the leader is gone its group id is in use only while the group has members, and those are the run's own. Windows has no
+ * groups: only the leader's identity counts there. A member recorded without an identity cannot be verified, so it is `foreign`.
  */
-function ownsGroup(member: Member): boolean {
+function ownershipOf(member: Member): Ownership {
   const start = getProcessStartIdentitySync(member.pid);
-  if (process.platform === 'win32') return start === member.start;
-  if (start !== null) return start === member.start;
-  if (isProcessAlive(member.pid)) return false;
-  return groupAlive(member.pid);
+  if (start !== null) return start === member.start ? 'own' : 'foreign';
+  if (isProcessAlive(member.pid)) return member.start === null ? 'foreign' : 'unknown';
+  if (process.platform === 'win32') return 'foreign';
+  return groupAlive(member.pid) ? 'own' : 'foreign';
 }
 
-/** Signals the process group of a run, when it is still the run's. Windows ends the tree of the leader. */
-function signalOwnGroup(member: Member, signal: NodeJS.Signals): void {
-  if (!ownsGroup(member)) return;
+/** Signals the process group led by `pid`. Windows ends the tree of the leader. */
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
   if (process.platform === 'win32') {
-    killProcessTreeSync(member.pid, signal);
+    killProcessTreeSync(pid, signal);
     return;
   }
   try {
-    process.kill(-member.pid, signal);
+    process.kill(-pid, signal);
   } catch {
     // The group ended between the check and the signal.
   }
@@ -363,15 +371,20 @@ function failedOutcome(reason: string): Outcome & { readonly raw: string } {
   return { ok: false, text: '', raw: '', reason };
 }
 
-/** The runs of the rows that have no `done` row: copies and sessions that an earlier watcher did not close. */
+/**
+ * The runs of the rows that have no `done` row: copies, spawns and sessions that an earlier watcher did not close. A run with only
+ * a copy has not spawned claude; the others may have.
+ */
 function unfinishedRuns(rows: RuleRow[]): Orphan[] {
   const open = new Map<string, Orphan>();
   for (const row of rows) {
     if (row.type === 'copying') {
-      open.set(row.run, { run: row.run, rule: row.rule, at: Date.parse(row.at), member: null });
+      open.set(row.run, { run: row.run, rule: row.rule, key: row.key, at: Date.parse(row.at), spawned: false, member: null });
+    } else if (row.type === 'spawning') {
+      open.set(row.run, { run: row.run, rule: row.rule, key: row.key, at: Date.parse(row.at), spawned: true, member: null });
     } else if (row.type === 'started') {
-      const member = typeof row.pid === 'number' && typeof row.start === 'string' ? { pid: row.pid, start: row.start } : null;
-      open.set(row.run, { run: row.run, rule: row.rule, at: Date.parse(row.at), member });
+      const member = typeof row.pid === 'number' ? { pid: row.pid, start: row.start } : null;
+      open.set(row.run, { run: row.run, rule: row.rule, key: row.key, at: Date.parse(row.at), spawned: true, member });
     } else if (row.type === 'done') {
       open.delete(row.run);
     }
@@ -380,11 +393,53 @@ function unfinishedRuns(rows: RuleRow[]): Orphan[] {
 }
 
 /**
- * Rows the cap keeps whatever their age: truncated reads, and the copies and starts of `day`. The starts count the runs of that day;
- * the copies and starts together show that an event already has a run (see runOpenedFor).
+ * The runs that may have started claude: every run with a `started` row, and every run with a `spawning` row that no failed start
+ * closed with `spawned: false`. A run whose claude never started is not in the set.
  */
-function retainedRow(row: RuleRow, day: string): boolean {
-  return row.type === 'truncated' || ((row.type === 'copying' || row.type === 'started') && localDay(Date.parse(row.at)) === day);
+function spawnedRuns(rows: RuleRow[]): Set<string> {
+  const spawning = new Set<string>();
+  const started = new Set<string>();
+  for (const row of rows) {
+    if (row.type === 'spawning') spawning.add(row.run);
+    else if (row.type === 'started') started.add(row.run);
+    else if (row.type === 'done' && row.spawned === false) spawning.delete(row.run);
+  }
+  return new Set([...started, ...spawning]);
+}
+
+/**
+ * Runs per rule id that started on the local day of `now` and may have started claude, from `rows` and from `launched`, the runs
+ * this process spawned (their rows may be missing). A run counts once.
+ */
+export function runsTodayByRule(
+  rows: RuleRow[],
+  now: number,
+  launched: ReadonlyMap<string, { readonly ruleId: string; readonly at: number }> = new Map(),
+): Map<string, number> {
+  const day = localDay(now);
+  const spawned = spawnedRuns(rows);
+  const runs = new Map<string, string>();
+  for (const row of rows) {
+    if ((row.type === 'spawning' || row.type === 'started') && spawned.has(row.run) && localDay(Date.parse(row.at)) === day) {
+      runs.set(row.run, row.ruleId);
+    }
+  }
+  for (const [run, entry] of launched) {
+    if (localDay(entry.at) === day) runs.set(run, entry.ruleId);
+  }
+  const counts = new Map<string, number>();
+  for (const ruleId of runs.values()) counts.set(ruleId, (counts.get(ruleId) ?? 0) + 1);
+  return counts;
+}
+
+/**
+ * Rows the cap keeps whatever their age: truncated reads, and the rows of the day's runs. The rows of today's runs show whether an
+ * event already has a run, and how many runs the day has (see runOpenedFor and todayCounts).
+ */
+export function retainedRow(row: RuleRow, day: string): boolean {
+  if (row.type === 'truncated') return true;
+  if (row.type === 'failed') return false;
+  return localDay(Date.parse(row.at)) === day;
 }
 
 /** The repositories whose last read failed, as the status file holds them. A missing or unreadable file has none. */
@@ -417,6 +472,8 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const startTries = new Map<string, number>();
   const running = new Map<string, Session>();
   const groups = new Map<number, Member>();
+  /** The runs this process spawned, by run id, with their rule id and start: kept even when their rows could not be written. */
+  const launchedHere = new Map<string, { ruleId: string; at: number }>();
   const orphans: Orphan[] = unfinishedRuns(readRows());
   const announced = new Set<string>();
   let closed = false;
@@ -440,25 +497,33 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     return readJsonlRows(runsFile) as RuleRow[];
   }
 
-  /** Runs started today per rule name, counted from the file on every drain, so a restarted watcher keeps the day's count. */
+  /**
+   * Runs of today per rule id that may have started claude, from the file and from this process. A run counts once. This process
+   * remembers the runs it spawned, so a row that failed to write does not lift the limit.
+   */
   function todayCounts(now: number): Map<string, number> {
     const day = localDay(now);
-    const counts = new Map<string, number>();
-    for (const row of readRows()) {
-      if (row.type === 'started' && localDay(Date.parse(row.at)) === day) counts.set(row.rule, (counts.get(row.rule) ?? 0) + 1);
+    for (const [run, entry] of launchedHere) {
+      if (localDay(entry.at) !== day) launchedHere.delete(run);
     }
-    return counts;
+    return runsTodayByRule(readRows(), now, launchedHere);
   }
 
   /**
-   * Whether the runs file already holds a copy or a start of this rule for this event. The copy row is written before claude
-   * starts, so a watcher that died after its start left that row while its claim was still pending, and the event is not run
-   * again. A failed start of this watcher left only a copy with no session, so its retry still runs.
+   * Whether the runs file already holds a spawn or a start of this rule for this event that may have started claude. The spawning
+   * row is written before claude starts, so a watcher that died after it left that row while its claim was still pending, and the
+   * event is not run again. A failed start of this watcher closed its run with `spawned: false`, so its retry still runs.
    */
   function runOpenedFor(item: Queued): boolean {
     if (startTries.has(claimKeyOf(item))) return false;
-    return readRows().some(
-      (row) => (row.type === 'copying' || row.type === 'started') && row.rule === item.active.rule.name && row.key === item.event.key,
+    const rows = readRows();
+    const spawned = spawnedRuns(rows);
+    return rows.some(
+      (row) =>
+        (row.type === 'spawning' || row.type === 'started') &&
+        row.ruleId === item.active.rule.id &&
+        row.key === item.event.key &&
+        spawned.has(row.run),
     );
   }
 
@@ -618,6 +683,13 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       await discard();
       return null;
     }
+    // The spawning row comes before claude starts: a watcher that dies after it does not run the event again. A failed write starts nothing.
+    try {
+      appendRow({ type: 'spawning', at: new Date(clock()).toISOString(), run, ruleId: rule.id, rule: rule.name, key: event.key });
+    } catch (error) {
+      await discard();
+      throw new Error(`cannot write the runs file (${codeOrMessage(error)})`);
+    }
     const cwd = worktree ?? target.cwd;
     const env = sessionEnv(target.access);
     const spawn: { pid?: number } = {};
@@ -658,10 +730,20 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     }
   }
 
-  /** A start that failed: its run is closed with a `done` row, the claim is released, and after START_TRIES the event is failed. */
+  /** Sends a notice that a run failed. */
+  function notifyFailure(rule: string, subject: string, reason: string): void {
+    void notify(`Rule ${rule} failed for ${subject}: ${reason}. Details: omc event-rules runs`).catch((error: unknown) =>
+      log(`[event-rules] notice not sent: ${messageOf(error)}`),
+    );
+  }
+
+  /**
+   * A start that failed: its run is closed with a `done` row that says claude did not start, the claim is released, and after
+   * START_TRIES the event is failed.
+   */
   function startFailed(item: Queued, key: string, run: string, reason: string): void {
     releaseEventId(key, stateDir, clock());
-    safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason });
+    safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason, spawned: false });
     const tries = (startTries.get(key) ?? 0) + 1;
     log(`[event-rules] ${item.active.rule.name}: cannot start for ${subjectOf(item.event)}: ${reason} (try ${tries} of ${START_TRIES})`);
     if (tries < START_TRIES) {
@@ -672,10 +754,8 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     removeItem(item);
     recordDelivered(key, clock());
     const at = new Date(clock()).toISOString();
-    safeAppend({ type: 'failed', at, rule: item.active.rule.name, key: item.event.key, reason });
-    void notify(`Rule ${item.active.rule.name} failed for ${subjectOf(item.event)}: ${reason}. Details: omc event-rules runs`).catch(
-      (error: unknown) => log(`[event-rules] notice not sent: ${messageOf(error)}`),
-    );
+    safeAppend({ type: 'failed', at, ruleId: item.active.rule.id, rule: item.active.rule.name, key: item.event.key, reason });
+    notifyFailure(item.active.rule.name, subjectOf(item.event), reason);
   }
 
   function complete(session: Session, outcome: Outcome & { readonly raw?: string }): void {
@@ -699,6 +779,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       ok: outcome.ok,
       ...(outcome.costUsd === undefined ? {} : { costUsd: outcome.costUsd }),
       reason: outcome.ok ? null : reason,
+      spawned: true,
     });
     if (outcome.ok) {
       log(`[event-rules] ${session.rule}: run ${short} finished`);
@@ -706,29 +787,34 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     }
     log(`[event-rules] ${session.rule}: run ${short} failed: ${reason}`);
     if (reason === 'stopped') return;
-    void notify(`Rule ${session.rule} failed for ${session.subject}: ${reason}. Details: omc event-rules runs`).catch(
-      (error: unknown) => log(`[event-rules] notice not sent: ${messageOf(error)}`),
-    );
+    notifyFailure(session.rule, session.subject, reason);
   }
 
-  /** Starts one session for a queued event. Returns true when claude has spawned. */
-  async function startRun(item: Queued, key: string): Promise<boolean> {
+  /** Starts one session for a queued event. */
+  async function startRun(item: Queued, key: string): Promise<void> {
     const run = randomUUID();
     const short = run.slice(0, 8);
-    // The marker comes before the copy: a stop during the copy and the daemon see the run as open.
-    safeAppend({ type: 'copying', at: new Date(clock()).toISOString(), run, rule: item.active.rule.name, key: item.event.key });
+    // The copying row comes before the copy. It blocks nothing: a run that stops or fails during the copy is started again.
+    safeAppend({
+      type: 'copying',
+      at: new Date(clock()).toISOString(),
+      run,
+      ruleId: item.active.rule.id,
+      rule: item.active.rule.name,
+      key: item.event.key,
+    });
     let launched: Launched | null;
     try {
       launched = await launch(item, run, short);
     } catch (error) {
       startFailed(item, key, run, messageOf(error));
-      return false;
+      return;
     }
     if (launched === null) {
       releaseEventId(key, stateDir, clock());
       removeItem(item);
-      safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason: 'stopped' });
-      return false;
+      safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason: 'stopped', spawned: false });
+      return;
     }
     const { active, event } = item;
     const { sessionId, cwd, worktree, pid, finished } = launched;
@@ -736,9 +822,9 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     const start = pid === undefined ? null : getProcessStartIdentitySync(pid);
     const session: Session = { run, rule: active.rule.name, subject: subjectOf(event), pid, finished: false };
     running.set(run, session);
-    if (pid !== undefined && start !== null) groups.set(pid, { pid, start });
+    if (pid !== undefined) groups.set(pid, { pid, start });
     if (pid !== undefined && start === null) {
-      log(`[event-rules] ${active.rule.name}: cannot read the start of pid ${pid}; run ${short} cannot be stopped by its pid`);
+      log(`[event-rules] ${active.rule.name}: cannot read the start of pid ${pid}; run ${short} is recorded without an identity`);
     }
     void finished.then(
       (result) => complete(session, outcomeOf(result)),
@@ -746,11 +832,12 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     );
     removeItem(item);
     startTries.delete(key);
-    recordDelivered(key, now);
+    launchedHere.set(run, { ruleId: active.rule.id, at: now });
     safeAppend({
       type: 'started',
       at: new Date(now).toISOString(),
       run,
+      ruleId: active.rule.id,
       rule: active.rule.name,
       key: event.key,
       title: event.title,
@@ -760,42 +847,53 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       pid: pid ?? null,
       start,
     });
+    recordDelivered(key, now);
     log(`[event-rules] ${active.rule.name}: started run ${short} for ${session.subject}`);
-    return true;
   }
 
-  /** Runs of an earlier watcher: a live one within the time limit still counts against MAX_SESSIONS; the others are closed. */
+  /**
+   * Runs of an earlier watcher. A run whose group is live within the time limit still counts against MAX_SESSIONS; a run whose
+   * identity cannot be read while its leader lives stays open until the next check; a run past the time limit is killed and reported.
+   */
   function settleOrphans(now: number): void {
     for (const orphan of [...orphans]) {
       const { member } = orphan;
-      if (member !== null && ownsGroup(member)) {
-        if (now - orphan.at < SESSION_LIMIT_MS) continue;
-        signalOwnGroup(member, 'SIGKILL');
-        finishOrphan(orphan, `timed out after ${SESSION_LIMIT_MS / 60_000} min`, now);
-      } else {
+      if (member === null) {
         finishOrphan(orphan, 'stopped', now);
+        continue;
       }
+      const ownership = ownershipOf(member);
+      if (ownership === 'unknown') continue;
+      if (ownership === 'foreign') {
+        finishOrphan(orphan, 'stopped', now);
+        continue;
+      }
+      if (now - orphan.at < SESSION_LIMIT_MS) continue;
+      signalGroup(member.pid, 'SIGKILL');
+      const reason = `timed out after ${SESSION_LIMIT_MS / 60_000} min`;
+      finishOrphan(orphan, reason, now);
+      notifyFailure(orphan.rule, orphan.key, reason);
     }
   }
 
+  /** Closes an orphan with a `done` row. `spawned` comes from its rows: a run with a spawning row may have started claude. */
   function finishOrphan(orphan: Orphan, reason: string, now: number): void {
     orphans.splice(orphans.indexOf(orphan), 1);
     log(`[event-rules] ${orphan.rule}: run ${orphan.run.slice(0, 8)} of an earlier watcher ended: ${reason}`);
-    safeAppend({ type: 'done', at: new Date(now).toISOString(), run: orphan.run, ok: false, reason });
+    safeAppend({ type: 'done', at: new Date(now).toISOString(), run: orphan.run, ok: false, reason, spawned: orphan.spawned });
   }
 
-  /** Forgets the groups of finished sessions that have no member left. The groups of running sessions are kept. */
+  /** Forgets the groups of finished sessions that have no member left. The groups of running sessions and unverified groups are kept. */
   function pruneGroups(): void {
     const busy = new Set([...running.values()].map((session) => session.pid));
     for (const member of [...groups.values()]) {
-      if (busy.has(member.pid) || ownsGroup(member)) continue;
+      if (busy.has(member.pid) || ownershipOf(member) !== 'foreign') continue;
       groups.delete(member.pid);
     }
   }
 
   async function drain(): Promise<void> {
     queue.sort((a, b) => Date.parse(a.event.at) - Date.parse(b.event.at) || a.event.key.localeCompare(b.event.key));
-    const counts = todayCounts(clock());
     for (const item of [...queue]) {
       if (closed || running.size + orphans.length >= MAX_SESSIONS) return;
       const now = clock();
@@ -803,8 +901,8 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
         removeItem(item);
         continue;
       }
-      const { name, maxRunsPerDay } = item.active.rule;
-      if ((counts.get(name) ?? 0) >= maxRunsPerDay) continue;
+      const { id, name, maxRunsPerDay } = item.active.rule;
+      if ((todayCounts(now).get(id) ?? 0) >= maxRunsPerDay) continue;
       const key = claimKeyOf(item);
       const claim = claimEventId(key, stateDir, now);
       if (claim === 'delivered') {
@@ -819,7 +917,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
         log(`[event-rules] ${name}: ${subjectOf(item.event)} already has a run in the runs file; it is not started again`);
         continue;
       }
-      if (await startRun(item, key)) counts.set(name, (counts.get(name) ?? 0) + 1);
+      await startRun(item, key);
     }
   }
 
@@ -864,14 +962,24 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     return inTick;
   }
 
+  /**
+   * Signals the group of a run. A session of this watcher whose leader has not ended is signaled without reading its identity;
+   * any other group only while its identity still matches.
+   */
+  function signalRun(member: Member, signal: NodeJS.Signals): void {
+    const live = [...running.values()].some((session) => session.pid === member.pid);
+    if (!live && ownershipOf(member) !== 'own') return;
+    signalGroup(member.pid, signal);
+  }
+
   async function close(): Promise<void> {
     if (closed) return;
     closed = true;
     closing = true;
     if (inTick) await inTick;
-    for (const member of groups.values()) signalOwnGroup(member, 'SIGTERM');
+    for (const member of groups.values()) signalRun(member, 'SIGTERM');
     if (groups.size > 0) await sleep(STOP_GRACE_MS);
-    for (const member of groups.values()) signalOwnGroup(member, 'SIGKILL');
+    for (const member of groups.values()) signalRun(member, 'SIGKILL');
     await waitUntil(() => running.size === 0, STOP_WAIT_MS);
     for (const session of [...running.values()]) complete(session, failedOutcome('stopped'));
   }

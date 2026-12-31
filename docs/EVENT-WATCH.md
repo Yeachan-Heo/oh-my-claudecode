@@ -110,8 +110,14 @@ A rule runs only when it is on and a watcher runs it:
   no action replace a rules-only watcher. They stop it, wait up to 10 seconds for it to
   exit, and then run the full watcher. They refuse while a rule session runs or its copy
   is being made; try again once `omc event-rules runs` shows that session as finished.
-- When `disable` or `remove` leaves no rule on, a rules-only watcher is stopped. While one
-  of its sessions runs, it stays, and the command that stops it is printed.
+- When `disable` or `remove` leaves no rule on, a rules-only watcher is stopped. While a
+  rule session runs, it stays, and the command that stops it is printed. That includes a
+  session an earlier watcher left open and this watcher took over, until its time limit
+  passes. A watcher that also runs the watchers is left alone.
+- To restart a rules-only watcher, for example after an update, run `omc event-watch stop`
+  and then `omc event-watch start --rules-only`, both with `OMC_EVENT_WATCH=1`. Do not
+  disable and enable the rule to restart it: `enable` stamps a new `enabledAt`, so events
+  from before that moment are not run.
 
 `add`, `test` and `enable` need `OMC_EVENT_WATCH=1` (exactly `1`). `list`, `runs`,
 `disable` and `remove` work without it.
@@ -257,11 +263,16 @@ and URL.
 - A CI result counts only when a second read at least 60 seconds later gives the same
   result. A commit and branch runs once per result: a change from failed to passed runs
   again.
-- When the session cannot start, the watcher tries again, up to three tries in all. Then
-  it records `failed to start` and sends a notice.
+- When the session cannot start (the copy fails, the runs file cannot be written, or claude
+  does not spawn), the event is tried again on a later tick: the copy made for it is removed,
+  its claim is released, and the try starts a new copy and a new run. After three failed tries
+  the watcher records a `failed` row, shown as `failed to start`, and sends a notice. The event
+  is not tried again.
 - A failed or timed out run sends a notice when a notification platform is set:
   `Rule <name> failed for #12: <reason>. Details: omc event-rules runs`. A run stopped
-  with the watcher sends none.
+  with the watcher sends none. A run of an earlier watcher that the next watcher times out
+  (`timed out after 60 min`) sends one; a run of an earlier watcher that ends as `stopped`
+  sends none.
 - When GitHub cannot be read (gh missing, not logged in, or an API error), the watcher
   keeps running. The reason goes to `event-watch/rule-status.json`, and `list` shows it.
 - A watcher started with `--gh` is different: when gh is later logged out or removed, its
@@ -271,8 +282,11 @@ and URL.
   24 hours for each repository and event kind. `runs` shows it as `More events than one
   read can hold; older ones were skipped.`
 - While a watcher starts a run, no other watcher takes the same event, however long the
-  copy takes. If the watcher's process ends first, the event is free again, at the
-  earliest 2 minutes after the start began.
+  copy takes. If the watcher stops or crashes during the copy, the next watcher runs the
+  event again. The watcher writes a `spawning` row right before it starts claude, and a
+  `started` row once claude has spawned. From the `spawning` row on, the event is not run
+  again after a restart, even if claude never got to start. The only exception is a run
+  closed with a `done` row that says `spawned: false`, which is what a failed start writes.
 - `disable` does not stop a session that is running.
 - Stopping the watcher (`omc event-watch stop`) ends its sessions. On Linux and macOS:
   SIGTERM first, then SIGKILL after 5 seconds. On Windows, the watcher's process tree,
@@ -280,7 +294,7 @@ and URL.
 - A watcher that stops without closing its runs (a crash, a power loss, SIGKILL) leaves
   them open. The next watcher closes them. A run whose session is still alive counts
   against the 2 sessions until it is 60 minutes old; then the session is killed and the
-  run fails with `timed out after 60 min`. A run whose session is gone fails with
+  run fails with `timed out after 60 min` and a notice is sent. A run whose session is gone fails with
   `stopped`, and so does a run that was still copying; its copy and branch stay on disk.
   Stopping the next watcher does not end a session it took over.
 
@@ -288,20 +302,22 @@ and URL.
 
 `omc event-rules runs` shows the last 20 entries, oldest first; `omc event-rules runs
 <name>` shows the runs of one rule. Each run shows its start time, rule and title, its
-outcome, the reply of the session, and a line that opens the session:
-
-```
-cd <directory> && claude --resume <session-id>
-```
+outcome, the reply of the session, and the commands that open the session. On Linux and
+macOS it is one line, `cd '<directory>' && claude --resume <session-id>`. On Windows it is
+two lines, run in cmd or in PowerShell: `pushd "<directory>"`, then
+`claude --resume <session-id>`. `pushd` also changes the drive, which `cd` does not in cmd.
 
 The outcome is `running`, `ok` or `failed` with the reason, followed by the cost in
 dollars when claude reports one. A run with no end row 61 minutes after its start shows
 `unknown (the watcher stopped)`. A run is listed once its session has started, so a run
 whose copy is still being made is not shown. A run that could not start shows `failed to
 start` with the reason. The replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`. The
-`rule-runs.jsonl` file keeps the newest 400 rows, except that the starts of today and the
-`truncated` reads are always kept. It is trimmed once more than 800 of the other rows are
-in it, so on a busy day it can hold more than 400 lines.
+`rule-runs.jsonl` file keeps the newest 400 rows of the other kinds (finished runs and
+failed starts). The `truncated` reads are always kept, and so are the `copying`,
+`spawning`, `started` and `done` rows of the current day. It is trimmed once more than 800 of the other rows are
+in it, so on a busy day it can hold more than 400 lines. Each `done` row has `spawned`: `true` when
+claude may have started (the run had a `spawning` or `started` row), and `false` when it never
+did, as with a failed start or a copy that was stopped before its `spawning` row.
 
 ### What `test` reads
 
@@ -397,6 +413,7 @@ Environment=OMC_EVENT_WATCH=1
 Environment=OMC_TELEGRAM=1
 ExecStart=omc event-watch start --foreground --git %h/src/app --gh owner/app --gh-status
 Restart=on-failure
+RestartSec=60
 
 [Install]
 WantedBy=default.target
@@ -404,12 +421,16 @@ WantedBy=default.target
 
 Then `systemctl --user enable --now omc-event-watch`.
 
+`RestartSec=60` makes a refused start wait a minute before the next try. Without it
+systemd retries after 100 milliseconds, and five tries within ten seconds leave the unit
+in the `failed` state for good.
+
 `enable` checks only whether a watcher is running. While the service runs, `enable`
 starts no second process. It cannot see whether the unit is installed. If the service
 is stopped when you enable a rule, `enable` starts a rules-only watcher; starting the
 service then replaces it with the full watcher. If a rule session is running at that
 moment, the service refuses to replace the watcher and exits with code 1; its message
-says so.
+says so, and the service tries again a minute later.
 
 A user service starts in `$HOME`, which is not a repository. Pass `--git` with each
 repository to watch: without it the watcher uses the current directory, and `start`
