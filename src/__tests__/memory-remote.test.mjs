@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { flushRemoteSpool, loadRemoteIngestConfig } from '../lib/memory-provider/remote-ingest.ts';
+import { flushRemoteSpool, loadRemoteIngestConfig, refusedKeyNameNotice } from '../lib/memory-provider/remote-ingest.ts';
 
 const PACKAGE_ROOT = process.cwd();
 const NODE = process.execPath;
@@ -139,6 +139,12 @@ function spoolLines(cwd) {
 // The hash by which the spool state names a line.
 function lineSha(line) {
   return createHash('sha256').update(line).digest('hex');
+}
+
+// The systemMessage the observation hook printed, or null when it printed nothing.
+function systemMessageOf(stdout) {
+  const text = stdout.trim();
+  return text === '' ? null : JSON.parse(text).systemMessage;
 }
 
 // The untrusted envelope line that SessionStart adds to additionalContext.
@@ -817,6 +823,74 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'test-remote-key' })).toBeNull();
     expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'TEST_REMOTE_KEY', TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
     expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' })).toBeNull();
+  });
+
+  it('names a refused key variable in the notice, never its value; nothing for an accepted name or the switch off', () => {
+    const base = ingestEnv('https://ingest.example.com');
+    expect(refusedKeyNameNotice(base)).toBeNull();
+    expect(refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_INGEST: '', OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN' })).toBeNull();
+    const refused = refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' });
+    expect(refused).toContain('"GITHUB_TOKEN"');
+    expect(refused).not.toContain('test-remote-key');
+    // A key pasted into the name setting names no variable, so it stays out of the notice.
+    const pasted = refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'pasted-test-value' });
+    expect(pasted).toContain('does not name a variable');
+    expect(pasted).not.toContain('pasted-test-value');
+  });
+
+  it('shows the refused key name once per session through the hook, and never its value', async () => {
+    const cwd = tempDir('remote-name-');
+    const env = {
+      ...ingestEnv('https://ingest.example.com'),
+      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
+      OMC_TEST_REMOTE_KEY: 'test-remote-key',
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-config-'),
+    };
+    const first = await runObservation(bashPayload(cwd, 'name-1', 'tu-name-1', 'echo one'), env);
+    expect(first.status).toBe(0);
+    expect(systemMessageOf(first.stdout)).toContain('OMC_MEMORY_REMOTE_KEY_ENV names "OMC_TEST_REMOTE_KEY"');
+    expect(first.stdout + first.stderr).not.toContain('test-remote-key');
+    const again = await runObservation(bashPayload(cwd, 'name-1', 'tu-name-2', 'echo two'), env);
+    expect(again.status).toBe(0);
+    expect(again.stdout.trim()).toBe('');
+    const otherSession = await runObservation(bashPayload(cwd, 'name-2', 'tu-name-3', 'echo three'), env);
+    expect(systemMessageOf(otherSession.stdout)).toContain('"OMC_TEST_REMOTE_KEY"');
+    expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('names no variable in the notice for a value pasted into the name setting', async () => {
+    const cwd = tempDir('remote-pasted-');
+    const env = {
+      ...ingestEnv('https://ingest.example.com'),
+      OMC_MEMORY_REMOTE_KEY_ENV: 'pasted-test-value',
+      CLAUDE_CONFIG_DIR: tempDir('remote-pasted-config-'),
+    };
+    const hook = await runObservation(bashPayload(cwd, 'pasted-1', 'tu-pasted', 'echo pasted'), env);
+    expect(hook.status).toBe(0);
+    expect(systemMessageOf(hook.stdout)).toContain('OMC_MEMORY_REMOTE_KEY_ENV does not name a variable');
+    expect(hook.stdout + hook.stderr).not.toContain('pasted-test-value');
+  });
+
+  it('shows no notice for a key name in the OMC_MEMORY_ form, and none while the switch is off', async () => {
+    const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
+    const cwd = tempDir('remote-name-ok-');
+    const accepted = await runObservation(bashPayload(cwd, 'name-ok', 'tu-name-ok', 'echo ok'), {
+      ...ingestEnv(server.url),
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-ok-config-'),
+    });
+    expect(accepted.status).toBe(0);
+    expect(accepted.stdout.trim()).toBe('');
+    expect(server.requests.length).toBe(1);
+
+    const off = await runObservation(bashPayload(cwd, 'name-off', 'tu-name-off', 'echo off'), {
+      OMC_MEMORY_REMOTE_INGEST: '',
+      OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN',
+      GITHUB_TOKEN: 'test-remote-key',
+      OMC_MEMORY_REMOTE_URL: 'https://ingest.example.com',
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-off-config-'),
+    });
+    expect(off.status).toBe(0);
+    expect(off.stdout.trim()).toBe('');
   });
 
   it('a flush with disableExternalLLM sends nothing to a remote address and leaves the spool as it was', async () => {

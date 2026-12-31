@@ -53,6 +53,8 @@ const RETRY_AFTER_DEFAULT_S = 60;
 // The key variable must carry the OMC_MEMORY_ prefix, as the judge key does (JUDGE_KEY_NAME in judge.ts): project settings can set
 // any variable, and a name outside the prefix (OMC_TELEGRAM_BOT_TOKEN, GITHUB_TOKEN) would send another tool's token to the remote address.
 const KEY_ENV_NAME = /^OMC_MEMORY_[A-Z0-9_]+$/;
+// A name the notice may print: a plain identifier, so no control character reaches the terminal.
+const PLAIN_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 export interface RemoteIngestConfig {
   /** Origin of the service (scheme, host, port). */
@@ -72,6 +74,21 @@ export function loadRemoteIngestConfig(env: NodeJS.ProcessEnv = process.env): Re
   if (url.username !== '' || url.password !== '') return null;
   const key = String(env[keyEnv] ?? '').trim();
   return key === '' ? null : { origin: url.origin, key };
+}
+
+/**
+ * The notice for a key variable name that KEY_ENV_NAME refuses, or null when the switch is off, the name is empty or the name is
+ * accepted. The notice names the variable only when that variable is set and its name is a plain identifier: a key pasted into the
+ * name setting names no variable, so it never reaches the notice. The value of the variable is never read.
+ */
+export function refusedKeyNameNotice(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() !== '1') return null;
+  const keyEnv = String(env.OMC_MEMORY_REMOTE_KEY_ENV ?? '').trim();
+  if (keyEnv === '' || KEY_ENV_NAME.test(keyEnv)) return null;
+  const what = PLAIN_NAME.test(keyEnv) && Object.hasOwn(env, keyEnv)
+    ? `OMC_MEMORY_REMOTE_KEY_ENV names "${keyEnv}", which does not match OMC_MEMORY_[A-Z0-9_]+`
+    : 'OMC_MEMORY_REMOTE_KEY_ENV does not name a variable of the form OMC_MEMORY_[A-Z0-9_]+ (its value is not shown)';
+  return `[omc observation-capture] remote spool: ${what}. No event is sent. Store the key under a name that starts with OMC_MEMORY_ and set OMC_MEMORY_REMOTE_KEY_ENV to that name.`;
 }
 
 /** One envelope of the spool: the platform, the event, the project, the session and the sanitized payload. */
@@ -517,7 +534,8 @@ function acquireSpoolLock(root: string, deadline: number): FileLockHandle | null
 /**
  * One captured tool call: queued in the inbox, then sent as far as the capture budget allows by the holder of the spool lock.
  * Off-record sessions, disableExternalLLM, a call whose secrets cannot be masked and an envelope over ENVELOPE_BYTES write no
- * envelope. Never throws.
+ * envelope. Returns the notice of a refused key variable name (refusedKeyNameNotice) when that is why nothing is captured, and
+ * null otherwise. Never throws.
  */
 export async function captureRemoteEvent(input: {
   payload: unknown;
@@ -525,24 +543,24 @@ export async function captureRemoteEvent(input: {
   env?: NodeJS.ProcessEnv;
   now?: number;
   fetchImpl?: typeof fetch;
-}): Promise<void> {
+}): Promise<string | null> {
   try {
     const config = loadRemoteIngestConfig(input.env ?? process.env);
-    if (config === null) return;
+    if (config === null) return refusedKeyNameNotice(input.env ?? process.env);
     const now = input.now ?? Date.now();
     const deadline = Date.now() + CAPTURE_BUDGET_MS;
     // The project is the git top level of the directory, as the state root is: a hook run in a subdirectory writes to the
     // spool of the repository and names the same project.
     const root = getWorktreeRoot(input.root) ?? input.root;
     // The security policy that keeps data on this machine queues nothing.
-    if (isExternalLLMDisabled(root)) return;
+    if (isExternalLLMDisabled(root)) return null;
     // As the other captures: nothing while the stored secrets cannot be read or the output of the call is withheld.
     const secrets = loadSecretLiterals((input.payload as { tool_input?: unknown } | null)?.tool_input);
-    if (secrets.notice !== '' || secrets.withheld !== '') return;
+    if (secrets.notice !== '' || secrets.withheld !== '') return null;
     const envelope = remoteEnvelopeOf(input.payload, root, now, secrets.literals);
-    if (envelope === null) return;
+    if (envelope === null) return null;
     // An off-record session (OMC_OFF_RECORD=1 and its marker) sends nothing.
-    if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return;
+    if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return null;
     const line = JSON.stringify(envelope);
     if (Buffer.byteLength(line, 'utf8') > ENVELOPE_BYTES) {
       // Every row of dropped.jsonl is written under the spool lock. Without the lock in time the row is not written; the envelope
@@ -555,18 +573,20 @@ export async function captureRemoteEvent(input: {
           releaseFileLockSync(rowLock);
         }
       }
-      return;
+      return null;
     }
     queueEnvelope(root, line);
     const lock = acquireSpoolLock(root, deadline);
     // No lock in time: another hook holds it and merges this envelope into the spool, or the next call does.
-    if (lock === null) return;
+    if (lock === null) return null;
     try {
       await flushRemoteSpool(root, config, now, input.fetchImpl ?? fetch, deadline, input.env ?? process.env);
     } finally {
       releaseFileLockSync(lock);
     }
+    return null;
   } catch {
     // The capture never fails: a broken spool or a refused send leaves the tool call untouched.
+    return null;
   }
 }
