@@ -140,7 +140,7 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | `SilentUpdateConfig`, `hasPendingUpdateRestart`, `clearPendingUpdateRestart`, `getPendingUpdateVersion` (internal: not exported from the package root or its exports map) | no replacement; removed in the next major | #5444 |
 | `LEGACY_TEAM_MCP_TOOLS` | use `omc team api` operations; removed in the next major | #5445 |
 | `LayoutStabilizer`, `LayoutStabilizerOptions`, `mergeAllWorkerBranches`, `buildLegacyTeamDeprecationHint`, `checkLeaderStaleness`, `maybeNudgeLeader`, `TmuxRunner` | no replacement; removed in the next major | #5445 |
-| `scaleUp`, `scaleDown` | no replacement; removed in the next major | #5446 |
+| `scaleUp` | no replacement; removed in the next major | #5446 |
 | `startTeam` | `omc team --task "<task>"`; removed in the next major | #5449 |
 | `monitorTeam` | `omc team status <team-name>`; removed in the next major | #5449 |
 | `shutdownTeam` | `omc team shutdown <team-name>`; removed in the next major | #5449 |
@@ -327,9 +327,23 @@ identity path.
 The legacy mutation exports `watchdogCliWorkers`, `spawnWorkerForTask`,
 `killWorkerPane`, `assignTask`, and `killWorkerPanes` have been removed. Use the instance-bound v2
 startup, dispatch, recovery, and shutdown APIs instead. The scaling entries are the
-`scaleUp` and `scaleDown` functions exported from the team module; they are deprecated with
-no supported replacement and are removed in the next major. They run only with
-`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. With `OMC_TEAM_SKIP_READY_WAIT=1`,
+`scaleUp` function exported from the team module; it is deprecated with no supported replacement
+and is removed in the next major. It runs only with `OMC_TEAM_SCALING_ENABLED=1`, and no command
+or skill starts it. `OMC_TEAM_SCALING_ENABLED` gates `scaleUp` only. `scaleDown` is not deprecated
+and is not gated by that variable: `omc team release` runs it to remove one worker, or the last
+one. A release removes the worker's pane. It leaves and gives back:
+
+- Leaves: a worktree with unsaved work (`worktree_dirty`, `worktree_unmerged`, `agents_dirty` or
+  `worktree_preserve_incomplete`) stays on disk with its branch and is reported as kept; with
+  `OMC_PRESERVE_DIRTY=1` its changes are copied out first and the worktree is removed instead. Each
+  worker also gets a release archive, `.omc/state/team/<team>/releases/<worker>-<operation_id>.json`.
+  A worktree the team created, without unsaved work, is removed with its branch; a worktree that
+  existed before the team is left on disk.
+- Gives back: the tasks the worker owned that are `in_progress`, `pending` or `blocked` lose their
+  owner and claim and go back to the queue. A `blocked` task stays `blocked` until its dependencies
+  finish. `failed` and `completed` tasks are not changed, and no failure is counted.
+
+A release that stops partway is run again with the same command. With `OMC_TEAM_SKIP_READY_WAIT=1`,
 `scaleUp` does not wait for a CMUX pane to become ready (it never waits for a tmux pane); the switch
 goes away with `scaleUp`. `OMC_TEAM_READY_TIMEOUT_MS` sets the length of that wait. The former
 `done.json` watchdog, five automatic pane-death retries, lowest-index scheduling,

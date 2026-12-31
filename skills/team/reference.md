@@ -372,6 +372,19 @@ When a worker reports that its claim expired, check its work first. To put the t
 2. Lead reassigns orphaned tasks to remaining workers
 3. If needed, spawn a replacement teammate with `Task(name="worker-N", subagent_type="...")`
 
+### Releasing One Worker
+
+`omc team release <team-name> <worker> [--force]` takes one worker out of a running `omc team` and leaves the others running. Use it when one worker keeps failing and the rest of the team is fine; `omc team shutdown` closes the whole team.
+
+- Without `--force`, it waits up to 30 s for the worker to become idle or done, then removes it anyway.
+- Its tasks that are `in_progress`, `pending` or `blocked` lose their owner and go back to the queue; `blocked` tasks stay blocked until their dependencies finish. `failed` and `completed` tasks are unchanged and no failure is counted. For each returned task the command prints the `omc team api send-message` call that gives it to a running worker, or says that no running worker can take it.
+- A worktree with unsaved work (`worktree_dirty`, `worktree_unmerged`, `agents_dirty`, `worktree_preserve_incomplete`) stays on disk with its branch, and the command prints its path. A worktree the team created, without unsaved work, is removed with its branch.
+- Each release writes `.omc/state/team/<team>/releases/<worker>-<operation_id>.json` and prints its path.
+- The last worker can be released. The command then says to stop the team with `omc team shutdown`.
+- It refuses to run inside a worker process (`leader_only`).
+- A release that stops partway is finished by running the same command again. Until it is finished, a release of any other worker is refused with `release_unfinished`.
+- `OMC_TEAM_SCALING_ENABLED` does not gate this command. It gates only `scaleUp`.
+
 ## Team + Ralph Composition
 
 When the user invokes `/team ralph`, team mode wraps itself in Ralph's persistence loop. This provides:

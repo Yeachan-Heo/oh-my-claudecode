@@ -915,6 +915,48 @@ export async function releaseRecoveryReservation(taskId: string, recoveryId: str
   return lock.ok ? lock.value : { ok: false, error: 'claim_conflict' };
 }
 
+export type ReturnReleasedWorkerDeps = Pick<ClaimTaskDeps, 'teamName' | 'cwd' | 'readTask' | 'withTaskClaimLock' | 'normalizeTask' | 'taskFilePath' | 'writeAtomic'> & {
+  listTaskIds: () => Promise<string[]>;
+};
+
+export type ReturnReleasedWorkerResult =
+  | { ok: true; taskIds: string[] }
+  | { ok: false; taskId: string };
+
+/**
+ * Takes back the tasks of a worker that is being released. Each in_progress, pending or blocked task
+ * it owns loses its owner, claim and recovery marks, and its version goes up by one. A blocked task
+ * stays blocked, so it waits for its dependencies. Failed and completed tasks are left alone, and their
+ * failure records are not changed. Each task is read again under its claim lock. A lock that cannot be
+ * taken stops the run and reports that task; a repeated run returns the rest.
+ */
+export async function returnTasksOfReleasedWorker(workerName: string, deps: ReturnReleasedWorkerDeps): Promise<ReturnReleasedWorkerResult> {
+  const taskIds: string[] = [];
+  for (const taskId of await deps.listTaskIds()) {
+    const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
+      const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
+      if (!current) return false;
+      const task = deps.normalizeTask(current);
+      const returnable = task.status === 'in_progress' || task.status === 'pending' || task.status === 'blocked';
+      if (!returnable || task.owner !== workerName) return false;
+      const updated: TeamTaskV2 = {
+        ...task,
+        status: task.status === 'blocked' ? 'blocked' : 'pending',
+        owner: undefined,
+        claim: undefined,
+        recovery_reservation: undefined,
+        recovery_adoption: undefined,
+        version: task.version + 1,
+      };
+      await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
+      return true;
+    });
+    if (!lock.ok) return { ok: false, taskId };
+    if (lock.value) taskIds.push(taskId);
+  }
+  return { ok: true, taskIds };
+}
+
 export async function adoptRecoveryReservations(taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, deps: RecoveryTaskTransitionDeps): Promise<TaskRecoveryAdoptionResult[]> {
   const results: TaskRecoveryAdoptionResult[] = [];
   for (const taskId of [...taskIds].sort()) {

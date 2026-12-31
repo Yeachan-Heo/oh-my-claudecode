@@ -75,6 +75,7 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team wake <team-name> [--wait <seconds>] [--report] [--json]
        omc team takeover <team-name> [--confirm <id>] [--json]
        omc team shutdown <team-name> [--force]
+       omc team release <team-name> <worker> [--force]
        omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]
        omc team list|ls [--all] [--json]
        omc team show <team-name|instance-id> [--json]
@@ -95,6 +96,7 @@ Examples:
   omc team list
   omc team show fix-failing-tests
   omc team shutdown fix-failing-tests
+  omc team release fix-failing-tests worker-2
   omc team api send-message --input '{"team_name":"my-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"ACK"}' --json
 
 Without a worker spec, quote a multi-word positional task as one shell argument. Use --task for single-word tasks.
@@ -2105,9 +2107,98 @@ async function handleTeamRetry(args: string[], cwd: string): Promise<void> {
   printSafe(`Task ${result.taskId} is running again on ${result.worker} (attempt ${result.attempt}${model}).`);
 }
 
-// ---------------------------------------------------------------------------
-// Team list and show
-// ---------------------------------------------------------------------------
+const TEAM_RELEASE_USAGE = 'Usage: omc team release <team-name> <worker> [--force]';
+
+/** Text for a release that was refused. A code that names a step gets its own text; any other code is shown with the same next step. */
+function releaseRefusalText(team: string, worker: string, error: string): string {
+  const colon = error.indexOf(':');
+  const code = colon < 0 ? error : error.slice(0, colon);
+  const detail = colon < 0 ? '' : error.slice(colon + 1);
+  if (code === 'release_unfinished') return teamCommandErrorText(code, { team, worker: detail, command: 'release' });
+  if (code === 'task_release_failed') return teamCommandErrorText(code, { team, worker, task: detail, command: 'release' });
+  if (code === 'release_archive_failed') {
+    // The step reports `<worker>: <message>`; the message is free text.
+    const split = detail.indexOf(': ');
+    return teamCommandErrorText(code, {
+      team,
+      worker: split < 0 ? detail : detail.slice(0, split),
+      detail: split < 0 ? '' : detail.slice(split + 2),
+      command: 'release',
+    });
+  }
+  const text = teamCommandErrorText(code, { team, worker, command: 'release' });
+  return text === code ? `${worker} was not released: ${code}. Run the same command again.` : text;
+}
+
+/** The sentence that names the next step for the tasks a released worker gave back. */
+async function releasedTaskHandoffLines(team: string, cwd: string, taskIds: string[]): Promise<string[]> {
+  if (taskIds.length === 0) return [];
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const { getWorkerProviderLiveness } = await import('../../team/worker-provider-liveness.js');
+  const config = await readTeamConfig(team, cwd);
+  let live: string | undefined;
+  for (const worker of config?.workers ?? []) {
+    if (await getWorkerProviderLiveness(team, cwd, config?.instance_id, worker) === 'alive') {
+      live = worker.name;
+      break;
+    }
+  }
+  return taskIds.flatMap((task) => {
+    if (!live) return [`Task ${task} has no worker now, and no running worker can take it.`];
+    const input = { team_name: team, from_worker: 'leader-fixed', to_worker: live, body: `Claim task ${task} and do it.` };
+    return [
+      `Task ${task} has no worker now. Give it to ${live} with:`,
+      `  omc team api send-message --input '${JSON.stringify(input)}' --json`,
+    ];
+  });
+}
+
+/** omc team release <team-name> <worker> [--force]: takes one worker out of a running team and keeps the others. */
+async function handleTeamRelease(args: string[], cwd: string): Promise<void> {
+  if (getTeamWorkerIdentityFromEnv()) {
+    console.error(terminalText(teamCommandErrorText('leader_only')));
+    process.exitCode = 1;
+    return;
+  }
+  const positional = args.filter((arg) => !arg.startsWith('--'));
+  const unknown = args.filter((arg) => arg.startsWith('--') && arg !== '--force');
+  const [team, worker, ...extra] = positional;
+  if (team === undefined || worker === undefined || extra.length > 0 || unknown.length > 0) {
+    throw new Error(TEAM_RELEASE_USAGE);
+  }
+  const force = args.includes('--force');
+
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const config = await readTeamConfig(team, cwd);
+  if (!config) {
+    console.error(terminalText(teamCommandErrorText('team_not_found', { team })));
+    process.exitCode = 1;
+    return;
+  }
+  if (!config.workers.some((candidate) => candidate.name === worker)) {
+    console.error(terminalText(teamCommandErrorText('worker_not_found', { team, worker, command: 'release' })));
+    process.exitCode = 1;
+    return;
+  }
+
+  const { scaleDown } = await import('../../team/scaling.js');
+  const result = await scaleDown(team, cwd, { workerNames: [worker], force, release: true });
+  if (!result.ok) {
+    console.error(terminalText(releaseRefusalText(team, worker, result.error)));
+    process.exitCode = 1;
+    return;
+  }
+
+  const released = result.removedWorkers.join(', ');
+  printSafe(result.newWorkerCount === 0
+    ? `Released ${released}. The team has no workers left; stop it with: omc team shutdown ${team}.`
+    : `Released ${released}. The other workers keep running.`);
+  for (const line of await releasedTaskHandoffLines(team, cwd, result.returnedTaskIds ?? [])) printSafe(line);
+  for (const kept of result.keptWorktrees ?? []) {
+    printSafe(`Kept its worktree with unsaved work: ${kept.path} (${kept.reason})`);
+  }
+  for (const archive of result.releaseArchives ?? []) printSafe(`Record: ${archive.path}`);
+}
 
 const CLOSED_BY_TEXT: Record<TeamClosedBy, string> = {
   command: 'by omc team shutdown',
@@ -2488,6 +2579,17 @@ export async function teamCommand(args: string[]): Promise<void> {
   if (subcommand === 'retry') {
     try {
       await handleTeamRetry(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // omc team release <team-name> <worker> [--force]
+  if (subcommand === 'release') {
+    try {
+      await handleTeamRelease(args.slice(1), cwd);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

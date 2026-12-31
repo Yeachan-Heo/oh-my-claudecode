@@ -316,6 +316,8 @@ export const TeamPaths = {
     `.omc/state/team-recovery/index-locks/${workspaceHash}/${teamName}/${recoveryId}.lock`,
   scalingRollbackFailure: (teamName: string, recordedAt: number) =>
     `.omc/state/team/${teamName}/scaling-rollback/${recordedAt}.json`,
+  releaseArchive: (teamName: string, workerName: string, operationId: string) =>
+    `.omc/state/team/${teamName}/releases/${workerName}-${operationId}.json`,
   recoveryPaneRollbackFailures: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`,
   recoveryPaneSplits: (teamName: string, recoveryId: string) =>

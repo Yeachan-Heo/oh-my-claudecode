@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'nod
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
+import type { ReturnReleasedWorkerResult } from '../state/tasks.js';
 import type { TeamConfig, TmuxServerIdentity } from '../types.js';
 import type { PaneProcessTree, PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
@@ -52,6 +53,7 @@ const teamOpsMocks = vi.hoisted(() => ({
   teamWriteWorkerIdentity: vi.fn(),
   teamReadWorkerStatus: vi.fn(),
   teamAppendEvent: vi.fn(),
+  teamReturnTasksOfReleasedWorker: vi.fn(async (_teamName: string, workerName: string): Promise<ReturnReleasedWorkerResult> => ({ ok: true, taskIds: [`${workerName}-task`] })),
   writeAtomic: vi.fn(),
 }));
 
@@ -186,6 +188,7 @@ vi.mock('../team-ops.js', () => ({
   teamWriteWorkerIdentity: teamOpsMocks.teamWriteWorkerIdentity,
   teamReadWorkerStatus: teamOpsMocks.teamReadWorkerStatus,
   teamAppendEvent: teamOpsMocks.teamAppendEvent,
+  teamReturnTasksOfReleasedWorker: teamOpsMocks.teamReturnTasksOfReleasedWorker,
   writeAtomic: teamOpsMocks.writeAtomic,
 }));
 
@@ -1325,4 +1328,114 @@ describe('scaleUp launch config', () => {
     expect(monitorMocks.saveTeamConfig).not.toHaveBeenCalled();
   });
 
+  it('scales down without OMC_TEAM_SCALING_ENABLED, while scale up stays gated', async () => {
+    await expect(scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      {} as NodeJS.ProcessEnv)).rejects.toThrow('Dynamic scaling is disabled');
+
+    teamOpsMocks.teamReadConfig.mockResolvedValue(makeConfig({
+      worker_count: 2,
+      next_worker_index: 3,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1', ...launchMetadata },
+        { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%2' },
+      ],
+    }));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'idle', updated_at: new Date().toISOString() });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 0 }, {} as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-1'], newWorkerCount: 1 });
+  });
+
+  describe('release of a worker', () => {
+    it('keeps the dirty worktree of a released worker, removes the worker, gives its tasks back and writes the archive', async () => {
+      teamOpsMocks.teamReadConfig.mockResolvedValue(makeConfig({
+        worker_count: 2,
+        next_worker_index: 3,
+        workers: [
+          { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1',
+            worktree_path: join(resolve(cwd), 'reuse'), worktree_created: false,
+            worktree_branch: 'omc-team/demo-team/worker-1', ...launchMetadata },
+          { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%2' },
+        ],
+      }));
+      teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'idle', updated_at: new Date().toISOString() });
+      gitWorktreeMocks.prepareWorkerWorktreeForRemoval.mockImplementationOnce(() => {
+        throw new Error('worktree_dirty: preserving dirty worker worktree');
+      });
+
+      const result = await scaleDown('demo-team', cwd,
+        { workerNames: ['worker-1'], drainTimeoutMs: 0, release: true }, {} as NodeJS.ProcessEnv);
+
+      expect(result).toEqual({
+        ok: true,
+        removedWorkers: ['worker-1'],
+        newWorkerCount: 1,
+        keptWorktrees: [{
+          worker: 'worker-1',
+          path: join(resolve(cwd), 'reuse'),
+          branch: 'omc-team/demo-team/worker-1',
+          reason: 'worktree_dirty',
+        }],
+        returnedTaskIds: ['worker-1-task'],
+        releaseArchives: [{ worker: 'worker-1', path: expect.stringMatching(/\/releases\/worker-1-[0-9a-f-]+\.json$/) }],
+      });
+      expect(monitorMocks.currentConfig?.workers.map((worker) => worker.name)).toEqual(['worker-2']);
+      expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
+      const archive = teamOpsMocks.writeAtomic.mock.calls.find(([path]) => String(path).includes('/releases/worker-1-'));
+      expect(String(archive?.[0])).toMatch(/\/releases\/worker-1-[0-9a-f-]+\.json$/);
+      expect(JSON.parse(String(archive?.[1]))).toMatchObject({
+        schema_version: 1,
+        worker: 'worker-1',
+        provider: 'codex',
+        worktree_path: join(resolve(cwd), 'reuse'),
+        worktree_branch: 'omc-team/demo-team/worker-1',
+        worktree_kept_reason: 'worktree_dirty',
+        returned_task_ids: ['worker-1-task'],
+      });
+    });
+
+    it('lets a release take the last worker, which a scale down without release still refuses', async () => {
+      teamOpsMocks.teamReadConfig.mockResolvedValue(makeConfig({
+        worker_count: 1,
+        next_worker_index: 2,
+        workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1', ...launchMetadata }],
+      }));
+      teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'idle', updated_at: new Date().toISOString() });
+
+      expect(await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 0 },
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv))
+        .toEqual({ ok: false, error: 'Cannot remove all workers — at least 1 must remain' });
+
+      const result = await scaleDown('demo-team', cwd,
+        { workerNames: ['worker-1'], drainTimeoutMs: 0, release: true }, {} as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-1'], newWorkerCount: 0 });
+      expect(monitorMocks.currentConfig?.workers).toEqual([]);
+    });
+
+    it('fails with task_release_failed and commits nothing when a task cannot go back to the queue', async () => {
+      teamOpsMocks.teamReadConfig.mockResolvedValue(makeConfig({
+        worker_count: 2,
+        next_worker_index: 3,
+        workers: [
+          { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1', ...launchMetadata },
+          { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%2' },
+        ],
+      }));
+      teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'idle', updated_at: new Date().toISOString() });
+      teamOpsMocks.teamReturnTasksOfReleasedWorker.mockResolvedValueOnce({ ok: false, taskId: '2' });
+
+      const result = await scaleDown('demo-team', cwd,
+        { workerNames: ['worker-1'], drainTimeoutMs: 0, release: true }, {} as NodeJS.ProcessEnv);
+
+      expect(result).toEqual({ ok: false, error: 'task_release_failed:2' });
+      expect(monitorMocks.currentConfig?.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+      expect(monitorMocks.currentConfig?.active_scale_down).toMatchObject({
+        phase: 'failed',
+        failure_reason: 'task_release_failed:2',
+      });
+      expect(teamOpsMocks.writeAtomic.mock.calls.some(([path]) => String(path).includes('/releases/'))).toBe(false);
+    });
+  });
 });

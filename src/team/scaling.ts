@@ -2,7 +2,7 @@
  * Dynamic worker scaling for team mode — Phase 1: Manual Scaling.
  *
  * Provides scale_up (add workers mid-session) and scale_down (drain + remove idle workers).
- * Gated behind the OMC_TEAM_SCALING_ENABLED environment variable.
+ * scale_up is gated behind the OMC_TEAM_SCALING_ENABLED environment variable; scale_down is not.
  *
  * Key design decisions:
  * - Monotonic worker index counter (next_worker_index in config) ensures unique names
@@ -49,6 +49,7 @@ import { normalizeDelegationRole } from "../features/delegation-routing/types.js
 import { routeTaskToRole } from "./role-router.js";
 import {
   teamReadConfig,
+  teamReturnTasksOfReleasedWorker,
   teamWriteWorkerIdentity,
   teamReadWorkerStatus,
   teamAppendEvent,
@@ -260,10 +261,32 @@ export interface ScaleUpResult {
   servicesSync: "synced" | "repair_required";
 }
 
+/** A worker worktree that a release kept on disk because removing it would lose unsaved work. */
+export interface KeptWorktree {
+  worker: string;
+  path: string;
+  branch?: string;
+  /** The code of the error that kept the worktree, e.g. worktree_dirty. */
+  reason: string;
+}
+
+/** The release archive written for a worker that a release removed. */
+export interface ReleaseArchive {
+  worker: string;
+  /** Absolute path of the archive file. */
+  path: string;
+}
+
 export interface ScaleDownResult {
   ok: true;
   removedWorkers: string[];
   newWorkerCount: number;
+  /** Set only by a release. */
+  keptWorktrees?: KeptWorktree[];
+  /** Set only by a release: the task ids the removed workers gave back to the queue. */
+  returnedTaskIds?: string[];
+  /** Set only by a release: one archive per removed worker. */
+  releaseArchives?: ReleaseArchive[];
 }
 
 export interface ScaleError {
@@ -2084,6 +2107,23 @@ export interface ScaleDownOptions {
   force?: boolean;
   /** Drain timeout in milliseconds. Default: 30000. */
   drainTimeoutMs?: number;
+  /**
+   * Used by `omc team release`: the last worker may leave, a worktree with unsaved work is kept
+   * and reported, the tasks of the removed workers go back to the queue, and a release archive is written.
+   */
+  release?: true;
+}
+
+/** Worktree errors that keep the worktree on disk during a release instead of failing it. */
+const RELEASE_KEEP_WORKTREE_CODES = [
+  "worktree_dirty",
+  "worktree_unmerged",
+  "agents_dirty",
+  "worktree_preserve_incomplete",
+] as const;
+
+function releaseKeepReason(message: string): string | null {
+  return RELEASE_KEEP_WORKTREE_CODES.find((code) => message.startsWith(`${code}:`)) ?? null;
 }
 
 /**
@@ -2098,8 +2138,6 @@ export async function scaleDownOwned(
   options: ScaleDownOptions = {},
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleDownResult | ScaleError> {
-  assertScalingEnabled(env);
-
   const sanitized = sanitizeName(teamName);
   const leaderCwd = resolve(cwd);
   const force = options.force === true;
@@ -2180,8 +2218,8 @@ export async function scaleDownOwned(
         return { ok: false, error: "No workers selected for removal" };
       }
 
-      // Minimum worker guard: must keep at least 1 worker
-      if (config.workers.length - targetWorkers.length < 1) {
+      // Minimum worker guard: must keep at least 1 worker, unless a release takes the last one
+      if (options.release !== true && config.workers.length - targetWorkers.length < 1) {
         return {
           ok: false,
           error: "Cannot remove all workers — at least 1 must remain",
@@ -2262,7 +2300,8 @@ export async function scaleDownOwned(
             // Reclaim/resume policy:
             // - draining + dead owner: replace with new draining (no effects started)
             // - failed + same/dead owner: RESUME the exact operation_id + workers (never retarget)
-            // - effects (any owner): fail-closed
+            // - effects + dead owner, release only: RESUME like failed (the resume checks every effect again)
+            // - effects (any other owner, or no release): fail-closed
             let resumeFailed: TeamScaleDownAttempt | null = null;
             if (existingScaleDown) {
               const ownerDead = isProcessIdentityDead(existingScaleDown);
@@ -2278,8 +2317,27 @@ export async function scaleDownOwned(
                 resumeFailed = existingScaleDown;
               } else if (existingScaleDown.phase === "draining" && ownerDead) {
                 // fall through to new reservation over dead draining
+              } else if (
+                options.release === true &&
+                existingScaleDown.phase === "effects" &&
+                ownerDead
+              ) {
+                resumeFailed = existingScaleDown;
               } else {
                 throw new Error("team_mutation_busy");
+              }
+            }
+            if (resumeFailed && options.release === true) {
+              // A release resumes only the operation it was asked for: a stale one is named and nothing changes.
+              const requested = new Set(selectedNames);
+              const resumeNames = resumeFailed.workers.map((w) => w.name);
+              if (
+                resumeNames.length !== requested.size ||
+                resumeNames.some((name) => !requested.has(name))
+              ) {
+                throw new Error(
+                  `release_unfinished:${resumeNames.find((name) => !requested.has(name)) ?? resumeNames[0]}`,
+                );
               }
             }
             const now = new Date().toISOString();
@@ -3039,6 +3097,7 @@ export async function scaleDownOwned(
 
       // Container names are keyed on the team's leader_cwd, as at team start and scale-up.
       const workCwd = config.leader_cwd ?? leaderCwd;
+      const keptWorktrees: KeptWorktree[] = [];
       for (const w of targetWorkers) {
         if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, workCwd)) {
           try {
@@ -3062,12 +3121,60 @@ export async function scaleDownOwned(
               );
             }
           } catch (err) {
-            const reason = `Failed to remove worktree for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
+            const message = err instanceof Error ? err.message : String(err);
+            // A release keeps a worktree that holds unsaved work: it stays on disk and is reported.
+            const keepReason = options.release === true ? releaseKeepReason(message) : null;
+            if (!keepReason) {
+              const reason = `Failed to remove worktree for ${w.name}: ${message}`;
+              await markScaleDownFailed(reason);
+              return { ok: false, error: reason };
+            }
+            keptWorktrees.push({
+              worker: w.name,
+              path: w.worktree_path,
+              ...(w.worktree_branch ? { branch: w.worktree_branch } : {}),
+              reason: keepReason,
+            });
+          }
+        }
+        removedNames.push(w.name);
+      }
+
+      // A release gives the removed workers' tasks back to the queue before the config drops the workers, and archives each release.
+      const returnedByWorker = new Map<string, string[]>();
+      const releaseArchives: ReleaseArchive[] = [];
+      if (options.release === true) {
+        for (const w of targetWorkers) {
+          const returned = await teamReturnTasksOfReleasedWorker(sanitized, w.name, leaderCwd);
+          if (!returned.ok) {
+            const reason = `task_release_failed:${returned.taskId}`;
+            await markScaleDownFailed(reason);
+            return { ok: false, error: reason };
+          }
+          returnedByWorker.set(w.name, returned.taskIds);
+        }
+        const releasedAt = new Date().toISOString();
+        for (const w of targetWorkers) {
+          const archiveBody = {
+            schema_version: 1,
+            worker: w.name,
+            released_at: releasedAt,
+            provider: w.launch_descriptor?.provider ?? w.worker_cli ?? null,
+            worktree_path: w.worktree_path ?? null,
+            worktree_branch: w.worktree_branch ?? null,
+            worktree_kept_reason: keptWorktrees.find((kept) => kept.worker === w.name)?.reason ?? null,
+            returned_task_ids: returnedByWorker.get(w.name) ?? [],
+          };
+          const archivePath = absPath(leaderCwd, TeamPaths.releaseArchive(sanitized, w.name, operationId));
+          try {
+            await writeAtomic(archivePath, JSON.stringify(archiveBody, null, 2));
+            releaseArchives.push({ worker: w.name, path: archivePath });
+          } catch (err) {
+            const reason = `release_archive_failed:${w.name}: ${err instanceof Error ? err.message : String(err)}`;
             await markScaleDownFailed(reason);
             return { ok: false, error: reason };
           }
         }
-        removedNames.push(w.name);
       }
 
       // Phase 5: Update config and release the durable scale-down reservation.
@@ -3139,8 +3246,9 @@ export async function scaleDownOwned(
             ))
           )
             return false;
-          // The removed workers keep their branch for the team history. A failed record is reported
-          // and never stops the scale-down.
+          // The record keeps the branch name of each removed worker for the team history. The omc-team branch of a
+          // worktree the team created is deleted with that worktree (removeWorkerWorktree); a kept worktree keeps its branch.
+          // A failed record is reported and never stops the scale-down.
           for (const worker of current.config.workers) {
             if (!removedSet.has(worker.name)) continue;
             try {
@@ -3179,6 +3287,9 @@ export async function scaleDownOwned(
         ok: true,
         removedWorkers: removedNames,
         newWorkerCount: config.worker_count,
+        ...(options.release === true
+          ? { keptWorktrees, returnedTaskIds: [...returnedByWorker.values()].flat(), releaseArchives }
+          : {}),
       };
     },
   );
@@ -3207,9 +3318,7 @@ export async function scaleUp(
 }
 
 /**
- * Public scale-down facade; force and drain behavior are delegated unchanged.
- *
- * @deprecated No replacement; removal in the next major.
+ * Public scale-down facade; force and drain behavior are delegated unchanged. Not gated by OMC_TEAM_SCALING_ENABLED.
  */
 export async function scaleDown(
   teamName: string,
