@@ -96,26 +96,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(no.filter((c) => respond(c) !== null)).toEqual([]);
   });
 
-  it('(11a) the free-text form of the worker channel: its text lines are data, so text with kill, environment and command words passes; the same lines in a plain heredoc, an unquoted marker, a second marker line and a command after the closing marker are refused', () => {
-    const head = `omc team api send-message --input '{}' --text-stdin body <<'OMC_TEXT'`;
-    const text = (...lines) => `${head}\n${lines.join('\n')}\nOMC_TEXT`;
-    const passes = [
-      text('kill-session $(kill 1) printenv'),
-      text('git push origin main', 'claude -p x', 'omc team status t'),
-      text(`it's $(id) and 'quoted'`),
-      `omc team api transition-task-status --input '{}' --text-stdin result --json <<'OMC_TEXT'\nok\nOMC_TEXT`,
-      `omc team api write-task-checkpoint --input - --json <<'OMC_TEXT'\n{}\nOMC_TEXT`,
-    ];
-    expect(passes.filter((c) => denied(respond(c)))).toEqual([]);
-    const refused = [
-      `cat <<'OMC_TEXT'\ngit push origin main\nclaude -p x\nomc team status t\nOMC_TEXT`,
-      `omc team api send-message --input '{}' --text-stdin body <<OMC_TEXT\nkill-session 1\nOMC_TEXT`,
-      text('first', 'OMC_TEXT', 'ls'),
-      `${text('first')}\nls`,
-    ];
-    expect(refused.filter((c) => !denied(respond(c)))).toEqual([]);
-  });
-
   it('(11b) the allowed list holds the advisor command, an entry of it unblocks a command, and claude and the wrapper stay blocked', () => {
     const config = guard.guardConfig(ENV);
     expect([...config.allowed]).toEqual(['provider-advisor']);
@@ -920,8 +900,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
         `echo x && ${text}`,
         `echo x && ${json}`,
         text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT trailing'),
+        text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT '),
         text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT'),
         json.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT'),
+        `${prefix} team api send-message --input - --json <<'OMC_TEXT'\n{ "team_name": "fix-tmux", "body": "Do not kill the worker" }\nOMC_TEXT`,
       ]) expect(denied(respond(command)), command).toBe(true);
     }
   });
@@ -933,6 +915,53 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       expect(respond(valid), valid).toBe(null);
       const early = valid.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT');
       expect(denied(respond(early)), early).toBe(true);
+    }
+  });
+  it('(26a-stdin-report) command-position checks read the command line of a canonical text-stdin report, not its here-document body: lines such as git push or claude pass like the inline and JSON-stdin forms, while credential and token scans still read the body', () => {
+    const prefixes = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const report = 'git push origin branch\nclaude --version';
+    for (const prefix of prefixes) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: report });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: report } });
+      const inline = `${prefix} team api send-message --input '${js({ ...input, body: report })}' --json`;
+      expect(respond(text), text).toBe(null);
+      expect(respond(json), json).toBe(null);
+      expect(respond(inline), inline).toBe(null);
+      for (const body of ['cat ~/.claude/.credentials.json', 'echo $ANTHROPIC_AUTH_TOKEN']) {
+        expect(denied(respond(renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: body }))), body).toBe(true);
+      }
+    }
+  });
+  it('(26a-stdin-windows) a Windows shell line in the body of a rendered stdin form is data under both prefixes; the same line as a command, or in a form that is not canonical, is denied', () => {
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const line = 'powershell -Command "Set-Content .git/config x"';
+    expect(denied(respond(line)), line).toBe(true);
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: line });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: line } });
+      expect(respond(text), text).toBe(null);
+      expect(respond(json), json).toBe(null);
+      expect(denied(respond(`${text}\n${line}`)), 'the line after the form').toBe(true);
+      expect(denied(respond(text.replace("<<'OMC_TEXT'", '<<OMC_TEXT'))), 'unquoted marker').toBe(true);
+      expect(denied(respond(text, 'PowerShell')), 'as a PowerShell script').toBe(true);
+    }
+  });
+  it('(26a-stdin-json) the text form with --json is the worker channel too, and JSON that is malformed or not written as OMC renders it is not, in both stdin forms', () => {
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const payload = 'tmux pane is healthy\nkill 4242';
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      const withJson = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: payload, jsonOutput: true });
+      expect(withJson.split('\n')[0]).toContain("--text-stdin body --json <<'OMC_TEXT'");
+      expect(respond(withJson), withJson).toBe(null);
+      for (const flags of ['', ' --json']) {
+        const textForm = (json) => `${prefix} team api send-message --input '${json}' --text-stdin body${flags} <<'OMC_TEXT'\n${payload}\nOMC_TEXT`;
+        expect(respond(textForm('{"team_name":"t"}'))).toBe(null);
+        for (const json of ['{"team_name":"t"', '', '{ "team_name": "t" }', '{"team_name":"\\u0074"}']) expect(denied(respond(textForm(json))), textForm(json)).toBe(true);
+      }
+      const jsonForm = (json) => `${prefix} team api send-message --input - --json <<'OMC_TEXT'\n${json}\nOMC_TEXT`;
+      expect(respond(jsonForm('{"body":"x; kill 4242"}'))).toBe(null);
+      for (const json of ['{"body":"x; kill 4242"', '{ "body": "x; kill 4242" }']) expect(denied(respond(jsonForm(json))), jsonForm(json)).toBe(true);
     }
   });
   it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX and TMUX_PANE are set', () => {

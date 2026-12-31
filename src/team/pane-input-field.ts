@@ -34,13 +34,19 @@ const CLAUDE_CHOICE_FOOTER = /Esc to cancel|Enter to select/iu;
 // Codex draws continuation rows indented two columns, so only a flush marker
 // starts the composer.
 const CODEX_PROMPT = /^›(?:\s|$)/u;
+// A Codex menu marks its focused choice with the same › as the composer and ends
+// with a choice-dialog footer, such as the update picker's "Press enter to
+// continue". A numbered draft has no such footer.
+const CODEX_FOCUSED_CHOICE = /^›\s*\d+\.\s/u;
+const CODEX_SELECTION_FOOTER = /^\s*(?:press enter to (?:continue|confirm)|enter to (?:select|continue)|enter continue|esc to cancel)\b/iu;
 // Codex draws a status footer under the composer: the model and working
 // directory, then the key hints. A draft can hold blank rows and rows that look
 // like a footer, so only a footer block confirmed by a known footer row at the
 // bottom of the screen is cut off, and trimming stops at the blank separator.
-const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)/u;
-const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
-const CODEX_FOOTER_ANCHOR = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt|(?:GPT-|gpt-).*·)/u;
+// A hint ends its row or is followed by a gap or a dot: `esc to interrupt the run` is draft text.
+const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)/u;
+const CODEX_FOOTER = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
+const CODEX_FOOTER_ANCHOR = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·)/u;
 const CODEX_MAX_LINES = 6;
 
 export function readPaneInputField(captured: string): PaneInputField {
@@ -117,11 +123,12 @@ function skipEscape(chars: string[], start: number, style: Style): number {
   return '()*+'.includes(next) ? start + 3 : start + 2;
 }
 
-/** Applies one SGR sequence. `:` and `;` separators are read the same way. */
+/** Applies one SGR sequence. `;` separates parameters and `:` groups a parameter's subparameters. */
 function applySgr(style: Style, params: string): void {
-  const tokens = params.split(/[;:]/u);
-  for (let k = 0; k < tokens.length; k += 1) {
-    const code = tokens[k] === '' ? 0 : Number(tokens[k]);
+  const groups = params.split(';');
+  for (let k = 0; k < groups.length; k += 1) {
+    const parts = groups[k].split(':');
+    const code = parts[0] === '' ? 0 : Number(parts[0]);
     if (code === 0) {
       style.faint = false;
       style.inverse = false;
@@ -133,17 +140,20 @@ function applySgr(style: Style, params: string): void {
     else if (code === 90) style.gray = true;
     else if (code === 39 || (code >= 30 && code <= 37) || (code >= 91 && code <= 97)) style.gray = false;
     else if (code === 38 || code === 48) {
-      // Extended colour: 5;n or 2;r;g;b. The empty colour-space slot of 38:2::r:g:b is skipped.
-      const mode = tokens[k + 1];
+      // Extended colour: 5;n or 2;r;g;b, or the colon forms 38:5:n and 38:2::r:g:b.
+      // Keep subparameter groups whole so typography such as 4:2 is not read as faint.
+      const colon = parts.length > 1;
+      const mode = colon ? parts[1] : groups[k + 1];
       if (mode === '5') {
-        const index = Number(tokens[k + 2]);
+        const index = Number(colon ? parts[2] : groups[k + 2]);
         if (code === 38) style.gray = index === 8 || (index >= 238 && index <= 250);
-        k += 2;
+        if (!colon) k += 2;
       } else if (mode === '2') {
-        let at = k + 2;
-        if (tokens[at] === '') at += 1;
-        if (code === 38) style.gray = isGrey(Number(tokens[at]), Number(tokens[at + 1]), Number(tokens[at + 2]));
-        k = at + 2;
+        let at = colon ? 2 : k + 2;
+        const values = colon ? parts : groups;
+        if (values[at] === '') at += 1;
+        if (code === 38) style.gray = isGrey(Number(values[at]), Number(values[at + 1]), Number(values[at + 2]));
+        if (!colon) k = at + 2;
       }
     }
   }
@@ -162,11 +172,14 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
   const lines = rows.map(plainText);
   for (let prompt = lines.length - 1; prompt >= 1; prompt -= 1) {
     if (!CLAUDE_PROMPT.test(lines[prompt]) || !RULE.test(lines[prompt - 1])) continue;
-    // A draft can hold divider rows too: the field ends at the last one on the screen.
-    const bottom = lines.findLastIndex(line => RULE.test(line));
-    if (bottom <= prompt) continue;
     // This row may itself be a quoted line below a divider in the draft of a prompt further up.
     if (lines.slice(1, prompt).some((line, index) => CLAUDE_PROMPT.test(line) && RULE.test(lines[index]))) return 'unknown';
+    if (isInCodexDraft(lines, prompt - 1)) return 'unknown';
+    // A draft can hold divider rows too: the field ends at the last one on the screen
+    // that is not a row of a lower Codex draft. Without a lower divider the capture
+    // ended before the field was closed; do not let the Codex fallback claim a draft row.
+    const bottom = lastRuleRow(rows);
+    if (bottom <= prompt) return 'unknown';
     if (lines.slice(bottom + 1).some(line => CLAUDE_CHOICE_FOOTER.test(line))) return 'unknown';
     const marker = markerIndex(rows[prompt]);
     return {
@@ -178,6 +191,15 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
   return undefined;
 }
 
+/** Whether the divider at `rule` can be a row of a Codex draft: every row from it up to a flush › is blank or indented as a continuation. */
+function isInCodexDraft(lines: string[], rule: number): boolean {
+  for (let row = rule; row >= 0; row -= 1) {
+    if (CODEX_PROMPT.test(lines[row])) return true;
+    if (lines[row].trim() !== '' && !/^\s{2}/u.test(lines[row])) return false;
+  }
+  return false;
+}
+
 function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Located | 'unknown' | undefined {
   const lines = rows.map(plainText);
   const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
@@ -186,9 +208,16 @@ function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Loc
   // the same › as the composer, so those menu rows are never input text.
   if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
   if (prompt < 0) return undefined;
+  // A non-trust selection menu, such as the update picker, also marks its
+  // focused choice with ›; its dialog footer confirms it is not a draft.
+  if (CODEX_FOCUSED_CHOICE.test(lines[prompt])
+    && lines.slice(prompt + 1).some(line => CODEX_SELECTION_FOOTER.test(line))) return 'unknown';
   const boundary = codexContentEnd(lines, prompt);
   if (boundary === 'unknown') return 'unknown';
   if (boundary.end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
+  // Codex indents every further row of a draft. A flush row below the prompt is output, so the › row is an earlier request
+  // and the capture ended before the live input box.
+  if (lines.slice(prompt + 1, boundary.end).some(line => line.trim() !== '' && !/^\s{2}/u.test(line))) return 'unknown';
   return {
     agent: 'codex',
     shell: false,
@@ -197,9 +226,10 @@ function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Loc
   };
 }
 
-/** Index of the last divider row, which is the bottom line of a Claude field. */
+/** Index of the last divider row outside a Codex draft, which is the bottom line of a Claude field. */
 function lastRuleRow(rows: Cell[][]): number {
-  return rows.findLastIndex(row => RULE.test(plainText(row)));
+  const lines = rows.map(plainText);
+  return lines.findLastIndex((line, index) => RULE.test(line) && !isInCodexDraft(lines, index));
 }
 
 /** Index where the Codex draft ends, after cutting a confirmed footer block. */

@@ -104,6 +104,7 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
       "omc team api release-task-claim --input '{\"a\":\"x;y\"}' --json",
       'omc team api renew-task-claim',
       ...prefixes.map(textForm),
+      ...prefixes.map((prefix) => textForm(prefix).replace("--text-stdin result <<", '--text-stdin result --json <<')),
       ...prefixes.map(jsonForm),
     ];
     for (const command of allowed) expect(hookNeed(bash(command), env).stdout, command).toBe('');
@@ -132,50 +133,29 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
     expect(denial(hookNeed({ tool_name: 'Read', tool_input: { command: 'omc team api read-task' }, session_id: session }, env)), 'only Bash calls are lifecycle commands').not.toBeNull();
   });
 
-  it('(need-5a) the free-text form of a lifecycle command passes after the tool budget is exhausted and is not counted: its text lines are data, so they may hold any characters; a command after the closing marker, a second marker line or an unquoted marker is denied like any call', () => {
-    const state = join(tmp.dir, 'state-text');
+  // Red on the code before the NUL check: the first form was read as a canonical rendered form and allowed as a lifecycle command. The other forms are
+  // regression guards: a body or --input that does not re-serialize to the exact text OMC renders is denied as any other command (the here-document
+  // operator outside quotes), and the denial counts the call.
+  it('(need-6) a rendered stdin form the hook does not accept as canonical is denied like any call once the budget is exhausted, and each such call is counted: a NUL byte in a body line (bash drops it, so the here-document would end early), invalid JSON and JSON written with spaces, in the --text-stdin form and the --input - --json form', () => {
+    const state = join(tmp.dir, 'state-noncanonical');
     const session = '01890c5a-6c81-7d20-8000-000000000006';
     const bash = (command) => ({ tool_name: 'Bash', tool_input: { command }, session_id: session });
     const env = { OMC_PROVIDER_MAX_TOOL_CALLS: '1', OMC_PROVIDER_STATE_DIR: state };
     expect(hookNeed(bash('ls'), env).stdout).toBe('');
-    expect(denial(hookNeed(bash('ls'), env)), 'the budget is exhausted').not.toBeNull();
     const counter = () => JSON.parse(readFileSync(join(state, 'tasks', `session-${session}`, 'calls.json'), 'utf8')).n;
-    const before = counter();
-    const send = `omc team api send-message --input '{}' --text-stdin body`;
-    const allowed = [
-      `${send} <<'OMC_TEXT'\nkill-session $(kill 1) ; rm x && echo > y\nOMC_TEXT`,
-      `${send} <<'OMC_TEXT'\nit's "done"\nOMC_TEXT\n`,
-      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api transition-task-status --input '{}' --text-stdin result <<'OMC_TEXT'\nok\nOMC_TEXT`,
-      `omc team api read-task --input - --json <<'OMC_TEXT'\n{}\nOMC_TEXT`,
+    const textHead = (input) => `omc team api send-message --input '${input}' --text-stdin body <<'OMC_TEXT'`;
+    const jsonHead = "omc team api send-message --input - --json <<'OMC_TEXT'";
+    const cases = [
+      ['a NUL byte in a body line', `${textHead('{"team_name":"t"}')}\nhello\nOMC_${'\0'}TEXT\ntouch x\nOMC_TEXT`],
+      ['invalid JSON in --input', `${textHead('{"team_name":"t"')}\nhello\nOMC_TEXT`],
+      ['JSON with spaces in --input', `${textHead('{ "team_name": "t" }')}\nhello\nOMC_TEXT`],
+      ['invalid JSON in the body', `${jsonHead}\n{"a":1\nOMC_TEXT`],
+      ['JSON with spaces in the body', `${jsonHead}\n{ "a": 1 }\nOMC_TEXT`],
     ];
-    for (const command of allowed) expect(hookNeed(bash(command), env).stdout, command).toBe('');
-    expect(counter(), 'the free-text lifecycle commands are not counted').toBe(before);
-    const denied = [
-      `${send} <<'OMC_TEXT'\nx\nOMC_TEXT\nls`,
-      `${send} <<'OMC_TEXT'\nx\nOMC_TEXT\nls\nOMC_TEXT`,
-      `${send} <<OMC_TEXT\nx\nOMC_TEXT`,
-    ];
-    for (const command of denied) expect(denial(hookNeed(bash(command), env)), command).not.toBeNull();
-    expect(counter(), 'the denied calls are counted').toBe(before + denied.length);
-  });
-
-  it('(need-5b) a command holding a NUL byte is never a lifecycle command: bash drops NUL when it reads the command, so a NUL can hide a here-document end (an OMC_TEXT line with NUL inside) or a command substitution inside double quotes; with the budget exhausted each such call is denied and the counter grows by one per call', () => {
-    const state = join(tmp.dir, 'state-nul');
-    const session = '01890c5a-6c81-7d20-8000-000000000007';
-    const bash = (command) => ({ tool_name: 'Bash', tool_input: { command }, session_id: session });
-    const env = { OMC_PROVIDER_MAX_TOOL_CALLS: '1', OMC_PROVIDER_STATE_DIR: state };
-    expect(hookNeed(bash('ls'), env).stdout).toBe('');
-    expect(denial(hookNeed(bash('ls'), env)), 'the budget is exhausted').not.toBeNull();
-    const counter = () => JSON.parse(readFileSync(join(state, 'tasks', `session-${session}`, 'calls.json'), 'utf8')).n;
-    const send = "omc team api send-message --input '{}' --text-stdin body";
-    const denied = [
-      `${send} <<'OMC_TEXT'\nx\nOMC_\0TEXT\nls\nOMC_TEXT`,
-      'omc team api claim-task --input "$\0(touch x)"',
-    ];
-    for (const command of denied) {
+    for (const [name, command] of cases) {
       const before = counter();
-      expect(denial(hookNeed(bash(command), env)), command).not.toBeNull();
-      expect(counter(), command).toBe(before + 1);
+      expect(denial(hookNeed(bash(command), env)), name).not.toBeNull();
+      expect(counter(), name).toBe(before + 1);
     }
   });
 

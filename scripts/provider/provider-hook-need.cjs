@@ -74,24 +74,41 @@ function count(key) {
 // no marker line may close the document early, and the JSON must re-serialize to the exact text OMC renders.
 const LIFECYCLE_OPERATIONS = 'claim-task|transition-task-status|release-task-claim|renew-task-claim|send-message|read-task';
 const LIFECYCLE_COMMAND = new RegExp(`^\\s*(?:(?:[\\w.~/-]*/)?omc|node\\s+(?:"[^"]*"|[^\\s"]*)/bridge/cli\\.cjs)\\s+team\\s+api\\s+(?:${LIFECYCLE_OPERATIONS})(?=\\s|$)`);
-// The free-text form (scripts/lib/team-api-text-command.mjs): the text is a quoted here-document that ends the command with a line OMC_TEXT. The text is data, so when
-// the command ends with that block it is cut off, and the command line in front of it must be the plain form (JSON in single quotes or `--input -`, optional
-// `--text-stdin <field>` and `--json`): a stray quote there would let the shell read the text as command words. The first marker is the only candidate, since
-// the quote of the marker cannot sit inside the single-quoted JSON of the head.
-const TEXT_START = " <<'OMC_TEXT'\n";
-const TEXT_TAIL = /^ <<'OMC_TEXT'\n(?:(?!OMC_TEXT(?:\n|$))[^\n]*\n)*OMC_TEXT\s*$/;
-const TEXT_HEAD = new RegExp(`^\\s*(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${LIFECYCLE_OPERATIONS}) (?:--input '[^']*'(?: --text-stdin [a-z_]+)?|--input -)(?: --json)?$`);
+const TEAM_API_STDIN_MARKER = 'OMC_TEXT';
+const TEAM_API_STDIN_HEREDOC = ` <<'${TEAM_API_STDIN_MARKER}'`;
+const TEAM_API_STDIN_PREFIX = '(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api ';
+const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_STDIN_PREFIX}[a-z-]+ --input '([^']*)' --text-stdin [a-z_]+(?: --json)?$`);
+const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_STDIN_PREFIX}[a-z-]+ --input - --json$`);
+
+// The command line of a canonical rendered stdin form, without its quoted here-document; null for every other command.
+function teamApiStdinHead(command) {
+  // Bash drops NUL bytes when it reads the script, so a command with NUL is never a rendered form (it is read as any other command).
+  if (command.includes('\0')) return null;
+  const lines = command.split('\n');
+  if (lines.length < 3 || lines[lines.length - 1] !== TEAM_API_STDIN_MARKER) return null;
+  const first = lines[0];
+  if (!first.endsWith(TEAM_API_STDIN_HEREDOC)) return null;
+  const head = first.slice(0, -TEAM_API_STDIN_HEREDOC.length);
+  const text = TEAM_API_STDIN_TEXT_HEAD.exec(head);
+  const json = text ? null : TEAM_API_STDIN_JSON_HEAD.exec(head);
+  if (!text && !json) return null;
+  const bodyLines = lines.slice(1, -1);
+  if (bodyLines.includes(TEAM_API_STDIN_MARKER)) return null;
+  try {
+    if (text) return JSON.stringify(JSON.parse(text[1])).replace(/'/g, '\\u0027') === text[1] ? head : null;
+    const body = bodyLines.join('\n');
+    return JSON.stringify(JSON.parse(body)) === body ? head : null;
+  } catch {
+    return null;
+  }
+}
+
 function isLifecycleCommand(input) {
   if (!input || typeof input !== 'object') return false;
   if (input.tool_name !== 'Bash') return false;
-  let cmd = String(input.tool_input?.command ?? '');
-  // Bash drops NUL bytes when it reads the command, so a NUL could hide a here-document end or a substitution from the checks below.
-  if (cmd.includes('\0')) return false;
-  const at = cmd.indexOf(TEXT_START);
-  if (at >= 0 && TEXT_TAIL.test(cmd.slice(at))) {
-    cmd = cmd.slice(0, at);
-    if (!TEXT_HEAD.test(cmd)) return false;
-  }
+  const raw = String(input.tool_input?.command ?? '');
+  const head = teamApiStdinHead(raw);
+  const cmd = head ?? raw;
   if (!LIFECYCLE_COMMAND.test(cmd)) return false;
   // In a canonical stdin form the JSON is single-quoted or absent and the here-document body is data, so only a single-line command can expand a substitution.
   if (head === null && /`|\$\(/.test(cmd)) return false;

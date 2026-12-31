@@ -612,14 +612,16 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
     // The answer's status and headers, kept as soon as they arrive, so a timeout or abort mid-body still classifies by them.
     let responseStatus: number | undefined;
     let responseRetryAfter: string | undefined;
+    // Buffered body bytes, so an interrupted non-2xx reply keeps a retry delay Telegram sent only in its body.
+    const chunks: Buffer[] = [];
     const transportRetry = (): RetryHint => ({ delivered: connected || responseStatus !== undefined ? "unknown" : "no" });
-    // A non-2xx answer whose body never finishes is still a refusal: keep the status and headers it carried.
+    // A non-2xx answer whose body never finishes is still a refusal: keep the status, headers and buffered body it carried.
     const settle = (error: string, fallback: RetryHint): void => {
       if (responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)) {
         resolve({
           result: withRetry(
             { platform: "telegram", success: false, error: `HTTP ${responseStatus}` },
-            httpRetry(responseStatus, { retryAfter: responseRetryAfter }),
+            httpRetry(responseStatus, { retryAfter: responseRetryAfter, body: Buffer.concat(chunks).toString("utf-8") }),
           ),
           status: responseStatus,
         });
@@ -634,7 +636,6 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
         const retryAfterHeader = res.headers?.["retry-after"];
         responseRetryAfter = typeof retryAfterHeader === "string" ? retryAfterHeader : undefined;
         // Collect response chunks to parse message_id
-        const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf-8");
@@ -984,9 +985,12 @@ async function uploadTelegramFile(
   return new Promise<NotificationResult>((resolve) => {
     let settled = false;
     let fileSent = false;
+    let connected = false;
     // The answer's status and headers, kept as soon as they arrive, so a timeout or abort mid-body still classifies by them.
     let responseStatus: number | undefined;
     let responseRetryAfter: string | undefined;
+    // Buffered body bytes, so an interrupted non-2xx reply keeps a retry delay Telegram sent only in its body.
+    const chunks: Buffer[] = [];
 
     const req = httpsRequest(
       telegramRequestOptions(
@@ -997,10 +1001,10 @@ async function uploadTelegramFile(
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
+        connected = true;
         responseStatus = res.statusCode;
         const retryAfterHeader = res.headers?.["retry-after"];
         responseRetryAfter = typeof retryAfterHeader === "string" ? retryAfterHeader : undefined;
-        const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf-8");
@@ -1052,13 +1056,28 @@ async function uploadTelegramFile(
       resolve(result);
     }
 
-    // Once the whole file is sent Telegram may accept it and lose the response; before that it cannot have accepted the upload.
-    const transportRetry = (): RetryHint => ({ delivered: fileSent ? "unknown" : "no" });
-    // A non-2xx answer whose body never finishes is still a refusal: keep the status and headers it carried.
+    // Once the whole file is sent over a live connection Telegram may accept it and lose the response;
+    // before the connection is up (DNS, connect) nothing can have reached the chat.
+    const transportRetry = (): RetryHint => ({
+      delivered: connected && (fileSent || responseStatus !== undefined) ? "unknown" : "no",
+    });
+    // A non-2xx answer whose body never finishes is still a refusal: keep the status, headers and buffered body it carried.
     const receivedRefusal = (): NotificationResult | undefined =>
       responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)
-        ? withRetry(fail(`HTTP ${responseStatus}`), httpRetry(responseStatus, { retryAfter: responseRetryAfter }))
+        ? withRetry(
+            fail(`HTTP ${responseStatus}`),
+            httpRetry(responseStatus, { retryAfter: responseRetryAfter, body: Buffer.concat(chunks).toString("utf-8") }),
+          )
         : undefined;
+    req.on("socket", (s) => {
+      if (!s.connecting) {
+        connected = true;
+      } else {
+        s.once("secureConnect", () => {
+          connected = true;
+        });
+      }
+    });
     req.on("error", (e) => {
       finish(receivedRefusal() ?? fail(e.message, transportRetry()));
     });
@@ -1246,10 +1265,12 @@ async function sendSlackBotText(
     }
 
     const data = await response.json() as { ok: boolean; ts?: string; error?: string };
-    if (!data.ok) {
+    if (data.ok !== true) {
+      const retry = slackRetry(data.error, response.headers.get("Retry-After"))
+        ?? (typeof data.ok !== "boolean" ? { delivered: "unknown" as const } : undefined);
       return withRetry(
         { platform: "slack-bot", success: false, error: data.error || "Slack API error" },
-        slackRetry(data.error, response.headers.get("Retry-After")),
+        retry,
       );
     }
 

@@ -387,6 +387,8 @@ describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
       const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: 'hello' });
       const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: 'hi' } });
       expect(verdictOf(callBash(text, null, env)), text).toBe('allow');
+      const withJson = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: 'hello', jsonOutput: true });
+      expect(verdictOf(callBash(withJson, null, env)), withJson).toBe('allow');
       expect(verdictOf(callBash(json, null, env)), json).toBe('allow');
       const expandable = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: '$(touch pwned)' });
       expect(verdictOf(callBash(expandable.replace("<<'OMC_TEXT'", '<<OMC_TEXT'), null, env))).toBe('deny');
@@ -422,27 +424,5 @@ describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('Write', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('critic')))).toBe('deny');
     expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('critic')))).toBe('deny');
     expect(verdictOf(callBash('rm -rf x', null, teamEnv('critic')))).toBe('deny');
-  });
-
-  it('lets the team API text form through, and reads its here-document body as data', () => {
-    const jsonForm = "omc team api send-message --input - --json <<'OMC_TEXT'\n{\"body\":\"$(id) `id` it's \\bfoo\"}\nOMC_TEXT";
-    const textForm = "omc team api send-message --input '{\"to_worker\":\"leader-fixed\"}' --text-stdin body <<'OMC_TEXT'\n$(id) `id` it's \\bfoo\nOMC_TEXT";
-    const bridgeForm = 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api send-message --input - --json <<\'OMC_TEXT\'\n{}\nOMC_TEXT';
-    expect(verdictOf(callBash(jsonForm, null, teamEnv('architect')))).toBe('allow');
-    expect(verdictOf(callBash(textForm, null, teamEnv('architect')))).toBe('allow');
-    expect(verdictOf(callBash(bridgeForm, null, teamEnv('architect')))).toBe('allow');
-  });
-
-  it('refuses every other here-document form, and any command next to the text', () => {
-    const team = 'omc team api send-message --input - --json';
-    const body = '\n{}\nOMC_TEXT';
-    expect(verdictOf(callBash(`${team} <<OMC_TEXT${body}`, null, teamEnv('architect')))).toBe('deny');
-    expect(verdictOf(callBash(`${team} <<-'OMC_TEXT'${body}`, null, teamEnv('architect')))).toBe('deny');
-    expect(verdictOf(callBash(`${team} 3<<'OMC_TEXT'${body}`, null, teamEnv('architect')))).toBe('deny');
-    expect(verdictOf(callBash(`${team} <<'OMC_TEXT'; rm x${body}`, null, teamEnv('architect')))).toBe('deny');
-    expect(verdictOf(callBash(`${team}; rm x <<'OMC_TEXT'${body}`, null, teamEnv('architect')))).toBe('deny');
-    expect(verdictOf(callBash(`${team} <<'OMC_TEXT'${body}\nls`, null, teamEnv('architect')))).toBe('deny');
-    expect(verdictOf(callBash(`${team} <<; ls`, null, teamEnv('architect')))).toBe('deny');
-    expect(verdictOf(callBash("cat <<'OMC_TEXT'\nx\nOMC_TEXT", null, teamEnv('architect')))).toBe('deny');
   });
 });

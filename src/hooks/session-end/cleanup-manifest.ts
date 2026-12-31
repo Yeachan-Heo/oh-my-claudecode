@@ -31,7 +31,7 @@ export interface SessionEndJobV1 {
   /** The started_at of last-start.json that the job was created or last refreshed after, normalized to ISO. Absent when no valid record existed then, and in jobs of older builds. */
   sessionStartedAt?: string;
   /** The boot this job was created or last refreshed in. Absent in jobs of older builds; see isJobFromEarlierBoot. */
-  boot?: BootIdentity;
+  boot?: RecordedBoot;
   /** The job's one presence reading, recorded by its owner before the callback or notification action; absent when no switch needed it. */
   presence?: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string };
   /**
@@ -312,11 +312,17 @@ function readLinuxBootId(): string | null {
 
 /** The boot a job was recorded in: `id` is the kernel boot id (null outside Linux), `time` the start of the boot in epoch seconds. */
 export interface BootIdentity { id: string | null; time: number; }
+/** The boot field of a job: the boot, and the job's sessionStartedAt when the field was written (null when it had none). */
+interface RecordedBoot extends BootIdentity { sessionStartedAt: string | null; }
 const TEST_BOOT_ID_ENV = 'OMC_SESSION_END_TEST_BOOT_ID';
 /** The current boot. Under test, OMC_SESSION_END_TEST_BOOT_ID replaces the id, since a test cannot restart the machine. */
 export function currentBootIdentity(): BootIdentity {
   const testId = process.env.NODE_ENV === 'test' ? process.env[TEST_BOOT_ID_ENV] : undefined;
   return { id: testId || readLinuxBootId(), time: Math.round(Date.now() / 1000 - os.uptime()) };
+}
+
+function recordedBoot(sessionStartedAt: string | undefined): RecordedBoot {
+  return { ...currentBootIdentity(), sessionStartedAt: sessionStartedAt ?? null };
 }
 
 /**
@@ -331,15 +337,16 @@ const BOOT_TIME_TOLERANCE_SECONDS = 5;
  * the later time when an older build refreshed an unfinished manifest after a restart, since that refresh updates sessionStartedAt but
  * leaves createdAt on the previous boot. The boot start is estimated, so a job recorded within that
  * tolerance after it is kept as an earlier boot too: the team is left alone, which is the safer error.
+ * The same refresh by an older build keeps the boot field of a newer job, which then names another session start than the job does. Only
+ * then does a start after this boot began outweigh the boot field: the wall clock can go back at a restart, so a start alone proves nothing.
  */
 export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
   const current = currentBootIdentity();
-  if (!job.boot) {
-    const created = Date.parse(job.createdAt);
-    const started = job.sessionStartedAt === undefined ? NaN : Date.parse(job.sessionStartedAt);
-    const recordedAt = Number.isNaN(started) ? created : Math.max(created, started);
-    return recordedAt < (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
-  }
+  const bootBegan = (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
+  const started = job.sessionStartedAt === undefined ? NaN : Date.parse(job.sessionStartedAt);
+  const refreshedByOlderBuild = !job.boot || job.boot.sessionStartedAt !== (job.sessionStartedAt ?? null);
+  if (refreshedByOlderBuild && started >= bootBegan) return false;
+  if (!job.boot) return Date.parse(job.createdAt) < bootBegan;
   if (job.boot.id !== null && current.id !== null) return job.boot.id !== current.id;
   return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
 }
@@ -363,6 +370,7 @@ const RESUME_CLEANUP_ACTIONS: readonly SessionEndActionName[] = ['foreground-cle
  */
 function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Record<string, unknown>): void {
   Object.assign(job, { ...initialDeadlines(), ...startedAtField(directory, job.sessionId) });
+  job.boot = recordedBoot(job.sessionStartedAt);
   for (const name of RESUME_CLEANUP_ACTIONS) {
     const action = job.actions[name];
     if (action.status === 'claimed') {
@@ -437,7 +445,7 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         // the chain halts despite a recorded 'enqueued' decision.
         const missing = ACTIONS.filter(([name]) => !(name in existing.actions));
         if (existing.producers.core.state !== 'absent' && missing.length === 0 && !resumed) return existing;
-        const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso(), boot: currentBootIdentity() };
+        const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso(), boot: recordedBoot(existing.sessionStartedAt) };
         for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
         if (existing.producers.core.state === 'absent') {
           next.producers = { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } };
@@ -448,7 +456,8 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];
-      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), boot: currentBootIdentity(), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
+      const started = startedAtField(directory, sessionId);
+      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...started, boot: recordedBoot(started.sessionStartedAt), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
       writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
@@ -503,7 +512,8 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
         const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId, jobId)])) as SessionEndJobV1['actions'];
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
         if (payload) actions['wiki-capture'].payload = payload; else { actions['wiki-capture'].status = 'completed'; actions['wiki-capture'].completedAt = now; }
-        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), boot: currentBootIdentity(), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
+        const started = startedAtField(directory, sessionId);
+        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...started, boot: recordedBoot(started.sessionStartedAt), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
         writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
       }
       if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;

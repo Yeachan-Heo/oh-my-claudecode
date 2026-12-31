@@ -99,6 +99,7 @@ import {
   sendDiscordBot,
   sendTelegram,
   sendSlack,
+  sendSlackBot,
   sendWebhook,
   dispatchNotifications,
 } from "../dispatcher.js";
@@ -904,6 +905,23 @@ describe("sendTelegram", () => {
     expect(req.destroy).toHaveBeenCalledOnce();
   });
 
+  it("keeps Telegram's retry_after from a buffered 429 body when the response is interrupted", async () => {
+    const req = await answerNextRequest(429, {}, (res) => {
+      res.emit("data", Buffer.from(JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 12 } })));
+      res.emit("aborted");
+    });
+
+    const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 12000 },
+    });
+    expect(req.destroy).toHaveBeenCalledOnce();
+  });
+
   it("keeps a complete answer successful when the response closes after its end", async () => {
     const req = await answerNextRequest(200, {}, (res) => {
       res.complete = true;
@@ -1112,6 +1130,47 @@ describe("sendTelegram parse failures", () => {
       expect(timeouts[0]).toBe(10_000);
       expect(timeouts[1]).toBeLessThanOrEqual(1_000);
       expect(timeouts[1]).toBeGreaterThan(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("makes no second request when the deadline passed before the plain-text retry, and marks the message as not delivered", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    const timeouts: Array<number | undefined> = [];
+    const nowSpy = vi.spyOn(Date, "now");
+    let clock = 1_000_000;
+    nowSpy.mockImplementation(() => clock);
+    const answer = (status: number, body: unknown) => {
+      vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+        timeouts.push((args[0] as { timeout?: number }).timeout);
+        const callback = args[args.length - 1] as (res: unknown) => void;
+        const req = new EventEmitter();
+        (req as any).write = vi.fn();
+        (req as any).end = vi.fn(() => {
+          const res = new EventEmitter();
+          (res as any).statusCode = status;
+          callback(res);
+          setImmediate(() => {
+            res.emit("data", Buffer.from(JSON.stringify(body)));
+            res.emit("end");
+          });
+        });
+        (req as any).destroy = vi.fn();
+        return req as any;
+      });
+    };
+    answer(400, { ok: false, description: "Bad Request: can't parse entities: Can't find end of the entity" });
+    try {
+      const pending = sendTelegram(
+        { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+        { ...basePayload, message: "CI red on feature_x_" },
+      );
+      clock += 10_000;
+      const result = await pending;
+      expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout", retry: { delivered: "no" } });
+      expect(timeouts).toEqual([10_000]);
     } finally {
       nowSpy.mockRestore();
     }
@@ -1352,6 +1411,115 @@ describe("sendSlack", () => {
       platform: "slack",
       success: false,
       error: "Network failure",
+    });
+  });
+});
+
+describe("sendSlackBot ambiguous 2xx replies", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([{}, { ok: "yes" }])("marks a 200 reply with an absent or invalid ok (%j) as possibly delivered", async (body) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => body,
+      }),
+    );
+
+    const result = await sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload);
+
+    expect(result).toEqual({
+      platform: "slack-bot",
+      success: false,
+      error: "Slack API error",
+      retry: { delivered: "unknown" },
+    });
+  });
+
+  it.each([
+    ["ratelimited", { "Retry-After": "7" }, { delivered: "no", afterMs: 7000 }],
+    ["invalid_auth", {}, { delivered: "no", refusedKey: true }],
+    ["internal_error", {}, { delivered: "unknown" }],
+    ["channel_not_found", { "Retry-After": "7" }, undefined],
+  ])("passes on the retry hint of a 200 reply that refuses with %s", async (error, headers, retry) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers(headers as Record<string, string>),
+        json: async () => ({ ok: false, error }),
+      }),
+    );
+
+    const result = await sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload);
+
+    expect(result).toStrictEqual({ platform: "slack-bot", success: false, error, ...(retry ? { retry } : {}) });
+  });
+});
+
+const fetchSenders: Array<[NotificationPlatform, () => Promise<unknown>]> = [
+  ["discord", () => sendDiscord({ enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" }, basePayload)],
+  ["discord-bot", () => sendDiscordBot({ enabled: true, botToken: "test-token", channelId: "123" }, basePayload)],
+  ["slack", () => sendSlack({ enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" }, basePayload)],
+  ["slack-bot", () => sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload)],
+];
+
+describe("retry hint of a non-2xx reply", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const senders = fetchSenders;
+  const text = (body: string) => async () => body;
+  const unreadable = async (): Promise<string> => {
+    throw new Error("body read failed");
+  };
+
+  describe.each(senders)("%s", (platform, send) => {
+    it.each([
+      ["429 with a Retry-After header", 429, { "Retry-After": "7" }, text(""), { delivered: "no", afterMs: 7000 }],
+      ["429 with a wait in the body", 429, { "Retry-After": "7" }, text('{"retry_after":1.5}'), { delivered: "no", afterMs: 1500 }],
+      ["401", 401, {}, text(""), { delivered: "no", refusedKey: true }],
+      ["500", 500, {}, text(""), { delivered: "unknown" }],
+      ["429 whose body cannot be read", 429, { "Retry-After": "7" }, unreadable, { delivered: "no", afterMs: 7000 }],
+      ["502 whose body cannot be read", 502, {}, unreadable, { delivered: "unknown" }],
+      ["403", 403, { "Retry-After": "7" }, text(""), undefined],
+    ])("reports %s", async (_name, status, headers, body, retry) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({ ok: false, status, headers: new Headers(headers as Record<string, string>), text: body }),
+      );
+
+      expect(await send()).toStrictEqual({ platform, success: false, error: `HTTP ${status}`, ...(retry ? { retry } : {}) });
+    });
+  });
+});
+
+describe("network retry hint of a rejected fetch", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const fetchFailure = (cause: Record<string, unknown>): Error => Object.assign(new TypeError("fetch failed"), { cause });
+  const timeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+
+  describe.each(fetchSenders)("%s", (platform, send) => {
+    it.each([
+      ["a pre-connect refusal", fetchFailure({ code: "ECONNREFUSED" }), { delivered: "no" }],
+      ["a pre-connect connect timeout", fetchFailure({ code: "ETIMEDOUT", syscall: "connect" }), { delivered: "no" }],
+      ["an ambiguous timeout", fetchFailure({ code: "ETIMEDOUT", syscall: "read" }), { delivered: "unknown" }],
+      ["a read failure", fetchFailure({ code: "ECONNRESET" }), { delivered: "unknown" }],
+      ["a timeout without a network code", timeout, { delivered: "unknown" }],
+    ] as const)("reports %s with its retry hint and unchanged error text", async (_name, failure, retry) => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(failure));
+
+      expect(await send()).toStrictEqual({ platform, success: false, error: failure.message, retry });
     });
   });
 });

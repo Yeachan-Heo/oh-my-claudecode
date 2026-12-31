@@ -45,6 +45,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
+import { teamApiCommandHead } from './lib/team-api-text-command.mjs';
 import {
   branchPresence,
   preserveBranchTips,
@@ -526,7 +527,8 @@ export function normalizePowerShell(command, depth = 0, argumentPosition = false
 }
 
 // The commands of a hook input: the command of a Bash or PowerShell call, or the bash runs of a sandbox call. A sandbox tool of this server is
-// judged only while the sandbox-run group is enabled; a sandbox tool of another server is not ours to judge.
+// judged only while the sandbox-run group is enabled; a sandbox tool of another server is not ours to judge. The here-document of a rendered
+// team API command is report text that no shell runs, so only its command line is judged.
 function commandsFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return [];
   const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
@@ -538,7 +540,8 @@ function commandsFromPayload(payload) {
   }
   const toolInput = payload.tool_input;
   if (!toolInput || typeof toolInput !== 'object') return [];
-  return typeof toolInput.command === 'string' && toolInput.command !== '' ? [toolInput.command] : [];
+  if (typeof toolInput.command !== 'string' || toolInput.command === '') return [];
+  return [toolName === 'Bash' ? teamApiCommandHead(toolInput.command) : toolInput.command];
 }
 
 async function activeUnattendedMode(directory, sessionId) {

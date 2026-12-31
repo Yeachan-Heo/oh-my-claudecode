@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../channel-stream.js';
-import { ChannelApiError, defaultChannelHttp, discordDestination, slackDestination, telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
+import { ChannelApiError, defaultChannelHttp, discordDestination, slackDestination, telegramDestination, type HttpClient, type HttpRequest, type HttpResponse } from '../channel-transports.js';
 import { SendNetworkError } from '../send-failure.js';
 
 const SAVED: Record<string, string | undefined> = {};
@@ -919,6 +919,23 @@ describe('channel transport failure hints', () => {
     expect((failure as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
   });
 
+  it.each([
+    ['Telegram', (http: HttpClient) => telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, http)],
+    ['Slack', (http: HttpClient) => slackDestination({ botToken: 'xoxb-1', channelId: 'C1' }, http)],
+    ['Discord', (http: HttpClient) => discordDestination({ botToken: 'B', channelId: '1' }, http)],
+  ])('keeps the hint of a %s answer whose body is the JSON literal null', async (_platform, destination) => {
+    const hintOf = async (status: number): Promise<unknown> => {
+      const failure = await destination(async () => ({ status, body: 'null', retryAfter: '7' }))
+        .sendText('hi', false)
+        .then(() => undefined, (error: unknown) => error);
+      expect(failure).toBeInstanceOf(ChannelApiError);
+      return (failure as ChannelApiError).retry;
+    };
+
+    expect(await hintOf(429)).toEqual({ delivered: 'no', afterMs: 7000 });
+    expect(await hintOf(200)).toEqual({ delivered: 'unknown' });
+  });
+
   it('keeps a malformed 400 answer as a permanent refusal', async () => {
     const malformed = async (): Promise<HttpResponse> => ({ status: 400, body: 'bad gateway' });
 
@@ -928,5 +945,26 @@ describe('channel transport failure hints', () => {
 
     expect(failure).toBeInstanceOf(ChannelApiError);
     expect((failure as ChannelApiError).retry).toBeUndefined();
+  });
+
+  it.each([
+    ['ratelimited', '7', { delivered: 'no', afterMs: 7000 }],
+    ['invalid_auth', undefined, { delivered: 'no', refusedKey: true }],
+    ['internal_error', undefined, { delivered: 'unknown' }],
+    ['channel_not_found', '7', undefined],
+  ] as const)('passes the Slack %s refusal hint through the slack destination', async (error, retryAfter, retry) => {
+    const http: HttpClient = async () => ({
+      status: 200,
+      body: JSON.stringify({ ok: false, error }),
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    });
+
+    const failure = await slackDestination({ botToken: 'xoxb-1', channelId: 'C1' }, http)
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ChannelApiError);
+    expect((failure as ChannelApiError).message).toBe(`slack chat.postMessage: ${error}`);
+    expect((failure as ChannelApiError).retry).toEqual(retry);
   });
 });

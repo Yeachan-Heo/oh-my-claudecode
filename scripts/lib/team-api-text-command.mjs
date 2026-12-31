@@ -2,18 +2,14 @@
 const MARKER = 'OMC_TEXT';
 const HEREDOC = `<<'${MARKER}'`;
 
-/**
- * `prefix team api <operation> --input '<json>' --text-stdin <field>`, with ` --json` after the field when `jsonOutput`,
- * then the text as a here-document.
- */
+/** `prefix team api <operation> --input '<json>' --text-stdin <field>`, with ` --json` for JSON output, then the text as a here-document. */
 export function renderTeamApiText({ prefix, operation, input, field, text, jsonOutput = false }) {
   if (text.split('\n').includes(MARKER)) throw new Error(`text must not contain a line equal to ${MARKER}`);
   // A NUL byte ends the script the shell reads, so the here-document would close early: no text with NUL is rendered.
   if (text.includes('\0')) throw new Error('text must not contain a NUL byte');
   // The JSON sits inside single quotes, so its apostrophes become the equivalent JSON escape.
   const json = JSON.stringify(input).replace(/'/g, '\\u0027');
-  const flag = jsonOutput ? ' --json' : '';
-  return `${prefix} team api ${operation} --input '${json}' --text-stdin ${field}${flag} ${HEREDOC}\n${text}\n${MARKER}`;
+  return `${prefix} team api ${operation} --input '${json}' --text-stdin ${field}${jsonOutput ? ' --json' : ''} ${HEREDOC}\n${text}\n${MARKER}`;
 }
 
 /** `prefix team api <operation> --input - --json`, with the whole JSON object as the here-document. */
@@ -43,7 +39,7 @@ export function teamApiCommandHead(command) {
   let rendered;
   try {
     rendered = textMatch
-      ? renderTeamApiText({ prefix: textMatch[1], operation: textMatch[2], input: JSON.parse(textMatch[3]), field: textMatch[4], jsonOutput: textMatch[5] !== undefined, text: body })
+      ? renderTeamApiText({ prefix: textMatch[1], operation: textMatch[2], input: JSON.parse(textMatch[3]), field: textMatch[4], text: body, jsonOutput: textMatch[5] !== undefined })
       : renderTeamApiJsonStdin({ prefix: jsonMatch[1], operation: jsonMatch[2], json: JSON.parse(body) });
   } catch {
     return command;
