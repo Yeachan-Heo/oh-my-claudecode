@@ -7,6 +7,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sym
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -377,6 +378,22 @@ describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callBash('ls > out.txt', null, teamEnv('architect')))).toBe('deny');
     expect(verdictOf(callBash('omc team api claim-task --json', null, teamEnv('architect')))).toBe('allow');
     expect(verdictOf(callBash('git status && rg foo src', null, teamEnv('architect')))).toBe('allow');
+  });
+
+  it.each(['guarded', 'probe'])('lets a read-role worker run both rendered stdin team API forms under %s, and refuses other here-documents', (mode) => {
+    const env = { ...teamEnv('architect'), OMC_TEAM_WORKER_PERMISSIONS: mode };
+    const input = { team_name: 'demo', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: 'hello' });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: 'hi' } });
+      expect(verdictOf(callBash(text, null, env)), text).toBe('allow');
+      expect(verdictOf(callBash(json, null, env)), json).toBe('allow');
+      const expandable = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: '$(touch pwned)' });
+      expect(verdictOf(callBash(expandable.replace("<<'OMC_TEXT'", '<<OMC_TEXT'), null, env))).toBe('deny');
+      expect(verdictOf(callBash(json.replace("<<'OMC_TEXT'", '<<OMC_TEXT'), null, env))).toBe('deny');
+      expect(verdictOf(callBash(`echo x && ${text}`, null, env))).toBe('deny');
+      expect(verdictOf(callBash(`${json}\necho x`, null, env))).toBe('deny');
+    }
   });
 
   it('refuses Monitor and PowerShell writes', () => {
