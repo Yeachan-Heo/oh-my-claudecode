@@ -88,4 +88,32 @@ describe('dropped leader work in the history of a worker', () => {
       expect(await run('data.txt', ...args)).toBe('merged');
     },
   );
+
+  it.each([
+    ['holds a worker that has it only as a renamed copy', true],
+    ['merges a worker that made the copied file itself', false],
+  ])('after the leader dropped an empty file, %s', async (_name, inherited) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'data.txt', '');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(config.repoRoot, 'rm', '-q', 'data.txt');
+    git(config.repoRoot, 'commit', '-m', 'Remove it');
+    if (!inherited) {
+      git(cwd, 'merge', '--ff-only', config.leaderBranch);
+      commit(cwd, 'other.txt', 'other work\n');
+    }
+    commit(cwd, 'data.txt', 'own text\n');
+    commit(cwd, 'copy.txt', 'own text\n');
+    git(cwd, 'rm', '-q', 'data.txt');
+    git(cwd, 'commit', '-m', 'Keep the copy');
+    git(cwd, 'mv', 'copy.txt', 'renamed.txt');
+    git(cwd, 'commit', '-m', 'Rename the copy');
+    if (inherited) git(cwd, 'merge', '--no-edit', config.leaderBranch);
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    expect(leaderFiles().includes('renamed.txt')).toBe(!inherited);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(inherited ? 1 : 0);
+  });
 });

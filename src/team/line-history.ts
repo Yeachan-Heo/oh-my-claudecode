@@ -103,6 +103,36 @@ function blobsOf(repoRoot: string, commits: string[], paths: string[]): Map<stri
   return blobs;
 }
 
+/** The files that each of these commits added, against any of its parents. */
+function addedFilesOf(repoRoot: string, commits: string[]): Map<string, string[]> {
+  const added = new Map<string, string[]>();
+  if (commits.length === 0) return added;
+  const output = run(repoRoot, [
+    'diff-tree', '--stdin', '-r', '-m', '--no-renames', '--diff-filter=A', '--name-only', '--format=%x01%H', '-z',
+  ], `${commits.join('\n')}\n`);
+  // A merge has an entry for each parent.
+  for (const entry of output.split('\x01').slice(1)) {
+    const sha = /^[0-9a-f]+/.exec(entry)![0];
+    const names = entry.slice(sha.length).split('\0').map((name) => name.replace(/^\n/, '')).filter(Boolean);
+    added.set(sha, [...(added.get(sha) ?? []), ...names]);
+  }
+  return added;
+}
+
+/** The new names of the file `path` of `parent` in `sha`: where it was renamed, and each copy of it. */
+function newNamesOf(repoRoot: string, parent: string, sha: string, path: string, added: string[]): string[] {
+  const names: string[] = [];
+  // In parts, because the names are arguments of the command.
+  for (let at = 0; at < added.length; at += 500) {
+    const fields = run(repoRoot, [
+      '--literal-pathspecs', 'diff-tree', '-r', '-C', '--find-copies-harder', '-l0', '--diff-filter=CR', '--name-status', '-z', parent, sha,
+      '--', path, ...added.slice(at, at + 500),
+    ]).split('\0');
+    for (let i = 0; i + 2 < fields.length; i += 3) if (fields[i + 1] === path) names.push(fields[i + 2]!);
+  }
+  return names;
+}
+
 /**
  * Where these lines of the file `path` in `commit` are in the file `name` of `tip`. Each step of the history is compared with each
  * parent, so a line that a merge kept from one side counts. Undefined when the history does not have the file all the way: one that
@@ -119,6 +149,7 @@ export function linesSince(repoRoot: string, commit: string, path: string, lines
     }
     return blobs.get(key);
   };
+  const added = addedFilesOf(repoRoot, steps.map(([sha]) => sha));
   const states = new Map<string, Map<string, Lines>>([[commit, new Map([[path, lines]])]]);
   for (const [sha, ...parents] of steps) {
     const files = new Map<string, Lines>();
@@ -126,12 +157,9 @@ export function linesSince(repoRoot: string, commit: string, path: string, lines
       for (const [file, known] of states.get(parent) ?? []) {
         const from = blobAt(parent, file);
         if (!from) continue;
-        const targets = new Set<string>();
+        // A copy can be all that is left of the file later, also under yet another name.
+        const targets = new Set(newNamesOf(repoRoot, parent, sha, file, added.get(sha) ?? []));
         if (blobAt(sha, file)) targets.add(file);
-        else {
-          const renames = run(repoRoot, ['diff-tree', '-r', '-M', '-l0', '--diff-filter=R', '--name-status', '-z', parent, sha]).split('\0');
-          for (let i = 0; i + 2 < renames.length; i += 3) if (renames[i + 1] === file) targets.add(renames[i + 2]!);
-        }
         // The caller knows that `name` is the file, also where it is a copy.
         if (blobAt(sha, name) && !blobAt(parent, name)) targets.add(name);
         for (const target of targets) {
