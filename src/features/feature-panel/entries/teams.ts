@@ -1457,7 +1457,7 @@ const settings: SettingEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'With the check off, a start that would fail goes ahead, and the failure appears only in the worker panes.',
+        text: 'With the check off, a Claude worker under root is not refused early; it fails after its pane opens.',
       },
     ],
   },

@@ -977,7 +977,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       tasks: snapshot ? snapshot.tasks : null,
       ok,
       startupFailures,
-      preflight: { findings: preflightFindings },
+      ...(preflightEnabled(process.env) ? { preflight: { findings: preflightFindings } } : {}),
       ...(parsed.autoMerge
         ? {
           autoMerge: autoMergeError !== undefined

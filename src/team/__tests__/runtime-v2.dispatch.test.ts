@@ -2082,6 +2082,41 @@ describe('runtime v2 startup inbox dispatch', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('does not refuse a claude team started as root when OMC_TEAM_PREFLIGHT is unset', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-root-bypass-unset-');
+    // Same pinned inputs as the refusal test above; only the check switch differs.
+    const unset = [
+      'OMC_TEAM_PREFLIGHT',
+      'OMC_TEAM_EXECUTION_BACKEND',
+      'OMC_TEAM_WORKER_PERMISSIONS',
+      'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
+      'OMC_TEAM_PREFLIGHT_SKIP',
+    ] as const;
+    const previousEnv = new Map(unset.map((name) => [name, process.env[name]] as const));
+    const previousGetuid = Object.getOwnPropertyDescriptor(process, 'getuid');
+    try {
+      for (const name of unset) delete process.env[name];
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      const refusal = await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Root without check', description: 'Start with the check off.' }],
+        cwd,
+      }).then(() => '', (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      expect(refusal).not.toMatch(/refuses --dangerously-skip-permissions when it runs as root/);
+      expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+    } finally {
+      if (previousGetuid) Object.defineProperty(process, 'getuid', previousGetuid);
+      else Reflect.deleteProperty(process, 'getuid');
+      for (const [name, value] of previousEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
   it('writes the prompt inbox before the provider spawn callback and preserves the v2 pointer contract', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-prompt-inbox-order-');
     await useActualModelContractLaunchBuilder();

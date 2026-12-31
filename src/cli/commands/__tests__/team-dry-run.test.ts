@@ -127,6 +127,7 @@ describe('omc team --dry-run start check', () => {
 
     const preview = JSON.parse(logs.join('\n'));
     expect(preview.status_projection.ok).toBe(false);
+    expect(preview).toHaveProperty('preflight');
     expect(preview.preflight.findings).toEqual([
       expect.objectContaining({ level: 'problem', code: 'claude_root_bypass' }),
     ]);
@@ -139,6 +140,8 @@ describe('omc team --dry-run start check', () => {
     // then remove it so the start runs with the variable unset.
     vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
     delete process.env.OMC_TEAM_PREFLIGHT;
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
     vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
     vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
     vi.stubEnv('IS_SANDBOX', '');
@@ -151,11 +154,11 @@ describe('omc team --dry-run start check', () => {
 
     const preview = JSON.parse(logs.join('\n'));
     expect(preview.status_projection.ok).toBe(true);
-    expect(preview.preflight?.findings ?? []).toEqual([]);
+    expect(preview).not.toHaveProperty('preflight');
     expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
   });
 
-  it('reports no findings and an ok status when the check is off, even on a root host', async () => {
+  it('omits the preflight field and keeps an ok status when the check is off, even on a root host', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-off-'));
     vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
     vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
@@ -167,7 +170,7 @@ describe('omc team --dry-run start check', () => {
 
     const preview = JSON.parse(logs.join('\n'));
     expect(preview.status_projection.ok).toBe(true);
-    expect(preview.preflight).toEqual({ findings: [], not_run: [] });
+    expect(preview).not.toHaveProperty('preflight');
     expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
   });
 
