@@ -25,6 +25,7 @@ if (settingsAt > 0) {
 if (process.argv.includes('--scroll')) for (let line = 1; line <= 30; line += 1) console.log('scrolled-' + line + '.');
 console.log('=== test results ===');
 console.log('size:' + process.stdout.columns + 'x' + process.stdout.rows);
+if (process.argv.includes('--styled')) console.log('\\x1b[90mready \\x1b[0m\\x1b[1mnow\\x1b[0m');
 console.log('READY>');
 createInterface({ input: process.stdin }).on('line', (line) => {
   if (line === 'quit') process.exit(0);
@@ -417,6 +418,26 @@ describe.skipIf(!HAS_TMUX)('record-pane-frames record', () => {
     expect(withHistory).toContain('scrolled-1.');
     expect(withHistory).toContain('scrolled-30.');
     expect(withHistory).toContain('READY>');
+  });
+
+  it('with --ansi, a wait step matches text whose style changes mid-phrase, and the frame keeps the SGR sequences', async () => {
+    const run = await record(['wait:ready now'], ['--ansi'], undefined, { args: ['--styled'] });
+
+    expect(run.code).toBe(0);
+    expect((JSON.parse(run.stdout) as { stop: string }).stop).toBe('settled');
+    expect(actions()).toEqual(['launch', 'wait:ready now']);
+    // tmux may rewrite the sequences, so only their presence between the two words is checked.
+    expect(extractLast().frame).toMatch(/ready (?:\x1b\[[\d:;]*m)+now/);
+  });
+
+  it('without --ansi, the same wait step still matches and no saved frame holds an escape character', async () => {
+    const run = await record(['wait:ready now'], [], undefined, { args: ['--styled'] });
+
+    expect(run.code).toBe(0);
+    expect((JSON.parse(run.stdout) as { stop: string }).stop).toBe('settled');
+    expect(actions()).toEqual(['launch', 'wait:ready now']);
+    expect(extractLast().frame).toContain('ready now');
+    expect(readFileSync(join(out, 'frames.txt'), 'utf8')).not.toContain('\x1b');
   });
 
   it('launches with the model contract args and records the binary version when --args is omitted', async () => {
