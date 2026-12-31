@@ -104,6 +104,13 @@ export const guide: GuideFile = {
         { feature: 'team-custom-providers', why: 'Adds AI programs that OMC does not know, so that you can name them here.' },
       ],
     },
+    'team-provider-hooks': {
+      does: 'Codex workers of omc team report their state and permission questions through OMC status hooks in Codex\'s hooks.json. Without them, OMC reads Codex permission questions from the screen.',
+      when: 'A Codex worker asks for permission, and you want that question reported exactly, not read from the screen.',
+      example: 'Run omc team hooks install codex and answer y. omc team hooks status then prints trusted.',
+      after: 'The install asks Codex to trust the hooks, so they run without a review prompt. If Codex refuses them, hooks.json is restored. Remove them with omc team hooks remove codex; the script copy stays. On Windows node must be on PATH. Starting a team never changes hooks.json.',
+      with: [],
+    },
     'team-custom-providers': {
       does: 'Adds your own AI program to those that omc team can start. In your config file you give it a name, the command to run and its options for the prompt and the model. Then you use that name like codex or gemini.',
       when: 'Your company has its own command-line assistant, and it should work next to Claude in a team.',

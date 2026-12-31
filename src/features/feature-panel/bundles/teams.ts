@@ -65,6 +65,11 @@ export const bundles: readonly BundleEntry[] = [
         without: 'Only the AI programs that OMC already knows can be workers.',
         startsOff: 'It runs a program that you must first describe in your config file.',
       },
+      {
+        feature: 'team-provider-hooks',
+        without: 'Codex permission questions are read from the screen, not reported exactly.',
+        startsOff: 'Set by hand: run omc team hooks install codex and answer y.',
+      },
     ],
     uses: [],
     skills: [

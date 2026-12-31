@@ -488,6 +488,38 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md#team-custom-providers',
   },
   {
+    id: 'team-provider-hooks',
+    group: 'teams',
+    title: 'Codex status hooks for team workers',
+    summary: 'Adds OMC status hooks to Codex, so omc team reads state and permission questions of Codex workers exactly.',
+    switch: {
+      kind: 'manual',
+      howTo:
+        'Run omc team hooks install codex in a terminal and answer y. omc team hooks remove codex undoes it. Nothing is installed by default.',
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Adds OMC entries to hooks.json in the Codex home and keeps a copy of the hook script in the OMC state folder.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'Codex marks the added hooks as trusted, so they run without its review prompt.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'Every Codex session runs the hook command; the script itself starts only for omc team workers.',
+      },
+    ],
+    surface: 'cli',
+    needs: [{ kind: 'program', anyOf: ['codex'] }],
+    docs: 'docs/REFERENCE.md#team-provider-hooks',
+  },
+  {
     id: 'teams-auto-merge',
     group: 'teams',
     title: 'Merge worker changes automatically',
