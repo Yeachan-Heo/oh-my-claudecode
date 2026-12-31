@@ -276,6 +276,24 @@ function defaultAlertSubject(event: NotificationEvent, payload: NotificationPayl
   return undefined;
 }
 
+// Lifecycle events a team worker stays quiet on when its leader sets OMC_TEAM_WORKER_NOTIFY=0. Questions and approval requests are never in this set.
+const TEAM_WORKER_QUIET_EVENTS: ReadonlySet<NotificationEvent> = new Set([
+  "session-start",
+  "session-idle",
+  "session-stop",
+  "session-end",
+]);
+
+/**
+ * Whether this process is a team worker that must not send the event. Only an explicit OMC_TEAM_WORKER_NOTIFY=0 silences it;
+ * without the switch a worker sends as before.
+ */
+function teamWorkerQuiet(event: NotificationEvent): boolean {
+  if (process.env.OMC_TEAM_WORKER_NOTIFY !== "0") return false;
+  if (!process.env.OMC_TEAM_WORKER && !process.env.OMX_TEAM_WORKER) return false;
+  return TEAM_WORKER_QUIET_EVENTS.has(event);
+}
+
 /**
  * High-level notification function.
  *
@@ -299,6 +317,10 @@ export async function notify(
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
+    return null;
+  }
+
+  if (teamWorkerQuiet(event)) {
     return null;
   }
 

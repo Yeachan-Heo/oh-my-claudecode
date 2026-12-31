@@ -1654,6 +1654,28 @@ const settings: SettingEntry[] = [
   },
   {
     kind: 'option',
+    name: 'OMC_TEAM_WORKER_NOTIFY',
+    feature: 'notify',
+    title: 'Session notices of team workers',
+    summary: 'Team workers send start, idle, stop and end notices. Off silences them; questions and approvals still go out.',
+    // notifications/index.ts teamWorkerQuiet: only OMC_TEAM_WORKER_NOTIFY === "0" silences those four events; the leader passes it on (team/model-contract.ts)
+    switch: { kind: 'env', env: 'OMC_TEAM_WORKER_NOTIFY', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'Each team worker sends its start, idle, stop and end notices to the chat platforms you enabled.',
+      },
+      {
+        kind: 'sends-data',
+        when: 'off',
+        text: 'Team workers send no start, idle, stop or end notices; questions and approval requests still go out.',
+      },
+    ],
+  },
+  {
+    kind: 'option',
     name: 'OMC_TEAM_WORKER_REPORTS',
     feature: 'team-runtime',
     title: 'Report provider errors of workers',

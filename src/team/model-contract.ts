@@ -1140,6 +1140,11 @@ export function getWorkerEnv(
   if (env.OMC_AUTO_CHECKPOINT === '0') {
     workerEnv.OMC_AUTO_CHECKPOINT = '0';
   }
+  // The leader's team worker notify switch reaches the worker, so the worker stays quiet on lifecycle events when the leader set it to 0 (notify() in notifications/index.ts).
+  const teamWorkerNotify = env.OMC_TEAM_WORKER_NOTIFY;
+  if (typeof teamWorkerNotify === 'string' && teamWorkerNotify.length > 0) {
+    workerEnv.OMC_TEAM_WORKER_NOTIFY = teamWorkerNotify;
+  }
   // With OMC_GIT_NO_PROMPTS=1 the worker's git and ssh do not wait for a person. The leader's own values are copied, even empty ones, and
   // noPromptDefaults adds the rest. Without the flag the worker gets none of these names, as before.
   if (env.OMC_GIT_NO_PROMPTS === '1') {
@@ -1206,11 +1211,12 @@ export function getWorkerEnv(
   return workerEnv;
 }
 
-/** The passthrough list, the work point switches and the team worker reports switch: a recorded setting reaches a recovered worker as it reached the started one. */
+/** The passthrough list, the work point switches, and the team worker notify and reports switches: a recorded setting reaches a recovered worker as it reached the started one. */
 const LAUNCH_SWITCH_ENV_ALLOWLIST = [
   'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
   'OMC_PRESERVE_DIRTY',
   'OMC_AUTO_CHECKPOINT',
+  'OMC_TEAM_WORKER_NOTIFY',
   'OMC_TEAM_WORKER_REPORTS',
 ] as const;
 
