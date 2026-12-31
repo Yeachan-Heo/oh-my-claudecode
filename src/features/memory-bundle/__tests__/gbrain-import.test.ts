@@ -330,17 +330,20 @@ describe('importGbrainPages', () => {
       expect(calls()).toHaveLength(1);
     });
 
-    it('leave no extra space in a title, so the page keeps its file', async () => {
-      const importTitled = async (minute: number, title: string): Promise<void> => {
-        pageFile('tokyo', `Text ${minute}.`, '', title);
-        listing([{ slug: 'tokyo', updated: at(minute), title }]);
-        await importGbrainPages({ ...base(), apply: true });
-      };
+    it.each([
+      ['東京　支店 <private>details</private> A <private>more</private>', '東京　支店 A'],
+      ['東京 <private>x</private> <private>y</private> 支店', '東京 支店'],
+      ['東京 <private>x </private>支店', '東京 支店'],
+      ['<private>x</private> 東京', '東京'],
+    ])('leave the public title %s, so the page keeps its file', async (marked, open) => {
       vi.stubEnv('OMC_PRIVATE_TAGS', '1');
-      await importTitled(1, '東京　支店 <private>details</private> A <private>more</private>');
-      const [file] = wikiTitles();
-      await importTitled(2, '東京　支店 A');
-      expect(wikiTitles()).toEqual([file]);
+      for (const [minute, title] of [marked, open].entries()) {
+        pageFile('tokyo', `Text ${minute}.`, '', title);
+        listing([{ slug: 'tokyo', updated: at(minute + 1), title }]);
+        await importGbrainPages({ ...base(), apply: true });
+      }
+      expect(wikiTitles()).toHaveLength(1);
+      expect(wikiText()).toContain('Text 1.');
     });
 
     it('leave the slug as the title when nothing else is left of the title', async () => {

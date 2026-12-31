@@ -226,9 +226,13 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
   };
 }
 
-/** A title without its private blocks and the space before each: the name of the wiki file depends on every character. */
+/**
+ * A title without its private blocks. Of the spaces on both sides of a block one stays, as if the block had never been there: the name of
+ * the wiki file depends on every character. A NUL marks the place of each block.
+ */
 function openTitle(title: string): string {
-  return importText(title) === title ? title : importText(title.replace(/\s+(?=<private>)/gi, '')).trim();
+  if (importText(title) === title) return title;
+  return importText(title.replace(/<private>/gi, '\0$&')).replace(/(\s)(?:\0\s?)+/g, '$1').replaceAll('\0', '').trim();
 }
 
 /**
