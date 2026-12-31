@@ -1,6 +1,6 @@
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import type { TeamInstanceId, WorkerInfo, WorkerLaunchDescriptor } from './types.js';
-import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider } from './worker-launch-ack.js';
+import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, recordWorkerLaunchEndedByReboot } from './worker-launch-ack.js';
 
 export type WorkerProviderLiveness = 'alive' | 'dead' | 'unknown';
 
@@ -10,6 +10,14 @@ export type ProviderLivenessWorker = Pick<
 > & {
   launch_descriptor?: WorkerLaunchDescriptor;
 };
+
+export interface WorkerProviderLivenessOptions {
+  /**
+   * The team's recorded host predates the current boot, so a recorded provider may have ended with that restart.
+   * `currentBootTime` is epoch seconds; a provider start recorded after it is not proven ended by that boot.
+   */
+  earlierBoot?: { currentBootTime: number };
+}
 
 /**
  * Read provider execution health from the exact launch receipt.  A missing or
@@ -22,6 +30,7 @@ export async function getWorkerProviderLiveness(
   cwd: string,
   instanceId: TeamInstanceId | string | undefined,
   worker: ProviderLivenessWorker,
+  options: WorkerProviderLivenessOptions = {},
 ): Promise<WorkerProviderLiveness> {
   if (!instanceId || !worker.pane_id || !worker.launch_attempt_id)
     return 'unknown';
@@ -39,6 +48,9 @@ export async function getWorkerProviderLiveness(
       runtimeCliPath: resolveRuntimeCliPath(),
     });
     if (!attempt) return 'unknown';
+    if (options.earlierBoot) {
+      await recordWorkerLaunchEndedByReboot(attempt, { bootTime: options.earlierBoot.currentBootTime });
+    }
     return await observeWorkerLaunchProvider(attempt);
   } catch {
     return 'unknown';

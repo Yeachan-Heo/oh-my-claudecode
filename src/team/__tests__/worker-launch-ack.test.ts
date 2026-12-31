@@ -1244,7 +1244,8 @@ describe('worker launch acknowledgement', () => {
     const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
     try {
       await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(true);
-      expect(killSpy).not.toHaveBeenCalled();
+      // The identity probe is signal 0; only a termination signal would be a signal sent to the pid.
+      expect(killSpy.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
     } finally {
       killSpy.mockRestore();
     }
@@ -1267,6 +1268,20 @@ describe('worker launch acknowledgement', () => {
     const cleanup = vi.fn(async () => true);
     await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'ended_by_reboot', cleanup)).resolves.toBe(false);
     expect(cleanup).not.toHaveBeenCalled();
+    expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it.runIf(process.platform !== 'win32')('records no previous-boot end for a live provider process that started before the boot time', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const currentIdentity = await getProcessStartIdentity(process.pid);
+    expect(currentIdentity).toBeTruthy();
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: currentIdentity,
+      process_group_id: 999_998, written_at: new Date().toISOString() }), 'utf8');
+    // The recorded start predates this boot time, so only the live identity keeps the provider unproven.
+    await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) + 3_600 })).resolves.toBe(false);
+    await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     expect(isProcessAlive(process.pid)).toBe(true);
   });
 

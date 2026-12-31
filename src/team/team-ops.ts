@@ -74,6 +74,7 @@ import type {
   RecoverDeadWorkerV2Result,
   RecoverDeadWorkerV2Warning,
 } from './types.js';
+import { isValidTeamHostBoot } from './types.js';
 
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
@@ -438,6 +439,7 @@ export async function teamReadConfig(teamName: string, cwd: string): Promise<Tea
   ]);
   if (!config && existsSync(configPath)) throw new Error('invalid_persisted_state');
   if (config && !isValidPersistedMaxWorkers(config.max_workers)) throw new Error('invalid_persisted_state');
+  if (config && config.host_boot !== undefined && !isValidTeamHostBoot(config.host_boot)) throw new Error('invalid_persisted_state');
   // Preserve raw V1 agentTypes provenance before any worker canonicalization.
   // Canonicalization must not erase the only signal used to route legacy cleanup.
   if (config && Array.isArray((config as { agentTypes?: unknown[] }).agentTypes)) {
