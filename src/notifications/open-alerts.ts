@@ -108,10 +108,17 @@ function maskMessages(messages: OpenMessage[]): OpenMessage[] {
   return kept;
 }
 
-/** The first line of a graph approval: run, node and activation are identifiers in grave accents. An optional task label leads. */
-const APPROVAL_HEAD_RE = /^((?:\[[^\]\n]*\] )?🔔 Approval required for graph run )`([^`\n]*)` \(node `([^`\n]*)`, activation `([^`\n]*)`\)\./;
-/** The first line of a human-ask question: run and node are identifiers in grave accents. An optional task label leads. */
-const QUESTION_HEAD_RE = /^((?:\[[^\]\n]*\] )?Question from graph run )`([^`\n]*)` \(node `([^`\n]*)`\)\./;
+/**
+ * The first line of a graph approval: run, node and activation are identifiers in grave accents. An optional task label leads,
+ * then the line of a late message, which the chat queue puts above the text.
+ */
+const APPROVAL_HEAD_RE =
+  /^((?:\[[^\]\n]*\] )?(?:Delayed message, first tried at \d\d:\d\d\.\n)?🔔 Approval required for graph run )`([^`\n]*)` \(node `([^`\n]*)`, activation `([^`\n]*)`\)\./;
+/**
+ * The first line of a human-ask question: run and node are identifiers in grave accents. An optional task label leads, then the
+ * line of a late message, as for APPROVAL_HEAD_RE.
+ */
+const QUESTION_HEAD_RE = /^((?:\[[^\]\n]*\] )?(?:Delayed message, first tried at \d\d:\d\d\.\n)?Question from graph run )`([^`\n]*)` \(node `([^`\n]*)`\)\./;
 
 /**
  * A Telegram edit carries no formatting, so the markers of the message's template are taken out; the text itself is kept.

@@ -359,7 +359,24 @@ describe("open questions with the chat queue on", () => {
     expect(editsAtSleep).toEqual([1]);
     expect(edits()).toHaveLength(1);
     expect(edits()[0].body).toMatchObject({ chat_id: "chat-1", message_id: 7 });
-    expect(String(edits()[0].body.text)).toMatch(/\n\n✅ Answered\. No reply is needed\.$/);
+    expect(String(edits()[0].body.text)).toMatch(/\n\nClosed\. No reply is needed\.$/);
+  });
+
+  it("keeps the delayed line of a late question as sent, and notes the answer under it", async () => {
+    telegram.reply = () => ECONNREFUSED;
+    await question();
+    acceptWithMessageId(7);
+    const queuedAt = Date.parse(queuedEntry().queuedAt);
+
+    // The first try failed; the retry runs more than ten minutes after the question was queued, so the message is late.
+    await runChatOutbox({ once: true, now: () => queuedAt + 11 * 60_000 });
+
+    expect(String(sends().at(-1)?.body.text)).toMatch(/^Delayed message, first tried at \d\d:\d\d\.\nQuestion\?$/);
+    await settleAlert("ask:s1", "answered");
+
+    expect(edits()).toHaveLength(1);
+    expect(edits()[0].body).toMatchObject({ chat_id: "chat-1", message_id: 7 });
+    expect(String(edits()[0].body.text)).toMatch(/^Delayed message, first tried at \d\d:\d\d\.\nQuestion\?\n\n✅ Answered\. No reply is needed\.$/);
   });
 
   it("edits a human-ask as sent: its identifiers and fences go, its question and answer command stay as they are", async () => {
@@ -430,6 +447,35 @@ describe("open questions with the chat queue on", () => {
         "Deploy `app` with **flags** and:",
         "```",
         'Reply "approved" or "denied" to decide, or run: omc graph approvals decide run-2 act-2 <approved|denied>',
+        "",
+        "✅ Answered. No reply is needed.",
+      ].join("\n"),
+    );
+  });
+
+  it("takes the identifiers out of the first line of a late approval, behind its task label and delayed line", async () => {
+    const subject = "approval:run-3:act-3";
+    const opened = openAlert(subject, ["run-3"]);
+    const text = [
+      "[build] Delayed message, first tried at 09:15.",
+      "🔔 Approval required for graph run `run-3` (node `deploy`, activation `act-3`).",
+      "",
+      "Deploy?",
+    ].join("\n");
+    expect(
+      addAlertMessages(subject, opened.id, [
+        { platform: "telegram", target: TELEGRAM_TARGET, event: "approval-request", messageId: "7", text },
+      ]),
+    ).toBe(true);
+
+    await settleAlert(subject, "answered");
+
+    expect(String(edits()[0].body.text)).toBe(
+      [
+        "[build] Delayed message, first tried at 09:15.",
+        "🔔 Approval required for graph run run-3 (node deploy, activation act-3).",
+        "",
+        "Deploy?",
         "",
         "✅ Answered. No reply is needed.",
       ].join("\n"),
