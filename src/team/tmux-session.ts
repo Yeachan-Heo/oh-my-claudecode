@@ -4680,8 +4680,8 @@ export async function terminatePaneProcessTree(
 }
 
 /**
- * Writes one line naming the descendants that may still run after their panes were closed. The survivors of all results are merged;
- * repeated PIDs and those that have ended since are dropped. Nothing is written when none remain.
+ * Writes one line naming the descendants that may still run after the signals were sent, also when the pane was not closed. The survivors
+ * of all results are merged; repeated PIDs and those that have ended since are dropped. Nothing is written when none remain.
  */
 export function warnPaneTreeSurvivors(
   workerName: string,

@@ -907,13 +907,19 @@ describe("pane process tree termination result (injected dependencies, no real s
   });
 
   it("writes one warning line when two results name the same PID", async () => {
+    const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
     processUtilsMocks.hasProcessEnded = () => false;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    warnPaneTreeSurvivors("worker-1", [
-      { outcome: "unverifiable", survivors: [CHILD] },
-      { outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] },
-    ]);
+    try {
+      warnPaneTreeSurvivors("worker-1", [
+        { outcome: "unverifiable", survivors: [CHILD] },
+        { outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] },
+      ]);
+    } finally {
+      Object.defineProperty(process, "platform", REAL_PLATFORM);
+    }
 
     const list = `${CHILD},${GRANDCHILD}`;
     expect(warn).toHaveBeenCalledTimes(1);
@@ -976,10 +982,16 @@ describe("pane process tree termination result (injected dependencies, no real s
   });
 
   it("leaves out a survivor that has ended since the termination", async () => {
+    const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
     processUtilsMocks.hasProcessEnded = (pid) => pid === CHILD;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    warnPaneTreeSurvivors("worker-1", [{ outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] }]);
+    try {
+      warnPaneTreeSurvivors("worker-1", [{ outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] }]);
+    } finally {
+      Object.defineProperty(process, "platform", REAL_PLATFORM);
+    }
 
     expect(warn).toHaveBeenCalledWith(
       `[OMC] worker-1: these processes started in its pane may still be running: ${GRANDCHILD}. Check them with: ps -p ${GRANDCHILD}`,
@@ -1060,7 +1072,10 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)("killOw
   };
 
   /** Answers the identity probe, the membership list and the two guarded commands; records their order. */
-  function mockTmuxServer(panePid: number): { events: string[]; sleepsAtKillPane: number[] } {
+  function mockTmuxServer(
+    panePid: number,
+    options: { killPaneRefused?: boolean } = {},
+  ): { events: string[]; sleepsAtKillPane: number[] } {
     const events: string[] = [];
     const sleepsAtKillPane: number[] = [];
     tmuxUtilsMocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
@@ -1079,6 +1094,8 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)("killOw
       if (joined.includes("kill-pane")) {
         events.push("kill-pane");
         sleepsAtKillPane.push((await taggedSleeps("240")).length, (await taggedSleeps("241")).length);
+        // A refused guard answers with the failure marker, which the kill reads as not executed.
+        if (options.killPaneRefused) return { stdout: `OMC_TMUX_GUARD_FAIL_${marker}\n`, stderr: "" };
         return { stdout: `${marker}\n`, stderr: "" };
       }
       return { stdout: "", stderr: "" };
@@ -1129,6 +1146,28 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)("killOw
     expect(killSpy.mock.calls.filter(([, signal]) => signal === "SIGTERM" || signal === "SIGKILL")).toEqual([]);
     expect((await taggedSleeps("240")).length).toBe(1);
     expect((await taggedSleeps("241")).length).toBe(1);
+  }, 30_000);
+
+  it("with the variable set: a refused kill-pane names the descendants that the tree kill could not end", async () => {
+    process.env.OMC_TEAM_KILL_PANE_TREE = "1";
+    const pane = startPane(`sh -c 'sleep 240.${TAG}' & sleep 241.${TAG} & wait`);
+    await waitForTaggedSleeps("240", 1);
+    await waitForTaggedSleeps("241", 1);
+    const { events } = mockTmuxServer(pane.pid!, { killPaneRefused: true });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // Every signal to the descendants is swallowed, so they survive the tree kill and the refused kill of the pane is what is left to report.
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+
+    await expect(killOwnedWorkerPane(ownership)).rejects.toThrow("owned_pane_tmux_server_guard_failed");
+
+    expect(events).toEqual(["pane-pid-query", "pane-pid-query", "kill-pane"]);
+    const sleepPids = [...(await taggedSleeps("240")), ...(await taggedSleeps("241"))].map((p) => p.pid);
+    expect(sleepPids).toHaveLength(2);
+    const lines = warn.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("may still be running"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^\[OMC\] pane %7: these processes started in its pane may still be running: [\d,]+\. Check them with: /);
+    const listed = lines[0]!.match(/running: ([\d,]+)\./)![1]!.split(",").map(Number);
+    expect(listed).toEqual(expect.arrayContaining(sleepPids));
   }, 30_000);
 
   it("without the variable: the pane is killed with no tree query and the descendants are left alone", async () => {

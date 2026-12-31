@@ -1507,6 +1507,8 @@ describe('scaleUp duplicate worker guard', () => {
     } finally {
       if (previousSwitch === undefined) delete process.env.OMC_TEAM_KILL_PANE_TREE;
       else process.env.OMC_TEAM_KILL_PANE_TREE = previousSwitch;
+      // The kill once-implementation is left unused when the pane is dead with its provider; mockReset also restores the default of the mock.
+      tmuxSessionMocks.killOwnedWorkerPane.mockReset();
       tmuxSessionMocks.capturePaneProcessTree.mockReset();
       tmuxSessionMocks.terminatePaneProcessTree.mockReset();
     }
