@@ -105,6 +105,11 @@ describe('collectRules', () => {
     expect(textsOf(['Validate ghp_token.credentials.accessToken'])).toEqual(['Validate ghp_****.credentials.accessToken']);
   });
 
+  it('masks an emphasized key that starts with an underscore after its prefix, and a long JWT', () => {
+    expect(textsOf([`__sk-proj-_${'a'.repeat(40)}__`])).toEqual(['__sk-proj-[REDACTED]__']);
+    expect(textsOf([`Use ghs_123456_eyJ${'a'.repeat(20)}.${'b'.repeat(5000)}.${'c'.repeat(40)} here`])).toEqual(['Use ghs_**** here']);
+  });
+
   it('masks a key with an underscore at an edge of its parts', () => {
     const hex = '0a'.repeat(12);
     const texts = [`Use _${hex}.abcdefg__ only`, `See ...__${hex}.abcdefgh__`, `Use ${hex}.abcdefg_.`, `Use ${hex}.abcdefg_ only`, `Use api_key=${hex}.abcdefg_ only`, `Use api_key=${hex}._${'b'.repeat(14)} only`];
