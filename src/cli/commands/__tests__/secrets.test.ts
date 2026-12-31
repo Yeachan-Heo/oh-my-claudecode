@@ -78,6 +78,26 @@ describe("omc secrets check", () => {
     expect(output).not.toContain(header);
   });
 
+  it("exits 1 for the X adapter's account tokens and client secret, and names their paths, not the values", () => {
+    writeConfig(
+      JSON.stringify({
+        notifications: {
+          reply: {
+            x: { enabled: true, accessToken: "x-access-fixture", refreshToken: "x-refresh-fixture", clientId: "x-client", clientSecret: "x-client-fixture" },
+          },
+        },
+      }),
+    );
+    expect(secretsCheckCommand({})).toBe(1);
+    const output = logs.join("\n");
+    expect(output).toContain("notifications.reply.x.accessToken");
+    expect(output).toContain("notifications.reply.x.refreshToken");
+    expect(output).toContain("notifications.reply.x.clientSecret");
+    expect(output).not.toContain("x-access-fixture");
+    expect(output).not.toContain("x-refresh-fixture");
+    expect(output).not.toContain("x-client-fixture");
+  });
+
   it("also checks notificationProfiles", () => {
     writeConfig(
       JSON.stringify({

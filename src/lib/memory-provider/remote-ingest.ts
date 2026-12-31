@@ -50,7 +50,11 @@ const REFUSALS_BEFORE_PAUSE = 3;
 const PAUSE_FIRST_S = 60;
 const PAUSE_MAX_S = 900;
 const RETRY_AFTER_DEFAULT_S = 60;
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+// The key variable must carry the OMC_MEMORY_ prefix, as the judge key does (JUDGE_KEY_NAME in judge.ts): project settings can set
+// any variable, and a name outside the prefix (OMC_TELEGRAM_BOT_TOKEN, GITHUB_TOKEN) would send another tool's token to the remote address.
+const KEY_ENV_NAME = /^OMC_MEMORY_[A-Z0-9_]+$/;
+// A name the notice may print: a plain identifier, so no control character reaches the terminal.
+const PLAIN_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 export interface RemoteIngestConfig {
   /** Origin of the service (scheme, host, port). */
@@ -64,12 +68,27 @@ export function loadRemoteIngestConfig(env: NodeJS.ProcessEnv = process.env): Re
   if (String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() !== '1') return null;
   const raw = String(env.OMC_MEMORY_REMOTE_URL ?? '').trim();
   const keyEnv = String(env.OMC_MEMORY_REMOTE_KEY_ENV ?? '').trim();
-  if (!ENV_NAME.test(keyEnv) || !endpointAllowed(raw)) return null;
+  if (!KEY_ENV_NAME.test(keyEnv) || !endpointAllowed(raw)) return null;
   const url = new URL(raw);
   if ((url.pathname !== '/' && url.pathname !== '') || url.search !== '' || url.hash !== '') return null;
   if (url.username !== '' || url.password !== '') return null;
   const key = String(env[keyEnv] ?? '').trim();
   return key === '' ? null : { origin: url.origin, key };
+}
+
+/**
+ * The notice for a key variable name that KEY_ENV_NAME refuses, or null when the switch is off, the name is empty or the name is
+ * accepted. The notice names the variable only when that variable is set and its name is a plain identifier: a key pasted into the
+ * name setting names no variable, so it never reaches the notice. The value of the variable is never read.
+ */
+export function refusedKeyNameNotice(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() !== '1') return null;
+  const keyEnv = String(env.OMC_MEMORY_REMOTE_KEY_ENV ?? '').trim();
+  if (keyEnv === '' || KEY_ENV_NAME.test(keyEnv)) return null;
+  const what = PLAIN_NAME.test(keyEnv) && Object.hasOwn(env, keyEnv)
+    ? `OMC_MEMORY_REMOTE_KEY_ENV names "${keyEnv}", which does not match OMC_MEMORY_[A-Z0-9_]+`
+    : 'OMC_MEMORY_REMOTE_KEY_ENV does not name a variable of the form OMC_MEMORY_[A-Z0-9_]+ (its value is not shown)';
+  return `[omc remote memory] ${what}. No event is sent. Store the key under a name that starts with OMC_MEMORY_ and set OMC_MEMORY_REMOTE_KEY_ENV to that name.`;
 }
 
 /** One envelope of the spool: the platform, the event, the project, the session and the sanitized payload. */

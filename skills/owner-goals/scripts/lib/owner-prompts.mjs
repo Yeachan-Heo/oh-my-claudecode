@@ -4,6 +4,7 @@
 
 import { readFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
+import { offRecordEverSync } from '../../../../scripts/lib/off-record-gate.mjs';
 import { readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
 
 export const DAY_MS = 86_400_000;
@@ -168,6 +169,9 @@ function readCodexSession(file) {
 // record, so a fingerprint that spans blocks of one record is found.
 async function readClaudeTranscript(file) {
   const { entries } = await readTranscript(file, { dedupeUserPrompts: true, withInput: true });
+  // A session switched off-record is read by no part of the owner-goals export: its file is skipped whole, as the autonomous memory skips it.
+  const sessionId = entries.find((entry) => entry.sessionId)?.sessionId ?? basename(file, '.jsonl');
+  if (offRecordEverSync(sessionId)) return { prompts: [], chunks: [] };
   const prompts = [];
   const records = new Map();
   const project = basename(dirname(file));
