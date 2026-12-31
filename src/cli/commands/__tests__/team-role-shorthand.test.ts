@@ -33,6 +33,11 @@ vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
 
 vi.mock('../../../agents/utils.js', () => ({
   loadAgentPrompt: agentUtilsMocks.loadAgentPrompt,
+  // Reached from getWorkerEnv -> isReadRoleGuarded -> readOnlyAgentRoles, even under the bypass switch. No role is reported
+  // read-only: that matches the real result for `executor`, the role the start-preflight test uses. `architect` is read-only in
+  // the real agents, but it only starts here under bypass, where read-only has no effect on the assertions.
+  listAgentNames: () => [],
+  parseDisallowedTools: () => undefined,
 }));
 
 vi.mock('../../../team/monitor.js', async (importOriginal) => {
