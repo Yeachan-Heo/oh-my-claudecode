@@ -293,6 +293,28 @@ describe('team cleanup after a restart', () => {
   });
 
   // Created a minute after this boot began, the job is from this boot: the team is shut down. This case also passes on the old cutoff.
+  // The same refresh of a job this build wrote: the older build copies the boot field it does not know and moves only sessionStartedAt.
+  it.each([
+    ['a session start in this boot', 60, 1],
+    ['a session start before this boot', -3600, 0],
+  ])('decides a job that kept the boot field of an earlier boot by its session start: %s', async (_name, secondsAfterBoot, shutdowns) => {
+    const sessionId = `restart-older-build-kept-boot-${shutdowns}`;
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    resignJob(sessionId, (job) => {
+      job.createdAt = new Date((bootStartSeconds() - 7200) * 1000).toISOString();
+      job.sessionStartedAt = new Date((bootStartSeconds() + secondsAfterBoot) * 1000).toISOString();
+    });
+    process.env[BOOT_ENV] = AFTER_RESTART;
+    expect(readSessionEndJob(tmpDir, sessionId)?.boot?.id).toBe(BEFORE_RESTART);
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(shutdowns);
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
   it('shuts the team down for a job without a boot field created a minute after this boot began', async () => {
     const sessionId = 'restart-older-build-60s-after';
     process.env[BOOT_ENV] = BEFORE_RESTART;

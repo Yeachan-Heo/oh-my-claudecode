@@ -331,15 +331,15 @@ const BOOT_TIME_TOLERANCE_SECONDS = 5;
  * the later time when an older build refreshed an unfinished manifest after a restart, since that refresh updates sessionStartedAt but
  * leaves createdAt on the previous boot. The boot start is estimated, so a job recorded within that
  * tolerance after it is kept as an earlier boot too: the team is left alone, which is the safer error.
+ * The same refresh by an older build keeps the boot field of a newer job. A session that started after this boot began cannot have ended
+ * before it, so such a job is from this boot whatever its boot field says.
  */
 export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
   const current = currentBootIdentity();
-  if (!job.boot) {
-    const created = Date.parse(job.createdAt);
-    const started = job.sessionStartedAt === undefined ? NaN : Date.parse(job.sessionStartedAt);
-    const recordedAt = Number.isNaN(started) ? created : Math.max(created, started);
-    return recordedAt < (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
-  }
+  const bootBegan = (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
+  const started = job.sessionStartedAt === undefined ? NaN : Date.parse(job.sessionStartedAt);
+  if (started >= bootBegan) return false;
+  if (!job.boot) return Date.parse(job.createdAt) < bootBegan;
   if (job.boot.id !== null && current.id !== null) return job.boot.id !== current.id;
   return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
 }
