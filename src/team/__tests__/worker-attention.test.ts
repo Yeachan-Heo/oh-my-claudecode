@@ -356,5 +356,8 @@ describe('formatWorkerAttention', () => {
     const injectedLine = formatWorkerAttention(injected, NOW);
     expect(injectedLine).toBe('attention worker=w kind=blocked tasks=1 since=unknown reason="waiting"');
     expect(injectedLine).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+
+    const comment = `${new Date(NOW).toUTCString()} (reason="forged")`;
+    expect(formatWorkerAttention({ ...injected, since: comment }, NOW)).not.toContain('forged');
   });
 });
