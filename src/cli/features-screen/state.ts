@@ -30,8 +30,10 @@ import type {
   PanelModel,
   PlannedChange,
   Source,
+  Switch,
   SwitchView,
 } from '../../features/feature-panel/types.js';
+import { REGISTRY } from '../../features/feature-panel/registry.js';
 import {
   boardOf,
   bundleRowsOf,
@@ -258,9 +260,33 @@ export function modeText(mode: Mode): string {
   return mode.label.toLowerCase().startsWith(mode.value.toLowerCase()) ? mode.label : `${mode.value}: ${mode.label}`;
 }
 
+/** The registry switch of a control: the switch of its feature, or of its setting. */
+function registrySwitchOf(control: Control): Switch | undefined {
+  const { target } = control;
+  if ('feature' in target) return REGISTRY.features.find((entry) => entry.id === target.feature)?.switch;
+  const setting = REGISTRY.settings.find((entry) => entry.kind === 'option' && entry.name === target.option);
+  return setting?.kind === 'option' ? setting.switch : undefined;
+}
+
+/** The value that a plain `on` writes for a control: the on value of its registry switch, undefined when it has none. */
+function onValueOf(control: Control): string | undefined {
+  const sw = registrySwitchOf(control);
+  if (sw?.kind === 'env') return sw.on;
+  if (sw?.kind === 'command') return sw.env?.on;
+  return undefined;
+}
+
+/** The mode a change turns on: the mode it names, or for a plain `on` its on value when that value is one of the modes. */
+function modeOfChange(change: Pick<PendingChange, 'control' | 'to' | 'mode'>): string | undefined {
+  if (change.mode !== undefined || change.to !== 'on') return change.mode;
+  const onValue = onValueOf(change.control);
+  return change.control.view.modes?.some((mode) => mode.value === onValue) === true ? onValue : undefined;
+}
+
 export function changeText(change: Pick<PendingChange, 'control' | 'to' | 'mode'>): string {
   if (change.to === 'reset') return `default (${change.control.view.whenUnset.state})`;
-  return change.to === 'on' && change.mode !== undefined ? `on, ${change.mode}` : change.to;
+  const mode = modeOfChange(change);
+  return change.to === 'on' && mode !== undefined ? `on, ${mode}` : change.to;
 }
 
 // ---- features, switches and changes
@@ -379,9 +405,11 @@ function endStates(change: Pick<PendingChange, 'control' | 'to'>): Array<'on' | 
  * which mode it gives, so it keeps them all.
  */
 export function effectsOf(change: PendingChange): Effect[] {
+  // A plain `on` writes the on value of the switch, so it keeps only the effects of that value's mode and the effects of no mode.
+  const mode = change.mode ?? (change.to === 'on' ? onValueOf(change.control) : undefined);
   return endStates(change)
     .flatMap((when) => effectsWhen(change.control.view, when))
-    .filter((effect) => effect.mode === undefined || change.mode === undefined || effect.mode === change.mode);
+    .filter((effect) => effect.mode === undefined || mode === undefined || effect.mode === mode);
 }
 
 /** The state of a switch after the save, as far as the screen can tell: its waiting change, or else the state it has now. */
@@ -903,8 +931,13 @@ function chooser(state: ScreenState, control: Control): ScreenState {
     ...(mode === undefined ? {} : { mode }),
     force: false,
   });
+  // When the on value is one of the modes, that mode's entry is the `On` entry: a standard entry would write the same value.
+  const onValue = onValueOf(control);
+  const standard: Array<{ label: string; to: Change['to'] }> = [];
+  if (modes.length === 0) standard.push({ label: 'On', to: 'on' });
+  else if (!modes.some((mode) => mode.value === onValue)) standard.push({ label: 'On, standard mode', to: 'on' });
   const choices: Array<{ label: string; to: Change['to']; mode?: string }> = [
-    { label: modes.length > 0 ? 'On, standard mode' : 'On', to: 'on' },
+    ...standard,
     ...modes.map((mode) => ({ label: `On, ${modeText(mode)}`, to: 'on' as const, mode: mode.value })),
     { label: 'Off', to: 'off' },
   ];

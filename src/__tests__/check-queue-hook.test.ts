@@ -15,6 +15,8 @@ import {
 import { recordedStartIdentity } from '../../scripts/lib/state-lock.mjs';
 
 const SCRIPTS = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
+// The runner that hooks.json starts every hook through: its precheck decides whether the check queue hook runs at all.
+const runner: { checkQueuePreCheck(targetPath: string, env: NodeJS.ProcessEnv, platform: string): number | null } = require('../../scripts/run.cjs');
 const ENV_KEYS = ['CI', 'OMC_HOME', 'OMC_CHECK_QUEUE', 'OMC_CHECK_QUEUE_SLOTS', 'OMC_CHECK_QUEUE_HELD', 'OMC_SESSION_OWNER_PID'] as const;
 const IDLE = ['-e', 'setInterval(() => {}, 1000)'];
 const MINUTE_MS = 60_000;
@@ -109,7 +111,7 @@ function pidNamespace(): string | null {
 }
 
 // A tool ticket granted `agoMs` ago to the session process `pid`, written as a hook leaves it.
-function writeToolTicket(options: { sessionId: string; toolUseId: string; agentId?: string; pid: number; agoMs?: number }): void {
+function writeToolTicket(options: { sessionId: string; toolUseId: string; agentId?: string; pid: number; agoMs?: number; holderKind?: 'tool' | 'process' }): void {
   const dir = join(home, 'state', 'check-queue');
   mkdirSync(dir, { recursive: true });
   const id = toolTicketId(options.sessionId, options.toolUseId);
@@ -125,7 +127,7 @@ function writeToolTicket(options: { sessionId: string; toolUseId: string; agentI
     agent_id: options.agentId ?? null,
     tool_use_id: options.toolUseId,
     owner: { pid: process.pid, start: recordedStartIdentity(process.pid) },
-    holder: { kind: 'tool', pid: options.pid, start: recordedStartIdentity(options.pid) },
+    holder: { kind: options.holderKind ?? 'tool', pid: options.pid, start: recordedStartIdentity(options.pid) },
     created_at: granted,
     granted_at: granted,
   };
@@ -184,10 +186,15 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     expect(holdingIds()).toEqual(['t1']);
   });
 
-  it('takes no ticket when OMC_CHECK_QUEUE_HELD=1: the command runs inside a slot that is already held', async () => {
-    // hooks/hooks.json starts the hook through run.cjs, which reads OMC_CHECK_QUEUE_HELD before it starts the script.
-    expect(await runHook('run.cjs', bashCall('s1', 't1', HEAVY), sessionEnv({ OMC_CHECK_QUEUE_HELD: '1' }), [join(SCRIPTS, 'check-queue-hook.mjs')])).toEqual({ code: 0, stdout: '' });
+  it('the hook takes no ticket when OMC_CHECK_QUEUE_HELD=1: the command runs inside a slot that is already held', async () => {
+    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', HEAVY), sessionEnv({ OMC_CHECK_QUEUE_HELD: '1' }))).toEqual({ code: 0, stdout: '' });
     expect(listCheckTickets()).toMatchObject({ holding: [], waiting: [] });
+  });
+
+  it('run.cjs does not start the hook when OMC_CHECK_QUEUE_HELD=1, and starts it otherwise', () => {
+    const hook = join(SCRIPTS, 'check-queue-hook.mjs');
+    expect(runner.checkQueuePreCheck(hook, { OMC_CHECK_QUEUE: '1', OMC_CHECK_QUEUE_HELD: '1' }, 'linux')).toBe(0);
+    expect(runner.checkQueuePreCheck(hook, { OMC_CHECK_QUEUE: '1' }, 'linux')).toBeNull();
   });
 
   it('keeps the slot of a call granted 20 s ago: a second heavy call waits until the slot is released', async () => {
@@ -257,6 +264,31 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     background.kill();
     await once(background, 'exit');
     expect(listCheckTickets().holding).toEqual([]);
+  }, 30_000);
+
+  it('a background command with quotes keeps the slot of its shell until that shell ends', async () => {
+    const command = `npm test -- "it's" omc-quote-marker-7`;
+    const snapshot = join(home, 'snapshot.sh');
+    writeFileSync(snapshot, 'true\n');
+    // The Bash tool runs the command with eval in its own shell, which writes each apostrophe of the command as '"'"' on the command line.
+    // `: ` makes the eval'd text a no-op that names the command, and `read` keeps the shell alive until its stdin is closed.
+    const evalText = `: ${command}; read -r _`;
+    const line = `source ${snapshot} && eval '${evalText.replace(/'/g, `'"'"'`)}'`;
+    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', command))).toEqual({ code: 0, stdout: '' });
+    const shell = spawn('/bin/bash', ['-c', line], { stdio: ['pipe', 'ignore', 'ignore'] });
+    children.push(shell);
+    await runHook('post-tool-verifier.mjs', postToolUse(bashCall('s1', 't1', command), {
+      tool_input: { command, run_in_background: true },
+      tool_response: { backgroundTaskId: 'b4' },
+    }));
+    expect(listCheckTickets().holding).toEqual([expect.objectContaining({ holder: expect.objectContaining({ kind: 'process', pid: shell.pid }) })]);
+    // A heavy call of the same session waits for the slot the background command keeps.
+    const second = startHook('check-queue-hook.mjs', bashCall('s1', 't2', HEAVY));
+    await vi.waitFor(() => expect(listCheckTickets().waiting).toHaveLength(1), { timeout: 15_000 });
+    shell.kill();
+    await once(shell, 'exit');
+    await vi.waitFor(() => expect(holdingIds()).toEqual(['t2']), { timeout: 15_000 });
+    expect((await second.result).code).toBe(0);
   }, 30_000);
 
   it('a background call with no child of the session frees its slot', async () => {
@@ -376,6 +408,13 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
   it('a tool ticket is live for 30 minutes after its grant, but not longer, even while the session lives', () => {
     writeToolTicket({ sessionId: 's1', toolUseId: 'young', pid: process.pid, agoMs: 29 * MINUTE_MS });
     writeToolTicket({ sessionId: 's1', toolUseId: 'old', pid: process.pid, agoMs: 31 * MINUTE_MS });
+    expect(holdingIds()).toEqual(['young']);
+  });
+
+  it('a ticket of a call that moved to a background process ends 30 minutes after its grant, while that process lives', () => {
+    const background = spawnChild(IDLE);
+    writeToolTicket({ sessionId: 's1', toolUseId: 'young', pid: background.pid as number, holderKind: 'process', agoMs: 29 * MINUTE_MS });
+    writeToolTicket({ sessionId: 's1', toolUseId: 'old', pid: background.pid as number, holderKind: 'process', agoMs: 31 * MINUTE_MS });
     expect(holdingIds()).toEqual(['young']);
   });
 

@@ -202,16 +202,18 @@ function processStartedAt(pid) {
 }
 
 // Whether a holding ticket holds a slot for a process above this one. A process holder is such a process. A tool holder is the session process
-// of a Bash or Monitor call: the shell of that call is its child and starts after the grant, so a command run by that shell is the call's
-// own command and does not wait. A child that started before the grant belongs to another call and waits.
+// of a Bash or Monitor call: the shell of that call is its child, starts after the grant, and its command line holds the call's command, so a
+// command run by that shell is the call's own command and does not wait. A child that started before the grant, whose command line does not
+// hold the call's command (a parallel call of the same session), or whose command line cannot be read, belongs to another run and waits.
 function holdsAbove(ticket, ancestors) {
   const index = ancestors.indexOf(ticket.holder.pid);
   if (index < 0 || compareStartIdentity(ticket.holder.pid, ticket.holder.start) !== 'same') return false;
   if (ticket.holder.kind === 'process') return true;
-  // Index 0: the session process is this process's parent, so this process is the call's own command (its shell exec'd it).
+  // Index 0: the session process is this process's parent, so this process is the child of the call and its own command line is read.
   const child = index === 0 ? process.pid : ancestors[index - 1];
   const started = processStartedAt(child);
-  return started !== null && started >= ticket.granted_at - CLOCK_TOLERANCE_MS;
+  return started !== null && started >= ticket.granted_at - CLOCK_TOLERANCE_MS && isCommandDigest(ticket.command_digest) &&
+    runsDigestedCommand(child, ticket.command_digest);
 }
 
 // True when a holding ticket above this process holds the slot this command would wait for. See holdsAbove.
@@ -224,7 +226,10 @@ function heldByAncestor() {
   return locked.value;
 }
 
-/** Adds a waiting ticket for this process to the queue and returns it. With `tool`, the ticket is the tool ticket of that call. */
+/**
+ * Adds a waiting ticket for this process to the queue and returns it. With `tool`, the ticket is the tool ticket of that call; it keeps a digest
+ * of the command of the call, never the command.
+ */
 export function enqueueCheckTicket({ label, cwd, tool = null }) {
   // Tickets of one process keep the order of their creation even within one millisecond.
   const createdAt = Math.max(Date.now(), lastCreatedAt + 1);
@@ -239,6 +244,7 @@ export function enqueueCheckTicket({ label, cwd, tool = null }) {
     session_id: tool?.sessionId ?? null,
     agent_id: tool?.agentId || null,
     tool_use_id: tool?.toolUseId ?? null,
+    command_digest: tool === null ? null : commandDigest(tool.command),
     owner: ownIdentity(),
     holder: null,
     created_at: createdAt,
@@ -392,8 +398,11 @@ export function toolTicketId(sessionId, toolUseId) {
 }
 
 /** Adds the waiting tool ticket of a Bash or Monitor call. A busy queue lock is retried for LOCK_WAIT_MS, then this rejects. */
-export async function enqueueToolTicket({ label, cwd, sessionId, agentId, toolUseId }) {
-  return retryWhileBusy(() => enqueueCheckTicket({ label, cwd, tool: { sessionId, agentId, toolUseId } }), Date.now() + LOCK_WAIT_MS);
+export async function enqueueToolTicket({ label, cwd, sessionId, agentId, toolUseId, command }) {
+  return retryWhileBusy(
+    () => enqueueCheckTicket({ label, cwd, tool: { sessionId, agentId, toolUseId, command } }),
+    Date.now() + LOCK_WAIT_MS,
+  );
 }
 
 /**
@@ -427,17 +436,55 @@ function commandPrefix(command) {
   return String(command ?? '').split('\n')[0].trim().slice(0, COMMAND_PREFIX_CHARS);
 }
 
-// The one child of sessionPid that started at or after `since` and whose command line contains `text`. Null when there is not exactly
-// one such child, when text is empty, or when ps fails.
+function sha256Of(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+// The command as a shell command line shows it: without quotes and backslashes, since the shell of a Bash call quotes the command in eval.
+function shellText(text) {
+  return text.replace(/["'\\]/g, '');
+}
+
+// The length and SHA-256 of the shell text of the command's prefix, without the text. Null for an empty prefix.
+function commandDigest(command) {
+  const text = shellText(commandPrefix(command));
+  return text === '' ? null : { length: text.length, sha256: sha256Of(text) };
+}
+
+function isCommandDigest(value) {
+  return value !== null && typeof value === 'object' && Number.isSafeInteger(value.length) && value.length > 0 &&
+    typeof value.sha256 === 'string' && /^[0-9a-f]{64}$/.test(value.sha256);
+}
+
+// The command line of a process as ps shows it, or null when ps cannot read it.
+function commandLineOf(pid) {
+  const ps = spawnSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 });
+  return ps.status === 0 && typeof ps.stdout === 'string' ? ps.stdout : null;
+}
+
+// Whether the command line of pid holds the command of the digest, compared without quotes and backslashes. Unreadable text counts as no.
+function runsDigestedCommand(pid, digest) {
+  const line = commandLineOf(pid);
+  if (line === null) return false;
+  const text = shellText(line);
+  for (let start = 0; start + digest.length <= text.length; start++) {
+    if (sha256Of(text.slice(start, start + digest.length)) === digest.sha256) return true;
+  }
+  return false;
+}
+
+// The one child of sessionPid that started at or after `since` and whose command line holds `text`, compared without quotes and backslashes
+// as runsDigestedCommand compares. Null when there is not exactly one such child, when the text is empty, or when ps fails.
 function soleCommandChild(sessionPid, since, text) {
-  if (text === '') return null;
+  const needle = shellText(text);
+  if (needle === '') return null;
   const ps = spawnSync('ps', ['-axww', '-o', 'pid=,ppid=,etime=,args='], { encoding: 'utf8', timeout: 2000 });
   if (ps.status !== 0 || typeof ps.stdout !== 'string') return null;
   const now = Date.now();
   const found = [];
   for (const row of ps.stdout.split('\n')) {
     const match = PS_ROW.exec(row);
-    if (match === null || Number(match[2]) !== sessionPid || !match[4].includes(text)) continue;
+    if (match === null || Number(match[2]) !== sessionPid || !shellText(match[4]).includes(needle)) continue;
     const seconds = elapsedSeconds(match[3]);
     if (seconds !== null && now - seconds * 1000 >= since - CLOCK_TOLERANCE_MS) found.push(Number(match[1]));
   }
@@ -446,8 +493,9 @@ function soleCommandChild(sessionPid, since, text) {
 
 /**
  * Settles the tool ticket of a Bash or Monitor call when the call returns. A foreground call frees its slot. A background call keeps the
- * slot for the one command it started: the single child of the session that started after the grant and whose command line contains the
- * first 80 characters of this command. That child then holds the slot as a process. Any other outcome frees the slot.
+ * slot for the one command it started: the single child of the session that started after the grant and whose command line holds the
+ * first 80 characters of this command, compared without quotes and backslashes. That child then holds the slot as a process. Any other
+ * outcome frees the slot.
  */
 export function settleToolTicket({ sessionId, toolUseId, command, background }) {
   const id = toolTicketId(sessionId, toolUseId);

@@ -39,6 +39,7 @@ async function main() {
     sessionId,
     agentId: typeof data.agent_id === 'string' ? data.agent_id : null,
     toolUseId,
+    command,
   });
   let position = null;
   const outcome = await waitForCheckSlot({ ticket, maxWaitMs: MAX_WAIT_MS, onWait: (wait) => { position ??= wait.position; } });

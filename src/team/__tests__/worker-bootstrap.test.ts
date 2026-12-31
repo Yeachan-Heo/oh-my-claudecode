@@ -464,8 +464,8 @@ describe('worker-bootstrap', () => {
       }
     });
 
-    it('tells a codex worker to run heavy checks through omc queue run when OMC_CHECK_QUEUE is 1, with the wait warning', () => {
-      process.env.OMC_CHECK_QUEUE = '1';
+    it.each(['1', 'queue'])('tells a codex worker to run heavy checks through omc queue run when OMC_CHECK_QUEUE is %s, with the wait warning', (value) => {
+      process.env.OMC_CHECK_QUEUE = value;
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
       expect(overlay).toContain(sentence);
       expect(overlay).toContain('queue run -- <command>');
@@ -473,21 +473,21 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('time limit long enough for the wait and the run');
     });
 
-    it('leaves the instruction out of a claude worker when OMC_CHECK_QUEUE is 1, since its hook waits', () => {
-      process.env.OMC_CHECK_QUEUE = '1';
+    it.each(['1', 'queue'])('leaves the instruction out of a claude worker when OMC_CHECK_QUEUE is %s, since its hook waits', (value) => {
+      process.env.OMC_CHECK_QUEUE = value;
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
       expect(overlay).not.toContain(sentence);
       expect(overlay).not.toContain('queue run -- <command>');
       expect(overlay).not.toContain('## Check Queue');
     });
 
-    it.each([undefined, '0'])('leaves the instruction out when OMC_CHECK_QUEUE is %s', (value) => {
+    it.each([undefined, '0'])('leaves the instruction out of a codex worker when OMC_CHECK_QUEUE is %s', (value) => {
       if (value === undefined) {
         delete process.env.OMC_CHECK_QUEUE;
       } else {
         process.env.OMC_CHECK_QUEUE = value;
       }
-      const overlay = generateWorkerOverlay(baseParams);
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
       expect(overlay).not.toContain(sentence);
       expect(overlay).not.toContain('queue run -- <command>');
     });

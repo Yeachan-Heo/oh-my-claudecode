@@ -23,6 +23,8 @@ export interface CheckTicket {
   session_id: string | null;
   agent_id: string | null;
   tool_use_id: string | null;
+  /** The length and SHA-256 of the command of a tool ticket's call (its first line, without quotes); null for other tickets. */
+  command_digest: { length: number; sha256: string } | null;
   owner: CheckTicketIdentity;
   holder: CheckTicketHolder | null;
   created_at: number;
@@ -57,11 +59,12 @@ export interface CheckSlot {
 /** The number of slots: OMC_CHECK_QUEUE_SLOTS from 1 to 64, else one per 4 cores and per 4 GiB, whichever is less, at least 1. */
 export function checkQueueSlots(env: NodeJS.ProcessEnv, cores: number, totalBytes: number): number;
 
-/** The tool call of a tool ticket. `agentId` is null for the main agent. */
+/** The tool call of a tool ticket. `agentId` is null for the main agent; `command` is the call's command, kept only as a digest. */
 export interface ToolTicketCall {
   sessionId: string;
   agentId: string | null;
   toolUseId: string;
+  command: string;
 }
 
 /** Adds a waiting ticket for this process to the queue. With `tool`, the ticket is the tool ticket of that call. */

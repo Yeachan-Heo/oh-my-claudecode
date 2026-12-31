@@ -189,7 +189,7 @@ The full list of advisor variables is in [REFERENCE.md](REFERENCE.md#environment
 | `1` | waits for a slot | waits for a slot (`check-queue-hook.mjs`) |
 | `0` | starts at once | starts at once |
 
-Any value other than `0` keeps `omc queue run` on the queue; only `1` turns on the hook. Both are bypassed when `CI` is set to a non-empty value, and on Windows.
+Any value other than `0` keeps `omc queue run` on the queue; only `1` turns on the hook. The panel's standard choice writes `queue` (no hook); its mode 1 writes `1`. Both are bypassed when `CI` is set to a non-empty value, and on Windows.
 
 ### `check-queue-hook.mjs` (PreToolUse)
 
@@ -199,7 +199,8 @@ Plugin only. The hook is registered in `hooks/hooks.json` on `PreToolUse` for th
 - A wait longer than 5 seconds adds `[OMC] This command waited <n>s for a check slot (started at position <p>).` to the context.
 - The hook never denies the call and never changes its input. A failure at any step lets the call start without a slot.
 - A call that runs inside a slot already held (`OMC_CHECK_QUEUE_HELD=1` in its environment, as `omc queue run` gives its command) takes no ticket and starts at once.
-- The ticket is `tool-<id>.json` in `check-queue/` under the OMC state root. `<id>` is the first 32 hex digits of the SHA-256 of `session_id:tool_use_id`.
+- The ticket is `tool-<id>.json` in `check-queue/` under the OMC state root. `<id>` is the first 32 hex digits of the SHA-256 of `session_id:tool_use_id`. The ticket keeps only the length and the SHA-256 of the call's command: its first line, the first 80 characters, with quotes and backslashes removed. Never the command text.
+- A process below the call's shell starts at once only when that shell started after the slot was granted and its command line holds the call's command, compared as the digest is. An `omc queue run` nested in the call is such a process. A parallel call of the same session runs another command, so it waits.
 - Once granted, the session process holds the slot until the call settles (see below).
 
 ### `check-queue-release.mjs`
@@ -217,7 +218,7 @@ A subagent's tool tickets are freed by `subagent-tracker.mjs stop` after the tra
 
 ### Settling a tool ticket (PostToolUse)
 
-`post-tool-verifier.mjs` frees the ticket of a `Bash` or `Monitor` call when the call returns. A background call (`run_in_background: true`, a `backgroundTaskId` in the result, or any `Monitor` call) keeps the slot for the one command it started: the only child process of the session that started after the slot was granted and whose command line contains the first 80 characters of the command's first line. Zero or several matches free the slot. The command line is read with `ps` and never stored. A failed call (`post-tool-use-failure.mjs`) frees its ticket outright, without that check.
+`post-tool-verifier.mjs` frees the ticket of a `Bash` or `Monitor` call when the call returns. A background call (`run_in_background: true`, a `backgroundTaskId` in the result, or any `Monitor` call) keeps the slot for the one command it started: the only child process of the session that started after the slot was granted and whose command line holds the first 80 characters of the command's first line, compared with quotes and backslashes removed, so an apostrophe that the shell writes as `'"'"'` still matches. Zero or several matches free the slot. The command line is read with `ps` and never stored. A failed call (`post-tool-use-failure.mjs`) frees its ticket outright, without that check.
 
 A holding tool ticket ends when its session process ends, and 30 minutes after the slot was granted. A waiting one ends 30 minutes after it was created. The slot of a background command ends with that command's process, and in any case 30 minutes after the slot was granted.
 
@@ -232,14 +233,15 @@ A holding tool ticket ends when its session process ends, and 30 minutes after t
 | `tsc`, `vue-tsc` | `tsc --version`, `tsc --init`, `-w` |
 | `go test ./...`, `go build ./...` | `go test ./pkg/a`, `go test` (no `...` argument) |
 | `cargo test`, `cargo build`, `cargo check`, `cargo clippy` | `cargo test <name>`, `-p <crate>` |
-| `make` without a target (`-j N` is no target), `make test`, `make build`; `mvn` and `gradle` with `test`, `build`, `package` or `verify` | other `make` targets; other Maven or Gradle goals |
+| `make` without a target (`-j <number>` is no target), `make test`, `make build`; `mvn` and `gradle` with `test`, `build`, `package` or `verify` | other `make` targets; other Maven or Gradle goals |
 
 Rules:
 
 - A test file is a word that does not start with `-` and ends in `.test.<ext>`, `.spec.<ext>`, `_test.<ext>`, `_spec.rb` or `Test.php` (`.py` as well for pytest), or a word containing `::`. The value after `--config`, `-c`, `--root`, `--dir`, `--project`, `--reporter`, `--outputFile`, `-k`, `-m`, `-t` or `-o` is not a test file.
-- `--help`, `--version`, `--watch`, `--watchAll`, `--ui` and `--list` make a command light wherever they stand, and so does `watch` or `dev` as the first argument. `-w` makes `tsc`, `vue-tsc`, `vitest` and `jest` light.
-- Skipped before the program name: a leading `NAME=value` assignment, the redirections, `timeout` with its options and its duration (`timeout -k 5 600 npm test`), `poetry run`, `bundle exec`, `uv run`, `pnpm exec`, `npx` and `bunx`.
-- For `npm`, `pnpm`, `yarn` and `bun`, the options before the script name are skipped, whether they stand before or after `run`: `--prefix X`, `-C X`, `-w X`, `--workspace X`, `--filter X`, `-r` and `--recursive`.
+- `--help`, `--version`, `--watch`, `--ui` and `--list` make a command light wherever they stand, and so does `--watchAll` unless the next word is `false` (`npm test -- --watchAll false` is heavy). `watch` or `dev` as the first argument also makes it light. `-w` makes `tsc`, `vue-tsc`, `vitest` and `jest` light.
+- Skipped before the program name: a leading `NAME=value` assignment, the redirections, `timeout` with its options and its duration (`timeout -k 5 600 npm test`; the options that take a value are `-k`, `-s`, `--kill-after` and `--signal`, so `timeout --signal KILL 60 npm test` is heavy, while `--signal=KILL` takes no value), `poetry run`, `bundle exec`, `uv run`, `pnpm exec`, `npx` and `bunx`.
+- For `npm`, `pnpm`, `yarn` and `bun`, the options before the script name are skipped, whether they stand before or after `run`: `--prefix X`, `-C X`, `-w X` (pnpm's `-w` takes no value, so `pnpm -w test` is heavy), `--workspace X` and `--filter X` take a value; any other option stands alone, such as `-r` or `--recursive`.
+- A line break ends a simple command as `;` does, so the first heavy line decides.
 - `python -m pytest` and `python3 -m pytest` count as `pytest`, `./gradlew` as `gradle`, and `./mvnw` as `mvn`. A program given by path is read by its name.
 
 Not read, so the command starts at once:
@@ -249,8 +251,6 @@ Not read, so the command starts at once:
 - A here-document (`<<`, `<<-`), text the tokenizer rejects (such as an unclosed quote), a `$'...'` string whose escapes do not decode, and a brace list the splitter cannot read exactly.
 - A trailing `&`: `npm test &` is light.
 - A program that is not in the lists, such as `python -m unittest` or `dotnet test`. A heavy name inside an argument does not count: `echo npm test` is light.
-- Options before the duration of `timeout`: `timeout -s KILL 60 npm test` is light.
-- Other watch flags: `jest --watchAll` is heavy, because only `--watch` and `-w` are read.
 
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
 

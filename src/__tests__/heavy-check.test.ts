@@ -201,3 +201,27 @@ describe('heavyCheckLabel: forms in the description', () => {
     expect(heavyCheckLabel('vitest run src/ --reporter verbose')).toBe('vitest');
   });
 });
+
+describe('heavyCheckLabel: options with values', () => {
+  it.each([
+    ['npm test -- --watchAll false', 'npm test'],
+    ['npm test -- --watchAll=false', 'npm test'],
+    ['pnpm -w test', 'pnpm test'],
+    ['pnpm -w build', 'pnpm build'],
+    ['make -j clean build', 'make build'],
+    ['make -j 8 test', 'make test'],
+    ['timeout --signal KILL 60 npm test', 'npm test'],
+    ['timeout --kill-after 5 600 npm test', 'npm test'],
+    ['timeout --kill-after=5 600 npm test', 'npm test'],
+    ['timeout -s KILL 60 npm test', 'npm test'],
+  ])('%s is heavy with label %s', (command, label) => {
+    expect(heavyCheckLabel(command)).toBe(label);
+  });
+
+  it.each(['npm test -- --watchAll', 'npm test -- --watchAll --reporter verbose', 'make -j clean', 'make -j lint', 'pnpm -w lint'])(
+    '%s is light',
+    (command) => {
+      expect(heavyCheckLabel(command)).toBeNull();
+    },
+  );
+});

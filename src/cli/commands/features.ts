@@ -331,15 +331,31 @@ interface Intent {
   force: boolean;
 }
 
-/** The effects of the change: those of the state it leads to. A reset leads to the default. */
+/** The value that a plain `on` writes to the variable of a switch: the on value of an env switch, or of the env of a command switch. */
+function onValueOf(sw: Switch | undefined): string | undefined {
+  if (sw?.kind === 'env') return sw.on;
+  if (sw?.kind === 'command') return sw.env?.on;
+  return undefined;
+}
+
+/** The mode a change turns on: the one it names, or for a plain `on` its on value when that value is one of the modes. */
+function modeOfIntent(intent: Intent): string | undefined {
+  if (intent.mode !== undefined || intent.to !== 'on') return intent.mode;
+  const onValue = onValueOf(intent.sw);
+  return intent.view.modes?.some((mode) => mode.value === onValue) === true ? onValue : undefined;
+}
+
+/**
+ * The effects of the change: those of the state it leads to. A reset leads to the default. A plain `on` writes the on value of the switch,
+ * so it keeps only the effects of that value's mode and the effects of no mode.
+ */
 function effectsOf(intent: Intent): Effect[] {
   const { whenUnset } = intent.view;
   const states: Array<'on' | 'off'> =
     intent.to === 'reset' ? (whenUnset.state === 'depends' ? ['on', 'off'] : [whenUnset.state]) : [intent.to];
+  const mode = intent.mode ?? (intent.to === 'on' ? onValueOf(intent.sw) : undefined);
   return intent.view.effects.filter(
-    // Without --mode every mode's effects are shown; effectLines says which mode each one belongs to.
-    (effect) =>
-      states.includes(effect.when) && (effect.mode === undefined || intent.mode === undefined || effect.mode === intent.mode),
+    (effect) => states.includes(effect.when) && (effect.mode === undefined || mode === undefined || effect.mode === mode),
   );
 }
 
@@ -351,7 +367,8 @@ function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' |
 
 function previewLines(intent: Intent, codeDefault: 'on' | 'off' | undefined): string[] {
   const target = intent.to === 'reset' ? 'its default' : intent.to;
-  const mode = intent.mode === undefined ? '' : ` (mode ${intent.mode})`;
+  const named = modeOfIntent(intent);
+  const mode = named === undefined ? '' : ` (mode ${named})`;
   const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effectsOf(intent))];
   if (intent.to === 'reset') lines.push(`Default after reset: ${defaultAfterResetText(intent.view.whenUnset, codeDefault)}`);
   lines.push(...missingLines(intent.missing));

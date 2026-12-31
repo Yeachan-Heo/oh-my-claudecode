@@ -122,6 +122,18 @@ const GUARD = feature('guard', 'Guard with modes', {
     { kind: 'writes-files', when: 'on', mode: 'shadow', text: 'Writes a log.' },
   ],
 });
+// A registry switch whose on value is a mode: the plain `On` entry is the `queue` mode, and mode 1 adds the heavy commands of Claude.
+const CHECK_QUEUE = feature('check-queue', 'Take turns on heavy checks', {
+  source: 'settings',
+  modes: [
+    { value: 'queue', label: 'only omc queue run commands wait' },
+    { value: '1', label: "also Claude's heavy commands wait" },
+  ],
+  effects: [
+    { kind: 'blocks', when: 'on', text: 'Commands run with omc queue run wait for a free check slot.' },
+    { kind: 'blocks', when: 'on', mode: '1', text: "Claude's heavy commands wait too." },
+  ],
+});
 const CUSTOM = feature('custom', 'Custom value', { state: 'custom', source: 'settings' });
 const BY_HAND = feature('by-hand', 'Set by hand', { canToggle: false, howTo: 'Run `omc sample init` in your shell.' });
 const EMAIL = feature('email', 'Email channel', {
@@ -339,6 +351,7 @@ describe('features screen: details', () => {
     const driver = new Driver().find('guard').press(' ');
     expect(driver.text()).toContain('On, shadow: log only');
     expect(driver.text()).toContain('On, deny: refuse the call');
+    expect(driver.text()).toContain('On, standard mode');
     driver.press('home', 'down', 'down', 'enter', 's');
     const confirm = driver.wholeText();
     expect(confirm).toContain('depends → on, deny');
@@ -346,6 +359,28 @@ describe('features screen: details', () => {
     expect(confirm).not.toContain('Writes a log.');
     driver.press('y');
     expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'guard' }, to: 'on', mode: 'deny', expected: SECRET }]);
+  });
+
+  it('shows the on value of a registry switch as one entry, saves that value, and shows only its effects', () => {
+    const driver = new Driver(sample({ features: [...sample().features, CHECK_QUEUE] })).find('check-queue').press(' ');
+    const menu = flat(driver.text());
+    expect(menu).not.toContain('On, standard mode');
+    expect(menu).toContain('On, queue: only omc queue run commands wait');
+    expect(menu).toContain("On, 1: also Claude's heavy commands wait");
+    driver.press('enter', 's');
+    const confirm = flat(driver.wholeText());
+    expect(confirm).toContain('Commands run with omc queue run wait for a free check slot.');
+    expect(confirm).not.toContain('wait too.');
+    driver.press('y');
+    expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'check-queue' }, to: 'on', mode: 'queue', expected: SECRET }]);
+  });
+
+  it('saves mode 1 as 1, and shows the effects of mode 1', () => {
+    const driver = new Driver(sample({ features: [...sample().features, CHECK_QUEUE] })).find('check-queue').press(' ');
+    driver.press('down', 'enter', 's');
+    expect(flat(driver.wholeText())).toContain("Claude's heavy commands wait too.");
+    driver.press('y');
+    expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'check-queue' }, to: 'on', mode: '1', expected: SECRET }]);
   });
 
   it('switches a setting of a feature', () => {

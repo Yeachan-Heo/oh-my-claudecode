@@ -9,10 +9,10 @@ import { splitSimpleCommands } from './bash-segments.mjs';
 // A wrapper runs the command that follows it. The words of a wrapper are dropped from the front of a command. timeout is read by timeoutPrefixLength.
 const WRAPPERS = [['poetry', 'run'], ['bundle', 'exec'], ['uv', 'run'], ['pnpm', 'exec'], ['npx'], ['bunx']];
 // The options of timeout that take a value. The duration after the options is not the command either.
-const TIMEOUT_VALUE_OPTIONS = new Set(['-k', '-s']);
+const TIMEOUT_VALUE_OPTIONS = new Set(['-k', '-s', '--kill-after', '--signal']);
 const PROGRAM_ALIASES = new Map([['gradlew', 'gradle'], ['mvnw', 'mvn']]);
 const PYTHON = /^python3?$/;
-// Options that make a command light whatever the program.
+// Options that make a command light whatever the program. --watchAll takes an optional value: `--watchAll false` is not watch mode (see isLightOption).
 const LIGHT_OPTIONS = new Set(['--help', '--version', '--watch', '--watchAll', '--ui', '--list']);
 // The first word of the arguments that makes a command light.
 const LIGHT_SUBCOMMANDS = new Set(['watch', 'dev']);
@@ -27,13 +27,15 @@ const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 // Options before the script name of npm, pnpm, yarn and bun. The value options take the next word too; the others stand alone.
 const PACKAGE_MANAGER_VALUE_OPTIONS = new Set(['--prefix', '-C', '-w', '--workspace', '--filter']);
+// In pnpm, -w is --workspace-root, a switch without a value.
+const PNPM_VALUE_OPTIONS = new Set([...PACKAGE_MANAGER_VALUE_OPTIONS].filter((option) => option !== '-w'));
 const LIGHT_SCRIPT_MEMBERS = new Set(['watch', 'dev', 'serve', 'ui', 'start']);
 const HEAVY_SCRIPTS = new Set(['build', 'typecheck', 'type-check', 'tsc']);
 const GO_SUBCOMMANDS = new Set(['test', 'build']);
 const CARGO_SUBCOMMANDS = new Set(['test', 'build', 'check', 'clippy']);
 // Cargo options that take a value; the value is not the name of a test or a target.
 const CARGO_VALUE_OPTIONS = new Set(['--features', '-F', '--manifest-path', '--target', '-j', '--jobs', '--bin', '--example', '--test', '--bench', '--profile', '--target-dir', '--color', '--message-format']);
-const MAKE_VALUE_OPTIONS = new Set(['-C', '-f', '-I', '-j', '-o', '-W']);
+const MAKE_VALUE_OPTIONS = new Set(['-C', '-f', '-I', '-o', '-W']);
 const MAKE_HEAVY_TARGETS = new Set(['test', 'build']);
 const JVM_HEAVY_GOALS = new Set(['test', 'build', 'package', 'verify']);
 const JVM_VALUE_OPTIONS = new Set(['-pl', '--projects', '-f', '--file', '-P', '-s', '--settings', '-x', '--exclude-task', '-p', '--project-dir']);
@@ -97,21 +99,37 @@ function operands(args, valueOptions) {
 }
 
 // The index of the first word from i that is not an option. The value options take the next word too.
-function skipPackageOptions(args, i) {
+function skipPackageOptions(args, i, valueOptions) {
   let next = i;
-  while (next < args.length && args[next].startsWith('-')) next += PACKAGE_MANAGER_VALUE_OPTIONS.has(args[next]) ? 2 : 1;
+  while (next < args.length && args[next].startsWith('-')) next += valueOptions.has(args[next]) ? 2 : 1;
   return next;
 }
 
 // npm, pnpm, yarn and bun: the label of the script they run, or null when the script is light.
 function packageScriptLabel(program, args) {
-  let i = skipPackageOptions(args, 0);
-  if (args[i] === 'run') i = skipPackageOptions(args, i + 1);
+  const valueOptions = program === 'pnpm' ? PNPM_VALUE_OPTIONS : PACKAGE_MANAGER_VALUE_OPTIONS;
+  let i = skipPackageOptions(args, 0, valueOptions);
+  if (args[i] === 'run') i = skipPackageOptions(args, i + 1, valueOptions);
   const script = args[i];
   if (script === undefined || script.split(':').some((member) => LIGHT_SCRIPT_MEMBERS.has(member))) return null;
   const isTest = script === 'test' || script.startsWith('test:');
   const heavy = isTest ? !namesTest(args.slice(i + 1), false) : HEAVY_SCRIPTS.has(script) || script.startsWith('build:');
   return heavy ? `${program} ${script}` : null;
+}
+
+// A make -j takes the next word only when it is a job count; a bare -j is an option, and the next word is a target.
+function withoutMakeJobs(args) {
+  const rest = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '-j' && /^\d+$/.test(args[i + 1] ?? '')) i++;
+    else rest.push(args[i]);
+  }
+  return rest;
+}
+
+// True when an argument makes the command light: a light option, except --watchAll followed by its value false.
+function isLightOption(arg, next) {
+  return LIGHT_OPTIONS.has(arg) && !(arg === '--watchAll' && next === 'false');
 }
 
 // The label of one simple command (its words, assignments and redirections removed), or null when it is light.
@@ -124,7 +142,7 @@ function segmentLabel(words) {
     program = programName(args[1]);
     args = args.slice(2);
   }
-  if (args.some((arg) => LIGHT_OPTIONS.has(arg)) || LIGHT_SUBCOMMANDS.has(args[0])) return null;
+  if (args.some((arg, i) => isLightOption(arg, args[i + 1])) || LIGHT_SUBCOMMANDS.has(args[0])) return null;
   if (WATCH_SHORT_OPTION.has(program) && args.includes('-w')) return null;
   if (PACKAGE_MANAGERS.has(program)) return packageScriptLabel(program, args);
   if (TEST_RUNNERS.has(program)) return namesTest(args, program === 'pytest') ? null : program;
@@ -139,7 +157,7 @@ function segmentLabel(words) {
       return `cargo ${args[0]}`;
     }
     case 'make': {
-      const targets = operands(args, MAKE_VALUE_OPTIONS).filter((target) => !target.includes('='));
+      const targets = operands(withoutMakeJobs(args), MAKE_VALUE_OPTIONS).filter((target) => !target.includes('='));
       if (targets.length === 0) return 'make';
       const heavy = targets.find((target) => MAKE_HEAVY_TARGETS.has(target));
       return heavy === undefined ? null : `make ${heavy}`;

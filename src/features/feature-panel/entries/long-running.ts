@@ -262,9 +262,12 @@ const features: FeatureEntry[] = [
     switch: {
       kind: 'env',
       env: 'OMC_CHECK_QUEUE',
-      on: '1',
+      on: 'queue',
       off: '0',
-      modes: [{ value: '1', label: 'also Claude\'s heavy test, build and type-check commands wait' }],
+      modes: [
+        { value: 'queue', label: 'only omc queue run commands wait' },
+        { value: '1', label: 'also Claude\'s heavy test, build and type-check commands wait' },
+      ],
     },
     whenUnset: { state: 'on' },
     effects: [

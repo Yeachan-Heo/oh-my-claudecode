@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -77,6 +77,7 @@ function writeHoldingTicket(pid: number, start: string | null): void {
     session_id: null,
     agent_id: null,
     tool_use_id: null,
+    command_digest: null,
     owner: { pid, start },
     holder: { kind: 'process', pid, start },
     created_at: now,
@@ -85,12 +86,32 @@ function writeHoldingTicket(pid: number, start: string | null): void {
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(ticket));
 }
 
-// A tool ticket of call t1 of session s1 that holds its slot through the session process `pid`, as the PreToolUse hook leaves it.
-function writeToolHoldingTicket(pid: number, start: string | null): void {
+// The digest the queue keeps for the command of a call: its first line without quotes and backslashes, as length and SHA-256.
+function commandDigest(command: string): { length: number; sha256: string } {
+  const text = command.split('\n')[0].trim().slice(0, 80).replace(/["'\\]/g, '');
+  return { length: text.length, sha256: createHash('sha256').update(text).digest('hex') };
+}
+
+// A tool ticket of call `toolUseId` of session s1 that holds its slot through the process `pid`, as the PreToolUse hook leaves it. The holder
+// is the session process (`kind` tool), or the background command of the call (`kind` process).
+function writeToolHoldingTicket({
+  pid,
+  start,
+  command,
+  grantedAt = Date.now(),
+  toolUseId = 't1',
+  kind = 'tool',
+}: {
+  pid: number;
+  start: string | null;
+  command: string;
+  grantedAt?: number;
+  toolUseId?: string;
+  kind?: 'tool' | 'process';
+}): void {
   const dir = join(home, 'state', 'check-queue');
   mkdirSync(dir, { recursive: true });
-  const id = toolTicketId('s1', 't1');
-  const now = Date.now();
+  const id = toolTicketId('s1', toolUseId);
   const ticket = {
     version: 1,
     id,
@@ -100,13 +121,31 @@ function writeToolHoldingTicket(pid: number, start: string | null): void {
     pid_namespace: pidNamespace(),
     session_id: 's1',
     agent_id: null,
-    tool_use_id: 't1',
+    tool_use_id: toolUseId,
+    command_digest: commandDigest(command),
     owner: { pid: process.pid, start: linuxStart(process.pid) },
-    holder: { kind: 'tool', pid, start },
-    created_at: now,
-    granted_at: now,
+    holder: { kind, pid, start },
+    created_at: grantedAt,
+    granted_at: grantedAt,
   };
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(ticket));
+}
+
+// Runs `omc queue run` the way a Bash call does: a shell child of the test process runs it, and the command line of that shell holds the
+// command of the call, which is passed as its last argument.
+function runCallShell(call: string): { status: string; reason?: string } {
+  const command = [
+    `const { acquireCheckSlot } = await import(${JSON.stringify(LIB_URL)});`,
+    `const slot = await acquireCheckSlot({ command: ['omc-queue-run'], maxWaitMs: 1000 });`,
+    `process.stdout.write(JSON.stringify({ status: slot.status, reason: slot.reason }));`,
+  ].join('\n');
+  const shell = [
+    `const { spawnSync } = await import('node:child_process');`,
+    `const run = spawnSync(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(command)}], { encoding: 'utf8' });`,
+    `process.stdout.write(run.stdout);`,
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', shell, call], { encoding: 'utf8' });
+  return JSON.parse(result.stdout);
 }
 
 // A process that acquires the only slot, prints its status and waits until it is killed.
@@ -172,25 +211,41 @@ describe('acquireCheckSlot', () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
-  it.skipIf(process.platform !== 'linux')('runs at once for a command that a shell of the holder of a tool slot starts', () => {
-    writeToolHoldingTicket(process.pid, linuxStart(process.pid));
-    // The session process starts a shell after the grant, and the shell runs `omc queue run`. That command must not wait for the slot its call holds.
-    const command = [
-      `const { acquireCheckSlot } = await import(${JSON.stringify(LIB_URL)});`,
-      `const slot = await acquireCheckSlot({ command: ['omc-queue-run'], maxWaitMs: 3000 });`,
-      `process.stdout.write(JSON.stringify({ status: slot.status, reason: slot.reason }));`,
-    ].join('\n');
-    const shell = [
-      `const { spawnSync } = await import('node:child_process');`,
-      `const run = spawnSync(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(command)}], { encoding: 'utf8' });`,
-      `process.stdout.write(run.stdout);`,
-    ].join('\n');
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', shell], { encoding: 'utf8' });
-    expect(JSON.parse(result.stdout)).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  it.skipIf(process.platform !== 'linux')('runs at once for the command of the call that holds a tool slot, run by its shell', () => {
+    // The session process starts the shell of the call after the grant, and the command line of that shell holds the call's command.
+    const call = 'omc queue run -- npm test && npm run "build"';
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
+    expect(runCallShell(call)).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('makes a parallel call of the same session wait for the slot of the other call', () => {
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'npm run build' });
+    expect(runCallShell('omc queue run -- npm test')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('makes the shell of the holder call wait when that shell started before the slot was granted', () => {
+    const call = 'omc queue run -- npm test && npm run build';
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call, grantedAt: Date.now() + 10_000 });
+    expect(runCallShell(call)).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('drops the ticket of a background command 30 minutes after its grant, while that command lives', async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      const pid = child.pid ?? 0;
+      const start = linuxStart(pid);
+      writeToolHoldingTicket({ pid, start, command: 'npm test', toolUseId: 'young', kind: 'process', grantedAt: Date.now() - 29 * 60_000 });
+      writeToolHoldingTicket({ pid, start, command: 'npm test', toolUseId: 'old', kind: 'process', grantedAt: Date.now() - 31 * 60_000 });
+      expect(listCheckTickets().holding.map((ticket) => ticket.tool_use_id)).toEqual(['young']);
+    } finally {
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+    }
   });
 
   it.skipIf(process.platform !== 'linux')('a command that the holder of a tool slot did not start still waits for the slot', async () => {
-    writeToolHoldingTicket(process.pid, linuxStart(process.pid));
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'npm test' });
     const slot = await acquireCheckSlot({ command: ['check'], maxWaitMs: 1000 });
     expect(slot).toMatchObject({ status: 'bypassed', reason: 'wait limit reached' });
   });
