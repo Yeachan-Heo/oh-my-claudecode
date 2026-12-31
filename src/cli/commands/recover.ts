@@ -6,8 +6,8 @@
  * flag only with --allow-bypass. A session resumed three times within five minutes is not resumed again (exit 3).
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import {
   appendJsonLine,
   BOOT_CHANGE_TOLERANCE_SECONDS,
@@ -31,6 +31,8 @@ import {
   type ReserveResult,
   settleOffer,
 } from '../../features/session-recovery/offers.js';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
@@ -43,6 +45,9 @@ export const DEFAULT_MAX_RESUMES = 10;
 const TOO_OLD_MS = 24 * 60 * 60_000;
 /** `auto` leaves out a session whose last activity is this much older than the newest of its previous boot. */
 const STOPPED_BEFORE_RESTART_MS = 30 * 60_000;
+/** Saved start cutoffs that no session of their start has touched for this long are dropped. */
+const AGE_CUTOFF_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const AGE_CUTOFF_LOCK_OPTIONS = { timeoutMs: 5_000, retryDelayMs: 25 };
 export const DEFAULT_RESUME_PROMPT = 'Check the state of the active mode and continue. Before repeating a push or a send, check whether its effect already happened (the remote branch, the sent message); do not repeat work that is already finished.';
 
 type Out = (line: string) => void;
@@ -134,30 +139,106 @@ interface AgeVerdict {
   at: string;
 }
 
+/** The newest activity of one start, kept across `auto` runs after its newest session resumed and left the scan. */
+interface AgeCutoff {
+  boot_time: number | null;
+  newest_ms: number;
+  at: string;
+}
+
+interface AgeRow {
+  candidate: RecoverCandidate;
+  at: number;
+  boot: number | null;
+}
+
+function ageCutoffsPath(globalRoot: string): string {
+  return join(globalRoot, 'recover', 'age-cutoffs.json');
+}
+
+function isAgeCutoff(value: unknown): value is AgeCutoff {
+  if (typeof value !== 'object' || value === null) return false;
+  const entry = value as Record<string, unknown>;
+  return (entry.boot_time === null || (typeof entry.boot_time === 'number' && Number.isFinite(entry.boot_time)))
+    && typeof entry.newest_ms === 'number'
+    && Number.isFinite(entry.newest_ms)
+    && typeof entry.at === 'string'
+    && Number.isFinite(Date.parse(entry.at));
+}
+
+/** The saved cutoffs; none when the file is missing or unreadable (an unreadable file is replaced on the next save). */
+function readAgeCutoffs(globalRoot: string): AgeCutoff[] {
+  const path = ageCutoffsPath(globalRoot);
+  if (!existsSync(path)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { schema_version?: unknown; cutoffs?: unknown };
+    if (parsed.schema_version === 1 && Array.isArray(parsed.cutoffs) && parsed.cutoffs.every(isAgeCutoff)) {
+      return parsed.cutoffs;
+    }
+  } catch {
+    // Not JSON: treated as none below.
+  }
+  return [];
+}
+
+function sameStart(a: unknown, b: unknown): boolean {
+  return typeof a === 'number' && typeof b === 'number'
+    ? Math.abs(a - b) <= BOOT_CHANGE_TOLERANCE_SECONDS
+    : String(a) === String(b);
+}
+
+/** Records the newest activity seen in each start, so a later `auto` run keeps its cutoff after the newest session resumed. */
+function saveAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
+  const path = ageCutoffsPath(globalRoot);
+  const nowMs = Date.now();
+  mkdirSync(dirname(path), { recursive: true });
+  withFileLockSync(`${path}.lock`, () => {
+    const cutoffs = readAgeCutoffs(globalRoot);
+    for (const row of rows) {
+      const existing = cutoffs.find((entry) => sameStart(entry.boot_time, row.boot));
+      if (existing) {
+        existing.newest_ms = Math.max(existing.newest_ms, row.at);
+        existing.at = new Date(nowMs).toISOString();
+      } else {
+        cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString() });
+      }
+    }
+    const kept = cutoffs.filter((entry) => nowMs - Date.parse(entry.at) < AGE_CUTOFF_RETENTION_MS);
+    atomicWriteFileSync(path, `${JSON.stringify({ schema_version: 1, cutoffs: kept }, null, 2)}\n`);
+  }, AGE_CUTOFF_LOCK_OPTIONS);
+}
+
 /**
  * The sessions `auto` leaves out for their age, by session id. Too old: the last activity is more than 24 h before the boot. Stopped
  * before the restart: it is more than 30 min older than the newest activity of its start, which is the sessions whose boot time differs
  * from its own by no more than BOOT_CHANGE_TOLERANCE_SECONDS (the rule scan.ts uses to tell a restart). Records without a boot time are
- * grouped with each other. A session without any readable activity is not judged.
+ * grouped with each other. Saved cutoffs count as the newest of their start, so a start does not shrink when its newest session resumed
+ * and left the scan. A session without any readable activity is not judged.
  */
-function ageVerdicts(candidates: RecoverCandidate[], bootTime: number): Map<string, AgeVerdict> {
-  const rows = candidates.flatMap((candidate) => {
+function ageVerdicts(
+  candidates: RecoverCandidate[],
+  bootTime: number,
+  savedCutoffs: readonly AgeCutoff[],
+): { verdicts: Map<string, AgeVerdict>; rows: AgeRow[] } {
+  const rows: AgeRow[] = candidates.flatMap((candidate) => {
     const at = lastActivityMs(candidate);
     const recordedBoot = readRecoverRecord(candidate.omcRoot, candidate.sessionId)?.bootTime;
-    return at === undefined ? [] : [{ candidate, at, boot: recordedBoot }];
+    const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
+    return at === undefined ? [] : [{ candidate, at, boot }];
   });
-  const sameStart = (a: unknown, b: unknown): boolean =>
-    typeof a === 'number' && typeof b === 'number' ? Math.abs(a - b) <= BOOT_CHANGE_TOLERANCE_SECONDS : String(a) === String(b);
   const verdicts = new Map<string, AgeVerdict>();
   for (const row of rows) {
     if (isActiveTeamLeader(row.candidate)) continue;
-    const newest = Math.max(...rows.filter((other) => sameStart(other.boot, row.boot)).map((other) => other.at));
+    const newest = Math.max(
+      ...rows.filter((other) => sameStart(other.boot, row.boot)).map((other) => other.at),
+      ...savedCutoffs.filter((entry) => sameStart(entry.boot_time, row.boot)).map((entry) => entry.newest_ms),
+    );
     let reason: AgeVerdict['reason'] | null = null;
     if (row.at < bootTime * 1000 - TOO_OLD_MS) reason = 'too old';
     else if (newest - row.at > STOPPED_BEFORE_RESTART_MS) reason = 'stopped before the restart';
     if (reason) verdicts.set(row.candidate.sessionId, { reason, at: new Date(row.at).toISOString() });
   }
-  return verdicts;
+  return { verdicts, rows };
 }
 
 export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
@@ -360,7 +441,14 @@ export async function recoverAutoCommand(
   const { candidates, unknown } = scanAll(options);
   // These hosts could not be read this time: nothing is resumed for them, and the operator is told why.
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
-  const verdicts = ageVerdicts(candidates, bootTime);
+  const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot));
+  if (rows.length > 0) {
+    try {
+      saveAgeCutoffs(globalRoot, rows);
+    } catch (error) {
+      out(`age cutoffs not saved: ${errorMessage(error)}`);
+    }
+  }
   const sids: string[] = [];
   for (const candidate of candidates) {
     if (candidate.reason !== 'boot-changed' || candidate.kind === 'degraded_history') continue;

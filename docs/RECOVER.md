@@ -64,7 +64,9 @@ omc recover dismiss --all
   needs `OMC_RECOVER=1`. It leaves out, with a row on the output, a session whose last activity (the later of the transcript
   mtime and the `turn.json` mtime) is more than 24 h before the boot (`too old`), or more than 30 minutes older than the newest
   last activity of its start (`stopped before the restart`). The sessions of one start are those whose recorded boot time differs
-  from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. A session that leads an active team (its `team-state.json`
+  from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. The newest activity of each start is saved in
+  `<global state root>/recover/age-cutoffs.json` when `auto` runs, so a later `auto` run still applies its cutoff after the newest
+  session of that start has resumed and no longer appears in the scan. A session that leads an active team (its `team-state.json`
   is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 
 ```
