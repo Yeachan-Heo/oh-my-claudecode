@@ -13,8 +13,11 @@ const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
 const TSX_LOADER = pathToFileURL(createRequire(join(REPO_ROOT, 'package.json')).resolve('tsx/esm')).href;
 // Each run loads the whole CLI through tsx and can take several seconds on a loaded runner; a run is killed after this.
 const CLI_TIMEOUT_MS = 60_000;
-// Tests that start several runs (some of them in parallel) get this budget; vitest's default 5 s is shorter than one run.
-const MULTI_RUN_TEST_TIMEOUT_MS = 180_000;
+// A test's limit must be longer than the kill limit of every run it waits for. Some tests start three runs one after another
+// (create, claim, transition), so the multi-run limit covers three kill windows plus a margin. vitest.config.ts sets the default
+// test timeout to 30 s, which is shorter than one run.
+const SINGLE_RUN_TEST_TIMEOUT_MS = CLI_TIMEOUT_MS + 30_000;
+const MULTI_RUN_TEST_TIMEOUT_MS = 3 * CLI_TIMEOUT_MS + 30_000;
 // The late-input test writes standard input this long after the command has started reading it.
 const LATE_STDIN_DELAY_MS = 300;
 const STDIN_READ_MARKER = 'omc-test: standard input read started';
@@ -31,6 +34,16 @@ fs.readFileSync = (file, ...rest) => {
 syncBuiltinESMExports();
 `;
 const STDIN_READ_MARKER_LOADER = `data:text/javascript,${encodeURIComponent(STDIN_READ_MARKER_SOURCE)}`;
+// Preloaded after tsx (--import). It makes fd 0 report as a terminal; every other descriptor still goes to the original tty.isatty.
+// syncBuiltinESMExports makes the named import in team.ts see the wrapper.
+const STDIN_TERMINAL_SOURCE = `
+import tty from 'node:tty';
+import { syncBuiltinESMExports } from 'node:module';
+const isatty = tty.isatty;
+tty.isatty = (fd) => (fd === 0 ? true : isatty(fd));
+syncBuiltinESMExports();
+`;
+const STDIN_TERMINAL_LOADER = `data:text/javascript,${encodeURIComponent(STDIN_TERMINAL_SOURCE)}`;
 const TEAM = 'stdin-team';
 const SENDER = { team_name: TEAM, from_worker: 'worker-1', to_worker: 'leader-fixed' };
 
@@ -45,6 +58,8 @@ interface RunOptions {
   stdin?: string;
   /** Standard input written `delayMs` after the command reports that it started reading standard input. Used instead of `stdin`. */
   lateStdin?: { text: string; delayMs: number };
+  /** Makes standard input report as a terminal, so the command must refuse to read it. */
+  stdinIsTerminal?: boolean;
 }
 
 interface Envelope {
@@ -59,9 +74,9 @@ let wd: string;
 function runTeamApi(args: string[], options: RunOptions = {}): Promise<CliRun> {
   const { CLAUDECODE: _cc, OMC_SECURITY: _sec, OMC_STATE_DIR: _state, ...cleanEnv } = process.env;
   const late = options.lateStdin;
-  const loaders = late
-    ? ['--import', TSX_LOADER, '--import', STDIN_READ_MARKER_LOADER]
-    : ['--import', TSX_LOADER];
+  const loaders = ['--import', TSX_LOADER];
+  if (options.stdinIsTerminal) loaders.push('--import', STDIN_TERMINAL_LOADER);
+  if (late) loaders.push('--import', STDIN_READ_MARKER_LOADER);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [...loaders, CLI_ENTRY, 'team', 'api', ...args], {
       cwd: wd,
@@ -144,8 +159,8 @@ async function createClaimedTask(): Promise<{ taskId: string; claimToken: string
 }
 
 /** Runs every case at once and checks that each one is refused with invalid_input and writes no mailbox. */
-async function expectRefusals(cases: Array<{ name: string; args: string[]; stdin?: string; message: string }>): Promise<void> {
-  const runs = await Promise.all(cases.map((testCase) => runTeamApi(testCase.args, { stdin: testCase.stdin })));
+async function expectRefusals(cases: Array<{ name: string; args: string[]; stdin?: string; stdinIsTerminal?: boolean; message: string }>): Promise<void> {
+  const runs = await Promise.all(cases.map((testCase) => runTeamApi(testCase.args, { stdin: testCase.stdin, stdinIsTerminal: testCase.stdinIsTerminal })));
   for (const [index, run] of runs.entries()) {
     const { name, message } = cases[index];
     expect(run.status, `${name}\n${run.stderr}`).toBe(1);
@@ -182,7 +197,7 @@ describe('omc team api standard input', () => {
     expect(envelopeOf(run).ok).toBe(true);
     const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
     expect(mailbox.messages[0].body).toBe(body);
-  }, CLI_TIMEOUT_MS);
+  }, SINGLE_RUN_TEST_TIMEOUT_MS);
 
   it('exits 1 with invalid_input and writes no mailbox for empty input, a repeated body, or a field the operation lacks', async () => {
     await expectRefusals([
@@ -204,7 +219,7 @@ describe('omc team api standard input', () => {
     expect(envelopeOf(run).ok).toBe(true);
     const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
     expect(mailbox.messages[0].body).toBe(body);
-  }, CLI_TIMEOUT_MS);
+  }, SINGLE_RUN_TEST_TIMEOUT_MS);
 
   it('exits 1 with invalid_input and writes no mailbox for JSON on standard input that is malformed or empty', async () => {
     await expectRefusals([
@@ -227,7 +242,7 @@ describe('omc team api standard input', () => {
     expect(envelopeOf(run).ok).toBe(true);
     const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
     expect(mailbox.messages[0].body).toBe(body);
-  }, CLI_TIMEOUT_MS);
+  }, SINGLE_RUN_TEST_TIMEOUT_MS);
 
   it('refuses a second use of standard input in any order, with invalid_input and no mailbox', async () => {
     const jsonStdin = JSON.stringify({ ...SENDER, body: 'typed' });
@@ -241,6 +256,27 @@ describe('omc team api standard input', () => {
     ]);
   }, MULTI_RUN_TEST_TIMEOUT_MS);
 
+  it('refuses standard input that is a terminal, for --input - and for --text-stdin, with invalid_input and no mailbox', async () => {
+    // Each case's standard input holds the body, so a run that ignored the refusal would store a message.
+    const terminalMessage = 'standard input is a terminal; pass the text through a here-document';
+    await expectRefusals([
+      {
+        name: '--input - on a terminal',
+        args: ['send-message', '--input', '-', '--json'],
+        stdin: JSON.stringify({ ...SENDER, body: 'typed' }),
+        stdinIsTerminal: true,
+        message: terminalMessage,
+      },
+      {
+        name: '--text-stdin body on a terminal',
+        args: ['send-message', '--input', JSON.stringify(SENDER), '--text-stdin', 'body', '--json'],
+        stdin: 'typed\n',
+        stdinIsTerminal: true,
+        message: terminalMessage,
+      },
+    ]);
+  }, MULTI_RUN_TEST_TIMEOUT_MS);
+
   it('refuses an option that is missing its value, an unknown argument, and an unknown operation with invalid_input and no mailbox', async () => {
     await expectRefusals([
       { name: '--input without a value', args: ['send-message', '--json', '--input'], message: 'Missing value after --input' },
@@ -251,7 +287,6 @@ describe('omc team api standard input', () => {
   }, MULTI_RUN_TEST_TIMEOUT_MS);
 
   it('refuses standard input that is valid JSON but not an object, and a literal --input=-, with invalid_input and no mailbox', async () => {
-    // Each case supplies a complete sender; a run that ignored the refusal would store a message.
     await expectRefusals([
       { name: 'JSON array on standard input', args: ['send-message', '--input', '-', '--json'], stdin: JSON.stringify([SENDER]), message: 'Invalid --input JSON: input must be a JSON object' },
       { name: 'null on standard input', args: ['send-message', '--input', '-', '--json'], stdin: 'null\n', message: 'Invalid --input JSON: input must be a JSON object' },
@@ -279,7 +314,7 @@ describe('omc team api standard input', () => {
       expect(mailbox.messages[0].body).toBe(body);
     }
     expect(existsSync(mailboxPath('worker-1'))).toBe(false);
-  }, CLI_TIMEOUT_MS);
+  }, SINGLE_RUN_TEST_TIMEOUT_MS);
 
   it('stores a task result typed on standard input exactly', async () => {
     const result = '  result line one\n    result line two   ';
