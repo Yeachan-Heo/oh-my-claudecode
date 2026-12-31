@@ -32,8 +32,8 @@ const RULE = /^\s*[─━]{10,}/u;
 const CLAUDE_CHOICE_FOOTER = /Esc to cancel|Enter to select/iu;
 const CODEX_PROMPT = /^\s{0,2}›(?:\s|$)/u;
 // Codex draws a status footer under the composer: the model and working
-// directory, then the key hints. A draft's continuation rows may be blank, so
-// the footer (or the screen's bottom padding after trimming) ends the field.
+// directory, then the key hints. A draft can hold blank rows and rows that look
+// like a footer, so only the footer rows at the bottom of the screen are cut off.
 const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
 const CODEX_MAX_LINES = 6;
 
@@ -150,8 +150,11 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
   const lines = rows.map(plainText);
   for (let prompt = lines.length - 1; prompt >= 1; prompt -= 1) {
     if (!CLAUDE_PROMPT.test(lines[prompt]) || !RULE.test(lines[prompt - 1])) continue;
-    const bottom = lines.findIndex((line, index) => index > prompt && RULE.test(line));
-    if (bottom < 0) continue;
+    // A draft can hold divider rows too: the field ends at the last one on the screen.
+    const bottom = lines.findLastIndex(line => RULE.test(line));
+    if (bottom <= prompt) continue;
+    // This row may itself be a quoted line below a divider in the draft of a prompt further up.
+    if (lines.slice(1, prompt).some((line, index) => CLAUDE_PROMPT.test(line) && RULE.test(lines[index]))) return 'unknown';
     if (lines.slice(bottom + 1).some(line => CLAUDE_CHOICE_FOOTER.test(line))) return 'unknown';
     const marker = markerIndex(rows[prompt]);
     return {
@@ -171,13 +174,7 @@ function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
   const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
   if (prompt < 0) return undefined;
   let end = rows.length;
-  for (let i = prompt + 1; i < rows.length; i += 1) {
-    if (CODEX_FOOTER.test(lines[i])) {
-      end = i;
-      break;
-    }
-  }
-  while (end > prompt + 1 && lines[end - 1].trim() === '') end -= 1;
+  while (end > prompt + 1 && (lines[end - 1].trim() === '' || CODEX_FOOTER.test(lines[end - 1]))) end -= 1;
   if (end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
   return {
     agent: 'codex',

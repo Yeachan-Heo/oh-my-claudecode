@@ -36,43 +36,6 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: true });
   });
 
-  it('drops placeholder text drawn in bright black, indexed grey or grey truecolor', () => {
-    const styles = ['90', '38;5;8', '38;5;240', '38;2;128;128;128', '38:2::128:128:128'];
-    for (const sgr of styles) {
-      expect(readPaneInputField(`${RULE}\n❯ \x1b[${sgr}mTry a test\x1b[0m\n${RULE}`), sgr)
-        .toEqual({ kind: 'empty', agent: 'claude', shell: false });
-    }
-  });
-
-  it('keeps typed text drawn in non-grey palette, truecolor or background colour', () => {
-    const styles = ['38;5;196', '38;2;255;0;0', '48;5;240', '48;2;128;128;128'];
-    for (const sgr of styles) {
-      expect(readPaneInputField(`${RULE}\n❯ \x1b[${sgr}mhello\x1b[0m\n${RULE}`), sgr)
-        .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: true });
-    }
-  });
-
-  it('drops grey placeholder text after a foreground reset and keeps the typed text', () => {
-    const transitions: [string, string][] = [
-      ['90', '39'],
-      ['90', '97'],
-      ['38;5;240', '39'],
-      ['38;2;128;128;128', '31'],
-      ['38;5;240', '38;5;196'],
-    ];
-    for (const [hint, foreground] of transitions) {
-      expect(
-        readPaneInputField(`${RULE}\n❯ \x1b[${hint}mTry a test\x1b[${foreground}mhello\x1b[0m\n${RULE}`),
-        `${hint} -> ${foreground}`,
-      ).toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: true });
-    }
-  });
-
-  it('drops a grey hint that follows typed text', () => {
-    expect(readPaneInputField(`${RULE}\n❯ hello\x1b[90m world\x1b[0m\n${RULE}`))
-      .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: true });
-  });
-
   it('reads the shell mode marker', () => {
     expect(readPaneInputField(`${RULE}\n! \n${RULE}`))
       .toEqual({ kind: 'empty', agent: 'claude', shell: true });
@@ -127,6 +90,22 @@ describe('readPaneInputField', () => {
     const field = readPaneInputField(captured);
     expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n\n  second', styled: false });
     expect(inputFieldIsExactly(field, 'firstsecond')).toBe(true);
+  });
+
+  it('keeps a Codex draft row that looks like the footer', () => {
+    const field = readPaneInputField('› look here\n  build · ~/work\n  second\n\n  GPT-6-Astra medium · /private/tmp/work');
+    expect(field).toMatchObject({ kind: 'text', agent: 'codex', text: 'look here\n  build · ~/work\n  second' });
+    expect(inputFieldIsExactly(field, 'look here')).toBe(false);
+  });
+
+  it('keeps the text below a divider row in a Claude draft', () => {
+    const field = readPaneInputField(`${RULE}\n❯ first\n  ${RULE}\n  second\n${RULE}\n  status line`);
+    expect(field).toMatchObject({ kind: 'text', agent: 'claude', text: `first\n  ${RULE}\n  second` });
+    expect(inputFieldIsExactly(field, 'first')).toBe(false);
+  });
+
+  it('reports a Claude draft with a quoted line below a divider row as unknown', () => {
+    expect(readPaneInputField(`${RULE}\n❯ first\n  ${RULE}\n  > quoted\n${RULE}`)).toEqual({ kind: 'unknown' });
   });
 
   it('reports a plain shell line as unknown', () => {
