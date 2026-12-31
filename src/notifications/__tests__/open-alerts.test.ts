@@ -1,0 +1,256 @@
+/**
+ * Open questions (src/notifications/open-alerts.ts) on the notification path. With OMC_NOTIFY_OUTBOX=1 a question is recorded
+ * under its subject, and an answer edits its chat message with a note. Telegram is answered by a fake https module that
+ * records each request's path and body, so an edit can be told from a send. Without the switch nothing is written to disk.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runChatOutbox, type ChatEntry } from "../chat-outbox.js";
+import { notify } from "../index.js";
+import { addAlertMessages, isAlertOpen, openAlert, settleAlert } from "../open-alerts.js";
+import { outboxRoot } from "../outbox.js";
+import { getGlobalOmcStatePath } from "../../utils/paths.js";
+import type { DispatchResult } from "../types.js";
+
+// Telegram: each request's path and body are recorded, and the answer comes from the test.
+const telegram = vi.hoisted(() => ({
+  calls: [] as Array<{ path: string; body: Record<string, unknown> }>,
+  reply: (_path: string, _body: Record<string, unknown>): { status: number; body: string } | { error: string } => ({
+    status: 200,
+    body: '{"ok":true,"result":{"message_id":77}}',
+  }),
+}));
+vi.mock("https", async () => {
+  const { EventEmitter } = await import("node:events");
+  return {
+    request: (options: { path: string }, callback: (res: unknown) => void) => {
+      let sent = "";
+      const req = Object.assign(new EventEmitter(), {
+        write: (chunk: string) => {
+          sent += chunk;
+          return true;
+        },
+        end: () => {
+          const body = JSON.parse(sent || "{}") as Record<string, unknown>;
+          telegram.calls.push({ path: options.path, body });
+          const answer = telegram.reply(options.path, body);
+          setImmediate(() => {
+            if ("error" in answer) {
+              req.emit("error", new Error(answer.error));
+              return;
+            }
+            const res = Object.assign(new EventEmitter(), { statusCode: answer.status, headers: {} });
+            callback(res);
+            res.emit("data", Buffer.from(answer.body));
+            res.emit("end");
+          });
+        },
+        destroy: () => undefined,
+      });
+      return req;
+    },
+  };
+});
+
+vi.mock("../outbox.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../outbox.js")>()),
+  spawnOutboxFlush: () => undefined,
+}));
+
+vi.mock("../tmux.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../tmux.js")>()),
+  getCurrentTmuxPaneId: () => null,
+  getCurrentTmuxSession: () => null,
+}));
+
+vi.mock("../reply-listener.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, logReplyListener: () => undefined };
+});
+
+// While set, a write under the open-question directory fails the way a full disk does.
+const failRecords = vi.hoisted(() => ({ current: false }));
+vi.mock("../../lib/atomic-write.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: unknown[]) => {
+      if (failRecords.current && String(args[0]).includes("notify-open")) {
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
+      return (actual.atomicWriteFileSync as (...rest: unknown[]) => unknown)(...args);
+    },
+  };
+});
+
+const ECONNREFUSED = { error: "connect ECONNREFUSED 149.154.167.220:443" } as const;
+const TELEGRAM_TARGET = "123456:chat-1";
+
+let home: string;
+let restoreEnv: () => void;
+
+/** Removes the OMC_* variables and the Claude Code session variables, so the switches are the test's own. */
+function isolateEnv(): () => void {
+  const owned = (key: string): boolean => key.startsWith("OMC_") || key === "CLAUDE_CONFIG_DIR" || key === "CLAUDE_CODE_SESSION_ID";
+  const saved = Object.entries(process.env).filter(([key]) => owned(key));
+  for (const [key] of saved) delete process.env[key];
+  return () => {
+    for (const key of Object.keys(process.env)) if (owned(key)) delete process.env[key];
+    for (const [key, value] of saved) process.env[key] = value;
+  };
+}
+
+/** The notifications config: one Telegram chat, which the switch OMC_TELEGRAM=1 turns on. */
+function writeConfig(): void {
+  const raw = {
+    notifications: {
+      enabled: true,
+      telegram: { enabled: true, botToken: "123456:TESTTOKEN", chatId: "chat-1" },
+    },
+  };
+  writeFileSync(join(home, "claude", ".omc-config.json"), JSON.stringify(raw));
+}
+
+/** Every message the chat accepts gets this id; edits answer ok. */
+function acceptWithMessageId(messageId: number): void {
+  telegram.reply = (path) =>
+    path.endsWith("/editMessageText")
+      ? { status: 200, body: '{"ok":true,"result":{"message_id":1}}' }
+      : { status: 200, body: JSON.stringify({ ok: true, result: { message_id: messageId } }) };
+}
+
+const method = (call: { path: string }): string => call.path.split("/").pop() ?? "";
+const sends = (): Array<{ path: string; body: Record<string, unknown> }> => telegram.calls.filter((call) => method(call) === "sendMessage");
+const edits = (): Array<{ path: string; body: Record<string, unknown> }> => telegram.calls.filter((call) => method(call) === "editMessageText");
+
+const chatDir = (): string => join(outboxRoot(), "chat");
+const alertDir = (): string => getGlobalOmcStatePath("notify-open");
+
+function queueFiles(): string[] {
+  const dir = chatDir();
+  return existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")) : [];
+}
+
+function queuedEntry(): ChatEntry {
+  return JSON.parse(readFileSync(join(chatDir(), queueFiles()[0]), "utf8")) as ChatEntry;
+}
+
+/** A question as the hook sends it, with its own session. */
+const question = (sessionId = "s1"): Promise<DispatchResult> =>
+  notify("ask-user-question", { sessionId, tmuxPaneId: "%7", message: "Question?" }) as Promise<DispatchResult>;
+
+/** The worker, one pass, when a queued retry is due. */
+const runLater = () => runChatOutbox({ once: true, now: () => Date.now() + 60_000 });
+
+const telegramMessage = (messageId: string, text = "Question?") => ({
+  platform: "telegram" as const,
+  target: TELEGRAM_TARGET,
+  event: "ask-user-question" as const,
+  messageId,
+  text,
+});
+
+beforeEach(() => {
+  restoreEnv = isolateEnv();
+  home = mkdtempSync(join(tmpdir(), "omc-open-alerts-"));
+  mkdirSync(join(home, "claude"), { recursive: true });
+  process.env.OMC_HOME = home;
+  process.env.CLAUDE_CONFIG_DIR = join(home, "claude");
+  process.env.OMC_NOTIFY_OUTBOX = "1";
+  process.env.OMC_TELEGRAM = "1";
+  process.env.OMC_NOTIFY_VERBOSITY = "verbose";
+  writeConfig();
+  telegram.calls.length = 0;
+  acceptWithMessageId(77);
+  failRecords.current = false;
+});
+
+afterEach(() => {
+  failRecords.current = false;
+  restoreEnv();
+  rmSync(home, { recursive: true, force: true });
+});
+
+describe("open questions with the chat queue on", () => {
+  it("edits the question's message with the answered note when the question is answered", async () => {
+    acceptWithMessageId(7);
+
+    const result = await question();
+
+    expect(result.results).toEqual([expect.objectContaining({ platform: "telegram", success: true, messageId: "7" })]);
+    await settleAlert("ask:s1", "answered");
+
+    expect(edits()).toHaveLength(1);
+    expect(edits()[0].body).toMatchObject({ chat_id: "chat-1", message_id: 7 });
+    expect(String(edits()[0].body.text)).toMatch(/\n\n✅ Answered\. No reply is needed\.$/);
+  });
+
+  it("sends nothing for a queued question that was answered before its send, and removes its entry", async () => {
+    telegram.reply = () => ECONNREFUSED;
+
+    await question();
+
+    expect(queueFiles()).toHaveLength(1);
+    expect(queuedEntry().alert).toEqual({ subject: "ask:s1", id: expect.any(String) });
+    await settleAlert("ask:s1", "answered");
+    const requestsBefore = telegram.calls.length;
+
+    const report = await runLater();
+
+    expect(telegram.calls.length).toBe(requestsBefore);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 0 });
+  });
+
+  it("sends the second question before the first one's message is edited with the closed note", async () => {
+    acceptWithMessageId(7);
+    await question();
+    acceptWithMessageId(8);
+    await question();
+
+    expect(telegram.calls.map(method)).toEqual(["sendMessage", "sendMessage", "editMessageText"]);
+    expect(edits()[0].body).toMatchObject({ message_id: 7 });
+    expect(String(edits()[0].body.text)).toMatch(/\n\nClosed\. No reply is needed\.$/);
+  });
+
+  it("returns false from addAlertMessages when the question was settled during the send, and no request for a stale id", async () => {
+    const first = openAlert("ask:s1", ["s1"]);
+    expect(addAlertMessages("ask:s1", first.id, [telegramMessage("7")])).toBe(true);
+    const second = openAlert("ask:s1", ["s1"]);
+    await settleAlert("ask:s1", "answered", { id: first.id });
+
+    expect(telegram.calls).toHaveLength(0);
+    expect(isAlertOpen("ask:s1", second.id)).toBe(true);
+
+    await settleAlert("ask:s1", "closed");
+    expect(addAlertMessages("ask:s1", second.id, [telegramMessage("8")])).toBe(false);
+  });
+
+  it("keeps the notification going when the record cannot be written, and sends it unrecorded", async () => {
+    failRecords.current = true;
+    acceptWithMessageId(7);
+
+    const result = await question();
+
+    expect(result.anySuccess).toBe(true);
+    expect(sends()).toHaveLength(1);
+    await settleAlert("ask:s1", "answered");
+    expect(edits()).toHaveLength(0);
+  });
+});
+
+describe("open questions without the switch", () => {
+  it("writes nothing to disk, neither for a sent question nor for a failed one", async () => {
+    delete process.env.OMC_NOTIFY_OUTBOX;
+
+    acceptWithMessageId(7);
+    await question();
+    telegram.reply = () => ECONNREFUSED;
+    await question("s2");
+
+    expect(existsSync(alertDir())).toBe(false);
+    expect(existsSync(outboxRoot())).toBe(false);
+  });
+});

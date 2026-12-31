@@ -6,6 +6,13 @@
  */
 import { createHash } from "node:crypto";
 import { getNotificationConfig, notificationProfileNames } from "./config.js";
+import {
+  defaultChannelHttp,
+  discordDestination,
+  slackDestination,
+  telegramDestination,
+  type ChannelDestination,
+} from "./channel-transports.js";
 import { getEffectivePlatformConfig } from "./dispatcher.js";
 import { secretsEnvironment } from "./secrets-helper.js";
 import type { ChatPlatform } from "./chat-outbox.js";
@@ -36,6 +43,32 @@ function webhookTarget(url: unknown): string | undefined {
   const text = nonEmpty(url);
   if (text === undefined) return undefined;
   return createHash("sha256").update(text).digest("hex").slice(0, WEBHOOK_TARGET_LENGTH);
+}
+
+/**
+ * The destination that reads and writes the messages of one chat, or undefined when the config lacks the token or the chat.
+ * Only Telegram, Discord bot and Slack bot have one: the webhooks cannot edit or reply.
+ */
+export function replyDestination(platform: ChatPlatform, config: ChatPlatformConfig): ChannelDestination | undefined {
+  if (platform === "telegram") {
+    const telegram = config as TelegramNotificationConfig;
+    return telegram.botToken && telegram.chatId
+      ? telegramDestination({ botToken: telegram.botToken, chatId: telegram.chatId }, defaultChannelHttp)
+      : undefined;
+  }
+  if (platform === "discord-bot") {
+    const discord = config as DiscordBotNotificationConfig;
+    return discord.botToken && discord.channelId
+      ? discordDestination({ botToken: discord.botToken, channelId: discord.channelId }, defaultChannelHttp)
+      : undefined;
+  }
+  if (platform === "slack-bot") {
+    const slack = config as SlackBotNotificationConfig;
+    return slack.botToken && slack.channelId
+      ? slackDestination({ botToken: slack.botToken, channelId: slack.channelId }, defaultChannelHttp)
+      : undefined;
+  }
+  return undefined;
 }
 
 /** The target of a configured chat, or undefined when the config lacks what the target needs. */
