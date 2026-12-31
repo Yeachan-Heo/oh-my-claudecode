@@ -373,6 +373,169 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     );
   });
 
+  it('keeps no_meaningful_turn_progress across a quiet poll after a turn burst', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-turn-progress-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    const writeReports = async (turnCount: number) => {
+      const updatedAt = new Date().toISOString();
+      await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+        state: 'working',
+        current_task_id: '1',
+        updated_at: updatedAt,
+      }), 'utf-8');
+      await writeFile(join(workerDir, 'heartbeat.json'), JSON.stringify({
+        pid: 1,
+        last_turn_at: updatedAt,
+        turn_count: turnCount,
+        alive: true,
+      }), 'utf-8');
+    };
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
+      stdout: args[0] === 'capture-pane' ? '> \n' : '',
+      stderr: '',
+    }));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-31T11:00:00.000Z'));
+      await writeReports(0);
+      const initial = await monitorTeamV2('demo-team', cwd);
+      expect(initial?.workers[0]?.stallReason).toBeUndefined();
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:01.000Z'));
+      await writeReports(6);
+      const burst = await monitorTeamV2('demo-team', cwd);
+      expect(burst?.workers[0]?.turnsWithoutProgress).toBe(6);
+      expect(burst?.workers[0]?.stallReason).toBe('no_meaningful_turn_progress');
+      expect(burst?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:01.000Z');
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:02.000Z'));
+      const quiet = await monitorTeamV2('demo-team', cwd);
+      expect(quiet?.workers[0]?.turnsWithoutProgress).toBe(6);
+      expect(quiet?.workers[0]?.stallReason).toBe('no_meaningful_turn_progress');
+      expect(quiet?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:01.000Z');
+      expect(quiet?.nonReportingWorkers).toContain('worker-1');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads a heartbeat without turn_count as no turns and keeps the snapshot writable', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-empty-heartbeat-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const teamRoot = teamStateRoot(cwd, 'demo-team');
+    const workerDir = join(teamRoot, 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+      state: 'working', current_task_id: '1', updated_at: new Date().toISOString(),
+    }), 'utf-8');
+    // The read-only worker placeholder written before launch.
+    await writeFile(join(workerDir, 'heartbeat.json'), '{}\n', 'utf-8');
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const first = await monitorTeamV2('demo-team', cwd);
+    const second = await monitorTeamV2('demo-team', cwd);
+
+    expect(first?.workers[0]?.turnsWithoutProgress).toBe(0);
+    expect(second?.workers[0]?.turnsWithoutProgress).toBe(0);
+    const snapshot = JSON.parse(await readFile(join(teamRoot, 'monitor-snapshot.json'), 'utf-8'));
+    expect(snapshot.workerTurnCountByName).toEqual({ 'worker-1': 0 });
+    expect(snapshot.workerTurnBaselineByName).toEqual({});
+  });
+
+  it('does not count a poll without heartbeat.json as lost turns when turns resume', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-missing-heartbeat-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    const heartbeatPath = join(workerDir, 'heartbeat.json');
+    const writeReports = async (turnCount: number | null) => {
+      const updatedAt = new Date().toISOString();
+      await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+        state: 'working', current_task_id: '1', updated_at: updatedAt,
+      }), 'utf-8');
+      if (turnCount === null) {
+        await rm(heartbeatPath, { force: true });
+        return;
+      }
+      await writeFile(heartbeatPath, JSON.stringify({
+        pid: 1, last_turn_at: updatedAt, turn_count: turnCount, alive: true,
+      }), 'utf-8');
+    };
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
+      stdout: args[0] === 'capture-pane' ? '> \n' : '',
+      stderr: '',
+    }));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-31T11:00:00.000Z'));
+      await writeReports(100);
+      const first = await monitorTeamV2('demo-team', cwd);
+      expect(first?.workers[0]?.turnsWithoutProgress).toBe(0);
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:01.000Z'));
+      await writeReports(null);
+      const missing = await monitorTeamV2('demo-team', cwd);
+      expect(missing?.workers[0]?.turnsWithoutProgress).toBe(0);
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:02.000Z'));
+      await writeReports(100);
+      const back = await monitorTeamV2('demo-team', cwd);
+      expect(back?.workers[0]?.turnsWithoutProgress).toBe(0);
+      expect(back?.workers[0]?.stallReason).toBeUndefined();
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:03.000Z'));
+      await writeReports(103);
+      const resumed = await monitorTeamV2('demo-team', cwd);
+      expect(resumed?.workers[0]?.turnsWithoutProgress).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not add up the turns of a worker that takes a few turns between polls', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-turn-pace-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
+      stdout: args[0] === 'capture-pane' ? '> \n' : '',
+      stderr: '',
+    }));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // Steady work, then a burst, then steady work again: only the burst is flagged.
+      const polls: Array<[number, number]> = [[0, 0], [3, 3], [6, 3], [9, 3], [9, 3], [16, 7], [16, 7], [18, 2]];
+      for (const [index, [turnCount, expected]] of polls.entries()) {
+        vi.setSystemTime(new Date(Date.UTC(2026, 11, 31, 11, 0, index)));
+        const updatedAt = new Date().toISOString();
+        await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+          state: 'working', current_task_id: '1', updated_at: updatedAt,
+        }), 'utf-8');
+        await writeFile(join(workerDir, 'heartbeat.json'), JSON.stringify({
+          pid: 1, last_turn_at: updatedAt, turn_count: turnCount, alive: true,
+        }), 'utf-8');
+        const worker = (await monitorTeamV2('demo-team', cwd))?.workers[0];
+        expect([index, worker?.turnsWithoutProgress, worker?.stallReason]).toEqual(
+          [index, expected, expected > 5 ? 'no_meaningful_turn_progress' : undefined],
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not flag a worker when pane evidence shows active work despite missing reports', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-active-'));
     isolateFixtureRoot(cwd);

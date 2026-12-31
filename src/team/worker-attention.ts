@@ -138,6 +138,15 @@ export function deriveWorkerAttention(
   return entries;
 }
 
+/** Remove terminal escape sequences and control bytes from worker-provided text. */
+function stripTerminalControls(text: string): string {
+  return text
+    .replace(/(?:\x1b\]|\u009d)[\s\S]*?(?:\x07|\x1b\\|\u009c)/g, '')
+    .replace(/(?:\x1b\[|\u009b)[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[ -/]*[0-~]/g, '')
+    .replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, '');
+}
+
 /** One line for `omc team status` and `wait`. */
 export function formatWorkerAttention(entry: WorkerAttention, now: number = Date.now()): string {
   const sinceMs = entry.since === null ? Number.NaN : Date.parse(entry.since);
@@ -149,7 +158,10 @@ export function formatWorkerAttention(entry: WorkerAttention, now: number = Date
     `since=${entry.since ?? 'unknown'}`,
   ];
   if (Number.isFinite(sinceMs)) parts.push(`for=${Math.max(0, Math.floor((now - sinceMs) / MINUTE_MS))}m`);
-  const reason = entry.reason.replace(/\s/g, ' ').replace(/"/g, "'").slice(0, REASON_MAX_LENGTH);
+  const reason = stripTerminalControls(entry.reason)
+    .replace(/\s/g, ' ')
+    .replace(/"/g, "'")
+    .slice(0, REASON_MAX_LENGTH);
   parts.push(`reason="${reason}"`);
   return parts.join(' ');
 }
