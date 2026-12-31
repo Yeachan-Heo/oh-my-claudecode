@@ -52,8 +52,8 @@ vi.mock('../cmux.js', async importOriginal => ({
 }));
 
 beforeEach(() => {
-  tmuxUtilsMocks.tmuxExecAsync.mockClear();
-  tmuxUtilsMocks.tmuxCmdAsync.mockClear();
+  tmuxUtilsMocks.tmuxExecAsync.mockReset();
+  tmuxUtilsMocks.tmuxCmdAsync.mockReset();
   tmuxDetectorMocks.providerRunningInPane.mockReset().mockReturnValue(true);
   cmuxMocks.cmuxCaptureSurface.mockReset().mockResolvedValue('');
 });
@@ -67,6 +67,7 @@ import {
 } from '../tmux-session.js';
 import type { MailboxNotificationTarget } from '../mailbox-notification-guard.js';
 import type { TmuxServerIdentity } from '../types.js';
+import { paneShowsChoiceDialog } from '../pane-readiness.js';
 
 function workerTarget(overrides: Partial<MailboxNotificationTarget> = {}): MailboxNotificationTarget {
   return {
@@ -620,6 +621,14 @@ describe('direct mailbox effect adapter', () => {
 
 describe('direct mailbox input guard', () => {
   const choiceDialog = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n';
+  const geminiBusyFrame = [
+    '> Read inbox.md, execute now.',
+    '✦ Reading the inbox.',
+    '⠏ Working... (esc to cancel, 12s)',
+    '╭────╮',
+    '│ *   Type your message or @path/to/file │',
+    '╰────╯',
+  ].join('\n');
 
   function leaderTarget(): MailboxNotificationTarget {
     return workerTarget({ recipient: 'leader-fixed', recipientRole: 'leader', workerIndex: undefined });
@@ -689,7 +698,13 @@ describe('direct mailbox input guard', () => {
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
     tmuxDetectorMocks.providerRunningInPane.mockReturnValue(false);
-    const dependencies = effectDependencies();
+    const dependencies = {
+      ...effectDependencies(),
+      serverIdentityDependencies: {
+        ...matchingServerIdentityDependencies(),
+        processIdentity: () => 'win32:4242',
+      },
+    };
 
     const result = await withPlatform('win32', () => invokeDirectMailboxEffect(
       workerTarget({ tmuxServerIdentity: winIdentity }),
@@ -735,6 +750,21 @@ describe('direct mailbox input guard', () => {
 
     expect(result).toEqual({ kind: 'not_attempted', reason: 'choice_dialog_open' });
     expect(sentKeyCommands()).toEqual([]);
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('sends worker input over a busy Gemini work line, which is not a choice footer', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: geminiBusyFrame, stderr: '' })
+      .mockResolvedValueOnce({ stdout: geminiBusyFrame, stderr: '' });
+    const dependencies = effectDependencies();
+
+    expect(paneShowsChoiceDialog(geminiBusyFrame, 'gemini')).toBe(false);
+    const result = await invokeDirectMailboxEffect(workerTarget(), 'mailbox trigger', dependencies);
+
+    expect(result).toEqual({ kind: 'confirmed', transport: 'tmux_send_keys', reason: 'worker_pane_notified' });
+    expect(sentKeyCommands()).toHaveLength(2);
     expect(dependencies.sendWorker).not.toHaveBeenCalled();
   });
 

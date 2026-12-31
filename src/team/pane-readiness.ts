@@ -559,6 +559,8 @@ export function paneLooksReady(
 const FOCUSED_CHOICE_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯›]\s*\d+\.\s/u;
 // The footer of a choice dialog.
 const CHOICE_FOOTER_LINE = /Esc to cancel/iu;
+// A busy provider's work line, e.g. "⠏ Working... (esc to cancel, 1m 5s)", is not a footer.
+const BUSY_TIMER_LINE = /\(esc to cancel,\s*\d+[smh](?:\s*\d+[smh])*\)/iu;
 // The footer of an ask-user-question dialog.
 const ASK_USER_QUESTION_FOOTER_LINE = /^Enter to select\b.*\bEsc to cancel\s*$/u;
 
@@ -607,6 +609,8 @@ function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp): boole
   if (prompt < 0) return false;
   return (
     lines.slice(prompt).some((line) => FOCUSED_CHOICE_LINE.test(line)) ||
-    lines.slice(prompt + 1).some((line) => CHOICE_FOOTER_LINE.test(line))
+    lines
+      .slice(prompt + 1)
+      .some((line) => CHOICE_FOOTER_LINE.test(line) && !BUSY_TIMER_LINE.test(line))
   );
 }
