@@ -12,22 +12,6 @@ import { captureObservation } from './lib/observation-capture.mjs';
 import { observationsOn } from './lib/observation-store.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { loadRecallBridge } from './lib/recall-bridge.mjs';
-import { claimAdvisoryMark } from './lib/advisory-marks.mjs';
-import { getClaudeConfigDir } from './lib/config-dir.mjs';
-
-// The notice is shown once per session. It is claimed before it is printed, with the mark of the other PostToolUse advisories.
-// A call without a session id, or a mark that cannot be written, shows the notice.
-function printRemoteNotice(notice, payload) {
-  const sessionId = typeof payload?.session_id === 'string' ? payload.session_id : '';
-  if (sessionId !== '') {
-    try {
-      if (!claimAdvisoryMark(getClaudeConfigDir(), sessionId, '', 'remote-key-name')) return;
-    } catch {
-      // Shown rather than hidden, as the advisories are.
-    }
-  }
-  process.stdout.write(`${JSON.stringify({ continue: true, systemMessage: notice })}\n`);
-}
 
 async function main() {
   const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((hook) => hook.trim());
@@ -49,8 +33,7 @@ async function main() {
     }
     if (remoteOn) {
       const bridge = loadRecallBridge();
-      const notice = bridge ? await bridge.captureRemoteEvent({ payload, root: directory, env: process.env }) : null;
-      if (typeof notice === 'string') printRemoteNotice(notice, payload);
+      if (bridge) await bridge.captureRemoteEvent({ payload, root: directory, env: process.env });
     }
   } catch (error) {
     // A capture that fails leaves the tool call untouched: the hook exits 0 and writes to stderr only.

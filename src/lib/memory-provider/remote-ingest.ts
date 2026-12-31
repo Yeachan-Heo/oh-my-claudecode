@@ -88,7 +88,7 @@ export function refusedKeyNameNotice(env: NodeJS.ProcessEnv = process.env): stri
   const what = PLAIN_NAME.test(keyEnv) && Object.hasOwn(env, keyEnv)
     ? `OMC_MEMORY_REMOTE_KEY_ENV names "${keyEnv}", which does not match OMC_MEMORY_[A-Z0-9_]+`
     : 'OMC_MEMORY_REMOTE_KEY_ENV does not name a variable of the form OMC_MEMORY_[A-Z0-9_]+ (its value is not shown)';
-  return `[omc observation-capture] remote spool: ${what}. No event is sent. Store the key under a name that starts with OMC_MEMORY_ and set OMC_MEMORY_REMOTE_KEY_ENV to that name.`;
+  return `[omc remote memory] ${what}. No event is sent. Store the key under a name that starts with OMC_MEMORY_ and set OMC_MEMORY_REMOTE_KEY_ENV to that name.`;
 }
 
 /** One envelope of the spool: the platform, the event, the project, the session and the sanitized payload. */
@@ -534,8 +534,7 @@ function acquireSpoolLock(root: string, deadline: number): FileLockHandle | null
 /**
  * One captured tool call: queued in the inbox, then sent as far as the capture budget allows by the holder of the spool lock.
  * Off-record sessions, disableExternalLLM, a call whose secrets cannot be masked and an envelope over ENVELOPE_BYTES write no
- * envelope. Returns the notice of a refused key variable name (refusedKeyNameNotice) when that is why nothing is captured, and
- * null otherwise. Never throws.
+ * envelope. Never throws.
  */
 export async function captureRemoteEvent(input: {
   payload: unknown;
@@ -543,24 +542,24 @@ export async function captureRemoteEvent(input: {
   env?: NodeJS.ProcessEnv;
   now?: number;
   fetchImpl?: typeof fetch;
-}): Promise<string | null> {
+}): Promise<void> {
   try {
     const config = loadRemoteIngestConfig(input.env ?? process.env);
-    if (config === null) return refusedKeyNameNotice(input.env ?? process.env);
+    if (config === null) return;
     const now = input.now ?? Date.now();
     const deadline = Date.now() + CAPTURE_BUDGET_MS;
     // The project is the git top level of the directory, as the state root is: a hook run in a subdirectory writes to the
     // spool of the repository and names the same project.
     const root = getWorktreeRoot(input.root) ?? input.root;
     // The security policy that keeps data on this machine queues nothing.
-    if (isExternalLLMDisabled(root)) return null;
+    if (isExternalLLMDisabled(root)) return;
     // As the other captures: nothing while the stored secrets cannot be read or the output of the call is withheld.
     const secrets = loadSecretLiterals((input.payload as { tool_input?: unknown } | null)?.tool_input);
-    if (secrets.notice !== '' || secrets.withheld !== '') return null;
+    if (secrets.notice !== '' || secrets.withheld !== '') return;
     const envelope = remoteEnvelopeOf(input.payload, root, now, secrets.literals);
-    if (envelope === null) return null;
+    if (envelope === null) return;
     // An off-record session (OMC_OFF_RECORD=1 and its marker) sends nothing.
-    if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return null;
+    if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return;
     const line = JSON.stringify(envelope);
     if (Buffer.byteLength(line, 'utf8') > ENVELOPE_BYTES) {
       // Every row of dropped.jsonl is written under the spool lock. Without the lock in time the row is not written; the envelope
@@ -573,20 +572,18 @@ export async function captureRemoteEvent(input: {
           releaseFileLockSync(rowLock);
         }
       }
-      return null;
+      return;
     }
     queueEnvelope(root, line);
     const lock = acquireSpoolLock(root, deadline);
     // No lock in time: another hook holds it and merges this envelope into the spool, or the next call does.
-    if (lock === null) return null;
+    if (lock === null) return;
     try {
       await flushRemoteSpool(root, config, now, input.fetchImpl ?? fetch, deadline, input.env ?? process.env);
     } finally {
       releaseFileLockSync(lock);
     }
-    return null;
   } catch {
     // The capture never fails: a broken spool or a refused send leaves the tool call untouched.
-    return null;
   }
 }
