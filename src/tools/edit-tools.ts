@@ -369,13 +369,17 @@ function langOrNull(parser: AstModule, language: string): AstLang | null {
   }
 }
 
+// Leaf kinds that the grammar emits with no text where the source has none, such as the raw text of `<script></script>`.
+// Such a leaf is an empty token, not a MISSING token the parser inserted to recover.
+const EMPTY_LEAF_KINDS = new Set(['raw_text']);
+
 // True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
 // The root is not judged as a leaf: an empty file is a zero-width program node.
 function hasParseError(parser: AstModule, lang: AstLang, content: string): boolean {
   const visit = (node: ParsedNode, root: boolean): boolean => {
     if (node.kind() === 'ERROR') return true;
     const children = node.children();
-    if (children.length === 0) return !root && node.kind() !== '' && node.text() === '';
+    if (children.length === 0) return !root && node.kind() !== '' && !EMPTY_LEAF_KINDS.has(node.kind()) && node.text() === '';
     return children.some((child) => visit(child, false));
   };
   return visit(parser.parse(lang, content).root(), true);

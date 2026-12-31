@@ -63,7 +63,7 @@ describe('edit_file and a token the parser inserts', () => {
     if ((await getSgModule()) === null) return t.skip('@ast-grep/napi is not available');
     const text = '';
     writeFileSync(join(root, 'a.ts'), text);
-    const result = await edit(`[a.ts#${snapshotTag(text)}]\nPUT >0:\n+export const a = 1;`);
+    const result = await edit(`[a.ts#${snapshotTag(text)}]\nPUT <1:\n+export const a = 1;`);
     expect(result.isError).toBe(false);
     expect(readFileSync(join(root, 'a.ts'), 'utf8')).toBe('export const a = 1;');
   });
