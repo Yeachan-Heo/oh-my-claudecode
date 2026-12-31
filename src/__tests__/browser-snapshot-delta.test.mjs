@@ -1,3 +1,4 @@
+/* global setImmediate */
 // Snapshot memory (scripts/lib/browser-snapshot-delta.mjs) and its use by the relay (scripts/lib/browser-relay.mjs).
 // The snapshots are written in the format of chrome-devtools-mcp 1.17.0 (TextSnapshot.js, SnapshotFormatter.js): a heading, the root,
 // then one node per line, two spaces per depth. A node keeps its uid from one snapshot to the next while it stays on the page, so the
@@ -22,6 +23,8 @@ const snap = (...lines) => snapWith(ROOT, ...lines);
 const ITEMS = Array.from({ length: 14 }, (_, index) => line(`1_${index + 1}`, `link "item ${index}"`));
 // The links with the one at `index` replaced by `replacement`.
 const withItem = (index, replacement) => ITEMS.map((item, i) => (i === index ? replacement : item));
+// Thirty unchanged links, so that a few changed lines stay under half the bytes of the section.
+const PAD = Array.from({ length: 30 }, (_, index) => line(`3_${index + 1}`, `link "pad ${index}"`));
 // The header of a change, after the snapshot number `number` of a page that was read as `since`.
 const changed = (number, since) => `Snapshot #${number} of page 1, changed since snapshot #${since} (- removed, + added). ${HINT}`;
 
@@ -57,6 +60,40 @@ describe('createSnapshotMemory: reads of a page', () => {
       `  ${ROOT}`,
       '-   uid=1_5 link "item 4"',
       '+   uid=1_5 link "item 4 new"',
+    ].join('\n'));
+  });
+
+  it('writes the changes under two parents in the order of the tree, each parent above its own changes', () => {
+    const memory = createSnapshotMemory();
+    const group = (uid, name, button) => [line(uid, `group "${name}"`), line(button, 'button "Delete"', 2)];
+    read(memory, snap(...group('2_1', 'Alice', '2_2'), ...group('2_3', 'Bob', '2_4'), ...PAD));
+    expect(read(memory, snap(...group('2_1', 'Alice', '2_7'), ...group('2_3', 'Bob', '2_8'), ...PAD))).toBe([
+      HEADING,
+      changed(2, 1),
+      `  ${ROOT}`,
+      `  ${line('2_1', 'group "Alice"')}`,
+      `- ${line('2_2', 'button "Delete"', 2)}`,
+      `+ ${line('2_7', 'button "Delete"', 2)}`,
+      `  ${line('2_3', 'group "Bob"')}`,
+      `- ${line('2_4', 'button "Delete"', 2)}`,
+      `+ ${line('2_8', 'button "Delete"', 2)}`,
+    ].join('\n'));
+  });
+
+  it('shows a node that moved under another parent as removed under the old one and added under the new one', () => {
+    const memory = createSnapshotMemory();
+    const alice = line('1_1', 'group "Alice"');
+    const bob = line('1_3', 'group "Bob"');
+    const link9 = line('1_9', 'link "x"', 2);
+    read(memory, snap(alice, link9, bob, ...PAD));
+    expect(read(memory, snap(alice, bob, link9, ...PAD))).toBe([
+      HEADING,
+      changed(2, 1),
+      `  ${ROOT}`,
+      `  ${alice}`,
+      `- ${link9}`,
+      `  ${bob}`,
+      `+ ${link9}`,
     ].join('\n'));
   });
 
@@ -212,6 +249,43 @@ describe('createSnapshotMemory: calls and tools', () => {
     expect(memory.answer(prepared.read, answer).result.content[0].text).toBe(`${snap(...ITEMS)}\nSnapshot #1 of page 1.`);
     const failed = { jsonrpc: '2.0', id: 8, result: { isError: true, content: [{ type: 'text', text: snap(...ITEMS) }] } };
     expect(memory.answer(prepared.read, failed)).toBe(failed);
+  });
+
+  it('keeps the text before the heading of a click answer, in the whole, the no-change and the changed reads', () => {
+    const memory = createSnapshotMemory();
+    const before = 'Clicked uid 1_5.';
+    const clicked = (id, text) => {
+      const prepared = memory.prepareCall(call(id, { pageId: 1, uid: '1_5', includeSnapshot: true }));
+      const answer = { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `${before}\n${text}` }] } };
+      return memory.answer(prepared.read, answer).result.content[0].text;
+    };
+    expect(clicked(7, snap(...ITEMS))).toBe([before, snap(...ITEMS), 'Snapshot #1 of page 1.'].join('\n'));
+    expect(clicked(8, snap(...ITEMS))).toBe([before, HEADING, `No change on page 1 since snapshot #1. ${HINT}`].join('\n'));
+    expect(clicked(9, snap(...withItem(4, line('1_20', 'link "item 4 new"'))))).toBe([
+      before,
+      HEADING,
+      changed(2, 1),
+      `  ${ROOT}`,
+      '-   uid=1_5 link "item 4"',
+      '+   uid=1_20 link "item 4 new"',
+    ].join('\n'));
+  });
+
+  it('sends a response with two snapshot headings as it is, and the next read of its page is whole', () => {
+    const memory = createSnapshotMemory();
+    read(memory, snap(...ITEMS));
+    const twice = [snap(...ITEMS), 'between', snap(...ITEMS)].join('\n');
+    expect(read(memory, twice)).toBe(twice);
+    expect(read(memory, snap(...ITEMS))).toBe(`${snap(...ITEMS)}\nSnapshot #2 of page 1.`);
+  });
+
+  it('sends an answer with two snapshot blocks as it is, and drops the memory of its page', () => {
+    const memory = createSnapshotMemory();
+    read(memory, snap(...ITEMS));
+    const prepared = memory.prepareCall(call(7, { pageId: 1 }, 'click'));
+    const answer = { jsonrpc: '2.0', id: 7, result: { content: [{ type: 'text', text: snap(...ITEMS) }, { type: 'text', text: snap(...ITEMS) }] } };
+    expect(memory.answer(prepared.read, answer)).toBe(answer);
+    expect(read(memory, snap(...ITEMS))).toBe(`${snap(...ITEMS)}\nSnapshot #2 of page 1.`);
   });
 
   it('adds full to the schema of take_snapshot only', () => {

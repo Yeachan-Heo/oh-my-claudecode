@@ -65,10 +65,10 @@ Switch: `OMC_BROWSER_SNAPSHOT_DELTA=1` (default `0`; see the variable in `docs/R
 What a read gives, per page and per view (`verbose` or not):
 
 - The first read of a page gives the whole tree, numbered `Snapshot #<k> of page <id>.`
-- A later read gives a header `changed since snapshot #<j> (- removed, + added)` and the changed nodes: `-` lines for the nodes that went, `+` lines for the nodes that came, in page order. The unchanged ancestors of changed nodes come first, with two spaces in place of a sign.
+- A later read gives a header `changed since snapshot #<j> (- removed, + added)` and one list of the changes in page order: `-` lines for the nodes that went, `+` lines for the nodes that came. Each unchanged ancestor of a change is written with two spaces in place of a sign, directly above the changes under it, so a change is never read as the child of another parent's node. An ancestor is written again when the changes come back to its branch.
 - A tree the same as the last one gives `No change on page <id> since snapshot #<k>.`
 - The whole tree comes again when `full: true` is asked, when the address differs or is missing, when the comparison would be too large, or when the changed lines are at least half the bytes of the tree. A section of unknown shape is sent unchanged and the page's memory is dropped. `close_page` drops the memory of its page.
-- A node is the same node in two snapshots when its text is equal: the uid, the depth and the rest of its line.
+- A node is the same node in two snapshots when its text is equal and its parent has the same uid: the uid, the depth and the rest of its line. A node that moves under another parent is a `-` line where it was and a `+` line where it is.
 - A read that the client cancels is not kept: its answer is not the base of the next read.
 
 Uids: the relay does not check them. It passes them to the server unchanged; the only argument it changes is `full`, which the server does not accept. chrome-devtools-mcp 1.17.0 keeps the uid of a node that stays on the page and gives a new uid to a node that appears. A uid whose element is gone is refused by the server, so take a new snapshot with `take_snapshot` and use the uids it gives. After a compaction, or in another agent, use `take_snapshot` with `full: true` first: the reader may not have seen the page.

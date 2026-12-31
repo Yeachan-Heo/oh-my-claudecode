@@ -7,9 +7,12 @@
  * to a node that appears. So a uid the agent holds keeps naming its element while the element stays, and the server refuses it once
  * the element is gone. This module:
  *   - keeps, per page and view (verbose or not), the tree the agent was last given, and answers the next read with the changed
- *     lines only, or with "No change" when nothing changed. A node is the same node in two snapshots when its text is equal: the
- *     uid, the depth and the rest of its line (a value that runs over several lines is part of its node);
- *   - puts the unchanged ancestors of the changed nodes before the changes, with their uids, as context;
+ *     lines only, or with "No change" when nothing changed. A node is the same node in two snapshots when its text is equal and its
+ *     parent has the same uid: the uid, the depth and the rest of its line (a value that runs over several lines is part of its node).
+ *     A node that moves under another parent is a `-` line where it was and a `+` line where it is;
+ *   - writes the changes as one list in the order of the tree, and puts each unchanged ancestor of a change directly above the
+ *     changes under it, with two spaces in place of the sign. An ancestor is written again when the changes have left its branch and
+ *     come back to it, so each change is written under its own parent, not under the parent of the change before it;
  *   - adds `full` to the schema of take_snapshot in tools/list, and takes it out of the arguments of the calls.
  * The whole section is sent again when: the read is the first of its page and view, `full` is asked, the address differs or is
  * missing, the comparison would take more than COMPARE_LIMIT pairs of lines, or the changed lines are at least half the bytes of
@@ -20,7 +23,7 @@ import { Buffer } from 'node:buffer';
 
 export const SNAPSHOT_HEADING = '## Latest page snapshot';
 // A node line: indentation, then `uid=<id>`. The rest of the line is the attributes, which start with a space or are empty.
-const NODE_LINE = /^( *)uid=\S+/;
+const NODE_LINE = /^( *)uid=(\S+)/;
 const FIRST_NODE_LINE = /^ *uid=/;
 const ROOT_LINE = /^uid=\S+ RootWebArea/;
 // The headings that the server writes after a snapshot section (McpResponse.js). A section ends at the first of them, so a value
@@ -56,7 +59,7 @@ function readSection(lines, heading) {
   let first = heading + 1;
   while (first < end && !FIRST_NODE_LINE.test(lines[first])) first += 1;
   if (first === end) return null;
-  // first and last: the lines of a node, `parent`: the index in `spans` of its parent, or -1 for the root.
+  // first and last: the lines of a node, `parent`: the index in `spans` of its parent, or -1 for the root, `uid`: its uid.
   const spans = [];
   // The index in `spans` of the last node at each depth of the path to the current node.
   const path = [];
@@ -70,7 +73,7 @@ function readSection(lines, heading) {
     if (match[1].length % 2 !== 0) return null;
     const depth = match[1].length / 2;
     if (spans.length === 0 ? depth !== 0 : depth === 0 || depth > spans.at(-1).depth + 1) return null;
-    spans.push({ depth, first: index, last: index, parent: depth === 0 ? -1 : path[depth - 1] });
+    spans.push({ depth, first: index, last: index, parent: depth === 0 ? -1 : path[depth - 1], uid: match[2] });
     path.length = depth;
     path.push(spans.length - 1);
   }
@@ -81,15 +84,16 @@ function readSection(lines, heading) {
   const url = address === null ? null : address[1].split('#')[0] || null;
   const nodes = spans.map((span) => {
     const text = lines.slice(span.first, span.last + 1).join('\n');
-    // The key of a node is its text. The fragment of the root's address does not count.
-    const key = span.depth === 0 ? text.replace(/ url="([^"]*)"/, (_, value) => ` url="${value.split('#')[0]}"`) : text;
+    // The key of a node is its text with the uid of its parent in front, so a node that moves under another parent has another key.
+    // The fragment of the root's address does not count.
+    const key = span.depth === 0 ? text.replace(/ url="([^"]*)"/, (_, value) => ` url="${value.split('#')[0]}"`) : `${spans[span.parent].uid}\n${text}`;
     return { depth: span.depth, parent: span.parent, text, key };
   });
   return { first, last: spans.at(-1).last, end, nodes, url };
 }
 
-// The difference of the tree the agent was given (`baseline`) and the new tree (`now`): `changes`, the lines of the nodes that went (`-`)
-// and came (`+`) in order, and `context`, the texts of the unchanged ancestors of the changed nodes in the order of `now`. Null when the
+// The difference of the tree the agent was given (`baseline`) and the new tree (`now`), as lines: the nodes that went (`-`) and came (`+`)
+// in the order of the changes, each preceded by its unchanged ancestors that are not written above it already. Null when the
 // comparison is larger than COMPARE_LIMIT.
 function compare(baseline, now) {
   const left = baseline.map((node) => node.key);
@@ -145,20 +149,28 @@ function compare(baseline, now) {
   }
   while (a < baseline.length) changes.push({ sign: '-', tree: baseline, index: a++ });
   while (b < now.length) changes.push({ sign: '+', tree: now, index: b++ });
-  const context = new Set();
+  // The unchanged ancestors written above the last change, top-down, as indexes in `now`.
+  let shown = [];
+  const lines = [];
   for (const { sign, tree, index } of changes) {
+    const ancestors = [];
     for (let parent = tree[index].parent; parent !== -1; parent = tree[parent].parent) {
       if (sign === '+') {
-        if (staysNow.has(parent)) context.add(parent);
+        if (staysNow.has(parent)) ancestors.push(parent);
       } else if (stays.has(parent)) {
-        context.add(stays.get(parent));
+        ancestors.push(stays.get(parent));
       }
     }
+    ancestors.reverse();
+    // The ancestors that the change shares with the last one are above it already. The others come now, so that each of them stands
+    // directly above the changes under it.
+    let shared = 0;
+    while (shared < shown.length && shared < ancestors.length && shown[shared] === ancestors[shared]) shared += 1;
+    for (const ancestor of ancestors.slice(shared)) lines.push(`  ${now[ancestor].text}`);
+    lines.push(`${sign} ${tree[index].text}`);
+    shown = ancestors;
   }
-  return {
-    context: [...context].sort((x, y) => x - y).map((index) => now[index].text),
-    changes: changes.map(({ sign, tree, index }) => `${sign} ${tree[index].text}`),
-  };
+  return lines;
 }
 
 // True when the lines of the delta are at least half the bytes of the whole section.
@@ -188,23 +200,19 @@ export function createSnapshotMemory() {
     const head = lines.slice(heading, section.first);
     const tail = lines.slice(section.last + 1, section.end);
     const after = lines.slice(section.end);
-    const diff = !full && view !== undefined && section.url !== null && view.url === section.url
+    const delta = !full && view !== undefined && section.url !== null && view.url === section.url
       ? compare(view.nodes, section.nodes)
       : null;
-    if (diff !== null && diff.changes.length === 0) {
+    if (delta !== null && delta.length === 0) {
       return [...lines.slice(0, heading), ...head, `No change on page ${pageId} since snapshot #${view.readNo}. ${FULL_HINT}`, ...tail, ...after]
         .join('\n');
     }
-    if (diff !== null) {
-      // The unchanged ancestors come as context, with two spaces in place of the sign.
-      const deltaLines = [...diff.context.map((text) => `  ${text}`), ...diff.changes];
-      if (!tooLargeForDelta(deltaLines, section.nodes)) {
-        readCount += 1;
-        const number = readCount;
-        page.views.set(variant, { url: section.url, readNo: number, nodes: section.nodes });
-        const header = `Snapshot #${number} of page ${pageId}, changed since snapshot #${view.readNo} (- removed, + added). ${FULL_HINT}`;
-        return [...lines.slice(0, heading), ...head, header, ...deltaLines, ...tail, ...after].join('\n');
-      }
+    if (delta !== null && !tooLargeForDelta(delta, section.nodes)) {
+      readCount += 1;
+      const number = readCount;
+      page.views.set(variant, { url: section.url, readNo: number, nodes: section.nodes });
+      const header = `Snapshot #${number} of page ${pageId}, changed since snapshot #${view.readNo} (- removed, + added). ${FULL_HINT}`;
+      return [...lines.slice(0, heading), ...head, header, ...delta, ...tail, ...after].join('\n');
     }
     // The whole section, as the server wrote it.
     readCount += 1;
