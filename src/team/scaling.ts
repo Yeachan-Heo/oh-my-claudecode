@@ -472,7 +472,8 @@ export async function scaleUpOwned(
       if (!config.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = config.instance_id;
-      if (config.active_recovery || config.active_scale_down)
+      // A sleeping team is not mutated: no reservation, worktree, or pane is created for it.
+      if (config.active_recovery || config.active_scale_down || config.sleep)
         return { ok: false, error: "team_mutation_busy" };
       if (
         config.lifecycle_state === "shutting_down" ||
@@ -632,6 +633,7 @@ export async function scaleUpOwned(
               !current ||
               current.config.active_recovery ||
               current.config.active_scale_down ||
+              current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
             ) {
@@ -780,6 +782,7 @@ export async function scaleUpOwned(
               reservation.phase !== "reserved" ||
               current.config.active_recovery ||
               current.config.active_scale_down ||
+              current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
             )
@@ -2089,7 +2092,8 @@ export async function scaleDownOwned(
       if (!loadedConfig.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = loadedConfig.instance_id;
-      if (loadedConfig.active_recovery || scaleUpFenceBlocks(loadedConfig))
+      // A sleeping team is not mutated: no drain request, pane, or worktree is touched for it.
+      if (loadedConfig.active_recovery || scaleUpFenceBlocks(loadedConfig) || loadedConfig.sleep)
         return { ok: false, error: "team_mutation_busy" };
       let config = loadedConfig;
 
@@ -2216,6 +2220,7 @@ export async function scaleDownOwned(
               !current ||
               current.config.active_recovery ||
               scaleUpFenceBlocks(current.config) ||
+              current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
             ) {
@@ -2499,10 +2504,51 @@ export async function scaleDownOwned(
         );
       };
 
+      // Set when a sleep began during the drain while this operation's drain fence was held.
+      let effectsRefusedBySleep = false;
+      // Clears this operation's drain fence before any effect has run; used only for a sleep refusal.
+      const releaseScaleDownFence = async (): Promise<boolean> =>
+        withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+          const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
+          const reservation = current?.config.active_scale_down;
+          if (
+            !current ||
+            reservation?.operation_id !== operationId ||
+            reservation.phase !== "draining" ||
+            reservation.pid !== process.pid ||
+            reservation.process_started_at !== currentProcessStartIdentity() ||
+            !reservation.instance_id ||
+            reservation.instance_id.toLowerCase() !== originalInstanceId.toLowerCase()
+          )
+            return false;
+          try {
+            await assertScalingInstanceUnderLock(current.config, sanitized, leaderCwd, originalInstanceId);
+          } catch {
+            return false;
+          }
+          return saveTeamConfigAtRevision(
+            {
+              ...current.config,
+              state_revision: current.stateRevision + 1,
+              active_scale_down: undefined,
+            },
+            current.stateRevision,
+            leaderCwd,
+            undefined,
+            { release: { active_scale_down: true as const } },
+          );
+        }).catch(() => false);
       const reserveEffects = async (): Promise<boolean> =>
         withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
           const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
           const reservation = current?.config.active_scale_down;
+          if (
+            current?.config.sleep &&
+            reservation?.operation_id === operationId
+          ) {
+            effectsRefusedBySleep = true;
+            return false;
+          }
           if (
             !current ||
             reservation?.operation_id !== operationId ||
@@ -2771,6 +2817,14 @@ export async function scaleDownOwned(
           const ownership = configuredPaneOwnership(config, worker.pane_id!, worker.name);
           if (!ownership || (await getOwnedWorkerLiveness(ownership).catch(() => "unknown")) !== "alive") continue;
           await discardWorkerLaunchFencedCapture(attempt).catch(() => undefined);
+        }
+        if (effectsRefusedBySleep) {
+          // No effect has run yet, so the drain fence is released rather than kept as a failed attempt.
+          const released = await releaseScaleDownFence().catch(() => false);
+          return {
+            ok: false,
+            error: released ? "team_mutation_busy" : "scale_down_fence_release_failed",
+          };
         }
         await markScaleDownFailed("scale_down_fence_lost_before_effects");
         return { ok: false, error: "team_mutation_busy" };

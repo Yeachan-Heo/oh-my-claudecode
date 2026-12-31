@@ -123,11 +123,15 @@ export function classifyAllDeadRecoveryEvidence(
   hasOutstanding: boolean,
 ): AllDeadRecoveryEvidence {
   if (!hasOutstanding) return 'clear';
+  // A worker stopped on purpose by a sleep or a parked record has no provider by design: it does not vote.
+  // A team where every worker is stopped on purpose is not all-dead either, so any grace is released before the pane checks.
+  if (workers.length > 0 && workers.every(worker => worker.stoppedOnPurpose)) return 'clear';
   if (!refresh.allWorkerPaneIdsKnown || refresh.authoritativePaneIds.length === 0
     || workers.length !== refresh.authoritativePaneIds.length) return 'unknown';
+  const voting = workers.filter(worker => !worker.stoppedOnPurpose);
   // The pane is an interactive shell that outlives its provider, so a known
   // provider state outranks pane liveness; unknown falls back to the pane.
-  const liveness = workers.map(worker =>
+  const liveness = voting.map(worker =>
     worker.providerLiveness === 'alive' || worker.providerLiveness === 'dead'
       ? worker.providerLiveness
       : worker.liveness);
@@ -438,6 +442,8 @@ export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, 
     const current = await readRevisionedTeamConfig(teamName, cwd);
     if (!current || Date.parse(current.config.all_dead_recovery?.deadline_at ?? '') !== deadlineAt
       || Date.now() < deadlineAt || current.config.lifecycle_state === 'shutting_down' || current.config.lifecycle_state === 'stopped') return false;
+    // The team may have started sleeping after the monitor read its evidence; its stopped workers are parked on purpose, not dead.
+    if (current.config.sleep !== undefined) return false;
     if (hasPendingRecoveryAdmissionBeforeDeadline(teamName, cwd, deadlineAt, normalized)
       || hasPendingRecoveryIntentBeforeDeadline(teamName, cwd, deadlineAt, normalized)) return false;
     const nextRevision = current.stateRevision + 1;

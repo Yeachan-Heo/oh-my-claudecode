@@ -44,6 +44,8 @@ const mocks = vi.hoisted(() => {
     captureOwnedTeamPane: vi.fn(async () => '> \n'),
     execFile: vi.fn(),
     tmuxExecAsync: vi.fn(),
+    // When set, replaces the provider liveness read; the real read is used otherwise.
+    providerLivenessOverride: null as null | (() => Promise<'alive' | 'dead' | 'unknown'>),
   };
 });
 
@@ -73,6 +75,15 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
   };
 });
 
+vi.mock('../worker-provider-liveness.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../worker-provider-liveness.js')>();
+  return {
+    ...actual,
+    getWorkerProviderLiveness: (...args: Parameters<typeof actual.getWorkerProviderLiveness>) =>
+      mocks.providerLivenessOverride ? mocks.providerLivenessOverride() : actual.getWorkerProviderLiveness(...args),
+  };
+});
+
 describe('monitorTeamV2 pane-based stall inference', () => {
   let cwd: string;
   let restoreFixtureEnv: (() => void) | undefined;
@@ -96,6 +107,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
 
   beforeEach(() => {
     vi.resetModules();
+    mocks.providerLivenessOverride = null;
     mocks.getWorkerLiveness.mockReset();
     mocks.getOwnedWorkerLiveness.mockReset();
     mocks.captureOwnedTeamPane.mockReset();
@@ -955,6 +967,71 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     });
     expect(snapshot?.deadWorkers).toContain('worker-1');
     expect(snapshot?.nonReportingWorkers).not.toContain('worker-1');
+  });
+
+  /** Patches the single worker's config row and the team config of the fixture written by writeConfigAndTask. */
+  async function patchTeamConfig(patch: (config: Record<string, unknown> & { workers: Array<Record<string, unknown>> }) => void): Promise<void> {
+    const path = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+    const config = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown> & { workers: Array<Record<string, unknown>> };
+    patch(config);
+    await writeFile(path, JSON.stringify(config, null, 2), 'utf-8');
+  }
+
+  it('does not report a dead provider of a sleeping team as a dead worker to reassign', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-sleep-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const now = new Date().toISOString();
+    await patchTeamConfig(config => {
+      config.sleep = {
+        phase: 'asleep', reason: 'user', owner: { pid: 4242, process_started_at: 'start-a' }, requested_at: now, updated_at: now,
+      };
+    });
+    mocks.providerLivenessOverride = async () => 'dead';
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerLiveness).toBe('dead');
+    expect(snapshot?.workers[0]?.stoppedOnPurpose).toBe(true);
+    expect(snapshot?.deadWorkers).not.toContain('worker-1');
+    expect(snapshot?.recommendations).not.toContain('Reassign task-1 from dead worker-1');
+  });
+
+  it('does not report a dead provider of a parked worker without a pane as a dead worker to reassign', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-parked-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await patchTeamConfig(config => {
+      const worker = config.workers[0]!;
+      delete worker.pane_id;
+      worker.parked = {
+        pane_id: '%5', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null,
+      };
+    });
+    mocks.providerLivenessOverride = async () => 'dead';
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.stoppedOnPurpose).toBe(true);
+    expect(snapshot?.deadWorkers).not.toContain('worker-1');
+    expect(snapshot?.recommendations).not.toContain('Reassign task-1 from dead worker-1');
+  });
+
+  it('still reports a dead provider outside any sleep or parked record for reassignment', async () => {
+    // Control for the two tests above: without sleep or parked the dead provider is reported as before.
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-plain-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    mocks.providerLivenessOverride = async () => 'dead';
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]).not.toHaveProperty('stoppedOnPurpose');
+    expect(snapshot?.deadWorkers).toContain('worker-1');
+    expect(snapshot?.recommendations).toContain('Reassign task-1 from dead worker-1');
   });
 
   it('aborts a stale expected-instance cycle before mutating the replacement', async () => {

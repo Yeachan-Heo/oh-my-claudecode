@@ -21,6 +21,8 @@ export interface TeamLeaderGuidanceInput {
     alive: number;
     idle: number;
     nonReporting: number;
+    /** Workers stopped on purpose (sleep or parked). Absent means 0. */
+    stopped?: number;
   };
   /** Number of workers listed under attention by the team status. */
   attention?: number;
@@ -53,6 +55,7 @@ export function teamWaitGuidance(teamName: string, running: boolean): string {
  * Builds the guidance input from a team snapshot. With OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS=1,
  * a worker whose provider is dead is neither alive nor idle, even if its pane still exists.
  * Dead providers never reach nonReportingWorkers, so that count needs no filter.
+ * A worker stopped on purpose is neither alive nor idle; `stopped` counts all such workers.
  */
 export function buildTeamLeaderGuidanceInput(
   snapshot: Pick<TeamSnapshotV2, 'tasks' | 'workers' | 'nonReportingWorkers'>,
@@ -71,9 +74,13 @@ export function buildTeamLeaderGuidanceInput(
     },
     workers: {
       total: snapshot.workers.length,
-      alive: countedWorkers.filter((worker) => worker.alive).length,
-      idle: countedWorkers.filter((worker) => worker.alive && (worker.status.state === 'idle' || worker.status.state === 'done')).length,
+      alive: countedWorkers.filter((worker) => worker.alive && !worker.stoppedOnPurpose).length,
+      idle: countedWorkers.filter(
+        (worker) =>
+          worker.alive && !worker.stoppedOnPurpose && (worker.status.state === 'idle' || worker.status.state === 'done'),
+      ).length,
       nonReporting: snapshot.nonReportingWorkers.length,
+      stopped: snapshot.workers.filter((worker) => worker.stoppedOnPurpose).length,
     },
   };
 }
@@ -84,6 +91,7 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
   const aliveWorkers = Math.max(0, input.workers.alive);
   const idleWorkers = Math.max(0, input.workers.idle);
   const nonReportingWorkers = Math.max(0, input.workers.nonReporting);
+  const stoppedWorkers = Math.max(0, input.workers.stopped ?? 0);
   const attentionWorkers = Math.max(0, input.attention ?? 0);
 
   if (activeTasks === 0) {
@@ -92,6 +100,15 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
       reason: `all_tasks_terminal:completed=${input.tasks.completed},failed=${input.tasks.failed},workers=${totalWorkers}`,
       message:
         'All tasks are in a terminal state. Review any failures, then shut down or clean up the current team.',
+    };
+  }
+
+  if (aliveWorkers === 0 && stoppedWorkers > 0 && stoppedWorkers === totalWorkers) {
+    return {
+      nextAction: 'wait-for-team',
+      reason: `workers_stopped_on_purpose:active=${activeTasks},stopped=${stoppedWorkers}`,
+      message:
+        'Workers are stopped on purpose. Their tasks stay assigned; do not launch a new team or recover the workers.',
     };
   }
 

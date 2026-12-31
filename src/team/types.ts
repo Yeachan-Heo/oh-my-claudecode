@@ -529,6 +529,25 @@ export interface WorkerInfo {
   launch_env?: Record<string, string>;
   /** Names of launch variables whose values are not kept (see recordableLaunchEnv). Written to the record only; nothing reads them back or reports them. */
   launch_env_missing_names?: string[];
+  /**
+   * Set while the worker is parked by a sleep or a restart. Without the worker's own pane_id the worker is stopped; with pane_id a return is
+   * under way and not yet confirmed.
+   */
+  parked?: WorkerParked;
+}
+
+/** A worker taken out of its pane on purpose. */
+export interface WorkerParked {
+  /** Pane the worker had when it was parked. */
+  pane_id: string;
+  reason: 'sleep' | 'restart';
+  /** The worker was interrupted before it was parked. */
+  interrupted: boolean;
+  parked_at: string;
+  /** Conversation the worker resumes from; null when none was recorded. */
+  conversation: { provider: string; session_id: string; transcript_path: string | null } | null;
+  /** Set when a restart could not close the old launch. Only the recovery cleanup sets or clears it. */
+  cleanup_pending?: true;
 }
 
 /** A launch environment variable name: the same shape the worker launch accepts for passthrough and provider keys. */
@@ -588,6 +607,31 @@ export interface TeamShutdownAttempt {
   process_started_at: string;
   state_revision: number;
   created_at: string;
+}
+
+/** Process that runs the leader session. Absent when its start identity cannot be read. */
+export interface TeamLeaderProcess {
+  pid: number;
+  start_identity: string;
+  /** Boot of the host, or null when the platform does not report one. */
+  boot_id: string | null;
+  /** PID namespace of the process, or null outside Linux. */
+  pid_namespace: string | null;
+}
+
+/** A leader session the team had before the current one. */
+export interface TeamFormerLeader {
+  session_id: string;
+  replaced_at: string;
+}
+
+/** Sleep state of a team. Absent while the team is awake. */
+export interface TeamSleepState {
+  phase: 'stopping' | 'partial' | 'asleep' | 'waking';
+  reason: 'user' | 'leader_gone' | 'restart';
+  owner: { pid: number; process_started_at: string };
+  requested_at: string;
+  updated_at: string;
 }
 
 /** Team configuration (V1 compat) */
@@ -654,6 +698,10 @@ export interface TeamConfig {
   shutdown_attempt?: TeamShutdownAttempt;
   /** Host and boot the team was started or rebound on. Absent on teams created before this field. */
   host_boot?: TeamHostBoot;
+  leader_process?: TeamLeaderProcess;
+  /** Leader sessions replaced by a takeover, newest last. At most 10. */
+  former_leaders?: TeamFormerLeader[];
+  sleep?: TeamSleepState;
 }
 
 // ---------------------------------------------------------------------------

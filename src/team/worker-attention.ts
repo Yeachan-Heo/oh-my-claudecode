@@ -23,7 +23,9 @@ const MINUTE_MS = 60_000;
 const REASON_MAX_LENGTH = 300;
 const OPEN_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
 
+/** A worker stopped on purpose by a sleep or a parked record is not dead, whatever its provider reports. */
 export function isWorkerDead(worker: SnapshotWorker): boolean {
+  if (worker.stoppedOnPurpose) return false;
   return worker.providerLiveness === 'dead' || (worker.liveness === 'dead' && worker.providerLiveness !== 'alive');
 }
 
@@ -75,6 +77,8 @@ function attentionFor(
   tasks: SnapshotTasks,
   timing: { now: number; silenceMs: number; stallGraceMs: number },
 ): WorkerAttention | null {
+  // A stopped worker is neither dead, blocked, silent nor not reporting: it is stopped on purpose.
+  if (worker.stoppedOnPurpose) return null;
   const { now, silenceMs, stallGraceMs } = timing;
   const open = openTasks(worker, tasks).map((task) => task.id);
   const workable = workableTaskIds(worker, tasks);
