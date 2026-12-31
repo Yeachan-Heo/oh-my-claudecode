@@ -27,7 +27,7 @@ Run steps 1 and 2 once a week, with `/loop 7d` (loops expire after 30 days, so r
 
 ## Rules
 
-- Never paste a token into a rule. Tokens are masked in the output, but the rule is still wrong.
+- Never paste a token into a rule. Only some token shapes are masked, so read the output of `omc instructions plan` for secrets before you run `propose`; a masked token still leaves a wrong rule.
 - The rules block is rewritten only from project memory that holds at least one directive (active or expired) or one manual note. An empty source set does not clear the block: when the file has text in its block and memory holds neither, `plan` and `propose` exit 2 and change nothing. To keep those rules, add a directive or a manual note. To drop them on purpose, delete the block by hand.
 - An expired directive still counts, so its rules leave the block as it expires.
 - Decline a rule by hand: delete its line from the PR branch. A deleted line counts as a decline. Details, including PRs closed with a conflict, are in `docs/REFERENCE.md` under `omc instructions`.
