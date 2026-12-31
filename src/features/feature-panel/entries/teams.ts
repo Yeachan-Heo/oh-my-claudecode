@@ -936,7 +936,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'A detached Node process runs at most once a day. It starts each installed agent program with --version, and grok with its update check.',
+        text: 'A detached Node process runs at most once a day, and at once for an agent the last check did not cover. It starts each installed agent program with --version, and grok with its update check.',
       },
       {
         kind: 'writes-files',

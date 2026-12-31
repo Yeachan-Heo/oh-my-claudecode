@@ -214,7 +214,7 @@ describe('OMC unbuilt version notice', () => {
 });
 
 function agentState(overrides: Partial<AgentCliUpdateState> = {}): AgentCliUpdateState {
-  return { used: {}, agents: {}, tried: {}, ...overrides };
+  return { used: {}, checkedAgents: [], agents: {}, tried: {}, ...overrides };
 }
 
 describe('updatesLine', () => {

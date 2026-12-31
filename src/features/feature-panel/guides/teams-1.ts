@@ -183,10 +183,10 @@ export const guide: GuideFile = {
       ],
     },
     'agent-cli-updates': {
-      does: 'Once a day, OMC looks up the newest published version of each agent program that a team used in the last 30 days, such as Codex or Gemini, and compares it with the installed one. The status line then names the programs that are behind.',
+      does: 'At most once a day, OMC looks up the newest version of each agent program a team used in the last 30 days, such as Codex or Gemini, and compares it with the installed one; an agent the last check did not cover is checked at once. The status line names what is behind.',
       when: 'You start teams with Codex or Gemini and want to hear about a newer release without checking each program by hand.',
       example: 'Codex 0.180.0 is published and 0.177.0 is installed, so the status line shows: codex 0.180.0 (installed 0.177.0).',
-      after: 'Nothing updates itself; you update each program with its own command. The check runs at most once a day, after a team or session start, for agents used in the last 30 days. A program no longer installed drops off the list. An unreadable source keeps the last answer. Claude Code is not checked here.',
+      after: 'Nothing updates itself; you update each program with its own command. The check runs after a team or session start, at most once a day, and at once for an agent the last check did not cover. A program no longer installed drops off the list. An unreadable source keeps the last answer. Claude Code is not checked here.',
       with: [],
     },
   },

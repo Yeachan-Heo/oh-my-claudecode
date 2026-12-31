@@ -220,7 +220,7 @@ describe('agent CLI version check', () => {
     expect(readAgentCliUpdateState().checkedAt).toBeUndefined();
     markAgentsUsed(['codex'], { now: NOW });
     process.env.OMC_HOOK_BACKGROUND_CHILD = '1';
-    expect(scheduleAgentCliCheck({ now: NOW, spawnFn })).toBe(false);
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn, checkPath: CHECK_MODULE })).toBe(false);
     expect(spawnFn).not.toHaveBeenCalled();
   });
 
