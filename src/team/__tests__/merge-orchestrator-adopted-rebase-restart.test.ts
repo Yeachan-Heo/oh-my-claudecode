@@ -357,7 +357,11 @@ describe('a worker-started rebase that finishes between two owners', () => {
     active = undefined;
   }, 30_000);
 
-  it('without reflogs, does not restore withdrawn leader work when a substitute differs only in indentation', async () => {
+  const block = (value: string): string => `one\ntwo\nthree\n${value}\nfour\nfive\nsix\n`;
+  it.each([
+    ['differs only in indentation', 'def f():\n    return 0\n', 'def f():\n        return 1\n', 'def f():\n\treturn 0\n', 'def f():\n        return 1\n'],
+    ['edits another, identical block', block('0') + block('0'), block('1') + block('0'), block('2') + block('0'), block('2') + block('1')],
+  ])('without reflogs, does not restore withdrawn leader work when a substitute %s', async (_name, before, own, leaderWork, substituted) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -374,7 +378,7 @@ describe('a worker-started rebase that finishes between two owners', () => {
       const log = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
       rmSync(isAbsolute(log) ? log : join(cwd, log), { force: true });
     }
-    writeFileSync(join(repoRoot, 'script.py'), 'def f():\n    return 0\n');
+    writeFileSync(join(repoRoot, 'script.py'), before);
     git(repoRoot, 'add', 'script.py');
     git(repoRoot, 'commit', '-q', '-m', 'base script');
     const base = fixture.getBranchSha(leaderBranch);
@@ -386,11 +390,11 @@ describe('a worker-started rebase that finishes between two owners', () => {
     const owner = await startMergeOrchestrator(config);
     active = owner;
     await owner.registerWorker(worker.name, base);
-    writeFileSync(join(wt, 'script.py'), 'def f():\n        return 1\n');
+    writeFileSync(join(wt, 'script.py'), own);
     git(wt, 'add', 'script.py');
     git(wt, 'commit', '-q', '-m', 'worker change');
     const original = fixture.getBranchSha(worker.branch);
-    writeFileSync(join(repoRoot, 'script.py'), 'def f():\n\treturn 0\n');
+    writeFileSync(join(repoRoot, 'script.py'), leaderWork);
     git(repoRoot, 'add', 'script.py');
     git(repoRoot, 'commit', '-q', '-m', 'leader work');
     expect(() => git(wt, 'rebase', leaderBranch)).toThrow();
@@ -400,8 +404,8 @@ describe('a worker-started rebase that finishes between two owners', () => {
     active = undefined;
     const target = fixture.getBranchSha(leaderBranch);
 
-    // The later leader commit has the same stable patch id as the omitted worker commit, but different indentation.
-    writeFileSync(join(repoRoot, 'script.py'), 'def f():\n        return 1\n');
+    // The later leader commit has the same stable patch id as the omitted worker commit, but makes another change.
+    writeFileSync(join(repoRoot, 'script.py'), substituted);
     git(repoRoot, 'add', 'script.py');
     git(repoRoot, 'commit', '-q', '-C', original);
     const substitute = fixture.getBranchSha(leaderBranch);

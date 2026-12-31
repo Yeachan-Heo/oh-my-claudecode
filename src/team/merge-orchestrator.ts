@@ -85,6 +85,7 @@ import {
   loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinHeldWorker, pinMergedTip, pinPendingMergedTip,
   pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
+import { isReplayOf } from './rebase-copy.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -548,36 +549,6 @@ function readPatchSet(cwd: string, args: string[]): PatchSet {
     ids.add(parts[0]!);
   }
   return { byCommit, ids };
-}
-
-/**
- * The text of each commit's patch without its line numbers and blob ids. Patch ids leave out whitespace, which can be the whole
- * difference between two changes, for example in Python. Read as latin1, so that every byte counts.
- */
-function exactPatches(cwd: string, include: string, exclude: string): Map<string, string> {
-  const log = execFileSync('git', ['log', ...PATCH_LOG_OPTIONS, '--unified=3', include, `^${exclude}`], {
-    cwd,
-    encoding: 'latin1',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: PATCH_BUFFER_SIZE,
-  });
-  const patches = new Map<string, string>();
-  let sha = '';
-  let lines: string[] = [];
-  // Every line of a file's content starts with a space, `+`, `-` or `\\`, so these prefixes are only Git's own lines.
-  for (const line of log.split('\n')) {
-    const start = /^commit ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(line);
-    if (start) {
-      if (sha) patches.set(sha, lines.join('\n').trimEnd());
-      sha = start[1]!;
-      lines = [];
-    } else if (!line.startsWith('index ')) {
-      lines.push(line.startsWith('@@ ') ? '@@' : line);
-    }
-  }
-  if (sha) patches.set(sha, lines.join('\n').trimEnd());
-  return patches;
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {
@@ -2003,9 +1974,9 @@ export async function startMergeOrchestrator(
     }
     if (before !== originalSha) return false;
     // A rebase copy keeps the author, the author date and the subject, but `git commit -C` can copy those too, so
-    // every original commit must have exactly one copy with the same patch at the same position, in order, whitespace
-    // included, and no commit after them may have the patch id of an original again. A conflict-resolved copy changes
-    // the patch and stays unproven without a reflog.
+    // every original commit must have exactly one copy at the same position, in order, and no commit after them may have
+    // the patch id of an original again. Equal patch ids leave out whitespace and the place of the change, so applying
+    // the original again must give the copy. A conflict-resolved copy stays unproven without a reflog.
     const range = (tip: string): string[] => gitOutput(
       config.repoRoot, 'rev-list', '--reverse', '--topo-order', `${target}..${tip}`,
     ).split('\n').filter(Boolean);
@@ -2022,9 +1993,7 @@ export async function startMergeOrchestrator(
     if (originalIds.some((id) => !id)) return false;
     const workerPatches = patchSetNotIn(workerSha, target);
     if (originalIds.some((id, index) => workerPatches.byCommit.get(workerCommits[index]!) !== id)) return false;
-    const originalTexts = exactPatches(config.repoRoot, originalSha, target);
-    const workerTexts = exactPatches(config.repoRoot, workerSha, target);
-    if (originalCommits.some((sha, index) => originalTexts.get(sha) !== workerTexts.get(workerCommits[index]!))) return false;
+    if (originalCommits.some((sha, index) => !isReplayOf(config.repoRoot, sha, workerCommits[index]!))) return false;
     const originalIdSet = new Set(originalIds);
     return !workerCommits.slice(originalCommits.length)
       .some((sha) => {
