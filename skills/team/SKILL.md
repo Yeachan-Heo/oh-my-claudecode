@@ -347,8 +347,6 @@ state_write(mode="team", session_id="<current_session_id>", current_phase="team-
 })
 ```
 
-With `OMC_TEAM_PHASE_GUARD=1`, OMC counts the loops. Past the limit, show the failures and wait for the decision of the user or the lead. With linked Ralph, step 6 of the Execution Flow in [reference.md](reference.md) applies instead: Ralph retries the full pipeline, within `max_iterations`.
-
 This enables:
 
 - **Resume**: If the lead crashes, `state_read(mode="team", session_id="<current_session_id>")` reveals the last stage and team name for recovery
