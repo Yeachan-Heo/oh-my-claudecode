@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // A Git hook can leave the owner's session and the team's directories and still move refs. It keeps the owner's marker, so it
 // must fence cleanup, also when it runs another program by now. Agents that Git starts, such as gpg-agent, look the same except for
 // their command, and must not.
@@ -10,6 +11,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+/** Test files run at the same time: with a shared ID, one would find and end the hooks of the other. */
+const INSTANCE_ID = `outside-instance-${randomUUID()}`;
 
 const DEAD_OWNER_PID = 2_147_483_647;
 
@@ -39,7 +43,7 @@ describe.skipIf(process.platform !== 'linux')('owner Git hooks outside the team 
     const root = tempDir('omc-hook-root-');
     const outside = tempDir('omc-hook-outside-');
     const pidFile = join(outside, 'pid');
-    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: 'outside-instance' };
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
     delete env.GIT_PREFIX;
     const git = (...args: string[]) => execFileSync(
       'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env, stdio: 'ignore' },
@@ -65,7 +69,7 @@ describe.skipIf(process.platform !== 'linux')('owner Git hooks outside the team 
   }
 
   const owner = (root: string) => [
-    DEAD_OWNER_PID, currentProcessStartIdentity()!, currentStrictProcessStartIdentity()!, [root], 'outside-instance',
+    DEAD_OWNER_PID, currentProcessStartIdentity()!, currentStrictProcessStartIdentity()!, [root], INSTANCE_ID,
   ] as const;
 
   it('fences on a hook that moved out of the team paths, and ends it', async () => {
@@ -106,7 +110,7 @@ with open(${JSON.stringify(pidFile)}, 'w') as handle:
 while True:
     time.sleep(1)
 `);
-    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: 'outside-instance' };
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
     delete env.GIT_PREFIX;
     const git = (...args: string[]) => execFileSync(
       'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env, stdio: 'ignore' },
@@ -164,7 +168,7 @@ while True:
     ].join('\n'));
     await expect.poll(() => readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0]).toBe(`./${command}`);
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
-    expect(environment).toContain(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=outside-instance`);
+    expect(environment).toContain(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`);
     expect(environment.some((entry) => entry.startsWith('GIT_PREFIX='))).toBe(true);
     const [ownerPid, started, strictStarted, roots, instance] = owner(root);
 

@@ -70,7 +70,7 @@ const OWNER_SCAN_PASSES = 25;
 function scanLinuxOwnerGroup(
   groupId: number | null,
   settled: Set<string>,
-  scanState: { ownUnreadable: boolean; blocking?: boolean },
+  scanState: { ownUnreadable: boolean },
   fencedHooks?: FencedOwnerHookContext,
   hookExclusion?: HookScanExclusion,
 ): OwnerGroupInspection | null {
@@ -141,7 +141,7 @@ function scanLinuxOwnerGroup(
         continue;
       }
       if (hook.status === 'inconclusive') {
-        if (hook.blocking) blockingInconclusive = scanState.blocking = true;
+        if (hook.blocking) blockingInconclusive = true;
         inconclusive = true;
         scanState.ownUnreadable = true;
         continue;
@@ -194,18 +194,13 @@ function inspectLinuxFencedHooksOnly(
 }
 
 /**
- * Whether Git waits for a process that left the owner's session and may only be recognized by that Git process. Ending the
- * owner would end Git, and nothing would then tell the process from an unrelated one.
+ * Whether a process that left the owner's session may be its hook but cannot be judged now. Git can be the only trace of such a
+ * hook, so ending the owner with its Git process would leave nothing that tells the hook from an unrelated process.
  */
-function gitWaitsForEscapedHook(ownerPid: number, fencedHooks: FencedOwnerHookContext): boolean {
-  const settled = new Set<string>();
-  const scanState = { ownUnreadable: false, blocking: false };
-  for (let pass = 0; pass < OWNER_SCAN_PASSES; pass += 1) {
-    const state = scanLinuxOwnerGroup(ownerPid, settled, scanState, fencedHooks);
-    if (scanState.blocking) return true;
-    if (state !== null) return false;
-  }
-  return false;
+function hasUnresolvedHook(ownerPid: number, fencedHooks: FencedOwnerHookContext): boolean {
+  const scanState = { ownUnreadable: false };
+  scanLinuxOwnerGroup(ownerPid, new Set(), scanState, fencedHooks);
+  return scanState.ownUnreadable;
 }
 
 function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext): OwnerGroupInspection {
@@ -566,16 +561,20 @@ export async function terminateServiceOwnerProcessGroup(
   if (initial.status === 'unknown') return 'unknown';
   const deadline = Date.now() + deadlineMs;
   let result: ServiceOwnerGroupTermination = 'already-dead';
+  // Without a live process in the owner's group or session, ending the other hooks removes no trace of an unresolved one.
+  if (process.platform === 'linux' && !initial.pidReused
+    && (initial.leaderAlive || initial.members.some(member => member.hookMarker === undefined))) {
+    const fencedHooks = linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
+    while (fencedHooks && hasUnresolvedHook(pid, fencedHooks)) {
+      if (Date.now() >= deadline) return 'unknown';
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
   if (initial.pidReused) {
     // A reused PID now names an unrelated process: never signal it, its group, or its session.
     // Only marked hooks re-verified below by start time and marker may be signalled.
   } else if (initial.leaderAlive && process.platform === 'linux') {
     if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
-    const fencedHooks = linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
-    while (fencedHooks && gitWaitsForEscapedHook(pid, fencedHooks)) {
-      if (Date.now() >= deadline) return 'unknown';
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
     const terminated = await terminateOwnedProcessGroup({
       pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
       deadlineAt: new Date(deadline).toISOString(), force: true,

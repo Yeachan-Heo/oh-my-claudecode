@@ -172,6 +172,8 @@ interface PendingRegistrationBase {
   originalSha: string;
   /** The leader tip seen with `originalSha`. Without a HEAD reflog, the base is only proven while the leader keeps it. */
   leaderSha?: string;
+  /** The leader's reflog file when `originalSha` was first seen. */
+  leaderLog?: string;
 }
 
 /**
@@ -194,6 +196,8 @@ interface PersistedState {
     pendingBases?: Record<string, PendingRegistrationBase>;
     /** The leader tip each worker was last checked against. */
     leaderShas?: Record<string, string>;
+    /** The leader's reflog file when each worker's last tip was first seen. */
+    leaderLogs?: Record<string, string>;
   };
   /** Notices about held workers that the leader already has, by worker name. */
   heldNotices?: Record<string, HeldNotice>;
@@ -265,7 +269,8 @@ function isPendingRegistrationBase(value: unknown): value is PendingRegistration
   const candidate = value as Partial<PendingRegistrationBase>;
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
     && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)
-    && (candidate.leaderSha === undefined || (typeof candidate.leaderSha === 'string' && OBJECT_SHA.test(candidate.leaderSha)));
+    && (candidate.leaderSha === undefined || (typeof candidate.leaderSha === 'string' && OBJECT_SHA.test(candidate.leaderSha)))
+    && (candidate.leaderLog === undefined || typeof candidate.leaderLog === 'string');
 }
 
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
@@ -311,6 +316,8 @@ interface WorkerEntry {
   pendingBase?: PendingRegistrationBase;
   /** The last leader tip this worker was checked against, saved for the next owner. */
   observedLeaderSha?: string;
+  /** The leader's reflog file when `lastObservedSha` was first seen. A later file can lack a publication of that tip. */
+  observedLeaderLog?: string;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
   rebaseBaseSha?: string;
   rebase?: {
@@ -1014,6 +1021,7 @@ export async function startMergeOrchestrator(
   // Workers this team instance registered before and this process has not registered yet, with their last tips.
   const savedShas = new Map<string, string>();
   const savedLeaderShas = new Map<string, string>();
+  const savedLeaderLogs = new Map<string, string>();
   if (config.instanceId) {
     try {
       const { verified, lastShas } = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -1030,6 +1038,9 @@ export async function startMergeOrchestrator(
         for (const [name, sha] of Object.entries(lastShas ?? {})) savedShas.set(name, String(sha));
         for (const [name, sha] of Object.entries(verified.leaderShas ?? {})) {
           if (typeof sha === 'string' && OBJECT_SHA.test(sha)) savedLeaderShas.set(name, sha);
+        }
+        for (const [name, log] of Object.entries(verified.leaderLogs ?? {})) {
+          if (typeof log === 'string') savedLeaderLogs.set(name, log);
         }
       }
     } catch (error) {
@@ -1092,6 +1103,10 @@ export async function startMergeOrchestrator(
       ...savedLeaderShas,
       ...Array.from(workers.values()).flatMap((w): [string, string][] => w.observedLeaderSha ? [[w.workerName, w.observedLeaderSha]] : []),
     ]);
+    const leaderLogs = Object.fromEntries([
+      ...savedLeaderLogs,
+      ...Array.from(workers.values()).flatMap((w): [string, string][] => w.observedLeaderLog ? [[w.workerName, w.observedLeaderLog]] : []),
+    ]);
     const payload: PersistedState = {
       ...(config.instanceId ? {
         verified: {
@@ -1101,6 +1116,7 @@ export async function startMergeOrchestrator(
           ...(nextRetired.size > 0 ? { retiredBases: Object.fromEntries(nextRetired) } : {}),
           ...(nextPending.size > 0 ? { pendingBases: Object.fromEntries(nextPending) } : {}),
           ...(Object.keys(leaderShas).length > 0 ? { leaderShas } : {}),
+          ...(Object.keys(leaderLogs).length > 0 ? { leaderLogs } : {}),
         },
       } : {}),
       lastShas: Object.fromEntries([
@@ -2191,8 +2207,9 @@ export async function startMergeOrchestrator(
       observedOnto?: string;
       target?: string;
       mergeRetired?: MergeFence;
-      /** The leader tip seen with `originalSha`, when no rebase was seen. */
+      /** The leader tip and reflog file seen with `originalSha`, when no rebase was seen. */
       leaderSha?: string;
+      leaderLog?: string;
     },
     workerSha: string,
     leaderSha: string,
@@ -2263,13 +2280,13 @@ export async function startMergeOrchestrator(
     }
     /** The saved base after the worker rewrote its own commits, while the leader neither has nor had them. */
     const baseOfOwnRewrite = (): { base?: string; unproven?: true } => {
-      const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
+      const { baseSha, originalSha, leaderSha: savedLeaderSha, leaderLog } = evidence;
       if (!baseSha || !savedLeaderSha) return { unproven: true };
       if (!isAncestor(baseSha, workerSha) || !isAncestor(baseSha, leaderSha)) return { unproven: true };
       // If the saved original is already in the leader, the rewritten branch cannot reuse the older base safely.
       if (isAncestor(originalSha, leaderSha)) return { unproven: true };
       if (!options?.skipPublicationCheck
-        && workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha }, leaderSha)) {
+        && workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha, leaderLog }, leaderSha)) {
         return {};
       }
       return { base: baseSha };
@@ -3014,6 +3031,9 @@ export async function startMergeOrchestrator(
       let mergePublicationUnknown = false;
       let mergeCommitted = false;
       try {
+        if (workerSha !== entry.lastObservedSha || !entry.observedLeaderLog) {
+          entry.observedLeaderLog = leaderReflogFileId(config.repoRoot, leaderBranchName);
+        }
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
         entry.observedLeaderSha = tips.leaderSha;
         if (idle && !entry.noticeOwed && tips.leaderSha === entry.lastCheckedLeaderSha) return;
@@ -3452,9 +3472,12 @@ export async function startMergeOrchestrator(
       const lastSavedSha = savedShas.get(workerName);
       const savedTip = lastSavedSha !== undefined && OBJECT_SHA.test(lastSavedSha) ? lastSavedSha : undefined;
       const savedLeaderSha = savedLeaderShas.get(workerName);
-      const savedLeader = savedLeaderSha ? { leaderSha: savedLeaderSha } : {};
+      const savedLeaderLog = savedLeaderLogs.get(workerName);
+      const savedLeader = savedLeaderSha
+        ? { leaderSha: savedLeaderSha, ...(savedLeaderLog ? { leaderLog: savedLeaderLog } : {}) } : {};
       // Until this owner checks the worker, the next owner needs the tip the saved evidence was seen with.
       entry.observedLeaderSha = savedLeaderSha;
+      entry.observedLeaderLog = savedLeaderLog;
       let rebaseStateProbed = false;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
@@ -3462,6 +3485,9 @@ export async function startMergeOrchestrator(
           // The branch moved while no owner watched it. A finished rebase can have landed on work the leader has since
           // removed, so the saved base stays fenced until the reflog from the saved tip proves it.
           entry.pendingBase = { baseSha: initialBaseSha, originalSha: savedTip, ...savedLeader };
+        }
+        if (savedTip !== entry.lastObservedSha || !savedLeaderLog) {
+          entry.observedLeaderLog = leaderReflogFileId(config.repoRoot, leaderBranchName);
         }
         const rebaseDir = rebaseStateDir(workerWorktreePath);
         rebaseStateProbed = true;
@@ -3527,6 +3553,7 @@ export async function startMergeOrchestrator(
       workers.set(workerName, entry);
       savedShas.delete(workerName);
       savedLeaderShas.delete(workerName);
+      savedLeaderLogs.delete(workerName);
       savedNotices.delete(workerName);
       persistState();
     },
@@ -3541,6 +3568,7 @@ export async function startMergeOrchestrator(
       pendingBases.delete(workerName);
       savedShas.delete(workerName);
       savedLeaderShas.delete(workerName);
+      savedLeaderLogs.delete(workerName);
       const hadNotice = savedNotices.delete(workerName);
       if (workers.delete(workerName) || hadNotice) persistState();
     },

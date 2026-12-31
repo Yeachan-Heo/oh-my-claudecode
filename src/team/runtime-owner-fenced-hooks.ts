@@ -179,11 +179,12 @@ function hiddenHookState(pid: number, marker: string): 'skip' | 'exited' | 'inco
   try {
     for (const ancestor of linuxAncestors(pid) ?? []) {
       const environment = readLinuxHookEnvironment(ancestor);
-      if (environment.kind === 'ok' && environment.value.split('\0').includes(marker)
-        && isGit(readFileSync(`/proc/${ancestor}/cmdline`, 'utf8').split('\0')[0] ?? '')) return 'blocking';
+      // A failed read does not show that a Git process has no marker. Ending it would remove the only trace of this hook.
+      const mayBeMarked = environment.kind === 'error' || (environment.kind === 'ok' && environment.value.split('\0').includes(marker));
+      if (mayBeMarked && isGit(readFileSync(`/proc/${ancestor}/cmdline`, 'utf8').split('\0')[0] ?? '')) return 'blocking';
     }
   } catch {
-    return 'inconclusive';
+    return 'blocking';
   }
   return words.some((argument) => GIT_HOOK_NAMES.has(basename(argument))) ? 'inconclusive' : 'skip';
 }

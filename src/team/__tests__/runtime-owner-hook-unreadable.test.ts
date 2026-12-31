@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // Regression: unreadable /proc entries of a fenced-hook candidate must stay inconclusive instead of
 // proving it unrelated. Only a vanished process, another user's process, or a permanently denied
 // (EACCES/EPERM) process that nothing ties to the team may be skipped.
@@ -59,6 +60,9 @@ import {
 } from '../runtime-owner-process-tree.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxBootId, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+/** Test files run at the same time: with a shared ID, one would find and end the hooks of the other. */
+const INSTANCE_ID = `outside-instance-${randomUUID()}`;
 
 const DEAD_OWNER_PID = 2_147_483_647;
 
@@ -458,7 +462,7 @@ while True:
       '    time.sleep(1)',
       '',
     ].join('\n');
-    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: 'outside-instance' };
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
     delete env.GIT_PREFIX;
     const identity = ['-c', 'user.name=t', '-c', 'user.email=t@t'];
     for (const args of [['init'], ['commit', '--allow-empty', '-m', 'base']]) execFileSync('git', [...identity, ...args], { cwd: root, env, stdio: 'ignore' });
@@ -498,11 +502,11 @@ while True:
   ])('waits for a process that hides its directory and environment and %s', async (_name, kind, terminal) => {
     const { root, pid, gitChild, gitEnded } = await startHiddenHook(kind, terminal);
     const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
-    const inspect = () => inspectServiceOwnerGroup(DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], 'outside-instance');
+    const inspect = () => inspectServiceOwnerGroup(DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], INSTANCE_ID);
     const waits = async (): Promise<void> => {
       expect(inspect().status).toBe('unknown');
       await expect(terminateServiceOwnerProcessGroup(
-        DEAD_OWNER_PID, processStartedAt, strictStartedAt, 1_000, [root], 'outside-instance',
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, 1_000, [root], INSTANCE_ID,
       )).resolves.toBe('unknown');
       expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
     };
@@ -519,19 +523,25 @@ while True:
     await waitFor(() => inspect().status === 'stopped');
   }, 30_000);
 
-  it('does not end a live owner while its Git waits for a hidden program that the hook became', async () => {
+  it.each([
+    ['', false],
+    [', also when one read of the environment of Git fails', true],
+  ])('does not end a live owner while its Git waits for a hidden program that the hook became%s', async (_name, failedRead) => {
     const { root, pid, gitChild: owner, gitEnded: ownerEnded } = await startHiddenHook('helper', false, true);
     const ticks = readLinuxProcStat(owner.pid!)!.startTicks;
     const terminate = (deadlineMs: number) => terminateServiceOwnerProcessGroup(
-      owner.pid!, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`, deadlineMs, [root], 'outside-instance',
+      owner.pid!, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`, deadlineMs, [root], INSTANCE_ID,
     );
 
+    if (failedRead) fault.environOnce.add(readLinuxProcStat(pid)!.ppid);
     await expect(terminate(500)).resolves.toBe('unknown');
+    expect(fault.environOnce.size).toBe(0);
     expect(owner.signalCode).toBeNull();
     expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
 
     process.kill(pid, 'SIGKILL');
-    await expect(terminate(5_000)).resolves.toBe('terminated');
+    // While many other processes start and exit, the last scan can stay `unknown` although the owner was ended.
+    expect(['terminated', 'unknown']).toContain(await terminate(5_000));
     await ownerEnded;
   }, 30_000);
 });

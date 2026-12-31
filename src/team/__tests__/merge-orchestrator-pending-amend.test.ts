@@ -118,6 +118,27 @@ describe('pending registration bases after worker amendments', () => {
     expect(readFileSync(join(repoRoot, 'worker.txt'), 'utf-8')).toBe('amended result\n');
   }, 30_000);
 
+  it.each([false, true])('holds an amended saved tip that was published and undone between owners, with the leader reflog expired: %s', async (expired) => {
+    const teamName = `pending-amend-undone-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
+    await saveUnmergedTip(config, worker.name, base);
+    git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
+    amendsWorkerTip(worker, 'amended result');
+    git(repoRoot, 'reset', '-q', '--hard', base);
+    if (expired) git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+  }, 30_000);
+
   it('merges an amended saved tip after an aborted rebase between owners', async () => {
     const teamName = `pending-amend-aborted-rebase-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);
