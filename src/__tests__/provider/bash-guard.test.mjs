@@ -920,6 +920,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
         `echo x && ${text}`,
         `echo x && ${json}`,
         text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT trailing'),
+        text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT'),
+        json.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT'),
       ]) expect(denied(respond(command)), command).toBe(true);
     }
   });
