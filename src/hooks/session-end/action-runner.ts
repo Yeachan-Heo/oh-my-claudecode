@@ -43,6 +43,7 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
     ...baseKeys,
     ...(notifies ? [...notificationKeys, ...presenceKeys, ...deliveryEnvironmentKeys(process.env)] : []),
     ...(context.actionName === 'foreground-cleanup' ? ['OMC_TEMP_CLEANUP', 'OMC_ATTENTION'] : []),
+    ...(context.actionName === 'team-cleanup' ? ['OMC_KEEP_TEAMS_AFTER_RESTART'] : []),
   ];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // the spawn-next runner launches claude chain links as its children, and

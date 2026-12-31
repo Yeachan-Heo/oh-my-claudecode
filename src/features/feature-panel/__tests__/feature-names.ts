@@ -252,6 +252,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'LOCK_DEBUG',
     'omc-jsonc:requires.env',
     'omc-jsonc:requires.bin',
+    'KEEP_TEAMS_AFTER_RESTART',
   ],
   planning: [
     'RALPLAN_INTENT',

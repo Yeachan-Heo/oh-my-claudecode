@@ -319,6 +319,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
 | `OMC_TEAM_PREFLIGHT` | `0` | Set to `1` to turn on the check that runs before a team starts. With it on, a start that would fail is refused before any pane opens, such as Claude workers under the root account. |
 | `OMC_TEAM_PREFLIGHT_SKIP` | _(unset)_ | Comma-separated codes of start checks to skip. Only `claude_root_bypass` can be skipped now; a missing program cannot. |
+| `OMC_KEEP_TEAMS_AFTER_RESTART` | `0` | Set to `1` to keep a team when the cleanup of its session would run during a computer shutdown or after the restart. Any other value, or unset, lets that cleanup shut the team down. On macOS and Windows only the check after the restart works. |
 | `OMC_TELEGRAM_NOTIFIER_BOT_TOKEN` | _(unset)_ | Telegram bot token for notifications (`OMC_TELEGRAM_BOT_TOKEN` is read too). |
 | `OMC_TELEGRAM_NOTIFIER_CHAT_ID` | _(unset)_ | Telegram chat ID for notifications. |
 | `OMC_TELEGRAM_NOTIFIER_UID` | _(unset)_ | Last fallback for the Telegram chat ID, read after the other chat ID variables. |

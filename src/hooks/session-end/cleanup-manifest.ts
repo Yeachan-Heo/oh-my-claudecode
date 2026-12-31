@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -29,6 +30,8 @@ export interface SessionEndJobV1 {
   completion?: { completedAt: string; terminalDigest: string; terminalRevision: number };
   /** The started_at of last-start.json that the job was created or last refreshed after, normalized to ISO. Absent when no valid record existed then, and in jobs of older builds. */
   sessionStartedAt?: string;
+  /** The boot this job was created or last refreshed in. Absent in jobs of older builds; see isJobFromEarlierBoot. */
+  boot?: BootIdentity;
   /** The job's one presence reading, recorded by its owner before the callback or notification action; absent when no switch needed it. */
   presence?: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string };
   /**
@@ -301,6 +304,45 @@ function startedAtField(directory: string, sessionId: string): { sessionStartedA
   return started === undefined ? {} : { sessionStartedAt: new Date(started).toISOString() };
 }
 
+/** The kernel boot id of this machine; Linux only, null elsewhere or when unreadable. */
+function readLinuxBootId(): string | null {
+  if (process.platform !== 'linux') return null;
+  try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; } catch { return null; }
+}
+
+/** The boot a job was recorded in: `id` is the kernel boot id (null outside Linux), `time` the start of the boot in epoch seconds. */
+export interface BootIdentity { id: string | null; time: number; }
+const TEST_BOOT_ID_ENV = 'OMC_SESSION_END_TEST_BOOT_ID';
+/** The current boot. Under test, OMC_SESSION_END_TEST_BOOT_ID replaces the id, since a test cannot restart the machine. */
+export function currentBootIdentity(): BootIdentity {
+  const testId = process.env.NODE_ENV === 'test' ? process.env[TEST_BOOT_ID_ENV] : undefined;
+  return { id: testId || readLinuxBootId(), time: Math.round(Date.now() / 1000 - os.uptime()) };
+}
+
+/**
+ * Boot-time tolerance in seconds. Two starts of one machine cannot be this close together, so a boot-time difference above it is a restart.
+ * A clock correction above it only leaves a team alone, which is the safer error.
+ */
+const BOOT_TIME_TOLERANCE_SECONDS = 5;
+
+/**
+ * Whether the job was recorded before the last restart. A job without the boot field is from an older build: it is from an earlier boot
+ * when it was created more than BOOT_TIME_TOLERANCE_SECONDS before this boot began.
+ */
+export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
+  const current = currentBootIdentity();
+  if (!job.boot) return Date.parse(job.createdAt) < (current.time - BOOT_TIME_TOLERANCE_SECONDS) * 1000;
+  if (job.boot.id !== null && current.id !== null) return job.boot.id !== current.id;
+  return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
+}
+
+/**
+ * Off unless OMC_KEEP_TEAMS_AFTER_RESTART is exactly 1. Then a team a restart left behind is kept. Any other value, or no value, shuts it down as before.
+ */
+export function keepTeamsAfterRestart(): boolean {
+  return process.env.OMC_KEEP_TEAMS_AFTER_RESTART === '1';
+}
+
 /** The cleanup actions a resumed session's worker runs again, with the payload of the new end. */
 const RESUME_CLEANUP_ACTIONS: readonly SessionEndActionName[] = ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'reply-cleanup'];
 
@@ -387,7 +429,7 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         // the chain halts despite a recorded 'enqueued' decision.
         const missing = ACTIONS.filter(([name]) => !(name in existing.actions));
         if (existing.producers.core.state !== 'absent' && missing.length === 0 && !resumed) return existing;
-        const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
+        const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso(), boot: currentBootIdentity() };
         for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
         if (existing.producers.core.state === 'absent') {
           next.producers = { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } };
@@ -398,7 +440,7 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];
-      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
+      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), boot: currentBootIdentity(), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
       writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
@@ -453,7 +495,7 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
         const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId, jobId)])) as SessionEndJobV1['actions'];
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
         if (payload) actions['wiki-capture'].payload = payload; else { actions['wiki-capture'].status = 'completed'; actions['wiki-capture'].completedAt = now; }
-        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
+        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...startedAtField(directory, sessionId), boot: currentBootIdentity(), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
         writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
       }
       if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;
