@@ -69,15 +69,24 @@ export function networkRetry(error: unknown): RetryHint {
   return hint("unknown");
 }
 
-/** The first valid wait of: Telegram's `parameters.retry_after`, Discord's `retry_after`, then `Retry-After`. */
+/** The first valid wait of: Telegram's `parameters.retry_after`, Discord's `retry_after`, then `Retry-After` (seconds or an HTTP date). */
 function afterMsFrom(body: string | undefined, retryAfter: string | null | undefined): number | undefined {
   const json = jsonFields(body);
   return secondsToMs(fieldsOf(json?.parameters)?.retry_after) ?? secondsToMs(json?.retry_after) ?? secondsToMs(retryAfter);
 }
 
-/** Seconds as a JSON number or a decimal string. Anything else, and a negative or infinite value, is skipped. */
+/**
+ * Seconds as a JSON number or a decimal string, or an HTTP-date string (the retired forms included).
+ * A date in the past is no wait, and any wait is capped at one hour. Anything else, and a negative or infinite value, is skipped.
+ */
 function secondsToMs(value: unknown): number | undefined {
-  const seconds = typeof value === "string" && DECIMAL_SECONDS.test(value) ? Number(value) : value;
+  if (typeof value === "string" && !DECIMAL_SECONDS.test(value)) {
+    if (!/[A-Za-z]/.test(value)) return undefined;
+    const at = Date.parse(value);
+    if (Number.isNaN(at)) return undefined;
+    return Math.min(Math.max(at - Date.now(), 0), MAX_AFTER_MS);
+  }
+  const seconds = typeof value === "string" ? Number(value) : value;
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return undefined;
   return Math.min(Math.round(seconds * 1000), MAX_AFTER_MS);
 }

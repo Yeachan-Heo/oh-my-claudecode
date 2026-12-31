@@ -1,10 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { httpRetry, networkRetry, slackRetry, type RetryHint } from "../send-failure.js";
 
 /** `afterMs` is absent, not `undefined`, when there is no wait, so `toStrictEqual` matches the code. */
 function withWait(afterMs: number | undefined): { afterMs?: number } {
   return afterMs === undefined ? {} : { afterMs };
 }
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("send failure hints", () => {
   it("takes the wait from Telegram's retry_after in the body", () => {
@@ -110,6 +114,28 @@ describe("httpRetry wait from the Retry-After header", () => {
   });
 });
 
+describe("httpRetry wait from an HTTP-date Retry-After header", () => {
+  // Fixed clock inside the second the dates below name, so the wait is exact.
+  const NOW = Date.UTC(1994, 10, 6, 8, 49, 0);
+
+  it.each<[string, string, number]>([
+    ["IMF-fixdate in the future", "Sun, 06 Nov 1994 08:49:37 GMT", 37000],
+    ["RFC 850 form in the future", "Sunday, 06-Nov-94 08:49:37 GMT", 37000],
+    ["asctime form in the future", "Sun Nov  6 08:49:37 1994", 37000],
+    ["date at the current second", "Sun, 06 Nov 1994 08:49:00 GMT", 0],
+    ["date in the past", "Sun, 06 Nov 1994 08:48:00 GMT", 0],
+    ["date over the one-hour cap", "Sun, 06 Nov 1994 10:49:00 GMT", 3600000],
+  ])("%s: %s gives afterMs %s", (_label, header, expected) => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    expect(httpRetry(429, { retryAfter: header })).toStrictEqual({ delivered: "no", ...withWait(expected) });
+  });
+
+  it("has no wait when the header only looks like a date but does not parse", () => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    expect(httpRetry(429, { retryAfter: "Sun, 99 Foo 1994 08:49:37 GMT" })).toStrictEqual({ delivered: "no" });
+  });
+});
+
 describe("httpRetry wait from the JSON body", () => {
   // Each row is a JSON literal placed at parameters.retry_after.
   it.each<[string, number | undefined]>([
@@ -164,6 +190,14 @@ describe("httpRetry wait source precedence", () => {
   ])("%s", (_label, body, header, expected) => {
     expect(httpRetry(429, { body, retryAfter: header })).toStrictEqual({ delivered: "no", ...withWait(expected) });
   });
+
+  it("falls back to an HTTP-date header when the body has no valid wait", () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.UTC(1994, 10, 6, 8, 49, 0));
+    expect(httpRetry(429, { body: '{"retry_after":-1}', retryAfter: "Sun, 06 Nov 1994 08:49:37 GMT" })).toStrictEqual({
+      delivered: "no",
+      afterMs: 37000,
+    });
+  });
 });
 
 describe("slackRetry codes", () => {
@@ -203,6 +237,11 @@ describe("slackRetry codes", () => {
     [undefined, undefined],
   ])("ratelimited with Retry-After %j gives afterMs %s", (header, expected) => {
     expect(slackRetry("ratelimited", header)).toStrictEqual({ delivered: "no", ...withWait(expected) });
+  });
+
+  it("reads an HTTP-date Retry-After", () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.UTC(1994, 10, 6, 8, 49, 0));
+    expect(slackRetry("ratelimited", "Sun, 06 Nov 1994 08:49:37 GMT")).toStrictEqual({ delivered: "no", afterMs: 37000 });
   });
 });
 

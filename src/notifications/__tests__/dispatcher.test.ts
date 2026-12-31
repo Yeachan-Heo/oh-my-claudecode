@@ -752,6 +752,41 @@ describe("sendTelegram", () => {
     expect(options).toMatchObject({ host: "::1", port: 8080 });
   });
 
+  it("forwards the Retry-After header to the retry hint on a plain-text 503", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+
+    vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+      const callback = args[args.length - 1] as (res: unknown) => void;
+      const req = new EventEmitter();
+      (req as any).write = vi.fn();
+      (req as any).end = vi.fn(() => {
+        const res = new EventEmitter();
+        (res as any).statusCode = 503;
+        (res as any).headers = { "retry-after": "7" };
+        callback(res);
+        setImmediate(() => {
+          res.emit("data", Buffer.from("Service Unavailable"));
+          res.emit("end");
+        });
+      });
+      (req as any).destroy = vi.fn();
+      return req as any;
+    });
+
+    const result = await sendTelegram(
+      { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+      basePayload,
+    );
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 503",
+      retry: { delivered: "no", afterMs: 7000 },
+    });
+  });
+
   it("handles response parse failure gracefully", async () => {
     const { request } = await import("https");
     const EventEmitter = require("events");

@@ -637,10 +637,14 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
             } catch {
               // Non-JSON error body: no description
             }
+            const retryAfter = res.headers?.["retry-after"];
             resolve({
               result: withRetry(
                 { platform: "telegram", success: false, error: `HTTP ${res.statusCode}` },
-                httpRetry(res.statusCode ?? 0, { body: text }),
+                httpRetry(res.statusCode ?? 0, {
+                  retryAfter: typeof retryAfter === "string" ? retryAfter : undefined,
+                  body: text,
+                }),
               ),
               status: res.statusCode,
               description,
@@ -965,7 +969,16 @@ async function uploadTelegramFile(
           } catch {
             // Keep the status line only
           }
-          finish(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
+          const retryAfter = res.headers?.["retry-after"];
+          finish(
+            withRetry(
+              fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`),
+              httpRetry(res.statusCode ?? 0, {
+                retryAfter: typeof retryAfter === "string" ? retryAfter : undefined,
+                body: text,
+              }),
+            ),
+          );
         });
       },
     );
