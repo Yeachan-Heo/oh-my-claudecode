@@ -122,6 +122,7 @@ import {
   type TeamWorktreeMode,
 } from "./git-worktree.js";
 import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
+import { accountPassthrough } from "../../scripts/lib/github-account.mjs";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -1724,6 +1725,9 @@ export async function scaleUpOwned(
             );
           }
           Object.assign(extraEnv, guardEnv);
+          if (resolveExecutionBackend(env) === "host") {
+            Object.assign(extraEnv, accountPassthrough(leaderCwd, env));
+          }
 
           try {
             const workerOverlayParams = {
