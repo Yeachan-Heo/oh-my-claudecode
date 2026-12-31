@@ -320,6 +320,19 @@ describe('phone setup', () => {
     expect(readSecrets().FISH_API_KEY).toBe('fish-test-0001');
   });
 
+  it('a fresh install that answers the text question with an empty answer saves no call text', async () => {
+    trust();
+    const io = new FakeIo(answersWithWorkDir([...FIRST_RUN_ANSWERS.slice(0, -1), '']));
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.asked).toContain('Save the text of calls? (default: no)');
+
+    const calls = JSON.parse(readFileSync(callsFile(), 'utf8')) as { phone: Record<string, unknown> };
+    expect(calls.phone.storeText).toBe(false);
+    expect(readPhoneConfig().storeText).toBe(false);
+    const runtime = JSON.parse(readFileSync(stateFile('runtime.json'), 'utf8')) as Record<string, unknown>;
+    expect(runtime.storeText).toBe(false);
+  });
+
   it('writes the trunk id, the runtime file without keys, and a launcher that starts bridge.py of this version', async () => {
     trust();
     const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));

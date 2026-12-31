@@ -51,7 +51,7 @@ describe('phone settings in calls.json', () => {
       directories: [],
       keywords: [],
       pronunciation: {},
-      storeText: true,
+      storeText: false,
       missedCall: false,
     });
   });

@@ -44,7 +44,7 @@ export interface PhoneConfig {
   keywords: string[];
   /** Spoken form of an abbreviation, keyed by the written form. */
   pronunciation: Record<string, string>;
-  /** Whether the text of each turn is kept in calls/turns.jsonl. */
+  /** Whether the text of each turn is kept in calls/turns.jsonl. Off unless setup or calls.json sets it to true. */
   storeText: boolean;
   /** Twilio edge the SIP trunk address names, such as frankfurt. */
   twilioEdge?: string;
@@ -142,7 +142,7 @@ function parsePhone(top: Raw): PhoneConfig {
     addressForm: textOf(own('addressForm')),
     keywords: listOf(own('keywords'), []),
     pronunciation: pronunciationOf(own('pronunciation')),
-    storeText: booleanOf(own('storeText'), true),
+    storeText: booleanOf(own('storeText'), false),
     twilioEdge: textOf(own('twilioEdge')),
     destinationCountry: countryOf(own('destinationCountry')),
     missedCall: booleanOf(own('missedCall'), false),

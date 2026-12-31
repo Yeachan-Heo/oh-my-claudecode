@@ -44,7 +44,7 @@ Setup asks for what it cannot find. A value from the environment is used without
 | Language of the spoken answers (`pl-PL` or `en-US`) | none |
 | Fish Audio voice id | none |
 | Working folders of the session, separated by commas, as absolute paths. They are not a barrier, see "What the session may do" | none |
-| Save the text of calls, yes or no | none |
+| Save the text of calls, yes or no. An empty answer means no, which is the default | none |
 
 Then setup does the following, in this order:
 
@@ -204,8 +204,9 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 its permissions deny reading it, and the gate refuses a command that runs a program and names it. That guards against a mistake, not against
 someone who wants to get around it.
 
-**Text of calls.** Setup asks whether to save the text of calls. To stop saving it, set `"storeText": false` in the
-`phone` object of `calls.json`. The timings are still saved. That setting covers only `calls/turns.jsonl`. The words of a call
+**Text of calls.** Setup asks whether to save the text of calls. By default the text is not saved: an empty answer, or a missing
+`storeText` key in the `phone` object of `calls.json`, means no. Answer yes, or set `"storeText": true` in that object, to save it;
+`"storeText": false` stops saving it. The timings are saved in every case. That setting covers only `calls/turns.jsonl`. The words of a call
 also stay in the transcript of the Claude Code session, under `projects/` in the Claude config directory, and `omc phone remove`
 does not delete them. The folder of that transcript is named after the session folder (`session/` in the phone folder), with
 every character other than a letter or a digit replaced by `-`; a name longer than 200 characters is cut and a hash is added.
