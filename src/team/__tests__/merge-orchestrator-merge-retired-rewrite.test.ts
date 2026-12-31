@@ -631,6 +631,35 @@ describe('retired merge base rewritten by the worker', () => {
     expect(isAncestor(originalSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(!moved);
   }, 30_000);
 
+  it('merges a worker fast-forwarded to a current leader tip after its retired merge tip was integrated', async () => {
+    const teamName = `merge-retired-ff-integrated-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, worker } = await startRestartFixture(teamName);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const ontoSha = fixture.getBranchSha(fixture.leaderBranch);
+    git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'integrate worker', worker.branch);
+    writeFileSync(join(repoRoot, 'after.txt'), 'after\n');
+    git(repoRoot, 'add', 'after.txt');
+    git(repoRoot, 'commit', '-qm', 'leader after integration');
+    git(worker.worktreePath, 'merge', '-q', '--ff-only', fixture.leaderBranch);
+    const newerWorkerSha = await fixture.commitFile(worker.name, 'newer.txt', 'newer\n');
+    const instanceId = randomUUID();
+    writeRetiredState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch, workerName: worker.name,
+      evidence: { baseSha: base, originalSha, ontoSha, kind: 'merge' },
+    });
+    const handle = await startHandle(repoRoot, teamName, instanceId);
+    await handle.registerWorker(worker.name);
+    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestor(newerWorkerSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(true);
+  }, 30_000);
+
   it('merges a worker that ran reset --hard HEAD before committing after a retired merge', async () => {
     const teamName = `merge-retired-noop-${randomUUID().slice(0, 12)}`;
     const { repoRoot, worker } = await startRestartFixture(teamName);

@@ -85,7 +85,7 @@ type HookClassification =
   | { status: 'hook'; member: OwnerGroupMember }
   | { status: 'skip' }
   | { status: 'exited' }
-  | { status: 'inconclusive' };
+  | { status: 'inconclusive'; blocking?: boolean };
 
 type ProcRead =
   | { kind: 'ok'; value: string }
@@ -150,7 +150,7 @@ const GIT_HOOK_NAMES: ReadonlySet<string> = new Set([
  * it runs a hook file. Git also starts agents that outlive it, such as gpg-agent, with the same environment: they serve every
  * repository of the user and must neither block cleanup nor be ended.
  */
-function outsideHookState(pid: number, marker: string): 'hook' | 'skip' | 'exited' | 'inconclusive' {
+function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | 'skip' | 'exited' | 'inconclusive' | 'blocking' {
   const environment = readLinuxHookEnvironment(pid);
   if (environment.kind === 'gone') return 'exited';
   if (environment.kind !== 'ok') return 'skip';
@@ -162,7 +162,19 @@ function outsideHookState(pid: number, marker: string): 'hook' | 'skip' | 'exite
   } catch (error) {
     return procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive';
   }
-  return command.split('\0').some((argument) => GIT_HOOK_NAMES.has(basename(argument))) ? 'hook' : 'skip';
+  if (command.split('\0').some((argument) => GIT_HOOK_NAMES.has(basename(argument)))) return 'hook';
+  // A foreground hook can replace itself with a helper that leaves the team paths and session while keeping
+  // the marker and GIT_PREFIX. While Git is still waiting for that replaced hook (its parent is the Git
+  // process), the helper can still update refs: keep it inconclusive instead of skipping it like an agent.
+  if (ppid <= 1) return 'skip';
+  let parentCommand: string;
+  try {
+    parentCommand = readFileSync(`/proc/${ppid}/cmdline`, 'utf8');
+  } catch {
+    return 'blocking';
+  }
+  const parentName = basename(parentCommand.split('\0')[0] ?? '');
+  return parentName === 'git' || parentName.startsWith('git-') ? 'blocking' : 'skip';
 }
 
 /**
@@ -214,7 +226,8 @@ export function classifyFencedOwnerHook(
     return { status: 'inconclusive' };
   }
   if (!context.teamRoots.some((root) => pathIsWithinRoot(cwd.value, root))) {
-    const outside = outsideHookState(pid, context.marker);
+    const outside = outsideHookState(pid, context.marker, stat.ppid);
+    if (outside === 'blocking') return { status: 'inconclusive', blocking: true };
     if (outside !== 'hook') return { status: outside };
   }
   const environment = readLinuxHookEnvironment(pid);

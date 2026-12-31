@@ -88,6 +88,7 @@ function scanLinuxOwnerGroup(
   let skippedOwn = false;
   let exited = false;
   let inconclusive = false;
+  let blockingInconclusive = false;
   let hookOrDaemon = false;
   for (const entry of entries) {
     // A process seen outside the session stays outside: no process can join an existing session of another one.
@@ -140,6 +141,7 @@ function scanLinuxOwnerGroup(
         continue;
       }
       if (hook.status === 'inconclusive') {
+        if (hook.blocking) blockingInconclusive = true;
         inconclusive = true;
         scanState.ownUnreadable = true;
         continue;
@@ -160,7 +162,7 @@ function scanLinuxOwnerGroup(
       }
     }
   }
-  if (members.length > 0) return { status: 'alive', members };
+  if (members.length > 0) return blockingInconclusive ? null : { status: 'alive', members };
   // A hook with a terminal below it can still change the repository, but a tmux server that a hook started looks the
   // same and holds a user's sessions: block cleanup until it exits, and never kill it.
   if (hookOrDaemon) return { status: 'unknown' };

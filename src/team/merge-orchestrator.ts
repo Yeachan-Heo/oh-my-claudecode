@@ -1857,11 +1857,12 @@ export async function startMergeOrchestrator(
         if (isKnown(oldSha) && (makesCommit || (merges && mergesKnown(oldSha, newSha)))) own.push(newSha);
         continue;
       }
+      const fastForward = /: (?:updating HEAD|Fast-forward)$/.test(message);
       // The `merge` command of an interactive rebase has the reflog name of a normal rebase step.
       if (merges || (phase === 'other' && isMergeCommit(newSha))) {
-        if (!mergesKnown(oldSha, newSha)) unknown = true;
-      } else if (/: (?:updating HEAD|Fast-forward)$/.test(message)
-        || (phase !== 'other' && !makesCommit)) {
+        // A fast-forward did not create `newSha`; it must itself already be known instead of a dropped merge.
+        if (fastForward ? !isKnown(newSha) : !mergesKnown(oldSha, newSha)) unknown = true;
+      } else if (fastForward || (phase !== 'other' && !makesCommit)) {
         // A reset or merge in an exec step can carry the name of a rebase step.
         unknown = !isKnown(newSha);
       }
@@ -2353,7 +2354,8 @@ export async function startMergeOrchestrator(
       }
       return cursor === workerSha;
     }
-    return others.every((entry) => !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))
+    return others.every((entry) => /: (?:Fast-forward|updating HEAD)$/.test(entry.message)
+      || !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))
       ? undefined
       : false;
   }
