@@ -31,6 +31,14 @@ vi.mock('../../../team/monitor.js', async (importOriginal) => {
   };
 });
 
+const redriveMocks = vi.hoisted(() => ({
+  redriveMailboxNotifications: vi.fn(async () => ({ attempted: 0, notified: 0 })),
+}));
+
+vi.mock('../../../team/mailbox-redrive.js', () => ({
+  redriveMailboxNotifications: redriveMocks.redriveMailboxNotifications,
+}));
+
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 
 const NOW = Date.now();
@@ -265,5 +273,59 @@ describe('teamCommand status attention lines', () => {
     const lines = logSpy.mock.calls.flat() as string[];
     expect(lines.some((line) => line.startsWith('worker=worker-1 '))).toBe(true);
     expect(lines.filter((line) => line.startsWith('provider_state '))).toEqual([]);
+  });
+
+  it('prints a mail_retry line before the leader line when a mail retry was attempted', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'] })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    redriveMocks.redriveMailboxNotifications.mockResolvedValueOnce({ attempted: 1, notified: 1 });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    expect(redriveMocks.redriveMailboxNotifications).toHaveBeenCalledWith('fix-the-bug', expect.any(String));
+    const lines = logSpy.mock.calls.flat() as string[];
+    const mailIndex = lines.indexOf('mail_retry attempted=1 notified=1');
+    expect(mailIndex).toBeGreaterThanOrEqual(0);
+    expect(mailIndex).toBeLessThan(lines.findIndex((line) => line.startsWith('leader_next_action=')));
+  });
+
+  it('prints no mail_retry line when no mail was retried', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'] })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    const lines = logSpy.mock.calls.flat() as string[];
+    expect(lines.some((line) => line.startsWith('mail_retry '))).toBe(false);
+    expect(lines.some((line) => line.startsWith('leader_next_action='))).toBe(true);
+  });
+
+  it('keeps the status output when the mail retry fails', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'] })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    redriveMocks.redriveMailboxNotifications.mockRejectedValueOnce(new Error('redrive failed'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['status', 'fix-the-bug']);
+
+      const lines = logSpy.mock.calls.flat() as string[];
+      expect(lines.some((line) => line.startsWith('tasks: total='))).toBe(true);
+      expect(lines.some((line) => line.startsWith('leader_next_action='))).toBe(true);
+      expect(lines.some((line) => line.startsWith('mail_retry '))).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('redrive failed'));
+      expect(process.exitCode).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
