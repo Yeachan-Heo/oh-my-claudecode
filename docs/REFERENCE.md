@@ -3604,6 +3604,10 @@ Enable a supported preset for agent and context visibility in your status line:
 
 ---
 
+## Attention across computers (`omc attention --hosts`)
+
+`omc attention --hosts [names]` lists the agents of this computer and of other computers of the ssh registry in one result. `names` is a comma-separated list of registry names; with no value every registered computer is asked. It implies `--agents`, and without `--hosts` nothing connects. A name the registry does not hold exits 1 before any connection. `--json` prints `{ schema_version, machines }`, one entry per computer (this one first); the exit code is 0 even when a computer does not answer. Setting up another computer (`omc ssh add`, `omc remote grant`, `omc remote allow overview`) is described in ATTENTION.md, under Other computers.
+
 ## ACP client (`omc acp`)
 
 Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` (defaults: `claude`, `codex`, `gemini`, `opencode`; see Config below), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.

@@ -3969,6 +3969,10 @@ const attention = program
   .option('--json', 'Print the queue as JSON')
   .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
   .option('--agents', 'Show every Claude session and team worker by directory, with its state')
+  .option(
+    '--hosts [names]',
+    'Also list the agents of other computers of the ssh registry: comma-separated names, or every one with no value (implies --agents)',
+  )
   .addOption(new Option('--exclude-off-record', 'With --agents: leave out the sessions switched off-record and count them').hideHelp())
   .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
   .action(async (options) => {
@@ -3977,6 +3981,7 @@ const attention = program
       json: options.json ?? false,
       all: options.all ?? false,
       agents: options.agents ?? false,
+      hosts: options.hosts === undefined ? undefined : options.hosts === true ? null : String(options.hosts).split(','),
       excludeOffRecord: options.excludeOffRecord ?? false,
       refreshCache: options.refreshCache ?? false,
     });
