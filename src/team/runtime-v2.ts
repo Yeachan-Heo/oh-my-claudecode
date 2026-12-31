@@ -302,6 +302,7 @@ import {
   taskRecoveryClaimTokenHash,
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
+import { registerLocalTeam, unregisterLocalTeam } from "./local-teams.js";
 import { admitHostLoadForStart } from "../lib/host-load-gate.js";
 import {
   completionMetadataFor,
@@ -9504,6 +9505,20 @@ export async function startTeamV2(
       });
       throw error;
     }
+    try {
+      registerLocalTeam({
+        schema_version: 1,
+        instance_id: instance.instance_id,
+        team_name: sanitized,
+        cwd: leaderCwd,
+        team_state_root: teamStateRoot(leaderCwd, sanitized),
+        created_at: teamConfig.created_at,
+      });
+    } catch (error) {
+      process.stderr.write(
+        `[team/runtime-v2] local team index not written: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
     const permissionsSnapshot = {
       approval_mode: process.env.OMC_APPROVAL_MODE || "default",
       sandbox_mode: process.env.OMC_SANDBOX_MODE || "default",
@@ -12700,6 +12715,15 @@ export async function shutdownTeamV2(
 ): Promise<ShutdownTeamV2Result> {
   const result = await shutdownTeamState(teamName, cwd, options);
   if (result.outcome === "cleaned") {
+    if (options.instanceId) {
+      try {
+        unregisterLocalTeam(options.instanceId);
+      } catch (error) {
+        process.stderr.write(
+          `[team/runtime-v2] local team index not updated: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+    }
     const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
     await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
   }
