@@ -34,6 +34,7 @@ export function writeRetiredRebaseState(input: {
   baseSha: string;
   originalSha: string;
   ontoSha: string;
+  observed?: boolean;
 }): void {
   const stateDir = join(input.repoRoot, '.omc', 'state', 'team', input.teamName);
   mkdirSync(stateDir, { recursive: true });
@@ -49,6 +50,7 @@ export function writeRetiredRebaseState(input: {
           originalSha: input.originalSha,
           ontoSha: input.ontoSha,
           kind: 'rebase',
+          ...(input.observed ? { observed: true } : {}),
         },
       },
     },

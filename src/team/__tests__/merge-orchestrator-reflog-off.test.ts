@@ -525,6 +525,72 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(persistedState(repoRoot, teamName).verified?.bases?.[worker.name]).toBeUndefined();
   }, 30_000);
 
+  it('holds a worker that rebases its remaining no-reflog commits onto a withdrawn leader copy of an omitted commit', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-substitute-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+
+    writeFileSync(join(repoRoot, 'shared.txt'), 'leader version\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const target = leaderSha(repoRoot, fixture.leaderBranch);
+
+    writeFileSync(join(worker.worktreePath, 'shared.txt'), 'worker version\n');
+    git(worker.worktreePath, 'add', 'shared.txt');
+    git(worker.worktreePath, 'commit', '-qm', 'worker omitted commit');
+    const omitted = git(repoRoot, 'rev-parse', `refs/heads/${worker.branch}`);
+    writeFileSync(join(worker.worktreePath, 'remaining.txt'), 'remaining worker work\n');
+    git(worker.worktreePath, 'add', 'remaining.txt');
+    git(worker.worktreePath, 'commit', '-qm', 'worker remaining commit');
+    const originalSha = git(repoRoot, 'rev-parse', `refs/heads/${worker.branch}`);
+
+    // The leader publishes a commit reusing the omitted worker commit's author and message, then withdraws it.
+    writeFileSync(join(repoRoot, 'withdrawn.txt'), 'leader withdrawn work\n');
+    git(repoRoot, 'add', 'withdrawn.txt');
+    git(repoRoot, 'commit', '-C', omitted);
+    const withdrawn = leaderSha(repoRoot, fixture.leaderBranch);
+    git(worker.worktreePath, 'rebase', '--onto', withdrawn, omitted);
+    expect(git(worker.worktreePath, 'rev-parse', 'ORIG_HEAD')).toBe(originalSha);
+    git(repoRoot, 'reset', '--hard', target);
+    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
+    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
+    const workerHeadLog = git(worker.worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
+    rmSync(isAbsolute(workerHeadLog) ? workerHeadLog : join(worker.worktreePath, workerHeadLog), { force: true });
+
+    const instanceId = randomUUID();
+    // Saved evidence from an owner that adopted the worker's paused rebase onto target before the handoff.
+    writeRetiredRebaseState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch,
+      workerName: worker.name, baseSha: base, originalSha, ontoSha: target, observed: true,
+    });
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker(worker.name);
+    for (let attempt = 0; attempt < 5; attempt += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(leaderSha(repoRoot, fixture.leaderBranch)).toBe(target);
+    expect(() => git(repoRoot, 'show', `${fixture.leaderBranch}:withdrawn.txt`)).toThrow();
+  }, 30_000);
+
   it('holds a worker that took an amended leader merge which was undone', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);

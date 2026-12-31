@@ -77,7 +77,7 @@ describe('a finished rebase keeps its base through a failed read', () => {
       ...[1, 2, 3, 4, 5].map(failAt => [starter, reflogs, 'ancestry', failAt] as const),
       [starter, reflogs, 'reflog', 1] as const,
     ])),
-  )('merges after a rebase started by the %s with reflogs %s when %s read %i fails', async (starter, reflogs, kind, failAt) => {
+  )('settles a rebase started by the %s with reflogs %s when %s read %i fails', async (starter, reflogs, kind, failAt) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -133,6 +133,9 @@ describe('a finished rebase keeps its base through a failed read', () => {
       git(worker.worktreePath, 'rebase', '--continue');
     }
     const resolved = fixture.getBranchSha(worker.branch);
+    // A conflict-resolved rewrite changes the commit's patch, so without a HEAD reflog only a rebase onto a foreign
+    // branch (aborted before the later commit) still has copy evidence.
+    const merges = reflogs === 'on' || starter === 'worker onto a foreign branch';
 
     Object.assign(fault, { kind, ref: `refs/heads/${fixture.leaderBranch}`, failAt, reads: 0 });
     await handle.pollOnce();
@@ -140,6 +143,10 @@ describe('a finished rebase keeps its base through a failed read', () => {
     fault.kind = '';
     for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
 
-    expect(() => git(repoRoot, 'merge-base', '--is-ancestor', resolved, fixture.leaderBranch)).not.toThrow();
+    if (merges) {
+      expect(() => git(repoRoot, 'merge-base', '--is-ancestor', resolved, fixture.leaderBranch)).not.toThrow();
+    } else {
+      expect(() => git(repoRoot, 'merge-base', '--is-ancestor', resolved, fixture.leaderBranch)).toThrow();
+    }
   }, 30_000);
 });

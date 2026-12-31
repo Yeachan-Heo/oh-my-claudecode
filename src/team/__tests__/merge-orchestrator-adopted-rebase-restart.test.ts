@@ -126,12 +126,12 @@ describe('a worker-started rebase that finishes between two owners', () => {
     expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
   }, 30_000);
 
-  it.each(['on', 'off'] as const)('merges the result while the leader keeps its commits with reflogs %s', async (reflogs) => {
+  it.each([['on', true], ['off', false]] as const)('settles the resolved result with reflogs %s only when the reflog proves its changed commit (merged: %s)', async (reflogs, merges) => {
     const { finish, startSuccessor, inLeader } = await stopOwnerDuringRebase(reflogs, 'leader');
     const resolved = finish();
 
     await startSuccessor();
-    expect(inLeader(resolved)).toBe(true);
+    expect(inLeader(resolved)).toBe(merges);
   }, 30_000);
 
   it.each(['leader', 'foreign'] as const)('merges later work after a rebase onto the %s was aborted', async (target) => {
@@ -227,23 +227,23 @@ describe('a worker-started rebase that finishes between two owners', () => {
   const unreadableFiles = (['head-name', 'orig-head', 'onto'] as const)
     .flatMap(name => (['on', 'off'] as const).map(reflogs => [name, reflogs] as const));
 
-  it.each(unreadableFiles)('merges the result after one failed read of %s with reflogs %s', async (name, reflogs) => {
+  it.each(unreadableFiles)('settles the result after one failed read of %s with reflogs %s', async (name, reflogs) => {
     const { owner, finish, inLeader } = await stopOwnerDuringRebase(reflogs, 'leader', true, name);
     await owner.pollOnce();
     const resolved = finish();
 
     for (let poll = 0; poll < 3; poll += 1) await owner.pollOnce();
-    expect(inLeader(resolved)).toBe(true);
+    expect(inLeader(resolved)).toBe(reflogs === 'on');
   }, 30_000);
 
-  it.each(unreadableFiles)('lets the next owner merge the result after one failed read of %s with reflogs %s', async (name, reflogs) => {
+  it.each(unreadableFiles)('lets the next owner settle the result after one failed read of %s with reflogs %s', async (name, reflogs) => {
     const { owner, finish, startSuccessor, inLeader } = await stopOwnerDuringRebase(reflogs, 'leader', true, name);
     await owner.pollOnce();
     await owner.drainAndStop({ handOff: true });
     const resolved = finish();
 
     await startSuccessor();
-    expect(inLeader(resolved)).toBe(true);
+    expect(inLeader(resolved)).toBe(reflogs === 'on');
   }, 30_000);
 
   it.each(['same owner', 'successor'] as const)(
@@ -298,7 +298,7 @@ describe('a worker-started rebase that finishes between two owners', () => {
     ['finishes it, commits and rebases onto a newer leader commit', 'commit', false],
     ['finishes it, goes back and rebases onto a newer leader commit', 'back', false],
     ['aborts it and rebases onto a newer leader commit', 'abort', false],
-    ['finishes it and commits', 'none', true],
+    ['finishes it and commits', 'none', false],
   ])('without reflogs, when the leader dropped its newest commit, handles a worker that saw its rebase adopted and %s', async (_name, how, merges) => {
     const { repoRoot, worker, finish, startSuccessor, inLeader } = await stopOwnerDuringRebase('off', 'leader');
     const target = fixture.getBranchSha(fixture.leaderBranch);
@@ -319,7 +319,7 @@ describe('a worker-started rebase that finishes between two owners', () => {
       finish();
     }
     const tip = fixture.getBranchSha(worker.branch);
-    expect(existsSync(join(wt, 'newer.txt'))).toBe(!merges);
+    expect(existsSync(join(wt, 'newer.txt'))).toBe(how !== 'none');
     git(repoRoot, 'reset', '-q', '--hard', target);
     expect(git(repoRoot, 'reflog', 'show', fixture.leaderBranch)).toBe('');
 
@@ -764,12 +764,13 @@ describe('a worker-started rebase that finishes between two owners', () => {
     return { repoRoot, other, base, target, finish, startSuccessor, inLeader };
   }
 
-  it('merges a fan-out rebase conflict finished after its owner exited without reflogs', async () => {
-    const { finish, startSuccessor, inLeader } = await stopOwnerDuringFanOutConflict();
+  it('holds a fan-out rebase conflict whose resolution changed the commit after its owner exited without reflogs', async () => {
+    const { target, finish, startSuccessor, inLeader } = await stopOwnerDuringFanOutConflict();
     const resolved = finish();
 
     await startSuccessor();
-    expect(inLeader(resolved)).toBe(true);
+    expect(inLeader(resolved)).toBe(false);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(target);
   }, 30_000);
 
   it('merges nothing after a fan-out conflict is aborted without reflogs', async () => {

@@ -113,7 +113,7 @@ describe('a fan-out rebase conflict keeps a failed file read retryable', () => {
   }
 
   it.each(['onto', 'orig-head'] as const)(
-    'merges a finished fan-out rebase after a later healthy poll persists a failed read of %s',
+    'holds a finished fan-out rebase whose resolution changed the commit after a later healthy poll persists a failed read of %s',
     async (file) => {
       const { other, owner, statePath, finish, startSuccessor, inLeader } = await startFanOutConflict();
       fault.file = file;
@@ -129,11 +129,13 @@ describe('a fan-out rebase conflict keeps a failed file read retryable', () => {
       };
       expect(persisted.verified?.retiredBases?.[other.name]).toMatchObject({ kind: 'rebase', observed: true });
 
+      const target = fixture.getBranchSha(fixture.leaderBranch);
       await owner.drainAndStop({ handOff: true });
       active = undefined;
       const resolved = finish();
       await startSuccessor();
-      expect(inLeader(resolved)).toBe(true);
+      expect(inLeader(resolved)).toBe(false);
+      expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(target);
     },
     30_000,
   );

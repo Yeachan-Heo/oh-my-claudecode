@@ -148,7 +148,7 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     await fixture?.cleanup();
   });
 
-  it('merges a resolved fan-out conflict when HEAD reflogs are disabled', async () => {
+  it('holds a resolved fan-out conflict whose resolution changed the commit when HEAD reflogs are disabled', async () => {
     const teamName = `reflog-off-resolve-${randomUUID().slice(0, 12)}`;
     const { repoRoot, handle } = await setupTwoWorkers(teamName, { noReflog: true });
     const { worker1Sha } = await createFanOutConflict(repoRoot);
@@ -164,10 +164,10 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     const drained = await handle.drainAndStop();
     handles = handles.filter((entry) => entry !== handle);
 
-    expect(drained.unmerged).toEqual([]);
+    expect(drained.unmerged).toEqual([{ workerName: 'worker-2', reason: 'worker-base-unknown' }]);
     expect(isAncestor(repoRoot, worker1Sha, `refs/heads/${fixture.leaderBranch}`)).toBe(true);
-    expect(isAncestor(repoRoot, worker2Rebased, `refs/heads/${fixture.leaderBranch}`)).toBe(true);
-    expect(git(repoRoot, 'show', `${fixture.leaderBranch}:shared.txt`)).toBe('worker one and two');
+    expect(isAncestor(repoRoot, worker2Rebased, `refs/heads/${fixture.leaderBranch}`)).toBe(false);
+    expect(git(repoRoot, 'show', `${fixture.leaderBranch}:shared.txt`)).toBe('worker one');
   }, 30_000);
 
   it('does not accept an aborted no-reflog conflict through the observed onto', async () => {

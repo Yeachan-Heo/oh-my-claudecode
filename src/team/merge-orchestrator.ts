@@ -1972,21 +1972,32 @@ export async function startMergeOrchestrator(
       throw err;
     }
     if (before !== originalSha) return false;
-    // A rebase keeps the author, the author date and the subject, also when a conflict changed the commit.
-    // Different commits can share all of them (for example `git commit -C` reuses message and author), so each
-    // original commit must have exactly one copy at the same position, and commits on top must not reuse an
-    // original's metadata. Otherwise a newer leader commit inserted before the copies would look like one too.
-    const authors = (tip: string): string[] => gitOutput(
-      config.repoRoot, 'log', '--no-show-signature', '--reverse', '--topo-order', '--format=%P%x00%an%x00%ae%x00%at%x00%s', `${target}..${tip}`,
+    // A rebase copy keeps the author, the author date and the subject, but `git commit -C` can copy those too, so
+    // every original commit must have exactly one copy with the same stable patch id at the same position, in order,
+    // and no commit after them may copy an original again. A conflict-resolved copy changes the patch and stays
+    // unproven without a reflog.
+    const range = (tip: string): string[] => gitOutput(
+      config.repoRoot, 'rev-list', '--reverse', '--topo-order', `${target}..${tip}`,
     ).split('\n').filter(Boolean);
-    const commits = authors(workerSha);
-    if (commits.some((line) => line.split('\0')[0]!.includes(' '))) return false;
-    const author = (line: string): string => line.slice(line.indexOf('\0'));
-    const originals = authors(originalSha).map(author);
-    if (originals.length === 0) return false;
-    const copies = commits.map(author);
-    if (copies.length < originals.length || originals.some((key, index) => copies[index] !== key)) return false;
-    return !copies.slice(originals.length).some((key) => originals.includes(key));
+    const hasMerge = (tip: string): boolean => gitOutput(
+      config.repoRoot, 'rev-list', '--max-count=1', '--min-parents=2', `${target}..${tip}`,
+    ) !== '';
+    if (hasMerge(workerSha) || hasMerge(originalSha)) return false;
+    const originalCommits = range(originalSha);
+    if (originalCommits.length === 0) return false;
+    const workerCommits = range(workerSha);
+    if (workerCommits.length < originalCommits.length) return false;
+    const originalPatches = patchSetNotIn(originalSha, target);
+    const originalIds = originalCommits.map((sha) => originalPatches.byCommit.get(sha));
+    if (originalIds.some((id) => !id)) return false;
+    const workerPatches = patchSetNotIn(workerSha, target);
+    if (originalIds.some((id, index) => workerPatches.byCommit.get(workerCommits[index]!) !== id)) return false;
+    const originalIdSet = new Set(originalIds);
+    return !workerCommits.slice(originalCommits.length)
+      .some((sha) => {
+        const id = workerPatches.byCommit.get(sha);
+        return id !== undefined && originalIdSet.has(id);
+      });
   }
 
   /**
