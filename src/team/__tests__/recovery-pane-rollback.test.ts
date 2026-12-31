@@ -1682,7 +1682,7 @@ describe('recovery of a parked worker', () => {
   }
 
   // Launches a provider on the pane and lets it exit, so the launch record shows a dead provider.
-  async function runExitedPriorLaunch(teamName: string, paneId: string, provider: 'claude' | 'gemini'): Promise<string> {
+  async function runExitedPriorLaunch(teamName: string, paneId: string, provider: 'claude' | 'gemini'): Promise<Awaited<ReturnType<typeof prepareWorkerLaunchAttempt>>> {
     const attempt = await prepareWorkerLaunchAttempt({
       cwd, teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID, paneId, provider,
       runtimeCliPath: '/runtime-cli.cjs', context: { kind: 'initial' },
@@ -1693,7 +1693,7 @@ describe('recovery of a parked worker', () => {
     await expect(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 2_000, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
     await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 2_000, pollIntervalMs: 5 })).resolves.toBe(true);
     await expect(bootstrap).resolves.toMatchObject({ outcome: 'ran' });
-    return attempt.attempt_id;
+    return attempt;
   }
 
   // Records the exited launch on the worker row; the pane fields are left as the test set them.
@@ -1703,14 +1703,10 @@ describe('recovery of a parked worker', () => {
     writeFileSync(configPath, JSON.stringify(config));
   }
 
-  // Retires the current launch with its cleanup recorded, as a restart that closed it does. The current pointer is then gone, and the launch
-  // reads as dead through its retirement. A retirement without the cleanup record reads as unknown.
-  async function retireCurrentWorkerLaunch(teamName: string): Promise<void> {
-    const launch = await loadCurrentWorkerLaunchAttempt({
-      cwd, teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID, provider: 'claude',
-    });
-    expect(launch).not.toBeNull();
-    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launch!, 'test_retired_before_recovery', async () => true)).resolves.toBe(true);
+  // Retires the exited launch with its cleanup recorded, as a restart that closed it does. The launch then reads as dead through its
+  // retirement. A retirement without the cleanup record reads as unknown.
+  async function retireCurrentWorkerLaunch(attempt: Awaited<ReturnType<typeof prepareWorkerLaunchAttempt>>): Promise<void> {
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'test_retired_before_recovery', async () => true)).resolves.toBe(true);
   }
 
   // A worker on pane %1 with no launch authority, under a sleep phase. A recovery that passes the sleep check stops at worker_liveness_unknown.
@@ -1765,9 +1761,20 @@ describe('recovery of a parked worker', () => {
         ].join(';')],
       },
       parked: parkedRecord('%1'),
-    }, { agent_type: 'gemini', leader_pane_id: leaderPaneId });
+    }, {
+      agent_type: 'gemini',
+      leader_pane_id: leaderPaneId,
+      service_descriptor: {
+        schema_version: 1,
+        service_generation: 1,
+        service_attempt_id: 'service-attempt',
+        workspace_root: cwd,
+        auto_merge_enabled: false,
+        cadence_policy: 'disabled',
+      },
+    });
     await activatePersistedTeamInstance(teamName, cwd);
-    attachLaunchAttempt(configPath, await runExitedPriorLaunch(teamName, '%1', 'gemini'));
+    attachLaunchAttempt(configPath, (await runExitedPriorLaunch(teamName, '%1', 'gemini')).attempt_id);
     reserveRecoveryRequest(cwd, requestId, {
       operation: 'recover-worker',
       workspaceHash: createHash('sha256').update(cwd).digest('hex'),
@@ -1892,8 +1899,9 @@ describe('recovery of a parked worker', () => {
       },
     });
     await activatePersistedTeamInstance(teamName, cwd);
-    attachLaunchAttempt(configPath, await runExitedPriorLaunch(teamName, '%5', 'claude'));
-    await retireCurrentWorkerLaunch(teamName);
+    const priorAttempt = await runExitedPriorLaunch(teamName, '%5', 'claude');
+    attachLaunchAttempt(configPath, priorAttempt.attempt_id);
+    await retireCurrentWorkerLaunch(priorAttempt);
     reserveRecoveryRequest(cwd, requestId, {
       operation: 'recover-worker',
       workspaceHash: createHash('sha256').update(cwd).digest('hex'),
