@@ -1667,11 +1667,6 @@ const settings: SettingEntry[] = [
         when: 'on',
         text: 'Each team worker sends its start, idle, stop and end notices to the chat platforms you enabled.',
       },
-      {
-        kind: 'sends-data',
-        when: 'off',
-        text: 'Team workers send no start, idle, stop or end notices; questions and approval requests still go out.',
-      },
     ],
   },
   {

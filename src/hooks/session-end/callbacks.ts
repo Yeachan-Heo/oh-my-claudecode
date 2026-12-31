@@ -136,7 +136,10 @@ async function sendSlack(config: StopCallbackSlackConfig, message: string, signa
 async function runLegacyCallbacks(metrics: SessionMetrics, options: TriggerStopCallbacksOptions, signal: AbortSignal): Promise<void> {
   const callbacks = getOMCConfig().stopHookCallbacks;
   if (!callbacks) return;
+  const { teamWorkerQuiet } = await import('../../notifications/index.js');
   const skipPlatforms = new Set(options.skipPlatforms ?? []);
+  // A quiet team worker sends no chat message from the legacy callbacks either; the file target is local and stays.
+  if (teamWorkerQuiet('session-end')) for (const platform of ['telegram', 'discord', 'slack'] as const) skipPlatforms.add(platform);
   const idempotencyKey = options.idempotencyKey ?? `session-end:${metrics.session_id}:legacy-callback`;
   const work: Promise<void>[] = [];
   if (!skipPlatforms.has('file') && callbacks.file?.enabled && callbacks.file.path) work.push(writeToFile(callbacks.file, formatSessionSummary(metrics, callbacks.file.format || 'markdown'), metrics.session_id, idempotencyKey));
@@ -202,7 +205,9 @@ export async function runSessionEndDeferredAction(action: SessionEndDeferredActi
           // A reading the gate skips is a decision, not a failed delivery.
           const reading = action.payload.presence as PresenceReading | undefined;
           if (reading && presenceGateSkips('session-end', reading.state)) return 'skipped' as const;
-          const { notify } = await import('../../notifications/index.js');
+          const { notify, teamWorkerQuiet } = await import('../../notifications/index.js');
+          // A quiet team worker's session end is a decision, not a rejected delivery.
+          if (teamWorkerQuiet('session-end')) return 'skipped' as const;
           const result = await notify('session-end', { sessionId: context.sessionId, projectPath: context.directory, durationMs: context.metrics.duration_ms, agentsSpawned: context.metrics.agents_spawned, agentsCompleted: context.metrics.agents_completed, modesUsed: context.metrics.modes_used, reason: context.metrics.reason, timestamp: context.metrics.ended_at, profileName: typeof action.payload.profileName === 'string' ? action.payload.profileName : undefined, presence: action.payload.presence as PresenceReading | undefined });
           if (!result?.anySuccess) throw new Error('notification-not-accepted');
           return 'completed' as const;

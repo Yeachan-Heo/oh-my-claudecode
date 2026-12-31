@@ -40,6 +40,7 @@ vi.mock('../../../notifications/config.js', async () => {
 
 vi.mock('../../../notifications/index.js', () => ({
   notify: vi.fn(async () => ({ anySuccess: true })),
+  teamWorkerQuiet: () => false,
 }));
 
 vi.mock('../../../openclaw/index.js', () => ({

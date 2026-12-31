@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { NotificationConfig, NotificationEvent } from "../types.js";
 import { getWorkerEnv, recordableLaunchEnv } from "../../team/model-contract.js";
+import { workerEnvironment } from "../../hooks/session-end/worker.js";
+import { runnerEnvironment, type ActionRunContext } from "../../hooks/session-end/action-runner.js";
 
 const mockDispatchNotifications = vi.fn();
 vi.mock("../dispatcher.js", async (importOriginal) => ({
@@ -146,5 +148,46 @@ describe("launch record keeps the team worker notify switch", () => {
 
     expect(stored).not.toHaveProperty("OMC_TEAM_WORKER_NOTIFY");
     expect(namesOnly).not.toContain("OMC_TEAM_WORKER_NOTIFY");
+  });
+});
+
+describe("session-end environments pass the team worker switches", () => {
+  let savedNotify: string | undefined;
+
+  beforeEach(() => {
+    vi.unstubAllEnvs();
+    savedNotify = process.env.OMC_NOTIFY;
+    delete process.env.OMC_NOTIFY;
+    vi.stubEnv("OMC_TEAM_WORKER", "t/worker-1");
+    vi.stubEnv("OMX_TEAM_WORKER", "t/worker-2");
+    vi.stubEnv("OMC_TEAM_WORKER_NOTIFY", "0");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    if (savedNotify === undefined) delete process.env.OMC_NOTIFY;
+    else process.env.OMC_NOTIFY = savedNotify;
+  });
+
+  it("workerEnvironment passes the worker identity and the notify switch", () => {
+    const env = workerEnvironment();
+
+    expect(env.OMC_TEAM_WORKER).toBe("t/worker-1");
+    expect(env.OMX_TEAM_WORKER).toBe("t/worker-2");
+    expect(env.OMC_TEAM_WORKER_NOTIFY).toBe("0");
+  });
+
+  it.each(["notification", "callback"])("runnerEnvironment passes the switches to the %s action", (actionName) => {
+    const env = runnerEnvironment({ actionName, action: { payload: {} } } as unknown as ActionRunContext);
+
+    expect(env.OMC_TEAM_WORKER).toBe("t/worker-1");
+    expect(env.OMX_TEAM_WORKER).toBe("t/worker-2");
+    expect(env.OMC_TEAM_WORKER_NOTIFY).toBe("0");
+  });
+
+  it("runnerEnvironment gives a team-cleanup action no notify switch", () => {
+    const env = runnerEnvironment({ actionName: "team-cleanup", action: { payload: {} } } as unknown as ActionRunContext);
+
+    expect(env).not.toHaveProperty("OMC_TEAM_WORKER_NOTIFY");
   });
 });

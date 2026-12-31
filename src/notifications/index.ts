@@ -288,7 +288,7 @@ const TEAM_WORKER_QUIET_EVENTS: ReadonlySet<NotificationEvent> = new Set([
  * Whether this process is a team worker that must not send the event. Only an explicit OMC_TEAM_WORKER_NOTIFY=0 silences it;
  * without the switch a worker sends as before.
  */
-function teamWorkerQuiet(event: NotificationEvent): boolean {
+export function teamWorkerQuiet(event: NotificationEvent): boolean {
   if (process.env.OMC_TEAM_WORKER_NOTIFY !== "0") return false;
   if (!process.env.OMC_TEAM_WORKER && !process.env.OMX_TEAM_WORKER) return false;
   return TEAM_WORKER_QUIET_EVENTS.has(event);
