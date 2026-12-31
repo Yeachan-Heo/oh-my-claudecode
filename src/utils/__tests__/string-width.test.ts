@@ -233,6 +233,7 @@ describe("emoji width", () => {
     ["CJK symbol shown as emoji", "\u3297\uFE0F", 2],
     ["skin tone", "\u{1F44D}\u{1F3FD}", 2],
     ["skin tone on a text symbol", "\u261D\u{1F3FD}", 2],
+    ["skin tone on its own", "\u{1F3FD}", 2],
     ["skin tone on an emoji newer than Unicode 17", "\u{1FAF9}\u{1F3FD}", 2],
     ["flag", "\u{1F1E7}\u{1F1F7}", 2],
     ["two flags", "\u{1F1E7}\u{1F1F7}\u{1F1F0}\u{1F1F7}", 4],
