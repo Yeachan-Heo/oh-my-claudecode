@@ -469,6 +469,12 @@ describe('parseAskArgs', () => {
     expect(() => parseAskArgs(['codex', `${promptFlag}=review this`, '--prompt-stdin'])).toThrow(message);
   });
 
+  it('refuses a late --agent-prompt= with spaces around the role', () => {
+    for (const late of ['--agent-prompt=critic ', '--agent-prompt= critic']) {
+      expect(() => parseAskArgs(['codex', '-p', 'review', late])).toThrow('Put --agent-prompt before -p');
+    }
+  });
+
   it('takes a quoted prompt that starts with one of its own flags', () => {
     for (const prompt of ['--agent-prompt=critic is not working; why?', '--read-only does nothing; why?', '--prompt-stdin hangs']) {
       expect(parseAskArgs(['codex', '--prompt', prompt])).toEqual({ provider: 'codex', prompt });
