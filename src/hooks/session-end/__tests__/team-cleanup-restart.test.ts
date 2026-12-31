@@ -83,6 +83,7 @@ import { prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManif
 import { processSessionEndWorker } from '../worker.js';
 import { runnerEnvironment } from '../action-runner.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 
 const TEAM = 'restart-team';
 const INSTANCE = '11111111-1111-4111-8111-111111111111';
@@ -142,6 +143,15 @@ function endSessionWithoutBootId(sessionId: string, secondsBefore: number): void
   });
 }
 
+/** Writes the start records that session-start.mjs writes on every start; a start after a job was created or last refreshed is a resume. */
+function markSessionStarted(sessionId: string, startedAt: Date): void {
+  const dir = path.join(getOmcRoot(tmpDir), 'state', 'sessions', sessionId);
+  fs.mkdirSync(dir, { recursive: true });
+  const started = startedAt.toISOString();
+  fs.writeFileSync(path.join(dir, 'last-start.json'), JSON.stringify({ session_id: sessionId, started_at: started }));
+  fs.writeFileSync(path.join(dir, 'session-started.json'), JSON.stringify({ session_id: sessionId, started_at: started }));
+}
+
 beforeEach(() => {
   savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-restart-'));
@@ -195,6 +205,37 @@ describe('team cleanup after a restart', () => {
 
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, expect.objectContaining({ instanceId: INSTANCE, force: true, timeoutMs: 0 }));
+  });
+
+  // An unfinished job of the previous boot, resumed by a SessionStart of this boot, is refreshed in place: it keeps its id, and its start and boot
+  // become the new ones. The team belongs to the boot that runs now, so the worker shuts it down exactly once.
+  it('refreshes the unfinished job of a resumed session into the new boot and shuts its team down once', async () => {
+    const sessionId = 'restart-resumed-refresh';
+    const firstStart = new Date(Date.now() - 60_000);
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    markSessionStarted(sessionId, firstStart);
+    seedTeam(sessionId);
+    endSession(sessionId);
+    const unfinished = readSessionEndJob(tmpDir, sessionId);
+    expect(unfinished?.sessionStartedAt).toBe(firstStart.toISOString());
+    expect(unfinished?.boot?.id).toBe(BEFORE_RESTART);
+
+    // The machine restarts; the resumed session starts again, then ends again through the same SessionEnd path.
+    process.env[BOOT_ENV] = AFTER_RESTART;
+    const resumedStart = new Date();
+    markSessionStarted(sessionId, resumedStart);
+    endSession(sessionId);
+
+    const refreshed = readSessionEndJob(tmpDir, sessionId);
+    expect(refreshed?.jobId).toBe(unfinished?.jobId);
+    expect(refreshed?.sessionStartedAt).toBe(resumedStart.toISOString());
+    expect(refreshed?.boot?.id).toBe(AFTER_RESTART);
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, expect.objectContaining({ instanceId: INSTANCE, force: true, timeoutMs: 0 }));
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
   });
 
   it('treats a job of an older build, created before the boot began, as a job of an earlier boot', async () => {
