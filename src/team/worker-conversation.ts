@@ -255,7 +255,10 @@ function rolloutsEndingWith(dir: string, suffix: string): string[] {
  * `codexHomeOfWorker(worker)`, which follows an account change; it counts only when exactly one such rollout exists. Links
  * are not followed, so nothing outside that tree is read, and a missing Codex home is no transcript, not an error.
  */
-export function locateTranscript(worker: WorkerInfo, conversation: WorkerConversation): string | null {
+export function locateTranscript(
+  worker: WorkerInfo,
+  conversation: Pick<WorkerConversation, 'provider' | 'session_id' | 'transcript_path'>,
+): string | null {
   if (!RESUMABLE_SESSION_ID_PATTERN.test(conversation.session_id)) return null;
   if (conversation.provider === 'claude') {
     const path = conversation.transcript_path;

@@ -204,6 +204,22 @@ describe('deriveWorkerAttention', () => {
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
   });
 
+  it('a worker stopped on purpose with an open in_progress task gives no entry, though its provider is dead', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-10', liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true, assignedTasks: ['11'] })],
+      [task('11', 'in_progress', { owner: 'worker-10' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('a worker stopped on purpose gives no silent entry either', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-10', unchangedSince: minutesAgo(40), stoppedOnPurpose: true, assignedTasks: ['11'] })],
+      [task('11', 'in_progress', { owner: 'worker-10' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
   it('a screen unchanged for 29 minutes gives no entry; 30 minutes gives silent', () => {
     const snapshotAt = (minutes: number) =>
       snapshotOf(
@@ -272,6 +288,11 @@ describe('isWorkerDead', () => {
     expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'alive' }))).toBe(false);
     expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'unknown' }))).toBe(true);
     expect(isWorkerDead(worker({ name: 'w', liveness: 'alive', providerLiveness: 'dead' }))).toBe(true);
+  });
+
+  it('a worker stopped on purpose is not dead, whatever its provider reports', () => {
+    expect(isWorkerDead(worker({ name: 'w', providerLiveness: 'dead', stoppedOnPurpose: true }))).toBe(false);
+    expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'unknown', stoppedOnPurpose: true }))).toBe(false);
   });
 });
 

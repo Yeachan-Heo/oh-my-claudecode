@@ -125,9 +125,13 @@ export function classifyAllDeadRecoveryEvidence(
   if (!hasOutstanding) return 'clear';
   if (!refresh.allWorkerPaneIdsKnown || refresh.authoritativePaneIds.length === 0
     || workers.length !== refresh.authoritativePaneIds.length) return 'unknown';
+  // A worker stopped on purpose by a sleep or a parked record has no provider by design: it does not vote.
+  // A team with no other worker is not all-dead either, so any grace is released.
+  const voting = workers.filter(worker => !worker.stoppedOnPurpose);
+  if (voting.length === 0) return 'clear';
   // The pane is an interactive shell that outlives its provider, so a known
   // provider state outranks pane liveness; unknown falls back to the pane.
-  const liveness = workers.map(worker =>
+  const liveness = voting.map(worker =>
     worker.providerLiveness === 'alive' || worker.providerLiveness === 'dead'
       ? worker.providerLiveness
       : worker.liveness);
