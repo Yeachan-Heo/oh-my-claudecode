@@ -24,6 +24,7 @@ import { getClaudeMcpConfigPath } from '../../installer/mcp-registry.js';
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { expandVariables, type PluginVariables, UnsetVariableError } from '../../mcp/shared/definition.js';
 import { isComputerDriverEntry, isComputerServer } from '../../../scripts/lib/computer-use.mjs';
 
 /** A usage error: printed as is, the command exits 2 and connects to nothing. */
@@ -36,16 +37,6 @@ interface ServerEntry {
   env?: Record<string, string>;
   url?: string;
   headers?: Record<string, string>;
-}
-
-/** The variables Claude Code gives a stdio server of a plugin, and substitutes in its entry. */
-interface PluginVariables {
-  /** CLAUDE_PLUGIN_ROOT: the install path of the plugin. */
-  root: string;
-  /** CLAUDE_PLUGIN_DATA: <Claude config directory>/plugins/data/<id>, where <id> has every character outside [A-Za-z0-9_-] replaced by '-'. */
-  data: string;
-  /** CLAUDE_PROJECT_DIR: the working directory. */
-  projectDir: string;
 }
 
 /** A server the command can run: a config entry, or an ad hoc --stdio or --url target. */
@@ -85,8 +76,6 @@ type ResolvedTransport =
   | { kind: 'stdio'; command: string }
   | { kind: 'http' | 'sse'; url: string }
   | { kind: 'ws' };
-
-const VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
 
 const ENVIRONMENT_HELP = `
 Environment:
@@ -434,35 +423,21 @@ function resolveTransport(name: string, entry: ServerEntry): ResolvedTransport {
   throw new McpUsageError(`Server ${name} needs a command (stdio) or a url (http or sse)`);
 }
 
-/** The value of a plugin variable for a plugin's server; undefined for any other name. */
-function pluginVariableOf(variable: string, pluginVariables: PluginVariables | undefined): string | undefined {
-  switch (variable) {
-    case 'CLAUDE_PLUGIN_ROOT':
-      return pluginVariables?.root;
-    case 'CLAUDE_PLUGIN_DATA':
-      return pluginVariables?.data;
-    case 'CLAUDE_PROJECT_DIR':
-      return pluginVariables?.projectDir;
-    default:
-      return undefined;
-  }
-}
-
-/** A ${VAR:-default} takes the default when VAR is unset or empty, as in POSIX shells. The plugin variables resolve for a plugin's server, and any other name from the environment. */
-function expandVariables(name: string, value: string, pluginVariables: PluginVariables | undefined): string {
-  return value.replace(VARIABLE, (_match, variable: string, fallback: string | undefined) => {
-    const resolved = pluginVariableOf(variable, pluginVariables) ?? process.env[variable];
-    if (fallback !== undefined && (resolved === undefined || resolved === '')) return fallback;
-    if (resolved === undefined) {
-      throw new McpUsageError(`Server ${name} uses \${${variable}}, which is not set`);
+/** Expands the ${VAR} references of a config value; an unset variable is a usage error that names the variable, never its value. */
+function expandServerValue(name: string, value: string, pluginVariables: PluginVariables | undefined): string {
+  try {
+    return expandVariables(value, pluginVariables);
+  } catch (error) {
+    if (error instanceof UnsetVariableError) {
+      throw new McpUsageError(`Server ${name} uses \${${error.variable}}, which is not set`);
     }
-    return resolved;
-  });
+    throw error;
+  }
 }
 
 function createTransport(name: string, entry: ServerEntry, pluginVariables: PluginVariables | undefined): Transport {
   const target = resolveTransport(name, entry);
-  const expand = (value: string): string => expandVariables(name, value, pluginVariables);
+  const expand = (value: string): string => expandServerValue(name, value, pluginVariables);
   if (target.kind === 'ws') {
     throw new McpUsageError(`Server ${name} uses the ws transport, which omc mcp does not support; use stdio, http or sse`);
   }
@@ -542,7 +517,7 @@ function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
  */
 function refuseComputerServer(name: string, entry: ServerEntry, pluginVariables: PluginVariables | undefined): void {
   if (isComputerServer(name) || isComputerDriverEntry(entry.command, entry.args)) throw computerServerRefusal(name);
-  const expand = (value: string): string => expandVariables(name, value, pluginVariables);
+  const expand = (value: string): string => expandServerValue(name, value, pluginVariables);
   const command = typeof entry.command === 'string' ? expand(entry.command) : undefined;
   if (isComputerDriverEntry(command, entry.args?.map(expand))) throw computerServerRefusal(name);
 }
