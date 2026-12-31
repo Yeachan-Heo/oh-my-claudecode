@@ -36,8 +36,9 @@ describe('start, recovery and scale-up connections of the role', () => {
   });
 
   it('recovery: the role recorded on the worker reaches the child env', () => {
+    expect(runtimeSource).toContain('const env: NodeJS.ProcessEnv = { ...process.env }; for (const [key, value] of Object.entries(worker.launch_env ?? {})) { if (env[key] === undefined) env[key] = value; }');
     expect(runtimeSource).toMatch(
-      /getModelWorkerEnv\(\s*input\.teamName,\s*sagaInput\.workerName,\s*agentType,\s*withPrFlowEnv\(process\.env, recoveryConfig\?\.pr_flow_base_branch\),\s*worker\.permission_role,\s*worker\.read_guard \?\?/,
+      /getModelWorkerEnv\(\s*input\.teamName,\s*sagaInput\.workerName,\s*agentType,\s*withPrFlowEnv\(env, recoveryConfig\?\.pr_flow_base_branch\),\s*worker\.permission_role,\s*worker\.read_guard \?\?/,
     );
   });
 

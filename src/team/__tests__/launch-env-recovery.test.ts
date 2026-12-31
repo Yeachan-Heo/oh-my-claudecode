@@ -258,10 +258,10 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', 'OMC_TEST_WORKER_SECRET');
     vi.stubEnv('OMC_TEST_WORKER_SECRET', 'worker-secret-value-0001');
     const { startTeamV2 } = await import('../runtime-v2.js');
-    await startTeamV2({ teamName: `${TEAM}-passthrough`, workerCount: 1, agentTypes: ['claude'], tasks: TASKS, cwd, pluginConfig: {} });
+    await startTeamV2({ teamName: `${TEAM}-pass`, workerCount: 1, agentTypes: ['claude'], tasks: TASKS, cwd, pluginConfig: {} });
 
-    const configText = await readFile(absPath(cwd, TeamPaths.config(`${TEAM}-passthrough`)), 'utf8');
-    const manifestText = await readFile(absPath(cwd, TeamPaths.manifest(`${TEAM}-passthrough`)), 'utf8');
+    const configText = await readFile(absPath(cwd, TeamPaths.config(`${TEAM}-pass`)), 'utf8');
+    const manifestText = await readFile(absPath(cwd, TeamPaths.manifest(`${TEAM}-pass`)), 'utf8');
     expect(configText).not.toContain('worker-secret-value-0001');
     expect(manifestText).not.toContain('worker-secret-value-0001');
     expect(readJson(configText).workers[0]?.launch_env_missing_names).toEqual(['OMC_TEST_WORKER_SECRET']);
