@@ -44,7 +44,7 @@ const VIEW_OPS = [
 
 const viewInput = z.object({
   op: z.enum(VIEW_OPS).describe('read operation, see docs/TOOLS.md'),
-  project: z.string().optional().describe('group/project; default: the origin remote'),
+  project: z.string().optional().describe('group/project or numeric project id; default: the origin remote'),
   host: z.string().optional().describe('GitLab host, for example gitlab.com'),
   iid: z.number().int().positive().optional().describe('merge request or issue number; pipelines: its newest'),
   pipeline_id: z.number().int().positive().optional().describe('pipeline id'),
@@ -99,7 +99,7 @@ export async function gitlabView(args: unknown, clock: Clock = SYSTEM_CLOCK): Pr
   }
   const { op, iid, refresh = false } = parsed.data;
   try {
-    const target = await resolveTarget(parsed.data, { needProject: op !== 'search_projects' });
+    const target = await resolveTarget(parsed.data, { needProject: op !== 'search_projects', projectId: true });
     const fetchView = async (): Promise<string> =>
       capToolText(await viewText(op, target, parsed.data, clock), VIEW_MAX_BYTES);
     if (!STORED_OPS.has(op)) {

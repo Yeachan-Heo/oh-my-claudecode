@@ -291,6 +291,24 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(glabArgs()).toEqual([]);
   });
 
+  it('reads a pipeline of a project given by its numeric id, the project a trigger job names', async () => {
+    setRoutes([
+      { re: '^projects/42/pipelines/88$', out: json({ id: 88, status: 'success', ref: SOURCE_BRANCH }) },
+      { re: '^projects/42/pipelines/88/jobs', out: json([{ id: 9, name: 'unit', stage: 'test', status: 'success', allow_failure: false }]) },
+      { re: '^projects/42/pipelines/88/bridges', out: json([]) },
+    ]);
+    const result = await tool.handler({ op: 'pipeline_view', project: '42', pipeline_id: 88 });
+    expect(result.isError).toBeFalsy();
+    expect(glabArgs()[0]).toEqual(['api', 'projects/42/pipelines/88', '--hostname', 'gitlab.com']);
+    expect(textOf(result)).toContain('  test/unit success (job_id 9)');
+  });
+
+  it.each(['0', '-1', '4a'])('refuses the project %s, which is neither a group path nor a positive id, before glab runs', async (project) => {
+    const result = await tool.handler({ op: 'pipeline_view', project, pipeline_id: 88 });
+    expect(result.isError).toBe(true);
+    expect(glabArgs()).toEqual([]);
+  });
+
   it('refuses a host that is not trusted while a token is set, and allows the host of GITLAB_HOST', async () => {
     const refused = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5, host: 'evil.example' });
     expect(refused.isError).toBe(true);
@@ -468,6 +486,13 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     expect(textOf(result)).toContain('https://gitlab.com/g/s/p/-/merge_requests/9');
     expect(textOf(result)).toContain('merge request 9 was created');
     expect(textOf(result)).toContain('mr_update');
+  });
+
+  it('refuses a project id for a write, which takes only the group/project path, before glab runs', async () => {
+    const result = await tool.handler({ op: 'mr_create', project: '42', title: 'Add login' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).not.toContain('project id');
+    expect(glabArgs()).toEqual([]);
   });
 
   it('reads a stored view of the merge request again after a write fails part way', async () => {
