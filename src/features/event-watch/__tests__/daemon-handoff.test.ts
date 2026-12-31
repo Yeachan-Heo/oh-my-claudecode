@@ -4,18 +4,24 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { announceDaemonCode } from '../../../lib/daemon-code.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
-import { runForeground, runningDaemon } from '../daemon.js';
+import { runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
 import { createGithubState, observeGithub, saveGithubHandoff, type GhExec } from '../github.js';
 import type { WatchDeps, WatchOptions } from '../loop.js';
+import { createStatusState, observeGithubStatus, saveStatusHandoff } from '../statuspage.js';
 import type { WatchEvent } from '../types.js';
 
 const REPO = 'owner/app';
 const HANDOFF_FILE_NAME = 'github-handoff.json';
+const STATUS_HANDOFF_FILE_NAME = 'status-handoff.json';
 
 let home: string;
 
 function handoffFile(): string {
   return getGlobalOmcStatePath('event-watch', HANDOFF_FILE_NAME);
+}
+
+function statusHandoffFile(): string {
+  return getGlobalOmcStatePath('event-watch', STATUS_HANDOFF_FILE_NAME);
 }
 
 function pullRequest(state: string, closedAt: string | null): unknown[] {
@@ -25,6 +31,13 @@ function pullRequest(state: string, closedAt: string | null): unknown[] {
 /** A gh stand-in that prints the given pull requests and no workflow runs. */
 function ghWith(prs: unknown[]): GhExec {
   return async (args) => (args[0] === 'pr' ? JSON.stringify(prs) : '[]');
+}
+
+/** A status page stand-in whose Actions component has the given status. */
+function statusFetch(status: string): typeof fetch {
+  const body = { components: [{ name: 'Actions', status, updated_at: '2026-12-31T09:00:00Z' }] };
+  return (async () =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
 }
 
 function collect(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<'sent'> } {
@@ -105,20 +118,57 @@ describe('event-watch GitHub state across a handoff', () => {
   });
 });
 
+describe('event-watch GitHub Actions status across a handoff', () => {
+  it('reports one github-status for a change made while the handoff runs', async () => {
+    const predecessor = createStatusState();
+    await observeGithubStatus(predecessor, collect().emit, statusFetch('operational'));
+    saveStatusHandoff();
+    expect(existsSync(statusHandoffFile())).toBe(true);
+
+    const successor = createStatusState();
+    const { events, emit } = collect();
+    await observeGithubStatus(successor, emit, statusFetch('major_outage'));
+    expect(events.map((event) => event.event)).toEqual(['github-status']);
+    expect(events[0].detail).toContain('major_outage');
+    expect(existsSync(statusHandoffFile())).toBe(false);
+
+    // The change is known now: the next read of the successor reports nothing new.
+    await observeGithubStatus(successor, emit, statusFetch('major_outage'));
+    expect(events).toHaveLength(1);
+  });
+});
+
 /**
- * A stand-in for `bridge/cli.cjs` of an installed omc. Loading it starts nothing. Run as the entry point it records its
- * pid and arguments in started.json at the install root, then either exits with an error (when a `fail` file exists at the
- * install root) or keeps running.
+ * A stand-in for `bridge/cli.cjs` of an installed omc. Loading it starts nothing; it writes `loading` at the install
+ * root, and waits a second first when a `slow-load` file exists. Run as the entry point it ends with code 1 on SIGTERM,
+ * as a terminated process does on Windows, records its pid and arguments in started.json, then either exits with an
+ * error (when a `fail` file exists at the install root) or keeps running.
  */
 const CLI_STUB = `const { existsSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const root = join(__dirname, '..');
-if (require.main === module) {
+if (require.main !== module) {
+  writeFileSync(join(root, 'loading'), '');
+  if (existsSync(join(root, 'slow-load'))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+} else {
+  process.on('SIGTERM', () => process.exit(1));
   writeFileSync(join(root, 'started.json'), JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }));
   if (existsSync(join(root, 'fail'))) process.exit(1);
   setInterval(() => {}, 1000);
 }
 `;
+
+/** Written as a detached process of its own: it records the environment that the service check reads. */
+const ENV_STUB = [
+  "const { writeFileSync } = require('node:fs');",
+  "const { join } = require('node:path');",
+  "writeFileSync(join(__dirname, 'env.json'), JSON.stringify({",
+  '  detached: process.env.OMC_DAEMON_DETACHED ?? null,',
+  '  service: process.env.OMC_SERVICE ?? null,',
+  '  name: process.env.OMC_SERVICE_NAME ?? null,',
+  '  launcher: process.env.OMC_SERVICE_LAUNCHER ?? null,',
+  '}));',
+].join('\n');
 
 const OPTIONS: WatchOptions = { gitRepos: [], intervalMs: 60_000, staleMs: 60_000, keywords: [] };
 const DEPS: WatchDeps = { panes: () => null };
@@ -149,10 +199,14 @@ describe('background daemon handoff to newer installed code', () => {
       OMC_DAEMON_HANDOFF: process.env.OMC_DAEMON_HANDOFF,
       OMC_DAEMON_DETACHED: process.env.OMC_DAEMON_DETACHED,
       OMC_SERVICE: process.env.OMC_SERVICE,
+      OMC_SERVICE_NAME: process.env.OMC_SERVICE_NAME,
+      OMC_SERVICE_LAUNCHER: process.env.OMC_SERVICE_LAUNCHER,
     };
     process.env.OMC_DAEMON_HANDOFF = '1';
     delete process.env.OMC_DAEMON_DETACHED;
     delete process.env.OMC_SERVICE;
+    delete process.env.OMC_SERVICE_NAME;
+    delete process.env.OMC_SERVICE_LAUNCHER;
     // The successor gets the arguments after the entry point, so the entry point is stood in by a fixed name.
     savedArgv = process.argv;
     process.argv = [process.execPath, 'omc-entry.cjs', 'event-watch', '--foreground'];
@@ -189,6 +243,18 @@ describe('background daemon handoff to newer installed code', () => {
     expect(runningDaemon()).toMatchObject({ pid: started.pid, version: '999.0.0' });
   }, TEST_MS);
 
+  it('saves the GitHub state for the successor before it starts', async () => {
+    writeNewerRoot('999.0.6');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    const code = await runForeground({ ...OPTIONS, github: REPO }, { panes: () => null, ghExec: ghWith(pullRequest('OPEN', null)) });
+
+    expect(code).toBe(0);
+    const saved = JSON.parse(readFileSync(handoffFile(), 'utf8')) as { repo: string };
+    expect(saved.repo).toBe(REPO);
+  }, TEST_MS);
+
   it('keeps this process and its record when the successor exits with an error', async () => {
     writeNewerRoot('999.0.1');
     writeFileSync(join(newRoot, 'fail'), '');
@@ -206,6 +272,34 @@ describe('background daemon handoff to newer installed code', () => {
     expect(runningDaemon()).toBeNull();
   }, TEST_MS);
 
+  it('keeps the collectors of this process when the successor fails', async () => {
+    writeNewerRoot('999.0.5');
+    writeFileSync(join(newRoot, 'fail'), '');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    let tail = 'idle';
+    const notified: string[] = [];
+    const deps: WatchDeps = {
+      panes: () => [{ id: '%1', content: tail }],
+      notify: async (event) => {
+        notified.push(event);
+        return { anySuccess: true };
+      },
+    };
+    const run = runForeground({ ...OPTIONS, intervalMs: 500, staleMs: 3_600_000, keywords: ['error'] }, deps);
+    // The first sample of the run is the baseline. The new line is seen at the next sample, which comes after the
+    // successor has failed; the same watcher must still know the baseline, so the line is reported.
+    tail = 'idle\nERROR boom';
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    await vi.waitFor(() => expect(runningDaemon()?.pid).toBe(process.pid), { timeout: WAIT_MS });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+    process.emit('SIGINT');
+    expect(await run).toBe(0);
+    expect(notified).toEqual(['tmux-keyword']);
+  }, TEST_MS);
+
   it('does not look for newer code when OMC_DAEMON_DETACHED is not set', async () => {
     writeNewerRoot('999.0.2');
     expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
@@ -216,5 +310,47 @@ describe('background daemon handoff to newer installed code', () => {
 
     process.emit('SIGINT');
     expect(await run).toBe(0);
+  }, TEST_MS);
+
+  it('starts no successor when a stop comes during the code check', async () => {
+    writeNewerRoot('999.0.3');
+    writeFileSync(join(newRoot, 'slow-load'), '');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    const run = runForeground(OPTIONS, DEPS);
+    await vi.waitFor(() => expect(existsSync(join(newRoot, 'loading'))).toBe(true), { timeout: WAIT_MS });
+    process.emit('SIGINT');
+
+    expect(await run).toBe(0);
+    expect(startedPid()).toBeNull();
+    expect(runningDaemon()).toBeNull();
+  }, TEST_MS);
+
+  it('ends this process when a stop ends the successor with an error', async () => {
+    writeNewerRoot('999.0.4');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    const run = runForeground(OPTIONS, DEPS);
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    // The successor is still judged; the stop ends it with code 1, so the handoff sees a failed start.
+    expect(stopBackground()).toBe('stopped');
+
+    expect(await run).toBe(0);
+    expect(runningDaemon()).toBeNull();
+  }, TEST_MS);
+
+  it('does not pass the service variables to a detached process', async () => {
+    writeFileSync(join(newRoot, 'env.cjs'), ENV_STUB);
+    process.env.OMC_SERVICE = '1';
+    process.env.OMC_SERVICE_NAME = 'omc';
+    process.env.OMC_SERVICE_LAUNCHER = 'launchctl';
+
+    startBackground([join(newRoot, 'env.cjs')]);
+
+    const envFile = join(newRoot, 'env.json');
+    await vi.waitFor(() => expect(existsSync(envFile)).toBe(true), { timeout: WAIT_MS });
+    expect(JSON.parse(readFileSync(envFile, 'utf8'))).toEqual({ detached: '1', service: null, name: null, launcher: null });
   }, TEST_MS);
 });

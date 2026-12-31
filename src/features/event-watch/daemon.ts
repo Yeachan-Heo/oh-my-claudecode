@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import {
   loadsInChild,
   nextDaemonCode,
@@ -16,6 +16,7 @@ import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { saveGithubHandoff } from './github.js';
 import { createWatcher, type Watcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
+import { saveStatusHandoff } from './statuspage.js';
 import { FatalWatchError } from './types.js';
 import type { SubscriptionState } from './websocket.js';
 
@@ -24,6 +25,8 @@ const FOREGROUND_POLL_MS = 1000;
 const CODE_CHECK_MS = 30_000;
 /** Set on the background process by spawnDetached; runForeground reads it once and removes it from the environment. */
 const DETACHED_ENV = 'OMC_DAEMON_DETACHED';
+/** Service variables a detached process must not inherit: it would take itself for a service run. */
+const SERVICE_ENV = ['OMC_SERVICE', 'OMC_SERVICE_NAME', 'OMC_SERVICE_LAUNCHER'] as const;
 
 export interface DaemonRecord {
   pid: number;
@@ -41,11 +44,18 @@ export type SpawnFn = (argv: string[]) => number;
 interface Observer {
   watcher: Watcher;
   open: boolean;
+  /** Set when this run ends: a stop signal, or a successor that took over. No successor starts after it is set. */
+  stopping: boolean;
 }
 
 /** The detached daemon's stdout and stderr. */
 export function eventWatchLogFile(): string {
   return getGlobalOmcStatePath('event-watch', 'event-watch.log');
+}
+
+/** When the last stop was requested; a handoff that judges its successor at that time knows the stop was for it. */
+function stopMarkerFile(): string {
+  return getGlobalOmcStatePath('event-watch', 'stopped-at.json');
 }
 
 function readDaemonRecord(): DaemonRecord | null {
@@ -66,8 +76,6 @@ function readDaemonRecord(): DaemonRecord | null {
 function writeDaemonRecord(record: DaemonRecord): void {
   mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
   atomicWriteFileSync(eventWatchDaemonFile(), `${JSON.stringify(record, null, 2)}\n`);
-  // A new run starts with no subscription states; the states of an earlier run are dropped.
-  rmSync(subscriptionStateFile(), { force: true });
 }
 
 /** The websocket subscription states recorded by the running daemon, keyed by subscription name. */
@@ -125,11 +133,13 @@ export function runningDaemon(): DaemonRecord | null {
 function spawnDetached(argv: string[]): ChildProcess {
   mkdirSync(dirname(eventWatchLogFile()), { recursive: true });
   const log = openSync(eventWatchLogFile(), 'a');
+  const env: NodeJS.ProcessEnv = { ...process.env, [DETACHED_ENV]: '1' };
+  for (const name of SERVICE_ENV) delete env[name];
   try {
     const child = spawn(process.execPath, argv, {
       detached: true,
       stdio: ['ignore', log, log],
-      env: { ...process.env, [DETACHED_ENV]: '1' },
+      env,
       windowsHide: true,
     });
     child.unref();
@@ -154,14 +164,30 @@ export function startBackground(argv: string[], spawnFn: SpawnFn = defaultSpawn)
   return { status: 'started', pid };
 }
 
-/** SIGTERM to the live daemon and removal of its record. */
+/**
+ * SIGTERM to the live daemon and removal of its record. The stop time is written first: a handoff that judges its
+ * successor may see that successor end with an error (on Windows a terminated process does), and then it must not resume.
+ */
 export function stopBackground(): 'stopped' | 'not-running' {
   const record = readDaemonRecord();
   if (record === null) return 'not-running';
+  atomicWriteJsonSync(stopMarkerFile(), { stoppedAt: Date.now() });
   const alive = isDaemonAlive(record);
   if (alive) process.kill(record.pid, 'SIGTERM');
   rmSync(eventWatchDaemonFile(), { force: true });
   return alive ? 'stopped' : 'not-running';
+}
+
+/** Whether stopBackground ran at or after `sinceMs`. */
+function stoppedSince(sinceMs: number): boolean {
+  const file = stopMarkerFile();
+  if (!existsSync(file)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { stoppedAt?: unknown };
+    return typeof parsed.stoppedAt === 'number' && parsed.stoppedAt >= sinceMs;
+  } catch {
+    return false;
+  }
 }
 
 /** The entry point of an omc install's background code: `bridge/cli.cjs` under the install root. */
@@ -180,9 +206,10 @@ function takeDetachedFlag(): boolean {
   return detached;
 }
 
-/** Saves the GitHub state for a successor and closes the observer, so the successor opens its own subscriptions. */
+/** Saves the GitHub and status states for a successor and closes the websocket subscriptions, which it opens again. */
 async function closeObserver(observer: Observer): Promise<void> {
   saveGithubHandoff();
+  saveStatusHandoff();
   observer.open = false;
   await observer.watcher.close();
 }
@@ -196,24 +223,25 @@ async function takeServiceCode(observer: Observer): Promise<boolean> {
     rejectDaemonCode(update.version);
     return false;
   }
+  if (observer.stopping) return true;
   console.error(`[event-watch] OMC ${update.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
   await closeObserver(observer);
+  // A stop that came while the observer closed ends the service run; it must not exit with the restart code.
+  if (observer.stopping) return true;
   process.exit(SERVICE_RESTART_EXIT);
   return true;
 }
 
 /**
  * Starts the newer installed code as this process's successor and waits for it. 'up' and 'stopped' end this process
- * (returns true). 'failed' takes this process's record back, saves the GitHub state again and starts a new observer
- * (returns false), and the code is rejected for a while.
+ * (returns true). 'failed' takes this process's record back and resumes the watch with its own collectors, and the code
+ * is rejected for a while (returns false). A stop during the handoff ends this process instead, so none resumes.
  */
-async function handOff(
-  observer: Observer,
-  options: WatchOptions,
-  deps: WatchDeps,
-  next: { version: string; root: string },
-): Promise<boolean> {
+async function handOff(observer: Observer, next: { version: string; root: string }): Promise<boolean> {
+  const startedAt = Date.now();
+  if (observer.stopping) return true;
   await closeObserver(observer);
+  if (observer.stopping) return true;
   let child: ChildProcess | null = null;
   let outcome: 'up' | 'stopped' | 'failed' = 'failed';
   try {
@@ -225,6 +253,8 @@ async function handOff(
     outcome = await watchSuccessor(child);
   } catch (error) {
     console.error(`[event-watch] could not start OMC ${next.version}: ${errorText(error)}`);
+    // A successor that runs without a record would be a second daemon, so it is ended.
+    child?.kill();
   }
   if (outcome !== 'failed') {
     if (outcome === 'up') {
@@ -233,10 +263,12 @@ async function handOff(
     return true;
   }
   writeDaemonRecord(recordFor(process.pid));
-  saveGithubHandoff();
-  observer.watcher = createWatcher(options, deps);
-  observer.open = true;
+  // A stop during the handoff ends this process too. On Windows the stop ends the successor with an error, which looks
+  // like a failed start, so the stop time decides.
+  if (observer.stopping || stoppedSince(startedAt)) return true;
   rejectDaemonCode(next.version);
+  observer.watcher.reopen();
+  observer.open = true;
   console.error(`[event-watch] OMC ${next.version} did not start; staying on ${RUNNING_VERSION}`);
   return false;
 }
@@ -246,7 +278,7 @@ async function handOff(
  * starts the newer code, and a detached daemon starts it as a successor. Returns true when this process must stop
  * polling. A failing check is logged and polling goes on.
  */
-async function takeNewerCode(observer: Observer, options: WatchOptions, deps: WatchDeps, detached: boolean): Promise<boolean> {
+async function takeNewerCode(observer: Observer, detached: boolean): Promise<boolean> {
   try {
     if (process.env.OMC_SERVICE === '1') return await takeServiceCode(observer);
     if (!detached) return false;
@@ -257,12 +289,12 @@ async function takeNewerCode(observer: Observer, options: WatchOptions, deps: Wa
       rejectDaemonCode(next.version);
       return false;
     }
-    return await handOff(observer, options, deps, next);
+    return await handOff(observer, next);
   } catch (error) {
     console.error(`[event-watch] code update check failed: ${errorText(error)}`);
     // A handoff that failed after closing the observer must not leave this process watching nothing.
-    if (!observer.open) {
-      observer.watcher = createWatcher(options, deps);
+    if (!observer.open && !observer.stopping) {
+      observer.watcher.reopen();
       observer.open = true;
     }
     return false;
@@ -280,15 +312,20 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
     console.error('event-watch is already running');
     return 1;
   }
+  // A new run starts with no subscription states; the states of an earlier run are dropped.
+  rmSync(subscriptionStateFile(), { force: true });
   writeDaemonRecord(recordFor(process.pid));
-  const observer: Observer = { watcher: createWatcher(options, deps), open: true };
+  const observer: Observer = { watcher: createWatcher(options, deps), open: true, stopping: false };
   try {
     await observer.watcher.tick();
     let failure: unknown = null;
+    // A step still running when the run ends is awaited before the observer closes; no successor starts after that.
+    let inFlight: Promise<void> = Promise.resolve();
     await new Promise<void>((resolve) => {
       let busy = false;
       let lastCodeCheck = 0;
       const finish = (): void => {
+        observer.stopping = true;
         clearInterval(timer);
         process.off('SIGINT', finish);
         process.off('SIGTERM', finish);
@@ -301,17 +338,17 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
       const step = async (): Promise<void> => {
         if (codeCheckDue()) {
           lastCodeCheck = Date.now();
-          if (await takeNewerCode(observer, options, deps, detached)) {
+          if (await takeNewerCode(observer, detached)) {
             finish();
             return;
           }
         }
-        if (observer.open) await observer.watcher.tick();
+        if (observer.open && !observer.stopping) await observer.watcher.tick();
       };
       const timer = setInterval(() => {
         if (busy) return;
         busy = true;
-        step()
+        inFlight = step()
           .catch((error: unknown) => {
             failure = error;
             finish();
@@ -323,6 +360,7 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
       process.once('SIGINT', finish);
       process.once('SIGTERM', finish);
     });
+    await inFlight;
     if (failure !== null) throw failure;
     return 0;
   } catch (error) {

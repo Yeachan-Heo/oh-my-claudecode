@@ -298,30 +298,40 @@ with exit code 1, and its reason is written to the same log.
 
 With `OMC_DAEMON_HANDOFF=1`, the detached daemon started by `omc event-watch start`
 moves to the installed OMC version after an update. It checks for newer code at most
-every 30 seconds. When the installed code loads, the daemon closes its observers,
-saves the GitHub state, and starts the newer code as a successor with the same
-arguments. If the successor is still running after five seconds, the old daemon
-exits with code 0 and `status` shows the successor's pid. If the successor exits
-with an error, the old daemon keeps watching with its own code and does not try the
-newer code again for ten minutes.
+every 30 seconds. When the installed code loads, the daemon closes its websocket
+subscriptions, saves the GitHub state and the GitHub Actions status, and starts the
+newer code as a successor with the same arguments. If the successor is still running
+after five seconds, the old daemon exits with code 0 and `status` shows the
+successor's pid. If the successor exits with an error, the old daemon keeps watching
+with its own code and the state of its collectors, reopens its subscriptions, and does
+not try the newer code again for ten minutes.
+
+A stop (`omc event-watch stop`) during a handoff ends the daemon. It also ends a
+successor that is already running, and the old daemon does not resume, even when the
+successor exits with an error.
 
 Under a service (`OMC_SERVICE=1` with the service launcher) the daemon saves the
-GitHub state and exits with code 75, so the service manager starts the newer code.
+GitHub state and the GitHub Actions status and exits with code 75, so the service
+manager starts the newer code. A detached daemon does not inherit the `OMC_SERVICE`,
+`OMC_SERVICE_NAME` and `OMC_SERVICE_LAUNCHER` variables, so a daemon started from a
+service process runs as a daemon.
 
 A foreground run (`--foreground` in a terminal) does not move; restart it yourself.
 
 What a handoff does not carry over:
 
-- Quiet-pane counts for `tmux-stale` start again. A pane that was already quiet is
-  counted from the handoff, so its `tmux-stale` event comes `--stale-min` minutes
-  after the handoff.
+- Quiet-pane counts for `tmux-stale` start again. A pane whose `tmux-stale` event was
+  already sent is reported again `--stale-min` minutes after the handoff, so an idle
+  pane can notify you once more after each update.
 - A tmux line that changed during the handoff is part of the new baseline, so
   `tmux-keyword` does not report it.
 - A websocket frame that arrives while the observers are closed is lost. Each
   subscription opens again in the successor.
-- The GitHub state is carried over only when the successor starts within ten
-  minutes and the saved state is for the same repository. Otherwise the successor's
-  first poll is a baseline, as on any start.
+- The GitHub pull request and workflow run state is carried over only when the
+  successor starts within ten minutes and the saved state is for the same repository.
+  Otherwise the successor's first poll is a baseline, as on any start.
+- The GitHub Actions status is carried over under the same ten-minute limit. A change
+  made during the handoff is reported once, by the successor.
 
 ## Limits
 

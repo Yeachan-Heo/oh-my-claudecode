@@ -1,14 +1,33 @@
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import type { WatchEmit } from './git.js';
 
 /** Public status page of GitHub, Statuspage API v2. No token is needed. */
 export const GITHUB_STATUS_URL = 'https://www.githubstatus.com/api/v2/components.json';
 export const GITHUB_STATUS_POLL_MS = 5 * 60_000;
 const FETCH_TIMEOUT_MS = 10_000;
+/** A status saved for a successor is used only while it is at most this old. */
+const HANDOFF_MAX_AGE_MS = 10 * 60_000;
 const ACTIONS_COMPONENT_NAMES: ReadonlySet<string> = new Set(['GitHub Actions', 'Actions']);
 
 export interface StatusState {
   /** Last observed status of the Actions component; null before the first read. */
   status: string | null;
+}
+
+/** The state of the observer that last read the status page in this process; saveStatusHandoff writes it. */
+let observed: StatusState | null = null;
+
+/** What a handed-off observer saves for its successor. */
+interface StatusHandoff {
+  savedAt: number;
+  status: string;
+}
+
+function statusHandoffFile(): string {
+  return getGlobalOmcStatePath('event-watch', 'status-handoff.json');
 }
 
 export function createStatusState(): StatusState {
@@ -42,11 +61,50 @@ export async function readActionsStatus(fetchFn: typeof fetch = fetch): Promise<
 }
 
 /**
- * One read of the status page. The first read is a baseline; a later change of
+ * Saves the Actions status of this process for a successor. Nothing is saved before the first read, so the successor's
+ * first read is a baseline, as it would be without a handoff.
+ */
+export function saveStatusHandoff(): void {
+  if (observed === null || observed.status === null) return;
+  const handoff: StatusHandoff = { savedAt: Date.now(), status: observed.status };
+  mkdirSync(dirname(statusHandoffFile()), { recursive: true });
+  atomicWriteJsonSync(statusHandoffFile(), handoff);
+}
+
+function readStatusHandoff(file: string): StatusHandoff | null {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<StatusHandoff>;
+    return typeof parsed.savedAt === 'number' && typeof parsed.status === 'string'
+      ? { savedAt: parsed.savedAt, status: parsed.status }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Takes the status a predecessor saved and removes the file. A status that is too old, or unreadable, leaves the observer
+ * at its baseline read.
+ */
+function takeStatusHandoff(state: StatusState, nowMs: number): void {
+  const file = statusHandoffFile();
+  if (!existsSync(file)) return;
+  const saved = readStatusHandoff(file);
+  rmSync(file, { force: true });
+  if (saved === null) return;
+  const age = nowMs - saved.savedAt;
+  if (age < 0 || age > HANDOFF_MAX_AGE_MS) return;
+  state.status = saved.status;
+}
+
+/**
+ * One read of the status page. The first read is a baseline, unless a predecessor saved the status; a later change of
  * the Actions status is reported as github-status.
  */
 export async function observeGithubStatus(state: StatusState, emit: WatchEmit, fetchFn: typeof fetch = fetch): Promise<void> {
+  observed = state;
   const current = await readActionsStatus(fetchFn);
+  if (state.status === null) takeStatusHandoff(state, Date.now());
   if (state.status === null) {
     state.status = current.status;
     return;

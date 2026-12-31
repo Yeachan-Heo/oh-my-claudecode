@@ -3,14 +3,34 @@
  * whose daemon module is a stand-in at a fake package root; the checks and the spawn of the handoff run for real.
  */
 
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { announceDaemonCode, nextDaemonCode, RUNNING_VERSION } from '../../../lib/daemon-code.js';
-import { handOffToNewerCode, processStartToken, prWatchDaemonStatus, runDaemonLoop } from '../daemon.js';
+import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { handOffToNewerCode, processStartToken, prWatchDaemonStatus, runDaemonLoop, stopPrWatchDaemon } from '../daemon.js';
 import { addWatch, mutateRecord, prWatchRoot, readRecord, type PrKey } from '../store.js';
 import type { PrWatchEvent } from '../transitions.js';
+
+// Makes the next `failures` writes of a pid file throw, and records the pid each failed write was asked to store.
+const pidWrites = vi.hoisted(() => ({ failures: 0, requested: [] as number[] }));
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      const [filePath, content] = args;
+      if (filePath.endsWith('daemon.pid') && pidWrites.failures > 0) {
+        pidWrites.failures -= 1;
+        pidWrites.requested.push((JSON.parse(String(content)) as { pid: number }).pid);
+        throw new Error('pid record write failed');
+      }
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 const TEST_MS = 30_000;
 const KEY: PrKey = { host: 'github.com', owner: 'acme', repo: 'app', number: 12 };
@@ -49,6 +69,23 @@ describe('pr-watch daemon handoff to newer installed code', () => {
     return JSON.parse(readFileSync(join(root, 'daemon.pid'), 'utf8')) as PidRecord;
   }
 
+  function isAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Waits until the pid is gone, so a successor killed by the handoff is seen as stopped. */
+  async function waitForExit(pid: number): Promise<void> {
+    const deadline = Date.now() + 5_000;
+    while (isAlive(pid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
   function stopSuccessors(): void {
     for (const pid of successors) {
       try {
@@ -65,6 +102,8 @@ describe('pr-watch daemon handoff to newer installed code', () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), 'pr-watch-handoff-')));
     process.env.OMC_HOME = home;
     process.env.OMC_DAEMON_HANDOFF = '1';
+    pidWrites.failures = 0;
+    pidWrites.requested.length = 0;
     root = prWatchRoot();
     addWatch({ ...KEY, url: 'https://github.com/acme/app/pull/12', cwd: home, nowMs: 1 }, root);
     mutateRecord(KEY, (record) => { record.pending.push(EVENT); }, root);
@@ -73,7 +112,8 @@ describe('pr-watch daemon handoff to newer installed code', () => {
 
   afterEach(() => {
     stopSuccessors();
-    rmSync(home, { recursive: true, force: true });
+    // The successor's working directory is home: on Windows its exit can lag the kill, so removal retries while it is held.
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     if (saved.OMC_HOME === undefined) delete process.env.OMC_HOME;
     else process.env.OMC_HOME = saved.OMC_HOME;
     if (saved.OMC_DAEMON_HANDOFF === undefined) delete process.env.OMC_DAEMON_HANDOFF;
@@ -106,6 +146,24 @@ describe('pr-watch daemon handoff to newer installed code', () => {
     expect(readFileSync(join(root, 'daemon.log'), 'utf8')).toContain('"event":"handoff_failed"');
   }, TEST_MS);
 
+  it('a successor whose pid record cannot be written is stopped: this process keeps the watch and the version is not taken again', async () => {
+    expect(announceDaemonCode(newerRoot('999.0.4', RUNS), { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    pidWrites.failures = 1;
+
+    await expect(handOffToNewerCode(root, process.env)).resolves.toBe(false);
+
+    const [successor] = pidWrites.requested;
+    if (successor === undefined) throw new Error('the successor record was not written');
+    successors.push(successor);
+    await waitForExit(successor);
+    expect(isAlive(successor)).toBe(false);
+    expect(readPidFile()).toEqual(ownRecord());
+    expect(prWatchDaemonStatus(root)).toEqual({ running: true, pid: process.pid });
+    expect(readRecord(KEY, root)?.pending).toEqual([EVENT]);
+    expect(nextDaemonCode()).toBeNull();
+    expect(readFileSync(join(root, 'daemon.log'), 'utf8')).toContain('"error":"pid record write failed"');
+  }, TEST_MS);
+
   it('without OMC_DAEMON_HANDOFF=1 nothing moves: no successor starts and the record stays as it was', async () => {
     expect(announceDaemonCode(newerRoot('999.0.3', RUNS), { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
     delete process.env.OMC_DAEMON_HANDOFF;
@@ -115,5 +173,26 @@ describe('pr-watch daemon handoff to newer installed code', () => {
 
     expect(readFileSync(join(root, 'daemon.pid'), 'utf8')).toBe(before);
     expect(existsSync(join(root, 'daemon.log'))).toBe(false);
+  }, TEST_MS);
+
+  it('stop is refused while a handoff holds the start lock, and stops the daemon once the lock is released', () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const pid = child.pid;
+    if (pid === undefined) throw new Error('stand-in daemon did not start');
+    successors.push(pid);
+    writeFileSync(join(root, 'daemon.pid'), JSON.stringify({ pid, startToken: processStartToken(pid) ?? '' }));
+
+    const lock = acquireFileLockSync(join(root, 'daemon.lock'));
+    if (!lock) throw new Error('start lock not acquired');
+    try {
+      expect(stopPrWatchDaemon(root).success).toBe(false);
+      expect(isAlive(pid)).toBe(true);
+      expect(readPidFile().pid).toBe(pid);
+    } finally {
+      releaseFileLockSync(lock);
+    }
+
+    expect(stopPrWatchDaemon(root)).toMatchObject({ success: true, pid });
+    expect(existsSync(join(root, 'daemon.pid'))).toBe(false);
   }, TEST_MS);
 });

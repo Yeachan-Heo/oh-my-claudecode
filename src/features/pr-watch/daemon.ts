@@ -242,8 +242,9 @@ export async function handOffToNewerCode(root: string, env: NodeJS.ProcessEnv): 
 
 /**
  * Starts the successor from the newer code while the start lock is held, so no second start runs meanwhile. The successor's
- * PID and version replace this process's record while the successor is watched. A successor that fails gives this process's
- * record back and the loop goes on. The pending events live in the PR records and are not touched here.
+ * PID and version replace this process's record while the successor is watched. A successor that fails, or whose record
+ * cannot be written, is stopped; this process gets its record back, the version is not taken again for now, and the loop
+ * goes on. The pending events live in the PR records and are not touched here.
  */
 async function handOff(root: string, env: NodeJS.ProcessEnv, next: DaemonCode): Promise<boolean> {
   const modulePath = daemonModulePath(next.root);
@@ -264,19 +265,25 @@ async function handOff(root: string, env: NodeJS.ProcessEnv, next: DaemonCode): 
     const child = launchDaemon(root, env, modulePath);
     const pid = child.pid;
     const startToken = pid === undefined ? undefined : processStartToken(pid);
+    let recorded = false;
+    let recordError: string | undefined;
     if (pid !== undefined && startToken !== undefined) {
-      writePidRecord(root, { pid, startToken, version: next.version });
-      if ((await watchSuccessor(child)) !== 'failed') {
-        appendDaemonLog(root, { event: 'handoff_moved', from: RUNNING_VERSION, to: next.version, pid });
-        return true;
+      try {
+        writePidRecord(root, { pid, startToken, version: next.version });
+        recorded = true;
+      } catch (error) {
+        recordError = error instanceof Error ? error.message : String(error);
       }
-    } else {
-      // Without a start time the successor cannot be identified later, so it is not kept.
-      child.kill();
     }
-    writePidRecord(root, { pid: process.pid, startToken: ownStartToken, version: RUNNING_VERSION });
+    if (recorded && (await watchSuccessor(child)) !== 'failed') {
+      appendDaemonLog(root, { event: 'handoff_moved', from: RUNNING_VERSION, to: next.version, pid });
+      return true;
+    }
+    // Without a record, or without a start time, the successor cannot be identified later, so it is not kept.
+    if (!recorded) child.kill();
     rejectDaemonCode(next.version);
-    appendDaemonLog(root, { event: 'handoff_failed', version: next.version });
+    appendDaemonLog(root, { event: 'handoff_failed', version: next.version, ...(recordError === undefined ? {} : { error: recordError }) });
+    writePidRecord(root, { pid: process.pid, startToken: ownStartToken, version: RUNNING_VERSION });
     return false;
   } finally {
     releaseFileLockSync(lock);
@@ -409,14 +416,25 @@ function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath
   return { success: true, message: `pr-watch daemon started (pid ${child.pid})`, pid: child.pid };
 }
 
+/**
+ * Stops the daemon the pid file names. A start or a handoff holds the start lock while it spawns a daemon and writes the pid
+ * file, so the stop is refused while that lock is held: otherwise it could stop the process the record still names, or remove
+ * the record of a successor that was just written. The stop also runs under the lock so it never reads a half-written handoff.
+ */
 export function stopPrWatchDaemon(root: string = prWatchRoot()): DaemonResult {
-  const record = readPidRecord(root);
-  const file = join(root, PID_FILE);
-  if (!record || !isOwnDaemon(record)) {
-    if (existsSync(file)) unlinkSync(file);
-    return { success: false, message: 'pr-watch daemon is not running' };
+  const lock = acquireFileLockSync(join(root, START_LOCK_FILE));
+  if (!lock) return { success: false, message: 'pr-watch daemon is being started or handed off by another process; try again' };
+  try {
+    const record = readPidRecord(root);
+    const file = join(root, PID_FILE);
+    if (!record || !isOwnDaemon(record)) {
+      if (existsSync(file)) unlinkSync(file);
+      return { success: false, message: 'pr-watch daemon is not running' };
+    }
+    process.kill(record.pid, 'SIGTERM');
+    unlinkSync(file);
+    return { success: true, message: `pr-watch daemon stopped (pid ${record.pid})`, pid: record.pid };
+  } finally {
+    releaseFileLockSync(lock);
   }
-  process.kill(record.pid, 'SIGTERM');
-  unlinkSync(file);
-  return { success: true, message: `pr-watch daemon stopped (pid ${record.pid})`, pid: record.pid };
 }
