@@ -21,8 +21,7 @@ import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from './lib/secret-literals.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
-import { memoryOmcRoot, memoryProjectRootOf, projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
-import { memorySwitch } from './lib/memory-switch.cjs';
+import { projectSkillsDir } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { backgroundBackendOf, backgroundBatchSize, backgroundRefusal, completeInBackground } from './lib/background-model.mjs';
 import {
@@ -31,7 +30,6 @@ import {
   MIN_IDLE_MS,
   SESSION_ID_PATTERN,
   acquireLease,
-  autoMemoryDir,
   autoMemoryEnabled,
   autoMemoryProjectOf,
   cutAtLine,
@@ -45,6 +43,7 @@ import {
   releaseLease,
   renewLease,
   startedToday,
+  storeLocationOf,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
 import { OBSERVER_LINE } from './lib/observation-store.mjs';
@@ -549,22 +548,6 @@ function summaryIsStale(dir) {
   if (newest === 0) return false;
   const summary = join(dir, 'memory_summary.md');
   return !existsSync(summary) || statSync(summary).mtimeMs < newest;
-}
-
-// The store of the project of `directory` and the omc root that holds it. Without OMC_MEMORY=1 the project is the one of the autonomous
-// memory (autoMemoryProjectOf) and its root the state root of that project. With OMC_MEMORY=1 both are the memory location the memory
-// tools use (memoryProjectRootOf, memoryOmcRoot), so a linked worktree shares the store of its repository. Null when that location is refused.
-async function storeLocationOf(directory, env) {
-  if (!memorySwitch('memory', env)) {
-    const projectRoot = autoMemoryProjectOf(directory);
-    const omcRoot = await resolveOmcStateRoot(projectRoot);
-    return { omcRoot, dir: autoMemoryDir(omcRoot, projectRoot) };
-  }
-  const projectRoot = memoryProjectRootOf(directory);
-  if (projectRoot === null) return null;
-  const omcRoot = await memoryOmcRoot(directory);
-  if (omcRoot === null) return null;
-  return { omcRoot, dir: autoMemoryDir(omcRoot, projectRoot) };
 }
 
 // The refusal of a location, as the commands report it. Nothing is read or written for it.

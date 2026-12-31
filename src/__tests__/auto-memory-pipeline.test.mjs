@@ -7,6 +7,7 @@ import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, describe, expect, it } from 'vitest';
 import { condense } from '../../scripts/auto-memory.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
@@ -121,7 +122,7 @@ const boxes = [];
 
 // A sandbox: HOME, the Claude config directory, a fake binary, a project without git, and the call log.
 function sandbox() {
-  const root = mkdtempSync(join(tmpdir(), 'auto-memory-pipeline-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'auto-memory-pipeline-')));
   boxes.push(root);
   const bin = join(root, 'claude-fake.cjs');
   writeFileSync(bin, FAKE);
@@ -181,6 +182,80 @@ const rebuild = (box, project, extra = [], env = {}) => run(box, ['--rebuild', '
 function calls(box) {
   if (!existsSync(box.log)) return [];
   return readFileSync(box.log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+
+// Records the command and arguments of every process the session start launches, then launches it as it would. It is loaded in the
+// start with NODE_OPTIONS=--require, so a rebuild that the start would have launched is visible even when it refuses to run.
+const SPAWN_SPY = `'use strict';
+const { appendFileSync } = require('node:fs');
+const childProcess = require('node:child_process');
+const spawn = childProcess.spawn;
+childProcess.spawn = function spawnRecorded(command, args) {
+  if (process.env.SPAWN_LOG) appendFileSync(process.env.SPAWN_LOG, JSON.stringify([command, ...(Array.isArray(args) ? args : [])]) + '\\n');
+  return spawn.apply(this, arguments);
+};
+require('node:module').syncBuiltinESMExports();
+`;
+
+// A sandbox for a session start: the plugin root with the dist stubs the start loads, and the spawn spy.
+function sessionBox() {
+  const box = sandbox();
+  const plugin = join(box.root, 'plugin');
+  const hooks = join(plugin, 'dist', 'hooks');
+  mkdirSync(join(hooks, 'project-memory'), { recursive: true });
+  mkdirSync(join(hooks, 'rules-injector'), { recursive: true });
+  writeFileSync(join(plugin, 'package.json'), JSON.stringify({ type: 'module' }));
+  writeFileSync(join(hooks, 'project-memory', 'storage.js'), "export async function loadProjectMemory() { return { customNotes: [{ category: 'note', content: 'kept' }] }; }\n");
+  writeFileSync(join(hooks, 'project-memory', 'detector.js'), 'export async function detectProjectEnvironment() { return null; }\n');
+  writeFileSync(join(hooks, 'project-memory', 'formatter.js'), "export function formatContextSummary() { return 'PROJECT-SUMMARY'; }\nexport function formatContextSummaryWithFrame() { return 'FRAME-TEXT\\n\\nPROJECT-SUMMARY'; }\n");
+  writeFileSync(join(hooks, 'rules-injector', 'finder.js'), 'export function findProjectRoot(directory) { return directory; }\n');
+  const spy = join(box.root, 'spawn-spy.cjs');
+  writeFileSync(spy, SPAWN_SPY);
+  return { ...box, plugin, spy, spawns: join(box.root, 'spawns.jsonl') };
+}
+
+// One SessionStart of a main session in `cwd`, with the switch on under OMC_MEMORY=1: the memory location decides the store.
+function sessionStart(box, cwd) {
+  return spawnSync(process.execPath, [SESSION_START], {
+    input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sess-memory', cwd }),
+    cwd,
+    encoding: 'utf8',
+    timeout: 60000,
+    env: {
+      ...process.env,
+      HOME: box.home,
+      USERPROFILE: box.home,
+      CLAUDE_CONFIG_DIR: box.cfg,
+      CLAUDE_PLUGIN_ROOT: box.plugin,
+      OMC_STATE_DIR: '',
+      OMC_NOTIFY: '0',
+      OMC_HOOK_BACKGROUND_CHILD: '',
+      OMC_AUTO_MEMORY: '1',
+      OMC_MEMORY: '1',
+      OMC_CLAUDE_CHILD_BIN: box.bin,
+      FAKE_LOG: box.log,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${box.spy.replace(/\\/g, '/')}"`.trim(),
+      SPAWN_LOG: box.spawns,
+    },
+  });
+}
+
+// The rebuilds that the session starts launched so far.
+function rebuildSpawns(box) {
+  if (!existsSync(box.spawns)) return [];
+  return readFileSync(box.spawns, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    .filter((argv) => argv.some((arg) => String(arg).endsWith('auto-memory.mjs')));
+}
+
+async function waitFor(condition, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) return true;
+    await delay(100);
+  }
+  return condition();
 }
 
 describe('auto memory pipeline: switch and selection', () => {
@@ -667,4 +742,36 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     expect(viewed.status).toBe(2);
     expect(viewed.stderr).toContain('did not run');
   });
+
+  it('a session start in a refused home directory launches no rebuild, while the same start in a folder launches one', async () => {
+    const box = sessionBox();
+    mkdirSync(box.home, { recursive: true });
+    writeSession(box, box.home, 'old', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const atHome = sessionStart(box, box.home);
+    expect(atHome.status, atHome.stderr).toBe(0);
+    expect(rebuildSpawns(box)).toHaveLength(0);
+    expect(existsSync(join(box.home, '.omc', 'auto-memory'))).toBe(false);
+    expect(calls(box)).toHaveLength(0);
+
+    const inFolder = sessionStart(box, box.project);
+    expect(inFolder.status, inFolder.stderr).toBe(0);
+    expect(rebuildSpawns(box)).toHaveLength(1);
+    expect(await waitFor(() => existsSync(join(storeIn(join(box.project, '.omc'), box.project), 'memory_summary.md')), 60000)).toBe(true);
+  }, 120000);
+
+  it('two session starts on one day make one refresh in the memory store', async () => {
+    const box = sessionBox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const store = storeIn(join(box.project, '.omc'), box.project);
+    expect(sessionStart(box, box.project).status).toBe(0);
+    expect(await waitFor(() => existsSync(join(store, 'memory_summary.md')), 60000)).toBe(true);
+    // The day mark sits in the store the rebuild wrote, so the second start on the same day launches no rebuild.
+    expect(sessionStart(box, box.project).status).toBe(0);
+    await delay(1500);
+    expect(rebuildSpawns(box)).toHaveLength(1);
+    const phases = calls(box).map((call) => call.phase);
+    expect(phases.filter((phase) => phase === 'extract')).toHaveLength(1);
+    expect(phases.filter((phase) => phase === 'summary')).toHaveLength(1);
+  }, 120000);
 });

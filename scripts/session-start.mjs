@@ -53,7 +53,7 @@ import { referenceContextBlock, startReferenceSyncInBackground } from './lib/ref
 import { wishSummary } from './lib/wishlist.mjs';
 import { isNonClaudeModelName, isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { autoMemoryDir, autoMemoryEnabled, autoMemoryProjectOf, draftCount, readSummary, startedToday } from './lib/auto-memory-store.mjs';
+import { autoMemoryEnabled, draftCount, readSummary, startedToday, storeLocationOf } from './lib/auto-memory-store.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import {
   claimMcpHealthRefresh,
@@ -1733,16 +1733,14 @@ async function runUpdateChecks(options = {}) {
 // registry cannot delay the SessionStart response (the hook budget is 5s).
 // Autonomous memory (see autoMemoryEnabled): the rebuild runs as a detached child and this hook does not wait for it. It is started by
 // a main session's startup or resume only (not after /clear or compaction, not by subagents or workers, see the call), and at most once a
-// day per project: this hook spawns nothing for a day that already began, and the child checks the day again under the project lease.
-function startAutoMemoryInBackground(directory, sessionId, omcRoot) {
+// day per project: this hook spawns nothing for a day that already began or for a refused memory location, and the child checks the day
+// again under the project lease.
+async function startAutoMemoryInBackground(directory, sessionId) {
   if (!autoMemoryEnabled(process.env, directory) || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
-    // The day is read here with the state root of this start, so a start on a day that already began spawns nothing; the child checks
-    // the day again under the lease. A different root can only make this check spawn a child that then finds the day marked.
-    // A linked worktree has a state root of its own, so this check finds no mark there: the child then finds the day marked under the
-    // project lease and exits without a run.
-    const projectRoot = autoMemoryProjectOf(directory);
-    if (startedToday(autoMemoryDir(omcRoot, projectRoot), Date.now())) return;
+    // The day is read in the store the child writes (storeLocationOf), so the check and the rebuild see one day mark.
+    const location = await storeLocationOf(directory, process.env);
+    if (location === null || startedToday(location.dir, Date.now())) return;
   } catch {
     return;
   }
@@ -2550,10 +2548,10 @@ function settledStep(step) {
 async function autoMemoryMessage(directory) {
   if (!autoMemoryEnabled(process.env, directory)) return null;
   try {
-    const projectRoot = autoMemoryProjectOf(directory);
-    const dir = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
-    const summary = readSummary(dir);
-    const drafts = draftCount(dir);
+    const location = await storeLocationOf(directory, process.env);
+    if (location === null) return null;
+    const summary = readSummary(location.dir);
+    const drafts = draftCount(location.dir);
     if (!summary && drafts === 0) return null;
     const { untrustedEnvelope } = await import(pathToFileURL(join(__dirname, 'lib', 'context-text-sanitize.mjs')).href);
     const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
@@ -2885,7 +2883,7 @@ async function main() {
     await recordMemoryHistoryAtStart(directory, sessionId);
     // Only a main session starts it: after /clear or compaction, or in a subagent or worker, nothing starts. An off-record session sends
     // nothing out, and the rebuild sends transcripts to a model.
-    if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) startAutoMemoryInBackground(directory, sessionId, omcRoot);
+    if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) await startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).

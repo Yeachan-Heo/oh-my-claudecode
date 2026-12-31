@@ -10,6 +10,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
+import { memorySwitch } from './memory-switch.cjs';
+import { memoryOmcRoot, memoryProjectRootOf, resolveOmcStateRoot } from './state-root.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;
@@ -51,8 +53,8 @@ export function projectMemoryRootOf(cwd) {
 
 // The project of the autonomous memory: its store, its day mark, its lease and its consent. A git checkout, its linked worktrees and its
 // subdirectories are one project, named by the primary checkout (the parent of the common git directory). The files are read without
-// spawning git. Outside git the project is projectMemoryRootOf(cwd). Under OMC_MEMORY=1 scripts/auto-memory.mjs places the store by the
-// memory location of the directory instead (memoryProjectRootOf in lib/state-root.mjs); the consent stays keyed by this project.
+// spawning git. Outside git the project is projectMemoryRootOf(cwd). Under OMC_MEMORY=1 storeLocationOf places the store by the memory
+// location of the directory instead; the consent stays keyed by this project.
 export function autoMemoryProjectOf(cwd) {
   const start = resolve(cwd);
   for (let current = start; ;) {
@@ -94,6 +96,22 @@ function projectNameOf(project) {
 // The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf.
 export function autoMemoryDir(omcRoot, project) {
   return join(omcRoot, 'auto-memory', projectNameOf(project));
+}
+
+// The store of the project of `directory` and the omc root that holds it. Without OMC_MEMORY=1 the project is the one of the autonomous
+// memory (autoMemoryProjectOf) and its root the state root of that project. With OMC_MEMORY=1 both are the memory location the memory
+// tools use (memoryProjectRootOf, memoryOmcRoot), so a linked worktree shares the store of its repository. Null when that location is refused.
+export async function storeLocationOf(directory, env = process.env) {
+  if (!memorySwitch('memory', env)) {
+    const projectRoot = autoMemoryProjectOf(directory);
+    const omcRoot = await resolveOmcStateRoot(projectRoot);
+    return { omcRoot, dir: autoMemoryDir(omcRoot, projectRoot) };
+  }
+  const projectRoot = memoryProjectRootOf(directory);
+  if (projectRoot === null) return null;
+  const omcRoot = await memoryOmcRoot(directory);
+  if (omcRoot === null) return null;
+  return { omcRoot, dir: autoMemoryDir(omcRoot, projectRoot) };
 }
 
 // The consent to the autonomous memory, one entry per project: { "<project name>": true } in <Claude config dir>/.omc/auto-memory-consent.json.

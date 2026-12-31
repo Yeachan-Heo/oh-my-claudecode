@@ -11,6 +11,9 @@ export function projectMemoryRootOf(cwd: string): string;
 /** The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf. */
 export function autoMemoryDir(omcRoot: string, project: string): string;
 
+/** The store of the project of a directory and the omc root that holds it, or null when its memory location is refused (OMC_MEMORY=1). */
+export function storeLocationOf(directory: string, env?: Env): Promise<{ omcRoot: string; dir: string } | null>;
+
 /** Whether autonomous memory is on for `cwd`: OMC_AUTO_MEMORY decides; otherwise the consent the user gave for the project. */
 export function autoMemoryEnabled(env?: Env, cwd?: string): boolean;
 
