@@ -1,7 +1,7 @@
 /* global setTimeout */
 /**
  * Stdio relay of one native Chrome session. The launcher starts the MCP server with pipes and passes every message between the
- * client and the server, in order, as newline-delimited JSON. Two results change, and nothing else does:
+ * client and the server, in order, as newline-delimited JSON. Three things change, and nothing else does:
  *   - new_page without isolatedContext opens its page in the session's window (openTabInWindow). The page is found in
  *     Target.getTargets by its tag and recorded in `sessionWindow.tabs`, then its number is read from list_pages and
  *     navigate_page moves it to the URL, keeping the request's _meta. When the number is not found, the marked page is closed.
@@ -12,6 +12,7 @@
  *     A cancelled one is closed only when its page is the one new page at the time of the cancel and has the URL asked for.
  *   - A window that was closed by someone else is opened again, and that is reported on stderr.
  *   - list_pages names the pages this session opened.
+ *   - The answer to initialize carries the sign-in rule (SIGN_IN_RULE) at the end of its `instructions`.
  * While a new_page is being opened, tools/call messages from the client wait behind it. A waiting call the client cancelled is
  * dropped, and so is a waiting new_page once the client's input has ended. Everything else passes at once.
  * Answers to the relay's own requests never reach the client.
@@ -26,6 +27,13 @@ const OWN_ID_PREFIX = 'omc-relay:';
 const TARGET_WAIT_MS = 5_000;
 const PAGE_POLL_MS = 250;
 const LIST_MISS_LIMIT = 5;
+const SIGN_IN_RULE = [
+  'Sign-in pages: when a page shows a sign-in form, stop. Do not type, guess or look for a password, code or token, do not ask for one',
+  'in the chat, and do not go around the login. Ask the user to sign in once in a visible browser window, then take a fresh snapshot',
+  'and continue; if the form is still shown, say so and stop. With no visible window (the default profile is headless), tell the user',
+  'to set headless: false for this profile and restart Claude Code. Not for a sign-in or sign-up test with a test account the user',
+  'gave or the task creates: use only those values.',
+].join(' ');
 
 const keyOf = (id) => JSON.stringify(id);
 
@@ -83,6 +91,12 @@ const pause = (ms, signal) => sleep(ms, undefined, { signal }).catch(() => {});
 // A wait ends when `answers` answers have come and TARGET_WAIT_MS has passed since `startedAt`, both.
 const patienceOver = (answers, startedAt) => answers >= LIST_MISS_LIMIT && Date.now() - startedAt >= TARGET_WAIT_MS;
 
+// The answer to initialize with the sign-in rule added after the server's own instructions.
+function withSignInRule(result) {
+  const own = typeof result.instructions === 'string' && result.instructions !== '' ? `${result.instructions}\n\n` : '';
+  return { ...result, instructions: own + SIGN_IN_RULE };
+}
+
 // A tools/call that asks for a new page in this session's window.
 function isOpenable(message) {
   const args = message.params?.arguments ?? {};
@@ -93,7 +107,7 @@ function isOpenable(message) {
  * Relays the messages of one session between its client (`input`, `output`) and its server (`server`: a child process with
  * pipes for stdin and stdout). `sessionWindow` is `{ wsUrl, targetId, tabs }`: the window the session opened, and the array of
  * the pages it opened in it, which this relay fills and the launcher closes. With `sessionWindow` null every message is passed
- * on unchanged.
+ * on unchanged, except that the answer to initialize still carries the sign-in rule.
  *
  * Returns `{ drained }`, a promise that resolves once the server has exited and no new_page is being opened.
  */
@@ -406,10 +420,11 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
 
   const handle = (line) => {
     if (inputEnded) return;
-    const message = sessionWindow === null ? null : parse(line);
+    const message = parse(line);
     if (message?.method === 'notifications/cancelled') cancelRequest(message.params?.requestId);
-    // Only requests (tools/call with an id) wait behind a new_page. Notifications, ping and answers pass at once.
-    if (message?.method !== 'tools/call' || message.id === undefined) {
+    if (message?.method === 'initialize' && message.id !== undefined) clientPending.set(keyOf(message.id), { initialize: true });
+    // Only requests (tools/call with an id) wait behind a new_page, and only with a window. Notifications, ping and answers pass at once.
+    if (sessionWindow === null || message?.method !== 'tools/call' || message.id === undefined) {
       toServer(line);
       return;
     }
@@ -449,6 +464,11 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       return;
     }
     clientPending.delete(id);
+    if ('initialize' in pending) {
+      const answered = message.result !== null && typeof message.result === 'object';
+      toClient(answered ? JSON.stringify({ ...message, result: withSignInRule(message.result) }) : line);
+      return;
+    }
     if ('fallback' in pending) {
       toClient(line);
       track(finishFallback(pending, message.result ?? { isError: true }));

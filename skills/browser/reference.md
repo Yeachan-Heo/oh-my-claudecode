@@ -4,7 +4,7 @@ Setup, config, Firefox and own-Chrome details for `SKILL.md`. Load this file whe
 
 ## Setup
 
-The launcher looks for Chrome, Brave, Edge, Chromium or Chrome Canary on PATH and in install folders, then, on Linux only, in the Playwright browser cache (`$XDG_CACHE_HOME/ms-playwright` or `~/.cache/ms-playwright`); Opera last. On macOS and Windows a Playwright browser is used only when `PLAYWRIGHT_BROWSERS_PATH` names its folder as an absolute path; a relative value or `0` is an error. Set `CHROME_PATH` to a browser executable to choose one. It refuses a managed profile whose data dir is, lies in or contains a personal browser profile (Chrome, Chromium, Edge, Brave, Opera), also through a symlink. On Windows `enable` and `disable` run `claude.exe` or the npm `claude.cmd` shim from PATH.
+The launcher looks for Chrome, Brave, Edge, Chromium or Chrome Canary on PATH and in install folders, then, on Linux only, in the Playwright browser cache (`$XDG_CACHE_HOME/ms-playwright` or `~/.cache/ms-playwright`); Opera last. On macOS and Windows a Playwright browser is used only when `PLAYWRIGHT_BROWSERS_PATH` names its folder as an absolute path; a relative value or `0` is an error. Set `CHROME_PATH` to a browser executable to choose one. It refuses a managed profile whose data dir is, lies in or contains a personal browser profile (Chrome, Chromium, Edge, Brave, Opera), also through a symlink. On Windows `enable` and `disable` run `claude.exe` or the npm `claude.cmd` shim from PATH. The launcher needs Node.js 22 or newer and no npm package; on an older Node.js `enable` and `run` refuse and `doctor` reports it. `doctor --deep` also needs `@modelcontextprotocol/sdk`.
 
 ## Profiles
 
@@ -16,11 +16,13 @@ Profiles live under `browser.profiles`. There are two config files:
 Profile options:
 
 - `browser`: `"chrome"` (default) or `"firefox"`, see Firefox below.
-- `driver`: `"native"` (default) or `"playwright"`, see Drivers in [SKILL.md](SKILL.md).
+- `driver`: `"native"` (default) or `"playwright"`, see Drivers in [SKILL.md](SKILL.md). The native driver drives an installed browser and needs no Playwright package. Google officially supports only Chrome and Chrome for Testing. Edge, Brave, Chromium and Opera may work with the native driver; when one does not, set `"driver": "playwright"`. Set `"driver": "playwright"` to force Playwright.
 - `mode: "managed"` (default, Chrome only): the launcher starts Chrome with its own data directory and a DevTools port from 18800 to 18899. Chrome stops when the last Claude Code session using it ends.
-- `mode: "attach"` with `cdpUrl` (user config only): connect to a browser that is already running. `cdpUrl` may be an `http://host:port` base, a `ws://host:port/devtools/browser/...` WebSocket, or a bare `ws://host:port` root.
+- `mode: "attach"` with `cdpUrl` (user config only): connect to a browser that is already running. `cdpUrl` may be an `http://host:port` base, a `ws://host:port/devtools/browser/...` WebSocket, or a bare `ws://host:port` root. A `cdpUrl` may carry a query token, read literally from the user config: keep it out of git. Diagnostics mask token-like query values and userinfo.
 - `headless`, `allowedOrigins`, `storageState`, `dialogPolicy` (`must_respond` by default, `auto_dismiss`, `auto_accept`). `auto_accept` is refused for `mode: "attach"`.
 - `executablePath` (user config only): the browser this profile starts, in place of the one the search finds; it replaces `CHROME_PATH` for this profile. Not allowed with `browser: "firefox"` and `driver: "playwright"`: Playwright MCP runs its own Firefox build.
+
+All repositories share a profile's managed Chrome; its state is in `~/.omc/browser/.state`. Logins stay in the data directory of their profile name, so a profile with another name does not carry them over.
 
 ## Firefox
 
@@ -50,8 +52,8 @@ To attach to a browser you started yourself, start it with its own data director
 chrome --remote-debugging-port=9222 --user-data-dir=/path/to/separate/dir
 ```
 
-Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profile in the user config. Recent Chrome versions refuse remote debugging on the default data directory.
+Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profile in the user config. Recent Chrome versions refuse remote debugging on the default data directory. The dialog guard watches every tab of an attached browser, not only this agent's. Any dialog in your tabs is answered by the guard: under `must_respond` it is rejected after 300 seconds if nobody answers it, and `auto_dismiss` cancels it at once.
 
 ## Windows of a native Chrome session
 
-Each native Chrome session opens its own window at start and closes its pages and that window at its end. `new_page` opens its page in that window and moves it to the URL. A cancelled `new_page` closes its page at once: the server answers no cancelled call, so the relay does not wait for it. The page of a fallback that is cancelled, or whose client leaves before the answer, stays open, because the relay cannot tell it from a page of the user. A call the client cancels after its answer has reached it leaves its page open. In a browser the skill started, popups opened from the session's pages close with the session; in an attached browser they stay open. A page that a fallback `new_page` opened outside the window is closed at the end only when it is certain to be the session's.
+Each native Chrome session opens its own window at start and closes its pages and that window at its end. `new_page` opens its page in that window and moves it to the URL. A cancelled `new_page` closes its page at once: the server answers no cancelled call, so the relay does not wait for it. The page of a fallback that is cancelled, or whose client leaves before the answer, stays open, because the relay cannot tell it from a page of the user. A call the client cancels after its answer has reached it leaves its page open. In a browser the skill started, popups opened from the session's pages close with the session; in an attached browser they stay open. A page that a fallback `new_page` opened outside the window is closed at the end only when it is certain to be the session's. All sessions of one Chrome profile share one Chrome. A playwright-driver session shares the tabs of the others. Pages opened with `isolatedContext`, and pages `new_page` opens when the window cannot take them, are not in that window and not in the `list_pages` footer. A window the user closes is opened again on the next `new_page`.
