@@ -232,6 +232,9 @@ export const TeamPaths = {
   workerIdentity: (teamName: string, workerName: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/identity.json`,
 
+  providerState: (teamName: string, workerName: string) =>
+    `.omc/state/team/${teamName}/workers/${workerName}/provider-state.json`,
+
   workerAgentsMd: (teamName: string) =>
     `.omc/state/team/${teamName}/worker-agents.md`,
 

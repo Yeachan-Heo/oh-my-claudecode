@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
+import type { ProviderStateRecord } from '../provider-state.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
 import { currentProcessStartIdentity } from '../team-owner-epoch.js';
@@ -377,6 +378,68 @@ describe('team wait: idle teams and blocked workers', () => {
     const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'], timeoutMinutes: 40 });
 
     expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+});
+
+describe('team wait: waiting workers', () => {
+  const waitingState = (updatedAt: number): ProviderStateRecord => ({
+    schema_version: 1,
+    provider: 'codex',
+    source: 'hook',
+    launch_attempt_id: 'attempt-1',
+    state: 'waiting',
+    reason: 'permission',
+    updated_at: iso(updatedAt),
+  });
+
+  it('ends with worker_waiting at once, even while the idle pane of the waiting worker looks free', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', providerState: waitingState(T0) })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'] });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_waiting',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'waiting', task_ids: ['1'], new: true }],
+    });
+  });
+
+  it('does not end a wait with team_idle while a reported waiting worker has an idle pane', async () => {
+    seedWaitState({ reported: { [`waiting:worker-1:${iso(T0 - MINUTE)}`]: iso(T0) } });
+    const snap = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', providerState: waitingState(T0 - MINUTE) })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', kind: 'waiting', new: false }] });
+  });
+
+  it('ends with worker_blocked before worker_waiting, and lists both entries', async () => {
+    const snap = snapshotOf(
+      [
+        worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } }),
+        worker('worker-2', { providerState: waitingState(T0) }),
+      ],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_blocked',
+      waited_ms: 0,
+      workers: [
+        { worker: 'worker-1', kind: 'blocked', new: true },
+        { worker: 'worker-2', kind: 'waiting', new: true },
+      ],
+    });
   });
 });
 

@@ -5,7 +5,8 @@ import { tmpdir } from 'os';
 import { canonicalizeTeamConfigWorkers } from '../worker-canonicalization.js';
 import { awaitWorkerLaunchAcknowledgement, prepareWorkerLaunchAttempt } from '../worker-launch-ack.js';
 import { createTeamInstanceBinding, disposeTeamInstance, reserveTeamInstance } from '../team-instance.js';
-import { teamStateRoot } from '../state-paths.js';
+import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from '../leader-nudge-guidance.js';
 import { deriveWorkerAttention } from '../worker-attention.js';
 
 const TEAM_INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
@@ -1012,6 +1013,183 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       .rejects.toMatchObject({ code: 'ENOENT' });
     await expect(readFile(join(teamRoot, 'events.jsonl'), 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  describe('provider state file', () => {
+    const PROVIDER_ATTEMPT_ID = 'attempt-provider-state';
+
+    function providerRecord(state: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        schema_version: 1,
+        provider: 'codex',
+        source: 'hook',
+        launch_attempt_id: PROVIDER_ATTEMPT_ID,
+        state,
+        updated_at: new Date().toISOString(),
+        ...extra,
+      };
+    }
+
+    // One Codex worker with a launch attempt and, when given, its provider state file.
+    async function monitorCodexWorker(
+      prefix: string,
+      capture: string,
+      options: {
+        state?: Record<string, unknown>;
+        taskStatus?: 'pending' | 'in_progress';
+        assignedTasks?: string[];
+        withoutPane?: boolean;
+      } = {},
+    ) {
+      cwd = await mkdtemp(join(tmpdir(), prefix));
+      isolateFixtureRoot(cwd);
+      await writeConfigAndTask(options.taskStatus ?? 'in_progress', TEAM_INSTANCE_ID, true, 'codex');
+      const configPath = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+      const config = JSON.parse(await readFile(configPath, 'utf8')) as { workers: Array<Record<string, unknown>> };
+      const worker: Record<string, unknown> = { ...config.workers[0], launch_attempt_id: PROVIDER_ATTEMPT_ID };
+      if (options.assignedTasks) worker.assigned_tasks = options.assignedTasks;
+      if (options.withoutPane) delete worker.pane_id;
+      config.workers[0] = worker;
+      await writeFile(configPath, JSON.stringify(config), 'utf8');
+      if (options.state) {
+        await writeFile(absPath(cwd, TeamPaths.providerState('demo-team', 'worker-1')), JSON.stringify(options.state), 'utf8');
+      }
+      mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
+        { stdout: args[0] === 'capture-pane' ? capture : '', stderr: '' }
+      ));
+      const { monitorTeamV2 } = await import('../runtime-v2.js');
+      return monitorTeamV2('demo-team', cwd);
+    }
+
+    it('does not flag a working Codex worker whose pane shows the prompt', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-working-', '› \n', {
+        state: providerRecord('working'),
+      });
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'working', source: 'hook' });
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('reports a choice dialog the hook did not report as waiting', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-choice-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { state: providerRecord('working') },
+      );
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'waiting', reason: 'choice_dialog' });
+      expect(snapshot?.recommendations).toContain(
+        'Investigate worker-1: codex is waiting for an answer (choice_dialog); open its pane',
+      );
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('keeps a worker waiting on a permission question out of the silent list', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-permission-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { state: providerRecord('waiting', { reason: 'permission' }) },
+      );
+      if (!snapshot) throw new Error('monitorTeamV2 returned no snapshot');
+
+      expect(snapshot.nonReportingWorkers).toEqual([]);
+      expect(snapshot.recommendations).toContain(
+        'Investigate worker-1: codex is waiting for an answer (permission); open its pane',
+      );
+      const guidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snapshot));
+      expect(guidance.nextAction).not.toBe('launch-new-team');
+    });
+
+    it('names a waiting worker without a reason, even when it has no task', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-no-task-wait-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { state: providerRecord('waiting'), taskStatus: 'pending', assignedTasks: [] },
+      );
+
+      expect(snapshot?.recommendations).toContain('Investigate worker-1: codex is waiting for an answer; open its pane');
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('returns a waiting worker to working when its pane is busy without a dialog', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-resumed-',
+        '• Running tests (esc to interrupt)\n› \n',
+        { state: providerRecord('waiting', { reason: 'permission' }) },
+      );
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'working' });
+      expect(snapshot?.workers[0]?.providerState).not.toHaveProperty('reason');
+      expect(snapshot?.recommendations).toEqual([]);
+    });
+
+    it.each([
+      ['a background terminal', '› \n  1 background terminal running\n'],
+      ['an interrupt hint', '• Running tests (esc to interrupt)\n› \n'],
+    ])('does not flag an idle record while the pane shows %s', async (_label, capture) => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-busy-idle-', capture, {
+        state: providerRecord('idle'),
+      });
+
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('flags an idle record whose pane shows neither a prompt nor work', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-idle-quiet-', 'loose output\n', {
+        state: providerRecord('idle'),
+      });
+
+      expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+    });
+
+    it('reports a failed turn with its reason and does not flag the silent worker', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-failed-', '› \n', {
+        state: providerRecord('failed', { reason: 'usage_limit_exceeded' }),
+      });
+
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+      expect(snapshot?.recommendations).toContain(
+        'Investigate worker-1: the last codex turn failed (usage_limit_exceeded)',
+      );
+    });
+
+    it('does not name a failed turn for a worker with no task', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-failed-no-task-', '› \n', {
+        state: providerRecord('failed', { reason: 'usage_limit_exceeded' }),
+        taskStatus: 'pending',
+        assignedTasks: [],
+      });
+
+      expect(snapshot?.recommendations.some((line) => line.includes('turn failed'))).toBe(false);
+    });
+
+    it('treats a working record older than the stale window as unknown', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-stale-', '› \n', {
+        state: providerRecord('working', { updated_at: new Date(Date.now() - 11 * 60_000).toISOString() }),
+      });
+
+      expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
+      expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+    });
+
+    it('ignores a state file written for another launch attempt', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-other-attempt-', '› \n', {
+        state: providerRecord('working', { launch_attempt_id: 'attempt-earlier' }),
+      });
+
+      expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
+      expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+    });
+
+    it('gives a worker without a pane no provider state', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-no-pane-', '› \n', {
+        state: providerRecord('working'),
+        withoutPane: true,
+      });
+
+      expect(snapshot?.workers[0]).toMatchObject({ alive: false });
+      expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
+    });
   });
 
   describe('phase inference with OMC_TEAM_PHASE_STRICT_FAILURES', () => {

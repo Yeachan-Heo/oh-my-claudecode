@@ -37,6 +37,7 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
 });
 
 import { NudgeTracker, DEFAULT_NUDGE_CONFIG, capturePane, isPaneIdle, type NudgeAuthority } from '../idle-nudge.js';
+import type { ProviderStateRecord } from '../provider-state.js';
 import {
   sendToWorker,
   captureOwnedTeamPane,
@@ -70,6 +71,19 @@ const ACTIVE_PANE_CONTENT = [
 
 /** Empty pane (just started, not yet ready) */
 const EMPTY_PANE_CONTENT = '';
+
+/** A provider state record for one launch attempt, written just now unless overridden. */
+function providerState(overrides: Partial<ProviderStateRecord>): ProviderStateRecord {
+  return {
+    schema_version: 1,
+    provider: 'codex',
+    source: 'hook',
+    launch_attempt_id: 'attempt-1',
+    state: 'working',
+    updated_at: new Date().toISOString(),
+    ...overrides,
+  };
+}
 
 const TEST_TMUX_IDENTITY = {
   socket_path: '/tmp/idle-nudge.sock',
@@ -329,6 +343,75 @@ describe('NudgeTracker', () => {
     expect(nudged).toEqual(['%3']);
     expect(vi.mocked(sendToWorker)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(sendToWorker)).toHaveBeenCalledWith('test-session', '%3', DEFAULT_NUDGE_CONFIG.message, TEST_TMUX_IDENTITY);
+  });
+
+  it('keeps a usage-limit failure from using up the nudge count', async () => {
+    // Before getProviderState existed, the first scan nudged this idle pane, so the first assertion fails.
+    mockCaptureOutput(IDLE_PANE_CONTENT);
+    const tracker = new NudgeTracker({ delayMs: 0, maxCount: 1 });
+    let state = providerState({ state: 'failed', reason: 'usage_limit_exceeded' });
+    const authority: NudgeAuthority = { ...TEST_AUTHORITY, getProviderState: async () => state };
+
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual([]);
+    expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
+    expect(tracker.totalNudges).toBe(0);
+
+    // With maxCount 1, a count consumed by the blocked scans would skip this nudge.
+    state = providerState({ state: 'failed', reason: 'provider_error' });
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual(['%2']);
+    expect(tracker.totalNudges).toBe(1);
+  });
+
+  it.each<[string, Partial<ProviderStateRecord>, string]>([
+    ['a fresh working record over an open choice dialog', { state: 'working' }, '› 1. Yes\n  2. No'],
+    ['a waiting record with a permission reason over an idle prompt', { state: 'waiting', reason: 'permission' }, '> '],
+  ])('does not nudge a pane held by %s', async (_label, overrides, capture) => {
+    // Before getProviderState existed, these idle-looking screens were nudged on the first scan with delayMs 0.
+    mockCaptureOutput(capture);
+    const tracker = new NudgeTracker({ delayMs: 0 });
+    const authority: NudgeAuthority = {
+      ...TEST_AUTHORITY,
+      getProviderState: async () => providerState(overrides),
+    };
+
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual([]);
+    expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
+    expect(tracker.totalNudges).toBe(0);
+  });
+
+  it('nudges an idle pane whose working record the hook never closed', async () => {
+    // Guard: the old code also nudged here, and this keeps the stale-record rule from holding nudges forever.
+    mockCaptureOutput(IDLE_PANE_CONTENT);
+    const tracker = new NudgeTracker({ delayMs: 0 });
+    const authority: NudgeAuthority = {
+      ...TEST_AUTHORITY,
+      getProviderState: async () => providerState({
+        state: 'working',
+        updated_at: new Date(Date.now() - 11 * 60_000).toISOString(),
+      }),
+    };
+
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual(['%2']);
+  });
+
+  it('still nudges an idle pane when reading the provider state throws', async () => {
+    // Guard: the old code never read provider state, so it nudged here too; the new read must not stop nudging.
+    mockCaptureOutput(IDLE_PANE_CONTENT);
+    const tracker = new NudgeTracker({ delayMs: 0 });
+    const authority: NudgeAuthority = {
+      ...TEST_AUTHORITY,
+      getProviderState: async () => {
+        throw new Error('provider state unreadable');
+      },
+    };
+
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual(['%2']);
+    expect(tracker.totalNudges).toBe(1);
   });
 
   it('uses custom nudge message', async () => {
