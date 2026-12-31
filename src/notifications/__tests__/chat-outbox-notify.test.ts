@@ -191,6 +191,7 @@ describe("notify() with the chat queue", () => {
     expect(queueFiles()).toHaveLength(1);
     expect(spawned.calls).toEqual([true]);
 
+    telegram.answer = () => ({ status: 200, body: '{"ok":true,"result":{"message_id":77}}' });
     const report = await runLater();
 
     expect(telegram.bodies).toHaveLength(2);
@@ -289,7 +290,7 @@ describe("notify() with the chat queue", () => {
     expect(spawned.calls).toEqual([]);
   });
 
-  // Fails today: nothing is queued, so the unsent part is never sent again.
+  // A 503 stops the series before part two: only that part is queued, the part already sent is not.
   it("queues only the unsent parts of a split message", async () => {
     process.env.OMC_CHANNEL_MEDIA = "1";
     telegram.answer = (_body, n) =>
