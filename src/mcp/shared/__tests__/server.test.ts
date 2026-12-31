@@ -824,6 +824,33 @@ describe('SharedMcpServer', () => {
     expect(textOf(await a.waitFor((msg) => msg.id === 1))).toBe('between');
   });
 
+  it('a call queued for a start is not sent to a child that exits before it answers initialize', async () => {
+    const h = harness({
+      configure: (child, index) => {
+        child.silent = index === 0;
+      },
+    });
+    const a = h.connect();
+    a.send(echo(1, 'queued'));
+    await tick(5);
+    const first = h.children[0];
+    if (first === undefined) throw new Error('child expected');
+    // The child exits, then answers initialize inside the drain window: the queued call must not go to it.
+    first.emit('exit', 1, null);
+    const initId = first.received.find((msg) => msg.method === 'initialize')?.id;
+    if (typeof initId !== 'number') throw new Error('initialize expected');
+    first.reply(initId, DEFAULT_INIT);
+    await tick(5);
+    expect(first.received.some((msg) => msg.method === 'tools/call')).toBe(false);
+    expect(a.received.some((msg) => msg.id === 1)).toBe(false);
+
+    // The drain window ends and the exited child is released: the call runs on the next child.
+    vi.advanceTimersByTime(1000);
+    await h.ready(1);
+    expect(textOf(await a.waitFor((msg) => msg.id === 1))).toBe('queued');
+    expect(first.received.some((msg) => msg.method === 'tools/call')).toBe(false);
+  });
+
   it('run() ends only after a child abandoned for not answering initialize has exited', async () => {
     const h = harness({
       configure: (child) => {

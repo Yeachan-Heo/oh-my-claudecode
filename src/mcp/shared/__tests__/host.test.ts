@@ -16,10 +16,11 @@ import {
 } from '../host.js';
 
 const linkFault = vi.hoisted(() => {
-  const state = { code: null as string | null };
+  const state = { code: null as string | null, afterRead: null as (() => void) | null };
   const withLinkFault = async (importOriginal: () => Promise<Record<string, unknown>>) => {
     const actual = await importOriginal();
     const realLinkSync = actual.linkSync as (existing: string, path: string) => void;
+    const realReadFileSync = actual.readFileSync as (...args: unknown[]) => unknown;
     return {
       ...actual,
       linkSync: (existing: string, path: string) => {
@@ -27,6 +28,14 @@ const linkFault = vi.hoisted(() => {
           throw Object.assign(new Error(`${state.code}: link refused, link '${path}'`), { code: state.code });
         }
         return realLinkSync(existing, path);
+      },
+      // Runs a hook once, after a read has returned its data: the next read then sees what the hook wrote.
+      readFileSync: (...args: unknown[]) => {
+        const data = realReadFileSync(...args);
+        const hook = state.afterRead;
+        state.afterRead = null;
+        hook?.();
+        return data;
       },
     };
   };
@@ -44,6 +53,7 @@ const uid = process.getuid?.() ?? 0;
 let home: string;
 const servers: net.Server[] = [];
 const socketPaths: string[] = [];
+const ownDirs: string[] = [];
 
 function definition(): ResolvedSharedDefinition {
   return { program: process.execPath, args: [], cwd: tmpdir(), env: {}, fingerprintEnv: {} };
@@ -88,6 +98,8 @@ beforeEach(() => {
 
 afterEach(() => {
   linkFault.state.code = null;
+  linkFault.state.afterRead = null;
+  for (const dir of ownDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   for (const server of servers.splice(0)) {
     server.close();
     server.closeAllConnections();
@@ -121,6 +133,24 @@ describe.skipIf(!POSIX)('shared MCP host', () => {
         expect(loadSharedKey().equals(key)).toBe(true);
       },
     );
+
+    it('waits for a key file that a parallel process is still filling', () => {
+      const keyPath = join(home, 'mcp-shared.key');
+      const key = Buffer.alloc(32, 7);
+      // The fallback creates the key file empty; the parallel process fills it right after this read has seen it empty.
+      writeFileSync(keyPath, '');
+      linkFault.state.afterRead = () => {
+        writeFileSync(keyPath, key);
+      };
+
+      expect(loadSharedKey().equals(key)).toBe(true);
+    });
+
+    it('refuses a key file that stays empty', () => {
+      writeFileSync(join(home, 'mcp-shared.key'), '');
+
+      expect(() => loadSharedKey()).toThrow(SharedMcpError);
+    });
 
     it('creates no key when the link fails for another reason', () => {
       linkFault.state.code = 'EIO';
@@ -255,15 +285,17 @@ describe.skipIf(!POSIX)('shared MCP host', () => {
     });
 
     it('refuses a parent directory that is a link before it touches any file under it', async () => {
-      const runtime = join(home, 'runtime');
-      mkdirSync(runtime, { mode: 0o700 });
-      chmodSync(runtime, 0o700);
+      // A short directory of its own. A long temporary path would send the socket to /tmp/omc-<uid>, the real shared
+      // directory, and this test must never replace that.
+      const runtime = mkdtempSync(join('/tmp', 'omc-rt-'));
+      ownDirs.push(runtime);
       vi.stubEnv('XDG_RUNTIME_DIR', runtime);
       const target = targetOf();
       const hash = sharedDefinitionHash(target.key, target.name, target.definition);
       const paths = resolveSharedPaths(hash);
       // The innermost parent: the directory of this protocol version sits in it.
       const parent = paths.parents[paths.parents.length - 1];
+      expect(parent.startsWith(runtime)).toBe(true);
       const planted = join(home, 'planted');
       mkdirSync(join(planted, `v${MCP_SHARED_PROTOCOL_VERSION}`), { recursive: true, mode: 0o755 });
       chmodSync(planted, 0o755);

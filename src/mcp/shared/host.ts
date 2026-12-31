@@ -29,6 +29,11 @@ const HANDSHAKE_TIMEOUT_MS = 5_000;
 const LOCK_TIMEOUT_MS = 10_000;
 const START_TIMEOUT_MS = 120_000;
 const START_POLL_MS = 50;
+/** How long an empty key file is waited for: publishKey creates it empty before it fills it, where hard links are refused. */
+const KEY_WAIT_MS = 1_000;
+const KEY_POLL_MS = 20;
+/** The cell that Atomics.wait sleeps on. The key is read in sync code, so the wait is sync too. */
+const keyPollCell = new Int32Array(new SharedArrayBuffer(4));
 
 /** A refusal that a retry does not fix: another user's socket, another protocol version, no Unix sockets. */
 export class SharedMcpError extends Error {
@@ -100,18 +105,23 @@ function ensurePrivateDir(dir: string): void {
   fs.chmodSync(dir, 0o700);
 }
 
+/** Reads the key at keyPath, or returns null when there is none. An empty file is still being written, so it is polled for KEY_WAIT_MS. */
 function readKeyIfPresent(keyPath: string): Buffer | null {
-  let key: Buffer;
-  try {
-    key = fs.readFileSync(keyPath);
-  } catch (error) {
-    if (codeOf(error) === 'ENOENT') return null;
-    throw error;
+  const deadline = Date.now() + KEY_WAIT_MS;
+  for (;;) {
+    let key: Buffer;
+    try {
+      key = fs.readFileSync(keyPath);
+    } catch (error) {
+      if (codeOf(error) === 'ENOENT') return null;
+      throw error;
+    }
+    if (key.length === KEY_BYTES) return key;
+    if (key.length !== 0 || Date.now() >= deadline) {
+      throw new SharedMcpError(`${keyPath} does not hold a valid key; remove it to create a new one.`);
+    }
+    Atomics.wait(keyPollCell, 0, 0, KEY_POLL_MS);
   }
-  if (key.length !== KEY_BYTES) {
-    throw new SharedMcpError(`${keyPath} does not hold a valid key; remove it to create a new one.`);
-  }
-  return key;
 }
 
 // Errno codes meaning the filesystem has no hard links (DrvFs, exFAT, some shares).

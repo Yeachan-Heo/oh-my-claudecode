@@ -393,6 +393,39 @@ describe.skipIf(process.platform === 'win32')('bridge', () => {
     expect(second.sent[0]).toMatchObject({ id: REPLAY_ID });
   });
 
+  it('does not forward a refusal without an id to the client, and retries after 1 s, then after 2 s', async () => {
+    const refusal = { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'too many sessions' } };
+    const first = connection();
+    const second = connection();
+    const third = connection();
+    const { open, times } = scriptedOpen(first.socket, second.socket, third.socket);
+    const bridge = await startInitialized(open, first);
+    const received = bridge.received.length;
+
+    first.reply(refusal);
+    await run(0);
+    expect(bridge.received).toHaveLength(received);
+    first.break();
+    await run(0);
+
+    await run(999);
+    expect(times).toHaveLength(1);
+    await run(1);
+    expect(times).toHaveLength(2);
+
+    second.reply(refusal);
+    await run(0);
+    second.break();
+    await run(1_999);
+    expect(times).toHaveLength(2);
+    await run(1);
+    expect(times).toHaveLength(3);
+    await run(0);
+    expect(third.sent[0]).toMatchObject({ id: REPLAY_ID });
+    expect(bridge.received).toHaveLength(received);
+    expect(bridge.outcome).toBeUndefined();
+  });
+
   it('answers a queued request with an error when no connection is made in time', async () => {
     const first = connection();
     const { open } = scriptedOpen(first.socket, 'hang');
