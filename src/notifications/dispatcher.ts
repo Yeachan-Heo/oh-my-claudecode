@@ -1342,24 +1342,24 @@ export async function sendWebhook(
         });
 
     if (!response.ok) {
-      if (outbox && shouldQueueWebhookStatus(response.status)) {
-        queueWebhook(requestId, config, body, createdAt, payload.sessionId);
-      }
+      const queued = outbox && shouldQueueWebhookStatus(response.status) && queueWebhook(requestId, config, body, createdAt, payload.sessionId);
       return {
         platform: "webhook",
         success: false,
         error: `HTTP ${response.status}`,
+        ...(queued ? { queued: true as const } : {}),
       };
     }
 
     if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
-    if (outbox) queueWebhook(requestId, config, body, createdAt, payload.sessionId);
+    const queued = outbox && queueWebhook(requestId, config, body, createdAt, payload.sessionId);
     return {
       platform: "webhook",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
+      ...(queued ? { queued: true as const } : {}),
     };
   }
 }
@@ -1375,14 +1375,14 @@ function queueWebhook(
   body: Record<string, unknown>,
   createdAt: string,
   sessionId: string,
-): void {
-  if (config.retry === false) return;
+): boolean {
+  if (config.retry === false) return false;
   // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
   // delivery queued without them would be refused on every try and expire silently.
-  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
+  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return false;
   const queued = maskedQueueBody(body);
-  if (queued === undefined) return;
-  queueDelivery(requestId, {
+  if (queued === undefined) return false;
+  return queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",

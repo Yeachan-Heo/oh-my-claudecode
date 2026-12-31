@@ -8,7 +8,7 @@
 import { request as httpsRequest } from 'https';
 import { telegramApiRequestOptions } from './dispatcher.js';
 import { redactTokens } from './redact.js';
-import { httpRetry, SendNetworkError, slackRetry, type RetryHint } from './send-failure.js';
+import { httpRetry, networkRetry, SendNetworkError, slackRetry, type RetryHint } from './send-failure.js';
 
 export interface HttpRequest {
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT';
@@ -93,13 +93,28 @@ function telegramCall(request: HttpRequest): Promise<HttpResponse> {
 }
 
 async function fetchCall(request: HttpRequest): Promise<HttpResponse> {
-  const response = await fetch(request.url, {
-    method: request.method,
-    headers: request.headers,
-    body: request.bytes ?? request.body,
-    signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
-  });
-  return { status: response.status, body: await response.text(), retryAfter: response.headers?.get('retry-after') ?? undefined };
+  let response: Response;
+  try {
+    response = await fetch(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: request.bytes ?? request.body,
+      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new SendNetworkError(error instanceof Error ? error.message : String(error), networkRetry(error));
+  }
+  try {
+    return { status: response.status, body: await response.text(), retryAfter: response.headers?.get('retry-after') ?? undefined };
+  } catch (error) {
+    // The platform answered the request, so the message may already be in the chat.
+    throw new SendNetworkError(error instanceof Error ? error.message : String(error), { delivered: 'unknown' });
+  }
+}
+
+/** Retry hint for a body that did not parse: a successful status may already have accepted the request. */
+function malformedReplyRetry(status: number, response: HttpResponse): RetryHint | undefined {
+  return httpRetry(status, response) ?? (status >= 200 && status < 300 ? { delivered: 'unknown' } : undefined);
 }
 
 interface TelegramReply {
@@ -137,7 +152,7 @@ export function telegramDestination(config: { botToken: string; chatId: string }
     try {
       reply = JSON.parse(response.body) as TelegramReply;
     } catch {
-      throw new ChannelApiError(`telegram ${method}: HTTP ${response.status}`, httpRetry(response.status, response));
+      throw new ChannelApiError(`telegram ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
     }
     if (response.status < 200 || response.status >= 300 || reply.ok !== true) {
       throw new ChannelApiError(`telegram ${method}: ${reply.description ?? `HTTP ${response.status}`}`, httpRetry(response.status, response));
@@ -223,7 +238,7 @@ export function slackDestination(config: { botToken: string; channelId: string }
     try {
       reply = JSON.parse(response.body) as SlackReply;
     } catch {
-      throw new ChannelApiError(`slack ${method}: HTTP ${response.status}`, httpRetry(response.status, response));
+      throw new ChannelApiError(`slack ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
     }
     if (response.status < 200 || response.status >= 300 || reply.ok !== true) {
       throw new ChannelApiError(`slack ${method}: ${reply.error ?? `HTTP ${response.status}`}`, slackRetry(reply.error, response.retryAfter) ?? httpRetry(response.status, response));
