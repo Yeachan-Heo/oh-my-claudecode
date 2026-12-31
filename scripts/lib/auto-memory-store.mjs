@@ -84,10 +84,21 @@ function primaryCheckoutOf(entry, checkout) {
   }
 }
 
-// The name of a project directory: its basename and a hash of its real path, so two projects with one name stay apart.
-function projectNameOf(project) {
-  const hash = createHash('sha256').update(realPathOf(project)).digest('hex').slice(0, 16);
+// The name of a project directory: its basename and a hash of the given path text, so two projects with one name stay apart.
+function nameFrom(project, hashed) {
+  const hash = createHash('sha256').update(hashed).digest('hex').slice(0, 16);
   return `${basename(resolve(project)).replace(/[^A-Za-z0-9_-]/g, '_')}-${hash}`;
+}
+
+// The name of a project directory: hashed by its real path.
+function projectNameOf(project) {
+  return nameFrom(project, realPathOf(project));
+}
+
+// The name a project directory had while it lived at `oldPath`. The old path may be gone or a link to the new folder, so its real path
+// cannot be used: the name hashes the path text, which is what projectNameOf hashes for a path that is its own real path.
+export function movedProjectName(oldPath) {
+  return nameFrom(oldPath, resolve(oldPath));
 }
 
 // The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf.
@@ -96,7 +107,7 @@ export function autoMemoryDir(omcRoot, project) {
 }
 
 // The consent to the autonomous memory, one entry per project: { "<project name>": true } in <Claude config dir>/.omc/auto-memory-consent.json.
-// Only `consent on` (the user's yes in omc-setup) writes an entry, and `consent off` removes it.
+// Only `consent on` (the user's yes in omc-setup) and `omc memory relocate` (for a moved project) write an entry, and `consent off` removes it.
 const CONSENT_FILE = 'auto-memory-consent.json';
 const consentFile = () => join(getOmcConfigDir(), CONSENT_FILE);
 
@@ -109,13 +120,29 @@ function readConsent() {
   }
 }
 
+function writeConsent(entries) {
+  mkdirSync(dirname(consentFile()), { recursive: true });
+  atomicWriteFileSync(consentFile(), `${JSON.stringify(entries, null, 2)}\n`);
+}
+
 export function setConsent(cwd, on) {
   const entries = readConsent();
   const name = projectNameOf(autoMemoryProjectOf(cwd));
   if (on) entries[name] = true;
   else delete entries[name];
-  mkdirSync(dirname(consentFile()), { recursive: true });
-  atomicWriteFileSync(consentFile(), `${JSON.stringify(entries, null, 2)}\n`);
+  writeConsent(entries);
+}
+
+// Gives the consent of a moved project to its new name: the project at `oldPath` had consent and the new name has no entry yet. The old
+// entry stays. Returns whether the new name got consent; with `dryRun` it returns the same answer and writes nothing.
+export function carryConsent(oldPath, project, { dryRun = false } = {}) {
+  const entries = readConsent();
+  const name = projectNameOf(project);
+  if (entries[movedProjectName(oldPath)] !== true || Object.hasOwn(entries, name)) return false;
+  if (dryRun) return true;
+  entries[name] = true;
+  writeConsent(entries);
+  return true;
 }
 
 // The switch of the autonomous memory for the project of `cwd`. OMC_AUTO_MEMORY=0 or false turns it off for every project. OMC_AUTO_MEMORY=1

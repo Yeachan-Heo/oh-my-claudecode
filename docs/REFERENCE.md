@@ -1380,6 +1380,23 @@ omc memory changes --clear [--project <dir>]
 - Where the project settings or the switch of Claude Code keep the memory elsewhere (`autoMemoryDirectory`, `autoMemoryEnabled`), nothing is recorded for the project.
 - Recorded text, also text you deleted on purpose, stays on this computer. Changes older than 90 days are never listed or undone; with `OMC_MEMORY_HISTORY=1` the next Claude Code event in this project removes them from disk, at most once a day. `--clear` removes all recorded changes of the project at once, the ones younger than 90 days too.
 
+### `omc memory relocate`
+
+```bash
+omc memory relocate [--dry-run] [--project <dir>]
+omc memory relocate --from <old path> [--dry-run] [--project <dir>]
+omc memory relocate --dismiss [--project <dir>]
+```
+
+- Copies the memory of this project from the path it had before a rename or move: Claude Code's memory files (top-level `*.md`), the OMC project memory, the notepad, wiki pages, plans, backups, the events database, and the automatic memory store (with its consent). Earlier conversations are not copied; `claude --resume <id>` finds them from any folder.
+- Without `--from`, OMC uses the old paths it noticed; it notices a move only with `OMC_PROJECT_MOVE=1`. `--from <old path>` names the old path by hand and works without the switch. It refuses an old path that still exists as a folder of its own (a copy, not a move).
+- Nothing is overwritten and nothing is removed from the old place. A file that is in both places keeps the current text; `MEMORY.md` gets the lines of the old file that the new one lacks, added at its end. A file that differs is kept and its old path is printed. The events database is copied only when the new state has none.
+- Several old paths are used newest first, so the newest copy of a file wins.
+- `--dry-run` prints the same decisions and writes nothing, also no history and no consent. `--dismiss` stops the offer for that move in both directions.
+- With `OMC_MEMORY_HISTORY=1` the copies and merges are recorded as one change, so `omc memory changes --undo <id>` takes them back; the old history is merged into the new one.
+- Run state, logs and indexes under the old OMC state path are not copied; the command names that path.
+- Open sessions read the copied memory after `/clear` or a restart.
+
 ### `omc session stuck`
 
 ```bash
