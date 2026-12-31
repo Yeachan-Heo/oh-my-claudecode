@@ -276,9 +276,16 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
 
 import { containerNameFor } from '../container-launch.js';
 import { scaleDown, scaleUp } from '../scaling.js';
-import type { TeamConfig, TeamScaleUpAttempt } from '../types.js';
+import type { TeamConfig, TeamScaleUpAttempt, TeamSleepState } from '../types.js';
 
 const TEAM_INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
+const SLEEP_STATE: TeamSleepState = {
+  phase: 'asleep',
+  reason: 'user',
+  owner: { pid: 4321, process_started_at: 'linux:4321' },
+  requested_at: '2026-12-31T07:00:00.000Z',
+  updated_at: '2026-12-31T07:00:00.000Z',
+};
 const FIXTURE_LAUNCH_DESCRIPTOR = {
   schema_version: 1 as const,
   provider: 'claude' as const,
@@ -1087,6 +1094,74 @@ describe('scaleUp duplicate worker guard', () => {
     expect(tmuxUtilsMocks.tmuxSpawn.mock.calls.some(([args]) => args[0] === 'split-window')).toBe(false);
   });
 
+  it('refuses a scale-up of a sleeping team before any fence, worktree, or pane is created', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled', sleep: SLEEP_STATE });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    // Reason: before the change nothing read the sleep field, so the fence was written and a pane was split for the sleeping team.
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(tmuxUtilsMocks.tmuxSpawn.mock.calls.some(([args]) => args[0] === 'split-window')).toBe(false);
+    expect(teamOpsMocks.teamWriteWorkerIdentity).not.toHaveBeenCalled();
+    expect((config as TeamConfig & { active_scale_up?: unknown }).active_scale_up).toBeUndefined();
+  });
+
+  it('refuses a scale-up when the sleep begins between the unlocked read and the locked re-read', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    // The first (unlocked) read sees an awake team; the sleep is recorded before the locked re-read.
+    let reads = 0;
+    monitorMocks.migrateTeamConfigRevision.mockImplementation(async () => {
+      reads += 1;
+      if (reads === 1) {
+        const snapshot = config;
+        config = { ...config, state_revision: 5, sleep: SLEEP_STATE };
+        return { config: snapshot, stateRevision: 4 };
+      }
+      return { config, stateRevision: config.state_revision ?? 0 };
+    });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    // Reason: the locked re-check before the change tested active_recovery and active_scale_down only, so the fence was written here.
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect((config as TeamConfig & { active_scale_up?: unknown }).active_scale_up).toBeUndefined();
+    expect(tmuxUtilsMocks.tmuxSpawn.mock.calls.some(([args]) => args[0] === 'split-window')).toBe(false);
+  });
+
+  it('releases the reservation and splits no pane when the sleep begins after the fence and before effects', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    let saves = 0;
+    monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
+      if ((config.state_revision ?? 0) !== expectedRevision) return false;
+      config = nextConfig;
+      saves += 1;
+      // The first save writes the reservation; the sleep is recorded right after it.
+      if (saves === 1) config = { ...config, state_revision: (config.state_revision ?? 0) + 1, sleep: SLEEP_STATE };
+      return true;
+    });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    // Reason: the effects step before the change did not read the sleep field, so it went on to split a pane.
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect((config as TeamConfig & { active_scale_up?: unknown }).active_scale_up).toBeUndefined();
+    expect(config.workers.map(worker => worker.name)).toEqual(['worker-1']);
+    expect(tmuxUtilsMocks.tmuxSpawn.mock.calls.some(([args]) => args[0] === 'split-window')).toBe(false);
+  });
+
+  it('scales up a team without a sleep field as before', async () => {
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
+    expect('sleep' in config).toBe(false);
+  });
+
   it('rolls back scale-up effects when manifest projection fails before config commit', async () => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
     monitorMocks.saveTeamConfigAtRevision.mockImplementation(async (nextConfig: TeamConfig, expectedRevision: number) => {
@@ -1637,6 +1712,95 @@ describe('scaleUp duplicate worker guard', () => {
     expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'scale_down_fence_lost_before_effects' });
     expect(teamOpsMocks.writeAtomic).toHaveBeenCalledWith(expect.stringContaining('scaling-rollback'),
       expect.stringContaining('scale_down_fence_lost_before_effects'));
+  });
+
+  it('refuses a scale-down of a sleeping team before any drain request, pane change, or fence write', async () => {
+    config = makeConfig({ state_revision: 4, worker_count: 2, sleep: SLEEP_STATE,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 25 },
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    // Reason: before the change the sleep field was not read, so the drain fence was written and the drain requested.
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(teamOpsMocks.teamReadWorkerStatus).not.toHaveBeenCalled();
+    expect(tmuxSessionMocks.killWorkerPanes).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toBeUndefined();
+  });
+
+  it('refuses a scale-down when the sleep begins between the unlocked read and the locked re-read', async () => {
+    config = makeConfig({ state_revision: 4, worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+    });
+    // The first (unlocked) read sees an awake team; the sleep is recorded before the locked re-read.
+    let reads = 0;
+    teamOpsMocks.teamReadConfig.mockImplementation(async () => {
+      reads += 1;
+      const snapshot = config;
+      if (reads === 1) config = { ...config, state_revision: 5, sleep: SLEEP_STATE };
+      return snapshot;
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 25 },
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    // Reason: the locked re-check before the change did not read the sleep field, so the drain fence was written here.
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(teamOpsMocks.teamReadWorkerStatus).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toBeUndefined();
+  });
+
+  it('releases the drain fence without marking it failed when the sleep begins during the drain', async () => {
+    config = makeConfig({ state_revision: 4, worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+    });
+    let slept = false;
+    teamOpsMocks.teamReadWorkerStatus.mockImplementation(async () => {
+      if (!slept) {
+        slept = true;
+        config = { ...config, state_revision: (config.state_revision ?? 0) + 1, sleep: SLEEP_STATE };
+      }
+      return { state: 'idle', updated_at: new Date().toISOString() };
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 25 },
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    // Reason: before the change the effects step ignored the sleep and went on to remove worker-2.
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(config.active_scale_down).toBeUndefined();
+    expect(config.workers.map(worker => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(tmuxSessionMocks.killWorkerPanes).not.toHaveBeenCalled();
+    expect(teamOpsMocks.writeAtomic).not.toHaveBeenCalledWith(expect.stringContaining('scaling-rollback'), expect.anything());
+  });
+
+  it('installs the drain fence for a team without a sleep field as before', async () => {
+    config = makeConfig({ state_revision: 4, worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).not.toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(monitorMocks.saveTeamConfigAtRevision.mock.calls.some(([next]) => next?.active_scale_down?.phase === 'draining')).toBe(true);
+    expect('sleep' in config).toBe(false);
   });
 
   it('removes the pane trees saved before the drain request when the scale down stops before it terminates any provider', async () => {
