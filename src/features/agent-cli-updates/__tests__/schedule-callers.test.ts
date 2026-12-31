@@ -1,5 +1,5 @@
 import { execFileSync, type SpawnOptions } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -38,6 +38,17 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
+// The callers schedule the check without a module path. This path stands in for the built module: the detached child is a
+// fake spawn, so the path is never imported.
+vi.mock('../check.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../check.js')>();
+  return {
+    ...actual,
+    scheduleAgentCliCheck: (options: Parameters<typeof actual.scheduleAgentCliCheck>[0] = {}) =>
+      actual.scheduleAgentCliCheck({ checkPath: '/fake/dist/features/agent-cli-updates/check.js', ...options }),
+  };
+});
+
 const ENV_NAMES = ['CLAUDE_CONFIG_DIR', 'OMC_AGENT_CLI_UPDATE_CHECK', 'OMC_HOOK_BACKGROUND_CHILD'] as const;
 
 describe('agent CLI version check scheduled by omc team start', () => {
@@ -52,8 +63,8 @@ describe('agent CLI version check scheduled by omc team start', () => {
       saved[name] = process.env[name];
       delete process.env[name];
     }
-    const configDir = mkdtempSync(join(tmpdir(), 'agent-cli-callers-config-'));
-    const workspace = mkdtempSync(join(tmpdir(), 'agent-cli-callers-team-'));
+    const configDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'agent-cli-callers-config-')));
+    const workspace = realpathSync.native(mkdtempSync(join(tmpdir(), 'agent-cli-callers-team-')));
     dirs.push(configDir, workspace);
     execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'ignore' });
     process.chdir(workspace);
@@ -91,13 +102,26 @@ describe('agent CLI version check scheduled by omc team start', () => {
     process.env.OMC_AGENT_CLI_UPDATE_CHECK = '1';
     const { teamCommand } = await import('../../../cli/commands/team.js');
 
+    await teamCommand(['2:codex', 'fix the login bug']);
+
+    expect(runtimeV2Mocks.startTeamV2).toHaveBeenCalledTimes(1);
+    const state = readAgentCliUpdateState();
+    expect(Object.keys(state.used)).toEqual(['codex']);
+    expect(state.checkedAt).toEqual(expect.any(Number));
+    expect(checkChildren.spawns).toHaveLength(1);
+  });
+
+  it('records a team of claude only and starts no check, as claude has no release source', async () => {
+    process.env.OMC_AGENT_CLI_UPDATE_CHECK = '1';
+    const { teamCommand } = await import('../../../cli/commands/team.js');
+
     await teamCommand(['2:claude', 'fix the login bug']);
 
     expect(runtimeV2Mocks.startTeamV2).toHaveBeenCalledTimes(1);
     const state = readAgentCliUpdateState();
     expect(Object.keys(state.used)).toEqual(['claude']);
-    expect(state.checkedAt).toEqual(expect.any(Number));
-    expect(checkChildren.spawns).toHaveLength(1);
+    expect(state.checkedAt).toBeUndefined();
+    expect(checkChildren.spawns).toEqual([]);
   });
 
   it('records nothing and starts no check when the switch is off', async () => {

@@ -19,17 +19,23 @@ export interface AgentCliUpdateState {
   used: Record<string, string>;
   /** Epoch ms of the last scheduled check. */
   checkedAt?: number;
+  /** The built-in agents the last scheduled check covered. */
+  checkedAgents: string[];
   agents: Record<string, AgentCliVersions>;
   /** The latest version the user already tried to update to, by agent. */
   tried: Record<string, string>;
 }
 
 function emptyState(): AgentCliUpdateState {
-  return { used: {}, agents: {}, tried: {} };
+  return { used: {}, checkedAgents: [], agents: {}, tried: {} };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
 function stringRecord(value: unknown): Record<string, string> {
@@ -61,6 +67,7 @@ export function readAgentCliUpdateState(): AgentCliUpdateState {
   return {
     used: stringRecord(value.used),
     checkedAt: typeof value.checkedAt === 'number' ? value.checkedAt : undefined,
+    checkedAgents: stringArray(value.checkedAgents),
     agents: versionsRecord(value.agents),
     tried: stringRecord(value.tried),
   };

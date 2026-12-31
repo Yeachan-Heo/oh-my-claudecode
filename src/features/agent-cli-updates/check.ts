@@ -1,8 +1,9 @@
 /**
  * Agent CLI version check. Off unless OMC_AGENT_CLI_UPDATE_CHECK=1: then nothing is queried or written.
  *
- * A team start records the agents it used. A detached child, at most once a day, reads the installed and latest version of
- * each agent used in the last 30 days. The HUD shows the agents that are behind; the team start does not show them.
+ * A team start records the agents it used. A detached child reads the installed and latest version of each agent used in
+ * the last 30 days: at most once a day, and at once for an agent the last check did not cover. The HUD shows the agents
+ * that are behind; the team start does not show them.
  */
 
 import { spawn, type SpawnOptions } from 'node:child_process';
@@ -87,7 +88,8 @@ export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Prom
     if (installed === undefined) continue;
     let latest: string | undefined;
     try {
-      latest = await latestRelease(agent, installed, release);
+      // latestRelease picks the opencode package by the core version, so a prerelease of 2.0.0 gets the 2.x package.
+      latest = await latestRelease(agent, installed.replace(/-.*$/, ''), release);
     } catch {
       continue;
     }
@@ -122,22 +124,26 @@ function childSource(check: string): string {
 
 /**
  * Starts the check in a detached child when a used agent has a release source and either the last check is at least a day
- * old, or such an agent has no data yet and was used after the last check. The start is recorded before the child runs.
- * Returns true when a child was started.
+ * old, or such an agent was not among the agents of the last check. The start is recorded before the child runs, and a
+ * failed source does not make the agent due again the same day. With no target, the entries of earlier checks are dropped.
+ * Returns true when a child was started. `checkPath` overrides the built check module.
  */
-export function scheduleAgentCliCheck(options: { env?: NodeJS.ProcessEnv; now?: number; spawnFn?: AgentCliSpawn } = {}): boolean {
-  const { env = process.env, now = Date.now(), spawnFn = spawn } = options;
+export function scheduleAgentCliCheck(options: { env?: NodeJS.ProcessEnv; now?: number; spawnFn?: AgentCliSpawn; checkPath?: string } = {}): boolean {
+  const { env = process.env, now = Date.now(), spawnFn = spawn, checkPath } = options;
   if (!agentCliUpdateCheckEnabled(env) || env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
   const state = readAgentCliUpdateState();
   const targets = checkTargets(state, now);
-  if (targets.length === 0) return false;
+  if (targets.length === 0) {
+    if (Object.keys(state.agents).length > 0) updateAgentCliUpdateState((current) => ({ ...current, agents: {} }));
+    return false;
+  }
   const lastCheck = state.checkedAt ?? 0;
   const dailyDue = state.checkedAt === undefined || now - lastCheck >= DAY_MS;
-  const newAgent = targets.some((agent) => state.agents[agent] === undefined && Date.parse(state.used[agent]) > lastCheck);
+  const newAgent = targets.some((agent) => !state.checkedAgents.includes(agent));
   if (!dailyDue && !newAgent) return false;
-  const check = builtCheckPath();
+  const check = checkPath ?? builtCheckPath();
   if (check === undefined) return false;
-  updateAgentCliUpdateState((current) => ({ ...current, checkedAt: now }));
+  updateAgentCliUpdateState((current) => ({ ...current, checkedAt: now, checkedAgents: targets }));
   try {
     const child = spawnFn(process.execPath, ['--input-type=module', '-e', childSource(check)], {
       detached: true,
@@ -149,7 +155,7 @@ export function scheduleAgentCliCheck(options: { env?: NodeJS.ProcessEnv; now?: 
     child.unref();
   } catch {
     // A start that fails at once restores the previous check time, so the next session start tries again.
-    updateAgentCliUpdateState((current) => ({ ...current, checkedAt: state.checkedAt }));
+    updateAgentCliUpdateState((current) => ({ ...current, checkedAt: state.checkedAt, checkedAgents: state.checkedAgents }));
     return false;
   }
   return true;

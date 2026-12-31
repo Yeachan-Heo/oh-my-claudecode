@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,6 +12,9 @@ import { agentCliUpdateStatePath, readAgentCliUpdateState, updateAgentCliUpdateS
 
 const NOW = Date.parse('2026-12-31T12:00:00.000Z');
 const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+// The schedule tests inject the module path. The detached child is a fake spawn, so this path is never imported.
+const CHECK_MODULE = '/fake/dist/features/agent-cli-updates/check.js';
 
 let codexLatest = '0.180.0';
 let codexStatus = 200;
@@ -27,6 +30,12 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     res.statusCode = codexStatus;
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ version: codexLatest }));
+    return;
+  }
+  const opencodeVersion = req.url === '/@opencode/cli/latest' ? '2.1.0' : req.url === '/opencode-ai/latest' ? '1.9.0' : undefined;
+  if (opencodeVersion !== undefined) {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ version: opencodeVersion }));
     return;
   }
   res.statusCode = 404;
@@ -49,7 +58,7 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), 'agent-cli-updates-'));
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'agent-cli-updates-')));
   previousEnv = {
     claude: process.env.CLAUDE_CONFIG_DIR,
     enabled: process.env.OMC_AGENT_CLI_UPDATE_CHECK,
@@ -120,6 +129,13 @@ describe('agent CLI version check', () => {
     expect(Object.keys(readAgentCliUpdateState().agents)).toEqual(['codex']);
   });
 
+  it('picks the opencode package by the core version of a prerelease', async () => {
+    markAgentsUsed(['opencode'], { now: NOW });
+    await runAgentCliCheck({ now: NOW, probe: () => ({ found: true, version: 'opencode 2.0.0-beta.1' }) });
+    expect(requests).toEqual(['/@opencode/cli/latest']);
+    expect(readAgentCliUpdateState().agents.opencode).toEqual({ installed: '2.0.0-beta.1', latest: '2.1.0' });
+  });
+
   it('makes no request for an agent that is not in used', async () => {
     markAgentsUsed(['codex'], { now: NOW });
     await runAgentCliCheck({ now: NOW, probe });
@@ -135,27 +151,53 @@ describe('agent CLI version check', () => {
   });
 
   it('skips the version already in tried', () => {
-    const state = { used: {}, agents: { codex: { installed: '0.177.0', latest: '0.180.0' } }, tried: { codex: '0.180.0' } };
+    const state = { used: {}, checkedAgents: [], agents: { codex: { installed: '0.177.0', latest: '0.180.0' } }, tried: { codex: '0.180.0' } };
     expect(updatesLine(state)).toBeNull();
   });
 
   it('starts at most one check a day', () => {
     markAgentsUsed(['codex'], { now: NOW });
     const spawnFn = fakeSpawn();
-    expect(scheduleAgentCliCheck({ now: NOW, spawnFn })).toBe(true);
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn, checkPath: CHECK_MODULE })).toBe(true);
     expect(readAgentCliUpdateState().checkedAt).toBe(NOW);
-    expect(scheduleAgentCliCheck({ now: NOW + HOUR, spawnFn })).toBe(false);
+    expect(readAgentCliUpdateState().checkedAgents).toEqual(['codex']);
+    expect(scheduleAgentCliCheck({ now: NOW + HOUR, spawnFn, checkPath: CHECK_MODULE })).toBe(false);
+    expect(scheduleAgentCliCheck({ now: NOW + DAY, spawnFn, checkPath: CHECK_MODULE })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts the check again the same day for an agent the last check did not cover', () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    const spawnFn = fakeSpawn();
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn, checkPath: CHECK_MODULE })).toBe(true);
+    expect(scheduleAgentCliCheck({ now: NOW + HOUR, spawnFn, checkPath: CHECK_MODULE })).toBe(false);
+    markAgentsUsed(['gemini'], { now: NOW + 2 * HOUR });
+    expect(scheduleAgentCliCheck({ now: NOW + 2 * HOUR, spawnFn, checkPath: CHECK_MODULE })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not start the check again the same day when the source failed for an agent the last check covered', async () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    const spawnFn = fakeSpawn();
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn, checkPath: CHECK_MODULE })).toBe(true);
+    codexStatus = 500;
+    await runAgentCliCheck({ now: NOW, probe });
+    expect(readAgentCliUpdateState().agents.codex).toBeUndefined();
+    expect(scheduleAgentCliCheck({ now: NOW + HOUR, spawnFn, checkPath: CHECK_MODULE })).toBe(false);
     expect(spawnFn).toHaveBeenCalledTimes(1);
   });
 
-  it('starts the check again the same day for an agent with no data that was used after the last check', () => {
-    markAgentsUsed(['codex'], { now: NOW });
+  it('drops the entries when no used agent is left to check', () => {
+    markAgentsUsed(['codex'], { now: NOW - 31 * DAY });
+    updateAgentCliUpdateState((state) => ({
+      ...state,
+      agents: { codex: { installed: '0.177.0', latest: '0.180.0' } },
+    }));
     const spawnFn = fakeSpawn();
-    expect(scheduleAgentCliCheck({ now: NOW, spawnFn })).toBe(true);
-    expect(scheduleAgentCliCheck({ now: NOW + HOUR, spawnFn })).toBe(false);
-    markAgentsUsed(['gemini'], { now: NOW + 2 * HOUR });
-    expect(scheduleAgentCliCheck({ now: NOW + 2 * HOUR, spawnFn })).toBe(true);
-    expect(spawnFn).toHaveBeenCalledTimes(2);
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn, checkPath: CHECK_MODULE })).toBe(false);
+    expect(readAgentCliUpdateState().agents).toEqual({});
+    expect(updatesLine(readAgentCliUpdateState())).toBeNull();
+    expect(spawnFn).not.toHaveBeenCalled();
   });
 
   it('does nothing when the switch is off', async () => {
@@ -185,8 +227,17 @@ describe('agent CLI version check', () => {
   it('reads a corrupt file as empty', () => {
     mkdirSync(dirname(agentCliUpdateStatePath()), { recursive: true });
     writeFileSync(agentCliUpdateStatePath(), '{not json');
-    expect(readAgentCliUpdateState()).toEqual({ used: {}, agents: {}, tried: {} });
+    expect(readAgentCliUpdateState()).toEqual({ used: {}, checkedAgents: [], agents: {}, tried: {} });
     updateAgentCliUpdateState((state) => ({ ...state, tried: { codex: '1.0.0' } }));
     expect(readAgentCliUpdateState().tried).toEqual({ codex: '1.0.0' });
+  });
+
+  it('reads a state file written before checkedAgents existed', () => {
+    mkdirSync(dirname(agentCliUpdateStatePath()), { recursive: true });
+    writeFileSync(agentCliUpdateStatePath(), JSON.stringify({ used: { codex: new Date(NOW).toISOString() }, checkedAt: NOW, agents: {}, tried: {} }));
+    const state = readAgentCliUpdateState();
+    expect(state.checkedAgents).toEqual([]);
+    expect(state.used).toEqual({ codex: new Date(NOW).toISOString() });
+    expect(state.checkedAt).toBe(NOW);
   });
 });
