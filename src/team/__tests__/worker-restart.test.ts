@@ -1,0 +1,263 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { removeWorkerContainer } from '../model-contract.js';
+import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
+import { recordContainerLaunch } from '../container-launch-record.js';
+import type {
+  TeamConfig,
+  TeamRecoveryAttempt,
+  TeamScaleDownAttempt,
+  TeamScaleUpAttempt,
+  WorkerInfo,
+  WorkerLaunchDescriptor,
+} from '../types.js';
+import {
+  loadWorkerLaunchAttempt,
+  observeWorkerLaunchProvider,
+  terminateWorkerLaunchProvider,
+  withWorkerLaunchAttemptFence,
+  type WorkerLaunchAttempt,
+} from '../worker-launch-ack.js';
+import {
+  stopWorkerProvider,
+  teamMutationBlocker,
+  updateWorkerLaunch,
+} from '../worker-restart.js';
+
+vi.mock('../monitor.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../monitor.js')>()),
+  readRevisionedTeamConfig: vi.fn(),
+  saveTeamConfigAtRevision: vi.fn(),
+}));
+
+vi.mock('../team-instance.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../team-instance.js')>()),
+  withTeamInstanceLifecycleLock: async <T>(_cwd: string, _teamName: string, fn: () => Promise<T> | T) => await fn(),
+}));
+
+vi.mock('../container-launch-record.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../container-launch-record.js')>()),
+  recordContainerLaunch: vi.fn(),
+}));
+
+vi.mock('../model-contract.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../model-contract.js')>()),
+  removeWorkerContainer: vi.fn(),
+}));
+
+vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../worker-launch-ack.js')>()),
+  loadWorkerLaunchAttempt: vi.fn(),
+  observeWorkerLaunchProvider: vi.fn(),
+  terminateWorkerLaunchProvider: vi.fn(),
+  withWorkerLaunchAttemptFence: vi.fn(),
+}));
+
+const TEAM = 'team';
+const CWD = '/repo';
+const attempt = { attempt_id: 'att-1' } as WorkerLaunchAttempt;
+
+function descriptor(binary = 'codex'): WorkerLaunchDescriptor {
+  return { schema_version: 1, provider: 'codex', model: null, binary, args: ['--flag'] };
+}
+
+function containerDescriptor(): WorkerLaunchDescriptor {
+  return { schema_version: 1, provider: 'codex', model: null, binary: '/usr/bin/docker', args: ['run', '--name', 'x'] };
+}
+
+function worker(overrides: Partial<WorkerInfo> = {}): WorkerInfo {
+  return {
+    name: 'worker-1',
+    index: 1,
+    role: 'executor',
+    worker_cli: 'codex',
+    assigned_tasks: ['1'],
+    pane_id: '%1',
+    launch_attempt_id: 'att-1',
+    launch_descriptor: descriptor(),
+    ...overrides,
+  };
+}
+
+function config(overrides: Partial<TeamConfig> = {}): TeamConfig {
+  return {
+    name: TEAM,
+    instance_id: 'instance-1',
+    task: 'task',
+    agent_type: 'codex',
+    worker_launch_mode: 'interactive',
+    worker_count: 1,
+    max_workers: 20,
+    workers: [worker()],
+    created_at: '2026-12-31T00:00:00.000Z',
+    tmux_session: 'session',
+    next_task_id: 2,
+    leader_pane_id: null,
+    hud_pane_id: null,
+    resize_hook_name: null,
+    resize_hook_target: null,
+    leader_cwd: CWD,
+    state_revision: 4,
+    ...overrides,
+  };
+}
+
+let killSpy: MockInstance<typeof process.kill>;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+    throw new Error('unexpected signal');
+  });
+  vi.mocked(loadWorkerLaunchAttempt).mockResolvedValue(attempt);
+  vi.mocked(terminateWorkerLaunchProvider).mockResolvedValue(true);
+  vi.mocked(withWorkerLaunchAttemptFence).mockImplementation(async (_attempt, fn) => ({ ok: true, value: await fn() }));
+});
+
+afterEach(() => {
+  killSpy.mockRestore();
+  vi.useRealTimers();
+});
+
+function scaleUp(phase: TeamScaleUpAttempt['phase']): TeamScaleUpAttempt {
+  return { operation_id: 'op-1', phase } as TeamScaleUpAttempt;
+}
+
+describe('teamMutationBlocker', () => {
+  it('blocks while recovery, scale-down or an uncommitted scale-up is active', () => {
+    expect(teamMutationBlocker(config({ active_recovery: { phase: 'active' } as TeamRecoveryAttempt }))).toBe('team_mutation_busy');
+    expect(teamMutationBlocker(config({ active_scale_down: { phase: 'draining' } as TeamScaleDownAttempt }))).toBe('team_mutation_busy');
+    expect(teamMutationBlocker(config({ active_scale_up: scaleUp('effects') }))).toBe('team_mutation_busy');
+  });
+
+  it('allows a committed scale-up and reports a shutting-down or stopped team', () => {
+    expect(teamMutationBlocker(config({ active_scale_up: scaleUp('committed') }))).toBeNull();
+    expect(teamMutationBlocker(config({ lifecycle_state: 'shutting_down' }))).toBe('team_shutting_down');
+    expect(teamMutationBlocker(config({ lifecycle_state: 'stopped' }))).toBe('team_shutting_down');
+  });
+});
+
+describe('stopWorkerProvider', () => {
+  it('busy team returns team_mutation_busy without any process call', async () => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({
+      config: config({ active_scale_up: scaleUp('effects') }),
+      stateRevision: 4,
+    });
+    const result = await stopWorkerProvider(TEAM, CWD, config(), worker());
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(observeWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(removeWorkerContainer).not.toHaveBeenCalled();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('dead provider is accepted without sending a signal', async () => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(observeWorkerLaunchProvider).mockResolvedValue('dead');
+    const result = await stopWorkerProvider(TEAM, CWD, config(), worker());
+    expect(result).toEqual({ ok: true });
+    expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('unknown provider state, or a missing launch receipt, refuses the stop', async () => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(observeWorkerLaunchProvider).mockResolvedValue('unknown');
+    expect(await stopWorkerProvider(TEAM, CWD, config(), worker())).toEqual({ ok: false, error: 'worker_liveness_unknown' });
+
+    vi.mocked(loadWorkerLaunchAttempt).mockResolvedValue(null);
+    expect(await stopWorkerProvider(TEAM, CWD, config(), worker())).toEqual({ ok: false, error: 'worker_liveness_unknown' });
+
+    expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('alive provider succeeds only once it is observed dead', async () => {
+    vi.useFakeTimers();
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(observeWorkerLaunchProvider)
+      .mockResolvedValueOnce('alive')
+      .mockResolvedValueOnce('alive')
+      .mockResolvedValueOnce('dead');
+    const pending = stopWorkerProvider(TEAM, CWD, config(), worker());
+    await vi.runAllTimersAsync();
+    expect(await pending).toEqual({ ok: true });
+    expect(terminateWorkerLaunchProvider).toHaveBeenCalledTimes(1);
+    expect(observeWorkerLaunchProvider).toHaveBeenCalledTimes(3);
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('provider that never dies is reported as unverified after the deadline', async () => {
+    vi.useFakeTimers();
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(observeWorkerLaunchProvider).mockResolvedValue('alive');
+    const pending = stopWorkerProvider(TEAM, CWD, config(), worker());
+    await vi.runAllTimersAsync();
+    expect(await pending).toEqual({ ok: false, error: 'worker_stop_unverified' });
+    expect(terminateWorkerLaunchProvider).toHaveBeenCalledTimes(1);
+  });
+
+  it('container worker is removed after its provider is terminated', async () => {
+    vi.useFakeTimers();
+    const containerWorker = worker({ launch_descriptor: containerDescriptor() });
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(observeWorkerLaunchProvider).mockResolvedValueOnce('alive').mockResolvedValueOnce('dead');
+    const pending = stopWorkerProvider(TEAM, CWD, config(), containerWorker);
+    await vi.runAllTimersAsync();
+    expect(await pending).toEqual({ ok: true });
+    expect(removeWorkerContainer).toHaveBeenCalledWith(containerWorker.launch_descriptor, TEAM, 'worker-1', CWD);
+    expect(vi.mocked(terminateWorkerLaunchProvider).mock.invocationCallOrder[0]!)
+      .toBeLessThan(vi.mocked(removeWorkerContainer).mock.invocationCallOrder[0]!);
+  });
+});
+
+describe('updateWorkerLaunch', () => {
+  const next = descriptor('codex-next');
+
+  it('busy team is refused before any write', async () => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({
+      config: config({ active_recovery: { phase: 'ready' } as TeamRecoveryAttempt }),
+      stateRevision: 4,
+    });
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: next });
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+  });
+
+  it('a revision race is retried against the fresh config', async () => {
+    vi.mocked(readRevisionedTeamConfig)
+      .mockResolvedValueOnce({ config: config({ state_revision: 4 }), stateRevision: 4 })
+      .mockResolvedValueOnce({ config: config({ state_revision: 5 }), stateRevision: 5 });
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: next });
+
+    expect(result).toEqual({ ok: true });
+    expect(readRevisionedTeamConfig).toHaveBeenCalledTimes(2);
+    expect(saveTeamConfigAtRevision).toHaveBeenCalledTimes(2);
+    const [savedConfig, expectedRevision] = vi.mocked(saveTeamConfigAtRevision).mock.calls[1]!;
+    expect(expectedRevision).toBe(5);
+    expect(savedConfig.state_revision).toBe(6);
+    expect(savedConfig.workers[0]!.launch_descriptor).toEqual(next);
+  });
+
+  it('three revision races end with stale_state_revision', async () => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: next }))
+      .toEqual({ ok: false, error: 'stale_state_revision' });
+    expect(saveTeamConfigAtRevision).toHaveBeenCalledTimes(3);
+  });
+
+  it('container launch record is written before the config', async () => {
+    const containerDesc = containerDescriptor();
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(true);
+
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: containerDesc });
+
+    expect(result).toEqual({ ok: true });
+    expect(recordContainerLaunch).toHaveBeenCalledWith(CWD, TEAM, 'worker-1', containerDesc);
+    expect(vi.mocked(recordContainerLaunch).mock.invocationCallOrder[0]!)
+      .toBeLessThan(vi.mocked(saveTeamConfigAtRevision).mock.invocationCallOrder[0]!);
+  });
+});
