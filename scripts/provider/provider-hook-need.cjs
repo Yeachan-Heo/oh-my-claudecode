@@ -84,11 +84,14 @@ const TEXT_HEAD = new RegExp(`^\\s*(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cl
 function isLifecycleCommand(input) {
   if (!input || typeof input !== 'object') return false;
   if (input.tool_name !== 'Bash') return false;
-  const raw = String(input.tool_input?.command ?? '');
-  const at = raw.indexOf(TEXT_START);
-  const head = at >= 0 && TEXT_TAIL.test(raw.slice(at)) ? raw.slice(0, at) : null;
-  if (head !== null && !TEXT_HEAD.test(head)) return false;
-  const cmd = head ?? raw;
+  let cmd = String(input.tool_input?.command ?? '');
+  // Bash drops NUL bytes when it reads the command, so a NUL could hide a here-document end or a substitution from the checks below.
+  if (cmd.includes('\0')) return false;
+  const at = cmd.indexOf(TEXT_START);
+  if (at >= 0 && TEXT_TAIL.test(cmd.slice(at))) {
+    cmd = cmd.slice(0, at);
+    if (!TEXT_HEAD.test(cmd)) return false;
+  }
   if (!LIFECYCLE_COMMAND.test(cmd)) return false;
   // In a canonical stdin form the JSON is single-quoted or absent and the here-document body is data, so only a single-line command can expand a substitution.
   if (head === null && /`|\$\(/.test(cmd)) return false;

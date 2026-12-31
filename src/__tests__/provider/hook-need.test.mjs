@@ -159,6 +159,26 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
     expect(counter(), 'the denied calls are counted').toBe(before + denied.length);
   });
 
+  it('(need-5b) a command holding a NUL byte is never a lifecycle command: bash drops NUL when it reads the command, so a NUL can hide a here-document end (an OMC_TEXT line with NUL inside) or a command substitution inside double quotes; with the budget exhausted each such call is denied and the counter grows by one per call', () => {
+    const state = join(tmp.dir, 'state-nul');
+    const session = '01890c5a-6c81-7d20-8000-000000000007';
+    const bash = (command) => ({ tool_name: 'Bash', tool_input: { command }, session_id: session });
+    const env = { OMC_PROVIDER_MAX_TOOL_CALLS: '1', OMC_PROVIDER_STATE_DIR: state };
+    expect(hookNeed(bash('ls'), env).stdout).toBe('');
+    expect(denial(hookNeed(bash('ls'), env)), 'the budget is exhausted').not.toBeNull();
+    const counter = () => JSON.parse(readFileSync(join(state, 'tasks', `session-${session}`, 'calls.json'), 'utf8')).n;
+    const send = "omc team api send-message --input '{}' --text-stdin body";
+    const denied = [
+      `${send} <<'OMC_TEXT'\nx\nOMC_\0TEXT\nls\nOMC_TEXT`,
+      'omc team api claim-task --input "$\0(touch x)"',
+    ];
+    for (const command of denied) {
+      const before = counter();
+      expect(denial(hookNeed(bash(command), env)), command).not.toBeNull();
+      expect(counter(), command).toBe(before + 1);
+    }
+  });
+
   it('addNeed appends the AskUserQuestion hook always and the counter hook only when asked, keeping existing PreToolUse entries; a damaged input is denied fail-closed', () => {
     const settings = { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } };
     need.addNeed(settings, { script: HOOK, counter: false });
