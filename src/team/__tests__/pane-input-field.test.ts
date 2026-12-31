@@ -279,6 +279,31 @@ describe('readPaneInputField', () => {
     expect(inputFieldHolds(field, 'stale')).toBe(false);
   });
 
+  it('reads a Claude field below a Codex-shaped transcript row that sits above a footer', () => {
+    const captured = [
+      '› old question',
+      'line one',
+      'line two',
+      'line three',
+      'line four',
+      'line five',
+      'line six',
+      'line seven',
+      'line eight',
+      RULE,
+      '❯ hello',
+      RULE,
+      '? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured))
+      .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: false });
+  });
+
+  it('keeps a Codex-shaped row inside a Claude draft as draft text', () => {
+    expect(readPaneInputField(`${RULE}\n❯ first\n› quoted\n  second\n${RULE}`))
+      .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'first\n› quoted\n  second', styled: false });
+  });
+
   it('reports a plain shell line as unknown', () => {
     expect(readPaneInputField('user@host:~$ ls')).toEqual({ kind: 'unknown' });
   });

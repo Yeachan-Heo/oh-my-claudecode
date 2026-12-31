@@ -24,8 +24,6 @@ interface Style {
 interface Located {
   agent: 'claude' | 'codex';
   shell: boolean;
-  /** Screen row index of the prompt marker; the lower field is the live composer. */
-  row: number;
   rows: Cell[][];
   hasFooter?: boolean;
 }
@@ -47,7 +45,11 @@ const CODEX_MAX_LINES = 6;
 
 export function readPaneInputField(captured: string): PaneInputField {
   const rows = parseRows(captured);
-  const located = pickLocated(locateClaudeField(rows), locateCodexField(rows));
+  const claude = locateClaudeField(rows);
+  if (claude === 'unknown') return { kind: 'unknown' };
+  // A Codex composer counts only below the Claude field's bottom divider; above it, the › row is transcript or draft text.
+  const codex = locateCodexField(rows, claude === undefined ? undefined : lastRuleRow(rows));
+  const located = codex ?? claude;
   if (located === undefined || located === 'unknown') return { kind: 'unknown' };
   const text = located.rows
     .map(row => visibleCells(row).map(cell => cell.ch).join('').trimEnd())
@@ -170,19 +172,19 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
     return {
       agent: 'claude',
       shell: rows[prompt][marker].ch === '!',
-      row: prompt,
       rows: [afterMarker(rows[prompt], marker), ...rows.slice(prompt + 1, bottom)],
     };
   }
   return undefined;
 }
 
-function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
+function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Located | 'unknown' | undefined {
   const lines = rows.map(plainText);
+  const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
+  if (claudeBottom !== undefined && prompt <= claudeBottom) return undefined;
   // A trust dialog, hooks review or resume picker marks its focused choice with
   // the same › as the composer, so those menu rows are never input text.
   if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
-  const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
   if (prompt < 0) return undefined;
   const boundary = codexContentEnd(lines, prompt);
   if (boundary === 'unknown') return 'unknown';
@@ -190,22 +192,14 @@ function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
   return {
     agent: 'codex',
     shell: false,
-    row: prompt,
     hasFooter: boundary.footer,
     rows: [afterMarker(rows[prompt], markerIndex(rows[prompt])), ...rows.slice(prompt + 1, boundary.end)],
   };
 }
 
-/** Chooses the live composer when both layouts match, preferring the lower prompt. */
-function pickLocated(
-  claude: Located | 'unknown' | undefined,
-  codex: Located | 'unknown' | undefined,
-): Located | 'unknown' | undefined {
-  if (claude === 'unknown' || codex === 'unknown') return 'unknown';
-  if (claude === undefined) return codex;
-  if (codex === undefined) return claude;
-  if (claude.row === codex.row) return 'unknown';
-  return claude.row > codex.row ? claude : codex;
+/** Index of the last divider row, which is the bottom line of a Claude field. */
+function lastRuleRow(rows: Cell[][]): number {
+  return rows.findLastIndex(row => RULE.test(plainText(row)));
 }
 
 /** Index where the Codex draft ends, after cutting a confirmed footer block. */
