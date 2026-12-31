@@ -302,7 +302,7 @@ describe('omc event-rules command', () => {
   });
 
   it('turns a rule on and starts the watcher that runs it', async () => {
-    expect(await add('pr-rule', addOptions({ session: 'sess-1' }))).toBe(0);
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     const spawn = vi.fn((_argv: string[]) => process.pid);
     expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps({ spawn }))).toBe(0);
     expect(logs.at(-1)).toBe('rule pr-rule is on; the background watcher runs it');
@@ -319,25 +319,27 @@ describe('omc event-rules command', () => {
   });
 
   it('lists one line per rule with its state, target and runs today', async () => {
-    expect(await add('pr-rule', addOptions({ session: 'sess-1', pr: '12' }))).toBe(0);
-    expect(await add('ci-rule', addOptions({ on: 'ci-passed', session: 'sess-1', author: 'alice', branch: 'main' }))).toBe(0);
+    const repo = makeRepo();
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: repo, pr: '12' }))).toBe(0);
+    expect(await add('ci-rule', addOptions({ on: 'ci-passed', new: true, maxUsd: '1', cwd: repo, author: 'alice', branch: 'main' }))).toBe(0);
     expect(await runEventRules({ action: 'enable', name: 'ci-rule' }, deps())).toBe(0);
     logs.length = 0;
     expect(await runEventRules({ action: 'list' }, deps({ env: {} }))).toBe(0);
     expect(logs).toEqual([
-      'pr-rule  off  acme/shop  pr-merged  pr #12  session sess-1  runs today 0',
-      'ci-rule  on  acme/shop  ci-passed  author alice, branch main  session sess-1  runs today 0',
+      `pr-rule  off  acme/shop  pr-merged  pr #12  new in ${repo}, read  runs today 0`,
+      `ci-rule  on  acme/shop  ci-passed  author alice, branch main  new in ${repo}, read  runs today 0`,
     ]);
   });
 
   it('says how to start the watcher when an enabled rule has none running', async () => {
-    expect(await add('ci-rule', addOptions({ on: 'ci-passed', session: 'sess-1' }))).toBe(0);
+    const repo = makeRepo();
+    expect(await add('ci-rule', addOptions({ on: 'ci-passed', new: true, maxUsd: '1', cwd: repo }))).toBe(0);
     expect(await runEventRules({ action: 'enable', name: 'ci-rule' }, deps())).toBe(0);
     rmSync(eventWatchDaemonFile(), { force: true });
     logs.length = 0;
     expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
     expect(logs).toEqual([
-      'ci-rule  on  acme/shop  ci-passed  any  session sess-1  runs today 0',
+      `ci-rule  on  acme/shop  ci-passed  any  new in ${repo}, read  runs today 0`,
       '  watcher: not running, start it with omc event-rules enable ci-rule',
     ]);
   });
@@ -358,8 +360,8 @@ describe('omc event-rules command', () => {
   });
 
   it('turns a rule off and clears enabledAt', async () => {
-    expect(await add('pr-rule', addOptions({ session: 'sess-1' }))).toBe(0);
-    await runEventRules({ action: 'enable', name: 'pr-rule' }, deps());
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
     expect(await runEventRules({ action: 'disable', name: 'pr-rule' }, deps())).toBe(0);
     expect(logs.at(-1)).toBe('rule pr-rule is off');
     const [rule] = listRules(file).rules;
