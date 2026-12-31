@@ -63,6 +63,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorProcessesCommand } from './commands/doctor-processes.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
+import { doctorPushCommand } from './commands/doctor-push.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorPolicyCommand } from './commands/doctor-policy.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
@@ -3171,6 +3172,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor providers                        Show the health of every provider: login, model, cost, version
+  $ omc doctor push                             Check that the branch can be pushed (--pr: gh can open a pull request)
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor mcp                              List this project's MCP servers and their status
@@ -3199,6 +3201,20 @@ Examples:
   $ omc doctor providers --json                 Output the table and the fixes as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorProvidersCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('push')
+  .description('Check that this project can push its branch; with --pr, that gh can open a pull request. Pushes nothing; exit 0 only when ok')
+  .option('--pr', 'Also check gh, for a pull request')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor push                              Check that the branch can be pushed
+  $ omc doctor push --pr --json                  Also check gh for a pull request, output as JSON`)
+  .action(async (options, command) => {
+    const exitCode = await doctorPushCommand({ pr: options.pr ?? false, json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 

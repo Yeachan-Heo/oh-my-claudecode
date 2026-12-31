@@ -29,6 +29,7 @@ Most non-trivial software tasks require coordinated phases: understanding requir
 </Why_This_Exists>
 
 <Execution_Policy>
+- If this run must end with a push or a pull request and no push check result is in context, run omc doctor push --pr once before the work and tell the user about a failure.
 - Each phase must complete before the next begins
 - Parallel execution is used within phases where possible (Phase 2 and Phase 4)
 - QA cycles repeat up to `maxQaCycles` times (default 5); if the same error persists 3 times, stop and report the fundamental issue

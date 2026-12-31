@@ -1,7 +1,7 @@
-import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
@@ -2666,4 +2666,232 @@ describe('keyword-detector hand-over of an answer with a systemMessage', () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+});
+
+// run.cjs gives a trusted prompt hook its worker and its 8 s budget only when CLAUDE_PLUGIN_ROOT is the repository.
+const PLUGIN_ROOT = root;
+const RUN_CJS = join(root, 'scripts', 'run.cjs');
+
+// Stand-in git and gh for the push check. git answers the reads the check makes and logs every call to OMC_FAKE_GIT_LOG. push prints
+// OMC_FAKE_PUSH_STDERR and exits with OMC_FAKE_PUSH_CODE, or sleeps 30 s with OMC_FAKE_PUSH_SLEEP=1. With OMC_FAKE_ACCOUNT=1 git reads the
+// project's GitHub account. gh exits 1 with OMC_FAKE_GH_STATUS=failed, and sleeps 30 s on auth token with OMC_FAKE_GH_TOKEN_SLEEP=1.
+const PUSH_FAKE_GIT = `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+if (process.env.OMC_FAKE_GIT_LOG) appendFileSync(process.env.OMC_FAKE_GIT_LOG, JSON.stringify(args) + '\\n');
+if (args[0] === 'rev-parse' && args.includes('--verify')) process.exit(0);
+if (args[0] === 'symbolic-ref') {
+  process.stdout.write('refs/heads/main\\n');
+  process.exit(0);
+}
+if (args[0] === 'config' && args.some((arg) => arg.includes('githubaccount'))) {
+  if (process.env.OMC_FAKE_ACCOUNT !== '1') process.exit(1);
+  process.stdout.write('omc.githubaccount work\\nomc.githubhost github.com\\n');
+  process.exit(0);
+}
+if (args[0] === 'config' && args.some((arg) => arg.includes('remote'))) {
+  process.stdout.write('remote.origin.url\\nhttps://github.com/acme/app.git\\0');
+  process.exit(0);
+}
+if (args[0] === 'push') {
+  if (process.env.OMC_FAKE_PUSH_SLEEP === '1') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+  process.stderr.write(process.env.OMC_FAKE_PUSH_STDERR ?? '');
+  process.exit(Number(process.env.OMC_FAKE_PUSH_CODE ?? 0));
+}
+process.exit(1);
+`;
+const PUSH_FAKE_GH = `#!/usr/bin/env node
+if (process.argv[2] === 'auth' && process.argv[3] === 'token' && process.env.OMC_FAKE_GH_TOKEN_SLEEP === '1') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+process.exit(process.env.OMC_FAKE_GH_STATUS === 'failed' ? 1 : 0);
+`;
+
+type PushOutput = { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+
+describe('keyword-detector push check (OMC_PUSH_CHECK=1)', () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'keyword-detector-push-')));
+  const bin = join(root, 'bin');
+  const PROMPT = 'ralph: fix the cron in src/cron.ts and open a PR';
+  const GUARD = 'Push check: in this mode the git guardrail refuses git push from the agent.';
+  const NO_TIME = 'Push check: skipped, there was no time left. Run omc doctor push.';
+  const AUTH = 'Push check: git push to origin would fail (not logged in). Run gh auth login and gh auth setup-git, or save a login for this remote.';
+
+  mkdirSync(bin);
+  writeStandIn('git', PUSH_FAKE_GIT);
+  writeStandIn('gh', PUSH_FAKE_GH);
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  function writeStandIn(name: string, source: string): void {
+    writeFileSync(join(bin, name), source, { mode: 0o755 });
+    writeFileSync(join(bin, `${name}.cmd`), `@echo off\r\nnode "%~dp0\\${name}" %*\r\n`);
+  }
+
+  function readPushCalls(logPath: string): string[][] {
+    const calls = existsSync(logPath)
+      ? readFileSync(logPath, 'utf-8').trim().split('\n').map((line) => JSON.parse(line) as string[])
+      : [];
+    return calls.filter((args) => args[0] === 'push');
+  }
+
+  function runPushCheck(prompt: string, env: NodeJS.ProcessEnv, sessionId: string) {
+    const cwd = realpathSync.native(mkdtempSync(join(root, 'project-')));
+    const logPath = join(root, `${sessionId}-git.log`);
+    const output = runKeywordDetector(prompt, cwd, sessionId, {
+      PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_PUSH_CHECK: '1',
+      OMC_FAKE_GIT_LOG: logPath,
+      ...env,
+    }) as PushOutput;
+    return { cwd, output, pushCalls: readPushCalls(logPath) };
+  }
+
+  // The same hook through scripts/run.cjs, as Claude Code starts it. The output is parsed from run.cjs, and elapsedMs is the whole run.
+  function runPushCheckThroughRunCjs(prompt: string, env: NodeJS.ProcessEnv, sessionId: string) {
+    const cwd = realpathSync.native(mkdtempSync(join(root, 'project-')));
+    const home = realpathSync.native(mkdtempSync(join(root, 'home-')));
+    const logPath = join(root, `${sessionId}-git.log`);
+    const started = Date.now();
+    const run = spawnSync(NODE, [RUN_CJS, SCRIPT_PATH], {
+      cwd,
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: sessionId, prompt }),
+      encoding: 'utf-8',
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_TEAM_WORKER: '',
+        OMC_STATE_DIR: '',
+        CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT,
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+        OMC_PUSH_CHECK: '1',
+        OMC_FAKE_GIT_LOG: logPath,
+        ...env,
+      },
+      timeout: 30_000,
+    });
+    return {
+      cwd,
+      output: JSON.parse(run.stdout.trim()) as PushOutput,
+      pushCalls: readPushCalls(logPath),
+      elapsedMs: Date.now() - started,
+    };
+  }
+
+  it('makes no push call and adds no push text without OMC_PUSH_CHECK=1', () => {
+    const { output, pushCalls } = runPushCheck(PROMPT, { OMC_PUSH_CHECK: '', OMC_FAKE_PUSH_CODE: '1', OMC_FAKE_PUSH_STDERR: 'fatal: Authentication failed' }, 'session-push-off');
+
+    expect(pushCalls).toEqual([]);
+    expect(output.systemMessage ?? '').not.toContain('Push check:');
+    expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('Push check:');
+  });
+
+  it('makes no push call for a prompt that does not ask for a push', () => {
+    const { pushCalls } = runPushCheck('ralph: fix the cron in src/cron.ts', {}, 'session-push-not-asked');
+
+    expect(pushCalls).toEqual([]);
+  });
+
+  it('runs one dry-run push that never creates a ref', () => {
+    const { pushCalls } = runPushCheck(PROMPT, {}, 'session-push-dry-run');
+
+    expect(pushCalls).toEqual([['push', '--dry-run', '--no-verify', '--no-recurse-submodules', 'origin', 'HEAD:refs/heads/omc-push-check']]);
+  });
+
+  it('warns in the systemMessage and the context when the push fails, without the git address', () => {
+    const { output, pushCalls } = runPushCheck(PROMPT, {
+      OMC_FAKE_PUSH_CODE: '1',
+      OMC_FAKE_PUSH_STDERR: 'fatal: Authentication failed for https://user:secret@github.com/acme/app.git',
+    }, 'session-push-auth');
+
+    expect(pushCalls).toHaveLength(1);
+    expect(output.systemMessage).toContain(AUTH);
+    expect(output.hookSpecificOutput?.additionalContext).toContain(`[OMC CHECK] ${AUTH}`);
+    expect(JSON.stringify(output)).not.toContain('secret');
+  });
+
+  it.each([
+    ['Host key verification failed.', '(the SSH host key is unknown or has changed).'],
+    ['git@github.com: Permission denied (publickey).', '(the server did not accept your SSH key).'],
+    ['fatal: could not read Username for https://github.com', '(not logged in).'],
+    ['remote: Permission to acme/app.git denied to someone.', '(this account may not push there).'],
+    ['fatal: unable to access: Could not resolve host: github.com', '(the server cannot be reached).'],
+    ['error: failed to push some refs', '. Run omc doctor push to check it again'],
+  ])('gives the reason and the fixed text for the git message %j', (stderr, fragment) => {
+    const { output } = runPushCheck(PROMPT, { OMC_FAKE_PUSH_CODE: '1', OMC_FAKE_PUSH_STDERR: stderr }, `session-push-row-${stderr.replace(/\W/g, '').slice(0, 40)}`);
+
+    expect(output.systemMessage).toContain(`Push check: git push to origin would fail${fragment}`);
+    expect(output.systemMessage).not.toContain(stderr);
+  });
+
+  it('warns that gh is not logged in when gh status fails', () => {
+    const { output } = runPushCheck(PROMPT, { OMC_FAKE_GH_STATUS: 'failed' }, 'session-push-gh');
+
+    expect(output.systemMessage).toContain('Push check: gh is not logged in on github.com, so a pull request cannot be opened. Run gh auth login.');
+  });
+
+  it('adds the guardrail text after a successful dry run, and not with OMC_GIT_GUARDRAILS=0', () => {
+    expect(runPushCheck(PROMPT, {}, 'session-push-guard').output.systemMessage).toContain(GUARD);
+
+    const off = runPushCheck(PROMPT, { OMC_GIT_GUARDRAILS: '0' }, 'session-push-guard-off');
+    expect(off.output.systemMessage ?? '').not.toContain('Push check:');
+  });
+
+  it('answers within 8 s when git runs past the hook budget', () => {
+    const started = Date.now();
+    const { output } = runPushCheck(PROMPT, { OMC_FAKE_PUSH_SLEEP: '1', OMC_HOOK_DEADLINE_MS: String(started + 8000) }, 'session-push-sleep');
+
+    expect(Date.now() - started).toBeLessThan(8000);
+    expect(output.systemMessage).toContain('Push check: no answer from origin in time, so push access is unknown.');
+  }, 20_000);
+
+  it('skips the push without a git call when less than 1 s of the hook budget is left', () => {
+    const { output, pushCalls } = runPushCheck(PROMPT, { OMC_HOOK_DEADLINE_MS: String(Date.now() + 2000) }, 'session-push-no-time');
+
+    expect(pushCalls).toEqual([]);
+    expect(output.systemMessage).toContain(NO_TIME);
+  });
+
+  it('warns about a failed login in a ralph run that asks for a PR, and starts the ralph state', () => {
+    const sessionId = 'session-push-ralph-login';
+    const { cwd, output, pushCalls } = runPushCheck('/oh-my-claudecode:ralph fix it in src/login.ts and open a PR', {
+      OMC_FAKE_PUSH_CODE: '1',
+      OMC_FAKE_PUSH_STDERR: 'fatal: Authentication failed for https://user:secret@github.com/acme/app.git',
+    }, sessionId);
+
+    expect(pushCalls).toHaveLength(1);
+    expect(output.systemMessage).toContain('would fail (not logged in)');
+    expect(existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
+  });
+
+  it('runs one push for a team run that asks for a PR, and adds the guardrail text', () => {
+    const { output, pushCalls } = runPushCheck('/team 2:executor "fix login and open a PR"', {}, 'session-push-team-pr');
+
+    expect(pushCalls).toHaveLength(1);
+    expect(output.systemMessage).toContain(GUARD);
+  });
+
+  it('makes no push call for a team run that does not ask for a push', () => {
+    const { pushCalls } = runPushCheck('/team 2:executor "fix login"', {}, 'session-push-team-plain');
+
+    expect(pushCalls).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('answers within 8 s through run.cjs when git push does not answer', () => {
+    const { output, elapsedMs } = runPushCheckThroughRunCjs(PROMPT, { OMC_FAKE_PUSH_SLEEP: '1' }, 'session-push-run-sleep');
+
+    expect(elapsedMs).toBeLessThan(8000);
+    expect(output.systemMessage).toContain('push access is unknown');
+  }, 30_000);
+
+  it.skipIf(process.platform === 'win32')('starts the ralph state and answers within 8 s when the account token does not answer', () => {
+    const sessionId = 'session-push-run-account';
+    const { cwd, output, elapsedMs } = runPushCheckThroughRunCjs(PROMPT, { OMC_FAKE_ACCOUNT: '1', OMC_FAKE_GH_TOKEN_SLEEP: '1' }, sessionId);
+
+    expect(elapsedMs).toBeLessThan(8000);
+    expect(existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
+    expect(output.hookSpecificOutput?.additionalContext ?? '').toContain('[MAGIC KEYWORD: RALPH]');
+  }, 30_000);
 });

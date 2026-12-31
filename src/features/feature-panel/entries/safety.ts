@@ -893,6 +893,22 @@ const group: GroupFile = {
     },
     {
       kind: 'option',
+      name: 'OMC_PUSH_CHECK',
+      feature: 'git-guardrails',
+      title: 'Check that a push would work',
+      summary: 'Before a run that must push or open a pull request, check that git can push. Nothing is pushed.',
+      switch: { kind: 'env', env: 'OMC_PUSH_CHECK', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'When a run must end with a push or a pull request, git push --dry-run runs once at its start, and gh auth status too for a pull request. Nothing is pushed; a failed check only prints a warning.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
       title: 'Mask more keys in notifications',
