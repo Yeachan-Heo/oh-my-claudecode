@@ -1930,6 +1930,35 @@ export async function terminateWorkerLaunchProvider(
   return false;
 }
 
+/**
+ * Records that the provider of this attempt ended with an earlier boot of the machine: its termination proof is written without any signal,
+ * because the process of the record is gone or its pid may belong to another process now. Call it only after isTeamFromEarlierBoot has
+ * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat. Returns false when there is no start record, no process
+ * group in it, or the proof cannot be written.
+ */
+export async function recordWorkerLaunchEndedByReboot(attempt: WorkerLaunchAttempt): Promise<boolean> {
+  try {
+    return await withFileLock(lockPathFor(attempt.currentPath), async () => {
+      const started = await readJson(attempt.startedPath);
+      if (started.kind !== 'value' || !started.value || typeof started.value !== 'object' || Array.isArray(started.value)) return false;
+      const record = started.value as Partial<WorkerLaunchProviderStarted>;
+      if (!identityMatches(record, attempt)
+        || record.kind !== 'worker_launch_provider_started'
+        || !isPositiveProcessId(record.pid)
+        || !isValidProcessStartIdentity(record.process_start_identity)) return false;
+      if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
+      return await publishWorkerLaunchTerminationComplete(
+        `${attempt.startedPath}.termination-complete`,
+        attempt,
+        record,
+        'previous_boot',
+      );
+    }, { timeoutMs: 10_000, retryDelayMs: 10 });
+  } catch {
+    return false;
+  }
+}
+
 function isProcessGroupAbsent(processGroupId: unknown): boolean {
   if (process.platform === 'win32' || !Number.isSafeInteger(processGroupId) || Number(processGroupId) <= 0) return false;
   try {
@@ -1952,6 +1981,7 @@ async function publishWorkerLaunchTerminationComplete(
   terminationCompletePath: string,
   attempt: WorkerLaunchAttempt,
   record: Partial<WorkerLaunchProviderStarted>,
+  reason?: string,
 ): Promise<boolean> {
   const existingComplete = await readJson(terminationCompletePath);
   if (existingComplete.kind === 'absent') {
@@ -1960,6 +1990,7 @@ async function publishWorkerLaunchTerminationComplete(
         ...identityOf(attempt), kind: 'worker_launch_termination_complete', cleanup_verified: true,
         pid: record.pid, process_start_identity: record.process_start_identity,
         ...(process.platform !== 'win32' ? { process_group_id: record.process_group_id } : {}),
+        ...(reason !== undefined ? { reason } : {}),
         written_at: new Date().toISOString(),
       });
       return true;

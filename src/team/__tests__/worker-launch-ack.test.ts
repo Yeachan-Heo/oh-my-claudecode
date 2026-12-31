@@ -25,6 +25,7 @@ import {
   runWorkerLaunchBootstrap,
   readAndConsumeWorkerLaunchDescriptor,
   readWorkerLaunchBinaryAttestationFailure,
+  recordWorkerLaunchEndedByReboot,
   retireWorkerLaunchAttempt,
   addToWorkerLaunchFencedCapture,
   discardWorkerLaunchFencedCapture,
@@ -1230,6 +1231,54 @@ describe('worker launch acknowledgement', () => {
       pid: process.pid, process_start_identity: currentIdentity, written_at: new Date().toISOString() }), 'utf8');
     await expect(terminateWorkerLaunchProvider(launchAttempt, 0)).resolves.toBe(false);
     expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it.runIf(process.platform !== 'win32')('retires a provider that ended with an earlier boot, without a terminal record and without signalling its pid', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    // The pid is this test process, but the recorded start identity is another process's: a pid reused after a restart.
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, written_at: new Date().toISOString() }), 'utf8');
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    try {
+      await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(true);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+    }
+    expect(isProcessAlive(process.pid)).toBe(true);
+    const complete = JSON.parse(await readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')) as Record<string, unknown>;
+    expect(complete).toMatchObject({ kind: 'worker_launch_termination_complete', cleanup_verified: true, reason: 'previous_boot' });
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'ended_by_reboot', cleanup)).resolves.toBe(true);
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it.runIf(process.platform !== 'win32')('keeps the retirement refused for a started provider with no previous-boot record', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, written_at: new Date().toISOString() }), 'utf8');
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'ended_by_reboot', cleanup)).resolves.toBe(false);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it.runIf(process.platform !== 'win32')('records no previous-boot end without a start record or a process group', async () => {
+    const launchAttempt = await attempt();
+    await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(false);
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8'));
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: 999_999_999, process_start_identity: '1',
+      written_at: new Date().toISOString() }), 'utf8');
+    await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(false);
+    await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it.runIf(process.platform !== 'win32')('rejects terminal cleanup proof bound to the wrong process group', async () => {
