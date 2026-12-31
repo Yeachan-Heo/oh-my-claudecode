@@ -8,7 +8,7 @@ import {
   type WorkerLaunchAttempt,
 } from '../worker-launch-ack.js';
 import { getWorkerProviderLiveness } from '../worker-provider-liveness.js';
-import { hostBootNow } from '../host-boot.js';
+import { hostBootNow, isTeamFromEarlierBoot } from '../host-boot.js';
 import * as processUtils from '../../platform/process-utils.js';
 
 const TEAM = 'liveness-team';
@@ -113,7 +113,7 @@ describe('getWorkerProviderLiveness', () => {
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id)))
       .resolves.toBe('unknown');
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time },
+      earlierBoot: { currentBootTime: nowBoot.boot_time, bootIdChanged: true },
     }))
       .resolves.toBe('dead');
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
@@ -133,7 +133,30 @@ describe('getWorkerProviderLiveness', () => {
     }));
 
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time },
+      earlierBoot: { currentBootTime: nowBoot.boot_time, bootIdChanged: true },
+    }))
+      .resolves.toBe('alive');
+    await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('never proves a live provider dead from a wall-clock-only boot time change without a boot id', async () => {
+    const attempt = await acceptedAttempt();
+    const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    const currentIdentity = await processUtils.getProcessStartIdentity(process.pid);
+    expect(currentIdentity).toBeTruthy();
+    const nowBoot = hostBootNow();
+    const recorded = { ...nowBoot, boot_id: null, boot_time: nowBoot.boot_time };
+    const shifted = { ...nowBoot, boot_id: null, boot_time: nowBoot.boot_time + 3_600 };
+    expect(isTeamFromEarlierBoot({ host_boot: recorded }, shifted)).toBe(true);
+    await writeFile(attempt.startedPath, JSON.stringify({
+      ...expected, kind: 'worker_launch_provider_started', pid: process.pid,
+      process_start_identity: currentIdentity, process_group_id: 999_999,
+      written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
+    }));
+
+    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+      earlierBoot: { currentBootTime: shifted.boot_time, bootIdChanged: false },
     }))
       .resolves.toBe('alive');
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
@@ -158,7 +181,7 @@ describe('getWorkerProviderLiveness', () => {
     const identitySpy = vi.spyOn(processUtils, 'isProcessIdentityLive').mockResolvedValue('unknown');
     try {
       await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-        earlierBoot: { currentBootTime: nowBoot.boot_time },
+        earlierBoot: { currentBootTime: nowBoot.boot_time, bootIdChanged: true },
       }))
         .resolves.toBe('unknown');
     } finally {

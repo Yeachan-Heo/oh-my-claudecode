@@ -15,8 +15,9 @@ export interface WorkerProviderLivenessOptions {
   /**
    * The team's recorded host predates the current boot, so a recorded provider may have ended with that restart.
    * `currentBootTime` is epoch seconds; a provider start recorded after it is not proven ended by that boot.
+   * `bootIdChanged` when the boot ids prove the restart, not only the clock.
    */
-  earlierBoot?: { currentBootTime: number };
+  earlierBoot?: { currentBootTime: number; bootIdChanged: boolean };
 }
 
 /**
@@ -49,7 +50,10 @@ export async function getWorkerProviderLiveness(
     });
     if (!attempt) return 'unknown';
     if (options.earlierBoot) {
-      await recordWorkerLaunchEndedByReboot(attempt, { bootTime: options.earlierBoot.currentBootTime });
+      await recordWorkerLaunchEndedByReboot(attempt, {
+        bootTime: options.earlierBoot.currentBootTime,
+        bootIdChanged: options.earlierBoot.bootIdChanged,
+      });
     }
     return await observeWorkerLaunchProvider(attempt);
   } catch {

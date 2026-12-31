@@ -521,10 +521,14 @@ function sameTmuxServerIdentity(a: TmuxServerIdentity, b: TmuxServerIdentity): b
 }
 
 function assertMatchingProjectionIdentity(
-  config: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity'> | null,
-  manifest: Pick<TeamManifestV2, 'instance_id' | 'tmux_server_identity'> | null,
+  config: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity' | 'host_boot'> | null,
+  manifest: Pick<TeamManifestV2, 'instance_id' | 'tmux_server_identity' | 'host_boot'> | null,
 ): void {
   if (!config || !manifest) return;
+  if ((config.host_boot !== undefined && !isValidTeamHostBoot(config.host_boot))
+    || (manifest.host_boot !== undefined && !isValidTeamHostBoot(manifest.host_boot))) {
+    throw new Error('invalid_persisted_state');
+  }
   if ((config.instance_id !== undefined && !isValidTeamInstanceId(config.instance_id))
     || (manifest.instance_id !== undefined && !isValidTeamInstanceId(manifest.instance_id))) {
     throw new Error('invalid_persisted_state');

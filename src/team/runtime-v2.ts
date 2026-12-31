@@ -445,7 +445,7 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
-import { hostBootNow, isTeamFromEarlierBoot } from "./host-boot.js";
+import { hostBootNow, isBootIdChanged, isTeamFromEarlierBoot } from "./host-boot.js";
 import {
   teamHistoryEnabled,
   writeTeamHistory,
@@ -1976,7 +1976,7 @@ async function getWorkerExecutionLiveness(
       // prove it ended with that boot before the provider probe sees a reused pid.
       earlierBoot:
         teamConfig !== undefined && isTeamFromEarlierBoot(teamConfig, nowBoot)
-          ? { currentBootTime: nowBoot.boot_time }
+          ? { currentBootTime: nowBoot.boot_time, bootIdChanged: isBootIdChanged(teamConfig, nowBoot) }
           : undefined,
     },
   );

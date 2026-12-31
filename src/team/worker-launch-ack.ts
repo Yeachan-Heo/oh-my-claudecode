@@ -1958,12 +1958,14 @@ export async function terminateWorkerLaunchProvider(
  * Records that the provider of this attempt ended with an earlier boot of the machine: its termination proof is written without any signal,
  * because the process of the record is gone or its pid may belong to another process now. Call it only after isTeamFromEarlierBoot has
  * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat. A live or inconclusive process identity writes nothing:
- * the clock alone cannot tell that the provider ended. Returns false when there is no start record, no process group in it, the identity is live
- * or inconclusive, or the proof cannot be written.
+ * the clock alone cannot tell that the provider ended. On POSIX the recorded process group must also be absent: a live child in it means cleanup
+ * is not verified, and a group that cannot be checked is not absence. With `bootIdChanged` the restart is certain and ended the whole group, so a
+ * group with that number now belongs to other processes and is not checked. Returns false when there is no start record, no process group in it, the
+ * identity is live or inconclusive, the process group is present or unverifiable, or the proof cannot be written.
  */
 export async function recordWorkerLaunchEndedByReboot(
   attempt: WorkerLaunchAttempt,
-  options: { bootTime?: number } = {},
+  options: { bootTime?: number; bootIdChanged?: boolean } = {},
 ): Promise<boolean> {
   try {
     return await withFileLock(lockPathFor(attempt.currentPath), async () => {
@@ -1983,6 +1985,8 @@ export async function recordWorkerLaunchEndedByReboot(
       // A live process with the recorded identity is still the provider, whatever the clock says; only a dead or reused pid ended.
       const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
       if (liveness !== 'dead' && liveness !== 'mismatch') return false;
+      // A dead or reused pid does not prove the provider tree is gone while a child still lives in its recorded process group.
+      if (process.platform !== 'win32' && !options.bootIdChanged && !isProcessGroupAbsent(record.process_group_id)) return false;
       return await publishWorkerLaunchTerminationComplete(
         `${attempt.startedPath}.termination-complete`,
         attempt,
