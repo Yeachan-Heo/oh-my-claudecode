@@ -81,6 +81,11 @@ function githubHandoffFile(): string {
   return getGlobalOmcStatePath('event-watch', 'github-handoff.json');
 }
 
+/** Removes the state saved for a successor. A handoff that failed or was stopped leaves none for a later successor. */
+export function discardGithubHandoff(): void {
+  rmSync(githubHandoffFile(), { force: true });
+}
+
 /**
  * Saves the GitHub state of this process for a successor. Nothing is saved before the first successful poll, so the
  * successor's first poll is a baseline, as it would be without a handoff.

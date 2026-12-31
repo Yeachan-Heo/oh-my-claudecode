@@ -164,6 +164,27 @@ describe('pr-watch daemon handoff to newer installed code', () => {
     expect(readFileSync(join(root, 'daemon.log'), 'utf8')).toContain('"error":"pid record write failed"');
   }, TEST_MS);
 
+  it('when this process cannot get its own record back, it exits rather than run on without one', async () => {
+    expect(announceDaemonCode(newerRoot('999.0.5', RUNS), { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    // The first write (the successor's record) and the write that restores this process's record both fail.
+    pidWrites.failures = 2;
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+
+    try {
+      await expect(handOffToNewerCode(root, process.env)).resolves.toBe(false);
+      expect(exit).toHaveBeenCalledWith(1);
+    } finally {
+      exit.mockRestore();
+    }
+
+    const [successor] = pidWrites.requested;
+    if (successor === undefined) throw new Error('the successor record was not written');
+    successors.push(successor);
+    await waitForExit(successor);
+    expect(isAlive(successor)).toBe(false);
+    expect(readFileSync(join(root, 'daemon.log'), 'utf8')).toContain('"event":"own_record_restore_failed"');
+  }, TEST_MS);
+
   it('without OMC_DAEMON_HANDOFF=1 nothing moves: no successor starts and the record stays as it was', async () => {
     expect(announceDaemonCode(newerRoot('999.0.3', RUNS), { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
     delete process.env.OMC_DAEMON_HANDOFF;

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { announceDaemonCode } from '../../../lib/daemon-code.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
-import { runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
+import { isProcessAlive, runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
 import { createGithubState, observeGithub, saveGithubHandoff, type GhExec } from '../github.js';
 import type { WatchDeps, WatchOptions } from '../loop.js';
 import { createStatusState, observeGithubStatus, saveStatusHandoff } from '../statuspage.js';
@@ -142,7 +142,7 @@ describe('event-watch GitHub Actions status across a handoff', () => {
  * A stand-in for `bridge/cli.cjs` of an installed omc. Loading it starts nothing; it writes `loading` at the install
  * root, and waits a second first when a `slow-load` file exists. Run as the entry point it ends with code 1 on SIGTERM,
  * as a terminated process does on Windows, records its pid and arguments in started.json, then either exits with an
- * error (when a `fail` file exists at the install root) or keeps running.
+ * error a second later (when a `fail` file exists at the install root) or keeps running.
  */
 const CLI_STUB = `const { existsSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -153,8 +153,8 @@ if (require.main !== module) {
 } else {
   process.on('SIGTERM', () => process.exit(1));
   writeFileSync(join(root, 'started.json'), JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }));
-  if (existsSync(join(root, 'fail'))) process.exit(1);
-  setInterval(() => {}, 1000);
+  if (existsSync(join(root, 'fail'))) setTimeout(() => process.exit(1), 1000);
+  else setInterval(() => {}, 1000);
 }
 `;
 
@@ -272,6 +272,60 @@ describe('background daemon handoff to newer installed code', () => {
     expect(runningDaemon()).toBeNull();
   }, TEST_MS);
 
+  it('removes the handoff files when the successor fails', async () => {
+    writeNewerRoot('999.0.7');
+    writeFileSync(join(newRoot, 'fail'), '');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    const run = runForeground(
+      { ...OPTIONS, github: REPO, githubStatus: true },
+      { panes: () => null, ghExec: ghWith(pullRequest('OPEN', null)), fetchFn: statusFetch('operational') },
+    );
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    // The successor fails a second after it starts, so the files it was handed are still there when it starts.
+    expect(existsSync(handoffFile())).toBe(true);
+    expect(existsSync(statusHandoffFile())).toBe(true);
+    await vi.waitFor(() => expect(runningDaemon()?.pid).toBe(process.pid), { timeout: WAIT_MS });
+    expect(existsSync(handoffFile())).toBe(false);
+    expect(existsSync(statusHandoffFile())).toBe(false);
+
+    process.emit('SIGINT');
+    expect(await run).toBe(0);
+  }, TEST_MS);
+
+  it('ends a successor that came up during a stop, with its record and the handoff files', async () => {
+    writeNewerRoot('999.0.8');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    const run = runForeground({ ...OPTIONS, github: REPO }, { panes: () => null, ghExec: ghWith(pullRequest('OPEN', null)) });
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    const successor = startedPid() as number;
+    // The stop comes while the handoff judges the successor. The successor is still running when the judgement ends.
+    process.emit('SIGTERM');
+
+    expect(await run).toBe(0);
+    await vi.waitFor(() => expect(isProcessAlive(successor)).toBe(false), { timeout: WAIT_MS });
+    expect(runningDaemon()).toBeNull();
+    expect(existsSync(handoffFile())).toBe(false);
+  }, TEST_MS);
+
+  it('removes the handoff files when a stop ends the handoff', async () => {
+    writeNewerRoot('999.0.9');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    const run = runForeground({ ...OPTIONS, github: REPO }, { panes: () => null, ghExec: ghWith(pullRequest('OPEN', null)) });
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    expect(existsSync(handoffFile())).toBe(true);
+    expect(stopBackground()).toBe('stopped');
+
+    expect(await run).toBe(0);
+    expect(runningDaemon()).toBeNull();
+    expect(existsSync(handoffFile())).toBe(false);
+  }, TEST_MS);
+
   it('keeps the collectors of this process when the successor fails', async () => {
     writeNewerRoot('999.0.5');
     writeFileSync(join(newRoot, 'fail'), '');
@@ -350,7 +404,8 @@ describe('background daemon handoff to newer installed code', () => {
     startBackground([join(newRoot, 'env.cjs')]);
 
     const envFile = join(newRoot, 'env.json');
-    await vi.waitFor(() => expect(existsSync(envFile)).toBe(true), { timeout: WAIT_MS });
-    expect(JSON.parse(readFileSync(envFile, 'utf8'))).toEqual({ detached: '1', service: null, name: null, launcher: null });
+    await vi.waitFor(() => {
+      expect(JSON.parse(readFileSync(envFile, 'utf8'))).toEqual({ detached: '1', service: null, name: null, launcher: null });
+    }, { timeout: WAIT_MS });
   }, TEST_MS);
 });

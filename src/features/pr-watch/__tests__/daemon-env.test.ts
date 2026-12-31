@@ -61,7 +61,10 @@ describe('daemon pid file', () => {
     try {
       expect(held).not.toBeNull();
       const result = startPrWatchDaemon(root, {}, { modulePath: join(root, 'missing.js') });
-      expect(result).toEqual({ success: false, message: 'pr-watch daemon is being started by another process' });
+      expect(result).toEqual({
+        success: false,
+        message: `pr-watch daemon is being started by another process (lock: ${join(root, 'daemon.lock')})`,
+      });
       expect(existsSync(join(root, 'daemon.pid'))).toBe(false);
     } finally {
       if (held) releaseFileLockSync(held);

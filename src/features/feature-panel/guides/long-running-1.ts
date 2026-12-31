@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'unattended-runs': {
       does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. It can also resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. The report on abandoned runs is always on. Off at first: Resume after a usage limit, Keep omc wait up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, which skips prompts.',
+      after: 'Closing a laptop lid can still put it to sleep. The report on abandoned runs is always on. Off at first: Resume after a usage limit, Keep background daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, which skips prompts.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },
@@ -211,14 +211,14 @@ export const guide: GuideFile = {
       ],
     },
     'daemon-handoff': {
-      does: 'The program behind omc wait, which resumes sessions after a usage limit, keeps up with OMC updates. It checks that the new version loads, starts a new copy with the same settings and the same list of waiting sessions, and ends. Without this it stays on the old version.',
+      does: 'Background programs keep up with OMC updates: omc wait, and the detached omc event-watch and omc pr-watch daemons. Each checks that the new version loads, starts a copy with the same settings and ends. Without this they stay on the old version.',
       when: 'You leave omc wait running for weeks and update OMC in between, but the running program still has a bug that the update fixed.',
       example: 'omc wait --start runs the program in the background. After the next omc update it changes to the new version, and you do not have to restart it.',
-      after: 'Restart omc wait once after you turn this on. If the new copy does not start, the old one keeps running. In the foreground, omc wait only notes in its log that it needs a restart. omc event-watch and omc pr-watch do not switch: at session start, at most once a day, the OMC plugin tells you how to restart them.',
+      after: 'Restart each daemon once after you turn this on: one started without the switch never moves. If the new copy does not start, the old one keeps running. Foreground runs (omc wait --foreground, event-watch in a terminal) do not move. Session start names each daemon that has no version on record, at most once a day.',
       with: [
         { feature: 'wait', why: 'The program that this keeps up to date.' },
-        { feature: 'event-watch', why: 'Does not switch by itself; you get a message on how to restart it.' },
-        { feature: 'pr-watch', why: 'Does not switch by itself either; the same message covers it.' },
+        { feature: 'event-watch', why: 'Its detached daemon switches to the new version too.' },
+        { feature: 'pr-watch', why: 'Its detached daemon switches to the new version too.' },
       ],
     },
     recover: {

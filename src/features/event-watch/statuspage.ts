@@ -30,6 +30,11 @@ function statusHandoffFile(): string {
   return getGlobalOmcStatePath('event-watch', 'status-handoff.json');
 }
 
+/** Removes the status saved for a successor. A handoff that failed or was stopped leaves none for a later successor. */
+export function discardStatusHandoff(): void {
+  rmSync(statusHandoffFile(), { force: true });
+}
+
 export function createStatusState(): StatusState {
   return { status: null };
 }
