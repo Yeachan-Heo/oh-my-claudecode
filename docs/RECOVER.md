@@ -64,7 +64,9 @@ omc recover dismiss --all
   needs `OMC_RECOVER=1`. It leaves out, with a row on the output, a session whose last activity (the later of the transcript
   mtime and the `turn.json` mtime) is more than 24 h before the boot (`too old`), or more than 30 minutes older than the newest
   last activity of its start (`stopped before the restart`). The sessions of one start are those whose recorded boot time differs
-  from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. A session that leads an active team (its `team-state.json`
+  from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. The newest activity of each start is saved in
+  `<global state root>/recover/age-cutoffs.json` when `auto` runs, so a later `auto` run still applies its cutoff after the newest
+  session of that start has resumed and no longer appears in the scan. A session that leads an active team (its `team-state.json`
   is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 
 ```
@@ -99,16 +101,17 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 
 `<global state root>/recover/offers.json` holds what the operator dismissed and what `resume` reserved or failed. It is changed
 under a file lock. Each entry is one session: `session_id`, `interruption`, `state` (`dismissed`, `reserved` or `failed`), `at`,
-`owner_pid`, `owner_start`, `reason`. The `interruption` is the sha256 of the session record's host pid, host start, boot time and
+`owner_pid`, `owner_start`, `reason`, and `launching` (`true` from right before tmux starts until the resume is recorded). The `interruption` is the sha256 of the session record's host pid, host start, boot time and
 `hostUnreadable` (`true` or `false`; a record without the field counts as `false`), so a later interruption, which writes a new
 record, is a new offer and is listed again. A record whose unreadable host was cleared after the scan has a new `interruption`, so
 `resume` does not start it a second time.
 
 - A reservation is taken before tmux starts. While the process that took it is alive and the reservation is under ten minutes
   old, the same interruption cannot be resumed by another process. A reservation whose owner died before tmux started is
-  free at once. A started resume keeps its reservation until the record changes or ten minutes pass.
+  free at once. A started resume keeps its reservation until the record changes or ten minutes pass, and so does one whose
+  owner died while tmux started the session (`launching`), since the session can be running.
 - `dismiss` does not overwrite a reservation that holds: the entry stays `reserved`, and the session is reported as held. A
-  reservation whose owner is gone, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
+  reservation whose owner was gone before tmux started, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
 - A failed tmux start is recorded as `failed` with its reason. `auto` does not try such an interruption again.
 - The interruption is the one the scan judged: when the session record changes after the scan (a new host, or a cleared
   one), `resume` reserves nothing, starts nothing and exits 2, and `dismiss` dismisses only the interruption the scan showed,

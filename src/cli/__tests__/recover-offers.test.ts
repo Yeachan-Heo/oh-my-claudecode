@@ -11,6 +11,7 @@ import {
 import {
   dismissOffers,
   interruptionOf,
+  markLaunching,
   type OfferTarget,
   offersPath,
   type ReservationOwner,
@@ -301,6 +302,54 @@ describe('omc recover offers', () => {
     expect(started).toEqual(['omc-recover-late', 'omc-recover-near']);
   });
 
+  it('auto keeps the age cutoff after the newest session of a start resumed and left the scan', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'early', {}, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE };
+    const first = captured();
+    expect(await recoverAutoCommand(settings, first.out)).toBe(0);
+    expect(first.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(['omc-recover-late']);
+
+    // SessionStart of the resumed session wrote a new host in this boot: it is no longer an interrupted candidate.
+    sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: boot }, boot - 1800);
+    const alive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-4343', args: 'claude --resume late' } : null);
+    const second = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: alive }, second.out)).toBe(0);
+    expect(second.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(['omc-recover-late']);
+  });
+
+  it('auto does not record the activity of a host-exited session of the current start: the idle session of that start resumes after the restart', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const restart = boot + 2 * 60 * 60;
+    // Idle since an hour before the boot; its host lives until the restart.
+    sessionRow(f, 'idle', { bootTime: boot, hostPid: 4343, hostStart: 'HOST-IDLE' }, boot - 3600);
+    // Its host ended in this boot (a crash): 59 minutes after the idle session's last activity.
+    sessionRow(f, 'crash', { bootTime: boot }, boot - 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const hostAlive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-IDLE', args: 'claude --resume idle' } : null);
+    const beforeRestart = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: hostAlive }, beforeRestart.out)).toBe(0);
+    expect(beforeRestart.lines).toEqual([]);
+    expect(existsSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'))).toBe(false);
+
+    // The crashed session was resumed by hand and ended normally: it no longer appears in the scan.
+    const ledger = join(f.omcRoot, 'state', 'runs', 'ledger.jsonl');
+    writeFileSync(ledger, `${readFileSync(ledger, 'utf-8')}${JSON.stringify({ ts: '2026-12-16T09:00:00Z', run: 'ralph', sessionId: 'crash', event: 'end' })}\n`);
+
+    const afterRestart = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: restart, processInfo: GONE }, afterRestart.out)).toBe(0);
+    expect(afterRestart.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-idle']);
+  });
+
   it('auto groups boot times within the restart tolerance: a 1 s shift does not take a session out of the 30 minute limit', async () => {
     const f = fixture();
     const boot = 2_000_000_000;
@@ -400,6 +449,59 @@ describe('omc recover offers', () => {
     expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], OWNER_ALIVE, now)).toEqual({ held: ['abc'], changed: [] });
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved' }]);
     expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now).outcome).toBe('held');
+  });
+
+  it('a reservation holds after its owner died while tmux started the session, until it expires', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target: OfferTarget = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    const now = Date.now();
+    const reserve = (at: number) => reserveOffer(f.globalRoot, f.omcRoot, target, GONE, at);
+
+    const first = ownerOf(reserve(now));
+    // Its owner is gone before the launch: free at once.
+    const second = ownerOf(reserve(now));
+    expect(second).toEqual(first);
+    expect(markLaunching(f.globalRoot, target, { pid: 777, start: 'OTHER' }, now)).toBe(false);
+    expect(reserve(now).outcome).toBe('reserved');
+
+    expect(markLaunching(f.globalRoot, target, second, now)).toBe(true);
+    expect(reserve(now + 1).outcome).toBe('held');
+    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], GONE, now + 1).held).toEqual(['abc']);
+    expect(reserve(now + 10 * 60_000).outcome).toBe('reserved');
+  });
+
+  it('a failed launch ends the reservation marked as launching', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target: OfferTarget = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    const now = Date.now();
+    const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, now));
+    expect(markLaunching(f.globalRoot, target, mine, now)).toBe(true);
+    settleOffer(f.globalRoot, target, mine, 'tmux failed', now);
+    const [saved] = (JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf8')) as { offers: Array<Record<string, unknown>> }).offers;
+    expect(saved).toMatchObject({ state: 'failed', owner_pid: null, reason: 'tmux failed' });
+    expect(saved).not.toHaveProperty('launching');
+  });
+
+  it('resume marks the reservation as launching before tmux runs', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const bin = join(f.globalRoot, 'launch-bin');
+    const copy = join(f.globalRoot, 'offers-at-launch.json');
+    mkdirSync(bin, { recursive: true });
+    for (const [name, body] of [
+      ['claude', 'exit 0'],
+      ['tmux', `case " $* " in *" new-session "*) cp '${offersPath(f.globalRoot)}' '${copy}';; esac; exit 0`],
+    ]) {
+      writeFileSync(join(bin, name!), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(bin, name!), 0o755);
+    }
+    useFake(f, bin);
+    expect(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out)).toBe(0);
+    expect(JSON.parse(readFileSync(copy, 'utf8'))).toMatchObject({
+      offers: [{ session_id: 'abc', state: 'reserved', owner_pid: process.pid, launching: true }],
+    });
   });
 
   it('reserveOffer reports a record that no longer names the interruption as changed, and writes nothing', () => {
