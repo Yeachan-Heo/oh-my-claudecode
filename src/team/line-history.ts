@@ -1,0 +1,162 @@
+// Follows lines of a commit through later history by their place, also where an entry of a list was edited into another one.
+import { execFileSync } from 'node:child_process';
+
+const MAX_BUFFER = 256 * 1024 * 1024;
+
+function run(cwd: string, args: string[], input?: string): string {
+  return execFileSync('git', args, { cwd, input, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER }).toString('utf-8');
+}
+
+const git = (cwd: string, ...args: string[]): Buffer => Buffer.from(run(cwd, args));
+
+/** Where a hunk changes the old file: the lines from `start` up to `end`, which are equal for an insertion. The new lines begin at `to`. */
+export interface Place { start: number; end: number; to: number; added: number; text: string }
+
+export function parseHunks(diff: string): Place[] {
+  return diff.split(/^(?=@@ -)/m).slice(1).map((hunk) => {
+    const [header, line, removed = '1', to, added = '1'] = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(hunk)!;
+    // Git names the line before an insertion.
+    const start = Number(line) + (removed === '0' ? 1 : 0);
+    return { start, end: start + Number(removed), to: Number(to), added: Number(added), text: hunk.slice(header.length) };
+  });
+}
+
+/** The hunks between two file contents, also for a file that has another path on each side. */
+export function blobHunksOf(repoRoot: string, from: string, to: string): Place[] {
+  return parseHunks(git(
+    repoRoot, 'diff', '--text', '--unified=0', '--inter-hunk-context=0', '--no-ext-diff', '--no-textconv', '--no-color', from, to,
+  ).toString('utf-8'));
+}
+
+/** The name and sign of a line that only sets a value, such as `mode:` of `mode: fast`: the value can be any text without quotes. */
+export const settingOf = (line: string): string | undefined => (
+  /^(?:-\s+)?((["'`]?)[\p{L}\p{N}_$.-]+\2\s*(?::(?=\s)|=(?![=>])))\s*\S/u.exec(line)?.[1]!.replace(/\s+/g, '')
+);
+
+const linesWith = (hunk: Place, sign: '+' | '-'): string[] => (
+  hunk.text.split('\n').filter((line) => line.startsWith(sign)).map((line) => line.slice(1).trim())
+);
+
+/** The last entry of a list gets a comma when another one follows it, and is still the same entry. */
+const withoutComma = (line: string): string => line.replace(/\s*,$/, '');
+
+/** A YAML or Markdown list entry, or a value alone in its line as in a JSON array. A bare word counts only with its comma. */
+const isEntry = (line: string): boolean => (
+  /^(?:[-*+]|\d+[.)])\s+\S/.test(line)
+  || /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[-+]?\.?\d[\w.+-]*)\s*,?$/.test(line)
+  || /^[\p{L}\p{N}_$.-]+\s*,$/u.test(line)
+);
+
+/** Line numbers, each with the text that the line had in the first commit. */
+type Lines = ReadonlyMap<number, string>;
+
+/** Where these lines are after the hunks. An entry stays in its place when as many other ones replaced its hunk. */
+function moveLines(lines: Lines, hunks: Place[]): Lines {
+  const moved = new Map<number, string>();
+  for (const [line, text] of lines) {
+    let shift = 0;
+    let place: number | undefined = line;
+    for (const hunk of hunks) {
+      if (hunk.end <= line) shift += hunk.added - (hunk.end - hunk.start);
+      else if (hunk.start <= line) {
+        const [from, to] = [linesWith(hunk, '-'), linesWith(hunk, '+')];
+        const at = line - hunk.start;
+        const same = to.findIndex((next) => withoutComma(next) === withoutComma(from[at]!));
+        const isEdit = from.length === to.length && [...from, ...to].every(isEntry) && settingOf(from[at]!) === settingOf(to[at]!);
+        place = same >= 0 ? hunk.to + same : isEdit ? hunk.to + at : undefined;
+        shift = 0;
+        break;
+      } else break;
+    }
+    if (place !== undefined) moved.set(place + shift, text);
+  }
+  return moved;
+}
+
+/** The blob of each of these paths in each commit; none for a missing path, a folder or a submodule. */
+function blobsOf(repoRoot: string, commits: string[], paths: string[]): Map<string, string> {
+  const blobs = new Map<string, string>();
+  const names = commits.flatMap((commit) => paths.map((path) => `${commit}:${path}`));
+  // The input has one name in each line. A path with a line break is read alone.
+  const plain = names.filter((name) => !name.includes('\n'));
+  const found = plain.length === 0 ? [] : run(repoRoot, ['cat-file', '--batch-check=%(objecttype) %(objectname)'], `${plain.join('\n')}\n`).split('\n');
+  plain.forEach((name, i) => {
+    const blob = /^blob ([0-9a-f]+)$/.exec(found[i] ?? '')?.[1];
+    if (blob) blobs.set(name, blob);
+  });
+  for (const name of names.filter((other) => other.includes('\n'))) {
+    const at = name.indexOf(':');
+    const blob = /^\d+ blob ([0-9a-f]+)\t/.exec(run(repoRoot, [
+      '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', name.slice(0, at), '--', name.slice(at + 1),
+    ]))?.[1];
+    if (blob) blobs.set(name, blob);
+  }
+  return blobs;
+}
+
+/**
+ * Where these lines of the file `path` in `commit` are in the file `name` of `tip`. Each step of the history is compared with each
+ * parent, so a line that a merge kept from one side counts. Undefined when the history does not have the file all the way: one that
+ * was deleted and made again is another file.
+ */
+export function linesSince(repoRoot: string, commit: string, path: string, lines: Lines, tip: string, name: string): Lines | undefined {
+  const steps = run(repoRoot, ['rev-list', '--topo-order', '--reverse', '--parents', `${commit}..${tip}`]).split('\n').filter(Boolean)
+    .map((line) => line.split(' ') as [string, ...string[]]);
+  const blobs = blobsOf(repoRoot, [commit, ...steps.map(([sha]) => sha)], Array.from(new Set([path, name])));
+  const blobAt = (sha: string, file: string): string | undefined => {
+    const key = `${sha}:${file}`;
+    if (!blobs.has(key) && file !== path && file !== name) {
+      for (const [found, blob] of blobsOf(repoRoot, [sha], [file])) blobs.set(found, blob);
+    }
+    return blobs.get(key);
+  };
+  const states = new Map<string, Map<string, Lines>>([[commit, new Map([[path, lines]])]]);
+  for (const [sha, ...parents] of steps) {
+    const files = new Map<string, Lines>();
+    for (const parent of parents) {
+      for (const [file, known] of states.get(parent) ?? []) {
+        const from = blobAt(parent, file);
+        if (!from) continue;
+        const targets = new Set<string>();
+        if (blobAt(sha, file)) targets.add(file);
+        else {
+          const renames = run(repoRoot, ['diff-tree', '-r', '-M', '-l0', '--diff-filter=R', '--name-status', '-z', parent, sha]).split('\0');
+          for (let i = 0; i + 2 < renames.length; i += 3) if (renames[i + 1] === file) targets.add(renames[i + 2]!);
+        }
+        // The caller knows that `name` is the file, also where it is a copy.
+        if (blobAt(sha, name) && !blobAt(parent, name)) targets.add(name);
+        for (const target of targets) {
+          const to = blobAt(sha, target);
+          if (!to) continue;
+          const moved = from === to || known.size === 0 ? known : moveLines(known, blobHunksOf(repoRoot, from, to));
+          files.set(target, new Map([...(files.get(target) ?? []), ...moved]));
+        }
+      }
+    }
+    if (files.size > 0) states.set(sha, files);
+  }
+  return states.get(tip)?.get(name);
+}
+
+/**
+ * Whether `tip` still has a list entry that a dropped commit added, with another text. Each pair is a hunk of `tip` and the one of the
+ * commit in the same place, both against the leader. Two entries such as `- fast` and `- slow` have nothing in common, and only the
+ * history tells an edit from an own new entry.
+ */
+export function hasEditedEntryOf(
+  repoRoot: string, commit: string, path: string, tip: string, name: string, pairs: ReadonlyArray<readonly [Place, Place]>,
+): boolean {
+  const lines = new Map<number, string>();
+  for (const [, theirs] of pairs) {
+    const replaced = new Set(linesWith(theirs, '-').map(withoutComma));
+    linesWith(theirs, '+').forEach((line, i) => {
+      if (isEntry(withoutComma(line)) || isEntry(line)) if (!replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
+    });
+  }
+  if (lines.size === 0) return false;
+  const kept = linesSince(repoRoot, commit, path, lines, tip, name) ?? new Map<number, string>();
+  return pairs.some(([mine]) => linesWith(mine, '+').some((line, i) => {
+    const dropped = kept.get(mine.to + i);
+    return dropped !== undefined && line !== '' && line !== dropped;
+  }));
+}

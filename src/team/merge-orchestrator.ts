@@ -88,7 +88,7 @@ import {
 } from './merge-tip-refs.js';
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
 import {
-  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
+  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
 } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -1092,7 +1092,10 @@ export async function startMergeOrchestrator(
         const copies = patchSetNotIn(leaderSha, tip).ids;
         const patches = patchSetNotIn(tip, leaderSha).byCommit;
         return missing.some(([sha, parent]) => parent && !copies.has(patches.get(sha) ?? '')
-          && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsUndone(sha, parent)));
+          && ((movesLinesOf(repoRoot, sha, leaderSha, workerSha)
+            // Where the leader renamed the file, lines that the worker shares with it look new. A merge adds none of them.
+            && (workerBases.length === 0 || workerBases.some((base) => movesLinesOf(repoRoot, sha, base, workerSha))))
+            || keepsUndone(sha, parent)));
       }
       if (missing.some(([, parent]) => !parent)) return true;
       // The worker can have taken the commits out together, where one of them alone would conflict.
@@ -1240,7 +1243,7 @@ export async function startMergeOrchestrator(
    * with the commit, or kept or moved only some of it. A worker that never had the commit wrote such lines itself.
    */
   function addsEditedDroppedWork(sha: string, inWorker: 'altered' | 'conflict', bases: string[], workerBranch: string, workerSha: string): boolean {
-    return bases.some((base) => (inWorker === 'conflict' && addsLinesOf(config.repoRoot, [sha], base, workerSha))
+    return bases.some((base) => (inWorker === 'conflict' && keepsAddedLinesOf(config.repoRoot, sha, base, workerSha))
       || movesLinesOf(config.repoRoot, sha, base, workerSha)) && workerOnceHad(workerBranch, sha);
   }
 

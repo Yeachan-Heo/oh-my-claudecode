@@ -1,0 +1,69 @@
+// The leader drops commits and renames their file, or a worker has a line of dropped work in a new place by chance.
+import { describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { commit, config, fixture, git, leaderFiles, mergeLeader, poll, restoredText, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
+
+describe('dropped leader commits', () => {
+  useDroppedCommitFixture();
+
+  it.each([
+    ['has nothing of it', undefined, false, false, true],
+    ['has nothing of it and merged newer leader work', undefined, true, false, true],
+    ['edits a line far from it', 'const line11 = 110;', true, false, true],
+    ['kept an edited form', 'const line5 = 250;', false, false, false],
+    ['kept an edited form and merged the rename', 'const line5 = 250;', false, true, false],
+  ] as Array<[string, string | undefined, boolean, boolean, boolean]>)(
+    'when the leader renames the file of a dropped change, handles a worker that %s', async (_name, line, early, merge, expected) => {
+      const cwd = fixture.workers[0]!.worktreePath;
+      commit(config.repoRoot, 'x.ts', restoredText());
+      git(cwd, 'reset', '--hard', config.leaderBranch);
+      const base = fixture.getBranchSha(config.leaderBranch);
+      const handle = await start(base);
+      commit(config.repoRoot, 'x.ts', restoredText('const line5 = 100;'));
+      commit(config.repoRoot, 'x.ts', restoredText());
+      git(cwd, 'merge', '--ff-only', config.leaderBranch);
+      git(config.repoRoot, 'reset', '--hard', base);
+      if (early) {
+        commit(config.repoRoot, 'early.txt', 'early\n');
+        mergeLeader(cwd);
+      }
+      git(config.repoRoot, 'mv', 'x.ts', 'y.ts');
+      git(config.repoRoot, 'commit', '-m', 'Rename x.ts');
+      if (line) commit(cwd, 'x.ts', line.includes('line5') ? restoredText(line) : restoredText().replace('const line11 = 11;', line));
+      if (merge) mergeLeader(cwd);
+      commit(cwd, 'newer.txt', 'newer work\n');
+      await poll(handle);
+
+      expect(leaderFiles().includes('newer.txt')).toBe(expected);
+      expect(spawnSync('git', ['grep', '-q', 'line5 = 250', config.leaderBranch], { cwd: config.repoRoot }).status).toBe(1);
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+    },
+  );
+
+  it.each([
+    ['a new file with the same import', 'other.ts', false, true],
+    ['a new function with the same return line in that file', 'tool.ts', false, true],
+    ['the dropped line in its place', 'tool.ts', true, false],
+  ])('when the leader amends a commit, handles a worker that starts again from it and adds %s', async (_name, path, back, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const tool = (size: number, more = ''): string => (
+      `import { join } from 'node:path';\n\nexport function tool() {\n  const size = ${size};\n  return undefined;\n}\n${more}`
+    );
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'tool.ts', tool(100));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'tool.ts', tool(200));
+    git(config.repoRoot, 'reset', '--soft', base);
+    git(config.repoRoot, 'commit', '-m', 'Add the tool');
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const own = 'export function other() {\n  return undefined;\n}\n';
+    commit(cwd, path, back ? tool(100) : path === 'tool.ts' ? tool(200, own) : `import { join } from 'node:path';\n\n${own}`);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:tool.ts`)).toContain('size = 200');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+});
