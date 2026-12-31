@@ -56,6 +56,22 @@ function repo(files: Record<string, string>): string {
 const mainSha = (root: string): string => git(root, ['rev-parse', 'main']);
 const packageJson = (scripts: Record<string, string>): string => `${JSON.stringify({ name: 'x', scripts }, null, 2)}\n`;
 
+/** A repository with a local tsc and a `test` script. `src/a.ts` and `src/b.js` change, and `files` are committed with them. */
+function tscRepo(files: Record<string, string>): string {
+  const root = repo({
+    'package.json': packageJson({ test: 'vitest run' }),
+    '.gitignore': 'node_modules/\n',
+    'node_modules/.bin/tsc': '',
+    'src/a.ts': 'a\n',
+    'src/b.js': 'b\n',
+    ...files,
+  });
+  write(root, { 'src/a.ts': 'a2\n', 'src/b.js': 'b2\n' });
+  return root;
+}
+
+const jsonFile = (value: unknown): string => `${JSON.stringify(value)}\n`;
+
 describe('resolveBase', () => {
   it('is a full run for a repository that has only main, checked out on main', () => {
     const root = repo({ 'a.ts': 'export {};\n' });
@@ -139,6 +155,21 @@ describe('namedByTests', () => {
       'tests/run.test.mjs': "const url = new URL('../scripts/x.mjs', import.meta.url);\n",
     });
     expect(namedByTests(root, ['scripts/x.mjs'])).toEqual([{ file: 'scripts/x.mjs', test: 'tests/run.test.mjs' }]);
+  });
+
+  it('does not pair a changed file with a longer name that ends in its name', () => {
+    const root = repo({ 'tests/run.test.mjs': "const file = join(root, 'domain.py');\n" });
+    expect(namedByTests(root, ['main.py'])).toEqual([]);
+  });
+
+  it('pairs a changed file named after a directory separator', () => {
+    const root = repo({ 'tests/run.test.mjs': "const file = join(root, 'pkg/main.py');\n" });
+    expect(namedByTests(root, ['main.py'])).toEqual([{ file: 'main.py', test: 'tests/run.test.mjs' }]);
+  });
+
+  it('does not pair a changed file with a document that names it', () => {
+    const root = repo({ 'docs/api.spec.md': 'Run main.py first.\n' });
+    expect(namedByTests(root, ['main.py'])).toEqual([]);
   });
 });
 
@@ -633,12 +664,10 @@ describe('planChecks commands', () => {
     ]);
   });
 
-  it('runs the eslint binary of a yarn project from node_modules when a script has its name', () => {
+  it('runs the eslint binary of a yarn project through yarn exec when a script has its name', () => {
     const root = repo({
       'package.json': packageJson({ lint: 'eslint src', eslint: 'eslint --version' }),
       'yarn.lock': '',
-      '.gitignore': 'node_modules/\n',
-      'node_modules/.bin/eslint': '',
       'src/a.ts': 'a\n',
     });
     write(root, { 'src/a.ts': 'b\n' });
@@ -646,7 +675,7 @@ describe('planChecks commands', () => {
       {
         name: 'lint',
         cwd: root,
-        argv: ['node_modules/.bin/eslint', './src/a.ts'],
+        argv: ['yarn', 'exec', 'eslint', './src/a.ts'],
         fullArgv: ['yarn', 'run', 'lint'],
         scope: 'related',
       },
@@ -709,6 +738,126 @@ describe('planChecks commands', () => {
     const plan = planChecks(root);
     expect(plan.uncovered).toEqual([]);
     expect(plan.notes.join('\n')).not.toContain('No tests command covers');
+  });
+});
+
+describe('planChecks tsc', () => {
+  it('checks JS files with tsc when only checkJs is set', () => {
+    const root = tscRepo({ 'tsconfig.json': jsonFile({ compilerOptions: { checkJs: true } }) });
+    expect(planChecks(root).notes.join('\n')).not.toContain('No types command covers');
+  });
+
+  it('lets allowJs decide over checkJs when both are set', () => {
+    const root = tscRepo({ 'tsconfig.json': jsonFile({ compilerOptions: { allowJs: false, checkJs: true } }) });
+    expect(planChecks(root).notes).toContain('No types command covers: src/b.js');
+  });
+
+  it('reads allowJs from the tsconfig it extends', () => {
+    const root = tscRepo({
+      'tsconfig.json': jsonFile({ extends: './tsconfig.base.json' }),
+      'tsconfig.base.json': jsonFile({ compilerOptions: { allowJs: true } }),
+    });
+    expect(planChecks(root).notes.join('\n')).not.toContain('No types command covers');
+  });
+
+  it('lets the extending tsconfig turn allowJs off', () => {
+    const root = tscRepo({
+      'tsconfig.json': jsonFile({ extends: './tsconfig.base.json', compilerOptions: { allowJs: false } }),
+      'tsconfig.base.json': jsonFile({ compilerOptions: { allowJs: true } }),
+    });
+    expect(planChecks(root).notes).toContain('No types command covers: src/b.js');
+  });
+
+  it.each(['./missing.json', '@tsconfig/node20/tsconfig.json'])(
+    'checks JS files with tsc when the extends target %s cannot be read',
+    spec => {
+      const root = tscRepo({ 'tsconfig.json': jsonFile({ extends: spec }) });
+      expect(planChecks(root).notes.join('\n')).not.toContain('No types command covers');
+    },
+  );
+
+  it.each(['include', 'exclude', 'files'])('notes that tsc coverage is uncertain when the tsconfig sets %s', key => {
+    const root = tscRepo({ 'tsconfig.json': jsonFile({ [key]: ['src/a.ts'] }) });
+    expect(planChecks(root).notes).toContain(
+      'The types check of the root is uncertain: its tsconfig chain sets include, exclude or files, or cannot be read.',
+    );
+  });
+
+  it('gives no uncertainty note for a tsconfig without include, exclude or files', () => {
+    const root = tscRepo({ 'tsconfig.json': jsonFile({ compilerOptions: { allowJs: false } }) });
+    expect(planChecks(root).notes.join('\n')).not.toContain('is uncertain');
+  });
+});
+
+describe('planChecks coverage', () => {
+  it.each(['npx vitest run', 'cross-env CI=1 jest', 'CI=1 mocha', 'npx --no-install ava', 'node --test', 'playwright test'])(
+    'covers only JS and TS files with the test script %s',
+    script => {
+      const root = repo({ 'package.json': packageJson({ test: script }), 'src/a.ts': 'a\n', 'tools/b.py': 'b\n' });
+      write(root, { 'src/a.ts': 'a2\n', 'tools/b.py': 'b2\n' });
+      expect(planChecks(root).uncovered).toEqual(['tools/b.py']);
+    },
+  );
+
+  it('covers every changed file with a test script that names a runner only as an argument', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'node scripts/check.mjs --runner vitest' }),
+      'src/a.ts': 'a\n',
+      'tools/b.py': 'b\n',
+    });
+    write(root, { 'src/a.ts': 'a2\n', 'tools/b.py': 'b2\n' });
+    expect(planChecks(root).uncovered).toEqual([]);
+  });
+
+  it.each(['src/Main.java', 'lib/x.kt', 'web/x.php', 'native/a.c', 'scripts/run.sh'])(
+    'lists a changed %s as uncovered when no command checks it',
+    file => {
+      const root = repo({ 'package.json': packageJson({ test: 'vitest run' }), [file]: 'x\n' });
+      write(root, { [file]: 'y\n' });
+      expect(planChecks(root).uncovered).toEqual([file]);
+    },
+  );
+
+  it('does not list a changed document or JSON file as uncovered', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'vitest run' }), 'docs/a.md': 'a\n', 'data.json': '{}\n' });
+    write(root, { 'docs/a.md': 'b\n', 'data.json': '{"a":1}\n' });
+    expect(planChecks(root).uncovered).toEqual([]);
+  });
+
+  it('does not count a test that the test command does not run as naming the changed file', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'lib/x.rb': 'x = 1\n',
+      'tests/run.test.py': "spawnSync('ruby', [join(root, 'lib/x.rb')]);\n",
+    });
+    write(root, { 'lib/x.rb': 'x = 2\n' });
+    expect(planChecks(root).uncovered).toEqual(['lib/x.rb']);
+  });
+
+  it.each(['App.vue', 'Widget.svelte'])('notes that the lint coverage of a changed %s is uncertain', file => {
+    const root = repo({ 'package.json': packageJson({ lint: 'eslint .' }), [file]: '<template />\n' });
+    write(root, { [file]: '<template><p /></template>\n' });
+    expect(planChecks(root).notes).toContain(`Coverage of the lint command is uncertain for ${file}; the full command ran.`);
+  });
+
+  it('gives no uncertainty note for a lint script that checks every changed file', () => {
+    const root = repo({ 'package.json': packageJson({ lint: 'eslint src' }), 'src/a.ts': 'a\n' });
+    write(root, { 'src/a.ts': 'a2\n' });
+    expect(planChecks(root).notes).toEqual([]);
+  });
+
+  it.each([
+    { label: 'go.mod', rootFiles: { 'go.mod': 'module example\n' } },
+    { label: 'Cargo.toml', rootFiles: { 'Cargo.toml': '[package]\nname = "root"\nversion = "0.1.0"\n' } },
+  ])('runs a workspace package test script when the root test command is $label', ({ rootFiles }) => {
+    const root = repo({
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      ...rootFiles,
+      'packages/a/package.json': packageJson({ test: 'vitest run' }),
+      'packages/a/x.ts': 'a\n',
+    });
+    write(root, { 'packages/a/x.ts': 'a2\n' });
+    expect(planChecks(root).checks.map(check => check.cwd)).toEqual([join(root, 'packages/a')]);
   });
 });
 

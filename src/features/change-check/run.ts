@@ -322,8 +322,8 @@ async function execute(check: PlannedCheck, ctx: RunContext, tree: string | null
 }
 
 /**
- * The outcome of a finished run. A pass is remembered under `argv` only when `remember` is set and nothing the run depends on
- * changed during it. A failure forgets the passes of both commands for the state the run started from.
+ * The outcome of a finished run. A pass is remembered under `argv`, keyed by the state the run left, only when `remember` is set
+ * and nothing the run depends on changed during it. A failure forgets the passes of both commands for the state the run started from.
  */
 function outcomeOf(
   check: PlannedCheck,
@@ -337,8 +337,10 @@ function outcomeOf(
   const passed = run.exitCode === 0;
   if (!passed) {
     for (const key of start.forget) forgetPass(key);
-  } else if (remember && unchangedSince(ctx, check, start)) {
-    writePass(keyOf(ctx, argv, check.cwd, start.tree, start.point), run.durationMs);
+  } else if (remember) {
+    // The key is that of the copy as the run left it: the ignored entries that the run created belong to it.
+    const end = endPointIfUnchanged(ctx, check, start);
+    if (end !== null) writePass(keyOf(ctx, argv, check.cwd, start.tree, end), run.durationMs);
   }
   return {
     ...baseOf(check, ctx, argv, scope),
@@ -351,11 +353,13 @@ function outcomeOf(
   };
 }
 
-/** Whether the tree and the inputs outside it are still the ones the run started from. */
-function unchangedSince(ctx: RunContext, check: PlannedCheck, start: RunStart): boolean {
-  if (start.tree === null || start.point === null || treeId(ctx.root) !== start.tree) return false;
+/**
+ * The run point at the end of the run, when the tree and the inputs outside it are still the ones the run started from; otherwise null.
+ */
+function endPointIfUnchanged(ctx: RunContext, check: PlannedCheck, start: RunStart): RunPoint | null {
+  if (start.tree === null || start.point === null || treeId(ctx.root) !== start.tree) return null;
   const end = readRunPoint(ctx.root, check.cwd);
-  return end !== null && end.state === start.point.state;
+  return end !== null && end.state === start.point.state ? end : null;
 }
 
 function unknownOutcome(

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -57,6 +57,17 @@ function makeRepo(dir: string): string {
   git(dir, ['add', '-A']);
   git(dir, ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init']);
   return dir;
+}
+
+/** Commits every file of the repository, the new ones included. */
+function commitAll(dir: string, message: string): void {
+  git(dir, ['add', '-A']);
+  git(dir, ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message]);
+}
+
+/** Adds a line to the .gitignore of the repository. */
+function ignore(dir: string, pattern: string): void {
+  appendFileSync(join(dir, '.gitignore'), `${pattern}\n`);
 }
 
 function workspace(): string {
@@ -196,6 +207,46 @@ describe('passKey', () => {
     expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
   });
 
+  it('changes with an ignored .env file in a target folder that holds a tracked file', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    mkdirSync(join(dir, 'apps', 'target'), { recursive: true });
+    writeFileSync(join(dir, 'apps', 'target', 'main.ts'), 'x\n');
+    commitAll(dir, 'target');
+    const tree = treeId(dir);
+    const before = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    writeFileSync(join(dir, 'apps', 'target', '.env'), 'A=1\n');
+    const withEnv = keyOf(dir, tree, ['npm', 'run', 'test']);
+    expect(withEnv).not.toBe(before);
+
+    writeFileSync(join(dir, 'apps', 'target', '.env'), 'A=2\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(withEnv);
+  });
+
+  it('does not read the .env files of a folder that git lists as ignored as a whole', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    ignore(dir, 'coverage/');
+    mkdirSync(join(dir, 'apps', 'coverage'), { recursive: true });
+    writeFileSync(join(dir, 'apps', 'coverage', '.env'), 'A=1\n');
+    const tree = treeId(dir);
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    writeFileSync(join(dir, 'apps', 'coverage', '.env'), 'A=2\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
+  });
+
+  it('reads the .env files of a folder that is ignored as a whole but has another name', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    ignore(dir, 'staging/');
+    mkdirSync(join(dir, 'staging'), { recursive: true });
+    writeFileSync(join(dir, 'staging', '.env'), 'A=1\n');
+    const tree = treeId(dir);
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    writeFileSync(join(dir, 'staging', '.env'), 'A=2\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
+  });
+
   it.skipIf(WINDOWS)('a dangling .env link is a state of the run, not an error', () => {
     const dir = makeRepo(join(workspace(), 'repo'));
     const tree = treeId(dir);
@@ -255,6 +306,31 @@ describe('passKey', () => {
 
     vi.stubEnv('RATE_LIMIT_WINDOW_MS', '60000');
     expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(withSession);
+  });
+
+  it('does not change with the session of a shell, a terminal or an agent', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    const sessionNames = [
+      'CLAUDE_CODE_SESSION_ID',
+      'CLAUDE_SESSION_ID',
+      'CLAUDECODE_SESSION_ID',
+      'OMC_SESSION_ID',
+      'ZELLIJ_SESSION_NAME',
+      'ZELLIJ_PANE_ID',
+      'GNOME_TERMINAL_SCREEN',
+      'GNOME_TERMINAL_SERVICE',
+      'KONSOLE_DBUS_SESSION',
+      'KONSOLE_DBUS_WINDOW',
+      'SHELL_SESSION_ID',
+      'OMC_TEAM_WORKER_CWD',
+      'OMC_WORKER_LAUNCH_ATTEMPT_ID',
+    ];
+    for (const name of sessionNames) vi.stubEnv(name, 'first');
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    for (const name of sessionNames) vi.stubEnv(name, 'second');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
   });
 
   it('does not change with the identity of a team worker', () => {

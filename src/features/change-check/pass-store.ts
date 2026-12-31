@@ -22,8 +22,13 @@ const KEY_PATTERN = /^[0-9a-f]{64}$/;
 const NPM_COMMANDS = new Set(['npm', 'npx']);
 /** Ignored names that a check leaves behind as caches; they do not change its result, so they do not tie a key to one copy. */
 const CACHE_NAMES = new Set(['.omc', '.eslintcache', '.cache', '.turbo', '.nx', '.vitest', 'coverage', '.DS_Store']);
-/** Folders whose `.env*` files are not run inputs: dependencies, build output and caches, which are large. */
-const ENV_SKIPPED_DIRS = ['node_modules', '.venv', 'venv', 'target', '.omc', '.cache', '.turbo', '.nx', '.vitest', 'coverage'];
+/** Folders whose `.env*` files are never run inputs: dependencies, which are large. */
+const ENV_ALWAYS_SKIPPED_DIR = 'node_modules';
+/**
+ * Folders whose `.env*` files are not run inputs, but only when git lists the folder as ignored as a whole: build output and
+ * caches, which are large. A folder that holds a tracked file is read like any other.
+ */
+const ENV_SKIPPED_DIRS = new Set(['.venv', 'venv', 'target', '.omc', '.cache', '.turbo', '.nx', '.vitest', 'coverage']);
 /**
  * Variables that change between shells, terminals, windows and logins without changing a check, and the identity of a team
  * worker. They are left out of the environment digest, so that a pass made in one terminal is found from another. Exact
@@ -70,6 +75,19 @@ const VOLATILE_ENV = new Set([
   'OMC_TEAM_ROLE',
   'OMC_WORKER_AGENT_TYPE',
   'OMC_TEAM_WORKTREE_PATH',
+  'OMC_TEAM_WORKER_CWD',
+  'OMC_WORKER_LAUNCH_ATTEMPT_ID',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_SESSION_ID',
+  'CLAUDECODE_SESSION_ID',
+  'OMC_SESSION_ID',
+  'ZELLIJ_SESSION_NAME',
+  'ZELLIJ_PANE_ID',
+  'GNOME_TERMINAL_SCREEN',
+  'GNOME_TERMINAL_SERVICE',
+  'KONSOLE_DBUS_SESSION',
+  'KONSOLE_DBUS_WINDOW',
+  'SHELL_SESSION_ID',
 ]);
 
 export interface PassRecord {
@@ -153,8 +171,9 @@ export function passKey({ root, treeId, argv, cwd, earlier = [], point }: PassKe
 export function readRunPoint(root: string, cwd: string): RunPoint | null {
   try {
     const repo = resolve(root);
-    const inputs = runInputs(repo, resolve(cwd));
-    return { ignored: listIgnored(repo), inputs, state: sha256(JSON.stringify(inputs)) };
+    const ignored = listIgnored(repo);
+    const inputs = runInputs(repo, resolve(cwd), ignored);
+    return { ignored, inputs, state: sha256(JSON.stringify(inputs)) };
   } catch {
     return null;
   }
@@ -214,12 +233,12 @@ function fileDigest(file: string): string | null {
 }
 
 /** The inputs that a run reads besides the tree. */
-function runInputs(repo: string, dir: string): RunInputs {
+function runInputs(repo: string, dir: string, ignored: readonly string[]): RunInputs {
   const locks = [...new Set([repo, dir])].flatMap((base) => [
     fileDigest(join(base, 'node_modules', '.package-lock.json')),
     fileDigest(join(base, 'node_modules', '.modules.yaml')),
   ]);
-  const envPaths = new Set<string>(listEnvFiles(repo));
+  const envPaths = new Set<string>(listEnvFiles(repo, ignored));
   for (const base of [repo, dir]) {
     for (const name of readdirSync(base)) {
       if (isEnvName(name)) envPaths.add(posixRelative(repo, join(base, name)));
@@ -249,11 +268,35 @@ function isEnvName(name: string): boolean {
   return name.startsWith('.env');
 }
 
-/** The ignored `.env*` files of the repository at any depth, except in the folders of ENV_SKIPPED_DIRS. */
-function listEnvFiles(repo: string): string[] {
-  const skipped = ENV_SKIPPED_DIRS.map((name) => `:(exclude,glob)**/${name}/**`);
-  const args = ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ':(glob)**/.env*', ...skipped];
-  return nulRecords(gitText(repo, args, { timeoutMs: IGNORED_TIMEOUT_MS }));
+/**
+ * The ignored `.env*` files of the repository at any depth, except under node_modules and under the ENV_SKIPPED_DIRS that `ignored`
+ * (the ignored entries as git lists them) names as a whole.
+ */
+function listEnvFiles(repo: string, ignored: readonly string[]): string[] {
+  const args = [
+    'ls-files',
+    '--others',
+    '--ignored',
+    '--exclude-standard',
+    '-z',
+    '--',
+    ':(glob)**/.env*',
+    `:(exclude,glob)**/${ENV_ALWAYS_SKIPPED_DIR}/**`,
+  ];
+  const whollyIgnored = new Set(ignored.filter((entry) => entry.endsWith('/')).map((entry) => entry.slice(0, -1)));
+  const paths = nulRecords(gitText(repo, args, { timeoutMs: IGNORED_TIMEOUT_MS }));
+  return paths.filter((path) => !isUnderSkippedDir(path, whollyIgnored));
+}
+
+/** Whether a folder above `path` is one of ENV_SKIPPED_DIRS and is ignored as a whole, or lies under a folder that is. */
+function isUnderSkippedDir(path: string, whollyIgnored: ReadonlySet<string>): boolean {
+  const parts = path.split('/');
+  let covered = false;
+  for (let i = 1; i < parts.length; i += 1) {
+    covered = covered || whollyIgnored.has(parts.slice(0, i).join('/'));
+    if (covered && ENV_SKIPPED_DIRS.has(parts[i - 1])) return true;
+  }
+  return false;
 }
 
 /** A digest of the environment without the volatile variables. The values are hashed, not kept. */

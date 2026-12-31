@@ -8,11 +8,12 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CheckResult } from '../../features/change-check/index.js';
+import { writePass } from '../../features/change-check/pass-store.js';
 import { registerCheckCommand } from '../commands/change-check.js';
 
 const ORCA_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -22,18 +23,45 @@ const MANY_RUNS_MS = 90_000;
 const DEFAULT_SCRIPTS = { test: 'jest', typecheck: 'node scripts/check-types.mjs' };
 
 /**
+ * The next lock attempt of a run calls `beforeLock` with the key of its lock. The attempt takes the lock as another run would,
+ * so `beforeLock` runs while the lock is held and the run is on its way to it.
+ */
+const lockHook = vi.hoisted(() => ({ beforeLock: null as ((key: string) => void) | null }));
+
+vi.mock('../../lib/file-lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/file-lock.js')>();
+  return {
+    ...actual,
+    acquireFileLock: async (lockPath: string, opts?: Parameters<typeof actual.acquireFileLock>[1]) => {
+      const beforeLock = lockHook.beforeLock;
+      if (beforeLock === null) return actual.acquireFileLock(lockPath, opts);
+      lockHook.beforeLock = null;
+      const holder = await actual.acquireFileLock(lockPath);
+      if (holder === null) throw new Error(`the lock ${lockPath} is held before the test takes it`);
+      beforeLock(basename(lockPath, '.lock'));
+      actual.releaseFileLock(holder);
+      return actual.acquireFileLock(lockPath, opts);
+    },
+  };
+});
+
+/**
  * The fake jest: counts its run, fails on demand, and prints a Tests line like Jest does. Each switch is a marker file in
  * FIXTURE_DIR, outside the repository, so every run sees the same environment. With `--changedSince=` and the `no-related`
  * marker it prints nothing, as a Jest run finds no related test. The `hold` marker keeps a run going until `release` exists.
  */
 const TEST_PROGRAM = [
-  "import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';",
+  "import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';",
   "import { spawn } from 'node:child_process';",
   "import { join } from 'node:path';",
   '',
   'const env = process.env;',
   'const marked = (name) => existsSync(join(env.FIXTURE_DIR, name));',
   "appendFileSync(env.FIXTURE_COUNTER, 'run\\n');",
+  "if (marked('ignored-out')) {",
+  "  mkdirSync('out-ignored', { recursive: true });",
+  "  writeFileSync('out-ignored/out.js', 'x\\n');",
+  '}',
   "if (marked('write-env')) writeFileSync('.env', 'RUN=1\\n');",
   "if (marked('hold')) while (!marked('release')) await new Promise((resolve) => setTimeout(resolve, 25));",
   "if (marked('slow')) {",
@@ -87,6 +115,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  lockHook.beforeLock = null;
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   process.exitCode = undefined;
@@ -134,7 +163,7 @@ function makeRepo(scripts: Record<string, string> | null = DEFAULT_SCRIPTS): str
     writeRepoFile(dir, 'scripts/check-types.mjs', TYPECHECK_PROGRAM);
     writeFakeJest(dir);
   }
-  writeRepoFile(dir, '.gitignore', 'node_modules/\n.env\n');
+  writeRepoFile(dir, '.gitignore', 'node_modules/\n.env\nout-ignored/\n');
   writeRepoFile(dir, 'src/a.ts', 'export const a = 1;\n');
   writeRepoFile(dir, 'README.md', '# fixture\n');
   commit(dir, 'init');
@@ -420,30 +449,46 @@ describe('omc check: reuse of passes with inputs outside the tree', () => {
     MANY_RUNS_MS,
   );
   it(
-    'a change to the tree while another run holds the lock is not reused',
+    'a pass is keyed by the ignored entries the run leaves, so the next run of the same tree reuses it',
     async () => {
       const dir = makeRepo();
       onFeature(dir);
       writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
-      mark('hold');
+      mark('ignored-out');
 
-      const holder = startCheckProcess(dir);
-      const holderDone = finished(holder);
-      await waitFor(() => runCount() === 1, 'the first run to start');
-      const waiter = startCheckProcess(dir);
-      const waiterDone = finished(waiter);
+      const first = await omcCheck(dir);
+      expect(first.exitCode).toBe(0);
+      expect(runCount()).toBe(1);
 
-      // The tree changes while the waiter is in line for the lock. The holder's run then ends on another tree and records
-      // nothing, so the waiter has no pass to reuse on the tree it sees now.
-      writeRepoFile(dir, 'src/a.ts', 'export const a = 3;\n');
-      mark('release');
+      // The run left out-ignored/, an ignored entry that is not a cache: the key of the next run includes it.
+      mark('ignored-out', false);
+      const second = await omcCheck(dir);
+      expect(second.exitCode).toBe(0);
+      expect(runCount()).toBe(1);
+      expect(text(second)).toMatch(/^  tests\s+reused\s/m);
+    },
+    MANY_RUNS_MS,
+  );
 
-      const [held, waited] = await Promise.all([holderDone, waiterDone]);
-      expect(held.code).toBe(0);
-      expect(waited.code).toBe(0);
-      expect(runCount()).toBe(2);
-      expect(waited.out).toMatch(/^  tests\s+passed\s/m);
-      expect(waited.out).not.toMatch(/^  tests\s+reused\s/m);
+  it(
+    'a change to the tree while a run waits for the lock is not reused for the tree the run started from',
+    async () => {
+      const dir = makeRepo({ test: 'jest' });
+      onFeature(dir);
+      writeRepoFile(dir, 'src/a.ts', 'export const a = 2;\n');
+      lockHook.beforeLock = (key) => {
+        // Another run passed on this tree and wrote its pass under the key of the waiting run; then the tree changed.
+        writePass(key, 1);
+        writeRepoFile(dir, 'src/a.ts', 'export const a = 3;\n');
+      };
+
+      const run = await omcCheck(dir);
+
+      // The waiting run takes the lock on the new tree: the pass of the old tree is not its pass.
+      expect(run.exitCode).toBe(0);
+      expect(text(run)).toMatch(/^  tests\s+passed\s/m);
+      expect(text(run)).not.toMatch(/^  tests\s+reused\s/m);
+      expect(runCount()).toBe(1);
     },
     MANY_RUNS_MS,
   );

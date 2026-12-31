@@ -2079,7 +2079,8 @@ Use --fresh after you rebuild ignored output such as dist/.
 
 A pass is remembered for 24 hours and reused while the tree is unchanged. `OMC_CHECK_REUSE=0` turns the reuse off.
 
-- A pass is remembered only when the tree, the `.env*` files and the `node_modules` lock files of the repository and of the command's directory are the same at the end of the run as at its start.
+- A pass is remembered only when the tree, the `.env*` files and the `node_modules` lock files of the repository and of the command's directory are the same at the end of the run as at its start. Its key is that of the copy as the run left it.
+- The `.env*` files that are read are those at any depth in the repository, except under `node_modules` (never read) and under a folder named `.venv`, `venv`, `target`, `.omc`, `.cache`, `.turbo`, `.nx`, `.vitest` or `coverage` that git lists as ignored as a whole. A folder that holds a tracked file is read like any other, and so is a `.env*` file in a folder with another name.
 - A failure is never remembered. It also removes the remembered pass of that command and of the full command for the tree the run started from, so the next run checks again. A timed-out or stopped run leaves the passes as they are.
 - On a passed run, the line `Only checks related to the change ran; the full suite stays in CI.` is printed unless every test command ran in full.
 - Each run writes its own log under the OMC state root, named with the process id; a log not written for a day is removed by a later run.
