@@ -2,7 +2,7 @@
 // stays under the old path. This module keeps the last path of each project and proposes the old places that still hold data. It
 // copies and deletes nothing in the project memory: `omc memory relocate` does that after the user agrees. Off unless OMC_PROJECT_MOVE=1.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { unsafeCheckpointRoot, gitRoot } from './auto-checkpoint-switch.mjs';
@@ -20,9 +20,12 @@ const MAX_PROJECTS = 500;
 const projectMoveOn = (env) => env.OMC_PROJECT_MOVE === '1';
 
 // The key of a folder across renames: its inode and its birth time. Without a birth time the folder cannot be told apart from a
-// removed one that had the same inode number, so it has no key.
+// removed one that had the same inode number, so it has no key. Some systems report the change time as the birth time. A change
+// time newer than the modification time means the folder was renamed or re-permissioned since its last content change, so the birth
+// time reported that way is not the real one and gives no key either.
 export function folderKey(stats) {
   if (!stats.birthtimeNs) return null;
+  if (stats.birthtimeNs === stats.ctimeNs && stats.mtimeNs < stats.ctimeNs) return null;
   return `${stats.ino}:${stats.birthtimeNs}`;
 }
 
@@ -39,6 +42,24 @@ function isFile(path) {
     return statSync(path).isFile();
   } catch {
     return false;
+  }
+}
+
+// The real path of a folder that may not exist: the realpath of its nearest existing ancestor, then the rest of the text.
+function realPathNearest(path) {
+  const full = resolve(path);
+  let existing = full;
+  const rest = [];
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) break;
+    rest.unshift(basename(existing));
+    existing = parent;
+  }
+  try {
+    return join(realpathSync(existing), ...rest);
+  } catch {
+    return full;
   }
 }
 
@@ -71,13 +92,21 @@ function projectMemoryFileOf(omcRoot, realRoot) {
   return join(omcRoot, 'project-memory', `${name}-${hash}.json`);
 }
 
-// The place a project has now. omcRoot is kept only for a git checkout with OMC_STATE_DIR: its state is named after the folder.
-function placeOf(loc, omcRoot, env) {
-  const path = realPathOf(loc.root);
+// The place of a folder with a known kind. omcRoot is kept only for a git checkout with OMC_STATE_DIR: its state is named after the folder.
+function placeAt(path, git, omcRoot, env) {
   const memoryDir = nativeMemoryDir(path, env);
-  if (loc.git) return { path, memoryDir, omcRoot: env.OMC_STATE_DIR ? omcRoot : null, projectMemory: null };
+  if (git) return { path, memoryDir, omcRoot: env.OMC_STATE_DIR ? omcRoot : null, projectMemory: null };
   const projectMemory = findWorkspaceRoot(path, env) === null ? projectMemoryFileOf(omcRoot, path) : null;
   return { path, memoryDir, omcRoot: null, projectMemory };
+}
+
+/**
+ * The place a folder has now, which may not exist yet or any more. `omcRoot` is the OMC state root of that folder, passed in because
+ * the state root can only be resolved asynchronously. `git` is the kind of the folder as the caller knows it (a renamed checkout no
+ * longer has a .git folder at its old path); without it the kind is read from the path.
+ */
+export function placeOf(path, { omcRoot, env = process.env, git = gitRoot(path) !== null }) {
+  return placeAt(realPathNearest(path), git, omcRoot, env);
 }
 
 const isPlace = (value) => value !== null && typeof value === 'object' && typeof value.path === 'string';
@@ -112,10 +141,12 @@ function saveRecord(loc, record) {
   atomicWriteFileSync(loc.file, `${JSON.stringify({ version: VERSION, projects: Object.fromEntries(kept) }, null, 2)}\n`);
 }
 
-// Reads and changes the record under its lock. A lock that is not taken yields undefined.
+// Reads and changes the record under its lock. A lock that is not taken is an error, so a caller never reports a write that did not happen.
 function inLock(loc, change) {
   mkdirSync(dirname(loc.file), { recursive: true });
-  return withStateFileLockSync(loc.file, change).value;
+  const result = withStateFileLockSync(loc.file, change);
+  if (!result.acquired) throw new Error(`Project move record is locked: ${loc.file}`);
+  return result.value;
 }
 
 const freshRecord = (place) => ({ version: VERSION, current: place, sources: [], dismissed: [] });
@@ -125,6 +156,16 @@ function movedRecord(record, place) {
   const old = record.current;
   const sources = record.sources.some((source) => source.path === old.path) ? record.sources : [...record.sources, old];
   return { ...record, current: place, sources: sources.filter((source) => source.path !== place.path) };
+}
+
+// The same folder: the current place takes the new values, but a value the place does not know (null) keeps the recorded one.
+function refreshedCurrent(current, place) {
+  return {
+    path: place.path,
+    memoryDir: place.memoryDir ?? current.memoryDir,
+    omcRoot: place.omcRoot ?? current.omcRoot,
+    projectMemory: place.projectMemory ?? current.projectMemory,
+  };
 }
 
 const paired = (dismissed, a, b) => dismissed.some((pair) => (pair.a === a && pair.b === b) || (pair.a === b && pair.b === a));
@@ -164,33 +205,37 @@ function proposalOf(record, place, omcRoot) {
   };
 }
 
+// The record the project has now and the proposal for it. Pure: nothing is written here.
+function advance(record, place, omcRoot) {
+  if (record === null) return { next: freshRecord(place), proposal: null };
+  if (record.current.path !== place.path) {
+    // The old path is still a folder of its own: this one is a copy, so it starts with an empty record.
+    if (existsSync(record.current.path) && realPathOf(record.current.path) !== place.path) return { next: freshRecord(place), proposal: null };
+    const next = movedRecord(record, place);
+    return { next, proposal: proposalOf(next, place, omcRoot) };
+  }
+  const next = { ...record, current: refreshedCurrent(record.current, place) };
+  return { next, proposal: proposalOf(next, place, omcRoot) };
+}
+
 /**
  * Checks whether the project of `directory` moved since the last check. Returns the proposal { to, sources, memoryFiles } or null.
  * The record is updated when the project moved; the proposal is returned again on every check until settleProjectMove runs.
+ * With readOnly, nothing is locked, created or written, and the proposal is the one a writing check would return for the same state.
  * Failures return null: a notice that cannot be checked is not shown.
  */
-export function checkProjectMove({ directory, omcRoot, env = process.env }) {
+export function checkProjectMove({ directory, omcRoot, env = process.env, readOnly = false }) {
   if (!projectMoveOn(env)) return null;
   try {
     const loc = locate(directory, env);
     if (loc === null) return null;
-    const place = placeOf(loc, omcRoot, env);
+    const place = placeAt(realPathNearest(loc.root), loc.git, omcRoot, env);
+    if (readOnly) return advance(loadRecord(loc), place, omcRoot).proposal;
     return inLock(loc, () => {
-      let record = loadRecord(loc);
-      if (record === null) {
-        saveRecord(loc, freshRecord(place));
-        return null;
-      }
-      if (record.current.path !== place.path) {
-        // The old path is still a folder of its own: this one is a copy, so it starts with an empty record.
-        if (existsSync(record.current.path) && realPathOf(record.current.path) !== place.path) {
-          saveRecord(loc, freshRecord(place));
-          return null;
-        }
-        record = movedRecord(record, place);
-        saveRecord(loc, record);
-      }
-      return proposalOf(record, place, omcRoot);
+      const record = loadRecord(loc);
+      const { next, proposal } = advance(record, place, omcRoot);
+      if (JSON.stringify(next) !== JSON.stringify(record)) saveRecord(loc, next);
+      return proposal;
     }) ?? null;
   } catch {
     return null;
@@ -198,26 +243,32 @@ export function checkProjectMove({ directory, omcRoot, env = process.env }) {
 }
 
 /**
- * Records the answer to a proposal. 'relocated' clears the sources once their memory was copied; 'dismissed' keeps them and adds a
- * pair per source, so the same move is not proposed again in either direction.
+ * Records the answer to a proposal of the project at `root` and returns whether a source was settled. 'relocated' removes the settled
+ * sources; 'dismissed' keeps them and adds a pair per source, so the same move is not proposed again in either direction.
+ * `from` limits the settlement to the source with that path. Returns false, and writes nothing, when there is no record or no matching
+ * source. Works on an existing record whatever OMC_PROJECT_MOVE is. Throws when the record lock is not taken.
+ * `sessionId` is accepted for the callers that pass it; the record is kept per project, not per session.
  */
-export function settleProjectMove({ directory, omcRoot, env = process.env, mode }) {
-  if (mode !== 'relocated' && mode !== 'dismissed') throw new Error(`Unknown project move mode: ${mode}`);
-  if (!projectMoveOn(env)) return;
-  const loc = locate(directory, env);
-  if (loc === null) return;
-  const place = placeOf(loc, omcRoot, env);
-  inLock(loc, () => {
+export function settleProjectMove(root, sessionId, outcome, options = {}) {
+  if (outcome !== 'relocated' && outcome !== 'dismissed') throw new Error(`Unknown project move outcome: ${outcome}`);
+  const { from, env = process.env } = options;
+  const loc = locate(root, env);
+  if (loc === null) return false;
+  const path = realPathNearest(loc.root);
+  return inLock(loc, () => {
     const record = loadRecord(loc);
-    if (record === null) return;
-    if (mode === 'relocated') {
-      saveRecord(loc, { ...record, sources: [] });
-      return;
+    if (record === null) return false;
+    const targets = record.sources.filter((source) => from === undefined || source.path === from);
+    if (targets.length === 0) return false;
+    if (outcome === 'relocated') {
+      saveRecord(loc, { ...record, sources: record.sources.filter((source) => !targets.includes(source)) });
+      return true;
     }
     const dismissed = [...record.dismissed];
-    for (const source of record.sources) {
-      if (!paired(dismissed, source.path, place.path)) dismissed.push({ a: source.path, b: place.path });
+    for (const source of targets) {
+      if (!paired(dismissed, source.path, path)) dismissed.push({ a: source.path, b: path });
     }
     saveRecord(loc, { ...record, dismissed });
+    return true;
   });
 }

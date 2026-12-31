@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { autoMemoryDir, autoMemoryEnabled, carryConsent, movedProjectName } from '../../scripts/lib/auto-memory-store.mjs';
 
 describe('movedProjectName', () => {
-  it('keeps the store name of a path that does not exist', () => {
-    // The path does not exist, so its real path is its resolved text and the fixed value is the sha256 of that text.
-    expect(movedProjectName('/omc-test/projekt-stary')).toBe('projekt-stary-f401f3965092f375c6be08999bb3c6fafa548a27bdd');
+  // A POSIX path: on Windows resolve() adds a drive letter, so the text that is hashed differs.
+  it.skipIf(process.platform === 'win32')('keeps the store name of a path that does not exist', () => {
+    // The path does not exist, so its real path is its resolved text. The expected name is the first 16 hex digits of the sha256 of that text.
+    const digest = createHash('sha256').update('/omc-test/projekt-stary').digest('hex').slice(0, 16);
+    expect(movedProjectName('/omc-test/projekt-stary')).toBe(`projekt-stary-${digest}`);
   });
 
   it('gives an existing project the store name autoMemoryDir uses', () => {

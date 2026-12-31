@@ -12,13 +12,19 @@ const RELOCATE = 'omc memory relocate';
 
 let base: string;
 let claudeDir: string;
+let previousConfigDir: string | undefined;
 
 beforeEach(() => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'project-move-start-')));
   claudeDir = join(base, 'claude');
+  // The memory folder is found through the config directory of this process, as the session start child finds it.
+  previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = claudeDir;
 });
 
 afterEach(() => {
+  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -47,7 +53,7 @@ function sessionStart(cwd: string, switchValue: string | undefined): string {
 
 // Claude Code's memory folder of a project, the way Claude Code leaves it under its config directory.
 function writeClaudeMemory(dir: string): void {
-  const memory = nativeMemoryDir(dir, { ...process.env, CLAUDE_CONFIG_DIR: claudeDir });
+  const memory = nativeMemoryDir(dir, process.env);
   if (memory === null) throw new Error(`no memory folder for ${dir}`);
   mkdirSync(memory, { recursive: true });
   writeFileSync(join(memory, 'MEMORY.md'), 'A\n');
@@ -90,16 +96,19 @@ describe('session start after a project folder was renamed (OMC_PROJECT_MOVE)', 
     expect(message).toContain(`moved from ${aReal}`);
   });
 
-  it('shows no notice of a moved project when the switch is unset or 0', () => {
+  it('shows no notice of a moved project when the switch is unset or 0, and the notice when it is 1', () => {
     for (const switchValue of [undefined, '0']) {
       const a = gitProject(`a-${switchValue ?? 'unset'}`);
       const aReal = realpathSync(a);
-      sessionStart(aReal, switchValue);
+      sessionStart(aReal, '1');
       writeClaudeMemory(aReal);
 
       const b = join(base, `b-${switchValue ?? 'unset'}`);
       renameSync(a, b);
-      expect(sessionStart(realpathSync(b), switchValue)).not.toContain(RELOCATE);
+      const bReal = realpathSync(b);
+      expect(sessionStart(bReal, switchValue)).not.toContain(RELOCATE);
+      // The same move is noticed with the switch on, so the silence above comes from the switch.
+      expect(sessionStart(bReal, '1')).toContain(RELOCATE);
     }
   });
 

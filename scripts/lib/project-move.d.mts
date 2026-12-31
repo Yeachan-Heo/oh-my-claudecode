@@ -17,16 +17,48 @@ export interface ProjectMove {
   memoryFiles: number;
 }
 
-/** The key of a folder across renames (inode and birth time), or null when the folder has no birth time. */
-export function folderKey(stats: { ino: bigint; birthtimeNs: bigint }): string | null;
+/** The stats a folder key is taken from; `bigint` stats of the folder. */
+export interface FolderStats {
+  ino: bigint;
+  birthtimeNs: bigint;
+  ctimeNs: bigint;
+  mtimeNs: bigint;
+}
 
-/** The proposal to copy memory from old paths of the project of `directory`, or null when nothing moved or nothing is left behind. */
-export function checkProjectMove(options: { directory: string; omcRoot: string; env?: Env }): ProjectMove | null;
+/**
+ * The key of a folder across renames (inode and birth time), or null when the birth time is missing or uncertain: zero, or reported as
+ * the change time while the modification time is older.
+ */
+export function folderKey(stats: FolderStats): string | null;
 
-/** Records the answer to a proposal: 'relocated' clears the sources, 'dismissed' silences them in both directions. */
-export function settleProjectMove(options: {
+/**
+ * The place a folder has now, which may not exist any more. `omcRoot` is required: the state root is resolved asynchronously by the
+ * caller. `git` is the kind of the folder as the caller knows it; without it, the kind is read from the path.
+ */
+export function placeOf(
+  path: string,
+  options: { omcRoot: string; env?: Env; git?: boolean },
+): ProjectPlace;
+
+/**
+ * The proposal to copy memory from old paths of the project of `directory`, or null when nothing moved or nothing is left behind.
+ * With `readOnly`, nothing is locked, created or written; the proposal is the one a writing check returns for the same state.
+ */
+export function checkProjectMove(options: {
   directory: string;
   omcRoot: string;
   env?: Env;
-  mode: 'relocated' | 'dismissed';
-}): void;
+  readOnly?: boolean;
+}): ProjectMove | null;
+
+/**
+ * Records the answer to a proposal of the project at `root`: 'relocated' removes the settled sources, 'dismissed' silences them in both
+ * directions. `from` limits it to the source with that path. Returns false, writing nothing, when there is no record or no matching
+ * source; true after the write. Works on an existing record whatever OMC_PROJECT_MOVE is. Throws when the record lock is not taken.
+ */
+export function settleProjectMove(
+  root: string,
+  sessionId: string,
+  outcome: 'relocated' | 'dismissed',
+  options?: { from?: string; env?: Env },
+): boolean;

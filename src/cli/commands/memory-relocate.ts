@@ -8,11 +8,12 @@ import {
   constants as fsConstants,
   copyFileSync,
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
 } from 'node:fs';
@@ -21,15 +22,18 @@ import type { Command } from 'commander';
 import { atomicWriteFileSync, atomicWriteJson } from '../../lib/atomic-write.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { getProjectIdentifier } from '../../lib/worktree-paths.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { autoMemoryDir, autoMemoryProjectOf, carryConsent, movedProjectName } from '../../../scripts/lib/auto-memory-store.mjs';
 import { gitRoot } from '../../../scripts/lib/auto-checkpoint-switch.mjs';
-import { encodeProjectPath } from '../../../scripts/lib/encode-project-path.mjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 import { defaultMemoryDir, locateNativeMemory } from '../../../scripts/lib/native-memory-dir.mjs';
-import { checkProjectMove, settleProjectMove, type ProjectPlace } from '../../../scripts/lib/project-move.mjs';
+import {
+  checkProjectMove,
+  placeOf,
+  settleProjectMove,
+  type ProjectPlace,
+} from '../../../scripts/lib/project-move.mjs';
 import {
   mergeHistory,
   memoryHistoryOn,
@@ -40,12 +44,18 @@ import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 const MEMORY_INDEX = 'MEMORY.md';
 const EVENTS_LABEL = 'state/observations/events.db';
+// The session the command names when it settles a move: it has no session of its own.
+const CLI_SESSION = 'cli';
+// Errors of a file system that has no hard links; the copy then goes through an exclusive copy instead.
+const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 
 const NOT_ON_MESSAGE =
   'Nothing to relocate: OMC finds moved projects only with OMC_PROJECT_MOVE=1. Name the old path with --from <path>, or set OMC_PROJECT_MOVE=1.';
 const NOTHING_KNOWN =
   'Nothing to relocate: OMC knows no earlier path of this project. If it moved, name the old path with --from <path>.';
 const NOTHING_LEFT = 'Nothing to relocate: the memory under the old path is already here.';
+const NOTHING_TO_DISMISS = 'Nothing was recorded: OMC has no moved project to dismiss in this folder.';
+const NEEDS_SWITCH = 'OMC records moves only with OMC_PROJECT_MOVE=1.';
 const SETTINGS_NOT_COPIED =
   'The settings of this project choose where Claude Code keeps its memory, so it was not copied.';
 const STAYS_ON = 'Automatic memory stays on for this project.';
@@ -81,6 +91,8 @@ interface Tally {
   copied: number;
   merged: number;
   kept: number;
+  /** Files that the old place and the new one share as they are: nothing to copy. */
+  same: number;
   failed: boolean;
 }
 
@@ -136,20 +148,41 @@ function isDirAt(path: string): boolean {
   }
 }
 
-// The regular, visible files of one folder that end with `suffix`, by name.
-function listed(dir: string, suffix: string): string[] {
+function isLinkAt(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// A symbolic link is never copied: the command names it, and the old file stays where it is.
+function skipLink(label: string): void {
+  console.log(`skipped ${terminalText(label)}: a symbolic link is not copied`);
+}
+
+// The regular, visible files of one folder that end with `suffix`, by name. `labelPrefix` names the folder in the skip message.
+function listed(dir: string, suffix: string, labelPrefix = ''): string[] {
   if (!isDirAt(dir)) return [];
-  return readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(suffix) && !entry.name.startsWith('.'))
-    .map((entry) => entry.name)
-    .sort();
+  const names: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.name.endsWith(suffix) || entry.name.startsWith('.')) continue;
+    if (entry.isSymbolicLink()) skipLink(`${labelPrefix}${entry.name}`);
+    else if (entry.isFile()) names.push(entry.name);
+  }
+  return names.sort();
 }
 
 // The copy items of the relative paths that exist as files under `fromDir`.
 function relItems(fromDir: string, toDir: string, rels: string[]): CopyItem[] {
-  return rels
-    .filter((rel) => isFileAt(join(fromDir, rel)))
-    .map((rel) => ({ label: rel, from: join(fromDir, rel), to: join(toDir, rel) }));
+  return rels.flatMap((rel) => {
+    const from = join(fromDir, rel);
+    if (isLinkAt(from)) {
+      skipLink(rel);
+      return [];
+    }
+    return isFileAt(from) ? [{ label: rel, from, to: join(toDir, rel) }] : [];
+  });
 }
 
 const safeName = (name: string): string => name.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -162,20 +195,11 @@ function movedIdentifierOf(from: string, ctx: Context): string {
   return `${safeName(basename(from))}-${hash}`;
 }
 
-// The place a project had at `from`, built from the path text only: the old folder may be gone.
-function placeFromPath(from: string, ctx: Context): ProjectPlace {
-  const memoryDir = join(getClaudeConfigDir(), 'projects', encodeProjectPath(from), 'memory');
-  if (!ctx.inGit) {
-    const name = safeName(basename(from)) || 'root';
-    return {
-      path: from,
-      memoryDir,
-      omcRoot: null,
-      projectMemory: join(ctx.omcRoot, 'project-memory', `${name}-${sha16(from)}.json`),
-    };
-  }
-  const omcRoot = ctx.env.OMC_STATE_DIR ? join(ctx.env.OMC_STATE_DIR, movedIdentifierOf(from, ctx)) : null;
-  return { path: from, memoryDir, omcRoot, projectMemory: null };
+// The place a project had at `from`. The old folder may be gone, so the git state is taken from this checkout, not from `from`.
+// Under OMC_STATE_DIR a git checkout's state folder is named after the old folder; otherwise the current state root is passed.
+function placeOfOld(from: string, ctx: Context): ProjectPlace {
+  const omcRoot = ctx.inGit && ctx.env.OMC_STATE_DIR ? join(ctx.env.OMC_STATE_DIR, movedIdentifierOf(from, ctx)) : ctx.omcRoot;
+  return placeOf(from, { env: ctx.env, omcRoot, git: ctx.inGit });
 }
 
 async function contextOf(directory: string, env: NodeJS.ProcessEnv): Promise<Context> {
@@ -207,7 +231,41 @@ function fail(run: Run, label: string, error: unknown): void {
   console.error(`could not copy ${terminalText(label)}: ${errorMessage(error)}`);
 }
 
-// Copies the items whose target is missing; keeps a target that differs and changes nothing that is the same.
+// Runs `action`; an error in it is reported as a failed copy of `label`.
+function attempt(run: Run, label: string, action: () => void): void {
+  try {
+    action();
+  } catch (error) {
+    fail(run, label, error);
+  }
+}
+
+// A temporary name next to `to`, so the file is published on the same file system.
+const tempNear = (to: string): string => join(dirname(to), `.${basename(to)}.tmp-${randomUUID()}`);
+
+// Publishes the finished file `temp` under `to` without overwriting it. A hard link does that; where the file system has none, an
+// exclusive copy does. An existing `to` makes the call throw EEXIST and leaves `to` as it is.
+function publishNew(temp: string, to: string): void {
+  try {
+    linkSync(temp, to);
+  } catch (error) {
+    if (!NO_HARD_LINKS.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    copyFileSync(temp, to, fsConstants.COPYFILE_EXCL);
+  }
+}
+
+// Copies `from` to `to` without overwriting: through a temporary file, so a part-written copy never has the name of `to`.
+function copyNew(from: string, to: string): void {
+  const temp = tempNear(to);
+  try {
+    copyFileSync(from, temp);
+    publishNew(temp, to);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+// Copies the items whose target is missing; keeps a target that differs and counts one that is the same.
 function copyMissing(run: Run, items: CopyItem[]): void {
   for (const item of items) {
     try {
@@ -215,12 +273,13 @@ function copyMissing(run: Run, items: CopyItem[]): void {
       if (!existsSync(item.to)) {
         if (!run.dryRun) {
           mkdirSync(dirname(item.to), { recursive: true });
-          copyFileSync(item.from, item.to, fsConstants.COPYFILE_EXCL);
+          copyNew(item.from, item.to);
         }
         note(run, 'copied', item.label);
         continue;
       }
-      if (!readFileSync(item.to).equals(incoming)) keep(run, item.label, item.from);
+      if (readFileSync(item.to).equals(incoming)) run.tally.same += 1;
+      else keep(run, item.label, item.from);
     } catch (error) {
       fail(run, item.label, error);
     }
@@ -242,7 +301,8 @@ function appendMissingLines(current: string, incoming: string): string {
   return `${base}${missing.join(eol)}${eol}`;
 }
 
-// Claude Code's memory: the top-level *.md files. MEMORY.md is merged; a different other file is kept. One history row per source.
+// Claude Code's memory: the top-level *.md files. MEMORY.md is merged, unless the new one is a symbolic link; a different other
+// file is kept. One history row per source.
 function copyClaudeMemory(source: ProjectPlace, run: Run): void {
   const target = run.memoryDir;
   const from = source.memoryDir;
@@ -254,8 +314,11 @@ function copyClaudeMemory(source: ProjectPlace, run: Run): void {
       fail(run, 'the memory history', error);
     }
   }
-  const names = listed(from, '.md');
-  if (!run.dryRun && names.length > 0) mkdirSync(target, { recursive: true });
+  let names: string[] = [];
+  attempt(run, from, () => {
+    names = listed(from, '.md');
+    if (!run.dryRun && names.length > 0) mkdirSync(target, { recursive: true });
+  });
   const own: Record<string, MemoryWrittenPair> = {};
   for (const name of names) {
     const fromPath = join(from, name);
@@ -263,19 +326,25 @@ function copyClaudeMemory(source: ProjectPlace, run: Run): void {
     try {
       const incoming = readFileSync(fromPath, 'utf8');
       if (!existsSync(toPath)) {
-        if (!run.dryRun) copyFileSync(fromPath, toPath, fsConstants.COPYFILE_EXCL);
+        if (!run.dryRun) copyNew(fromPath, toPath);
         own[name] = { before: null, after: incoming };
         note(run, 'copied', name);
         continue;
       }
       const current = readFileSync(toPath, 'utf8');
-      if (current === incoming) continue;
-      if (name !== MEMORY_INDEX) {
+      if (current === incoming) {
+        run.tally.same += 1;
+        continue;
+      }
+      if (name !== MEMORY_INDEX || isLinkAt(toPath)) {
         keep(run, name, fromPath);
         continue;
       }
       const merged = appendMissingLines(current, incoming);
-      if (merged === current) continue;
+      if (merged === current) {
+        run.tally.same += 1;
+        continue;
+      }
       if (!run.dryRun) atomicWriteFileSync(toPath, merged);
       own[name] = { before: current, after: merged };
       note(run, 'merged', name);
@@ -350,7 +419,8 @@ async function copyProjectMemory(source: ProjectPlace, run: Run, ctx: Context): 
   if (from === null || !isFileAt(from) || sameDir(from, to)) return;
   try {
     const outcome = await mergeProjectMemory(from, to, ctx.root, run.dryRun);
-    if (outcome !== null) note(run, outcome === 'copied' ? 'copied' : 'merged', 'project-memory.json');
+    if (outcome === null) run.tally.same += 1;
+    else note(run, outcome, 'project-memory.json');
   } catch (error) {
     fail(run, 'project-memory.json', error);
   }
@@ -360,34 +430,42 @@ async function copyProjectMemory(source: ProjectPlace, run: Run, ctx: Context): 
 function copyOmcState(source: ProjectPlace, run: Run, ctx: Context): void {
   const from = source.omcRoot;
   if (from === null || sameDir(from, ctx.omcRoot)) return;
-  copyMissing(
-    run,
-    relItems(from, ctx.omcRoot, [
+  let items: CopyItem[] = [];
+  attempt(run, from, () => {
+    items = relItems(from, ctx.omcRoot, [
       'notepad.md',
-      ...listed(join(from, 'wiki'), '.md').map((name) => `wiki/${name}`),
-      ...listed(join(from, 'plans'), '.md').map((name) => `plans/${name}`),
-      ...listed(join(from, 'backups', 'memory'), '.ndjson').map((name) => `backups/memory/${name}`),
-    ]),
-  );
+      ...listed(join(from, 'wiki'), '.md', 'wiki/').map((name) => `wiki/${name}`),
+      ...listed(join(from, 'plans'), '.md', 'plans/').map((name) => `plans/${name}`),
+      ...listed(join(from, 'backups', 'memory'), '.ndjson', 'backups/memory/').map((name) => `backups/memory/${name}`),
+    ]);
+  });
+  copyMissing(run, items);
   copyEvents(from, ctx.omcRoot, run);
 }
 
-// The events database is taken whole, with its write-ahead log, through VACUUM INTO; a file with a log is never copied as it is.
+// The events database is taken whole, through VACUUM INTO, so its write-ahead log is folded in. A database that the new place has
+// is kept as it is and named; a file with a log is never copied as it is.
 function copyEvents(fromRoot: string, toRoot: string, run: Run): void {
   const from = eventsDbPath(fromRoot);
   const to = eventsDbPath(toRoot);
-  if (!isFileAt(from) || existsSync(to)) return;
+  if (!isFileAt(from)) return;
+  if (existsSync(to)) {
+    keep(run, EVENTS_LABEL, from);
+    return;
+  }
   try {
     if (!run.dryRun) {
       mkdirSync(dirname(to), { recursive: true });
-      for (const suffix of ['-wal', '-shm']) rmSync(`${to}${suffix}`, { force: true });
-      const temp = join(dirname(to), `.${basename(to)}.tmp-${randomUUID()}`);
+      const temp = tempNear(to);
       try {
         vacuumEventsInto(from, temp);
-        renameSync(temp, to);
-      } catch (error) {
+        // A log left beside no database is an orphan; it is removed only when the database is still missing at the publish.
+        if (!existsSync(to)) {
+          for (const suffix of ['-wal', '-shm']) rmSync(`${to}${suffix}`, { force: true });
+        }
+        publishNew(temp, to);
+      } finally {
         rmSync(temp, { force: true });
-        throw error;
       }
     }
     note(run, 'copied', EVENTS_LABEL);
@@ -401,15 +479,16 @@ function copyAutoMemory(source: ProjectPlace, run: Run, ctx: Context): void {
   const from = join(source.omcRoot ?? ctx.autoOmcRoot, 'auto-memory', movedProjectName(source.path));
   const to = autoMemoryDir(ctx.autoOmcRoot, ctx.autoRoot);
   if (!isDirAt(from) || sameDir(from, to)) return;
-  copyMissing(
-    run,
-    relItems(from, to, [
-      ...listed(join(from, 'raw'), '.md').map((name) => `raw/${name}`),
-      ...listed(join(from, 'skills'), '.md').map((name) => `skills/${name}`),
+  let items: CopyItem[] = [];
+  attempt(run, from, () => {
+    items = relItems(from, to, [
+      ...listed(join(from, 'raw'), '.md', 'raw/').map((name) => `raw/${name}`),
+      ...listed(join(from, 'skills'), '.md', 'skills/').map((name) => `skills/${name}`),
       MEMORY_INDEX,
       'memory_summary.md',
-    ]),
-  );
+    ]);
+  });
+  copyMissing(run, items);
 }
 
 async function copyFromSource(source: ProjectPlace, run: Run, ctx: Context): Promise<void> {
@@ -429,31 +508,35 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
   const env = scope.env ?? process.env;
   const directory = resolve(scope.project ?? process.cwd());
   if (scope.dismiss && scope.dryRun) return report(1, 'Use only one of --dismiss and --dry-run.');
+  const dryRun = scope.dryRun === true;
   const ctx = await contextOf(directory, env);
   if (scope.dismiss) {
+    let recorded: boolean;
     try {
-      settleProjectMove({ directory, omcRoot: ctx.omcRoot, env, mode: 'dismissed' });
+      recorded = settleProjectMove(ctx.root, CLI_SESSION, 'dismissed', { env });
     } catch (error) {
       return report(1, `could not record the dismissal: ${errorMessage(error)}`);
+    }
+    if (!recorded) {
+      return report(1, env.OMC_PROJECT_MOVE === '1' ? NOTHING_TO_DISMISS : `${NOTHING_TO_DISMISS} ${NEEDS_SWITCH}`);
     }
     return report(0, WILL_NOT_OFFER);
   }
 
+  const namedPath = scope.from === undefined ? null : resolve(scope.from);
   let sources: ProjectPlace[];
-  if (scope.from !== undefined) {
-    const from = resolve(scope.from);
-    if (existsSync(from) && realOf(from) !== ctx.root) {
-      return report(1, `${terminalText(from)} still exists, so this is a copy, not a move. Nothing was changed.`);
+  if (namedPath !== null) {
+    if (existsSync(namedPath) && realOf(namedPath) !== ctx.root) {
+      return report(1, `${terminalText(namedPath)} still exists, so this is a copy, not a move. Nothing was changed.`);
     }
-    sources = [placeFromPath(from, ctx)];
+    sources = [placeOfOld(namedPath, ctx)];
   } else {
     if (env.OMC_PROJECT_MOVE !== '1') return report(0, NOT_ON_MESSAGE);
-    const move = checkProjectMove({ directory, omcRoot: ctx.omcRoot, env });
+    const move = checkProjectMove({ directory, omcRoot: ctx.omcRoot, env, readOnly: dryRun });
     if (move === null) return report(0, NOTHING_KNOWN);
     sources = move.sources;
   }
 
-  const dryRun = scope.dryRun === true;
   const located = locateNativeMemory(directory, env);
   const blocked = located.reason === 'project-settings';
   if (blocked) console.log(SETTINGS_NOT_COPIED);
@@ -461,7 +544,7 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
     dryRun,
     history: memoryHistoryOn(env),
     memoryDir: blocked ? null : (located.dir ?? defaultMemoryDir(directory, env)),
-    tally: { copied: 0, merged: 0, kept: 0, failed: false },
+    tally: { copied: 0, merged: 0, kept: 0, same: 0, failed: false },
   };
 
   // The newest source first: nothing is overwritten, so the first one to supply a file wins.
@@ -469,19 +552,25 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
   for (const source of newestFirst) await copyFromSource(source, run, ctx);
   if (run.tally.failed) return report(1, 'Run the command again to finish the rest.');
 
+  const { copied, merged, kept, same } = run.tally;
+  if (namedPath !== null && copied + merged + kept + same === 0) {
+    return report(1, `No memory found under ${terminalText(namedPath)}. Nothing was recorded.`);
+  }
+
   if (!dryRun) {
+    // With --from only the named old path is settled; without it, every source of the proposal is.
+    const settled = namedPath === null ? {} : { from: sources[0].path };
     try {
-      settleProjectMove({ directory, omcRoot: ctx.omcRoot, env, mode: 'relocated' });
+      settleProjectMove(ctx.root, CLI_SESSION, 'relocated', { ...settled, env });
     } catch (error) {
       return report(1, `could not record the move: ${errorMessage(error)}`);
     }
   }
 
   const stateLeft = sources
-    .filter((source) => source.omcRoot !== null)
+    .filter((source) => source.omcRoot !== null && isDirAt(source.omcRoot) && !sameDir(source.omcRoot, ctx.omcRoot))
     .map((source) => ` Run state, logs and indexes under ${terminalText(source.omcRoot ?? '')} were not copied.`)
     .join('');
-  const { copied, merged, kept } = run.tally;
   if (copied + merged + kept === 0) return report(0, `${NOTHING_LEFT}${stateLeft}`);
   if (dryRun) {
     return report(0, `Dry run, nothing was written. Would copy ${copied} files, merge ${merged}, keep ${kept}.${stateLeft}`);

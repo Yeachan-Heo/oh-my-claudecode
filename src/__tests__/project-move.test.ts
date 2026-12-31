@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { movedProjectName } from '../../scripts/lib/auto-memory-store.mjs';
 import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
-import { checkProjectMove, folderKey, settleProjectMove } from '../../scripts/lib/project-move.mjs';
+import { checkProjectMove, folderKey, placeOf, settleProjectMove } from '../../scripts/lib/project-move.mjs';
 
 let base: string;
 let savedEnv: NodeJS.ProcessEnv;
@@ -26,8 +26,11 @@ afterEach(() => {
 });
 
 const check = (dir: string) => checkProjectMove({ directory: dir, omcRoot: join(dir, '.omc'), env: process.env });
-const settle = (dir: string, mode: 'relocated' | 'dismissed') =>
-  settleProjectMove({ directory: dir, omcRoot: join(dir, '.omc'), env: process.env, mode });
+const checkReadOnly = (dir: string) => checkProjectMove({ directory: dir, omcRoot: join(dir, '.omc'), env: process.env, readOnly: true });
+const settle = (dir: string, mode: 'relocated' | 'dismissed', from?: string) =>
+  settleProjectMove(dir, 'test', mode, from === undefined ? { env: process.env } : { env: process.env, from });
+const recordFileOf = (dir: string) => join(dir, '.git', 'omc-project-path.json');
+const recordOf = (dir: string) => JSON.parse(readFileSync(recordFileOf(dir), 'utf8'));
 
 // A git checkout is a folder with a .git directory: enough for the record, which lives in that directory.
 function gitProject(name: string): string {
@@ -218,9 +221,137 @@ describe('project move detection', () => {
   });
 });
 
+describe('project move records', () => {
+  it('reads the proposal with readOnly without writing, and the next writing check still finds the move', () => {
+    const a = gitProject('a');
+    writeMemory(a);
+    const aReal = realpathSync(a);
+    expect(check(a)).toBeNull();
+
+    const b = join(base, 'b');
+    renameSync(a, b);
+    const before = readFileSync(recordFileOf(b), 'utf8');
+
+    const quiet = checkReadOnly(b);
+    expect(quiet?.sources.map((source) => source.path)).toEqual([aReal]);
+    expect(quiet?.memoryFiles).toBe(1);
+    expect(readFileSync(recordFileOf(b), 'utf8')).toBe(before);
+
+    expect(check(b)?.sources.map((source) => source.path)).toEqual([aReal]);
+  });
+
+  it('writes nothing with readOnly when the project has no record yet', () => {
+    const a = gitProject('a');
+    writeMemory(a);
+
+    expect(checkReadOnly(a)).toBeNull();
+    expect(existsSync(recordFileOf(a))).toBe(false);
+  });
+
+  it('settles only the source given as from', () => {
+    const a = gitProject('a');
+    writeMemory(a);
+    const aReal = realpathSync(a);
+    expect(check(a)).toBeNull();
+
+    const b = join(base, 'b');
+    renameSync(a, b);
+    writeMemory(b, 'B\n');
+    const bReal = realpathSync(b);
+    expect(check(b)).not.toBeNull();
+
+    const c = join(base, 'c');
+    renameSync(b, c);
+    expect(check(c)?.sources.map((source) => source.path)).toEqual([aReal, bReal]);
+
+    expect(settle(c, 'relocated', aReal)).toBe(true);
+    expect(check(c)?.sources.map((source) => source.path)).toEqual([bReal]);
+  });
+
+  it('writes nothing when from is not a source of the record', () => {
+    const a = gitProject('a');
+    writeMemory(a);
+    const aReal = realpathSync(a);
+    expect(check(a)).toBeNull();
+
+    const b = join(base, 'b');
+    renameSync(a, b);
+    const before = readFileSync(recordFileOf(b), 'utf8');
+
+    expect(settle(b, 'relocated', join(base, 'nowhere'))).toBe(false);
+    expect(readFileSync(recordFileOf(b), 'utf8')).toBe(before);
+    expect(check(b)?.sources.map((source) => source.path)).toEqual([aReal]);
+  });
+
+  it('returns false for a project without a record', () => {
+    expect(settle(join(base, 'never'), 'relocated')).toBe(false);
+    expect(existsSync(join(base, 'omc-home', 'state', 'project-paths.json'))).toBe(false);
+  });
+
+  it('settles an existing record whatever OMC_PROJECT_MOVE is', () => {
+    const a = gitProject('a');
+    writeMemory(a);
+    expect(check(a)).toBeNull();
+
+    const b = join(base, 'b');
+    renameSync(a, b);
+    expect(check(b)).not.toBeNull();
+
+    process.env.OMC_PROJECT_MOVE = '0';
+    expect(settle(b, 'dismissed')).toBe(true);
+    process.env.OMC_PROJECT_MOVE = '1';
+
+    expect(check(b)).toBeNull();
+  });
+
+  it('keeps the OMC state folder of a checkout when a later check runs without OMC_STATE_DIR', () => {
+    const a = gitProject('a');
+    const aOmc = join(a, '.omc');
+    expect(check(a)).toBeNull();
+    expect(recordOf(a).current.omcRoot).toBeNull();
+
+    process.env.OMC_STATE_DIR = join(base, 'state');
+    expect(check(a)).toBeNull();
+    expect(recordOf(a).current.omcRoot).toBe(aOmc);
+
+    delete process.env.OMC_STATE_DIR;
+    expect(check(a)).toBeNull();
+    expect(recordOf(a).current.omcRoot).toBe(aOmc);
+  });
+});
+
+describe('placeOf', () => {
+  it('places a path that no longer exists by the realpath of its nearest existing folder', () => {
+    const missing = join(base, 'gone', 'shop');
+
+    expect(placeOf(missing, { omcRoot: join(base, 'omc') }).path).toBe(join(realpathSync(base), 'gone', 'shop'));
+  });
+
+  it('takes the kind of a path from the caller when the old folder is gone', () => {
+    const old = join(base, 'shop');
+    const omcRoot = join(base, 'state', 'shop-hash');
+    process.env.OMC_STATE_DIR = join(base, 'state');
+
+    expect(placeOf(old, { omcRoot, git: true }).omcRoot).toBe(omcRoot);
+    expect(placeOf(old, { omcRoot, git: false }).omcRoot).toBeNull();
+    expect(placeOf(old, { omcRoot, git: false }).projectMemory).not.toBeNull();
+  });
+});
+
 describe('folderKey', () => {
+  const stats = (over: Partial<Parameters<typeof folderKey>[0]>) => ({ ino: 5n, birthtimeNs: 7n, ctimeNs: 9n, mtimeNs: 9n, ...over });
+
   it('has no key without a birth time, and keys a folder by inode and birth time', () => {
-    expect(folderKey({ ino: 5n, birthtimeNs: 0n })).toBeNull();
-    expect(folderKey({ ino: 5n, birthtimeNs: 7n })).toBe('5:7');
+    expect(folderKey(stats({ birthtimeNs: 0n }))).toBeNull();
+    expect(folderKey(stats({ birthtimeNs: 7n }))).toBe('5:7');
+  });
+
+  it('has no key when the birth time is the change time and the folder changed after its last write', () => {
+    expect(folderKey(stats({ birthtimeNs: 9n, ctimeNs: 9n, mtimeNs: 3n }))).toBeNull();
+  });
+
+  it('keeps the key of an unchanged new folder, and of a folder whose birth time differs from its change time', () => {
+    expect(folderKey(stats({ birthtimeNs: 9n, ctimeNs: 9n, mtimeNs: 9n }))).toBe('5:9');
+    expect(folderKey(stats({ birthtimeNs: 7n, ctimeNs: 9n, mtimeNs: 3n }))).toBe('5:7');
   });
 });

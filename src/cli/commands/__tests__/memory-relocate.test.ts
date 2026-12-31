@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -38,7 +39,22 @@ import {
   openEvents,
 } from '../../../../scripts/lib/observation-store.mjs';
 import { historyDirOf, readChanges, recordMemoryChanges } from '../../../../scripts/lib/memory-history.mjs';
+import { checkProjectMove } from '../../../../scripts/lib/project-move.mjs';
 import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
+
+// The events database copy can be made to find a database of the new place that appeared in the meantime.
+const hooks = vi.hoisted(() => ({ beforeVacuum: null as (() => void) | null }));
+
+vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../scripts/lib/observation-store.mjs')>();
+  return {
+    ...actual,
+    vacuumEventsInto: (from: string, to: string) => {
+      hooks.beforeVacuum?.();
+      actual.vacuumEventsInto(from, to);
+    },
+  };
+});
 
 const REMOTE = 'https://example.com/shop-api.git';
 const HISTORY_ON = { OMC_MEMORY_HISTORY: '1' };
@@ -138,6 +154,18 @@ function run(scope: { project: string; from?: string; dryRun?: boolean; dismiss?
   return memoryRelocateCommand(scope);
 }
 
+// A git project that moved from `shop` to `shop-api`, with the move noticed: its record keeps `shop` as a source.
+async function movedProject(): Promise<{ project: string }> {
+  setEnv('OMC_PROJECT_MOVE', '1');
+  const oldPath = gitProject('shop');
+  expect(await run({ project: oldPath })).toBe(0);
+  write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+  const project = join(work, 'shop-api');
+  renameSync(oldPath, project);
+  checkProjectMove({ directory: project, omcRoot: await resolveOmcStateRoot(project), env: process.env });
+  return { project };
+}
+
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(os.tmpdir(), 'memory-relocate-')));
   work = join(root, 'work');
@@ -160,6 +188,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  hooks.beforeVacuum = null;
   rmSync(root, { recursive: true, force: true });
   for (const [name, value] of Object.entries(savedEnv)) setEnv(name, value);
   for (const name of Object.keys(savedEnv)) delete savedEnv[name];
@@ -281,6 +310,7 @@ describe('omc memory relocate', () => {
     const before = readFileSync(eventsDbPath(newState));
 
     expect(await run({ project, from: oldPath })).toBe(0);
+    expect(stdoutText()).toContain('kept the current state/observations/events.db');
     expect(readFileSync(eventsDbPath(newState))).toEqual(before);
     expect(existsSync(`${eventsDbPath(newState)}-wal`)).toBe(false);
     closeEvents(source);
@@ -360,8 +390,8 @@ describe('omc memory relocate', () => {
     write(join(ccMemoryOf(a), 'y.md'), 'A-old\n');
     const b = join(work, 'b');
     renameSync(a, b);
-    // Noticed at b: the old path a becomes a source. Dry-run leaves the memory as it is.
-    expect(await run({ project: b, dryRun: true })).toBe(0);
+    // Noticed at b: the old path a becomes a source, which the record keeps.
+    checkProjectMove({ directory: b, omcRoot: await resolveOmcStateRoot(b), env: process.env });
     write(join(ccMemoryOf(b), 'y.md'), 'B-new\n');
     const c = join(work, 'c');
     renameSync(b, c);
@@ -460,5 +490,122 @@ describe('omc memory relocate', () => {
     expect(await run({ project })).toBe(0);
     expect(stdoutText()).toContain('--from');
     expect(stdoutText()).toContain('OMC_PROJECT_MOVE=1');
+  });
+
+  it('fails and writes nothing when no memory is under the named path', async () => {
+    setEnv('OMC_PROJECT_MOVE', '1');
+    const project = gitProject('shop-api');
+    expect(await run({ project })).toBe(0);
+    const record = join(project, '.git', 'omc-project-path.json');
+    const before = read(record);
+    const missing = join(work, 'nowhere');
+
+    expect(await run({ project, from: missing })).toBe(1);
+    expect(stderrText()).toContain(`No memory found under ${missing}`);
+    expect(read(record)).toBe(before);
+  });
+
+  it('settles only the old path named with --from', async () => {
+    const { project } = await movedProject();
+    const second = join(work, 'shop-final');
+    renameSync(project, second);
+    checkProjectMove({ directory: second, omcRoot: await resolveOmcStateRoot(second), env: process.env });
+    // The record now has two sources: shop and shop-api. Only shop is named.
+
+    expect(await run({ project: second, from: join(work, 'shop') })).toBe(0);
+    const record = JSON.parse(read(join(second, '.git', 'omc-project-path.json'))) as { sources: { path: string }[] };
+    expect(record.sources.map((source) => source.path)).toEqual([project]);
+    expect(read(join(ccMemoryOf(second), 'x.md'))).toBe('old\n');
+  });
+
+  it('says the dismissal is not recorded when there is no moved project, and names the switch', async () => {
+    const project = gitProject('shop-api');
+
+    expect(await run({ project, dismiss: true })).toBe(1);
+    expect(stderrText()).toContain('Nothing was recorded');
+    expect(stderrText()).toContain('OMC_PROJECT_MOVE=1');
+    expect(stdoutText()).not.toContain('OMC will not offer this move again.');
+  });
+
+  it('records the dismissal of a moved project', async () => {
+    const { project } = await movedProject();
+
+    expect(await run({ project, dismiss: true })).toBe(0);
+    expect(stdoutText()).toContain('OMC will not offer this move again.');
+    const record = JSON.parse(read(join(project, '.git', 'omc-project-path.json'))) as { dismissed: unknown[] };
+    expect(record.dismissed).toHaveLength(1);
+  });
+
+  it('records the dismissal of a moved project without OMC_PROJECT_MOVE=1', async () => {
+    const { project } = await movedProject();
+    setEnv('OMC_PROJECT_MOVE', undefined);
+
+    expect(await run({ project, dismiss: true })).toBe(0);
+    expect(stdoutText()).toContain('OMC will not offer this move again.');
+    const record = JSON.parse(read(join(project, '.git', 'omc-project-path.json'))) as { dismissed: unknown[] };
+    expect(record.dismissed).toHaveLength(1);
+  });
+
+  it('writes no move record in dry-run without --from', async () => {
+    setEnv('OMC_PROJECT_MOVE', '1');
+    const oldPath = gitProject('shop');
+    expect(await run({ project: oldPath })).toBe(0);
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+    const project = join(work, 'shop-api');
+    renameSync(oldPath, project);
+    const record = join(project, '.git', 'omc-project-path.json');
+    const before = read(record);
+
+    expect(await run({ project, dryRun: true })).toBe(0);
+    expect(read(record)).toBe(before);
+    expect(stdoutText()).toContain('copied x.md');
+    expect(stdoutText()).toContain('Dry run, nothing was written.');
+    expect(existsSync(join(ccMemoryOf(project), 'x.md'))).toBe(false);
+  });
+
+  it('does not replace an events database that appears while the copy is made', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    const source = openDb(oldState, true);
+    insertObservation(source, 's1', 2, { type: 'note', title: 'source row' });
+    hooks.beforeVacuum = () => writeFileSync(eventsDbPath(newState), 'other');
+
+    expect(await run({ project, from: oldPath })).toBe(1);
+    expect(stderrText()).toContain('could not copy state/observations/events.db');
+    expect(read(eventsDbPath(newState))).toBe('other');
+    expect(readdirSync(newState).filter((name) => name.includes('.tmp-'))).toEqual([]);
+    closeEvents(source);
+  });
+
+  it('keeps a MEMORY.md that is a symbolic link, and names the symbolic links it does not copy', async () => {
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    const shared = join(work, 'shared-memory.md');
+    write(shared, 'B\nC\n');
+    mkdirSync(ccMemoryOf(project), { recursive: true });
+    symlinkSync(shared, join(ccMemoryOf(project), 'MEMORY.md'));
+    write(join(ccMemoryOf(oldPath), 'MEMORY.md'), 'A\n');
+    symlinkSync(shared, join(ccMemoryOf(oldPath), 'linked.md'));
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(lstatSync(join(ccMemoryOf(project), 'MEMORY.md')).isSymbolicLink()).toBe(true);
+    expect(read(shared)).toBe('B\nC\n');
+    expect(stdoutText()).toContain('kept the current MEMORY.md');
+    expect(stdoutText()).toContain('skipped linked.md');
+    expect(existsSync(join(ccMemoryOf(project), 'linked.md'))).toBe(false);
+  });
+
+  it('copies through a temporary file and leaves none beside the copy', async () => {
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'X\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(readdirSync(ccMemoryOf(project))).toEqual(['x.md']);
   });
 });
