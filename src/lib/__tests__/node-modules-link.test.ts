@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import {
   chmodSync,
   existsSync,
@@ -13,11 +13,44 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { linkNodeModules, unlinkNodeModules } from '../node-modules-link.js';
 
+// Fails the nth symlink call while failSymlinkAt is set, so a link made part way through linking can be rolled back.
+const fsFault = vi.hoisted(() => ({ symlinkCalls: 0, failSymlinkAt: 0 }));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    symlinkSync: ((...args: Parameters<typeof actual.symlinkSync>) => {
+      fsFault.symlinkCalls += 1;
+      if (fsFault.symlinkCalls === fsFault.failSymlinkAt) throw new Error('EACCES: simulated symlink failure');
+      return actual.symlinkSync(...args);
+    }) as typeof actual.symlinkSync,
+  };
+});
+
 const itPosix = process.platform === 'win32' ? it.skip : it;
+
+// The host git configuration must not change what these tests see, as in external-push-guard.test.ts.
+const NULL_CONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
+const savedGitEnv = {
+  GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+  GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM,
+  GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES,
+};
+beforeAll(() => {
+  process.env.GIT_CONFIG_GLOBAL = NULL_CONFIG;
+  process.env.GIT_CONFIG_SYSTEM = NULL_CONFIG;
+  process.env.GIT_CEILING_DIRECTORIES = tmpdir();
+});
+afterAll(() => {
+  for (const [name, value] of Object.entries(savedGitEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' });
@@ -70,6 +103,8 @@ describe('node-modules-link', () => {
   };
 
   beforeEach(() => {
+    fsFault.symlinkCalls = 0;
+    fsFault.failSymlinkAt = 0;
     base = realpathSync(mkdtempSync(join(tmpdir(), 'node-modules-link-')));
     repo = join(base, 'leader');
     copies = join(base, 'copies');
@@ -201,13 +236,89 @@ describe('node-modules-link', () => {
     mkdirSync(join(copy, 'node_modules', 'own'));
     writeFileSync(join(copy, 'node_modules', 'own', 'index.js'), 'own\n');
 
-    unlinkNodeModules(repo, copy);
+    expect(unlinkNodeModules(repo, copy)).toEqual({ removed: 3, remaining: [] });
 
     expect(readFileSync(join(repo, 'node_modules', 'left-pad', 'index.js'), 'utf-8')).toBe("module.exports = 'left-pad';\n");
     expect(readFileSync(join(repo, 'node_modules', '@s', 'p', 'index.js'), 'utf-8')).toBe("module.exports = 'scoped';\n");
     expect(present(join(copy, 'node_modules', 'left-pad'))).toBe(false);
     expect(present(join(copy, 'node_modules', '.bin', 'x'))).toBe(false);
     expect(readFileSync(join(copy, 'node_modules', 'own', 'index.js'), 'utf-8')).toBe('own\n');
+  });
+
+  it('unlink removes a relative top-level link into the leader, read from the link directory', () => {
+    installLeaderPackages();
+    const copy = addCopy();
+    const modules = join(copy, 'node_modules');
+    mkdirSync(modules);
+    symlinkSync(relative(modules, join(repo, 'node_modules', 'left-pad')), join(modules, 'left-pad'), 'dir');
+
+    expect(unlinkNodeModules(repo, copy)).toEqual({ removed: 1, remaining: [] });
+
+    expect(present(join(modules, 'left-pad'))).toBe(false);
+    expect(readFileSync(join(repo, 'node_modules', 'left-pad', 'index.js'), 'utf-8')).toBe("module.exports = 'left-pad';\n");
+  });
+
+  it('unlink keeps a worker installation, including a .bin link into its own package named like the leader one', () => {
+    installLeaderPackages();
+    const copy = addCopy();
+    const modules = join(copy, 'node_modules');
+    mkdirSync(join(modules, '.bin'), { recursive: true });
+    mkdirSync(join(modules, 'left-pad'));
+    writeFileSync(join(modules, 'left-pad', 'cli.js'), '#!/bin/sh\n');
+    symlinkSync('../left-pad/cli.js', join(modules, '.bin', 'x'));
+    mkdirSync(join(modules, '.pnpm', 'dep', 'node_modules', 'dep'), { recursive: true });
+    writeFileSync(join(modules, '.pnpm', 'dep', 'node_modules', 'dep', 'index.js'), '');
+    symlinkSync('.pnpm/dep/node_modules/dep', join(modules, 'dep'), 'dir');
+
+    expect(unlinkNodeModules(repo, copy)).toEqual({ removed: 0, remaining: [] });
+
+    expect(isLink(join(modules, '.bin', 'x'))).toBe(true);
+    expect(isLink(join(modules, 'dep'))).toBe(true);
+    expect(existsSync(join(modules, 'left-pad', 'cli.js'))).toBe(true);
+    expect(existsSync(join(modules, 'dep', 'index.js'))).toBe(true);
+  });
+
+  it('unlink reports a tracked node_modules/.bin link into the leader and removes nothing', () => {
+    installLeaderPackages();
+    unlinkSync(join(repo, 'node_modules', '.bin', 'x'));
+    symlinkSync(join(repo, 'node_modules', 'left-pad', 'cli.js'), join(repo, 'node_modules', '.bin', 'x'));
+    git(repo, 'add', '-f', 'node_modules/.bin/x');
+    commit('Track a bin link');
+    const copy = addCopy();
+    const link = join(copy, 'node_modules', '.bin', 'x');
+
+    expect(unlinkNodeModules(repo, copy)).toEqual({ removed: 0, remaining: [link] });
+
+    expect(isLink(link)).toBe(true);
+    expect(existsSync(join(repo, 'node_modules', 'left-pad', 'cli.js'))).toBe(true);
+  });
+
+  it('unlink removes nothing when git cannot say whether node_modules is tracked', () => {
+    installLeaderPackages();
+    const plain = join(base, 'plain');
+    mkdirSync(join(plain, 'node_modules'), { recursive: true });
+    const link = join(plain, 'node_modules', 'left-pad');
+    symlinkSync(join(repo, 'node_modules', 'left-pad'), link, 'dir');
+
+    expect(unlinkNodeModules(repo, plain)).toEqual({ removed: 0, remaining: [link] });
+
+    expect(isLink(link)).toBe(true);
+  });
+
+  it('removes what it linked when linking fails part way, and leaves the leader alone', () => {
+    installLeaderPackages();
+    const copy = addCopy();
+    fsFault.symlinkCalls = 0;
+    fsFault.failSymlinkAt = 2;
+
+    try {
+      expect(linkNodeModules(repo, copy)).toMatchObject({ linked: false, reason: 'failed' });
+    } finally {
+      fsFault.failSymlinkAt = 0;
+    }
+
+    expect(present(join(copy, 'node_modules'))).toBe(false);
+    expect(readFileSync(join(repo, 'node_modules', 'left-pad', 'index.js'), 'utf-8')).toBe("module.exports = 'left-pad';\n");
   });
 
   it('unlink leaves a link the worker pointed elsewhere, and what it points to, alone', () => {

@@ -38,6 +38,16 @@ export type NodeModulesLinkResult =
   | { linked: true; count: number }
   | { linked: false; reason: NodeModulesLinkSkip; detail?: string };
 
+export interface NodeModulesUnlinkResult {
+  /** Links into the leader's node_modules that this call removed. */
+  removed: number;
+  /**
+   * What still points into the leader or may hold such a link: a link that could not be removed, a link left alone because
+   * node_modules is tracked, or a directory that could not be read.
+   */
+  remaining: string[];
+}
+
 /** Files that must hold the same bytes in the leader and the worktree, or the leader's packages may not fit. */
 const DEPENDENCY_FILES = [
   'package.json',
@@ -106,51 +116,53 @@ export function linkNodeModules(repoRoot: string, worktreePath: string): NodeMod
 /**
  * Removes the links that point into the leader's node_modules, from the top level, from the scope directories and
  * from .bin. Plain files and directories are left alone, and so is any directory that still holds something.
- * Errors are ignored: whatever cannot be removed stays where it is.
+ * Nothing is removed while git tracks files under node_modules, or when git cannot say: the links are only reported.
+ * Errors are ignored: whatever cannot be removed stays where it is and is reported in remaining.
  */
-export function unlinkNodeModules(repoRoot: string, worktreePath: string): void {
+export function unlinkNodeModules(repoRoot: string, worktreePath: string): NodeModulesUnlinkResult {
   const leaderModules = resolve(repoRoot, 'node_modules');
   const ctx: LeaderContext = {
     workerModules: join(worktreePath, 'node_modules'),
     leaderModules,
     leaderRoots: [leaderModules, realpathOrUndefined(leaderModules) ?? leaderModules],
   };
+  const result: NodeModulesUnlinkResult = { removed: 0, remaining: [] };
+  const mayRemove = !hasTrackedNodeModules(worktreePath);
+  const visit = (link: string): void => {
+    if (lstatOrUndefined(link)?.isSymbolicLink() !== true || !pointsIntoLeader(link, ctx)) return;
+    if (mayRemove && removeLink(link)) result.removed += 1;
+    else result.remaining.push(link);
+  };
+
   const stat = lstatOrUndefined(ctx.workerModules);
-  if (!stat) return;
+  if (!stat) return result;
   if (stat.isSymbolicLink()) {
-    unlinkIfLeaderLink(ctx.workerModules, ctx);
-    return;
+    visit(ctx.workerModules);
+    return result;
   }
-  if (!stat.isDirectory()) return;
+  if (!stat.isDirectory()) return result;
 
-  tryIgnore(() => {
-    for (const name of readdirSync(ctx.workerModules)) {
-      const entry = join(ctx.workerModules, name);
-      tryIgnore(() => {
-        const entryStat = lstatOrUndefined(entry);
-        if (entryStat?.isSymbolicLink()) {
-          unlinkIfLeaderLink(entry, ctx);
-        } else if (entryStat?.isDirectory() && (name === '.bin' || name.startsWith('@'))) {
-          removeLeaderLinksIn(entry, ctx);
-        }
-      });
+  for (const name of listEntries(ctx.workerModules, result)) {
+    const entry = join(ctx.workerModules, name);
+    const entryStat = lstatOrUndefined(entry);
+    if (entryStat?.isSymbolicLink()) {
+      visit(entry);
+    } else if (entryStat?.isDirectory() && (name === '.bin' || name.startsWith('@'))) {
+      for (const inner of listEntries(entry, result)) visit(join(entry, inner));
+      if (mayRemove) tryIgnore(() => rmdirSync(entry));
     }
-  });
-  tryIgnore(() => rmdirSync(ctx.workerModules));
+  }
+  if (mayRemove) tryIgnore(() => rmdirSync(ctx.workerModules));
+  return result;
 }
 
-function removeLeaderLinksIn(dir: string, ctx: LeaderContext): void {
-  tryIgnore(() => {
-    for (const name of readdirSync(dir)) {
-      tryIgnore(() => unlinkIfLeaderLink(join(dir, name), ctx));
-    }
-  });
-  tryIgnore(() => rmdirSync(dir));
-}
-
-function unlinkIfLeaderLink(path: string, ctx: LeaderContext): void {
-  if (lstatOrUndefined(path)?.isSymbolicLink() && pointsIntoLeader(path, ctx)) {
-    removeLink(path);
+/** The entry names of dir. A directory that cannot be read may hold a link into the leader, so it is reported instead. */
+function listEntries(dir: string, result: NodeModulesUnlinkResult): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    result.remaining.push(dir);
+    return [];
   }
 }
 
@@ -258,6 +270,20 @@ function dependencyFilesDiffer(repoRoot: string, worktreePath: string): boolean 
   });
 }
 
+/** True when git tracks anything under node_modules, or cannot say: such a copy's links are not OMC's to remove. */
+function hasTrackedNodeModules(worktreePath: string): boolean {
+  try {
+    return execFileSync('git', ['ls-files', '--', 'node_modules'], {
+      cwd: worktreePath,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim() !== '';
+  } catch {
+    return true;
+  }
+}
+
 function isIgnoredByGit(worktreePath: string): boolean {
   try {
     execFileSync('git', ['check-ignore', '-q', '--', 'node_modules'], {
@@ -274,10 +300,7 @@ function isIgnoredByGit(worktreePath: string): boolean {
 /** True when the link at linkPath leads into the leader's node_modules, whether its target is absolute or relative. */
 function pointsIntoLeader(linkPath: string, ctx: LeaderContext): boolean {
   try {
-    const text = readlinkSync(linkPath);
-    // A relative target is read where the leader keeps the same link, which is how copyBinDirectory writes it.
-    const counterpart = join(ctx.leaderModules, relative(ctx.workerModules, linkPath));
-    const target = isAbsolute(text) ? text : resolve(dirname(counterpart), text);
+    const target = linkTarget(linkPath, readlinkSync(linkPath), ctx);
     if (ctx.leaderRoots.some((root) => isWithin(root, target))) return true;
     const real = realpathOrUndefined(target);
     return real !== undefined && ctx.leaderRoots.some((root) => isWithin(root, real));
@@ -286,14 +309,47 @@ function pointsIntoLeader(linkPath: string, ctx: LeaderContext): boolean {
   }
 }
 
-/** Removes a link without touching its target. A Windows junction refuses unlink, but rmdir removes the link alone. */
-function removeLink(path: string): void {
+/**
+ * Where the link at linkPath leads. An absolute target is taken as written, and a relative one from the directory of the
+ * link. The exception is a .bin entry whose package is itself a link into the leader: copyBinDirectory keeps the text of
+ * such a link, so that text is read where the leader keeps the same link.
+ */
+function linkTarget(linkPath: string, text: string, ctx: LeaderContext): string {
+  if (isAbsolute(text)) return text;
+  if (dirname(linkPath) === join(ctx.workerModules, '.bin') && packageIsLeaderLink(linkPath, text, ctx)) {
+    const counterpart = join(ctx.leaderModules, relative(ctx.workerModules, linkPath));
+    return resolve(dirname(counterpart), text);
+  }
+  return resolve(dirname(linkPath), text);
+}
+
+/** True when the package a .bin link reaches in the copy is itself a link into the leader. */
+function packageIsLeaderLink(linkPath: string, text: string, ctx: LeaderContext): boolean {
+  const pkg = packageDirOf(resolve(dirname(linkPath), text), ctx.workerModules);
+  return pkg !== undefined && lstatOrUndefined(pkg)?.isSymbolicLink() === true && pointsIntoLeader(pkg, ctx);
+}
+
+/** The package directory (the name, or the scope and the name) that path lies in under workerModules. */
+function packageDirOf(path: string, workerModules: string): string | undefined {
+  if (path === workerModules || !isWithin(workerModules, path)) return undefined;
+  const parts = relative(workerModules, path).split(sep);
+  const depth = (parts[0] ?? '').startsWith('@') ? 2 : 1;
+  return join(workerModules, ...parts.slice(0, depth));
+}
+
+/**
+ * Removes a link without touching its target. A Windows junction refuses unlink, but rmdir removes the link alone.
+ * Returns whether the link is gone afterwards.
+ */
+function removeLink(path: string): boolean {
   try {
     unlinkSync(path);
+    return true;
   } catch {
     tryIgnore(() => {
       if (lstatSync(path).isSymbolicLink()) rmdirSync(path);
     });
+    return lstatOrUndefined(path) === undefined;
   }
 }
 

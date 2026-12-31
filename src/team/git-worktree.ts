@@ -1200,59 +1200,73 @@ export function removeWorkerWorktree(
     const preserving = preserveMode !== 'off';
     prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
     // Links into the leader's packages go first, so the snapshot and the removal below never reach the leader's files.
-    unlinkNodeModules(gitRoot, wtPath);
-    if (preserving) {
-      const snapshot = preserveDirtyWorktree(wtPath, {
-        commonDirOf: gitRoot,
-        workTreeRoot: true,
-        maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
-      });
-      if (preserveMode === 'require' && !snapshot.snapshotComplete) {
-        const error = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
-        (error as Error & { code?: string }).code = 'worktree_preserve_incomplete';
-        throw error;
+    const unlinked = unlinkNodeModules(gitRoot, wtPath);
+    const linksRemovedNote = unlinked.removed > 0 ? "; the links to the leader's packages were removed first" : '';
+    // Windows follows a junction that a removal reaches, so the copy stays while any link into the leader remains.
+    if (process.platform === 'win32' && unlinked.remaining.length > 0) {
+      const error = new Error(`worktree_package_links_remain: not removing ${wtPath}, links into the leader's node_modules remain (${unlinked.remaining.join(', ')}); remove them by hand, then retry the team shutdown${linksRemovedNote}`);
+      (error as Error & { code?: string }).code = 'worktree_package_links_remain';
+      throw error;
+    }
+
+    try {
+      if (preserving) {
+        const snapshot = preserveDirtyWorktree(wtPath, {
+          commonDirOf: gitRoot,
+          workTreeRoot: true,
+          maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+        });
+        if (preserveMode === 'require' && !snapshot.snapshotComplete) {
+          const error = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
+          (error as Error & { code?: string }).code = 'worktree_preserve_incomplete';
+          throw error;
+        }
+        // A registration whose directory no longer is a worktree is dropped first, so the directory is removed as a plain one below.
+        try {
+          execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
+        } catch { /* ignore */ }
       }
-      // A registration whose directory no longer is a worktree is dropped first, so the directory is removed as a plain one below.
+
+      removeUntrackedHookSettingsLeftover(wtPath);
+      const wasRegisteredWorktree = isRegisteredWorktreePath(gitRoot, wtPath);
+      try {
+        execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
+          cwd: gitRoot,
+          stdio: 'pipe',
+          windowsHide: true,
+        });
+      } catch (err) {
+        if (wasRegisteredWorktree) {
+          const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+          const error = new Error(`worktree_remove_failed: preserving metadata for registered worker worktree at ${wtPath}${detail}`);
+          (error as Error & { code?: string }).code = 'worktree_remove_failed';
+          throw error;
+        }
+        // Unregistered/absent stale paths are best-effort cleanup only.
+      }
+
       try {
         execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
       } catch { /* ignore */ }
-    }
 
-    removeUntrackedHookSettingsLeftover(wtPath);
-    const wasRegisteredWorktree = isRegisteredWorktreePath(gitRoot, wtPath);
-    try {
-      execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
-        cwd: gitRoot,
-        stdio: 'pipe',
-        windowsHide: true,
-      });
-    } catch (err) {
-      if (wasRegisteredWorktree) {
-        const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
-        const error = new Error(`worktree_remove_failed: preserving metadata for registered worker worktree at ${wtPath}${detail}`);
-        (error as Error & { code?: string }).code = 'worktree_remove_failed';
-        throw error;
+      try {
+        execFileSync('git', ['branch', '-D', branch], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
+      } catch { /* branch may not exist */ }
+
+      // If a stale plain directory remains and it is not a registered worktree, remove it
+      // only after the shared path guard proves it is an OMC team worktree child.
+      if (existsSync(wtPath) && !isRegisteredWorktreePath(gitRoot, wtPath)) {
+        validateWorktreeRemovalTarget({
+          candidatePath: wtPath,
+          expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
+          mainRepoRoots: [repoRoot, gitRoot],
+        });
+        rmSync(wtPath, { recursive: true, force: true });
       }
-      // Unregistered/absent stale paths are best-effort cleanup only.
-    }
-
-    try {
-      execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
-    } catch { /* ignore */ }
-
-    try {
-      execFileSync('git', ['branch', '-D', branch], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
-    } catch { /* branch may not exist */ }
-
-    // If a stale plain directory remains and it is not a registered worktree, remove it
-    // only after the shared path guard proves it is an OMC team worktree child.
-    if (existsSync(wtPath) && !isRegisteredWorktreePath(gitRoot, wtPath)) {
-      validateWorktreeRemovalTarget({
-        candidatePath: wtPath,
-        expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
-        mainRepoRoots: [repoRoot, gitRoot],
-      });
-      rmSync(wtPath, { recursive: true, force: true });
+    } catch (err) {
+      // A rejection after the unlink says so, so the caller knows the copy's package links are already gone.
+      if (linksRemovedNote && err instanceof Error) err.message += linksRemovedNote;
+      throw err;
     }
 
     forgetMetadataUnlocked(repoRoot, teamName, workerName);
