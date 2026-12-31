@@ -115,6 +115,13 @@ const TESTS_LINE = /^\s*Tests:?\s.*\b[1-9]\d* (?:passed|failed)\b/m;
 const JS_RUNNERS = new Set(['vitest', 'jest', 'mocha', 'ava', 'playwright']);
 // Commands that run the command after them: a runner behind one of them is the first word that is not an option or an assignment.
 const COMMAND_WRAPPERS = new Set(['npx', 'bunx', 'cross-env', 'c8', 'nyc']);
+// Launchers that run the command after their verb: `uv run pytest`, `poetry run pytest`, `pipenv run pytest`, `coverage run -m pytest`.
+const LAUNCHER_VERBS = new Map<string, string>([
+  ['uv', 'run'],
+  ['poetry', 'run'],
+  ['pipenv', 'run'],
+  ['coverage', 'run'],
+]);
 // Package managers that run a binary of the project: `pnpm vitest`, `yarn exec jest`, `npm run jest`.
 const PACKAGE_MANAGER_NAMES = new Set<string>(PACKAGE_MANAGERS);
 const RUN_VERBS = new Set(['exec', 'run', 'dlx']);
@@ -594,8 +601,8 @@ function typesCommand(repo: Repo, dir: string): Command | null {
   const chain = tsconfigChain(repo, posix.join(dir, 'tsconfig.json'));
   const checksJs = tscChecksJs(chain);
   const covers = (file: string): boolean => TSC_FILES.has(extOf(file)) || (checksJs && TSC_JS_FILES.has(extOf(file)));
-  // include, exclude and files choose the files tsc checks, and an unreadable link may set them: the files it covers are then
-  // uncertain, and named as such.
+  // include, exclude and files choose the files tsc checks, and an unreadable link may set them: the types check is then
+  // uncertain for the whole directory, and the caveat says so once.
   const scoped = chain.some(
     link => link === null || link.include !== undefined || link.exclude !== undefined || link.files !== undefined,
   );
@@ -605,7 +612,6 @@ function typesCommand(repo: Repo, dir: string): Command | null {
     covers,
     ...(scoped
       ? {
-          unhandled: covers,
           caveat: `The types check of ${where} is uncertain: its tsconfig chain sets include, exclude or files, or cannot be read.`,
         }
       : {}),
@@ -617,7 +623,8 @@ type SegmentRunner = 'js' | 'py' | 'go' | 'rs';
 
 /**
  * The kind of tests that a script segment runs: a JS runner (behind a wrapper, a package manager, `bun test`, `react-scripts test` or
- * `node <path to jest, vitest or mocha>`), pytest, `go test` or `cargo test`. Null for any other segment.
+ * `node <path to jest, vitest or mocha>`), pytest, `go test` or `cargo test`. A launcher (`uv run`, `poetry run`, `pipenv run`,
+ * `coverage run`) is looked through, so the command after it decides. Null for any other segment.
  */
 function segmentRunner(segment: string): SegmentRunner | null {
   const words = segment.trim().split(/\s+/);
@@ -627,6 +634,9 @@ function segmentRunner(segment: string): SegmentRunner | null {
   // The arguments without options: the first of them names what the command runs.
   const args = words.slice(at + 1).filter(word => !word.startsWith('-'));
   const first: string | undefined = args[0];
+  if (first !== undefined && LAUNCHER_VERBS.get(name) === first) {
+    return segmentRunner(words.slice(words.indexOf(first, at + 1) + 1).join(' '));
+  }
   if (JS_RUNNERS.has(name)) return 'js';
   if (name === 'node') {
     if (words.includes('--test')) return 'js';

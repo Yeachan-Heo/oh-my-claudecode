@@ -324,7 +324,7 @@ async function execute(check: PlannedCheck, ctx: RunContext, tree: string | null
 /**
  * The outcome of a finished run. A pass is remembered under `argv`, keyed by the state the run left, only when `remember` is set
  * and nothing the run depends on changed during it. A failure forgets the passes of both commands for the state the run started
- * from and for the state it left.
+ * from and for the state it left, each with and without the copy in its key.
  */
 function outcomeOf(
   check: PlannedCheck,
@@ -423,7 +423,7 @@ async function acquireLock(key: string, ctx: RunContext): Promise<FileLockHandle
 
 /**
  * The pass key of `argv` in `cwd` for the tree `tree` and the state at `point`. `startPoint` is the state a run started from, for the
- * key of a pass that the run wrote. Null when the run cannot be keyed.
+ * key of a pass that the run wrote. `boundToCopy` names the copy whatever the state holds. Null when the run cannot be keyed.
  */
 function keyOf(
   ctx: RunContext,
@@ -432,8 +432,9 @@ function keyOf(
   tree: string | null,
   point: RunPoint | null,
   startPoint: RunPoint | null = null,
+  boundToCopy = false,
 ): string | null {
-  return passKey({ root: ctx.root, treeId: tree, argv, cwd, point, startPoint });
+  return passKey({ root: ctx.root, treeId: tree, argv, cwd, point, startPoint, boundToCopy });
 }
 
 /** The run point of `cwd`, read once for the keys made now. Without a tree id no key is made, so none is read. */
@@ -441,14 +442,22 @@ function pointOf(ctx: RunContext, cwd: string, tree: string | null): RunPoint | 
   return tree === null ? null : readRunPoint(ctx.root, cwd);
 }
 
-/** The keys of both commands of `check` at the state `point`. */
+/**
+ * The keys of both commands of `check` at the state `point`, each as the state names it and as the copy names it: a pass that a
+ * run wrote under the copy stays under that key after the ignored entry that named the copy is gone.
+ */
 function keysOf(ctx: RunContext, check: PlannedCheck, tree: string | null, point: RunPoint | null): string[] {
-  const keys = [check.argv, check.fullArgv].map((argv) => keyOf(ctx, argv, check.cwd, tree, point));
+  const keys = [check.argv, check.fullArgv].flatMap((argv) => [
+    keyOf(ctx, argv, check.cwd, tree, point),
+    keyOf(ctx, argv, check.cwd, tree, point, null, true),
+  ]);
   return [...new Set(keys.filter((key): key is string => key !== null))];
 }
 
 /** The keys of both commands of `check` at the state the run left: a failed run removes these passes too. */
 function keysAfter(ctx: RunContext, check: PlannedCheck): string[] {
+  // Without reuse no key is made, so the state the run left is not read.
+  if (!reuseEnabled()) return [];
   const tree = treeId(ctx.root);
   return keysOf(ctx, check, tree, pointOf(ctx, check.cwd, tree));
 }

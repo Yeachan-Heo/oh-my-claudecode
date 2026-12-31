@@ -85,6 +85,12 @@ const CLEANING_CHECK = `import { rmSync } from 'node:fs';
 rmSync('local-cache', { recursive: true, force: true });
 `;
 
+/** Removes local-cache/ like CLEANING_CHECK, and fails while `fail-next` exists next to the repository. */
+const CLEANING_FAILING_CHECK = `import { existsSync, rmSync } from 'node:fs';
+rmSync('local-cache', { recursive: true, force: true });
+process.exit(existsSync('../fail-next') ? 1 : 0);
+`;
+
 /** The environment of a git call without variables that point git at another repository. */
 function cleanGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -157,5 +163,25 @@ describe('runChecks and the pass memory', () => {
     mkdirSync(join(first, 'local-cache'));
     writeFileSync(join(first, 'local-cache', 'cache.bin'), 'x\n');
     expect(statusesOf(await runTests(first))).toEqual(['reused']);
+  }, 120_000);
+
+  it('checks again after a failure, once the ignored entry that the pass was written with returns', async () => {
+    const base = workspace();
+    const dir = makeCheckRepo(join(base, 'repo'), CLEANING_FAILING_CHECK);
+    // The pass is written for the copy that has local-cache/, which the run removes.
+    mkdirSync(join(dir, 'local-cache'));
+    writeFileSync(join(dir, 'local-cache', 'cache.bin'), 'x\n');
+    expect(statusesOf(await runTests(dir))).toEqual(['passed']);
+    expect(existsSync(join(dir, 'local-cache'))).toBe(false);
+
+    // This run starts without local-cache/ and fails: the failure removes the pass written for the copy with it.
+    writeFileSync(join(base, 'fail-next'), '');
+    expect(statusesOf(await runTests(dir))).toEqual(['failed']);
+
+    // local-cache/ comes back. The failed run left no pass, so the check runs again instead of reusing the old one.
+    rmSync(join(base, 'fail-next'));
+    mkdirSync(join(dir, 'local-cache'));
+    writeFileSync(join(dir, 'local-cache', 'cache.bin'), 'x\n');
+    expect(statusesOf(await runTests(dir))).toEqual(['passed']);
   }, 120_000);
 });

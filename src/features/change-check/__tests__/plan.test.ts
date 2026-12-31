@@ -819,18 +819,22 @@ describe('planChecks tsc', () => {
   );
 
   it.each(['./missing.json', '@tsconfig/node20/tsconfig.json'])(
-    'checks JS files with tsc, and names them as uncertain, when the local allowJs: true is set and the extends target %s cannot be read',
+    'checks JS files with tsc, and names the types check as uncertain, when the local allowJs: true is set and the extends target %s cannot be read',
     spec => {
       const root = tscRepo({ 'tsconfig.json': jsonFile({ extends: spec, compilerOptions: { allowJs: true } }) });
-      const notes = planChecks(root).notes.join('\n');
+      const notes = planChecks(root).notes;
       expect(notes).not.toContain('No types command covers');
-      expect(notes).toContain('Coverage of the types command is uncertain for src/a.ts, src/b.js; the full command ran.');
+      expect(notes.filter(note => note.includes('is uncertain'))).toEqual([
+        'The types check of the root is uncertain: its tsconfig chain sets include, exclude or files, or cannot be read.',
+      ]);
     },
   );
 
-  it('names the changed TS file that an include may leave out of tsc', () => {
+  it('names the types check as uncertain once, not per changed TS file, when an include may leave a file out of tsc', () => {
     const root = tscRepo({ 'tsconfig.json': jsonFile({ include: ['src/other'] }) });
-    expect(planChecks(root).notes).toContain('Coverage of the types command is uncertain for src/a.ts; the full command ran.');
+    expect(planChecks(root).notes.filter(note => note.includes('is uncertain'))).toEqual([
+      'The types check of the root is uncertain: its tsconfig chain sets include, exclude or files, or cannot be read.',
+    ]);
   });
 
   it.each(['include', 'exclude', 'files'])('notes that tsc coverage is uncertain when the tsconfig sets %s', key => {
@@ -875,6 +879,10 @@ describe('planChecks coverage', () => {
     ['go test ./... && vitest run', 'main.go'],
     ['pytest && jest', 'tools/b.py'],
     ['cargo test && vitest run', 'src/lib.rs'],
+    ['uv run pytest && vitest run', 'tools/b.py'],
+    ['poetry run pytest && jest', 'tools/b.py'],
+    ['pipenv run pytest && jest', 'tools/b.py'],
+    ['coverage run -m pytest && jest', 'tools/b.py'],
   ])('covers a changed file of each language that the script runs (%s)', (script, file) => {
     const root = repo({ 'package.json': packageJson({ test: script }), 'src/a.ts': 'a\n', [file]: 'x\n' });
     write(root, { 'src/a.ts': 'a2\n', [file]: 'y\n' });
@@ -885,6 +893,9 @@ describe('planChecks coverage', () => {
     ['go test ./... && vitest run', 'tools/b.py'],
     ['pytest && jest', 'main.go'],
     ['cargo test && vitest run', 'tools/b.py'],
+    ['uv run pytest && jest', 'main.go'],
+    ['coverage run -m pytest && jest', 'main.go'],
+    ['coverage run tools/b.py && jest', 'tools/b.py'],
   ])('leaves a changed file of a language that no segment runs uncovered (%s)', (script, file) => {
     const root = repo({ 'package.json': packageJson({ test: script }), 'src/a.ts': 'a\n', [file]: 'x\n' });
     write(root, { 'src/a.ts': 'a2\n', [file]: 'y\n' });
