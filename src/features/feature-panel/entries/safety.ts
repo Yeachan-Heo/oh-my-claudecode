@@ -840,6 +840,22 @@ const group: GroupFile = {
   settings: [
     {
       kind: 'option',
+      name: 'OMC_GIT_NO_PROMPTS',
+      feature: 'git-guardrails',
+      title: 'Git and ssh do not wait for input',
+      summary: 'Git and ssh fail at once when they would ask for a password, instead of waiting for you.',
+      switch: { kind: 'env', env: 'OMC_GIT_NO_PROMPTS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'In the session shell and in team workers, a git or ssh command that would ask for a password fails at once.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
       title: 'Mask more keys in notifications',

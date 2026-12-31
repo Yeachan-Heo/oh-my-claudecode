@@ -1390,3 +1390,52 @@ describe('worker environment: saving work before a program call', () => {
     }
   });
 });
+
+describe('worker environment: git and ssh do not wait for a person', () => {
+  const NO_PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+
+  it('gives the worker the prompt defaults when OMC_GIT_NO_PROMPTS is 1', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', { OMC_GIT_NO_PROMPTS: '1' });
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(env.SSH_ASKPASS_REQUIRE).toBe('force');
+  });
+
+  it('copies the leader values of the five names, empty ones too, when OMC_GIT_NO_PROMPTS is 1', () => {
+    const leader = {
+      OMC_GIT_NO_PROMPTS: '1',
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '',
+      SSH_ASKPASS_REQUIRE: 'force',
+    };
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', leader);
+    expect(env).toMatchObject({
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '',
+      SSH_ASKPASS_REQUIRE: 'force',
+    });
+  });
+
+  it('keeps the leader GCM_INTERACTIVE value when it is not the default', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', { OMC_GIT_NO_PROMPTS: '1', GCM_INTERACTIVE: 'auto' });
+    expect(env.GCM_INTERACTIVE).toBe('auto');
+  });
+
+  it.each(['0', 'true'])('gives the worker none of the five names when OMC_GIT_NO_PROMPTS is %j', (flag) => {
+    const leader = { OMC_GIT_NO_PROMPTS: flag, GIT_TERMINAL_PROMPT: '1', GCM_INTERACTIVE: 'auto', GIT_ASKPASS: '/bin/ask', SSH_ASKPASS: '/x', SSH_ASKPASS_REQUIRE: 'prefer' };
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', leader);
+    for (const name of NO_PROMPT_NAMES) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+
+  it('gives the worker none of the five names when the flag is absent', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', {});
+    for (const name of NO_PROMPT_NAMES) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+});

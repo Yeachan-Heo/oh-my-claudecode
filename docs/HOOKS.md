@@ -920,6 +920,10 @@ A PreToolUse hook (matcher: `Bash|Monitor` and `PowerShell`, and the `sandbox_ru
 - **Time limit**: the guard reads a command for at most 12 s, or less when the hook runner's own limit is closer. Past that, the hook refuses the command with the label `text that takes too long to inspect` where the guard or the team PR flow is active, and the delivery check refuses it as well. The time is checked between the commands and words that are read, not inside the split of a text into words, so a very large text can still outlast the runner, which lets it through.
 - **Prove it bites**: before trusting the guardrail in a session, feed it a planted violation once and watch it block (see the `refit` skill's landing rule). An installed guardrail nobody has seen fire is decoration, not protection.
 
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GIT_NO_PROMPTS` | (unset, off) | `1` makes git and ssh fail at once instead of waiting for a password or passphrase. The SessionStart hook writes the prompt defaults into `CLAUDE_ENV_FILE` for the session shell, and team workers get them too, except for a name the process already has (`scripts/lib/non-interactive-env.mjs`). Only the value `1` turns it on; any other value leaves it off. OpenSSH older than 8.4 may still ask in the terminal. |
+
 #### Shell Checks (`scripts/lib/shell-checks.mjs`)
 
 Opt-in checks of Bash, Monitor (when it carries a command) and PowerShell commands, run by `pre-tool-enforcer.mjs` before the rest of the hook, plus a log of the shell errors that still happen. Set `OMC_SHELL_CHECKS=1` to enable. Without it no hook imports the module and the hooks behave exactly as before. Every check is fail-open: if the module throws, the command runs as if the checks did not exist, and the hook never returns `ask`.
