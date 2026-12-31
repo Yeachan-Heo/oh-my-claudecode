@@ -133,6 +133,8 @@ async function listAll(options: GbrainImportOptions, run: GbrainCommandRunner): 
     if (after && after.updated === last.updated && after.slug === last.slug) {
       throw new Error('gbrain list did not move past the last page; stopping instead of listing forever');
     }
+    // The slug would stand in the arguments of the next command. A changed one could skip pages.
+    if (importText(last.slug) !== last.slug) throw new Error('the last slug of a full gbrain list page holds a private block; stopping, so that it is not passed on');
     after = { updated: last.updated, slug: last.slug };
   }
 }
@@ -222,6 +224,12 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
   };
 }
 
+/** A title without its private blocks and the space beside them: the name of the wiki file depends on every character. */
+function openTitle(title: string): string {
+  const open = importText(title);
+  return open === title ? title : open.trim();
+}
+
 /**
  * The page without its private blocks (OMC_PRIVATE_TAGS=1). The compiled truth and the timeline are two parts of one text, so a block
  * can start in the first and end in the second: the timeline is what the two together leave after the compiled truth.
@@ -230,7 +238,7 @@ function withoutPrivate(page: FetchedPage): FetchedPage {
   const compiledTruth = importText(page.compiledTruth);
   return {
     ...page,
-    title: importText(page.title),
+    title: openTitle(page.title),
     type: importText(page.type),
     // One text, as pageText writes it: a block can start in one tag and end in another.
     tags: page.tags.length > 0 ? [importText(page.tags.join(', '))] : [],
@@ -366,7 +374,7 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     if (content.compiledTruth.trim() === '' && content.timeline.trim() === '') {
       report.skippedEmpty += 1;
     } else {
-      const title = [content.title, importText(page.title)].find(text => text.trim() !== '') ?? page.slug;
+      const title = [content.title, openTitle(page.title)].find(text => text.trim() !== '') ?? page.slug;
       const body = pageText(content, page.slug);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {

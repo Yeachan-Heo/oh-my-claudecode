@@ -302,6 +302,7 @@ describe('importGbrainPages', () => {
       listing([{ slug: 'ana<private>hidden</private>', updated: '2026-12-01T10:00:00.000Z', title: 'Ana' }]);
       expect(await importGbrainPages({ ...base(), apply: true })).toMatchObject({ failed: 1, wikiPagesWritten: 0 });
       expect(wikiTitles()).toEqual([]);
+      expect(calls().some(line => line.startsWith('get '))).toBe(false);
     });
 
     it('are kept out of the tags line', async () => {
@@ -319,6 +320,26 @@ describe('importGbrainPages', () => {
       await importGbrainPages({ ...base(), apply: true });
       expect(wikiText()).toContain('Ana runs the team.');
       expect(wikiText()).not.toContain('[truncated]');
+    });
+
+    it('in the last slug of a full page stop the listing', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      listing(Array.from({ length: 100 }, (_, i) => ({ slug: i === 99 ? 'z<private>hidden</private>' : `page-${i}`, updated: at(i) })));
+      await expect(importGbrainPages({ ...base(), apply: false })).rejects.toThrow('holds a private block');
+      expect(calls()).toHaveLength(1);
+    });
+
+    it('leave no space at the end of a title, so the page keeps its file', async () => {
+      const importTitled = async (minute: number, title: string): Promise<void> => {
+        pageFile('tokyo', `Text ${minute}.`, '', title);
+        listing([{ slug: 'tokyo', updated: at(minute), title }]);
+        await importGbrainPages({ ...base(), apply: true });
+      };
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      await importTitled(1, '東京 <private>details</private>');
+      const [file] = wikiTitles();
+      await importTitled(2, '東京');
+      expect(wikiTitles()).toEqual([file]);
     });
 
     it('leave the slug as the title when nothing else is left of the title', async () => {
