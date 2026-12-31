@@ -239,6 +239,24 @@ describe('remerge', () => {
     expect(editsPlaceOf(repo, dropped, restored, base, tip)).toBe(expected);
   });
 
+  it('accepts a worker that copies the restored symlink of a dropped target change', () => {
+    const blob = (content: string): string => execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: repo, input: content, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    const point = (content: string): string => {
+      git('update-index', '--add', '--cacheinfo', `120000,${blob(content)},current`);
+      git('commit', '-q', '-m', 'point the link');
+      return git('rev-parse', 'HEAD');
+    };
+    const leader = point('lib/v1');
+    const dropped = point('lib/v2');
+    const restored = point('lib/v1');
+    git('update-index', '--add', '--cacheinfo', `120000,${blob('lib/v1')},copy`);
+    git('commit', '-q', '-m', 'copy the link');
+    const tip = git('rev-parse', 'HEAD');
+    expect(editsPlaceOf(repo, dropped, restored, leader, tip)).toBe(false);
+  });
+
   describe('movesLinesOf', () => {
     const block = ['const first = 1;', 'const second = 2;', 'const third = 3;'];
     /** Whether a worker that adds these lines to src/b.txt, each after a line number, moved lines that a commit added. */

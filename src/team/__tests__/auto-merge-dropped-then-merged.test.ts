@@ -679,6 +679,33 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it.skipIf(process.platform === 'win32')('merges a worker that copies the restored symlink of a dropped target change', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const blob = (content: string): string => execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: config.repoRoot, input: content, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    const point = (content: string): void => {
+      git(config.repoRoot, 'update-index', '--add', '--cacheinfo', `120000,${blob(content)},current`);
+      git(config.repoRoot, 'commit', '-m', `Point the link at ${content}`);
+    };
+    point('lib/v1');
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    point('lib/v2');
+    point('lib/v1');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(cwd, 'update-index', '--add', '--cacheinfo', `120000,${blob('lib/v1')},copy`);
+    git(cwd, 'commit', '-m', 'Copy the link');
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('copy');
+    expect(leaderFiles()).toContain('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it('holds a worker that kept the rename of a dropped commit which the leader had undone', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     commit(config.repoRoot, 'x.ts', restoredText());

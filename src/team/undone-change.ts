@@ -563,6 +563,7 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     const leader = entryAt(repoRoot, leaderSha, path);
     return targets.some((name) => {
       const target = edited.get(name)!.to;
+      if (leader && target.mode === leader.mode && target.sha === leader.sha) return false;
       return editsSymlink(target, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, leader
         ? entryHunksOf(repoRoot, leader, target) : hunksOf(repoRoot, leaderSha, tip, name));
     });
