@@ -66,10 +66,10 @@ export const guide: GuideFile = {
       with: [],
     },
     'event-watch': {
-      does: 'You get a chat message when something happens in a project: a new commit, another branch, or no new output for 10 minutes in tmux, a program that keeps terminals running. If you ask for it, the watcher also reports pull requests and automatic checks on GitHub.',
+      does: 'You get a chat message when something happens in a project: a new commit, another branch, or 10 minutes without new output in a tmux terminal. With GitHub it also reports pull requests and checks. Rules that start a Claude session for a GitHub event cost money on each run.',
       when: 'A long build runs in a terminal, and you want to know that it has gone quiet without looking at it.',
       example: 'omc event-watch start --gh my-team/shop watches the current project, your tmux terminals and the GitHub repository my-team/shop.',
-      after: 'Commit titles and terminal lines with keywords you set go to the chat. Run omc event-watch stop before turning this off: later the command is refused while the watcher runs on. After a computer restart, start it again. It needs git, notifications enabled in ~/.claude/.omc-config.json and, for --gh, gh, signed in.',
+      after: 'Commit titles and terminal lines with keywords you set go to the chat. Stop it with omc event-watch stop before turning this off. After a restart, start it again. Rules that start Claude cost money, up to --max-usd per run. It needs git, notifications enabled in ~/.claude/.omc-config.json and, for --gh, gh, signed in.',
       with: [
         { feature: 'telegram', why: 'One way to get the messages. Discord, Slack, Feishu or a webhook work too.' },
       ],

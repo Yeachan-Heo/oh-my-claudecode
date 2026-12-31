@@ -47,7 +47,7 @@ beforeEach(() => {
       on: 'pr-merged',
       filter: { pr: 12 },
       prompt: 'Review the change.',
-      target: { kind: 'session', sessionId: 'sess-1' },
+      target: { kind: 'new', cwd: root, access: 'read', commands: [], maxUsd: 1, claude: process.execPath },
       maxRunsPerDay: 10,
     },
     file,
@@ -118,7 +118,19 @@ describe('omc event-rules enable', () => {
     expect(spawnCalls).toHaveLength(1);
   });
 
-  it('leaves a running watcher that runs rules alone', async () => {
+  it('refuses a rule that resumes a session before it reads gh, and saves and starts nothing', async () => {
+    addRule(
+      { name: 'session-rule', repo: 'acme/shop', on: 'pr-merged', filter: { pr: 7 }, prompt: 'Review the change.', target: { kind: 'session', sessionId: 'sess-2' }, maxRunsPerDay: 10 },
+      file,
+    );
+    expect(await runEventRules({ action: 'enable', name: 'session-rule' }, deps())).toBe(1);
+    expect(errors).toEqual(['rule session-rule resumes a session, which the background watcher does not run: remove it and add it again with --new']);
+    expect(ghCalls).toHaveLength(0);
+    expect(listRules(file).rules.find((rule) => rule.name === 'session-rule')?.enabled).toBe(false);
+    expect(spawnCalls).toHaveLength(0);
+  });
+
+  it('leaves a running service that runs rules alone, and starts no second process', async () => {
     startBackground(['event-watch'], () => livePid, { rules: 'with-watch' });
     expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
     expect(enabledState()).toBe(true);
@@ -156,5 +168,22 @@ describe('omc event-rules enable', () => {
     expect(logs).toContain('  Looks fine.');
     expect(logs).toContain('  cd /tmp/wt && claude --resume sess-9');
     expect(logs).toContain('  More events than one read can hold; older ones were skipped.');
+  });
+
+  it('runs shows the outcome alone when claude reported no cost', async () => {
+    const at = new Date().toISOString();
+    const rows = [
+      { type: 'started', at, run: 'r2', rule: 'pr-rule', key: 'k2', title: 'Change 13', sessionId: 'sess-10', cwd: '/repo', worktree: null },
+      { type: 'done', at, run: 'r2', ok: true, reason: null },
+      { type: 'started', at, run: 'r3', rule: 'pr-rule', key: 'k3', title: 'Change 14', sessionId: 'sess-11', cwd: '/repo', worktree: null },
+      { type: 'done', at, run: 'r3', ok: false, reason: 'stopped' },
+    ];
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+
+    expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps())).toBe(0);
+    expect(logs).toContain('  ok');
+    expect(logs).toContain('  failed: stopped');
+    expect(logs.some((line) => line.includes('$'))).toBe(false);
   });
 });

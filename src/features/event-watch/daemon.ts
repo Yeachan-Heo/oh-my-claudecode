@@ -32,7 +32,7 @@ export interface DaemonRecord {
 /** One row of rule-runs.jsonl. `started` and `done` pair up by `run`; `truncated` marks events a read could not hold. */
 export type RuleRunRow =
   | { type: 'started'; at: string; run: string; rule: string; title: string; sessionId: string; cwd: string; worktree: string | null }
-  | { type: 'done'; at: string; run: string; ok: boolean; costUsd: number; reason: string | null }
+  | { type: 'done'; at: string; run: string; ok: boolean; costUsd?: number; reason: string | null }
   | { type: 'failed'; at: string; run?: string; rule: string; key: string; reason: string }
   | { type: 'truncated'; at: string; repo: string; kind: string };
 

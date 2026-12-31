@@ -96,11 +96,13 @@ stored in `rules.json` in the `event-watch/` folder of the global OMC state dire
 A rule runs only when it is on and a watcher runs it:
 
 - `enable` starts a detached watcher that runs only the rules, unless a watcher is
-  already running. `omc event-watch start` runs the rules too, next to the watchers
-  above.
+  already running. A running service counts (see Running as a service), so `enable`
+  starts no second process. `omc event-watch start` runs the rules too, next to the
+  watchers above.
 - The watcher reads the rules file every minute. It starts the sessions that are due
   and never waits for one to end.
-- A rule with `--session` is stored and listed, but the watcher does not run it.
+- A rule with `--session` is stored and listed, but `enable` refuses it and the watcher
+  does not run it. Remove it and add it again with `--new`.
 - A watcher started before rules existed runs none. `enable` still turns the rule on,
   then exits with code 1 and asks you to restart the watcher: `omc event-watch stop`,
   then start it again.
@@ -128,7 +130,7 @@ watcher runs it`.
 | --- | --- | --- |
 | `add <name>` | yes | saves a rule, always off |
 | `test <name>` | yes | prints the recent events with `would run` or `skipped`; saves nothing |
-| `enable <name>` | yes | checks `gh`, turns the rule on, stores `enabledAt` and starts the watcher when none runs; refuses a `--pr` that is already merged |
+| `enable <name>` | yes | refuses a `--session` rule and a `--pr` that is already merged; checks `gh`, turns the rule on, stores `enabledAt` and starts a rules-only watcher when none runs |
 | `list` | no | lists the saved rules with their state, target and `runs today`; an enabled rule shows its repository's last read error, or that no watcher runs it |
 | `runs [name]` | no | lists the last 20 runs, or those of one rule |
 | `disable <name>` | no | turns the rule off and clears `enabledAt`; a session already running goes on |
@@ -252,7 +254,7 @@ cd <directory> && claude --resume <session-id>
 ```
 
 The outcome is `running`, `ok` or `failed` with the reason, followed by the cost in
-dollars. A run with no end row 61 minutes after its start shows `unknown (the watcher
+dollars when claude reports one. A run with no end row 61 minutes after its start shows `unknown (the watcher
 stopped)`. A run that could not start shows `failed to start` with the reason. The
 replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`, and
 `rule-runs.jsonl` keeps the newest 400 rows.
@@ -357,6 +359,12 @@ WantedBy=default.target
 ```
 
 Then `systemctl --user enable --now omc-event-watch`.
+
+`enable` checks only whether a watcher is running. While the service runs, `enable`
+starts no second process. It cannot see whether the unit is installed: if the service
+is stopped when you enable a rule, `enable` starts a rules-only watcher, and the service
+then exits with `event-watch is already running`. Run `omc event-watch stop`, then
+`systemctl --user restart omc-event-watch`.
 
 A user service starts in `$HOME`, which is not a repository. Pass `--git` with each
 repository to watch: without it the watcher uses the current directory, and `start`

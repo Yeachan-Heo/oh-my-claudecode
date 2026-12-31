@@ -465,9 +465,12 @@ function readRepoStatus(): Record<string, RepoStatus> {
   }
 }
 
-/** Turns a rule on, then makes sure a background watcher runs event rules. Checks gh first and refuses a PR that is merged. */
+/** Turns a rule on, then makes sure a background watcher runs event rules. Refuses a --session rule and a PR that is merged. */
 async function enableCommand(name: string, file: string, deps: EventRulesDeps): Promise<number> {
   const rule = findRule(name, file);
+  if (rule.target.kind === 'session') {
+    throw new Error(`rule ${name} resumes a session, which the background watcher does not run: remove it and add it again with --new`);
+  }
   const problem = (deps.checkGh ?? checkGh)();
   if (problem !== undefined) throw new Error(problem.replace(GH_HINT, ''));
   if (rule.filter.pr !== undefined && (await prMerged(rule.repo, rule.filter.pr, deps))) {
@@ -555,9 +558,9 @@ function outcomeText(startedAt: string, done: Extract<RuleRunRow, { type: 'done'
   if (done === undefined) {
     return Date.now() - Date.parse(startedAt) < RULE_SESSION_LIMIT_MS ? 'running' : 'unknown (the watcher stopped)';
   }
-  const cost = `$${done.costUsd.toFixed(2)}`;
-  if (done.ok) return `ok, ${cost}`;
-  return `failed${done.reason === null ? '' : `: ${terminalText(done.reason)}`}, ${cost}`;
+  const cost = done.costUsd === undefined ? '' : `, $${done.costUsd.toFixed(2)}`;
+  if (done.ok) return `ok${cost}`;
+  return `failed${done.reason === null ? '' : `: ${terminalText(done.reason)}`}${cost}`;
 }
 
 /** The reply of a run, or undefined when it has none. */
