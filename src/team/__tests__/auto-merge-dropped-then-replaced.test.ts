@@ -62,6 +62,11 @@ describe('dropped leader work in the history of a worker', () => {
     ['an entry that it edited while it added a comment', list(), list('- fast'), [list('# why', '- slow')], list('# why', '- slow'), []],
     ['a JSON entry that it edited while it added one', list(), list('  "fast",'), [list('  "slow",', '  "own",')], list('  "slow",', '  "own",'), []],
     ['an entry that it edited while it removed the one above', list('- keep'), list('- keep', '- fast'), [list('- slow')], list('- slow'), []],
+    ['a final boolean in a JSON array', list(), list('  true'), [list('  false')], list('  false'), []],
+    ['a final null in a JSON array', list(), list('  null'), [list('  "slow"')], list('  "slow"'), []],
+    ['a final bare entry of a list', list(), list('  fast'), [list('  slow')], list('  slow'), []],
+    ['an array in a JSON array', list(), list('  [1, 2],'), [list('  [3, 4],')], list('  [3, 4],'), []],
+    ['an object in a JSON array', list(), list('  { "a": 1 },'), [list('  { "b": 2 },')], list('  { "b": 2 },'), []],
     ['an empty file that it filled', undefined, '', ['own text\n'], 'own text\n', []],
   ] as Array<[string, string | undefined, string, string[], string | undefined, string[]]>)(
     'holds a worker that still has %s', async (_name, ...args) => {
@@ -76,6 +81,7 @@ describe('dropped leader work in the history of a worker', () => {
     ['replaced the entry with a comment, and wrote two of its own later', list(), list('- fast'), [list('# note')], list('# note'),
       [list('# note', '- slow', '- own')]],
     ['wrote two entries of its own after the undo', list(), list('- fast'), [], list(), [list('- slow', '- own')]],
+    ['wrote its own final boolean after the undo', list(), list('  true'), [], list(), [list('  false')]],
     ['made its own file after the undo of an empty one', undefined, '', ['own text\n'], undefined, ['own text\n']],
   ] as Array<[string, string | undefined, string, string[], string | undefined, string[]]>)(
     'merges a worker that %s', async (_name, ...args) => {
