@@ -1600,8 +1600,9 @@ describe('recovery pane rollback evidence', () => {
       ...started,
       pid: process.pid,
       process_start_identity: reusedIdentity,
+      boot_id: 'earlier-boot',
       written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
-      ...(process.platform === 'win32' ? {} : { process_group_id: 999_999 }),
+      process_group_id: 999_999,
     }));
     for (const suffix of ['.terminal', '.termination-complete']) {
       try { unlinkSync(`${startedPath}${suffix}`); } catch { /* absent */ }

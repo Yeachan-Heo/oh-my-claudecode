@@ -10,6 +10,7 @@ import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, 
 import type { CliAgentType } from './model-contract.js';
 import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
+import { readBootId } from './host-boot.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
@@ -256,6 +257,8 @@ interface WorkerLaunchProviderStarted extends WorkerLaunchIdentity {
   authority_digest?: string;
   supervisor_completion_path?: string;
   process_group_id?: number;
+  /** Boot id of the host the provider started in; absent where the platform has none. */
+  boot_id?: string;
 }
 
 /** Completion evidence emitted by the launch-owned POSIX supervisor wrapper. */
@@ -1954,21 +1957,29 @@ export async function terminateWorkerLaunchProvider(
   return false;
 }
 
+/** The boot id the provider start was recorded in; a value that is not a non-empty string counts as absent. */
+function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string | undefined {
+  return typeof record.boot_id === 'string' && record.boot_id.length > 0 ? record.boot_id : undefined;
+}
+
 /**
  * Records that the provider of this attempt ended with an earlier boot of the machine: its termination proof is written without any signal,
  * because the process of the record is gone or its pid may belong to another process now. Call it only after isTeamFromEarlierBoot has
- * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat. A live or inconclusive process identity writes nothing:
- * the clock alone cannot tell that the provider ended. On POSIX the recorded process group must also be absent: a live child in it means cleanup
- * is not verified, and a group that cannot be checked is not absence. With `bootIdChanged` the restart is certain and ended the whole group, so a
- * group with that number now belongs to other processes and is not checked. On Windows the clock alone is not proof, so only a changed boot id counts.
- * Returns false when there is no start record, no process group in it, the identity is live or inconclusive, the process group is present or
- * unverifiable, the boot id did not change on Windows, or the proof cannot be written.
+ * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat.
+ * The boot id in the provider start record decides first, and only when both it and the current boot id are known. Equal ids mean the
+ * provider runs in this boot: nothing is written. Different ids prove the restart, so the clock and the process group are not checked, and
+ * the identity alone decides: a live or inconclusive identity writes nothing.
+ * Without both boot ids the clock decides: the start must predate `bootTime`, a live or inconclusive identity writes nothing, and on POSIX
+ * the recorded process group must be absent, since a live child in it means cleanup is not verified and a group that cannot be checked is
+ * not absence. On Windows the clock alone is not proof, so without both boot ids nothing is written.
+ * Returns false when there is no start record or no process group in it, the boot ids are equal, the identity is live or inconclusive,
+ * the process group is present or unverifiable, a Windows record lacks a boot id, or the proof cannot be written.
  */
 export async function recordWorkerLaunchEndedByReboot(
   attempt: WorkerLaunchAttempt,
-  options: { bootTime?: number; bootIdChanged?: boolean } = {},
+  options: { bootTime?: number } = {},
 ): Promise<boolean> {
-  if (process.platform === 'win32' && options.bootIdChanged !== true) return false;
+  const currentBootId = readBootId();
   try {
     return await withFileLock(lockPathFor(attempt.currentPath), async () => {
       const started = await readJson(attempt.startedPath);
@@ -1979,7 +1990,11 @@ export async function recordWorkerLaunchEndedByReboot(
         || !isPositiveProcessId(record.pid)
         || !isValidProcessStartIdentity(record.process_start_identity)) return false;
       if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
-      if (options.bootTime !== undefined) {
+      const recordedBootId = recordedBootIdOf(record);
+      if (recordedBootId !== undefined && recordedBootId === currentBootId) return false;
+      const restarted = recordedBootId !== undefined && currentBootId !== null;
+      if (process.platform === 'win32' && !restarted) return false;
+      if (!restarted && options.bootTime !== undefined) {
         const writtenAt = typeof record.written_at === 'string' ? Date.parse(record.written_at) : NaN;
         // A provider started after this boot cannot have been ended by it; only pre-boot starts are proven here.
         if (!Number.isFinite(writtenAt) || writtenAt / 1000 > options.bootTime) return false;
@@ -1988,7 +2003,7 @@ export async function recordWorkerLaunchEndedByReboot(
       const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
       if (liveness !== 'dead' && liveness !== 'mismatch') return false;
       // A dead or reused pid does not prove the provider tree is gone while a child still lives in its recorded process group.
-      if (process.platform !== 'win32' && !options.bootIdChanged && !isProcessGroupAbsent(record.process_group_id)) return false;
+      if (process.platform !== 'win32' && !restarted && !isProcessGroupAbsent(record.process_group_id)) return false;
       return await publishWorkerLaunchTerminationComplete(
         `${attempt.startedPath}.termination-complete`,
         attempt,
@@ -2476,6 +2491,7 @@ async function publishProviderStarted(
   supervisorCompletionPath?: string,
   processGroupId?: number,
 ): Promise<boolean> {
+  const bootId = readBootId();
   const record: WorkerLaunchProviderStarted = {
     schema_version: spec.schema_version,
     attempt_id: spec.attempt_id,
@@ -2494,6 +2510,7 @@ async function publishProviderStarted(
     written_at: new Date().toISOString(),
     authority_digest: spec.authority_digest,
     ...(processGroupId !== undefined ? { process_group_id: processGroupId } : {}),
+    ...(bootId !== null ? { boot_id: bootId } : {}),
   };
   try {
     await writeExclusiveAtomic(spec.started_path, record);

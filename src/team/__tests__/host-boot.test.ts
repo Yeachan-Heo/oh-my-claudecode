@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isBootIdChanged, isTeamFromEarlierBoot } from '../host-boot.js';
+import { isTeamFromEarlierBoot } from '../host-boot.js';
 import { machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import type { TeamConfig } from '../types.js';
 
@@ -28,16 +28,6 @@ afterEach(() => {
   Object.defineProperty(process, 'platform', realPlatform);
   vi.doUnmock('node:child_process');
   vi.resetModules();
-});
-
-describe('isBootIdChanged', () => {
-  it('needs two known boot ids that differ', () => {
-    expect(isBootIdChanged({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_id: 'boot-2' })).toBe(true);
-    expect(isBootIdChanged({ host_boot: LINUX_HOST }, LINUX_HOST)).toBe(false);
-    expect(isBootIdChanged({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_id: null, boot_time: 9_000_000 })).toBe(false);
-    expect(isBootIdChanged({ host_boot: MAC_HOST }, { ...MAC_HOST, boot_id: 'boot-2' })).toBe(false);
-    expect(isBootIdChanged({}, LINUX_HOST)).toBe(false);
-  });
 });
 
 describe('isTeamFromEarlierBoot', () => {
