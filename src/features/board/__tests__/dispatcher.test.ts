@@ -191,14 +191,20 @@ const beat = path.join(process.cwd(), 'beat');
 require('node:child_process').spawn('sh', ['-c', 'while true; do date +%s%N > beat; sleep 0.05; done'], { stdio: 'ignore' });
 while (!fs.existsSync(beat)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
 const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
-const task = JSON.parse(fs.readFileSync(file, 'utf8'));
-task.claim.token = 'stolen';
-// Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
-// The temp name does not match the board's task pattern, so the board never reads it as a task.
-const tmp = file + '.' + process.pid + '.tmp';
-fs.writeFileSync(tmp, JSON.stringify(task));
-fs.renameSync(tmp, file);
-setInterval(() => {}, 1000);
+// The dispatcher renews the lease under the claim lock, which this session does not take. A renewal that read the file
+// before the steal renames its own copy over it, so the steal is repeated until a renewal reads it and kills the session.
+const steal = () => {
+  const task = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (task.claim.token === 'stolen') return;
+  task.claim.token = 'stolen';
+  // Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
+  // The temp name does not match the board's task pattern, so the board never reads it as a task.
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(task));
+  fs.renameSync(tmp, file);
+};
+steal();
+setInterval(steal, 5);
 `);
     const board = openBoard(dir);
     await board.addTask({ subject: 'lost lease', description: '' });
@@ -514,14 +520,20 @@ const pidWritten = setInterval(() => {
     writeFakeClaude(String.raw`
 out = '';
 const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
-const task = JSON.parse(fs.readFileSync(file, 'utf8'));
-task.claim.token = 'stolen';
-// Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
-// The temp name does not match the board's task pattern, so the board never reads it as a task.
-const tmp = file + '.' + process.pid + '.tmp';
-fs.writeFileSync(tmp, JSON.stringify(task));
-fs.renameSync(tmp, file);
-setInterval(() => {}, 1000);
+// The dispatcher renews the lease under the claim lock, which this session does not take. A renewal that read the file
+// before the steal renames its own copy over it, so the steal is repeated until a renewal reads it and kills the session.
+const steal = () => {
+  const task = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (task.claim.token === 'stolen') return;
+  task.claim.token = 'stolen';
+  // Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
+  // The temp name does not match the board's task pattern, so the board never reads it as a task.
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(task));
+  fs.renameSync(tmp, file);
+};
+steal();
+setInterval(steal, 5);
 `);
     await openBoard(dir).addTask({ subject: 'lost lease', description: '' });
 
