@@ -130,6 +130,9 @@ function lastActivityMs(candidate: RecoverCandidate): number | undefined {
   return times.length > 0 ? Math.max(...times) : undefined;
 }
 
+/** The part of a team mode state that is read here. A state without `active` is not active, as in the scan. */
+const TeamStateSchema = z.object({ active: z.boolean().optional() });
+
 /**
  * A session that leads an active team (its team mode state is active). The age limits do not apply to it. Only the session's own
  * state counts: the project-wide legacy file does not say which session leads, so it would lift the limits for every session.
@@ -144,7 +147,9 @@ function isActiveTeamLeader(candidate: RecoverCandidate): boolean {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
-  return (JSON.parse(text) as { active?: unknown }).active === true;
+  const parsed = TeamStateSchema.safeParse(JSON.parse(text));
+  if (!parsed.success) throw new Error(`${sessionScoped} is not a team state: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
+  return parsed.data.active === true;
 }
 
 interface AgeVerdict {

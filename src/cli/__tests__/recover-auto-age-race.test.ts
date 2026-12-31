@@ -168,7 +168,14 @@ describe('omc recover auto while another window resumes the newest session', () 
     expect(startedSessions(f)).not.toContain('omc-recover-early');
   });
 
-  it('resumes nothing when the team state of a leader can no longer be read after the scan, and works again when it can', async () => {
+  it.each([
+    ['can no longer be read', (path: string) => {
+      rmSync(path, { force: true });
+      symlinkSync(path, path);
+    }, 'ELOOP'],
+    ['is no longer an object', (path: string) => writeFileSync(path, '[]'), 'is not a team state'],
+    ['no longer says whether it is active', (path: string) => writeFileSync(path, '{"active":"true"}'), 'is not a team state'],
+  ])('resumes nothing when the team state of a leader %s after the scan, and works again when it is whole', async (_name, damage, reason) => {
     const f = fixture();
     sessionRow(f, 'leader', {}, BOOT - 25 * 60 * 60);
     useFake(f);
@@ -176,13 +183,13 @@ describe('omc recover auto while another window resumes the newest session', () 
     writeFileSync(state, JSON.stringify({ active: true }));
     // The host lookup runs after the scan read the mode states and before the age is judged.
     const breaking: ProcessLookup = () => {
-      rmSync(state, { force: true });
-      symlinkSync(state, state);
+      damage(state);
       return null;
     };
     const blocked = captured();
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: breaking }, blocked.out)).toBe(1);
-    expect(blocked.lines.at(-1)).toMatch(/^age cutoffs not available: ELOOP.*; nothing resumed$/);
+    expect(blocked.lines.at(-1)).toMatch(/^age cutoffs not available: .*; nothing resumed$/);
+    expect(blocked.lines.at(-1)).toContain(reason);
     expect(startedSessions(f)).toEqual([]);
 
     rmSync(state);
