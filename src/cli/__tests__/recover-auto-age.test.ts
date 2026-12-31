@@ -280,6 +280,23 @@ describe('omc recover offers', () => {
     expect(startedSessions(f)).toEqual(['omc-recover-idle']);
   });
 
+  it('auto does not let a host-exited session within the restart tolerance suppress a restart-interrupted session', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    // boot - 121 is boot-changed and boot - 1 is host-exited, yet the two estimates are 120 s apart (within tolerance).
+    sessionRow(f, 'victim', { bootTime: boot - 121 }, boot - 121);
+    sessionRow(f, 'crashed', { bootTime: boot - 1 }, boot + 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+    expect(savedCutoffs(f).cutoffs).toEqual([
+      expect.objectContaining({ boot_time: boot - 121, newest_ms: (boot - 121) * 1000 }),
+    ]);
+  });
+
   it('auto groups boot times within the restart tolerance: a 1 s shift does not take a session out of the 30 minute limit', async () => {
     const f = fixture();
     const boot = 2_000_000_000;

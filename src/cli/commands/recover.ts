@@ -237,11 +237,14 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
 }
 
 /**
- * The sessions `auto` leaves out for their age, by session id. Too old: the last activity is more than 24 h before the boot. Stopped
- * before the restart: it is more than 30 min older than the newest activity of its start, which is the sessions whose boot time differs
- * from its own by no more than BOOT_CHANGE_TOLERANCE_SECONDS (the rule scan.ts uses to tell a restart). Records without a boot time are
- * grouped with each other. Saved cutoffs count as the newest of their start, so a start does not shrink when its newest session resumed
- * and left the scan. A session without any readable activity is not judged.
+ * The sessions a restart interrupted (`boot-changed`) that `auto` leaves out for their age, by session id. Too old: the last
+ * activity is more than 24 h before the boot. Stopped before the restart: it is more than 30 min older than the newest activity of
+ * its start, which is the sessions whose boot time differs from its own by no more than BOOT_CHANGE_TOLERANCE_SECONDS (the rule
+ * scan.ts uses to tell a restart). Only restart-interrupted sessions take part: a host-exited session of the current start is not
+ * resumed by auto, and after a quick reboot its boot estimate can be within tolerance of a restart's, so what it writes in this boot
+ * must not count as the newest activity of that start. Records without a boot time are grouped with each other. Saved cutoffs count as
+ * the newest of their start, so a start does not shrink when its newest session resumed and left the scan. A session without any
+ * readable activity is not judged.
  */
 function ageVerdicts(
   candidates: RecoverCandidate[],
@@ -249,6 +252,8 @@ function ageVerdicts(
   savedCutoffs: readonly AgeCutoff[],
 ): { verdicts: Map<string, AgeVerdict>; rows: AgeRow[] } {
   const rows: AgeRow[] = candidates.flatMap((candidate) => {
+    // Host-exited sessions do not end with a restart: they are neither judged nor part of another start's cohort.
+    if (candidate.reason !== 'boot-changed') return [];
     // Another window may have started the session since the scan: its record no longer names this interruption, so its new
     // activity is not part of the cohort.
     const record = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId);
@@ -290,9 +295,7 @@ function ageVerdictsLocked(
   mkdirSync(dirname(path), { recursive: true });
   return withFileLockSync(`${path}.lock`, () => {
     const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs);
-    // Only the sessions a restart interrupted are recorded: a host-exited session of the current start is not resumed by auto.
-    const restartRows = rows.filter((row) => row.candidate.reason === 'boot-changed');
-    if (restartRows.length > 0) writeAgeCutoffs(globalRoot, restartRows);
+    if (rows.length > 0) writeAgeCutoffs(globalRoot, rows);
     return verdicts;
   }, AGE_CUTOFF_LOCK_OPTIONS);
 }
