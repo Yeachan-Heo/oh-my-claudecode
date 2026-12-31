@@ -1508,6 +1508,8 @@ export interface TeamSnapshotV2 {
     paneState?: PaneState["kind"];
     /** When the pane activity last changed; unset when the pane could not be read. */
     unchangedSince?: string;
+    /** True when unchangedSince is a pane change seen between two reads while the reported status stayed the same. */
+    unchangedObserved?: boolean;
   }>;
   tasks: {
     total: number;
@@ -11383,12 +11385,23 @@ export async function monitorTeamV2(
         previousActivity?.digest === digest
           ? previousActivity.changed_at
           : new Date().toISOString();
+      // Observed only when the digest moved between two reads while the reported status did not: a status write is not
+      // a pane change. An unchanged digest carries the mark of the earlier entry. The first read stays unobserved, and so
+      // does a read whose status differs from the earlier entry's. An entry saved without a status counts as no status.
+      const statusChanged = previousActivity?.status !== reportedStatus;
+      const observed =
+        previousActivity !== undefined &&
+        (previousActivity.digest === digest
+          ? previousActivity.observed === true
+          : !statusChanged);
       workerActivityByName[w.name] = {
         digest,
         changed_at: changedAt,
+        observed,
         ...(reportedStatus !== undefined ? { status: reportedStatus } : {}),
       };
       entry.unchangedSince = changedAt;
+      entry.unchangedObserved = observed;
     } else if (previousActivity) {
       workerActivityByName[w.name] = previousActivity;
     }

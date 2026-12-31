@@ -453,6 +453,42 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('not_reporting row: an observed screen change newer than the last status write is the time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-21',
+          stallReason: 'no_work_start_evidence',
+          stallDetail: 'no turn progress',
+          unchangedSince: minutesAgo(5),
+          unchangedObserved: true,
+          status: { state: 'idle', updated_at: minutesAgo(60) },
+          assignedTasks: ['22'],
+        }),
+      ],
+      [task('22', 'pending', { owner: 'worker-21' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.since)).toEqual([minutesAgo(5)]);
+  });
+
+  it('not_reporting row: an observed screen change older than the last status write keeps the status time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-22',
+          stallReason: 'no_work_start_evidence',
+          stallDetail: 'no turn progress',
+          unchangedSince: minutesAgo(30),
+          unchangedObserved: true,
+          status: { state: 'working', updated_at: minutesAgo(10) },
+          assignedTasks: ['23'],
+        }),
+      ],
+      [task('23', 'pending', { owner: 'worker-22' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.since)).toEqual([minutesAgo(10)]);
+  });
+
   // Passes on the previous code too: it pins that no report falls back to the screen time.
   it('not_reporting row: with no report at all, the time is when the screen last changed', () => {
     const snapshot = snapshotOf(

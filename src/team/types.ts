@@ -873,9 +873,10 @@ export interface TeamMonitorSnapshotState {
   workerTurnBaselineByName?: Record<string, { task_id: string; turn_count: number }>;
   /**
    * Pane activity digest per worker and when it last changed; unset when no pane read succeeded yet. `status` is the last
-   * status that could be read.
+   * status that could be read. `observed` is true when `changed_at` is a digest change seen between two reads while `status`
+   * stayed the same; the first read and a status write are not observed.
    */
-  workerActivityByName?: Record<string, { digest: string; changed_at: string; status?: string }>;
+  workerActivityByName?: Record<string, { digest: string; changed_at: string; observed?: boolean; status?: string }>;
   mailboxNotifiedByMessageId: Record<string, string>;
   completedEventTaskIds: Record<string, boolean>;
   monitorTimings?: {
