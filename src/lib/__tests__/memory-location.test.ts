@@ -1,0 +1,111 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join, parse } from 'path';
+import { resolveMemoryLocation } from '../memory-location.js';
+
+// The memory location of a directory: its project root and the .omc that holds its wiki. Two folders that are no
+// repository get two roots; a home directory or a filesystem root is refused; the shared ~/.omc is never a project.
+describe('resolveMemoryLocation', () => {
+  let base: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  const env = { ...process.env, OMC_STATE_DIR: '' };
+
+  beforeEach(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'memory-location-')));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+  });
+
+  function setHome(home: string): void {
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+  }
+
+  it('gives two folders outside git two different memory roots, each its own .omc', () => {
+    const a = join(base, 'a');
+    const b = join(base, 'b');
+    mkdirSync(a);
+    mkdirSync(b);
+    setHome(join(base, 'home'));
+
+    expect(resolveMemoryLocation(a, env)).toEqual({ ok: true, projectRoot: a, omcRoot: join(a, '.omc'), sharedLegacy: null });
+    expect(resolveMemoryLocation(b, env)).toEqual({ ok: true, projectRoot: b, omcRoot: join(b, '.omc'), sharedLegacy: null });
+  });
+
+  it('uses the repository root and its .omc from a subdirectory of a repository', () => {
+    const repo = join(base, 'repo');
+    const sub = join(repo, 'src');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q', repo]);
+    setHome(join(base, 'home'));
+
+    expect(resolveMemoryLocation(sub, env)).toEqual({ ok: true, projectRoot: repo, omcRoot: join(repo, '.omc'), sharedLegacy: null });
+  });
+
+  it('refuses the home directory', () => {
+    const home = join(base, 'home');
+    mkdirSync(home);
+    setHome(home);
+
+    const result = resolveMemoryLocation(home, env);
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ reason: expect.stringContaining('home directory') });
+  });
+
+  it('refuses the filesystem root', () => {
+    setHome(join(base, 'home'));
+
+    const result = resolveMemoryLocation(parse(base).root, env);
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ reason: expect.stringContaining('filesystem root') });
+  });
+
+  it('refuses a directory that does not exist or is a file', () => {
+    setHome(join(base, 'home'));
+    const file = join(base, 'note.txt');
+    writeFileSync(file, 'x');
+
+    expect(resolveMemoryLocation(join(base, 'missing'), env)).toMatchObject({ ok: false, reason: expect.stringContaining('cannot be read') });
+    expect(resolveMemoryLocation(file, env)).toMatchObject({ ok: false, reason: expect.stringContaining('not a directory') });
+  });
+
+  it('does not treat a home directory that is a repository as the project: folders under it get their own .omc', () => {
+    const home = join(base, 'home');
+    const a = join(home, 'a');
+    const b = join(home, 'b');
+    mkdirSync(a, { recursive: true });
+    mkdirSync(b);
+    execFileSync('git', ['init', '-q', home]);
+    setHome(home);
+
+    expect(resolveMemoryLocation(a, env)).toEqual({ ok: true, projectRoot: a, omcRoot: join(a, '.omc'), sharedLegacy: null });
+    expect(resolveMemoryLocation(b, env)).toEqual({ ok: true, projectRoot: b, omcRoot: join(b, '.omc'), sharedLegacy: null });
+    expect(resolveMemoryLocation(home, env)).toMatchObject({ ok: false });
+  });
+
+  it('reports the shared ~/.omc as sharedLegacy when it exists and is not the project memory', () => {
+    const home = join(base, 'home');
+    const project = join(base, 'project');
+    mkdirSync(join(home, '.omc'), { recursive: true });
+    mkdirSync(project, { recursive: true });
+    setHome(home);
+
+    expect(resolveMemoryLocation(project, env)).toEqual({
+      ok: true,
+      projectRoot: project,
+      omcRoot: join(project, '.omc'),
+      sharedLegacy: join(home, '.omc'),
+    });
+  });
+});

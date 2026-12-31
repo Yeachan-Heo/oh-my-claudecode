@@ -1,5 +1,5 @@
 /** The memory switches read by memorySwitch (scripts/lib/memory-switch.cjs). */
-export type MemorySwitchName = 'index' | 'recall' | 'recallSearch' | 'history' | 'offRecord' | 'capture';
+export type MemorySwitchName = 'memory' | 'index' | 'recall' | 'recallSearch' | 'history' | 'offRecord' | 'capture';
 
 /** OMC_MEMORY_RECALL: off, shadow (log only) or on (inject). */
 export type RecallMode = 'off' | 'shadow' | 'on';

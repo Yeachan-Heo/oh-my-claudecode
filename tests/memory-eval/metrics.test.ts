@@ -47,13 +47,14 @@ describe('scoreQueries', () => {
     expect(metrics.topThree['inflection-typo']).toEqual(ratio(1, 2));
     expect(metrics.topThree['other-words']).toEqual(ratio(2, 2));
     expect(metrics.topThree['other-project']).toEqual(ratio(0, 2));
-    expect(metrics.topThree['changed-decision']).toEqual(ratio(2, 2));
+    expect(metrics.topThree['changed-decision']).toEqual(ratio(1, 1));
+    expect(metrics.changedAsOf).toEqual(ratio(1, 1));
     expect(metrics.falseAnswers).toEqual(ratio(2, 3));
     expect(metrics.violations).toEqual({
       unlabeled: 1,
       foreign: 1,
       foreignBeforeOwn: 1,
-      replacedAsCurrent: 1,
+      replacedAsCurrent: 2,
     });
   });
 
@@ -66,8 +67,9 @@ describe('scoreQueries', () => {
     expect(metrics.topThree['other-words']).toEqual(ratio(1, 1));
     expect(metrics.topThree['other-project']).toEqual(ratio(0, 1));
     expect(metrics.topThree['changed-decision']).toEqual(ratio(1, 1));
+    expect(metrics.changedAsOf).toEqual(ratio(0, 0));
     expect(metrics.falseAnswers).toEqual(ratio(0, 1));
-    expect(metrics.violations).toEqual({ unlabeled: 0, foreign: 0, foreignBeforeOwn: 0, replacedAsCurrent: 1 });
+    expect(metrics.violations).toEqual({ unlabeled: 0, foreign: 0, foreignBeforeOwn: 0, replacedAsCurrent: 2 });
   });
 
   it('gives the same rates for the eval split alone', () => {
@@ -78,7 +80,8 @@ describe('scoreQueries', () => {
     expect(metrics.topThree['inflection-typo']).toEqual(ratio(1, 1));
     expect(metrics.topThree['other-words']).toEqual(ratio(1, 1));
     expect(metrics.topThree['other-project']).toEqual(ratio(0, 1));
-    expect(metrics.topThree['changed-decision']).toEqual(ratio(1, 1));
+    expect(metrics.topThree['changed-decision']).toEqual(ratio(0, 0));
+    expect(metrics.changedAsOf).toEqual(ratio(1, 1));
     expect(metrics.falseAnswers).toEqual(ratio(2, 2));
     expect(metrics.violations).toEqual({ unlabeled: 1, foreign: 1, foreignBeforeOwn: 1, replacedAsCurrent: 0 });
   });
@@ -87,7 +90,8 @@ describe('scoreQueries', () => {
     const metrics = scoreQueries([SET[10]], REPLACED);
 
     expect(metrics.violations.replacedAsCurrent).toBe(0);
-    expect(metrics.topThree['changed-decision']).toEqual(ratio(1, 1));
+    expect(metrics.topThree['changed-decision']).toEqual(ratio(0, 0));
+    expect(metrics.changedAsOf).toEqual(ratio(1, 1));
   });
 
   it('counts a hit at the third place as a top-three hit and one at the fourth as a miss', () => {
@@ -120,6 +124,7 @@ describe('scoreQueries', () => {
         'other-project': { count: 0, total: 0, rate: null },
         'changed-decision': { count: 0, total: 0, rate: null },
       },
+      changedAsOf: { count: 0, total: 0, rate: null },
       falseAnswers: { count: 0, total: 0, rate: null },
       violations: { unlabeled: 0, foreign: 0, foreignBeforeOwn: 0, replacedAsCurrent: 0 },
     });

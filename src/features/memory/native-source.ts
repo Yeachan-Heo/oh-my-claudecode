@@ -1,8 +1,9 @@
 // Reads the notes that Claude Code keeps in the auto memory directory of a project. Read only: nothing is written, and the
-// directory comes from scripts/lib/native-memory-dir.mjs, so a switched-off memory or a directory the project names gives no notes.
+// directory comes from scripts/lib/native-memory-dir.mjs, so a switched-off memory, a directory the project names, or a directory
+// shared by every project gives no notes.
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
+import { defaultMemoryDir, nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
 import { logSwallowedError } from '../../lib/swallowed-error.js';
 
 type Env = Record<string, string | undefined>;
@@ -28,11 +29,11 @@ export interface NativeMemoryEntry {
 
 /**
  * The notes of the auto memory directory of the project of `directory`, ordered by file name. Returns [] when the memory is
- * off, the project names its own directory, or the directory does not exist. A file that cannot be read is logged and left
- * out; the other files are still returned.
+ * off, the project names its own directory, the directory is shared (a user setting names it for every project), or the
+ * directory does not exist. A file that cannot be read is logged and left out; the other files are still returned.
  */
 export function readNativeMemoryEntries(directory: string, env?: Env): NativeMemoryEntry[] {
-  const dir = nativeMemoryDir(directory, env);
+  const dir = ownMemoryDir(directory, env);
   if (dir === null) return [];
 
   let names: string[];
@@ -53,6 +54,14 @@ export function readNativeMemoryEntries(directory: string, env?: Env): NativeMem
     }
   }
   return entries;
+}
+
+// The folder that Claude Code keeps for `directory` alone, or null when there is none or it is shared. The project name variable
+// is left out: it names the folder of the session that set it, not of `directory`.
+function ownMemoryDir(directory: string, env: Env | undefined): string | null {
+  const scope: Env = { ...(env ?? process.env), CLAUDE_CODE_PROJECT_DIR_NAME: undefined };
+  const dir = nativeMemoryDir(directory, scope);
+  return dir !== null && dir === defaultMemoryDir(directory, scope) ? dir : null;
 }
 
 function isMissing(error: unknown): boolean {

@@ -94,6 +94,11 @@ const CONFIDENCE_SET = { high: true, medium: true, low: true } satisfies Record<
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const FOREIGN_TITLE_CHARS = 80;
+const WRITTEN_TOO_LONG = `longer than ${MAX_JSONL_LINE_BYTES} bytes once written`;
+const LINE_FEED = 0x0a;
+const CARRIAGE_RETURN = 0x0d;
+/** Strict decoding: a line that is not UTF-8 is an error. A byte order mark is kept, so the reader can skip it. */
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type Result<T> = { ok: true; value: T } | { ok: false; reason: string };
 
@@ -114,6 +119,11 @@ export interface MemoryImportConflict {
   fields: string[];
 }
 
+export interface MemoryImportRefusal {
+  id: string;
+  reason: string;
+}
+
 export interface MemoryImportPlan {
   /** Entries to store, each with origin `imported` and no recall approval. */
   added: MemoryEntry[];
@@ -121,6 +131,8 @@ export interface MemoryImportPlan {
   same: string[];
   /** Ids already stored with other content. They are not written. */
   conflicts: MemoryImportConflict[];
+  /** New entries that would be longer than the limit once written. They are not written. */
+  refused: MemoryImportRefusal[];
 }
 
 function fail(reason: string): Result<never> {
@@ -219,6 +231,7 @@ function parseForeign(raw: Record<string, unknown>): Result<MemoryEntry> {
   };
   if (created !== undefined) entry.created = created;
   if (isTexts(tags)) entry.tags = tags;
+  if (writtenTooLong(entry)) return fail(WRITTEN_TOO_LONG);
   return { ok: true, value: entry };
 }
 
@@ -234,28 +247,44 @@ function parseLine(line: string): Result<MemoryEntry> {
   return Object.hasOwn(raw, 'v') ? parseNative(raw) : parseForeign(raw);
 }
 
-/** Reads JSON Lines text. A line that cannot be read is reported, and the other lines still load. CRLF line ends are accepted. */
-export function parseMemoryJsonl(text: string): MemoryJsonlRead {
+/**
+ * Reads JSON Lines bytes or text. A leading byte order mark is skipped. A line that is not valid UTF-8 or cannot be read
+ * is reported with its line number, and the other lines still load. CRLF line ends are accepted.
+ */
+export function parseMemoryJsonl(data: string | Uint8Array): MemoryJsonlRead {
+  const bytes: Uint8Array = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
   const out: MemoryJsonlRead = { entries: [], bad: [] };
-  text.split('\n').forEach((raw, index) => {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (line.trim() === '') return;
-    const number = index + 1;
-    if (Buffer.byteLength(line, 'utf8') > MAX_JSONL_LINE_BYTES) {
-      out.bad.push({ line: number, reason: `longer than ${MAX_JSONL_LINE_BYTES} bytes` });
-      return;
+  const hasBom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  let from = hasBom ? 3 : 0;
+  for (let lineNumber = 1; from <= bytes.length; lineNumber += 1) {
+    let end = bytes.indexOf(LINE_FEED, from);
+    if (end === -1) end = bytes.length;
+    let raw = bytes.subarray(from, end);
+    from = end + 1;
+    if (raw[raw.length - 1] === CARRIAGE_RETURN) raw = raw.subarray(0, -1);
+    let text: string;
+    try {
+      text = UTF8_STRICT.decode(raw);
+    } catch {
+      out.bad.push({ line: lineNumber, reason: 'not valid UTF-8' });
+      continue;
     }
-    const result = parseLine(line);
+    if (text.trim() === '') continue;
+    if (raw.length > MAX_JSONL_LINE_BYTES) {
+      out.bad.push({ line: lineNumber, reason: `longer than ${MAX_JSONL_LINE_BYTES} bytes` });
+      continue;
+    }
+    const result = parseLine(text);
     if (result.ok) out.entries.push(result.value);
-    else out.bad.push({ line: number, reason: result.reason });
-  });
+    else out.bad.push({ line: lineNumber, reason: result.reason });
+  }
   return out;
 }
 
 /** Reads a JSON Lines file. A missing file has no entries. */
 export function readMemoryJsonl(file: string): MemoryJsonlRead {
   if (!existsSync(file)) return { entries: [], bad: [] };
-  return parseMemoryJsonl(readFileSync(file, 'utf8'));
+  return parseMemoryJsonl(readFileSync(file));
 }
 
 /** The line of an entry: the version first, then the fields that are set, in the order of FIELD_KIND. */
@@ -268,6 +297,11 @@ function lineOf(entry: MemoryEntry): Record<string, unknown> {
   return line;
 }
 
+/** True when the line of an entry, as it is written, is longer than the limit. */
+function writtenTooLong(entry: MemoryEntry): boolean {
+  return Buffer.byteLength(JSON.stringify(lineOf(entry)), 'utf8') > MAX_JSONL_LINE_BYTES;
+}
+
 /** The text of a JSON Lines file. Throws when an entry would not read back. */
 export function formatMemoryJsonl(entries: MemoryEntry[]): string {
   return entries
@@ -275,12 +309,17 @@ export function formatMemoryJsonl(entries: MemoryEntry[]): string {
       const line = lineOf(entry);
       const check = parseNative(line);
       if (!check.ok) throw new Error(`entry ${entry.id} cannot be written: ${check.reason}`);
+      if (writtenTooLong(entry)) throw new Error(`entry ${entry.id} cannot be written: ${WRITTEN_TOO_LONG}`);
       return `${JSON.stringify(line)}\n`;
     })
     .join('');
 }
 
-/** Writes the entries to a file in one atomic replace. The file is private to the user. */
+/**
+ * Writes the entries to a file in one atomic replace, so every line not in `entries` is dropped, including the lines
+ * reported in `bad`. The file is private to the user. A caller holds the file lock (src/lib/file-lock.ts) from reading
+ * through planning to writing, and does not write while `bad` is not empty.
+ */
 export function writeMemoryJsonl(file: string, entries: MemoryEntry[]): void {
   const text = formatMemoryJsonl(entries);
   ensureDirSync(dirname(file));
@@ -306,15 +345,20 @@ function differingFields(stored: MemoryEntry, incoming: MemoryEntry): string[] {
 /**
  * Plans an import of `incoming` into `existing` without writing anything. An incoming entry is new when its id is not
  * stored, the same when the stored entry has equal content, and a conflict when the content differs. Origin and recall
- * approval are not compared. Running the plan again on the result of `added` gives no new entries.
+ * approval are not compared. A new entry that would be longer than the limit once written is refused. Running the plan
+ * again on the result of `added` gives no new entries.
  */
 export function planMemoryImport(incoming: MemoryEntry[], existing: MemoryEntry[]): MemoryImportPlan {
   const known = new Map<string, MemoryEntry>(existing.map((entry): [string, MemoryEntry] => [entry.id, entry]));
-  const plan: MemoryImportPlan = { added: [], same: [], conflicts: [] };
+  const plan: MemoryImportPlan = { added: [], same: [], conflicts: [], refused: [] };
   for (const entry of incoming) {
     const stored = asImported(entry);
     const current = known.get(stored.id);
     if (current === undefined) {
+      if (writtenTooLong(stored)) {
+        plan.refused.push({ id: stored.id, reason: WRITTEN_TOO_LONG });
+        continue;
+      }
       known.set(stored.id, stored);
       plan.added.push(stored);
       continue;

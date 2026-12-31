@@ -18,6 +18,7 @@ import { hasActiveLifecycle, readAllPages } from '../wiki/storage.js';
 import { publicMemoryItemId } from '../wiki/memory-index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
+import type { MemoryRankCandidate, MemoryRankKind } from '../wiki/memory-rank.js';
 
 export interface Candidate {
   /** Public id: wiki:<slug>, claim:<id>, directive:<timestamp> or note:<timestamp>. */
@@ -26,10 +27,35 @@ export interface Candidate {
   /** The approved text that may be injected. */
   text: string;
   sha256: string;
+  /** How the ranker scores the item: a directive and a note have their own kind. */
+  kind: MemoryRankKind;
+  /** Day the item was written, YYYY-MM-DD (UTC). */
+  created: string;
 }
 
 export function sha256Of(text: string): string {
   return createHash('sha256').update(text).digest('hex');
+}
+
+/** The UTC day, YYYY-MM-DD, of an epoch time; `now` when the time is not a date. */
+export function dayOf(time: number, now: number): string {
+  const at = Number.isNaN(new Date(time).getTime()) ? now : time;
+  return new Date(at).toISOString().slice(0, 10);
+}
+
+/** The candidate as memory-rank.ts reads it. Every candidate of the hook belongs to the project of its root. */
+export function rankCandidateOf(candidate: Candidate, project: string): MemoryRankCandidate {
+  return {
+    id: candidate.id,
+    project,
+    scope: 'project',
+    kind: candidate.kind,
+    title: candidate.title,
+    aliases: [],
+    tags: [],
+    body: candidate.text,
+    created: candidate.created,
+  };
 }
 
 /** Whether a stated end of validity (valid_until, expires_at) has passed. An unreadable date does not expire an item. */
@@ -42,8 +68,8 @@ function expired(until: string | undefined, now: number): boolean {
 /** Every approved item of the project as it is now. A missing project memory file yields no directives or notes. */
 export async function loadApprovedCandidates(root: string, now: number): Promise<Candidate[]> {
   const out: Candidate[] = [];
-  const add = (id: string, title: string, text: string): void => {
-    out.push({ id, title, text, sha256: sha256Of(text) });
+  const add = (id: string, kind: MemoryRankKind, writtenAt: number, title: string, text: string): void => {
+    out.push({ id, kind, created: dayOf(writtenAt, now), title, text, sha256: sha256Of(text) });
   };
 
   for (const page of readAllPages(root)) {
@@ -51,14 +77,14 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     const summary = fm.recall_summary?.trim() ?? '';
     if (fm.recall !== true || summary === '' || !hasActiveLifecycle(page) || fm.conflicted) continue;
     if (expired(fm.valid_until, now)) continue;
-    add(`wiki:${page.filename.replace(/\.md$/, '')}`, fm.title, summary);
+    add(`wiki:${page.filename.replace(/\.md$/, '')}`, 'wiki', Date.parse(fm.created), fm.title, summary);
   }
 
   for (const claim of listLiveClaims(root)) {
     const summary = claim.frontmatter.recall_summary?.trim() ?? '';
     if (summary === '') continue;
     if (expired(claim.frontmatter.valid_until, now) || expired(claim.frontmatter.expires_at, now)) continue;
-    add(`claim:${claim.frontmatter.id}`, summary, summary);
+    add(`claim:${claim.frontmatter.id}`, 'wiki', Date.parse(claim.frontmatter.recorded_at), summary, summary);
   }
 
   const memory = await loadProjectMemory(root);
@@ -71,13 +97,13 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     const id = publicMemoryItemId(seenIds, 'directive', timestampOf(directive.timestamp), index);
     if (directive.conflicted) return;
     if (!isDirectiveActive(directive, now)) return;
-    add(id, directive.directive, directive.directive);
+    add(id, 'directive', timestampOf(directive.timestamp), directive.directive, directive.directive);
   });
   (memory?.customNotes ?? []).forEach((note, index) => {
     if (typeof note.content !== 'string') return;
     const id = publicMemoryItemId(seenIds, 'note', timestampOf(note.timestamp), index);
     if (note.conflicted || note.content.trim() === '') return;
-    add(id, note.content, note.content);
+    add(id, 'note', timestampOf(note.timestamp), note.content, note.content);
   });
   return out;
 }

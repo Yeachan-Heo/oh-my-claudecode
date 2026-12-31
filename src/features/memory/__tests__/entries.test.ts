@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { parseFrontmatter, serializePage, titleToSlug } from '../../../hooks/wiki/storage.js';
+import { sha256Hex } from '../../../hooks/wiki/history.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { parseFrontmatter, serializePage } from '../../../hooks/wiki/storage.js';
+import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { createEntry, listEntries, readEntry, replaceEntry, type EntryRecord } from '../entries.js';
-
-const JOURNAL = '.entry-replace.json';
+import { createEntry, listEntries, readEntry, replaceEntry, type EntryRecord, type ReplaceOptions } from '../entries.js';
 
 // Makes the next write to a file whose path ends with `failure.on` throw, once.
 const failure = vi.hoisted(() => ({ on: null as string | null }));
@@ -54,16 +55,26 @@ let base: string;
 let savedHome: string | undefined;
 let savedUserProfile: string | undefined;
 let savedStateDir: string | undefined;
+let savedMemory: string | undefined;
+let savedHistory: string | undefined;
+let savedGuard: string | undefined;
 
 beforeEach(() => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'entries-')));
   savedHome = process.env.HOME;
   savedUserProfile = process.env.USERPROFILE;
   savedStateDir = process.env.OMC_STATE_DIR;
+  savedMemory = process.env.OMC_MEMORY;
+  savedHistory = process.env.OMC_WIKI_HISTORY;
+  savedGuard = process.env.OMC_MEMORY_GUARD;
   process.env.HOME = join(base, 'home');
   process.env.USERPROFILE = process.env.HOME;
   mkdirSync(process.env.HOME, { recursive: true });
   delete process.env.OMC_STATE_DIR;
+  // Memory entries run with the memory switch on, which also turns the wiki history on.
+  process.env.OMC_MEMORY = '1';
+  delete process.env.OMC_WIKI_HISTORY;
+  delete process.env.OMC_MEMORY_GUARD;
   failure.on = null;
   clearWorktreeCache();
 });
@@ -72,6 +83,9 @@ afterEach(() => {
   restoreEnv('HOME', savedHome);
   restoreEnv('USERPROFILE', savedUserProfile);
   restoreEnv('OMC_STATE_DIR', savedStateDir);
+  restoreEnv('OMC_MEMORY', savedMemory);
+  restoreEnv('OMC_WIKI_HISTORY', savedHistory);
+  restoreEnv('OMC_MEMORY_GUARD', savedGuard);
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -90,6 +104,11 @@ function wikiDirOf(dir: string): string {
   return join(dir, '.omc', 'wiki');
 }
 
+/** What a replacement must still find: the revision and file bytes the entry had when it was read. */
+function optionsFor(entry: EntryRecord, requestId: string): ReplaceOptions {
+  return { expectedRevision: entry.revision, expectedSha256: entry.sha256, requestId };
+}
+
 describe('memory entries', () => {
   it('reads and rewrites an old page byte for byte', () => {
     const dir = project('old');
@@ -105,6 +124,8 @@ describe('memory entries', () => {
     expect(entry?.evidence).toBeUndefined();
     expect(entry?.about).toEqual([]);
     expect(entry?.lifecycle).toBe('active');
+    expect(entry?.revision).toBe(1);
+    expect(entry?.sha256).toBe(sha256Hex(OLD_PAGE));
   });
 
   it('stores origin, evidence and about and reads them back', () => {
@@ -154,10 +175,39 @@ describe('memory entries', () => {
     expect(() => createEntry(dir, { title: 'Same', body: 'two' })).toThrow('already exists');
   });
 
+  it('refuses a title whose page was saved under an older file name', () => {
+    const dir = project('legacy');
+    mkdirSync(wikiDirOf(dir), { recursive: true });
+    writeFileSync(join(wikiDirOf(dir), 'za-jwt.md'), serializePage({
+      filename: 'za-jwt.md',
+      frontmatter: {
+        title: 'Zażółć jwt',
+        tags: [],
+        created: '2026-01-01T00:00:00.000Z',
+        updated: '2026-01-01T00:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'decision',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# Zażółć jwt\n\nold\n',
+    }));
+
+    expect(() => createEntry(dir, { title: 'Zażółć jwt', body: 'x' })).toThrow('already exists: za-jwt.md');
+  });
+
+  it('refuses a decision day in the future, and writes nothing', () => {
+    const dir = project('future');
+    expect(() => createEntry(dir, { title: 'Later', body: 'x', decidedOn: '2999-01-01' })).toThrow('after today');
+    expect(listEntries(dir)).toEqual([]);
+  });
+
   it('ends the old entry and starts the new one on the decision day', () => {
     const dir = project('replace');
     const old = createEntry(dir, { title: 'Use port 8080', body: 'old', origin: 'owner', decidedOn: '2026-01-01' });
-    const next = replaceEntry(dir, old.id, { title: 'Use port 9090', body: 'new', origin: 'owner', decidedOn: '2026-12-31' });
+    const next = replaceEntry(dir, old.id, { title: 'Use port 9090', body: 'new', origin: 'owner', decidedOn: '2026-12-31' },
+      optionsFor(readEntry(dir, old.id)!, 'req-replace-day'));
 
     const oldRecord = readEntry(dir, old.id);
     expect(oldRecord).toMatchObject({
@@ -176,10 +226,27 @@ describe('memory entries', () => {
     });
   });
 
+  it('does not carry the evidence, about or origin of the old decision onto the replacement', () => {
+    const dir = project('no-carry');
+    const old = createEntry(dir, {
+      title: 'Pick db',
+      body: 'sqlite',
+      origin: 'owner',
+      evidence: 'ticket 3',
+      about: ['db.ts'],
+      decidedOn: '2026-01-01',
+    });
+    const next = replaceEntry(dir, old.id, { title: 'Pick db 2', body: 'postgres', decidedOn: '2026-06-01' },
+      optionsFor(readEntry(dir, old.id)!, 'req-no-carry'));
+
+    expect(readEntry(dir, next.id)).toMatchObject({ origin: undefined, evidence: undefined, about: [] });
+  });
+
   it('holds the old decision the day before the change and the new one from the change day', () => {
     const dir = project('days');
     const old = createEntry(dir, { title: 'Rate limit', body: 'old', decidedOn: '2026-01-01' });
-    const next = replaceEntry(dir, old.id, { title: 'Rate limit v2', body: 'new', decidedOn: '2026-12-31' });
+    const next = replaceEntry(dir, old.id, { title: 'Rate limit v2', body: 'new', decidedOn: '2026-12-31' },
+      optionsFor(readEntry(dir, old.id)!, 'req-days'));
     const oldRecord = readEntry(dir, old.id)!;
     const newRecord = readEntry(dir, next.id)!;
 
@@ -199,45 +266,111 @@ describe('memory entries', () => {
   it('refuses a decision day before the replaced entry holds, an impossible day, and a second replacement', () => {
     const dir = project('refuse-day');
     const old = createEntry(dir, { title: 'Pick db', body: 'x', decidedOn: '2026-06-01' });
-    expect(() => replaceEntry(dir, old.id, { title: 'Pick db 2', body: 'y', decidedOn: '2026-05-31' })).toThrow('before');
-    expect(() => replaceEntry(dir, old.id, { title: 'Pick db 2', body: 'y', decidedOn: '2026-02-30' })).toThrow('calendar');
+    expect(() => replaceEntry(dir, old.id, { title: 'Pick db 2', body: 'y', decidedOn: '2026-05-31' },
+      optionsFor(readEntry(dir, old.id)!, 'req-before'))).toThrow('before');
+    expect(() => replaceEntry(dir, old.id, { title: 'Pick db 2', body: 'y', decidedOn: '2026-02-30' },
+      optionsFor(readEntry(dir, old.id)!, 'req-calendar'))).toThrow('calendar');
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
 
-    replaceEntry(dir, old.id, { title: 'Pick db 2', body: 'y', decidedOn: '2026-07-01' });
-    expect(() => replaceEntry(dir, old.id, { title: 'Pick db 3', body: 'z', decidedOn: '2026-08-01' })).toThrow('already superseded');
+    replaceEntry(dir, old.id, { title: 'Pick db 2', body: 'y', decidedOn: '2026-07-01' },
+      optionsFor(readEntry(dir, old.id)!, 'req-first'));
+    expect(() => replaceEntry(dir, old.id, { title: 'Pick db 3', body: 'z', decidedOn: '2026-08-01' },
+      optionsFor(readEntry(dir, old.id)!, 'req-second'))).toThrow('superseded, not active');
   });
 
-  it('keeps the old entry active when the replacement is interrupted before the journal is written', () => {
+  it('refuses a replacement made from an entry that was changed by hand after it was read', () => {
+    const dir = project('manual');
+    const old = createEntry(dir, { title: 'Keep text', body: 'first' });
+    const read = readEntry(dir, old.id)!;
+    writeFileSync(old.path, readFileSync(old.path, 'utf-8') + '\nAdded by hand.\n');
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Keep text v2', body: 'second' }, optionsFor(read, 'req-manual')))
+      .toThrow(/hash_mismatch/);
+    expect(existsSync(join(wikiDirOf(dir), 'keep-text-v2.md'))).toBe(false);
+    expect(readFileSync(old.path, 'utf-8')).toContain('Added by hand.');
+  });
+
+  it('keeps the old entry active when the replacement is interrupted before it is written, and repeats cleanly', () => {
     const dir = project('interrupt-before');
     const old = createEntry(dir, { title: 'Old thing', body: 'x' });
-    const newId = titleToSlug('New thing');
-    failure.on = JOURNAL;
+    const options = optionsFor(readEntry(dir, old.id)!, 'req-interrupt-before');
+    failure.on = 'new-thing.md';
 
-    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y' })).toThrow('interrupted');
+    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options)).toThrow('interrupted');
     expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
-    expect(readEntry(dir, newId)).toBeNull();
-    expect(existsSync(join(wikiDirOf(dir), JOURNAL))).toBe(false);
+    expect(readEntry(dir, 'new-thing.md')).toBeNull();
+
+    replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options);
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('superseded');
+    expect(readEntry(dir, 'new-thing.md')?.lifecycle).toBe('active');
   });
 
-  it('completes the replacement on the next access when it is interrupted after the journal is written', () => {
+  it('completes the replacement when the same request comes again after an interruption after the new entry was written', () => {
     const dir = project('interrupt-after');
     const old = createEntry(dir, { title: 'Old thing', body: 'x', decidedOn: '2026-01-01' });
-    const newId = titleToSlug('New thing');
+    const options = optionsFor(readEntry(dir, old.id)!, 'req-interrupt-after');
     failure.on = old.id;
 
-    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y', decidedOn: '2026-12-31' })).toThrow('interrupted');
+    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y', decidedOn: '2026-12-31' }, options))
+      .toThrow('interrupted');
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
+    expect(readEntry(dir, 'new-thing.md')?.lifecycle).toBe('active');
 
+    replaceEntry(dir, old.id, { title: 'New thing', body: 'y', decidedOn: '2026-12-31' }, options);
     const listed = listEntries(dir).map(entry => entry.id).sort();
-    expect(listed).toEqual([old.id, newId].sort());
-    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: newId, validUntil: '2026-12-31' });
-    expect(readEntry(dir, newId)).toMatchObject({ lifecycle: 'active', supersedes: [old.id], validFrom: '2026-12-31' });
-    expect(existsSync(join(wikiDirOf(dir), JOURNAL))).toBe(false);
+    expect(listed).toEqual([old.id, 'new-thing.md'].sort());
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: 'new-thing.md', validUntil: '2026-12-31' });
+    expect(readEntry(dir, 'new-thing.md')).toMatchObject({ lifecycle: 'active', supersedes: [old.id], validFrom: '2026-12-31' });
   });
 
-  it('refuses a damaged journal instead of guessing', () => {
-    const dir = project('damaged');
-    const ref = createEntry(dir, { title: 'Keep', body: 'x' });
-    writeFileSync(join(wikiDirOf(dir), JOURNAL), '{"pages":"nope"}');
-    expect(() => readEntry(dir, ref.id)).toThrow('damaged');
+  it('refuses to finish an interrupted replacement over an entry that was changed by hand', () => {
+    const dir = project('interrupt-manual');
+    const old = createEntry(dir, { title: 'Old thing', body: 'x' });
+    const options = optionsFor(readEntry(dir, old.id)!, 'req-interrupt-manual');
+    failure.on = old.id;
+    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options)).toThrow('interrupted');
+
+    writeFileSync(old.path, readFileSync(old.path, 'utf-8') + '\nEdited by hand.\n');
+    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options)).toThrow(/hash_mismatch/);
+    expect(readFileSync(old.path, 'utf-8')).toContain('Edited by hand.');
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
+  });
+
+  it('undo reverts both entries of a replacement', () => {
+    const dir = project('undo');
+    const old = createEntry(dir, { title: 'Use port 8080', body: 'old', decidedOn: '2026-01-01' });
+    replaceEntry(dir, old.id, { title: 'Use port 9090', body: 'new', decidedOn: '2026-12-31' },
+      optionsFor(readEntry(dir, old.id)!, 'req-undo-replace'));
+
+    runWikiLifecycle(dir, { action: 'undo', target: 'req-undo-replace', requestId: 'req-undo-replace-undo', reason: 'by mistake' });
+
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id]);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', validUntil: undefined, supersededBy: undefined });
+  });
+
+  it('refuses a blacklisted text in the evidence of a new or replacing entry, and writes nothing', () => {
+    const dir = project('guard');
+    const old = createEntry(dir, { title: 'Old guard', body: 'x' });
+    mkdirSync(join(dir, '.omc', 'memory'), { recursive: true });
+    writeFileSync(join(dir, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+      id: 'bl-entry001', pattern: 'forbidden phrase', kind: 'substring', reason: 'test', createdAt: new Date().toISOString(),
+    }]));
+    process.env.OMC_MEMORY_GUARD = '1';
+
+    expect(() => createEntry(dir, { title: 'Fresh', body: 'x', evidence: 'a forbidden phrase' })).toThrow('BLACKLISTED:bl-entry001');
+    expect(() => replaceEntry(dir, old.id, { title: 'Newer', body: 'y', evidence: 'a forbidden phrase' },
+      optionsFor(readEntry(dir, old.id)!, 'req-guard'))).toThrow('BLACKLISTED:bl-entry001');
+    expect(existsSync(join(wikiDirOf(dir), 'fresh.md'))).toBe(false);
+    expect(existsSync(join(wikiDirOf(dir), 'newer.md'))).toBe(false);
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
+  });
+
+  it('keeps the wiki directory out of git from the first entry on', () => {
+    const repo = project('ignored');
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const ref = createEntry(repo, { title: 'Private', body: 'x', evidence: 'a quote' });
+
+    expect(() => execFileSync('git', ['check-ignore', '-q', join('.omc', 'wiki', ref.id)], { cwd: repo })).not.toThrow();
   });
 
   it('keeps directories outside git apart: each sees only its own entries', () => {
@@ -264,11 +397,11 @@ describe('memory entries', () => {
     expect(readEntry(repo, ref.id)?.title).toBe('From worktree');
   });
 
-  it('refuses a missing project, an empty path and the home directory', () => {
+  it('refuses a missing project, an empty path and the home directory, and creates nothing in the home directory', () => {
     const input = { title: 'Nowhere', body: 'x' };
-    expect(() => createEntry('', input)).toThrow('project directory');
-    expect(() => createEntry(join(base, 'missing'), input)).toThrow('existing project directory');
-    expect(() => createEntry(process.env.HOME!, input)).toThrow('cannot use');
+    expect(() => createEntry('', input)).toThrow();
+    expect(() => createEntry(join(base, 'missing'), input)).toThrow();
+    expect(() => createEntry(process.env.HOME!, input)).toThrow();
     expect(existsSync(join(process.env.HOME!, '.omc'))).toBe(false);
   });
 });

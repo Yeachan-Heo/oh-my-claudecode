@@ -92,6 +92,24 @@ describe('memory JSONL file', () => {
     expect(broken.bad).toEqual([{ line: 2, reason: 'not valid JSON' }]);
   });
 
+  it('a leading byte order mark is skipped, and the first line still loads', () => {
+    const read = parseMemoryJsonl(`\uFEFF${validA}\r\n${validB}`);
+    expect(read.bad).toEqual([]);
+    expect(read.entries.map((entry) => entry.id)).toEqual(['a', 'b']);
+  });
+
+  it('a line that is not valid UTF-8 is reported with its number, and the other lines still load', () => {
+    const broken = Buffer.concat([
+      Buffer.from(`${validA}\n{"v":1,"id":"c","origin":"owner","title":"C","body":"`, 'utf8'),
+      Buffer.from([0xb3]),
+      Buffer.from('"}\n', 'utf8'),
+      Buffer.from(validB, 'utf8'),
+    ]);
+    const read = parseMemoryJsonl(broken);
+    expect(read.entries.map((entry) => entry.id)).toEqual(['a', 'b']);
+    expect(read.bad).toEqual([{ line: 2, reason: 'not valid UTF-8' }]);
+  });
+
   it('an unknown format version is refused and reported', () => {
     const read = parseMemoryJsonl('{"v":2,"id":"a","origin":"owner","title":"A","body":"B"}');
     expect(read.entries).toEqual([]);
@@ -168,6 +186,34 @@ describe('memory JSONL file', () => {
       /^entry use-postgres cannot be written: origin /,
     );
   });
+
+  it('refuses to write an entry whose line is longer than the limit', () => {
+    expect(() => formatMemoryJsonl([owner({ body: 'x'.repeat(MAX_JSONL_LINE_BYTES) })])).toThrow(
+      `entry use-postgres cannot be written: longer than ${MAX_JSONL_LINE_BYTES} bytes once written`,
+    );
+  });
+
+  it('a foreign line that fits once stored is planned, written and read back', () => {
+    // Once stored, the line also carries v, id, origin and an 80-character title: 156 bytes beyond its content.
+    const read = parseMemoryJsonl(JSON.stringify({ content: 'x'.repeat(MAX_JSONL_LINE_BYTES - 156) }));
+    expect(read.bad).toEqual([]);
+    const plan = planMemoryImport(read.entries, []);
+    expect(plan.refused).toEqual([]);
+    const file = join(dir, 'store.jsonl');
+    writeMemoryJsonl(file, plan.added);
+    expect(readMemoryJsonl(file)).toEqual({ entries: plan.added, bad: [] });
+  });
+
+  it('a foreign line that would be longer than the limit once stored is reported, and the line before it still loads', () => {
+    const read = parseMemoryJsonl(
+      [
+        JSON.stringify({ content: 'x'.repeat(MAX_JSONL_LINE_BYTES - 156) }),
+        JSON.stringify({ content: 'x'.repeat(MAX_JSONL_LINE_BYTES - 155) }),
+      ].join('\n'),
+    );
+    expect(read.entries).toHaveLength(1);
+    expect(read.bad).toEqual([{ line: 2, reason: `longer than ${MAX_JSONL_LINE_BYTES} bytes once written` }]);
+  });
 });
 
 describe('memory import plan', () => {
@@ -186,7 +232,7 @@ describe('memory import plan', () => {
 
   it('an entry with the same content is the same, whatever its origin or recall approval', () => {
     const plan = planMemoryImport([{ ...owner({ origin: 'agent' }), recall: false }], [owner()]);
-    expect(plan).toEqual({ added: [], same: ['use-postgres'], conflicts: [] });
+    expect(plan).toEqual({ added: [], same: ['use-postgres'], conflicts: [], refused: [] });
   });
 
   it('a changed body or date is a conflict that names the fields, and is not added', () => {
@@ -195,7 +241,19 @@ describe('memory import plan', () => {
       added: [],
       same: [],
       conflicts: [{ id: 'use-postgres', fields: ['body', 'valid_from'] }],
+      refused: [],
     });
+  });
+
+  it('a new entry that is longer than the limit once written is refused, and the other entries are still planned', () => {
+    // Stored as imported, a team origin grows by 4 bytes: this line is within the limit when read, but not when written.
+    const empty = nativeLine({ id: 'n', origin: 'team', title: 'N', body: '' });
+    const line = nativeLine({ id: 'n', origin: 'team', title: 'N', body: 'x'.repeat(MAX_JSONL_LINE_BYTES - empty.length) });
+    const read = parseMemoryJsonl([validA, line].join('\n'));
+    expect(read.bad).toEqual([]);
+    const plan = planMemoryImport(read.entries, []);
+    expect(plan.added.map((entry) => entry.id)).toEqual(['a']);
+    expect(plan.refused).toEqual([{ id: 'n', reason: `longer than ${MAX_JSONL_LINE_BYTES} bytes once written` }]);
   });
 
   it('two identical lines in one import count once, and two different ones conflict', () => {

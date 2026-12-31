@@ -56,8 +56,16 @@ export interface Ratio {
 
 export interface MemoryMetrics {
   queries: number;
-  /** Share of questions whose expected entry is among the first three hits, per kind. */
+  /**
+   * Share of questions whose expected entry is among the first three hits, per kind. Changed-decision questions with
+   * asOf are left out: see changedAsOf.
+   */
   topThree: Record<AnswerKind, Ratio>;
+  /**
+   * Share of changed-decision questions with asOf whose expected entry is among the first three hits. The search has
+   * no time parameter, so this shows what the current search returns for a past date, not a correct answer.
+   */
+  changedAsOf: Ratio;
   /** Share of no-answer questions that returned any hit. */
   falseAnswers: Ratio;
   /** Absolute conditions of the measurement: each count must be zero. */
@@ -89,18 +97,23 @@ function settle(ratio: Ratio): Ratio {
  */
 export function scoreQueries(judged: readonly JudgedQuery[], replacedIds: ReadonlySet<string>): MemoryMetrics {
   const topThree = Object.fromEntries(ANSWER_KINDS.map(kind => [kind, emptyRatio()])) as Record<AnswerKind, Ratio>;
+  const changedAsOf = emptyRatio();
   const falseAnswers = emptyRatio();
   const violations = { unlabeled: 0, foreign: 0, foreignBeforeOwn: 0, replacedAsCurrent: 0 };
 
   for (const { query, hits } of judged) {
+    const top = hits.slice(0, 3).map(hit => hit.id);
+    const inTop = query.expected.some(id => top.includes(id));
     if (query.kind === 'no-answer') {
       falseAnswers.total++;
       if (hits.length > 0) falseAnswers.count++;
+    } else if (query.kind === 'changed-decision' && query.asOf !== undefined) {
+      changedAsOf.total++;
+      if (inTop) changedAsOf.count++;
     } else {
       const ratio = topThree[query.kind];
       ratio.total++;
-      const top = hits.slice(0, 3).map(hit => hit.id);
-      if (query.expected.some(id => top.includes(id))) ratio.count++;
+      if (inTop) ratio.count++;
     }
 
     let foreignSeen = false;
@@ -128,6 +141,7 @@ export function scoreQueries(judged: readonly JudgedQuery[], replacedIds: Readon
   return {
     queries: judged.length,
     topThree: settledTop,
+    changedAsOf: settle(changedAsOf),
     falseAnswers: settle(falseAnswers),
     violations,
   };

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { memorySwitch, type MemorySwitchName, type RecallMode } from '../../scripts/lib/memory-switch.cjs';
+import { offRecordSwitchOn } from '../../scripts/lib/off-record-gate.mjs';
 import { historyEnabled } from '../hooks/wiki/history.js';
 
 type Env = Record<string, string>;
@@ -54,6 +55,32 @@ describe('memorySwitch: boolean switches', () => {
 describe('memorySwitch: recall mode', () => {
   it.each(RECALL_ROWS)('%s: %s', (name, _label, env, expected) => {
     expect(memorySwitch(name, env)).toBe(expected);
+  });
+});
+
+describe('memorySwitch: the memory switch alone', () => {
+  it.each<[string, Env, boolean]>([
+    ['no variable', {}, false],
+    ['OMC_MEMORY=1', { OMC_MEMORY: '1' }, true],
+    ['surrounding spaces are ignored', { OMC_MEMORY: ' 1 ' }, true],
+    ['OMC_MEMORY=0', { OMC_MEMORY: '0' }, false],
+    ['a value other than 1 is off', { OMC_MEMORY: 'true' }, false],
+    ['a blank value is unset', { OMC_MEMORY: '   ' }, false],
+  ])('%s', (_label, env, expected) => {
+    expect(memorySwitch('memory', env)).toBe(expected);
+  });
+});
+
+describe('off-record switch: OMC_MEMORY and the gate', () => {
+  it.each<[string, Env, boolean]>([
+    ['no variables', {}, false],
+    ['OMC_MEMORY=1 alone', { OMC_MEMORY: '1' }, true],
+    ['OMC_MEMORY=1 beside OMC_OFF_RECORD=0', { OMC_MEMORY: '1', OMC_OFF_RECORD: '0' }, false],
+    ['OMC_OFF_RECORD=1 alone', { OMC_OFF_RECORD: '1' }, true],
+    ['OMC_MEMORY=0 beside OMC_OFF_RECORD=1', { OMC_MEMORY: '0', OMC_OFF_RECORD: '1' }, true],
+  ])('%s', (_label, env, expected) => {
+    expect(memorySwitch('offRecord', env)).toBe(expected);
+    expect(offRecordSwitchOn(env)).toBe(expected);
   });
 });
 

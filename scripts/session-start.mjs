@@ -73,6 +73,7 @@ import { clearBridgeContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
+import { MEMORY_REFRESH_FLAG, requestMemoryRefresh, runMemoryRefresh } from './lib/memory-refresh.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
@@ -2866,6 +2867,8 @@ async function main() {
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
+    // The memory index is refreshed in a detached child while OMC_MEMORY_INDEX is on. An off-record session refreshes nothing.
+    if (!offRecord) requestMemoryRefresh(directory, process.env, { lockPath: join(omcRoot, 'state', 'index', 'memory-refresh.lock'), script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
     let messages = [];
@@ -3844,6 +3847,11 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     ? Math.min(requestedWindow, TOOL_FAILURE_CLEANUP_STABILIZATION_MS)
     : TOOL_FAILURE_CLEANUP_STABILIZATION_MS;
   stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, toolFailureCleanupMaxLifetimeMs(stabilizationMs, Number(process.argv[5])))
+    .catch(() => {})
+    .finally(() => process.exit(0));
+} else if (process.argv[2] === MEMORY_REFRESH_FLAG) {
+  // The detached memory index refresh of requestMemoryRefresh. The bridge loads here, not at the session start.
+  runMemoryRefresh({ directory: process.argv[3], lockPath: process.argv[4], bridge: loadRecallBridge() })
     .catch(() => {})
     .finally(() => process.exit(0));
 } else if (process.argv[2] === SKILL_CURATOR_FLAG) {

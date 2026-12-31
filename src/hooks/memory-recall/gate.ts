@@ -7,23 +7,31 @@ import { userWords } from '../memory-capture/transcript.js';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 import { secretLiteralParts } from '../../../scripts/lib/secret-mask.mjs';
 import { highConfidenceSecretParts } from '../../../scripts/lib/jev-mask.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** off: the hook does nothing. shadow: the same path, recorded instead of injected. on: injected. */
 export type RecallMode = 'off' | 'shadow' | 'on';
 
-/** escalate: search only for past questions. always: search for every user prompt. */
-export type RecallGate = 'escalate' | 'always';
+/**
+ * escalate: search only for past questions, with the judge and the reranker. always: search for every user prompt, with
+ * the judge and the reranker. local: search every user prompt on this machine only; no judge, reranker, vectors or
+ * external service.
+ */
+export type RecallGate = 'escalate' | 'always' | 'local';
 
-/** OMC_MEMORY_RECALL. Any other value is off. */
+/** OMC_MEMORY_RECALL, or OMC_MEMORY=1 when it is unset. Any other value is off. */
 export function recallMode(env: NodeJS.ProcessEnv = process.env): RecallMode {
-  const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
-  if (value === 'on' || value === 'shadow') return value;
-  return 'off';
+  return memorySwitch('recall', env);
 }
 
-/** OMC_MEMORY_RECALL_GATE. Any other value is escalate. */
+/**
+ * OMC_MEMORY_RECALL_GATE: always, escalate or local. Any other value means the default: local with OMC_MEMORY=1,
+ * escalate without it.
+ */
 export function recallGate(env: NodeJS.ProcessEnv = process.env): RecallGate {
-  return String(env.OMC_MEMORY_RECALL_GATE ?? '').trim().toLowerCase() === 'always' ? 'always' : 'escalate';
+  const value = String(env.OMC_MEMORY_RECALL_GATE ?? '').trim().toLowerCase();
+  if (value === 'always' || value === 'escalate' || value === 'local') return value;
+  return memorySwitch('memory', env) ? 'local' : 'escalate';
 }
 
 // Wording of a question about the past, in Polish and English. A letter on either side of a word breaks the match.

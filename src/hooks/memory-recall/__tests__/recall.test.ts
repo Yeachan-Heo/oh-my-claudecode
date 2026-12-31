@@ -16,7 +16,7 @@ import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { isPastQuestion, isUserPrompt, maskMemoryText, redactSecrets, sanitizeQuery } from '../gate.js';
+import { isPastQuestion, isUserPrompt, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
@@ -1337,6 +1337,122 @@ describe('memory index requests in the prompt hook', () => {
       for (const reject of rejects) reject(new Error('cleanup'));
       restoreEnv(saved);
     }
+  });
+});
+
+describe('local gate (OMC_MEMORY=1)', () => {
+  const LOCAL = { OMC_MEMORY: '1' };
+  // The ranker does not count an item created after the query day, so these pages are dated well before any test run.
+  const OLD = '2000-01-01T00:00:00.000Z';
+  const LOCAL_KEYS = ['OMC_MEMORY_INDEX', 'OMC_MEMORY_JUDGE_URL', 'OMC_MEMORY_RERANK_URL', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL'] as const;
+  // Each language: the file, the title the query must hit, the approved text, and a question in that language.
+  const LANGUAGES: Array<[string, string, string, string]> = [
+    ['en', 'Release checklist', 'Run the release checklist before tagging', 'Which release checklist steps do we run before tagging?'],
+    ['pl', 'Lista wydań', 'Lista wydań sprawdzana przed tagiem', 'Jak wygląda lista wydań przed tagowaniem?'],
+    ['de', 'Deployment-Fenster', 'Deployments nur im Freigabefenster', 'Wann ist das Deployment-Fenster für Releases?'],
+    ['es', 'Ventana de despliegue', 'Desplegar solo en la ventana aprobada', '¿Cuál es la ventana de despliegue para releases?'],
+    ['tr', 'Randevu kuralları', 'Randevular yalnızca onaylı kurallarla alınır', 'Randevu kuralları nelerdi, hatırlıyor musun?'],
+    ['ar', 'حجز المواعيد', 'يُحجز الموعد بعد التأكيد فقط', 'ما هي قواعد حجز المواعيد في العيادة؟'],
+    ['ja', '予約確認', '予約確認は前日までに行う', '予約確認のルールを教えてください'],
+    ['zh', '预订规则', '预订规则以酒店确认为准', '预订规则是什么？请详细说明一下'],
+  ];
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(LOCAL_KEYS.map(key => [key, process.env[key]]));
+    process.env.OMC_MEMORY_INDEX = '1';
+  });
+
+  afterEach(() => {
+    for (const key of LOCAL_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  function writeLanguagePages(): void {
+    for (const [lang, title, text] of LANGUAGES) {
+      writePage(root, wikiPage(`${lang}.md`, title, `${title} notes in full.`, { recall: true, recall_summary: text, created: OLD }));
+    }
+  }
+
+  it('defaults to the local gate with OMC_MEMORY=1 and to escalate without it', () => {
+    expect(recallGate({ OMC_MEMORY: '1' })).toBe('local');
+    expect(recallGate({})).toBe('escalate');
+    expect(recallGate({ OMC_MEMORY: '1', OMC_MEMORY_RECALL_GATE: 'escalate' })).toBe('escalate');
+    expect(recallGate({ OMC_MEMORY_RECALL_GATE: 'always' })).toBe('always');
+  });
+
+  it('turns recall on with OMC_MEMORY=1 unless OMC_MEMORY_RECALL says otherwise', () => {
+    expect(recallMode({ OMC_MEMORY: '1' })).toBe('on');
+    expect(recallMode({ OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'off' })).toBe('off');
+    expect(recallMode({})).toBe('off');
+  });
+
+  it('sends no request for an ordinary prompt, even with a judge, a reranker and vectors set', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    process.env.OMC_MEMORY_JUDGE_URL = 'http://127.0.0.1:9/judge';
+    process.env.OMC_MEMORY_RERANK_URL = 'http://127.0.0.1:9';
+    process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
+    try {
+      const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'Kiedy robimy deploy na produkcji?', env: LOCAL, now: Date.now() });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.context).toContain('Deploy tylko w czwartek po 14:00');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('injects nothing for a question unrelated to the memory', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'Napisz funkcję sortującą tablicę liczb całkowitych', env: LOCAL, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it('injects nothing for an unrelated Japanese question when eight languages are stored', async () => {
+    writeLanguagePages();
+    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: '天気が良いので散歩に行きましょう', env: LOCAL, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it.each(LANGUAGES)('recalls the approved text for a question in %s', async (lang, _title, text, prompt) => {
+    writeLanguagePages();
+    const result = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-${lang}`, prompt, env: LOCAL, now: Date.now() });
+    expect(result.context).toContain(text);
+  });
+
+  it('does not repeat a directive that the session start gives, and keeps the always gate', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Always use pnpm for installs', source: 'explicit', priority: 'high' }],
+      customNotes: [],
+    }));
+    const prompt = 'Which package manager should I use for installs with pnpm?';
+    const local = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    expect(local.context ?? '').not.toContain('Always use pnpm');
+    const always = await runRecall({
+      root, utilityRoot: root, sessionId: `${SESSION}-always`, prompt,
+      env: { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_RECALL_GATE: 'always' }, now: Date.now(),
+    });
+    expect(always.context).toContain('Always use pnpm for installs');
+  });
+
+  it('keeps the escalate gate: an ordinary prompt gets no approved text', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    const result = await runRecall({
+      root, utilityRoot: root, sessionId: SESSION, prompt: 'Kiedy robimy deploy na produkcji?',
+      env: { OMC_MEMORY: '1', OMC_MEMORY_RECALL_GATE: 'escalate' }, now: Date.now(),
+    });
+    expect(result.context).toBeNull();
+  });
+
+  it('shows the title of an own unapproved page, and no title of a team page', async () => {
+    writePage(root, wikiPage('team.md', 'Deploy team plan', 'Deploy team plan notes.', { origin: 'team', created: OLD }));
+    writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
+    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'Jaki jest plan deploy na produkcji?', env: LOCAL, now: Date.now() });
+    expect(result.context).toContain('Deploy own plan');
+    expect(result.context ?? '').not.toContain('Deploy team plan');
   });
 });
 

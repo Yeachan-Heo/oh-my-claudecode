@@ -16,6 +16,7 @@ import type { ModelRunner } from './selector.js';
 import { externalSessionStartText } from './external.js';
 import { captureRemoteEvent, refusedKeyNameNotice, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
 import { resolveAnchoredProjectMemoryRoot, resolveMemoryUtilityRoot } from '../project-memory/root.js';
+import { refreshIndex } from '../wiki/memory-index.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -145,6 +146,20 @@ export function recallAsyncDeliver(target: HookTarget): string | null {
 }
 
 export { captureRemoteEvent, recallFailedLogPath, recallHandlePath, refusedKeyNameNotice, remoteSpoolPath };
+
+/** The memory root the prompt hook reads for `cwd`, so a refresh rebuilds the index the hook uses. */
+export function anchoredMemoryRoot(cwd: string): string {
+  return resolveAnchoredProjectMemoryRoot(cwd);
+}
+
+/** Rebuilds the memory index of a project root, in the refresh child of scripts/lib/memory-refresh.mjs. Returns nothing on failure: the index in place keeps serving the hook. */
+export async function refreshMemoryIndex(root: string): Promise<void> {
+  try {
+    await refreshIndex(root);
+  } catch {
+    // Fail-open: a failed rebuild leaves the previous index in use.
+  }
+}
 
 /** The external memory context of a session start (claude-mem), framed as untrusted data; null when none, or when the budget ends first. The request itself ends at the budget too. */
 export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessEnv; budgetMs: number }): Promise<string | null> {

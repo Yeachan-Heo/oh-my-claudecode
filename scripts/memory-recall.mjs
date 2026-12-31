@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Memory recall hook (OMC_MEMORY_RECALL=on|shadow, default off).
+ * Memory recall hook (OMC_MEMORY_RECALL=on|shadow, or OMC_MEMORY=1 while OMC_MEMORY_RECALL is unset; default off).
  *   UserPromptSubmit  injects the approved memory that answers a question about the past, framed as untrusted data when OMC_UNTRUSTED_ENVELOPE is on.
  *   PreCompact        prints the list of items injected in this session, as instructions for the summary.
  *   PostCompact       clears the dedupe state, so the next turn may inject the items again (with the switch on or shadow).
@@ -20,15 +20,16 @@ import { loadRecallBridge } from './lib/recall-bridge.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
 import { stripPrivate } from './lib/private-tags.mjs';
 
+const { memorySwitch } = createRequire(import.meta.url)('./lib/memory-switch.cjs');
+
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
   process.env.DISABLE_OMC === 'true' ||
   skipHooks.includes('memory-recall') ||
   Boolean(process.env.OMC_TEAM_WORKER);
 
-// OMC_MEMORY_RECALL: on or shadow runs the recall; any other value (the default) returns before the bridge is loaded.
-const recallSwitch = String(process.env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
-const recallOn = recallSwitch === 'on' || recallSwitch === 'shadow';
+// The recall switch: on or shadow runs the recall; off (the default) returns before the bridge is loaded.
+const recallOn = memorySwitch('recall', process.env) !== 'off';
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 const UTILITY_BRIDGE = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-utility-bridge.cjs');

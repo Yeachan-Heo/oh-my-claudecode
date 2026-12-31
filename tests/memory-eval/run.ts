@@ -71,7 +71,10 @@ export function loadDataset(language: EvalLanguage): EvalDataset {
   return JSON.parse(readFileSync(join(FIXTURE_DIR, `${language}.json`), 'utf-8')) as EvalDataset;
 }
 
-/** Variables the search reads. They are cleared, so the measurement is the default product with only the index on. */
+/**
+ * Variables the search and the publishing hook read. They are cleared, so the measurement is the default product with
+ * only the index on: OMC_MEMORY turns on wiki history, and OMC_MEMORY_PUBLISH would queue every test page for publishing.
+ */
 const SEARCH_ENV_KEYS = [
   'OMC_MEMORY_INDEX',
   'OMC_HOME',
@@ -79,6 +82,8 @@ const SEARCH_ENV_KEYS = [
   'OMC_EMBED_URL',
   'OMC_MEMORY_UTILITY',
   'OMC_MEMORY_SCOPE',
+  'OMC_MEMORY',
+  'OMC_MEMORY_PUBLISH',
   'OMC_WIKI_HISTORY',
   'OMC_MEMORY_MMR',
   'OMC_MEMORY_WEIGHT_STATED',
@@ -109,9 +114,17 @@ function createProjectRoot(language: EvalLanguage, project: EvalProject): string
   return root;
 }
 
+/** Entry ages are counted from this date, so an entry is as old on every run, whatever day the measurement runs. */
+const AGE_REFERENCE = Date.parse('2026-12-31T00:00:00.000Z');
+/**
+ * Added to every written date. At search time an entry is then AGE_REFERENCE minus its date old, plus the time from
+ * writing to searching.
+ */
+const CLOCK_SHIFT_MS = Date.now() - AGE_REFERENCE;
+
 /** The wiki page of an entry. `replaces` and `replacedBy` are the entries on either side of a supersession. */
 function pageOf(entry: EvalEntry, replaces: EvalEntry | undefined, replacedBy: EvalEntry | undefined): WikiPage {
-  const when = `${entry.created}T00:00:00.000Z`;
+  const when = new Date(Date.parse(`${entry.created}T00:00:00.000Z`) + CLOCK_SHIFT_MS).toISOString();
   return {
     filename: titleToSlug(entry.title),
     content: entry.body,
@@ -132,7 +145,7 @@ function pageOf(entry: EvalEntry, replaces: EvalEntry | undefined, replacedBy: E
   };
 }
 
-/** Writes every entry as a wiki page. Returns the wiki document id of each page, mapped to its entry id. */
+/** Writes every entry as a wiki page. Returns the entry id of each page, keyed by its project and wiki document id. */
 function writeEntries(dataset: EvalDataset, roots: ReadonlyMap<string, string>): Map<string, string> {
   const byId = new Map(dataset.entries.map(entry => [entry.id, entry] as const));
   const replacedBy = new Map<string, EvalEntry>();
@@ -154,7 +167,7 @@ function writeEntries(dataset: EvalDataset, roots: ReadonlyMap<string, string>):
     if (written.has(key)) throw new Error(`${entry.id}: page ${page.filename} already written in ${entry.project}`);
     written.add(key);
     writePage(root, page);
-    docIds.set(`wiki:${page.filename.replace(/\.md$/, '')}`, entry.id);
+    docIds.set(`${entry.project}/wiki:${page.filename.replace(/\.md$/, '')}`, entry.id);
   }
   return docIds;
 }
@@ -181,10 +194,11 @@ async function judgeLanguage(dataset: EvalDataset): Promise<JudgedQuery[]> {
       if (root === undefined) throw new Error(`${query.id}: unknown project ${query.project}`);
       const found = await searchMemoryWiki(root, query.text, { limit: HIT_LIMIT });
       if (found === null) throw new Error(`${dataset.language}: memory index unavailable`);
-      const hits: EvalHit[] = found.matches.map(match => ({
-        id: entryIds.get(match.doc.id) ?? match.doc.id,
-        project: projectOf(match.doc.path, wikiDirs),
-      }));
+      const hits: EvalHit[] = found.matches.map(match => {
+        const project = projectOf(match.doc.path, wikiDirs);
+        const entryId = project === null ? undefined : entryIds.get(`${project}/${match.doc.id}`);
+        return { id: entryId ?? match.doc.id, project };
+      });
       judged.push({ query, hits });
     }
     return judged;
@@ -201,21 +215,33 @@ function measure(dataset: EvalDataset, judged: JudgedQuery[]): LanguageMeasureme
   return { all: scored(), tune: scored('tune'), eval: scored('eval') };
 }
 
-/** Measures every language with the default search: lexical only, the index on, no embeddings. */
-export async function measureAll(): Promise<MemoryEvalBaseline> {
+/** Runs the callback with the search environment and a fresh OMC_HOME, which is removed afterwards. */
+async function withMeasurementHome<T>(run: () => Promise<T>): Promise<T> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'memory-eval-home-')));
   try {
-    return await withSearchEnv(home, async (): Promise<MemoryEvalBaseline> => {
-      const languages = {} as Record<EvalLanguage, LanguageMeasurement>;
-      for (const language of EVAL_LANGUAGES) {
-        const dataset = loadDataset(language);
-        languages[language] = measure(dataset, await judgeLanguage(dataset));
-      }
-      return { schemaVersion: 1, embeddings: false, languages };
-    });
+    return await withSearchEnv(home, run);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+}
+
+async function measureDataset(language: EvalLanguage): Promise<LanguageMeasurement> {
+  const dataset = loadDataset(language);
+  return measure(dataset, await judgeLanguage(dataset));
+}
+
+/** Measures one language with the default search: lexical only, the index on, no embeddings. */
+export function measureLanguage(language: EvalLanguage): Promise<LanguageMeasurement> {
+  return withMeasurementHome(() => measureDataset(language));
+}
+
+/** Measures every language with the default search: lexical only, the index on, no embeddings. */
+export async function measureAll(): Promise<MemoryEvalBaseline> {
+  return withMeasurementHome(async (): Promise<MemoryEvalBaseline> => {
+    const languages = {} as Record<EvalLanguage, LanguageMeasurement>;
+    for (const language of EVAL_LANGUAGES) languages[language] = await measureDataset(language);
+    return { schemaVersion: 1, embeddings: false, languages };
+  });
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -226,4 +226,24 @@ describe('readNativeMemoryEntries', () => {
 
     expect(ids(readNativeMemoryEntries(project))).toEqual(['mine.md']);
   });
+
+  it('returns nothing for any project when the user settings name one memory directory for every project', () => {
+    const shared = join(box, 'shared');
+    writeFile(join(shared, 'shared.md'), 'shared');
+    writeJson(join(config, 'settings.json'), { autoMemoryDirectory: shared });
+    const { project } = makeProject('project');
+    const other = makeProject('other');
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+    expect(readNativeMemoryEntries(other.project)).toEqual([]);
+  });
+
+  it('reads another project from its own folder when the environment names the folder of a session', () => {
+    const named = join(config, 'projects', 'session', 'memory');
+    writeFile(join(named, 'session.md'), 'notes of the session');
+    const { project, memory } = makeProject('other');
+    writeFile(join(memory, 'other.md'), 'notes of the other project');
+
+    expect(ids(readNativeMemoryEntries(project, { CLAUDE_CODE_PROJECT_DIR_NAME: 'session' }))).toEqual(['other.md']);
+  });
 });

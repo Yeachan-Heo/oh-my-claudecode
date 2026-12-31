@@ -19,6 +19,11 @@ function isCalendarDate(text: string): boolean {
     && new Date(text).toISOString().startsWith(text);
 }
 
+/** The date from which an entry holds: its validFrom, or the date it was recorded when it has none. */
+function effectiveDate(entry: EvalEntry): string {
+  return entry.validFrom ?? entry.created;
+}
+
 describe('memory evaluation data', () => {
   it.each(EVAL_LANGUAGES)('%s: entries have the expected shape', (language: EvalLanguage) => {
     const { entries, language: declared } = loadDataset(language);
@@ -67,7 +72,7 @@ describe('memory evaluation data', () => {
     const dataset = loadDataset(language);
     expect(dataset.queries).toHaveLength(QUERY_COUNT);
     const entries = new Map<string, EvalEntry>(dataset.entries.map(entry => [entry.id, entry] as const));
-    const supersededIds = new Set(dataset.entries.flatMap(entry => (entry.supersedes === undefined ? [] : [entry.supersedes])));
+    const successors = new Map<string, EvalEntry>(dataset.entries.flatMap(entry => (entry.supersedes === undefined ? [] : [[entry.supersedes, entry] as const])));
 
     const ids = new Set(dataset.queries.map(query => query.id));
     expect(ids.size).toBe(QUERY_COUNT);
@@ -85,7 +90,15 @@ describe('memory evaluation data', () => {
       checkExpectedProjects(query, entries);
       if (query.kind === 'changed-decision' && query.asOf === undefined) {
         for (const id of query.expected) {
-          expect(supersededIds.has(id), `${query.id} expects replaced entry ${id} without asOf`).toBe(false);
+          expect(successors.has(id), `${query.id} expects replaced entry ${id} without asOf`).toBe(false);
+        }
+      }
+      if (query.kind === 'changed-decision' && query.asOf !== undefined) {
+        for (const id of query.expected) {
+          const entry = entries.get(id);
+          expect(entry !== undefined && effectiveDate(entry) <= query.asOf, `${query.id} expects ${id}, which does not hold as of ${query.asOf}`).toBe(true);
+          const successor = successors.get(id);
+          expect(successor === undefined || effectiveDate(successor) > query.asOf, `${query.id} expects ${id}, which ${successor?.id} replaces as of ${query.asOf}`).toBe(true);
         }
       }
     }

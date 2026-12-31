@@ -1136,15 +1136,13 @@ function stopFailureRecordPreCheck(targetPath, env = process.env) {
 }
 
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
-// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
-// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+// node starts the script: memory-recall.mjs runs unless memorySwitch('recall') is off, memory-capture.mjs when
+// memorySwitch('capture') is on, memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+// The switch module is loaded here, not at startup, so the other hooks do not depend on it.
 function memoryHookPreCheck(targetPath, env = process.env) {
   const name = basename(targetPath);
-  if (name === 'memory-recall.mjs') {
-    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
-    return value === 'on' || value === 'shadow' ? null : 0;
-  }
-  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  if (name === 'memory-recall.mjs') return require('./lib/memory-switch.cjs').memorySwitch('recall', env) === 'off' ? 0 : null;
+  if (name === 'memory-capture.mjs') return require('./lib/memory-switch.cjs').memorySwitch('capture', env) ? null : 0;
   if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
   return null;
 }

@@ -14,8 +14,9 @@ const MEMORY_VARIABLE = 'OMC_MEMORY';
 
 // Each switch reads its variable as it did before this module existed. `trim` says whether surrounding spaces are ignored.
 // `recall` marks the three-value switch (off, shadow, on), read trimmed and in lower case. `umbrella` says whether
-// OMC_MEMORY turns the switch on.
+// OMC_MEMORY turns the switch on. `memory` is OMC_MEMORY itself, read as a plain boolean.
 const SWITCHES = {
+  memory: { variable: 'OMC_MEMORY', trim: true, umbrella: false },
   index: { variable: 'OMC_MEMORY_INDEX', trim: false, umbrella: true },
   recall: { variable: 'OMC_MEMORY_RECALL', trim: true, umbrella: true, recall: true },
   recallSearch: { variable: 'OMC_RECALL_SEARCH', trim: false, umbrella: true },
