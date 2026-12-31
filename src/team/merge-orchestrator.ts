@@ -794,12 +794,36 @@ function trialMergeTree(
   }
 }
 
+/**
+ * The settings of a merge that renormalizes files, with the filter commands where the real merge runs them. None when
+ * merge.renormalize is off.
+ */
+function renormalizeSettings(
+  cwd: string, mergerRoot: string, incomingTree: string, commandDirectory: AutoMergeCommandDirectory,
+): GitConfigSetting[] {
+  let settings: GitConfigSetting[];
+  try {
+    settings = parseGitConfigSettings(gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
+      '^(merge\\.renormalize|core\\.(autocrlf|eol|safecrlf)|filter\\..+\\.(clean|smudge|process|required))$'));
+  } catch (err) {
+    if ((err as { status?: number }).status === 1) return []; // No matching keys.
+    throw err;
+  }
+  const renormalize = settings.filter(({ key }) => canonicalConfigKey(key) === 'merge.renormalize').at(-1);
+  if (!renormalize || !gitConfigBoolean(renormalize.value ?? undefined)) return [];
+  return settings.map((setting) => {
+    const kind = setting.value ? leaderPathKind(canonicalConfigKey(setting.key), 'openpgp') : undefined;
+    const value = kind && leaderConfigPath(cwd, kind, setting.value!, mergerRoot, incomingTree, commandDirectory);
+    return value ? { key: setting.key, value } : setting;
+  });
+}
+
 /** The last result of drivenResultTree(). The settings are read several times for one merge. */
 let lastDrivenResult: { key: string; tree: string } | undefined;
 
 /**
- * The tree of the merge result with the configured merge drivers, which run in the merger checkout as in the real merge.
- * Undefined when no driver is configured or Git cannot compute it.
+ * The tree of the merge result with the configured merge drivers and, with merge.renormalize, the filters. They run in the
+ * merger checkout as in the real merge. Undefined when neither is configured or Git cannot compute it.
  */
 function drivenResultTree(
   cwd: string, mergerRoot: string, incomingTree: string, commandDirectory: AutoMergeCommandDirectory,
@@ -809,7 +833,9 @@ function drivenResultTree(
     drivers = true;
     return leaderConfigPath(cwd, 'merge-driver', command, mergerRoot, incomingTree, commandDirectory) ?? command;
   });
-  if (!drivers || !existsSync(mergerRoot)) return undefined;
+  const renormalize = renormalizeSettings(cwd, mergerRoot, incomingTree, commandDirectory);
+  if ((!drivers && renormalize.length === 0) || !existsSync(mergerRoot)) return undefined;
+  settings.push(...renormalize);
   const head = gitOutput(cwd, 'rev-parse', 'HEAD');
   // A tracked driver program comes from the commit that the merger has checked out.
   const key = JSON.stringify([mergerRoot, gitOutput(mergerRoot, 'rev-parse', 'HEAD'), head, incomingTree, settings]);
@@ -856,7 +882,7 @@ function versionedHooksFolderChanged(
   const mergedTree = mergedResultTree(cwd, incomingTree);
   if (mergedTree !== undefined) {
     if (!differs('HEAD', mergedTree)) return false;
-    // The change can come from the placeholder alone: a driver can keep the leader's hooks.
+    // The change can come from the settings of the trial alone: a driver or a filter can keep the leader's hooks.
     const driven = drivenResultTree(cwd, mergerRoot, incomingTree, commandDirectory);
     return driven === undefined || differs('HEAD', driven);
   }
