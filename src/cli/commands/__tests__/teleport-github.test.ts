@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as providers from '../../../providers/index.js';
 import { GitHubProvider } from '../../../providers/github.js';
+import type { PRInfo } from '../../../providers/types.js';
 import { teleportCommand } from '../teleport.js';
 
 vi.mock('../../../config/loader.js', () => ({ loadConfig: () => ({}) }));
@@ -36,6 +37,15 @@ function stubGh(output: string, status = 0): void {
   const bin = join(root, 'bin');
   mkdirSync(bin);
   writeFileSync(join(bin, 'gh'), `#!/bin/sh\nprintf '%s' '${output}'\nexit ${status}\n`, { mode: 0o755 });
+  vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+}
+
+// Put a gh stub first on PATH. It answers `gh api repos/<repo> --jq .permissions.push` from `pushAccess`, and fails for other repositories.
+function stubGhPushAccess(pushAccess: Record<string, boolean>): void {
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  const cases = Object.entries(pushAccess).map(([repo, allowed]) => `  repos/${repo}) printf '%s' '${allowed}' ;;`);
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncase "$2" in\n${cases.join('\n')}\n  *) exit 1 ;;\nesac\n`, { mode: 0o755 });
   vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
 }
 
@@ -356,6 +366,185 @@ describe('teleport GitHub PR worktrees', () => {
 
       expect(result).toMatchObject({ success: true, branch: 'topic', base: null, baseRepository: null });
       expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+    });
+  });
+
+  describe('push target', () => {
+    const fromAlice: NonNullable<PRInfo['head']> = { repository: 'alice/repo', crossRepository: true, maintainerCanModify: true };
+    let alice: string;
+
+    function pullRequestFrom(head: PRInfo['head'], headBranch = 'topic'): void {
+      vi.mocked(GitHubProvider.prototype.viewPR).mockReturnValue({ title: 'Review', headBranch, head });
+    }
+
+    // A dry run prints what a push from the worktree would send, and sends nothing.
+    function dryRun(worktreeDir: string): string {
+      return git('-C', worktreeDir, 'push', '--dry-run', '--porcelain');
+    }
+
+    function hasPushRemote(branch: string): boolean {
+      try {
+        git('config', '--get', `branch.${branch}.pushRemote`);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    beforeEach(() => {
+      alice = join(root, 'alice/repo.git');
+      git('clone', '--bare', '.', alice);
+    });
+
+    it('sends fixes to the author fork when the author allows maintainer edits and the parent is writable', async () => {
+      const target = publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': false, 'parent/repo': true });
+      const aliceRefs = git('-C', alice, 'for-each-ref');
+
+      const result = await teleportCommand(prUrl, { worktreePath });
+
+      expect(result).toMatchObject({ success: true, branch: 'topic', pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(result.warnings).toEqual([]);
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+      expect(dryRun(result.worktreePath!)).toContain('refs/heads/topic:refs/heads/topic');
+      expect(dryRun(result.worktreePath!)).toContain('alice/repo.git');
+      expect(git('-C', alice, 'for-each-ref')).toBe(aliceRefs);
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('git push from this worktree goes to alice/repo, branch topic. Nothing was pushed.'),
+      );
+    });
+
+    it('points at origin, not at a remote named after it, for a pull request from origin itself', async () => {
+      git('remote', 'set-url', 'origin', 'https://github.com/parent/repo.git');
+      publish(upstream);
+      pullRequestFrom({ repository: 'parent/repo', crossRepository: false, maintainerCanModify: false });
+      stubGhPushAccess({ 'parent/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'parent/repo', branch: 'topic' } });
+      expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0] as string)).toMatchObject({
+        pushTarget: { repository: 'parent/repo', branch: 'topic' },
+      });
+      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/parent/repo.git');
+      expect(dryRun(result.worktreePath!)).toContain('refs/heads/topic:refs/heads/topic');
+    });
+
+    it('reads the address of a remote that already points at the author repository', async () => {
+      git('remote', 'add', 'alice', 'https://github.com/alice/repo.git');
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/alice/repo.git');
+      expect(dryRun(result.worktreePath!)).toContain('refs/heads/topic:refs/heads/topic');
+    });
+
+    it('gives a second pull request from the same author its own push remote', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+      await teleportCommand(prUrl, { worktreePath, json: true });
+      publish(upstream, 'refs/pull/43/head');
+
+      const result = await teleportCommand('https://github.com/parent/repo/pull/43', { worktreePath, json: true });
+
+      // The first pull request already created the local topic branch, so this one gets its own name.
+      expect(result).toMatchObject({ success: true, branch: 'pr-43-topic', pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(git('config', '--get', 'remote.omc-pr-43.url')).toBe('https://github.com/alice/repo.git');
+      expect(dryRun(result.worktreePath!)).toContain('refs/heads/pr-43-topic:refs/heads/topic');
+    });
+
+    it('does not overwrite a push remote that points at another address', async () => {
+      git('config', 'remote.omc-pr-42.url', 'https://example.invalid/other.git');
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['Remote omc-pr-42 already points to another address. It was not changed, and no push target was set.'],
+      });
+      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://example.invalid/other.git');
+      expect(hasPushRemote('topic')).toBe(false);
+    });
+
+    it('sets no push target when the author does not allow maintainer edits', async () => {
+      publish(upstream);
+      pullRequestFrom({ ...fromAlice, maintainerCanModify: false });
+      stubGhPushAccess({ 'alice/repo': false, 'parent/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['You cannot push to this pull request: the author did not allow edits by maintainers.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+    });
+
+    it('refuses when neither the author fork nor the parent is writable', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': false, 'parent/repo': false });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['You cannot push to this pull request: your GitHub account has no write access to parent/repo.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+    });
+
+    it('reports when gh cannot check the author fork and sets no push target', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'parent/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['Could not check push access to alice/repo. No push target was set.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+    });
+
+    it('names a fork branch that clashes with a local branch after the pull request', async () => {
+      const target = publish(upstream);
+      pullRequestFrom(fromAlice, 'main');
+      stubGhPushAccess({ 'alice/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, branch: 'pr-42-main', pushTarget: { repository: 'alice/repo', branch: 'main' } });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+      expect(dryRun(result.worktreePath!)).toContain('refs/heads/pr-42-main:refs/heads/main');
+    });
+
+    it('warns when the author fork repository is gone', async () => {
+      publish(upstream);
+      pullRequestFrom({ crossRepository: true, maintainerCanModify: true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['You cannot push to this pull request: its source repository is gone.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
     });
   });
 });
