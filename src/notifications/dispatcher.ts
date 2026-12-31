@@ -609,9 +609,30 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   const body = JSON.stringify(message);
   return new Promise<TelegramPost>((resolve) => {
     let connected = false;
+    // The answer's status and headers, kept as soon as they arrive, so a timeout or abort mid-body still classifies by them.
+    let responseStatus: number | undefined;
+    let responseRetryAfter: string | undefined;
+    const transportRetry = (): RetryHint => ({ delivered: connected || responseStatus !== undefined ? "unknown" : "no" });
+    // A non-2xx answer whose body never finishes is still a refusal: keep the status and headers it carried.
+    const settle = (error: string, fallback: RetryHint): void => {
+      if (responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)) {
+        resolve({
+          result: withRetry(
+            { platform: "telegram", success: false, error: `HTTP ${responseStatus}` },
+            httpRetry(responseStatus, { retryAfter: responseRetryAfter }),
+          ),
+          status: responseStatus,
+        });
+        return;
+      }
+      resolve({ result: { platform: "telegram", success: false, error, retry: fallback } });
+    };
     const req = httpsRequest(
       telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs),
       (res) => {
+        responseStatus = res.statusCode;
+        const retryAfterHeader = res.headers?.["retry-after"];
+        responseRetryAfter = typeof retryAfterHeader === "string" ? retryAfterHeader : undefined;
         // Collect response chunks to parse message_id
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -651,6 +672,16 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
             });
           }
         });
+        // A response that ends before its body is complete never emits end: resolve on the abort instead.
+        const onResponseAborted = (): void => {
+          req.destroy();
+          settle("Response aborted", transportRetry());
+        };
+        res.on("aborted", onResponseAborted);
+        res.on("error", onResponseAborted);
+        res.on("close", () => {
+          if (!res.complete) onResponseAborted();
+        });
       },
     );
 
@@ -665,15 +696,11 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
       }
     });
     req.on("error", (e) => {
-      resolve({
-        result: { platform: "telegram", success: false, error: e.message, retry: { delivered: connected ? "unknown" : "no" } },
-      });
+      settle(e.message, transportRetry());
     });
     req.on("timeout", () => {
       req.destroy();
-      resolve({
-        result: { platform: "telegram", success: false, error: "Request timeout", retry: { delivered: connected ? "unknown" : "no" } },
-      });
+      settle("Request timeout", transportRetry());
     });
 
     req.write(body);
@@ -723,9 +750,13 @@ async function sendChunks(
       if (sent.messageId) messageIds.push(sent.messageId);
       continue;
     }
-    // A part that ran out of series time may have gone out, so it is unknown; the parts from here on did not.
-    const unsent = chunks.slice(index);
-    const retry: RetryHint | undefined = sent ? sent.retry && { ...sent.retry, unsent } : { delivered: "unknown", unsent };
+    // A part that ran out of series time or failed with an unknown outcome may already be in the chat, so only the
+    // following parts are advertised as unsent; a part the platform refused outright is unsent too.
+    const ambiguous = sent === undefined || sent.retry?.delivered === "unknown";
+    const unsent = chunks.slice(index + (ambiguous ? 1 : 0));
+    const retry: RetryHint | undefined = sent
+      ? sent.retry && { ...sent.retry, ...(unsent.length > 0 ? { unsent } : {}) }
+      : { delivered: "unknown", ...(unsent.length > 0 ? { unsent } : {}) };
     return withRetry(
       {
         platform,
@@ -951,6 +982,9 @@ async function uploadTelegramFile(
   return new Promise<NotificationResult>((resolve) => {
     let settled = false;
     let fileSent = false;
+    // The answer's status and headers, kept as soon as they arrive, so a timeout or abort mid-body still classifies by them.
+    let responseStatus: number | undefined;
+    let responseRetryAfter: string | undefined;
 
     const req = httpsRequest(
       telegramRequestOptions(
@@ -961,6 +995,9 @@ async function uploadTelegramFile(
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
+        responseStatus = res.statusCode;
+        const retryAfterHeader = res.headers?.["retry-after"];
+        responseRetryAfter = typeof retryAfterHeader === "string" ? retryAfterHeader : undefined;
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
@@ -1015,30 +1052,23 @@ async function uploadTelegramFile(
 
     // Once the whole file is sent Telegram may accept it and lose the response; before that it cannot have accepted the upload.
     const transportRetry = (): RetryHint => ({ delivered: fileSent ? "unknown" : "no" });
+    // A non-2xx answer whose body never finishes is still a refusal: keep the status and headers it carried.
+    const receivedRefusal = (): NotificationResult | undefined =>
+      responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)
+        ? withRetry(fail(`HTTP ${responseStatus}`), httpRetry(responseStatus, { retryAfter: responseRetryAfter }))
+        : undefined;
     req.on("error", (e) => {
-      finish(fail(e.message, transportRetry()));
+      finish(receivedRefusal() ?? fail(e.message, transportRetry()));
     });
     req.on("timeout", () => {
       req.destroy();
-      finish(fail("Request timeout", transportRetry()));
+      finish(receivedRefusal() ?? fail("Request timeout", transportRetry()));
     });
     // A response that ends before its body is complete never emits end: resolve on the abort instead.
     req.on("response", (res) => {
       const onResponseAborted = (): void => {
         req.destroy();
-        const status = res.statusCode;
-        // The status and headers arrived, so a non-2xx answer is classified by them without its body.
-        if (status !== undefined && (status < 200 || status >= 300)) {
-          const retryAfter = res.headers?.["retry-after"];
-          finish(
-            withRetry(
-              fail(`HTTP ${status}`),
-              httpRetry(status, { retryAfter: typeof retryAfter === "string" ? retryAfter : undefined }),
-            ),
-          );
-          return;
-        }
-        finish(fail("Response aborted", transportRetry()));
+        finish(receivedRefusal() ?? fail("Response aborted", transportRetry()));
       };
       res.on("aborted", onResponseAborted);
       res.on("error", onResponseAborted);
