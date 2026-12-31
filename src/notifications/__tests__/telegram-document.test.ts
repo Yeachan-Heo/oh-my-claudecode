@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "fs";
+import { EventEmitter } from "events";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { TelegramNotificationConfig } from "../types.js";
+import { defaultChannelHttp, type HttpRequest } from "../channel-transports.js";
+import { SendNetworkError } from "../send-failure.js";
 
 // One fake Telegram endpoint: every https.request is recorded with its options, the bytes written to it and what happened to it.
 const telegram = vi.hoisted(() => ({
@@ -471,5 +474,62 @@ describe("sendTelegramDocument", () => {
 
     expect(telegram.requests[0].options.createConnection).toBeUndefined();
     expect(typeof telegram.requests[1].options.createConnection).toBe("function");
+  });
+});
+
+// defaultChannelHttp sends a Telegram call through telegramCall. These cases mirror the sendTelegram ones in dispatcher.test.ts.
+describe("defaultChannelHttp Telegram call retry hint by connection state", () => {
+  const call: HttpRequest = {
+    method: "POST",
+    url: `https://api.telegram.org/bot${TOKEN}/sendMessage`,
+    headers: {},
+    body: JSON.stringify({ chat_id: "-1001", text: "hi" }),
+  };
+
+  beforeEach(() => {
+    vi.stubEnv("HTTPS_PROXY", "");
+    vi.stubEnv("https_proxy", "");
+    vi.stubEnv("HTTP_PROXY", "");
+    vi.stubEnv("http_proxy", "");
+    vi.stubEnv("NO_PROXY", "");
+    vi.stubEnv("no_proxy", "");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  // The https request reports its socket, then fails. A reused socket is already connected, so the message may have left.
+  it.each([
+    ["error", "before secureConnect", "no"],
+    ["timeout", "before secureConnect", "no"],
+    ["error", "after secureConnect", "unknown"],
+    ["timeout", "after secureConnect", "unknown"],
+    ["error", "on a reused socket", "unknown"],
+    ["timeout", "on a reused socket", "unknown"],
+  ] as const)("%s %s gives retry.delivered %s", async (kind, moment, delivered) => {
+    const { request } = await import("https");
+    vi.mocked(request).mockImplementationOnce(() => {
+      const req = new EventEmitter();
+      Object.assign(req, {
+        write: vi.fn(),
+        destroy: vi.fn(),
+        end: vi.fn(() => {
+          const socket = Object.assign(new EventEmitter(), { connecting: moment !== "on a reused socket" });
+          req.emit("socket", socket);
+          if (moment === "after secureConnect") socket.emit("secureConnect");
+          if (kind === "error") req.emit("error", new Error("socket hang up"));
+          else req.emit("timeout");
+        }),
+      });
+      return req as any;
+    });
+
+    const caught = await defaultChannelHttp(call).then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(SendNetworkError);
+    expect((caught as SendNetworkError).message).toBe(kind === "error" ? "socket hang up" : "Request timeout");
+    expect((caught as SendNetworkError).retry).toEqual({ delivered });
   });
 });

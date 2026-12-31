@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { EventEmitter } from "events";
 import type {
   DiscordNotificationConfig,
   DiscordBotNotificationConfig,
@@ -984,6 +985,62 @@ describe("sendTelegram parse failures", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe("sendTelegram retry hint by connection state", () => {
+  beforeEach(() => {
+    vi.stubEnv("HTTPS_PROXY", "");
+    vi.stubEnv("https_proxy", "");
+    vi.stubEnv("HTTP_PROXY", "");
+    vi.stubEnv("http_proxy", "");
+    vi.stubEnv("NO_PROXY", "");
+    vi.stubEnv("no_proxy", "");
+    vi.stubEnv("OMC_CHANNEL_MEDIA", "");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  // The https request reports its socket, then fails. A reused socket is already connected, so the message may have left.
+  it.each([
+    ["error", "before secureConnect", "no"],
+    ["timeout", "before secureConnect", "no"],
+    ["error", "after secureConnect", "unknown"],
+    ["timeout", "after secureConnect", "unknown"],
+    ["error", "on a reused socket", "unknown"],
+    ["timeout", "on a reused socket", "unknown"],
+  ] as const)("%s %s gives retry.delivered %s", async (kind, moment, delivered) => {
+    const { request } = await import("https");
+    vi.mocked(request).mockImplementationOnce(() => {
+      const req = new EventEmitter();
+      Object.assign(req, {
+        write: vi.fn(),
+        destroy: vi.fn(),
+        end: vi.fn(() => {
+          const socket = Object.assign(new EventEmitter(), { connecting: moment !== "on a reused socket" });
+          req.emit("socket", socket);
+          if (moment === "after secureConnect") socket.emit("secureConnect");
+          if (kind === "error") req.emit("error", new Error("socket hang up"));
+          else req.emit("timeout");
+        }),
+      });
+      return req as any;
+    });
+
+    const result = await sendTelegram(
+      { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+      basePayload,
+    );
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: kind === "error" ? "socket hang up" : "Request timeout",
+      retry: { delivered },
+    });
   });
 });
 
