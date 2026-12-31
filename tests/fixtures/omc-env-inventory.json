@@ -2614,6 +2614,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_TASK_FAILURE_LIMIT",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
     },

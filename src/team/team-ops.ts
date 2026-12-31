@@ -95,6 +95,7 @@ import {
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { isTeamRoutingEnabled } from './routing-state.js';
+import { resolveTaskFailureLimit } from './state/task-failures.js';
 import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 
 // Re-export types for consumers
@@ -393,6 +394,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
     ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
+    ...(manifest.task_failure_limit !== undefined ? { task_failure_limit: resolveTaskFailureLimit(manifest.task_failure_limit) } : {}),
     ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,

@@ -324,6 +324,10 @@ import {
   requiresDelegationComplianceEvidence,
   validateTaskDependencies,
 } from "./state/tasks.js";
+import {
+  recordTaskFailure,
+  resolveTaskFailureLimit,
+} from "./state/task-failures.js";
 
 function workerInstructionStateRoot(
   cwd: string,
@@ -2039,7 +2043,7 @@ export function buildV2TaskInstruction(
     `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: `Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}` })}' --json`,
   );
   const failTaskCommand = formatOmcCliInvocation(
-    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>" })}' --json`,
+    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>", error: "<why it failed, what you tried>" })}' --json`,
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
@@ -9047,6 +9051,8 @@ export async function startTeamV2(
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
   const trackRecordEnabled = isTeamRoutingEnabled();
+  const rawLimit = process.env.OMC_TEAM_TASK_FAILURE_LIMIT?.trim();
+  const taskFailureLimit = resolveTaskFailureLimit(rawLimit ? Number(rawLimit) : undefined);
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: pluginCfg,
     env: process.env,
@@ -9466,6 +9472,7 @@ export async function startTeamV2(
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
       track_record_enabled: trackRecordEnabled,
+      task_failure_limit: taskFailureLimit,
       ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
@@ -9537,6 +9544,7 @@ export async function startTeamV2(
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
       track_record_enabled: teamConfig.track_record_enabled,
+      task_failure_limit: teamConfig.task_failure_limit,
       ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
@@ -10931,6 +10939,12 @@ async function processCliWorkerVerdictsUnderLock(
                     ...(terminalStatus === "failed"
                       ? {
                           error: `cli_worker_verdict:${payload.verdict}:${payload.summary}`,
+                          failure_record: recordTaskFailure(current, {
+                            at: new Date().toISOString(),
+                            worker: worker.name,
+                            reason: `cli_worker_verdict:${payload.verdict}:${payload.summary}`,
+                            source: "verdict",
+                          }),
                         }
                       : {}),
                   });

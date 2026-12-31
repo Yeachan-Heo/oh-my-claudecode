@@ -95,6 +95,34 @@ export interface TeamTaskEscalation {
   recorded_at: string;
 }
 
+export interface TeamTaskFailure {
+  at: string;
+  worker: string;
+  reason: string;
+  source: 'worker' | 'verdict';
+}
+
+export interface TeamTaskRetry {
+  at: string;
+  worker: string;
+  after_failures: number;
+  model?: string;
+  reasoning_effort?: string;
+  override_reason?: string;
+}
+
+/** Failures and retries of one task. The task file is their only store. */
+export interface TeamTaskFailureRecord {
+  /** Failures since the last override; the limit applies to this number. */
+  count: number;
+  /** All failures of the task, overrides included. */
+  total: number;
+  failures: TeamTaskFailure[];
+  retries: TeamTaskRetry[];
+  /** Unplanned worker deaths during this task. Shown, never blocking. */
+  interruptions?: { count: number; last_recovery_id: string };
+}
+
 export interface TeamTaskDelegationPlan {
   mode: TeamTaskDelegationMode;
   max_parallel_subtasks?: number;
@@ -140,6 +168,7 @@ export interface TeamTask {
   delegation?: TeamTaskDelegationPlan;
   delegation_compliance?: TeamTaskDelegationComplianceEvidence;
   escalation?: TeamTaskEscalation;
+  failure_record?: TeamTaskFailureRecord;
   recovery_reservation?: TeamTaskRecoveryReservation;
   recovery_adoption?: TaskRecoveryAdoption;
 }
@@ -411,6 +440,8 @@ export interface TeamManifestV2 {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
+  /** Failures after which a task is not handed out again, from OMC_TEAM_TASK_FAILURE_LIMIT at team start. 0 turns the limit off. Absent: 3. */
+  task_failure_limit?: number;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
@@ -533,6 +564,8 @@ export interface TeamConfig {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
+  /** Failures after which a task is not handed out again, from OMC_TEAM_TASK_FAILURE_LIMIT at team start. 0 turns the limit off. Absent: 3. */
+  task_failure_limit?: number;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';

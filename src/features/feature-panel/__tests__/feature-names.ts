@@ -216,6 +216,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'TEAMS_APP_ID',
     'TEAMS_REQUIRE_MENTION',
     'TEAM_STACK_BASE',
+    'TEAM_TASK_FAILURE_LIMIT',
     'FILE_LOCKS',
     'SUBAGENT_QUESTIONS',
     'SUBAGENT_STOP_GATE',
