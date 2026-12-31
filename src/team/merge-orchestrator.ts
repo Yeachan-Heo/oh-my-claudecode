@@ -1841,7 +1841,8 @@ export async function startMergeOrchestrator(
         if (isKnown(oldSha) && (makesCommit || (merges && mergesKnown(oldSha, newSha)))) own.push(newSha);
         continue;
       }
-      if (merges) {
+      // The `merge` command of an interactive rebase has the reflog name of a normal rebase step.
+      if (merges || (phase === 'other' && isMergeCommit(newSha))) {
         if (!mergesKnown(oldSha, newSha)) unknown = true;
       } else if (/: (?:updating HEAD|Fast-forward)$/.test(message)
         || (phase !== 'other' && !makesCommit)) {

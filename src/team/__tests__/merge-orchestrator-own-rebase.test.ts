@@ -457,6 +457,31 @@ describe('worker rebases between two owners', () => {
     expect(unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
+  it.each([
+    ['holds', 'a leader commit that was dropped since', true, false],
+    ['merges', 'a commit that the leader still has', false, true],
+  ])('%s a worker whose rebase todo merged %s', async (_result, _name, drop, merges) => {
+    const { repoRoot, worker, config } = await setup(`todo-merge-${randomUUID().slice(0, 12)}`);
+    git(worker.worktreePath, 'reset', '-q', '--hard', fixture.leaderBranch);
+    const saved = await integrate(config, worker);
+    const own = await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    writeFileSync(join(repoRoot, 'removed.txt'), 'removed\n');
+    git(repoRoot, 'add', 'removed.txt');
+    git(repoRoot, 'commit', '-qm', 'newer leader commit');
+    const newer = fixture.getBranchSha(fixture.leaderBranch);
+    interactiveRebase(worker.worktreePath, saved, `pick ${own} own\nmerge ${newer} # newer leader work\n`, join(repoRoot, '.omc'));
+    expect(git(worker.worktreePath, 'rev-list', '--merges', `${saved}..HEAD`)).not.toBe('');
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    if (drop) {
+      git(repoRoot, 'reset', '-q', '--hard', saved);
+      git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+    }
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(!drop);
+    expect(isAncestorOfLeader(tip)).toBe(merges);
+    expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it('merges a --rebase-merges rebase between two owners', async () => {
     const { repoRoot, base, worker, config } = await setup(`rebase-merges-${randomUUID().slice(0, 12)}`);
     await fixture.commitFile(worker.name, 'w1.txt', 'w1\n');
