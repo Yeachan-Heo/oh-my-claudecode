@@ -60,6 +60,7 @@ import {
 import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
 import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
+import { ensureChatWorker } from "./chat-outbox.js";
 import {
   loadAllMappings,
   lookupByMessageId,
@@ -4350,6 +4351,8 @@ async function handleFeishuMessage(
 
 /** Prune stale registry entries every hour */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+/** The chat queue's worker is checked this often, so entries queued by the channel stream or a failed send are sent. */
+const CHAT_WORKER_CHECK_MS = 60 * 1000;
 
 /**
  * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
@@ -4704,6 +4707,9 @@ async function pollLoop(): Promise<void> {
     const requeued = ingress().releaseHeld();
     if (requeued > 0) log(`${requeued} inbound message(s) held by the previous run are queued again`);
   }
+  // The chat queue's worker: started now, then from the loop every CHAT_WORKER_CHECK_MS. A no-op with the outbox off.
+  ensureChatWorker();
+  let lastChatWorkerAt = Date.now();
   while (state.isRunning) {
     try {
       state.lastPollAt = new Date().toISOString();
@@ -4747,6 +4753,11 @@ async function pollLoop(): Promise<void> {
           );
           log(`Ingress drain error: ${state.lastError}`);
         }
+      }
+
+      if (Date.now() - lastChatWorkerAt > CHAT_WORKER_CHECK_MS) {
+        ensureChatWorker();
+        lastChatWorkerAt = Date.now();
       }
 
       // Periodic prune (every hour)
