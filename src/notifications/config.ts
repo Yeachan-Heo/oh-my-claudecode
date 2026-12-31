@@ -260,10 +260,7 @@ export function buildConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Notifi
   const telegramToken =
     env.OMC_TELEGRAM_BOT_TOKEN ||
     env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
-  const telegramChatId =
-    env.OMC_TELEGRAM_CHAT_ID ||
-    env.OMC_TELEGRAM_NOTIFIER_CHAT_ID ||
-    env.OMC_TELEGRAM_NOTIFIER_UID;
+  const telegramChatId = telegramChatIdFromEnv(env);
   if (telegramToken && telegramChatId) {
     config.telegram = {
       enabled: true,
@@ -1094,6 +1091,11 @@ function parseDiscordUserIds(
   return [];
 }
 
+/** The Telegram chat id from the environment: OMC_TELEGRAM_CHAT_ID, or one of its legacy names. */
+function telegramChatIdFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  return env.OMC_TELEGRAM_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_UID || undefined;
+}
+
 /** Parse an integer from a string, returning undefined for invalid/empty input. */
 /**
  * Parse a positive integer from an environment variable or a config value.
@@ -1353,7 +1355,10 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
 export interface ReplyAccessSource {
   platform: string;
   sender: string;
-  /** "environment", "reply config", "reply config x", "feishu config", "route <platform> <chat>" or "private chat". */
+  /**
+   * "environment", "reply config", "reply config x", "feishu config", "feishu config (profile <name>)", "feishu config (notifications.events)",
+   * "route <platform> <chat>" (with a note when OMC_REPLY_ROUTES=1 is not set) or "private chat".
+   */
   source: string;
   variable?: string;
 }
@@ -1372,9 +1377,9 @@ export function replyAccessSources(
   const sources: ReplyAccessSource[] = [];
   if (!notificationsFileIsJson()) {
     onUnreadable(`${configFilePath()} does not parse; its reply senders are not listed`);
-    return sources;
   }
 
+  // An unparseable file reads as no config, so only the environment parts are listed, as the listener reads them.
   const raw = readRawConfig();
   const replyRaw = (raw?.notifications as any)?.reply;
   const feishuRaw = (raw?.notifications as any)?.feishu;
@@ -1408,24 +1413,39 @@ export function replyAccessSources(
   }
 
   // Feishu: the environment list and the config list are both listed, so a sender in either is never reported as removed.
-  for (const sender of parseFeishuOpenIds(env.OMC_FEISHU_AUTHORIZED_OPEN_IDS)) {
+  const feishuEnvIds = new Set(parseFeishuOpenIds(env.OMC_FEISHU_AUTHORIZED_OPEN_IDS));
+  const feishuConfigIds = new Set<string>(
+    Array.isArray(feishuRaw?.authorizedOpenIds)
+      ? feishuRaw.authorizedOpenIds.filter((sender: unknown): sender is string => typeof sender === "string" && sender !== "")
+      : [],
+  );
+  for (const sender of feishuEnvIds) {
     sources.push({ platform: "feishu", sender, source: "environment", variable: "OMC_FEISHU_AUTHORIZED_OPEN_IDS" });
   }
-  if (Array.isArray(feishuRaw?.authorizedOpenIds)) {
-    for (const sender of feishuRaw.authorizedOpenIds) {
-      if (typeof sender === "string" && sender !== "") sources.push({ platform: "feishu", sender, source: "feishu config" });
-    }
+  for (const sender of feishuConfigIds) sources.push({ platform: "feishu", sender, source: "feishu config" });
+
+  // The Feishu ids the listener reads through its own path: the active notification profile, or the event entries when
+  // the top-level block is not enabled. Ids already listed above are skipped, so none is listed twice. Like the listener,
+  // this path reads Feishu only with OMC_FEISHU=1.
+  const config = getNotificationConfig(undefined, () => env, { quiet: true });
+  const profileName = env.OMC_NOTIFY_PROFILE;
+  const profileFound = !!profileName && !!(raw?.notificationProfiles as Record<string, unknown> | undefined)?.[profileName];
+  const feishuPathSource = profileFound ? `feishu config (profile ${profileName})` : "feishu config (notifications.events)";
+  for (const sender of new Set(getReplyListenerPlatformConfig(config).authorizedFeishuOpenIds ?? [])) {
+    if (!feishuEnvIds.has(sender) && !feishuConfigIds.has(sender)) sources.push({ platform: "feishu", sender, source: feishuPathSource });
   }
 
-  // Routes count only with OMC_REPLY_ROUTES=1, as the listener reads them.
-  if (env.OMC_REPLY_ROUTES === "1") {
-    try {
-      for (const route of parseReplyRoutes(replyRaw?.routes)) {
-        for (const sender of route.allowFrom) sources.push({ platform: route.platform, sender, source: `route ${route.platform} ${route.chat}` });
+  // Routes are listed whether or not OMC_REPLY_ROUTES=1 is set here: the listener reads them only when it starts with it,
+  // and the row says so.
+  const routeNote = env.OMC_REPLY_ROUTES === "1" ? "" : " (active only when the reply listener starts with OMC_REPLY_ROUTES=1)";
+  try {
+    for (const route of parseReplyRoutes(replyRaw?.routes)) {
+      for (const sender of route.allowFrom) {
+        sources.push({ platform: route.platform, sender, source: `route ${route.platform} ${route.chat}${routeNote}` });
       }
-    } catch (error) {
-      onUnreadable(`notifications.reply.routes does not parse: ${error instanceof Error ? error.message : String(error)}`);
     }
+  } catch (error) {
+    onUnreadable(`notifications.reply.routes does not parse: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   // X counts only when enabled; its allowFrom authors are read by the X adapter.
@@ -1437,8 +1457,14 @@ export function replyAccessSources(
     }
   }
 
-  // A positive Telegram chat id is a private chat: its sender needs no list.
-  const chatId = String(getReplyListenerPlatformConfig(getNotificationConfig(undefined, () => env, { quiet: true })).telegramChatId ?? "");
+  // A positive Telegram chat id is a private chat: its sender needs no list. The chat id comes from the config, or from the
+  // environment when the config has no Telegram block. The token is not needed for this, and the secrets helper is not run
+  // here, so the chat stays listed when the token would come from the helper.
+  const chatId = String(
+    getReplyListenerPlatformConfig(config).telegramChatId ??
+      (config?.telegram === undefined ? telegramChatIdFromEnv(env) : undefined) ??
+      "",
+  );
   if (/^[1-9]\d*$/.test(chatId)) {
     sources.push({ platform: "telegram", sender: chatId, source: "private chat" });
   }

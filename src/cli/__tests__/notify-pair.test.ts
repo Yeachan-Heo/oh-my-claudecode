@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { notifyCommand } from "../commands/notify.js";
@@ -18,10 +18,16 @@ const CLEARED_ENV = [
   "OMC_REPLY_TELEGRAM_USER_IDS",
   "OMC_REPLY_DISCORD_USER_IDS",
   "OMC_REPLY_SLACK_USER_IDS",
+  "OMC_FEISHU",
   "OMC_FEISHU_AUTHORIZED_OPEN_IDS",
+  "OMC_SECRETS_HELPER",
+  "OMC_SECRETS_OP",
   "OMC_TELEGRAM",
   "OMC_TELEGRAM_BOT_TOKEN",
   "OMC_TELEGRAM_CHAT_ID",
+  "OMC_TELEGRAM_NOTIFIER_BOT_TOKEN",
+  "OMC_TELEGRAM_NOTIFIER_CHAT_ID",
+  "OMC_TELEGRAM_NOTIFIER_UID",
   "OMC_NOTIFY_PROFILE",
 ];
 
@@ -98,6 +104,23 @@ describe("omc notify pair list and revoke", () => {
     expect(senderAllowed("teams", "bob", {}, allowFilePath("teams"))).toBe(true);
   });
 
+  // Routes are listed without OMC_REPLY_ROUTES=1 in this shell; the row and the revoke line say the route works only with it.
+  it("lists a route sender without OMC_REPLY_ROUTES=1 here, says the route works only with it, and revoke names it", async () => {
+    writeConfig({ notifications: { enabled: true, reply: { routes: [ROUTE] } } });
+
+    await run("list");
+    const note = " (active only when the reply listener starts with OMC_REPLY_ROUTES=1)";
+    expect(logged.filter((line) => line.includes("granted"))).toEqual([
+      `telegram  42  granted unknown  last used never recorded  route telegram -100${note}`,
+    ]);
+    expect(process.exitCode).toBeUndefined();
+
+    logged = [];
+    await run("revoke", "telegram", "42");
+    expect(logged).toEqual([`Still allowed: 42 is listed in route telegram -100${note}. Remove it there and restart the reply listener.`]);
+    expect(process.exitCode).toBe(1);
+  });
+
   it("lists a sender that only a chat route allows, with the route as its source", async () => {
     process.env.OMC_REPLY_ROUTES = "1";
     writeConfig({ notifications: { enabled: true, reply: { routes: [ROUTE] } } });
@@ -131,6 +154,66 @@ describe("omc notify pair list and revoke", () => {
       "Still allowed: 123456789 is listed in environment: OMC_REPLY_TELEGRAM_USER_IDS. Remove it there and restart the reply listener.",
     );
     expect(process.exitCode).toBe(1);
+  });
+
+  // The Feishu ids of the active notification profile are listed, read the way the listener reads them.
+  it("lists a Feishu open id that only the active notification profile holds, with the profile as its source", async () => {
+    process.env.OMC_FEISHU = "1";
+    process.env.OMC_NOTIFY_PROFILE = "work";
+    writeConfig({
+      notifications: { enabled: true },
+      notificationProfiles: {
+        work: {
+          enabled: true,
+          feishu: { enabled: true, appId: "cli_x", appSecret: "secret", chatId: "oc_x", authorizedOpenIds: ["ou_profile"] },
+        },
+      },
+    });
+
+    await run("list");
+    expect(logged.filter((line) => line.includes("granted"))).toEqual([
+      "feishu  ou_profile  granted unknown  last used never recorded  feishu config (profile work)",
+    ]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  // The Feishu ids of an event entry are listed when the top-level Feishu block is absent.
+  it("lists a Feishu open id that only an event entry holds, with the events as its source", async () => {
+    process.env.OMC_FEISHU = "1";
+    writeConfig({
+      notifications: {
+        enabled: true,
+        events: {
+          "session-start": {
+            enabled: true,
+            feishu: { enabled: true, appId: "cli_x", appSecret: "secret", chatId: "oc_x", authorizedOpenIds: ["ou_event"] },
+          },
+        },
+      },
+    });
+
+    await run("list");
+    expect(logged.filter((line) => line.includes("granted"))).toEqual([
+      "feishu  ou_event  granted unknown  last used never recorded  feishu config (notifications.events)",
+    ]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  // The private chat is listed from OMC_TELEGRAM_CHAT_ID when the token is known only to the secrets helper, and the helper is not run.
+  it("lists the private Telegram chat when its token would come only from the secrets helper, without running the helper", async () => {
+    const marker = join(home, "helper-ran");
+    process.env.OMC_SECRETS_HELPER = "1";
+    process.env.OMC_TELEGRAM_CHAT_ID = "42";
+    writeConfig({
+      secrets: {
+        command: [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(marker)}, ""); console.log("OMC_TELEGRAM_BOT_TOKEN=123456:ABC")`],
+      },
+    });
+
+    await run("list");
+    expect(logged).toContain("telegram  42  granted unknown  last used never recorded  private chat");
+    expect(existsSync(marker)).toBe(false);
+    expect(process.exitCode).toBeUndefined();
   });
 
   it("lists a Feishu open id, an X author and the private Telegram chat, one row each", async () => {
@@ -175,6 +258,30 @@ describe("omc notify pair list and revoke", () => {
     await run("list");
     expect(errors.some((line) => line.includes("notifications.reply.routes does not parse"))).toBe(true);
     expect(logged).toContain("telegram  42  granted unknown  last used never recorded  private chat");
+    expect(process.exitCode).toBe(1);
+  });
+
+  // An unparseable config file leaves the environment senders listed; list and revoke both name them.
+  it("keeps the environment senders listed when the config file does not parse, and revoke still names them", async () => {
+    process.env.OMC_REPLY_TELEGRAM_USER_IDS = "123456789";
+    writeFileSync(join(configDir, ".omc-config.json"), "{ not json");
+
+    await run("list");
+    expect(errors.some((line) => line.endsWith(" does not parse; its reply senders are not listed"))).toBe(true);
+    expect(logged.filter((line) => line.includes("granted"))).toEqual([
+      "telegram  123456789  granted unknown  last used never recorded  environment: OMC_REPLY_TELEGRAM_USER_IDS",
+    ]);
+    expect(process.exitCode).toBe(1);
+
+    logged = [];
+    errors = [];
+    process.exitCode = undefined;
+    await run("revoke", "telegram", "123456789");
+    expect(logged).toEqual([
+      "Still allowed: 123456789 is listed in environment: OMC_REPLY_TELEGRAM_USER_IDS. Remove it there and restart the reply listener.",
+    ]);
+    expect(errors.some((line) => line.endsWith(" does not parse; its reply senders are not listed"))).toBe(true);
+    expect(errors).toContain("Nothing was removed.");
     expect(process.exitCode).toBe(1);
   });
 

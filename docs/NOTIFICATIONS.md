@@ -43,16 +43,21 @@ compact-start. Three events are sent at any verbosity once they are switched on:
   notify state directory.
 - `omc notify pair list` prints every chat sender with access: the pairing file, `OMC_<ID>_ALLOWED_USERS`, the reply
   user id lists (`OMC_REPLY_TELEGRAM_USER_IDS`, `OMC_REPLY_DISCORD_USER_IDS`, `OMC_REPLY_SLACK_USER_IDS`, or the same
-  lists in `notifications.reply`), the Feishu open ids, the chat routes (read only with `OMC_REPLY_ROUTES=1`), the X
-  `allowFrom` authors and the private Telegram chat. Each row shows the date the sender was granted and last used, and
-  where it is listed. Environment entries are read from the shell that runs the command, so a running reply listener
-  keeps the values it started with.
+  lists in `notifications.reply`), the Feishu open ids (`OMC_FEISHU_AUTHORIZED_OPEN_IDS`, `notifications.feishu`, and the
+  ids of the active notification profile or of an event entry; the last two count only with `OMC_FEISHU=1`, as the
+  listener reads them), the chat routes, the X `allowFrom` authors and the private Telegram chat. Routes are listed
+  whether or not `OMC_REPLY_ROUTES=1` is set in the shell; a route row says it works only when the reply listener starts
+  with `OMC_REPLY_ROUTES=1`. The private chat id comes from the config or from `OMC_TELEGRAM_CHAT_ID`, and it is listed
+  even when the bot token is not known, because the token may come from the secrets helper, which the list does not run.
+  Each row shows the date the sender was granted and last used, and where it is listed. Environment entries are read
+  from the shell that runs the command, so a running reply listener keeps the values it started with.
 - `omc notify pair revoke <platform> <sender>` takes the sender as the list prints it. It removes the sender from the
   pairing file and names each other place that still lists it. It exits 0 only when it removed something and no other
   place lists the sender; remove the sender from the named place and restart the reply listener. A message already in
   the chat is not taken back. `discord` also covers `discord-bot`, and `slack` also covers `slack-bot`.
-- Neither command prints tokens or other secrets. A config part that does not parse is reported on stderr and exits 1;
-  `revoke` changes nothing while any pairing file or config part does not parse.
+- Neither command prints tokens or other secrets. A config part that does not parse is reported on stderr and exits 1.
+  `list` still prints the environment entries and the other parts; `revoke` names the places that still list the sender,
+  but changes nothing while any pairing file or config part does not parse.
 
 ## Handoff gate
 

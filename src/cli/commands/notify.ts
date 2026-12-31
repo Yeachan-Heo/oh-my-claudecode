@@ -249,23 +249,25 @@ function printAccess(): number {
 
 /**
  * `omc notify pair revoke`: removes the sender from the pairing file and names every other place that still lists it.
- * Exit 0 only when something was removed and no other place lists the sender. Nothing changes while a file or config
- * part does not parse, because the senders in it are unknown.
+ * Exit 0 only when something was removed and no other place lists the sender. While a file or config part does not parse,
+ * the senders in it are unknown: nothing is removed, the places that still list the sender are named, and the exit is 1.
  */
 function revokeAccess(platform: string, text: string): number {
   const sender = parseSender(text);
   const shown = formatSender(sender);
   const problems: string[] = [];
   const rows = accessRows(problems);
+  const aliases = platformAliases(platform);
+  const key = senderKey(platform, sender);
+  const matched = rows.filter((row) => aliases.includes(row.platform) && senderKey(row.platform, row.sender) === key);
   if (problems.length > 0) {
     for (const problem of problems) console.error(problem);
+    // Still-listing places are named even here; nothing is removed while a part does not parse.
+    for (const row of matched.filter((entry) => entry.source !== 'paired')) console.log(stillAllowedLine(row));
     console.error('Nothing was removed.');
     return 1;
   }
 
-  const aliases = platformAliases(platform);
-  const key = senderKey(platform, sender);
-  const matched = rows.filter((row) => aliases.includes(row.platform) && senderKey(row.platform, row.sender) === key);
   if (matched.length === 0) {
     console.error(`No access found for ${platform} sender ${shown}.`);
     return 1;
@@ -283,12 +285,15 @@ function revokeAccess(platform: string, text: string): number {
   if (removed) console.log(`Revoked ${platform} sender ${shown}.`);
 
   const remaining = matched.filter((row) => row.source !== 'paired');
-  for (const row of remaining) {
-    console.log(row.source === 'private chat'
-      ? 'Still allowed: this is the configured private Telegram chat. Change the chat id to remove it.'
-      : `Still allowed: ${formatSender(row.sender)} is listed in ${row.source}. Remove it there and restart the reply listener.`);
-  }
+  for (const row of remaining) console.log(stillAllowedLine(row));
   return removed && remaining.length === 0 ? 0 : 1;
+}
+
+/** The line that names one place that still allows a sender. */
+function stillAllowedLine(row: AccessRow): string {
+  return row.source === 'private chat'
+    ? 'Still allowed: this is the configured private Telegram chat. Change the chat id to remove it.'
+    : `Still allowed: ${formatSender(row.sender)} is listed in ${row.source}. Remove it there and restart the reply listener.`;
 }
 
 export function notifyCommand(): Command {
