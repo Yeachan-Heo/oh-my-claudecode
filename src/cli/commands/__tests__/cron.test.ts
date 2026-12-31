@@ -61,13 +61,14 @@ function writeScript(relPath: string, body: string): string {
   return relPath;
 }
 
-function writeNotificationConfig(telegramEnabled: boolean): void {
+function writeNotificationConfig(telegramEnabled: boolean, webhookUrl?: string): void {
   writeFileSync(
     join(process.env.CLAUDE_CONFIG_DIR!, '.omc-config.json'),
     JSON.stringify({
       notifications: {
         enabled: true,
         telegram: { enabled: telegramEnabled, botToken: 'test-token', chatId: 'test-chat' },
+        ...(webhookUrl === undefined ? {} : { webhook: { enabled: true, url: webhookUrl } }),
       },
     }),
   );
@@ -462,6 +463,7 @@ describe('omc cron run', () => {
   });
 
   it('a webhook message the outbox took is not delivered by the outbox alone: the run exits 1 and names the webhook', async () => {
+    writeNotificationConfig(true, 'https://example.com/hook');
     registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['webhook'] });
     dispatchNotifications.mockResolvedValueOnce({
       event: 'cron-output',
@@ -471,6 +473,7 @@ describe('omc cron run', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(1);
+      expect(dispatchNotifications).toHaveBeenCalledTimes(1);
       expect(errors.mock.calls.join('\n')).toContain('not delivered to webhook');
     } finally {
       errors.mockRestore();

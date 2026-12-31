@@ -512,7 +512,7 @@ export async function notify(
       config, event, payload, platformMessages, activePlatforms,
     );
     const result: DispatchResult = {
-      event,
+      ...dispatched,
       results: [...dispatched.results, ...queuedNow],
       anySuccess: dispatched.anySuccess || queuedNow.length > 0,
     };
