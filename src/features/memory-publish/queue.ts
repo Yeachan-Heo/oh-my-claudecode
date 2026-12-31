@@ -5,7 +5,7 @@
  * temporary file and a rename, so a drain never reads half an entry. Publishing is off unless `OMC_MEMORY_PUBLISH=1`.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, type BigIntStats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, fileIdentityOf, sameFileIdentity } from '../../lib/atomic-write.js';
@@ -58,13 +58,24 @@ function excludePath(entry: string, env: NodeJS.ProcessEnv): string {
   return tail.endsWith(sep) ? tail.slice(0, -1) : tail;
 }
 
+/** What `stat` tells about a path, or undefined when nothing is there. `throwIfNoEntry: false` throws ENOTDIR below a file on some Node versions. */
+function statIfAny(stat: typeof statSync | typeof lstatSync, path: string): BigIntStats | undefined {
+  try {
+    return stat(path, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
+  }
+}
+
 /**
  * Whether two paths lead to the same folder. The volume and the file number decide: one folder can have two real paths, as with a bind mount.
  * Where the volume is unknown (0, on Windows) the real paths decide. Of two missing folders the text decides. Throws when a folder that exists
  * cannot be resolved.
  */
 function samePlace(a: string, b: string): boolean {
-  const [one, other] = [a, b].map(path => statSync(path, { bigint: true, throwIfNoEntry: false }));
+  const [one, other] = [a, b].map(path => statIfAny(statSync, path));
   if (!one || !other) return !one && !other && resolve(a) === resolve(b);
   if (one.dev !== 0n && other.dev !== 0n) return one.dev === other.dev && one.ino === other.ino;
   const [real, otherReal] = [a, b].map(path => safeRealpath(path, { native: true, strict: true }));
@@ -77,7 +88,7 @@ function samePlace(a: string, b: string): boolean {
  */
 function sameName(folder: string, a: string, b: string): boolean {
   if (a === b) return true;
-  const [one, other] = [a, b].map(name => lstatSync(`${folder}${sep}${name}`, { bigint: true, throwIfNoEntry: false }));
+  const [one, other] = [a, b].map(name => statIfAny(lstatSync, `${folder}${sep}${name}`));
   return one !== undefined && other !== undefined && sameFileIdentity(fileIdentityOf(one), fileIdentityOf(other));
 }
 
