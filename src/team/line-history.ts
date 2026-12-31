@@ -40,11 +40,12 @@ const linesWith = (hunk: Place, sign: '+' | '-'): string[] => (
 /** The last entry of a list gets a comma when another one follows it, and is still the same entry. */
 const withoutComma = (line: string): string => line.replace(/\s*,$/, '');
 
-/** A YAML or Markdown list entry, or a value alone in its line as in a JSON array. A bare word counts only with its comma. */
+/** A YAML or Markdown list entry, or a value alone in its line as in a JSON array: a text, a number, a bare word, an array or an object. */
 const isEntry = (line: string): boolean => (
   /^(?:[-*+]|\d+[.)])\s+\S/.test(line)
   || /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[-+]?\.?\d[\w.+-]*)\s*,?$/.test(line)
-  || /^[\p{L}\p{N}_$.-]+\s*,$/u.test(line)
+  || /^(?=.*[\p{L}\p{N}])[\p{L}\p{N}_$.-]+\s*,?$/u.test(line)
+  || /^(?:\[.*\]|\{.*\})\s*,?$/.test(line)
 );
 
 /** Line numbers, each with the text that the line had in the first commit. */
@@ -158,7 +159,7 @@ export function hasEditedEntryOf(
   for (const [, theirs] of pairs) {
     const replaced = new Set(linesWith(theirs, '-').map(withoutComma));
     linesWith(theirs, '+').forEach((line, i) => {
-      if (isEntry(withoutComma(line)) || isEntry(line)) if (!replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
+      if (isEntry(line) && !replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
     });
   }
   if (lines.size === 0) return false;
