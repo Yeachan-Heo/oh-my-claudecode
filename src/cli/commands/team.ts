@@ -1111,6 +1111,7 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     const { monitorTeamV2, describeAutoMergeService } = await import('../../team/runtime-v2.js');
     const { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
+    const { deriveWorkerAttention, formatWorkerAttention } = await import('../../team/worker-attention.js');
     const snapshot = await monitorTeamV2(teamName, cwd);
     if (!snapshot) {
       console.log(`No team state found for ${teamName}`);
@@ -1129,6 +1130,10 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
       console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}`);
     }
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} blocked=${snapshot.tasks.blocked} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
+    const now = Date.now();
+    for (const entry of deriveWorkerAttention(snapshot, { now, stallGraceMs: 0 })) {
+      console.log(formatWorkerAttention(entry, now));
+    }
     console.log(`leader_next_action=${leaderGuidance.nextAction}`);
     console.log(`leader_guidance=${leaderGuidance.message}`);
     if (latestLeaderNudge) {

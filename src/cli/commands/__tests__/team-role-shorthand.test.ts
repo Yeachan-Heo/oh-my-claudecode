@@ -60,7 +60,7 @@ describe('teamCommand role-only shorthand', () => {
       phase: 'team-exec',
       workers: [],
       nonReportingWorkers: [],
-      tasks: { total: 2, pending: 0, blocked: 0, in_progress: 2, completed: 0, failed: 0 },
+      tasks: { total: 2, pending: 0, blocked: 0, in_progress: 2, completed: 0, failed: 0, items: [] },
     });
     agentUtilsMocks.loadAgentPrompt.mockImplementation((role: string) => `prompt:${role}`);
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -421,6 +421,40 @@ describe('teamCommand role-only shorthand', () => {
     expect(runtimeV2Mocks.monitorTeamV2).toHaveBeenCalledWith('fix-the-bug', process.cwd());
     expect(logSpy.mock.calls.flat().join('\n')).toContain(
       'team=fix-the-bug instance_id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa phase=team-exec',
+    );
+  });
+
+  it('prints worker attention lines with the reason and since time on name-only status', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      phase: 'team-exec',
+      workers: [{
+        name: 'worker-1',
+        alive: false,
+        liveness: 'dead',
+        providerLiveness: 'dead',
+        status: { state: 'working', updated_at: '' },
+        heartbeat: null,
+        assignedTasks: ['1'],
+        turnsWithoutProgress: 0,
+      }],
+      nonReportingWorkers: [],
+      tasks: {
+        total: 1,
+        pending: 0,
+        blocked: 0,
+        in_progress: 1,
+        completed: 0,
+        failed: 0,
+        items: [{ id: '1', status: 'in_progress', owner: 'worker-1' }],
+      },
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    expect(logSpy.mock.calls.flat().join('\n')).toContain(
+      'attention worker=worker-1 kind=dead tasks=1 since=unknown reason="the worker process has exited"',
     );
   });
 
