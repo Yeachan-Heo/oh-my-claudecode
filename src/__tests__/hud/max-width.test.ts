@@ -73,6 +73,18 @@ describe('truncateLineToMaxWidth', () => {
       expect(stringWidth(result)).toBe(7);
     });
 
+    it.each([
+      ['colon-separated color parameters', '\x1b[38:2::255:0:0m'],
+      ['private parameters', '\x1b[?25l'],
+      ['intermediate bytes', '\x1b[2 q'],
+      ['punctuation final byte', '\x1b[2@'],
+    ])('treats widened CSI sequences as zero width when truncating: %s', (_name, open) => {
+      const result = truncateLineToMaxWidth(`${open}abcdefghij`, 7);
+      expect(stripAnsi(result)).toBe('abcd...');
+      expect(result).toBe(`${open}abcd\x1b[0m...`);
+      expect(stringWidth(result)).toBe(7);
+    });
+
     it('does not append ANSI reset when no ANSI codes are present', () => {
       const result = truncateLineToMaxWidth('abcdefghijklmnop', 10);
       // Should NOT contain \x1b[0m - just plain text + ellipsis
