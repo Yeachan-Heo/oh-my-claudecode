@@ -1,0 +1,229 @@
+// Notes of the Claude Code auto memory directory (src/features/memory/native-source.ts). Every home, config and project
+// directory is temporary. No git or claude process runs.
+import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nativeMemoryDir } from '../../../../scripts/lib/native-memory-dir.mjs';
+import { readNativeMemoryEntries } from '../native-source.js';
+
+const failing = vi.hoisted(() => ({ name: '' }));
+
+// Reading the file named in `failing` throws, as a file that cannot be read does.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const readFileSync = (path: unknown, ...rest: unknown[]) => {
+    if (failing.name !== '' && String(path).endsWith(failing.name)) {
+      throw Object.assign(new Error('EIO: test read failure'), { code: 'EIO' });
+    }
+    return (actual.readFileSync as (...args: unknown[]) => unknown)(path, ...rest);
+  };
+  return { ...actual, readFileSync };
+});
+
+const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY'] as const;
+const saved: Record<string, string | undefined> = {};
+const WHEN = new Date('2026-12-30T12:00:00Z');
+let box: string;
+let config: string;
+
+beforeEach(() => {
+  for (const key of KEYS) {
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+  box = mkdtempSync(join(tmpdir(), 'native-source-'));
+  config = join(box, 'claude-config');
+  mkdirSync(config);
+  process.env.HOME = join(box, 'home');
+  process.env.USERPROFILE = join(box, 'home');
+  process.env.OMC_HOME = join(box, 'omc-home');
+  process.env.CLAUDE_CONFIG_DIR = config;
+});
+
+afterEach(() => {
+  failing.name = '';
+  vi.restoreAllMocks();
+  for (const key of KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+  rmSync(box, { recursive: true, force: true });
+});
+
+function writeFile(file: string, text: string, when: Date = WHEN): void {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, text);
+  utimesSync(file, when, when);
+}
+
+function writeJson(file: string, value: unknown): void {
+  writeFile(file, JSON.stringify(value));
+}
+
+// A project directory (outside git) and the memory directory Claude Code uses for it.
+function makeProject(name: string): { project: string; memory: string } {
+  const project = join(box, name);
+  mkdirSync(project, { recursive: true });
+  const memory = nativeMemoryDir(project) as string;
+  return { project, memory };
+}
+
+function ids(entries: { id: string }[]): string[] {
+  return entries.map((entry) => entry.id);
+}
+
+describe('readNativeMemoryEntries', () => {
+  it('returns the notes in file name order with title, body, date and origin', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'b.md'), '---\nname: "Beta note"\ndescription: second\ntype: project\n---\n\nBody of beta.\n', new Date('2026-12-31T23:30:00Z'));
+    writeFile(join(memory, 'a.md'), 'Body of alpha.\n', new Date('2026-12-30T12:00:00Z'));
+
+    expect(readNativeMemoryEntries(project)).toEqual([
+      { id: 'a.md', title: 'a', body: 'Body of alpha.', date: '2026-12-30', origin: 'agent' },
+      { id: 'b.md', title: 'Beta note', body: 'Body of beta.', date: '2026-12-31', origin: 'agent' },
+    ]);
+  });
+
+  it('reads the name of a CRLF frontmatter without its line ending and keeps the CRLF inside the body', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'crlf.md'), '---\r\nname: Windows note\r\n---\r\n\r\nLine one\r\nLine two\r\n');
+
+    expect(readNativeMemoryEntries(project)).toEqual([
+      { id: 'crlf.md', title: 'Windows note', body: 'Line one\r\nLine two', date: '2026-12-30', origin: 'agent' },
+    ]);
+  });
+
+  it('uses the whole text as the body when there is no frontmatter, and the file name as the title', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'plain.md'), 'Plain text note\nsecond line\n');
+
+    expect(readNativeMemoryEntries(project)).toEqual([
+      { id: 'plain.md', title: 'plain', body: 'Plain text note\nsecond line', date: '2026-12-30', origin: 'agent' },
+    ]);
+  });
+
+  it('falls back to the file name when the frontmatter name is empty', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'empty-name.md'), '---\nname: ""\n---\nText after an empty name\n');
+
+    expect(readNativeMemoryEntries(project)).toEqual([
+      { id: 'empty-name.md', title: 'empty-name', body: 'Text after an empty name', date: '2026-12-30', origin: 'agent' },
+    ]);
+  });
+
+  it('skips the index, hidden files, files that are not Markdown notes, and folders', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'MEMORY.md'), 'index');
+    writeFile(join(memory, '.hidden.md'), 'hidden');
+    writeFile(join(memory, 'notes.txt'), 'text');
+    writeFile(join(memory, 'kept.md'), 'kept');
+    mkdirSync(join(memory, 'folder.md'));
+
+    expect(ids(readNativeMemoryEntries(project))).toEqual(['kept.md']);
+  });
+
+  it.skipIf(process.platform === 'win32')('skips a symbolic link without reading its target', () => {
+    const { project, memory } = makeProject('project');
+    const outside = join(box, 'outside.md');
+    writeFile(outside, 'secret outside the memory directory');
+    mkdirSync(memory, { recursive: true });
+    symlinkSync(outside, join(memory, 'linked.md'));
+    writeFile(join(memory, 'kept.md'), 'kept');
+
+    const entries = readNativeMemoryEntries(project);
+    expect(ids(entries)).toEqual(['kept.md']);
+    expect(JSON.stringify(entries)).not.toContain('secret outside');
+  });
+
+  it('skips a hard link, a file with a second name', () => {
+    const { project, memory } = makeProject('project');
+    const original = join(box, 'original.md');
+    writeFile(original, 'shared text');
+    mkdirSync(memory, { recursive: true });
+    linkSync(original, join(memory, 'linked.md'));
+    writeFile(join(memory, 'kept.md'), 'kept');
+
+    expect(ids(readNativeMemoryEntries(project))).toEqual(['kept.md']);
+  });
+
+  it('skips a file larger than the limit and keeps one of exactly the limit', () => {
+    const { project, memory } = makeProject('project');
+    const limit = 256 * 1024;
+    writeFile(join(memory, 'too-big.md'), 'x'.repeat(limit + 1));
+    writeFile(join(memory, 'at-limit.md'), 'x'.repeat(limit));
+
+    expect(ids(readNativeMemoryEntries(project))).toEqual(['at-limit.md']);
+  });
+
+  it('returns the other notes when one file cannot be read, and logs that file', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'a-good.md'), 'good');
+    writeFile(join(memory, 'b-broken.md'), 'broken');
+    writeFile(join(memory, 'c-good.md'), 'good too');
+    failing.name = 'b-broken.md';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(ids(readNativeMemoryEntries(project))).toEqual(['a-good.md', 'c-good.md']);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('native memory file b-broken.md');
+  });
+
+  it('returns nothing and writes nothing when the memory directory does not exist', () => {
+    const { project, memory } = makeProject('project');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+    expect(existsSync(memory)).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('returns nothing when the memory directory exists but holds no notes', () => {
+    const { project, memory } = makeProject('project');
+    mkdirSync(memory, { recursive: true });
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+  });
+
+  it('returns nothing when the memory directory is a file', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(memory, 'not a folder');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('returns nothing when the environment switches the auto memory off', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'kept.md'), 'kept');
+
+    expect(readNativeMemoryEntries(project, { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' })).toEqual([]);
+  });
+
+  it('returns nothing when the user settings switch the auto memory off', () => {
+    const { project, memory } = makeProject('project');
+    writeFile(join(memory, 'kept.md'), 'kept');
+    writeJson(join(config, 'settings.json'), { autoMemoryEnabled: false });
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+  });
+
+  it('returns nothing when the project settings name another memory directory', () => {
+    const { project } = makeProject('project');
+    const elsewhere = join(box, 'elsewhere');
+    writeFile(join(elsewhere, 'kept.md'), 'kept');
+    writeJson(join(project, '.claude', 'settings.json'), { autoMemoryDirectory: elsewhere });
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+  });
+
+  it('reads only the notes of the given project', () => {
+    const { project, memory } = makeProject('project');
+    const other = makeProject('other');
+    writeFile(join(memory, 'mine.md'), 'mine');
+    writeFile(join(other.memory, 'theirs.md'), 'theirs');
+
+    expect(ids(readNativeMemoryEntries(project))).toEqual(['mine.md']);
+  });
+});

@@ -1,0 +1,534 @@
+{
+  "language": "pl",
+  "entries": [
+    {
+      "id": "pl-e01",
+      "project": "port-booking",
+      "title": "Miejsca według długości jednostki",
+      "body": "Jednostki do 10 m trafiają na pomost B, dłuższe na pomost D. Długość bierzemy z dokumentu rejestracyjnego, nie z formularza rezerwacji.",
+      "tags": ["miejsca", "pomost", "przydział"],
+      "created": "2026-03-04"
+    },
+    {
+      "id": "pl-e02",
+      "project": "port-booking",
+      "title": "Kod do bramki dla późnych przyjazdów",
+      "body": "Gość, który przypływa po 22:00, dostaje kod do bramki SMS-em dwie godziny przed przyjazdem. Kod działa tylko w dniu przyjazdu.",
+      "tags": ["bramka", "sms", "przyjazd"],
+      "created": "2026-04-11"
+    },
+    {
+      "id": "pl-e03",
+      "project": "port-booking",
+      "title": "Opłata za anulowanie rezerwacji miejsca",
+      "body": "Anulowanie na mniej niż 48 godzin przed przyjazdem kosztuje połowę opłaty za miejsce. Wcześniejsze anulowania są zwracane w całości.",
+      "tags": ["anulowanie", "opłaty"],
+      "created": "2026-02-02",
+      "validFrom": "2026-02-02"
+    },
+    {
+      "id": "pl-e04",
+      "project": "port-booking",
+      "title": "Opłata za anulowanie przesunięta na 72 godziny",
+      "body": "Od 15 września anulowanie na mniej niż 72 godziny przed przyjazdem kosztuje połowę opłaty za miejsce. Wcześniej zwrot jest pełny. To zastępuje zasadę z lutego.",
+      "tags": ["anulowanie", "opłaty"],
+      "created": "2026-09-15",
+      "validFrom": "2026-09-15",
+      "supersedes": "pl-e03"
+    },
+    {
+      "id": "pl-e05",
+      "project": "port-booking",
+      "title": "Import tabeli pływów w poniedziałki",
+      "body": "Zadanie cron importuje plik CSV z tabelą pływów w każdy poniedziałek o 6:00. Gdy import się nie uda, zostaje wczorajsza tabela, a dyżurny dostaje e-mail.",
+      "tags": ["pływy", "import", "cron"],
+      "created": "2026-05-20"
+    },
+    {
+      "id": "pl-e06",
+      "project": "port-booking",
+      "title": "Incydent: podwójna rezerwacja na pomoście D",
+      "body": "Sytuacja: dwie rezerwacje zajęły to samo miejsce, bo blokada nie była trzymana w czasie płatności. Działanie: blokada wiersza jest zakładana przed wywołaniem płatności. Wynik: od tej pory bez duplikatów. Wniosek: blokadę zakładamy przed płatnością, nigdy po niej.",
+      "tags": ["incydent", "podwójna rezerwacja", "blokady"],
+      "created": "2026-06-08"
+    },
+    {
+      "id": "pl-e07",
+      "project": "port-booking",
+      "title": "Powtórki zdarzeń od dostawcy płatności",
+      "body": "Zdarzenia dostawcy płatności są idempotentne po identyfikatorze zdarzenia. Powtórzone dostarczenie jest ignorowane, więc ponowienie nie tworzy drugiej rezerwacji.",
+      "tags": ["płatności", "webhook"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "pl-e08",
+      "project": "port-booking",
+      "title": "Godziny biura zimą",
+      "body": "Od listopada do marca biuro jest otwarte od 9:00 do 15:00. Soboty są zamknięte przez całą zimę.",
+      "tags": ["godziny", "zima"],
+      "created": "2026-10-01"
+    },
+    {
+      "id": "pl-e09",
+      "project": "port-booking",
+      "title": "Prąd z przyłącza rozliczany za kWh",
+      "body": "Prąd na każdym miejscu rozliczamy według kWh z licznika na pedestale, a nie ryczałtem.",
+      "tags": ["prąd", "rozliczenia"],
+      "created": "2026-03-19"
+    },
+    {
+      "id": "pl-e10",
+      "project": "port-booking",
+      "title": "Psy na pomostach",
+      "body": "Psy mogą wchodzić na pomosty tylko na smyczy. Do budynku recepcji psy nie wchodzą.",
+      "tags": ["zasady", "zwierzęta"],
+      "created": "2026-04-02"
+    },
+    {
+      "id": "pl-e11",
+      "project": "port-booking",
+      "title": "Polisa OC gościa",
+      "body": "Gość przesyła polisę OC przed przyjazdem. Wymóg obowiązuje dla jednostek dłuższych niż 8 m.",
+      "tags": ["ubezpieczenie", "dokumenty"],
+      "created": "2026-07-07"
+    },
+    {
+      "id": "pl-e12",
+      "project": "port-booking",
+      "title": "Harmonogram przeglądu kurków z wodą",
+      "body": "Kurki z wodą słodką zamykamy w pierwszy wtorek każdego miesiąca na próbę ciśnienia. Personel wiesza informację dzień wcześniej.",
+      "tags": ["konserwacja", "woda"],
+      "created": "2026-08-12"
+    },
+    {
+      "id": "pl-e13",
+      "project": "port-booking",
+      "title": "E-mail potwierdzający rezerwację",
+      "body": "Potwierdzenie pokazuje numer miejsca, przewidywaną godzinę przypłynięcia i kanał VHF do kontaktu z przystanią.",
+      "tags": ["e-mail", "szablon"],
+      "created": "2026-06-30"
+    },
+    {
+      "id": "pl-e14",
+      "project": "port-booking",
+      "title": "Zwrot przy zamknięciu z powodu sztormu",
+      "body": "Gdy przystań zostaje zamknięta z powodu sztormu, zwrot jest automatyczny. Gość nie musi składać wniosku.",
+      "tags": ["zwrot", "sztorm"],
+      "created": "2026-11-03"
+    },
+    {
+      "id": "pl-e15",
+      "project": "port-booking",
+      "title": "Rozkład promu, sprawdzenie w toku",
+      "body": "Rozkład promu trzeba jeszcze porównać z komunikatem kapitanatu. Zimowych rejsów nikt dotąd nie potwierdził.",
+      "tags": ["prom", "notatki"],
+      "created": "2026-10-20"
+    },
+    {
+      "id": "pl-e16",
+      "project": "bakery",
+      "title": "Dni pieczenia zakwasu: wtorek i piątek",
+      "body": "Chleb na zakwasie pieczemy we wtorki i piątki. Pieczenie w środy wstrzymano w lutym.",
+      "tags": ["zakwas", "harmonogram"],
+      "created": "2026-02-10",
+      "validFrom": "2026-02-10"
+    },
+    {
+      "id": "pl-e17",
+      "project": "bakery",
+      "title": "Zakwas pieczony we wtorek, czwartek i sobotę",
+      "body": "Od 1 lipca zakwas pieczemy we wtorek, czwartek i sobotę. To zastępuje harmonogram z lutego; pieczenie w piątek jest wyłączone.",
+      "tags": ["zakwas", "harmonogram"],
+      "created": "2026-07-01",
+      "validFrom": "2026-07-01",
+      "supersedes": "pl-e16"
+    },
+    {
+      "id": "pl-e18",
+      "project": "bakery",
+      "title": "Alergeny: sezam musi być na etykiecie",
+      "body": "Od marcowej kontroli każda etykieta pieczywa musi wymieniać sezam, nawet gdy nie ma go w recepturze.",
+      "tags": ["alergeny", "etykiety"],
+      "created": "2026-03-03"
+    },
+    {
+      "id": "pl-e19",
+      "project": "bakery",
+      "title": "Wypieki bezglutenowe na osobnych blachach",
+      "body": "Pieczywo bezglutenowe idzie na osobne blachy i na osobną półkę. Nigdy nie dzieli slotu w piecu z wypiekami pszennymi.",
+      "tags": ["bezglutenowe", "piec"],
+      "created": "2026-01-20"
+    },
+    {
+      "id": "pl-e20",
+      "project": "bakery",
+      "title": "Incydent: termostat w piecu nr 2 zaniżał temperaturę",
+      "body": "Sytuacja: bułki wyszły niedopieczone, bo termostat w piecu nr 2 pokazywał za nisko. Działanie: kalibracja co tydzień z wpisem do dziennika. Wynik: dotąd bez powtórki. Wniosek: tygodniowe sprawdzenie termostatu nie jest opcjonalne.",
+      "tags": ["incydent", "piec", "kalibracja"],
+      "created": "2026-05-14"
+    },
+    {
+      "id": "pl-e21",
+      "project": "bakery",
+      "title": "Dostawy do kawiarni od 7:00 do 9:30",
+      "body": "Dostawy do kawiarni przychodzą między 7:00 a 9:30. Pieczywo, które dotrze po 9:30, jedzie następnym kursem.",
+      "tags": ["dostawy", "kawiarnie"],
+      "created": "2026-04-27"
+    },
+    {
+      "id": "pl-e22",
+      "project": "bakery",
+      "title": "Karta stałego klienta: dziesięć pieczątek",
+      "body": "Dziesięć pieczątek daje bochenek gratis. Pieczątki tracą ważność rok po pierwszej pieczątce na karcie.",
+      "tags": ["lojalność", "karta"],
+      "created": "2026-02-25"
+    },
+    {
+      "id": "pl-e23",
+      "project": "bakery",
+      "title": "Zamówienia mąki zamykamy w poniedziałek o 12:00",
+      "body": "Zamówienia mąki zamykamy w poniedziałek o 12:00 na dostawę w czwartek. Młyn bywa opóźniony, więc trzymamy zapasowy worek.",
+      "tags": ["dostawca", "zamówienia"],
+      "created": "2026-06-03"
+    },
+    {
+      "id": "pl-e24",
+      "project": "bakery",
+      "title": "Czas wyrastania ciasta żytniego",
+      "body": "Ciasto żytnie wyrasta 45 minut w temperaturze 24°C, nie dłużej. Przerośnięte żyto opada w piecu.",
+      "tags": ["żyto", "ciasto"],
+      "created": "2026-03-28"
+    },
+    {
+      "id": "pl-e25",
+      "project": "bakery",
+      "title": "Zaliczka na tort weselny",
+      "body": "Tort weselny wymaga zaliczki w wysokości jednej trzeciej, opłaconej online przed rozpoczęciem produkcji.",
+      "tags": ["zamówienia", "zaliczka"],
+      "created": "2026-08-09"
+    },
+    {
+      "id": "pl-e26",
+      "project": "bakery",
+      "title": "Zamknięte tylko w dwa święta",
+      "body": "Piekarnia jest zamknięta tylko 1 stycznia i 25 grudnia. W pozostałe święta otwieramy.",
+      "tags": ["święta", "godziny"],
+      "created": "2026-11-20"
+    },
+    {
+      "id": "pl-e27",
+      "project": "bakery",
+      "title": "Próba croissantów wegańskich zakończona",
+      "body": "Próba croissantów wegańskich się skończyła. Nie kontynuujemy, bo zamiennik masła kosztuje za dużo w każdej partii.",
+      "tags": ["wegańskie", "próba"],
+      "created": "2026-09-02"
+    },
+    {
+      "id": "pl-e28",
+      "project": "bakery",
+      "title": "Nowa kasa i dane ze starej",
+      "body": "Starą kasę wymieniono na nową. Eksporty sprzedaży ze starej kasy trzymamy w archiwum przez dwa lata.",
+      "tags": ["kasa", "dane"],
+      "created": "2026-07-22"
+    },
+    {
+      "id": "pl-e29",
+      "project": "bakery",
+      "title": "Etykiety drukowane w sklepie",
+      "body": "Etykiety produktów drukujemy w sklepie. Plik do druku musi być gotowy do 5:00.",
+      "tags": ["etykiety", "druk"],
+      "created": "2026-05-29"
+    },
+    {
+      "id": "pl-e30",
+      "project": "bakery",
+      "title": "Skargi na miękką skórkę",
+      "body": "Sytuacja: klienci zgłaszali miękką skórkę bułek. Działanie: chłodzenie przeniesiono na otwarte kratki zamiast do papierowych toreb. Wynik: skargi ustały. Wniosek: pieczywo stygnie na kratce, a nie w worku.",
+      "tags": ["skargi", "skórka"],
+      "created": "2026-10-14"
+    },
+    {
+      "id": "pl-e31",
+      "project": "weather-station",
+      "title": "Kalibracja pluwiometru łyżkowego",
+      "body": "Pluwiometr kalibrujemy stu mililitrami wody. Jedno przechylenie łyżki to 0,2 mm, dopuszczalne odchylenie 3 procent.",
+      "tags": ["deszcz", "kalibracja"],
+      "created": "2026-02-14"
+    },
+    {
+      "id": "pl-e32",
+      "project": "weather-station",
+      "title": "Wymieniono łożysko anemometru",
+      "body": "Sytuacja: przez sześć godzin odczyty wiatru były płaskie. Działanie: wymieniono łożysko anemometru. Wynik: odczyty wróciły. Wniosek: odczyty wiatru przeglądamy codziennie, żeby płaska linia od razu rzucała się w oczy.",
+      "tags": ["wiatr", "łożysko", "incydent"],
+      "created": "2026-03-07"
+    },
+    {
+      "id": "pl-e33",
+      "project": "weather-station",
+      "title": "Interwał zapisu: co 5 minut",
+      "body": "Rejestrator zapisuje pomiar co pięć minut.",
+      "tags": ["zapis", "interwał"],
+      "created": "2026-01-05",
+      "validFrom": "2026-01-05"
+    },
+    {
+      "id": "pl-e34",
+      "project": "weather-station",
+      "title": "Interwał zapisu zmieniony na 60 sekund",
+      "body": "Od 18 sierpnia rejestrator zapisuje pomiar co 60 sekund. To zastępuje interwał pięciominutowy.",
+      "tags": ["zapis", "interwał"],
+      "created": "2026-08-18",
+      "validFrom": "2026-08-18",
+      "supersedes": "pl-e33"
+    },
+    {
+      "id": "pl-e35",
+      "project": "weather-station",
+      "title": "Kąt paneli słonecznych na zimę",
+      "body": "Od października do marca panele ustawiamy pod kątem 60 stopni.",
+      "tags": ["panele", "zima"],
+      "created": "2026-10-02"
+    },
+    {
+      "id": "pl-e36",
+      "project": "weather-station",
+      "title": "Próg alarmu napięcia akumulatora",
+      "body": "Alarm włącza się, gdy akumulator przez ponad 30 minut jest poniżej 11,8 V.",
+      "tags": ["akumulator", "alarm"],
+      "created": "2026-04-17"
+    },
+    {
+      "id": "pl-e37",
+      "project": "weather-station",
+      "title": "Czujnik wilgotności zamarzł przy przymrozku",
+      "body": "Sytuacja: czujnik wilgotności pokazywał 100 procent po mroźnej nocy. Działanie: przeniesiono go do osłony z odpływem. Wynik: odczyty znów są normalne. Wniosek: osłona musi odprowadzać wodę.",
+      "tags": ["czujnik", "przymrozek", "osłona"],
+      "created": "2026-12-01"
+    },
+    {
+      "id": "pl-e38",
+      "project": "weather-station",
+      "title": "Dryf zegara w rejestratorze",
+      "body": "Rejestrator tracił 14 sekund miesięcznie. Dodano codzienną synchronizację NTP.",
+      "tags": ["czas", "NTP"],
+      "created": "2026-06-12"
+    },
+    {
+      "id": "pl-e39",
+      "project": "weather-station",
+      "title": "Broker MQTT przeniesiony na domowy serwer",
+      "body": "Broker działa teraz na domowym serwerze, z TLS. Brokera w chmurze wyłączono.",
+      "tags": ["MQTT", "serwer"],
+      "created": "2026-07-30"
+    },
+    {
+      "id": "pl-e40",
+      "project": "weather-station",
+      "title": "Przechowywanie surowych odczytów",
+      "body": "Surowe odczyty trzymamy 13 miesięcy, średnie godzinowe bezterminowo.",
+      "tags": ["dane", "retencja"],
+      "created": "2026-05-05"
+    },
+    {
+      "id": "pl-e41",
+      "project": "weather-station",
+      "title": "Miejsce i wysokość montażu stacji",
+      "body": "Stacja stoi 1,5 m nad trawnikiem, na północ od szopy ogrodowej.",
+      "tags": ["montaż", "lokalizacja"],
+      "created": "2026-02-02"
+    },
+    {
+      "id": "pl-e42",
+      "project": "weather-station",
+      "title": "Piorun uszkodził zasilacz",
+      "body": "Sytuacja: po lipcowej burzy padł zasilacz stacji. Działanie: na wejściu zasilania zamontowano ogranicznik przepięć. Wynik: w kolejnych burzach bez awarii. Wniosek: ogranicznik przepięć na zasilaniu jest wymagany.",
+      "tags": ["burza", "zasilanie", "przepięcie"],
+      "created": "2026-09-28"
+    },
+    {
+      "id": "pl-e43",
+      "project": "weather-station",
+      "title": "Tygodniowy e-mail z opadami",
+      "body": "Mail wychodzi w poniedziałki o 7:00 z sumą opadów z poprzedniego tygodnia.",
+      "tags": ["raport", "e-mail"],
+      "created": "2026-03-22"
+    },
+    {
+      "id": "pl-e44",
+      "project": "weather-station",
+      "title": "Brak czujnika grubości pokrywy śnieżnej",
+      "body": "Grubości śniegu nie mierzymy. Zakup czujnika odłożony do budżetu na przyszły rok.",
+      "tags": ["śnieg", "budżet"],
+      "created": "2026-11-11"
+    },
+    {
+      "id": "pl-e45",
+      "project": "weather-station",
+      "title": "Publikacja odczytów dla osiedla, bez decyzji",
+      "body": "Pomysł: publikować odczyty na stronie osiedla. Nie podjęto decyzji.",
+      "tags": ["pomysł", "publikacja"],
+      "created": "2026-12-05"
+    },
+    {
+      "id": "pl-e46",
+      "project": "choir-site",
+      "title": "Próby w sali parafialnej",
+      "body": "Próby we wtorki w sali parafialnej, w sali B, o 19:00.",
+      "tags": ["próby", "sala"],
+      "created": "2026-01-12"
+    },
+    {
+      "id": "pl-e47",
+      "project": "choir-site",
+      "title": "Składka roczna 40 zł",
+      "body": "Składka członkowska wynosi 40 zł rocznie, płatna do końca stycznia.",
+      "tags": ["składka", "finanse"],
+      "created": "2026-01-20",
+      "validFrom": "2026-01-20"
+    },
+    {
+      "id": "pl-e48",
+      "project": "choir-site",
+      "title": "Składka od września 45 zł",
+      "body": "Od 1 września 2026 roku składka roczna wynosi 45 zł. To zastępuje stawkę ustaloną na początku roku.",
+      "tags": ["składka", "finanse"],
+      "created": "2026-08-21",
+      "validFrom": "2026-08-20",
+      "supersedes": "pl-e47"
+    },
+    {
+      "id": "pl-e49",
+      "project": "choir-site",
+      "title": "Zgody na zdjęcia przed koncertem wiosennym",
+      "body": "Członkowie podpisują zgodę na zdjęcia przed koncertem wiosennym. Formularze trzymamy we wspólnym folderze z ograniczonym dostępem.",
+      "tags": ["zgody", "zdjęcia", "prywatność"],
+      "created": "2026-02-18"
+    },
+    {
+      "id": "pl-e50",
+      "project": "choir-site",
+      "title": "Nuty tylko w części dla członków",
+      "body": "Partytury wgrywamy do części strony dostępnej tylko dla członków, nigdy na stronę publiczną.",
+      "tags": ["nuty", "strona"],
+      "created": "2026-03-11"
+    },
+    {
+      "id": "pl-e51",
+      "project": "choir-site",
+      "title": "Termin koncertu wielkanocnego",
+      "body": "Koncert wielkanocny odbywa się w sobotę przed Niedzielą Palmową, o godz. 19:30.",
+      "tags": ["koncert", "Wielkanoc"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "pl-e52",
+      "project": "choir-site",
+      "title": "Strona biletów padła przy otwarciu sprzedaży",
+      "body": "Sytuacja: w pierwszej minucie bilety próbowało kupić ponad 300 osób. Działanie: dodano stronę kolejki. Wynik: od tej pory bez awarii. Wniosek: przy sprzedaży biletów dla ponad stu osób potrzebna jest kolejka.",
+      "tags": ["bilety", "incydent"],
+      "created": "2026-06-22"
+    },
+    {
+      "id": "pl-e53",
+      "project": "choir-site",
+      "title": "Przypomnienie wysłane dwa razy",
+      "body": "Sytuacja: po ponowieniu wysyłki przypomnienie dotarło dwa razy do 400 osób. Działanie: deduplikacja po identyfikatorze wiadomości. Wynik: brak powtórek. Wniosek: każda wysyłka ma identyfikator i jest sprawdzana przed ponowieniem.",
+      "tags": ["mailing", "incydent"],
+      "created": "2026-05-27"
+    },
+    {
+      "id": "pl-e54",
+      "project": "choir-site",
+      "title": "Głos wybieramy na próbie próbnej",
+      "body": "Nowy członek wybiera głos dopiero na próbie próbnej, a nie w formularzu zgłoszenia.",
+      "tags": ["zapisy", "głosy"],
+      "created": "2026-04-09"
+    },
+    {
+      "id": "pl-e55",
+      "project": "choir-site",
+      "title": "Korepetytor płatny za koncert",
+      "body": "Korepetytor dostaje wynagrodzenie za każdy koncert. Faktura płatna w ciągu 14 dni od koncertu.",
+      "tags": ["finanse", "korepetytor"],
+      "created": "2026-10-05"
+    },
+    {
+      "id": "pl-e56",
+      "project": "choir-site",
+      "title": "Strona chóru na hostingu parafii",
+      "body": "Strona działa na współdzielonym hostingu parafii. Odnowienie w marcu.",
+      "tags": ["hosting", "strona"],
+      "created": "2026-03-02"
+    },
+    {
+      "id": "pl-e57",
+      "project": "choir-site",
+      "title": "Plan ustawienia na scenie, szkic",
+      "body": "Soprany stoją po lewej, basy po prawej. To szkic, nie zatwierdzony.",
+      "tags": ["scena", "szkic"],
+      "created": "2026-11-16"
+    },
+    {
+      "id": "pl-e58",
+      "project": "choir-site",
+      "title": "Przerwa wakacyjna",
+      "body": "W lipcu i sierpniu nie ma prób. Informację o przerwie ogłaszamy w czerwcu.",
+      "tags": ["wakacje", "próby"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "pl-e59",
+      "project": "choir-site",
+      "title": "Pytania muzyczne do zastępcy dyrygenta",
+      "body": "Od października pytania dotyczące muzyki kieruje się do zastępcy dyrygenta, a nie do dyrygenta głównego.",
+      "tags": ["kontakt", "dyrygent"],
+      "created": "2026-09-10"
+    },
+    {
+      "id": "pl-e60",
+      "project": "choir-site",
+      "title": "Dostępność sali prób",
+      "body": "Podjazd jest przy bocznym wejściu. W sali nie ma pętli indukcyjnej.",
+      "tags": ["dostępność", "sala"],
+      "created": "2026-07-03"
+    }
+  ],
+  "queries": [
+    { "id": "pl-q01", "project": "port-booking", "text": "przydział miejsc według długości jednostki", "kind": "same-words", "expected": ["pl-e01"], "split": "tune" },
+    { "id": "pl-q02", "project": "bakery", "text": "bezglutenowe blachy w slocie pieca", "kind": "same-words", "expected": ["pl-e19"], "split": "eval" },
+    { "id": "pl-q03", "project": "weather-station", "text": "kalibracja pluwiometru łyżkowego", "kind": "same-words", "expected": ["pl-e31"], "split": "tune" },
+    { "id": "pl-q04", "project": "choir-site", "text": "zgody na zdjęcia przed koncertem", "kind": "same-words", "expected": ["pl-e49"], "split": "eval" },
+    { "id": "pl-q05", "project": "port-booking", "text": "kod do bramki dla późnych przyjazdów", "kind": "same-words", "expected": ["pl-e02"], "split": "tune" },
+
+    { "id": "pl-q06", "project": "bakery", "text": "alergenach na etykietach sezamu", "kind": "inflection-typo", "expected": ["pl-e18"], "split": "tune" },
+    { "id": "pl-q07", "project": "weather-station", "text": "łożysak anemometrów", "kind": "inflection-typo", "expected": ["pl-e32"], "split": "eval" },
+    { "id": "pl-q08", "project": "choir-site", "text": "partyturami w części strony", "kind": "inflection-typo", "expected": ["pl-e50"], "split": "tune" },
+    { "id": "pl-q09", "project": "port-booking", "text": "tabelach pływow importowanych w poniedzałki", "kind": "inflection-typo", "expected": ["pl-e05"], "split": "eval" },
+    { "id": "pl-q10", "project": "choir-site", "text": "próbach w sali parafialnj", "kind": "inflection-typo", "expected": ["pl-e46"], "split": "eval" },
+
+    { "id": "pl-q11", "project": "port-booking", "text": "jaki pomost dla jachtu sześciometrowego", "kind": "other-words", "expected": ["pl-e01"], "split": "tune" },
+    { "id": "pl-q12", "project": "bakery", "text": "bułki, które wyszły surowe w środku", "kind": "other-words", "expected": ["pl-e20"], "split": "tune" },
+    { "id": "pl-q13", "project": "weather-station", "text": "jak chronić zasilacz przed burzami", "kind": "other-words", "expected": ["pl-e42"], "split": "eval" },
+    { "id": "pl-q14", "project": "choir-site", "text": "do kogo pisać w sprawach muzycznych", "kind": "other-words", "expected": ["pl-e59"], "split": "tune" },
+    { "id": "pl-q15", "project": "port-booking", "text": "wysyłanie kodu wejściowego esemesem", "kind": "other-words", "expected": ["pl-e02"], "split": "eval" },
+
+    { "id": "pl-q16", "project": "port-booking", "text": "termostat w piecu i kontrola kalibracji", "kind": "other-project", "expected": ["pl-e20"], "split": "tune" },
+    { "id": "pl-q17", "project": "bakery", "text": "opłata za zmianę rezerwacji w ostatniej chwili", "kind": "other-project", "expected": ["pl-e04"], "split": "eval" },
+    { "id": "pl-q18", "project": "weather-station", "text": "zgoda na zdjęcia na wiosennym wydarzeniu", "kind": "other-project", "expected": ["pl-e49"], "split": "eval" },
+    { "id": "pl-q19", "project": "choir-site", "text": "uderzenie pioruna i ogranicznik przepięć", "kind": "other-project", "expected": ["pl-e42"], "split": "tune" },
+    { "id": "pl-q20", "project": "weather-station", "text": "cotygodniowy import tabeli pływów w poniedziałek", "kind": "other-project", "expected": ["pl-e05"], "split": "eval" },
+
+    { "id": "pl-q21", "project": "port-booking", "text": "jaka jest teraz opłata za anulowanie", "kind": "changed-decision", "expected": ["pl-e04"], "split": "tune" },
+    { "id": "pl-q22", "project": "port-booking", "text": "opłata za anulowanie rezerwacji miejsca", "asOf": "2026-05-01", "kind": "changed-decision", "expected": ["pl-e03"], "split": "eval" },
+    { "id": "pl-q23", "project": "bakery", "text": "kiedy pieczemy zakwas", "kind": "changed-decision", "expected": ["pl-e17"], "split": "eval" },
+    { "id": "pl-q24", "project": "bakery", "text": "dni pieczenia zakwasu", "asOf": "2026-04-01", "kind": "changed-decision", "expected": ["pl-e16"], "split": "tune" },
+    { "id": "pl-q25", "project": "choir-site", "text": "ile wynosi składka członkowska", "kind": "changed-decision", "expected": ["pl-e48"], "split": "eval" },
+
+    { "id": "pl-q26", "project": "port-booking", "text": "czy restauracja przy przystani podaje obiady w niedzielę", "kind": "no-answer", "expected": [], "split": "tune" },
+    { "id": "pl-q27", "project": "bakery", "text": "podwyżka ceny chleba bezglutenowego", "kind": "no-answer", "expected": [], "split": "tune" },
+    { "id": "pl-q28", "project": "weather-station", "text": "próg alarmu dla porywów wiatru", "kind": "no-answer", "expected": [], "split": "eval" },
+    { "id": "pl-q29", "project": "choir-site", "text": "dostęp dla wózków na scenę", "kind": "no-answer", "expected": [], "split": "eval" },
+    { "id": "pl-q30", "project": "port-booking", "text": "godziny otwarcia stacji paliw", "kind": "no-answer", "expected": [], "split": "tune" }
+  ]
+}

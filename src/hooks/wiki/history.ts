@@ -1,5 +1,5 @@
 /**
- * Wiki history files (OMC_WIKI_HISTORY=1).
+ * Wiki history files (OMC_WIKI_HISTORY=1, or OMC_MEMORY=1; see scripts/lib/memory-switch.cjs).
  *
  * Layout under the wiki directory:
  *   .history/<slug>/<revision>.md   raw bytes of a version that a later write replaced
@@ -15,15 +15,16 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 export const HISTORY_DIR = '.history';
 const INDEX_FILE = 'index.jsonl';
 /** Snapshot files kept per page. Older ones fold into one marker row. */
 export const HISTORY_RETENTION = 50;
 
-/** True when wiki history is on: OMC_WIKI_HISTORY=1. */
+/** True when wiki history is on: OMC_WIKI_HISTORY=1, or OMC_MEMORY=1 while OMC_WIKI_HISTORY is unset. */
 export function historyEnabled(): boolean {
-  return process.env.OMC_WIKI_HISTORY === '1';
+  return memorySwitch('history', process.env);
 }
 
 export interface HistoryRow {

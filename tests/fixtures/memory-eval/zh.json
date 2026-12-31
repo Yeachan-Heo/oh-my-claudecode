@@ -1,0 +1,739 @@
+{
+  "language": "zh",
+  "entries": [
+    {
+      "id": "zh-e01",
+      "project": "port-booking",
+      "title": "泊位预约截止时间",
+      "body": "预约需在到港前一天十八点前提交。当天的空位在管理室窗口先到先得，但不作保证。",
+      "tags": ["预约", "截止"],
+      "created": "2026-01-14"
+    },
+    {
+      "id": "zh-e02",
+      "project": "port-booking",
+      "title": "个人预约取消费",
+      "body": "个人预约在到港前三天以前取消可免费，之后收取半价泊位费。",
+      "tags": ["取消", "费用"],
+      "created": "2026-02-10",
+      "validFrom": "2026-02-10"
+    },
+    {
+      "id": "zh-e03",
+      "project": "port-booking",
+      "title": "个人预约取消费",
+      "body": "个人预约在到港前七天以前取消可免费，之后收取半价泊位费。冬季同样没有例外。",
+      "tags": ["取消", "费用"],
+      "created": "2026-08-20",
+      "validFrom": "2026-09-01",
+      "supersedes": "zh-e02"
+    },
+    {
+      "id": "zh-e04",
+      "project": "port-booking",
+      "title": "强风预警日退款",
+      "body": "发布强风预警的当天，预约全额退款。预警解除以气象台的通告为准。",
+      "tags": ["退款", "天气"],
+      "created": "2026-03-02"
+    },
+    {
+      "id": "zh-e05",
+      "project": "port-booking",
+      "title": "取钥匙",
+      "body": "钥匙从管理楼的箱子里取出，密码写在预约确认邮件里。丢失补办收取一百元。",
+      "tags": ["钥匙", "流程"],
+      "created": "2026-01-20"
+    },
+    {
+      "id": "zh-e06",
+      "project": "port-booking",
+      "title": "船长上限",
+      "body": "可停泊的船只全长不超过十二米。超过的船只需使用另外的泊位，请提前联系。",
+      "tags": ["船只", "限制"],
+      "created": "2026-01-22"
+    },
+    {
+      "id": "zh-e07",
+      "project": "port-booking",
+      "title": "付款方式",
+      "body": "不接受现金，只接受银行卡或转账。转账须在预约后四十八小时内完成。",
+      "tags": ["付款"],
+      "created": "2026-01-25"
+    },
+    {
+      "id": "zh-e08",
+      "project": "port-booking",
+      "title": "停电时的台账记录",
+      "body": "情况：八月停电，预约系统停止。处理：改用纸质台账，逐一电话核对重复预约。结果：出现两笔重复，当天已解决。结论：每晚带走一份台账副本。",
+      "tags": ["故障", "台账"],
+      "created": "2026-08-14"
+    },
+    {
+      "id": "zh-e09",
+      "project": "port-booking",
+      "title": "修改预约",
+      "body": "修改日期一次免费，第二次起收取手续费。改变泊位大小时，先确认有空位再确认。",
+      "tags": ["修改"],
+      "created": "2026-02-02"
+    },
+    {
+      "id": "zh-e10",
+      "project": "port-booking",
+      "title": "团体预约",
+      "body": "十艘以上的团体请直接联系管理员。费用另行报价，取消条件也单独商定。",
+      "tags": ["团体"],
+      "created": "2026-03-18"
+    },
+    {
+      "id": "zh-e11",
+      "project": "port-booking",
+      "title": "夜间出入",
+      "body": "晚上九点到早上六点关闭大门。需要夜间出入的，请于前一天通知管理员。",
+      "tags": ["时间", "大门"],
+      "created": "2026-01-28"
+    },
+    {
+      "id": "zh-e12",
+      "project": "port-booking",
+      "title": "垃圾与排水",
+      "body": "船上产生的垃圾须带走。污水只能从码头的专用接口排放，违规者将被暂停使用。",
+      "tags": ["规则", "环保"],
+      "created": "2026-02-06"
+    },
+    {
+      "id": "zh-e13",
+      "project": "port-booking",
+      "title": "电源使用",
+      "body": "每个泊位的电源柱只限一根，容量不超过三十安培。不得使用接长线。",
+      "tags": ["电源"],
+      "created": "2026-02-11"
+    },
+    {
+      "id": "zh-e14",
+      "project": "port-booking",
+      "title": "预约页面的空位显示",
+      "body": "预约页面的空位每小时更新一次。若显示与实际不符，以窗口的记录为准。",
+      "tags": ["预约", "显示"],
+      "created": "2026-03-05"
+    },
+    {
+      "id": "zh-e15",
+      "project": "port-booking",
+      "title": "北侧码头开放",
+      "body": "2026年秋季起，北侧码头C对公众开放。码头C不包含大型船只的泊位。",
+      "tags": ["码头"],
+      "created": "2026-07-01"
+    },
+    {
+      "id": "zh-e16",
+      "project": "bakery",
+      "title": "定制蛋糕截止时间",
+      "body": "定制蛋糕须在取货日前三天中午前下单。文字内容在前一天确定。",
+      "tags": ["预订", "订单"],
+      "created": "2026-01-09"
+    },
+    {
+      "id": "zh-e17",
+      "project": "bakery",
+      "title": "过敏原标示",
+      "body": "店内标示小麦、鸡蛋、牛奶和坚果四类。生产线共用，不保证完全不含。",
+      "tags": ["标示", "过敏"],
+      "created": "2026-02-04"
+    },
+    {
+      "id": "zh-e18",
+      "project": "bakery",
+      "title": "营业时间",
+      "body": "工作日七点至十九点，周日八点至十六点。节假日照常营业。",
+      "tags": ["营业"],
+      "created": "2026-02-12",
+      "validFrom": "2026-02-12"
+    },
+    {
+      "id": "zh-e19",
+      "project": "bakery",
+      "title": "营业时间",
+      "body": "工作日七点至十八点半，周日八点至十五点。每月第一个和第三个周一休息。",
+      "tags": ["营业"],
+      "created": "2026-09-15",
+      "validFrom": "2026-10-01",
+      "supersedes": "zh-e18"
+    },
+    {
+      "id": "zh-e20",
+      "project": "bakery",
+      "title": "发酵失败复盘",
+      "body": "情况：冬季备料时面团没有发起来。处理：测量室温，把酵头的发酵时间延长一小时。结果：次日起恢复稳定。结论：把室温记在备料表上。",
+      "tags": ["故障", "发酵"],
+      "created": "2026-01-30"
+    },
+    {
+      "id": "zh-e21",
+      "project": "bakery",
+      "title": "剩货与报废",
+      "body": "当天未售出的商品当天报废，次日不再售卖。不接受捐赠。",
+      "tags": ["报废"],
+      "created": "2026-02-20"
+    },
+    {
+      "id": "zh-e22",
+      "project": "bakery",
+      "title": "配送范围",
+      "body": "配送范围为半径五公里。最低起订金额三十元。下雨天停止配送。",
+      "tags": ["配送"],
+      "created": "2026-03-03"
+    },
+    {
+      "id": "zh-e23",
+      "project": "bakery",
+      "title": "面粉采购",
+      "body": "全麦面粉指定产地采购。更换供应商前需试做三次。",
+      "tags": ["采购"],
+      "created": "2026-04-10"
+    },
+    {
+      "id": "zh-e24",
+      "project": "bakery",
+      "title": "蛋糕保质期",
+      "body": "含鲜奶油的蛋糕当天售完。冷冻的商品超过一个月即报废。",
+      "tags": ["保存"],
+      "created": "2026-01-17"
+    },
+    {
+      "id": "zh-e25",
+      "project": "bakery",
+      "title": "收银现金差额",
+      "body": "关店时现金对不上，保留记录到次日早上再核对。原因不明的差额由店主负责登记。",
+      "tags": ["收银", "账目"],
+      "created": "2026-05-22"
+    },
+    {
+      "id": "zh-e26",
+      "project": "bakery",
+      "title": "烤箱定期检修",
+      "body": "烤箱每月第一个周三检修。温差超过五度时叫维修人员。",
+      "tags": ["设备"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "zh-e27",
+      "project": "bakery",
+      "title": "兼职排班",
+      "body": "每月二十日确定下月班表。临时缺勤须在前一天通知店长。",
+      "tags": ["人员"],
+      "created": "2026-03-12"
+    },
+    {
+      "id": "zh-e28",
+      "project": "bakery",
+      "title": "试吃卫生",
+      "body": "试吃品每人一份，使用一次性包装。夹子试吃用和售卖用分开。",
+      "tags": ["卫生"],
+      "created": "2026-06-04"
+    },
+    {
+      "id": "zh-e29",
+      "project": "bakery",
+      "title": "季节限定销售期",
+      "body": "使用时令水果的点心只在旺季销售。过季的订单改推荐替代品。",
+      "tags": ["商品"],
+      "created": "2026-04-02"
+    },
+    {
+      "id": "zh-e30",
+      "project": "bakery",
+      "title": "网上订单取消",
+      "body": "网上订单付款后不接受取消。但因店方缺货，全额退款。",
+      "tags": ["订单", "退款"],
+      "created": "2026-05-30"
+    },
+    {
+      "id": "zh-e31",
+      "project": "weather-station",
+      "title": "传感器校准",
+      "body": "温度计在春秋两季用冰水和沸水校准。偏差超过0.5度时记录后更换。",
+      "tags": ["校准", "传感器"],
+      "created": "2026-01-11"
+    },
+    {
+      "id": "zh-e32",
+      "project": "weather-station",
+      "title": "数据保存位置",
+      "body": "观测值每小时记录一次，每晚做备份。保存期限五年。",
+      "tags": ["数据"],
+      "created": "2026-01-13"
+    },
+    {
+      "id": "zh-e33",
+      "project": "weather-station",
+      "title": "风速计安装高度",
+      "body": "风速计安装在地面以上十米。若附近建筑高于屋顶，须在记录中注明。",
+      "tags": ["风速"],
+      "created": "2026-02-03"
+    },
+    {
+      "id": "zh-e34",
+      "project": "weather-station",
+      "title": "降水量统计",
+      "body": "降水量从前一日九点统计到当日九点。",
+      "tags": ["降水量", "统计"],
+      "created": "2026-02-15"
+    },
+    {
+      "id": "zh-e35",
+      "project": "weather-station",
+      "title": "雨量计堵塞",
+      "body": "落叶堵住雨量计的进水口时，降水量会偏少。每月清理一次漏斗。",
+      "tags": ["雨量计", "保养"],
+      "created": "2026-06-10"
+    },
+    {
+      "id": "zh-e36",
+      "project": "weather-station",
+      "title": "断电与缺测故障复盘",
+      "body": "情况：雷击断电，缺了三小时记录。处理：换上备用电池，并在数据上注明缺测。结果：之后每周检查缺测。结论：缺测时段必须记录。",
+      "tags": ["故障", "电源"],
+      "created": "2026-07-21"
+    },
+    {
+      "id": "zh-e37",
+      "project": "weather-station",
+      "title": "通信重发",
+      "body": "数据发送失败后，十分钟后最多重试三次。仍然失败则在下一个整点发送。",
+      "tags": ["通信"],
+      "created": "2026-03-20"
+    },
+    {
+      "id": "zh-e38",
+      "project": "weather-station",
+      "title": "观测站清洁",
+      "body": "观测站每月清扫一次。玻璃窗上的鸟粪要先用水冲，再用布擦。",
+      "tags": ["保养"],
+      "created": "2026-04-05"
+    },
+    {
+      "id": "zh-e39",
+      "project": "weather-station",
+      "title": "气压单位",
+      "body": "气压以百帕显示。旧表格中用的毫米汞柱要换算后记录。",
+      "tags": ["气压", "单位"],
+      "created": "2026-02-24"
+    },
+    {
+      "id": "zh-e40",
+      "project": "weather-station",
+      "title": "公开数据延迟",
+      "body": "公开网站的数据比观测晚十五分钟显示。紧急数值只有管理员能看到。",
+      "tags": ["公开"],
+      "created": "2026-03-27"
+    },
+    {
+      "id": "zh-e41",
+      "project": "weather-station",
+      "title": "太阳能板清洗",
+      "body": "太阳能板在雨后清洗。不使用洗涤剂，只用清水冲洗。",
+      "tags": ["电源", "保养"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "zh-e42",
+      "project": "weather-station",
+      "title": "预报发布标准",
+      "body": "只有在三小时内准确率超过八成时才发布预报。准确率低时不发布。",
+      "tags": ["预报"],
+      "created": "2026-06-18"
+    },
+    {
+      "id": "zh-e43",
+      "project": "weather-station",
+      "title": "台风季巡检",
+      "body": "台风季每周检查一次线路和接地。发现异常要拍照并记录。",
+      "tags": ["巡检"],
+      "created": "2026-07-08"
+    },
+    {
+      "id": "zh-e44",
+      "project": "weather-station",
+      "title": "湿度传感器寿命",
+      "body": "湿度传感器两年更换一次。更换前后各并行记录一周。",
+      "tags": ["传感器", "更换"],
+      "created": "2026-08-03"
+    },
+    {
+      "id": "zh-e45",
+      "project": "weather-station",
+      "title": "与附近站点比对",
+      "body": "每月与附近的公共气象站比对。相差超过两度的月份，要查明原因并记录。",
+      "tags": ["比对"],
+      "created": "2026-09-12"
+    },
+    {
+      "id": "zh-e46",
+      "project": "choir-site",
+      "title": "练习日通知",
+      "body": "练习日如有变动，须在前一周周五晚上前通过网站和邮件通知。",
+      "tags": ["练习", "通知"],
+      "created": "2026-01-07"
+    },
+    {
+      "id": "zh-e47",
+      "project": "choir-site",
+      "title": "会费",
+      "body": "会费每月三十元。学生每月十五元。",
+      "tags": ["会费"],
+      "created": "2026-01-30",
+      "validFrom": "2026-02-01"
+    },
+    {
+      "id": "zh-e48",
+      "project": "choir-site",
+      "title": "会费",
+      "body": "会费每月三十五元。学生每月十八元。四月起也可选择年初一次性缴纳。",
+      "tags": ["会费"],
+      "created": "2026-03-22",
+      "validFrom": "2026-04-01",
+      "supersedes": "zh-e47"
+    },
+    {
+      "id": "zh-e49",
+      "project": "choir-site",
+      "title": "乐谱外借",
+      "body": "乐谱每人最多借两本。逾期归还的，在下次练习时带来。",
+      "tags": ["乐谱"],
+      "created": "2026-02-17"
+    },
+    {
+      "id": "zh-e50",
+      "project": "choir-site",
+      "title": "音乐会签到",
+      "body": "音乐会在开演前四十五分钟开始签到。门票当天按姓名核对。",
+      "tags": ["音乐会"],
+      "created": "2026-03-01"
+    },
+    {
+      "id": "zh-e51",
+      "project": "choir-site",
+      "title": "成员照片刊登许可",
+      "body": "团员照片只有在本人同意后才能上网站。同意需保留书面或邮件记录。",
+      "tags": ["照片", "隐私"],
+      "created": "2026-04-14"
+    },
+    {
+      "id": "zh-e52",
+      "project": "choir-site",
+      "title": "直播中断故障复盘",
+      "body": "情况：音乐会直播中断了三次。处理：改用有线网络，并准备备用设备。结果：下一场没有中断。结论：直播前先测试上行流量。",
+      "tags": ["故障", "直播"],
+      "created": "2026-10-05"
+    },
+    {
+      "id": "zh-e53",
+      "project": "choir-site",
+      "title": "新成员参观",
+      "body": "参观只限一次，安排在练习日前。参观后在决定入团之前，不收取会费。",
+      "tags": ["入团"],
+      "created": "2026-03-25"
+    },
+    {
+      "id": "zh-e54",
+      "project": "choir-site",
+      "title": "声部分配",
+      "body": "声部由指挥根据本人意愿决定。音域不合适时调整声部。",
+      "tags": ["声部"],
+      "created": "2026-02-09"
+    },
+    {
+      "id": "zh-e55",
+      "project": "choir-site",
+      "title": "练习场地预订",
+      "body": "练习场地提前三个月预订。社区场馆一次最多可预留两个月。",
+      "tags": ["场地"],
+      "created": "2026-01-26"
+    },
+    {
+      "id": "zh-e56",
+      "project": "choir-site",
+      "title": "网站更新负责人",
+      "body": "网站由宣传组负责更新。更新前须与指挥核对音乐会日期。",
+      "tags": ["网站", "分工"],
+      "created": "2026-05-11"
+    },
+    {
+      "id": "zh-e57",
+      "project": "choir-site",
+      "title": "缺席通知",
+      "body": "缺席须在前一天晚上前通过专用表单告知。当天迟到的，练习开始前口头告知。",
+      "tags": ["出勤"],
+      "created": "2026-02-21"
+    },
+    {
+      "id": "zh-e58",
+      "project": "choir-site",
+      "title": "捐款",
+      "body": "捐款每年年底集中募集一次。金额不公开，开具收据。",
+      "tags": ["捐款"],
+      "created": "2026-11-03"
+    },
+    {
+      "id": "zh-e59",
+      "project": "choir-site",
+      "title": "练习录音",
+      "body": "练习录音须经指挥许可才能进行。录音仅限团内使用，不对外公开。",
+      "tags": ["录音"],
+      "created": "2026-06-20"
+    },
+    {
+      "id": "zh-e60",
+      "project": "choir-site",
+      "title": "夏季合宿日程",
+      "body": "合宿每年夏天两天。参加费与会费分开收取。",
+      "tags": ["合宿"],
+      "created": "2026-07-15"
+    }
+  ],
+  "queries": [
+    {
+      "id": "zh-q01",
+      "project": "port-booking",
+      "text": "泊位预约截止时间",
+      "kind": "same-words",
+      "expected": ["zh-e01"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q02",
+      "project": "bakery",
+      "text": "定制蛋糕截止时间",
+      "kind": "same-words",
+      "expected": ["zh-e16"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q03",
+      "project": "weather-station",
+      "text": "降水量统计",
+      "kind": "same-words",
+      "expected": ["zh-e34"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q04",
+      "project": "choir-site",
+      "text": "会费每月多少钱",
+      "kind": "same-words",
+      "expected": ["zh-e48"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q05",
+      "project": "port-booking",
+      "text": "钥匙丢失怎么办",
+      "kind": "same-words",
+      "expected": ["zh-e05"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q06",
+      "project": "port-booking",
+      "text": "电源住一根最多多少安培",
+      "kind": "inflection-typo",
+      "expected": ["zh-e13"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q07",
+      "project": "choir-site",
+      "text": "新成员可以餐观几次",
+      "kind": "inflection-typo",
+      "expected": ["zh-e53"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q08",
+      "project": "bakery",
+      "text": "剩货报费的规定是什么",
+      "kind": "inflection-typo",
+      "expected": ["zh-e21"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q09",
+      "project": "weather-station",
+      "text": "观测树据保存多久",
+      "kind": "inflection-typo",
+      "expected": ["zh-e32"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q10",
+      "project": "choir-site",
+      "text": "月谱每人能借几本",
+      "kind": "inflection-typo",
+      "expected": ["zh-e49"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q11",
+      "project": "port-booking",
+      "text": "船太长能不能停进来",
+      "kind": "other-words",
+      "expected": ["zh-e06"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q12",
+      "project": "bakery",
+      "text": "网购的单子付了钱还能退吗",
+      "kind": "other-words",
+      "expected": ["zh-e30"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q13",
+      "project": "weather-station",
+      "text": "一天的雨水量从几点开始算",
+      "kind": "other-words",
+      "expected": ["zh-e34"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q14",
+      "project": "choir-site",
+      "text": "练习时间临时变动怎么通知大家",
+      "kind": "other-words",
+      "expected": ["zh-e46"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q15",
+      "project": "port-booking",
+      "text": "台风天预订取消，钱能拿回来吗",
+      "kind": "other-words",
+      "expected": ["zh-e04"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q16",
+      "project": "bakery",
+      "text": "合唱团一个月要交多少钱",
+      "kind": "other-project",
+      "expected": ["zh-e48"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q17",
+      "project": "port-booking",
+      "text": "音乐会几点开始签到",
+      "kind": "other-project",
+      "expected": ["zh-e50"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q18",
+      "project": "weather-station",
+      "text": "面包配送最远多少公里",
+      "kind": "other-project",
+      "expected": ["zh-e22"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q19",
+      "project": "choir-site",
+      "text": "电源柱一根最多多少安培",
+      "kind": "other-project",
+      "expected": ["zh-e13"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q20",
+      "project": "bakery",
+      "text": "停靠的船只全长限制是多少米",
+      "kind": "other-project",
+      "expected": ["zh-e06"],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q21",
+      "project": "port-booking",
+      "text": "个人预约在到港前几天取消免费",
+      "kind": "changed-decision",
+      "expected": ["zh-e02"],
+      "asOf": "2026-05-10",
+      "split": "tune"
+    },
+    {
+      "id": "zh-q22",
+      "project": "port-booking",
+      "text": "现在个人预约提前几天取消免费",
+      "kind": "changed-decision",
+      "expected": ["zh-e03"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q23",
+      "project": "bakery",
+      "text": "工作日几点开门营业",
+      "kind": "changed-decision",
+      "expected": ["zh-e18"],
+      "asOf": "2026-03-10",
+      "split": "eval"
+    },
+    {
+      "id": "zh-q24",
+      "project": "bakery",
+      "text": "现在工作日营业到几点",
+      "kind": "changed-decision",
+      "expected": ["zh-e19"],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q25",
+      "project": "choir-site",
+      "text": "会费每月是多少钱",
+      "kind": "changed-decision",
+      "expected": ["zh-e47"],
+      "asOf": "2026-02-15",
+      "split": "eval"
+    },
+    {
+      "id": "zh-q26",
+      "project": "port-booking",
+      "text": "团体预约取消，要收多少钱",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q27",
+      "project": "bakery",
+      "text": "无麸质点心周日做不做",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "tune"
+    },
+    {
+      "id": "zh-q28",
+      "project": "weather-station",
+      "text": "雷击前几分钟会发布警报吗",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q29",
+      "project": "choir-site",
+      "text": "音乐会门票可以在网上买吗",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "eval"
+    },
+    {
+      "id": "zh-q30",
+      "project": "port-booking",
+      "text": "冬天船只停放是否另外收费",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "eval"
+    }
+  ]
+}

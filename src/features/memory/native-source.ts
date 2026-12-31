@@ -1,0 +1,96 @@
+// Reads the notes that Claude Code keeps in the auto memory directory of a project. Read only: nothing is written, and the
+// directory comes from scripts/lib/native-memory-dir.mjs, so a switched-off memory or a directory the project names gives no notes.
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
+import { logSwallowedError } from '../../lib/swallowed-error.js';
+
+type Env = Record<string, string | undefined>;
+
+/** Largest note read, in bytes. A larger file is left out without being read. */
+const MAX_FILE_BYTES = 256 * 1024;
+
+/** The index that Claude Code keeps in the memory directory; it is not a note. */
+const INDEX_FILE = 'MEMORY.md';
+
+export interface NativeMemoryEntry {
+  /** The file name in the memory directory, for example "user_role.md". */
+  id: string;
+  /** The `name` of the frontmatter, else the file name without `.md`. */
+  title: string;
+  /** The text after the frontmatter, trimmed. */
+  body: string;
+  /** The modification date of the file, YYYY-MM-DD in UTC. */
+  date: string;
+  /** Claude Code writes these notes, so they come from the agent. */
+  origin: 'agent';
+}
+
+/**
+ * The notes of the auto memory directory of the project of `directory`, ordered by file name. Returns [] when the memory is
+ * off, the project names its own directory, or the directory does not exist. A file that cannot be read is logged and left
+ * out; the other files are still returned.
+ */
+export function readNativeMemoryEntries(directory: string, env?: Env): NativeMemoryEntry[] {
+  const dir = nativeMemoryDir(directory, env);
+  if (dir === null) return [];
+
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    if (!isMissing(error)) logSwallowedError('native memory directory', error);
+    return [];
+  }
+
+  const entries: NativeMemoryEntry[] = [];
+  for (const name of names.sort()) {
+    try {
+      const entry = entryOf(dir, name);
+      if (entry !== null) entries.push(entry);
+    } catch (error) {
+      logSwallowedError(`native memory file ${name}`, error);
+    }
+  }
+  return entries;
+}
+
+function isMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+// The entry of one file of the memory directory, or null when the file is left out: hidden, not a Markdown note, the index,
+// a link, a folder, a file too large, or a file with a second name (a hard link).
+function entryOf(dir: string, name: string): NativeMemoryEntry | null {
+  if (name.startsWith('.') || !name.endsWith('.md') || name === INDEX_FILE) return null;
+  const path = join(dir, name);
+  const stats = lstatSync(path);
+  if (!stats.isFile() || stats.nlink > 1 || stats.size > MAX_FILE_BYTES) return null;
+  return noteOf(name, readFileSync(path, 'utf8'), stats.mtimeMs);
+}
+
+function noteOf(name: string, text: string, mtimeMs: number): NativeMemoryEntry {
+  const { header, body } = splitFrontmatter(text);
+  return {
+    id: name,
+    title: nameOf(header) || name.slice(0, -'.md'.length),
+    body: body.trim(),
+    date: new Date(mtimeMs).toISOString().slice(0, 10),
+    origin: 'agent',
+  };
+}
+
+// The frontmatter lines and the text after them. Without a frontmatter the whole text is the body.
+function splitFrontmatter(text: string): { header: string; body: string } {
+  const match = /^\uFEFF?---\r?\n(?:([\s\S]*?)\r?\n)?---(?:\r?\n|$)([\s\S]*)$/.exec(text);
+  return match ? { header: match[1] ?? '', body: match[2] } : { header: '', body: text };
+}
+
+// The `name` line of the frontmatter without its quotes, or '' when there is none.
+function nameOf(header: string): string {
+  const line = /^name:[ \t]*(.*?)[ \t\r]*$/m.exec(header);
+  if (line === null) return '';
+  const value = line[1];
+  return /^(["']).*\1$/.test(value) ? value.slice(1, -1).trim() : value;
+}

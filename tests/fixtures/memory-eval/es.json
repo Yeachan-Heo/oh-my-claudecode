@@ -1,0 +1,528 @@
+{
+  "language": "es",
+  "entries": [
+    {
+      "id": "es-e01",
+      "project": "port-booking",
+      "title": "Cancelación gratis hasta 14 días antes de la llegada",
+      "body": "Quien cancele su amarre hasta 14 días antes de la llegada no paga nada. Después se cobra el 50 por ciento de la tarifa y, el día de llegada, el importe completo. Acuerdo de la junta del puerto del 12 de febrero.",
+      "tags": ["cancelación", "amarre", "tarifas"],
+      "created": "2026-02-14",
+      "validFrom": "2026-02-12"
+    },
+    {
+      "id": "es-e02",
+      "project": "bakery",
+      "title": "Encargos hasta las 18 h del día anterior",
+      "body": "Los panes y las tartas se pueden encargar hasta las 18 h del día anterior. Quien llame más tarde solo encuentra lo que quede en el mostrador.",
+      "tags": ["encargos", "horario", "recogida"],
+      "created": "2026-03-02"
+    },
+    {
+      "id": "es-e03",
+      "project": "weather-station",
+      "title": "Pluviómetro: calibrar la cubeta cada año",
+      "body": "La cubeta basculante del pluviómetro se revisa cada primavera con 100 mililitros de agua de referencia. Si se desvía más de un cinco por ciento, se cambia la cubeta.",
+      "tags": ["pluviómetro", "calibración", "mantenimiento"],
+      "created": "2026-03-20"
+    },
+    {
+      "id": "es-e04",
+      "project": "choir-site",
+      "title": "Plan de ensayos de otoño: cuerdas por separado",
+      "body": "En otoño, sopranos y contraltos ensayan por separado en la primera hora; tenores y bajos, después. El horario está en la sala de ensayo y en la web.",
+      "tags": ["ensayos", "cuerdas", "otoño"],
+      "created": "2026-08-25"
+    },
+    {
+      "id": "es-e05",
+      "project": "port-booking",
+      "title": "Amarre según eslora y calado",
+      "body": "Al reservar se tienen en cuenta la eslora y el calado del barco; la manga no cuenta. Las embarcaciones de más de doce metros solo tienen sitio en el pantalán este. Con un calado superior a 2,20 metros hace falta el visto bueno de la capitanía.",
+      "tags": ["amarre", "eslora", "calado"],
+      "created": "2026-04-02"
+    },
+    {
+      "id": "es-e06",
+      "project": "bakery",
+      "title": "La masa madre se alimenta dos veces al día",
+      "body": "La masa madre se alimenta a las 6 y a las 18 h con harina y agua. Con calor en verano se añade una tercera alimentación a las 12 h, porque si no fermenta demasiado deprisa.",
+      "tags": ["masa madre", "alimentación", "obrador"],
+      "created": "2026-01-18"
+    },
+    {
+      "id": "es-e07",
+      "project": "weather-station",
+      "title": "Receptor de radio en el salón, no en el armario",
+      "body": "El receptor tiene que estar al aire libre en una zona despejada. Dentro del armario o detrás de metal se cortaba la conexión con la estación exterior. En la prueba, dentro del armario solo llegó el 40 por ciento de los paquetes.",
+      "tags": ["radio", "receptor", "ubicación"],
+      "created": "2026-05-11"
+    },
+    {
+      "id": "es-e08",
+      "project": "choir-site",
+      "title": "La cuota se cobra en enero por domiciliación",
+      "body": "La cuota anual se cobra en enero mediante domiciliación bancaria. Quien comunique un cambio antes del 15 de diciembre pagará ya el nuevo importe el año siguiente.",
+      "tags": ["cuota", "domiciliación", "socios"],
+      "created": "2026-01-06"
+    },
+    {
+      "id": "es-e09",
+      "project": "port-booking",
+      "title": "Catorce amarres en el pantalán este",
+      "body": "En el pantalán este hay catorce amarres para barcos de hasta doce metros; en el oeste, veinte para embarcaciones más pequeñas. La ocupación aparece en el tablero de la puerta del puerto.",
+      "tags": ["amarre", "pantalán este", "capacidad"],
+      "created": "2026-02-06"
+    },
+    {
+      "id": "es-e10",
+      "project": "bakery",
+      "title": "Curso de panadería casera para principiantes en marzo",
+      "body": "El curso de pan para principiantes se imparte en marzo, los sábados por la mañana, con un máximo de ocho plazas. Quien cancele debe avisar con una semana de antelación, o se cobra la plaza.",
+      "tags": ["curso", "pan", "principiantes"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "es-e11",
+      "project": "weather-station",
+      "title": "Anemómetro: al menos dos metros de antenas y bordes",
+      "body": "El anemómetro se coloca a dos metros como mínimo de antenas y aleros, porque si no las ráfagas se miden mal. La altura de montaje es de 1,5 metros por encima del tejado.",
+      "tags": ["anemómetro", "montaje", "error de medida"],
+      "created": "2026-03-16"
+    },
+    {
+      "id": "es-e12",
+      "project": "choir-site",
+      "title": "Llave de la sala de ensayo solo para junta y dirección",
+      "body": "La llave de la sala de ensayo solo la tienen la junta directiva y la dirección del coro. Quien la necesite avisa en secretaría, y la entrega se apunta en el cuaderno.",
+      "tags": ["llave", "sala de ensayo", "acceso"],
+      "created": "2026-04-21"
+    },
+    {
+      "id": "es-e13",
+      "project": "port-booking",
+      "title": "Luz y agua dulce en el amarre: cuatro euros al día",
+      "body": "La conexión de electricidad y agua dulce cuesta cuatro euros al día por amarre. El cobro se hace con la tarjeta de acceso del pantalán.",
+      "tags": ["electricidad", "agua", "tarifas"],
+      "created": "2026-05-04"
+    },
+    {
+      "id": "es-e14",
+      "project": "bakery",
+      "title": "Pan con trigo a granel: etiqueta de gluten",
+      "body": "Todo lo que lleve trigo o espelta y se venda a granel lleva un cartel con la indicación de gluten. La lista de ingredientes de cada producto está en la vitrina.",
+      "tags": ["etiquetado", "alérgenos", "venta"],
+      "created": "2026-06-01"
+    },
+    {
+      "id": "es-e15",
+      "project": "weather-station",
+      "title": "Medición cada diez minutos, radio cada hora",
+      "body": "La estación mide cada diez minutos y cada hora envía un paquete con seis mediciones. Así la batería aguanta más de dos semanas con heladas.",
+      "tags": ["intervalo", "radio", "batería"],
+      "created": "2026-03-09"
+    },
+    {
+      "id": "es-e16",
+      "project": "choir-site",
+      "title": "Sesiones de prueba para nuevas voces en mayo",
+      "body": "Las sesiones de prueba para voces nuevas son en mayo, tres veces al mes y siempre los miércoles. No hace falta tener experiencia previa.",
+      "tags": ["sesión de prueba", "nuevos socios"],
+      "created": "2026-04-10"
+    },
+    {
+      "id": "es-e17",
+      "project": "port-booking",
+      "title": "Señal del 30 por ciento, pago en siete días",
+      "body": "Al reservar se cobra una señal del 30 por ciento de la tarifa del amarre. El dinero tiene que estar en la cuenta en un plazo de siete días; si no, el amarre se libera.",
+      "tags": ["señal", "pago", "reserva"],
+      "created": "2026-02-03",
+      "validFrom": "2026-02-03"
+    },
+    {
+      "id": "es-e18",
+      "project": "bakery",
+      "title": "Borrar datos de encargos a los 90 días",
+      "body": "Nombre y teléfono de los encargos se eliminan 90 días después de la recogida. Después, la lista de pedidos de la caja solo guarda cantidades de producto.",
+      "tags": ["protección de datos", "encargos", "plazo de borrado"],
+      "created": "2026-06-14"
+    },
+    {
+      "id": "es-e19",
+      "project": "weather-station",
+      "title": "Revisar la toma de tierra antes de la temporada de tormentas",
+      "body": "La pica de tierra del mástil se mide cada abril, antes de la temporada de tormentas. Si la resistencia supera los diez ohmios, un electricista debe revisarla antes de volver a conectar la estación.",
+      "tags": ["toma de tierra", "rayos", "mantenimiento"],
+      "created": "2026-03-27"
+    },
+    {
+      "id": "es-e20",
+      "project": "choir-site",
+      "title": "Los datos de inscripción se borran a los dos años",
+      "body": "Los datos del formulario de inscripción a las sesiones de prueba se borran dos años después del último contacto. La lista de correo no cambia hasta que la persona se da de baja.",
+      "tags": ["protección de datos", "plazo de borrado", "inscripción"],
+      "created": "2026-05-30"
+    },
+    {
+      "id": "es-e21",
+      "project": "port-booking",
+      "title": "Estancias de visita de al menos tres noches",
+      "body": "Los amarres de visita solo se asignan para un mínimo de tres noches. Las estancias más cortas requieren acuerdo previo con la capitanía.",
+      "tags": ["amarre de visita", "estancia", "duración mínima"],
+      "created": "2026-01-10",
+      "validFrom": "2026-01-10"
+    },
+    {
+      "id": "es-e22",
+      "project": "bakery",
+      "title": "Encargos para festivos con una semana de antelación",
+      "body": "Los roscones de Reyes, los panes de San Martín y el pan de Pascua para festivos hay que encargarlos hasta una semana antes del día. Después solo se vende a quien pase por la tienda, sin garantía.",
+      "tags": ["festivo", "encargos", "temporada"],
+      "created": "2026-10-02"
+    },
+    {
+      "id": "es-e23",
+      "project": "weather-station",
+      "title": "La batería aguanta doce horas sin red",
+      "body": "Con un corte de luz, la estación funciona doce horas con la batería. Después desconecta la radio hasta que vuelva la tensión.",
+      "tags": ["corte de luz", "batería", "suministro"],
+      "created": "2026-07-07"
+    },
+    {
+      "id": "es-e24",
+      "project": "choir-site",
+      "title": "Viaje del coro en septiembre: cuarenta plazas",
+      "body": "El viaje del coro en septiembre tiene cuarenta plazas. La inscripción es hasta finales de junio y la cuota de participación se paga dos semanas después de inscribirse.",
+      "tags": ["viaje", "inscripción", "excursión"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "es-e25",
+      "project": "port-booking",
+      "title": "Estancias de visita desde dos noches",
+      "body": "Desde el verano bastan dos noches para los amarres de visita. Se elimina la norma de tres noches; las excepciones para los amarres de invierno siguen igual.",
+      "tags": ["amarre de visita", "estancia", "duración mínima"],
+      "created": "2026-06-28",
+      "validFrom": "2026-07-01",
+      "supersedes": "es-e21"
+    },
+    {
+      "id": "es-e26",
+      "project": "bakery",
+      "title": "La harina del molino solo para pan",
+      "body": "La harina del molino del patio solo se usa para pan, no para bollería. Para repostería seguimos con harina de trigo de fuerza tipo 405 de distribuidor.",
+      "tags": ["harina", "receta", "ingredientes"],
+      "created": "2026-02-22"
+    },
+    {
+      "id": "es-e27",
+      "project": "weather-station",
+      "title": "Sensor de humedad: cambio cada dos años",
+      "body": "El sensor de humedad envejece, así que se cambia cada dos años aunque siga midiendo. El presupuesto de la estación cubre el coste.",
+      "tags": ["humedad", "recambio", "presupuesto"],
+      "created": "2026-04-29"
+    },
+    {
+      "id": "es-e28",
+      "project": "choir-site",
+      "title": "Calentamiento antes de cada concierto: veinte minutos",
+      "body": "Antes de cada concierto se calienta la voz durante veinte minutos: primero ejercicios de respiración y luego escalas. Quien llegue tarde se une en el vestíbulo.",
+      "tags": ["calentamiento", "concierto", "voz"],
+      "created": "2026-09-09"
+    },
+    {
+      "id": "es-e29",
+      "project": "port-booking",
+      "title": "Fiesta del puerto: pantalán oeste libre hasta el domingo",
+      "body": "Durante la fiesta del puerto, en agosto, los amarres del pantalán oeste quedan libres hasta el domingo a mediodía. Las reservas que no encajen se trasladan.",
+      "tags": ["fiesta", "pantalán oeste", "cierre"],
+      "created": "2026-06-03"
+    },
+    {
+      "id": "es-e30",
+      "project": "bakery",
+      "title": "Venta de pan hasta las 17 h",
+      "body": "La venta de pan termina a las 17 h, para que los estantes queden vacíos a tiempo para el día siguiente. El pan del día anterior no se vende.",
+      "tags": ["horario", "venta de pan"],
+      "created": "2026-01-05",
+      "validFrom": "2026-01-05"
+    },
+    {
+      "id": "es-e31",
+      "project": "weather-station",
+      "title": "Estación en el lado sur del cobertizo",
+      "body": "La estación está en el lado sur del cobertizo, a dos metros del suelo. Así el sol no falsea la lectura del sensor de temperatura.",
+      "tags": ["ubicación", "temperatura", "instalación"],
+      "created": "2026-01-22"
+    },
+    {
+      "id": "es-e32",
+      "project": "choir-site",
+      "title": "Vestimenta de concierto: negro con lazo blanco",
+      "body": "En los conciertos todos vamos de negro y el lazo es blanco. Los zapatos también negros, nada de zapatillas deportivas.",
+      "tags": ["concierto", "vestimenta", "normas"],
+      "created": "2026-02-18"
+    },
+    {
+      "id": "es-e33",
+      "project": "port-booking",
+      "title": "Invernada: baja antes del 31 de octubre",
+      "body": "Quien deje el barco en el puerto durante el invierno tiene que darse de baja antes del 31 de octubre. Después, el amarre se considera ocupado y se cobra.",
+      "tags": ["invernada", "baja", "plazos"],
+      "created": "2026-10-04"
+    },
+    {
+      "id": "es-e34",
+      "project": "bakery",
+      "title": "Venta de pan hasta las 18 h",
+      "body": "El horario de venta se amplió hasta las 18 h, porque aumenta la clientela de la tarde. El pan del día anterior sigue sin venderse, salvo los panecillos.",
+      "tags": ["horario", "venta de pan"],
+      "created": "2026-08-20",
+      "validFrom": "2026-09-01",
+      "supersedes": "es-e30"
+    },
+    {
+      "id": "es-e35",
+      "project": "weather-station",
+      "title": "Transmisión de datos por WiFi",
+      "body": "La estación envía sus datos por WiFi al router de casa. En el sótano, con señal débil, la conexión se corta.",
+      "tags": ["transmisión", "wifi", "red"],
+      "created": "2026-03-01",
+      "validFrom": "2026-03-01"
+    },
+    {
+      "id": "es-e36",
+      "project": "choir-site",
+      "title": "Formación vocal una vez al mes con invitada",
+      "body": "Una vez al mes viene una profesora de técnica vocal al ensayo, pagada con la caja del coro. Las fechas están publicadas en la web.",
+      "tags": ["técnica vocal", "fechas", "caja"],
+      "created": "2026-03-14"
+    },
+    {
+      "id": "es-e37",
+      "project": "port-booking",
+      "title": "Contadores de luz del pantalán: lectura a fin de mes",
+      "body": "Los contadores de luz de los pantalanes se leen el último día del mes. Las cifras van directamente a contabilidad.",
+      "tags": ["luz", "contador", "facturación"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "es-e38",
+      "project": "bakery",
+      "title": "Huevos para tartas solo de gallinas camperas",
+      "body": "Desde abril, los huevos para la repostería vienen solo de gallinas camperas de una granja del pueblo vecino. Los justificantes de entrega se archivan cada mes.",
+      "tags": ["huevos", "ingredientes", "proveedor"],
+      "created": "2026-03-09"
+    },
+    {
+      "id": "es-e39",
+      "project": "weather-station",
+      "title": "Transmisión de datos por radio LoRa",
+      "body": "Desde junio, la estación envía por radio LoRa a la pasarela de la torre, porque el WiFi del sótano era demasiado débil. La pasarela funciona con energía solar.",
+      "tags": ["transmisión", "lora", "radio"],
+      "created": "2026-06-15",
+      "validFrom": "2026-06-15",
+      "supersedes": "es-e35"
+    },
+    {
+      "id": "es-e40",
+      "project": "choir-site",
+      "title": "Fotos de grupo en la web solo con permiso",
+      "body": "Las fotos de socios solo aparecen en la web con autorización por escrito. Las fotos de grupo tomadas en la sala de ensayo quedan fuera si nadie es reconocible.",
+      "tags": ["fotos", "autorización", "protección de datos"],
+      "created": "2026-05-18"
+    },
+    {
+      "id": "es-e41",
+      "project": "port-booking",
+      "title": "Amarres fijos pagan al inicio del año",
+      "body": "Los amarres fijos reciben la factura el primer día laborable del año, con 30 días de plazo. Los recordatorios de pago salen a los 45 días.",
+      "tags": ["amarre fijo", "factura", "reclamación"],
+      "created": "2026-01-03"
+    },
+    {
+      "id": "es-e42",
+      "project": "bakery",
+      "title": "Máquina de café del local retirada",
+      "body": "La máquina de café del local dejó de funcionar. Los clientes reciben café de filtro en vaso, y la oferta se revisa cada mes.",
+      "tags": ["café", "local", "oferta"],
+      "created": "2026-07-21"
+    },
+    {
+      "id": "es-e43",
+      "project": "weather-station",
+      "title": "Sensores de repuesto guardados secos en el armario",
+      "body": "Dos sensores de repuesto están guardados secos en el armario, en su embalaje original. Así, una avería en fin de semana se arregla rápido.",
+      "tags": ["repuestos", "almacenaje", "mantenimiento"],
+      "created": "2026-09-18"
+    },
+    {
+      "id": "es-e44",
+      "project": "choir-site",
+      "title": "Ensayos de Adviento cambiados",
+      "body": "En Adviento no hay ensayo los martes, y en su lugar se hace uno extra el sábado a las 10 h.",
+      "tags": ["ensayos", "adviento", "fechas"],
+      "created": "2026-11-02"
+    },
+    {
+      "id": "es-e45",
+      "project": "port-booking",
+      "title": "Rampa de botadura solo con formación de la capitanía",
+      "body": "La rampa de botadura la abre la capitanía. Quien quiera botar por su cuenta necesita cita y una formación previa.",
+      "tags": ["rampa", "formación", "puerto"],
+      "created": "2026-04-16"
+    },
+    {
+      "id": "es-e46",
+      "project": "bakery",
+      "title": "Tartas de boda con tres semanas de margen",
+      "body": "Las tartas de boda se encargan con tres semanas de antelación, por escrito y con foto del diseño. No aceptamos pedidos de última hora.",
+      "tags": ["tarta", "encargo", "antelación"],
+      "created": "2026-05-07"
+    },
+    {
+      "id": "es-e47",
+      "project": "weather-station",
+      "title": "Protector de radiación renovado cada primavera",
+      "body": "El protector de radiación del sensor de temperatura se cambia cada primavera, porque las lamas amarillean y falsean la medida.",
+      "tags": ["protector de radiación", "temperatura", "mantenimiento"],
+      "created": "2026-03-31"
+    },
+    {
+      "id": "es-e48",
+      "project": "choir-site",
+      "title": "Repertorio del concierto de primavera",
+      "body": "El concierto de primavera incluye canciones del romanticismo y un bloque de gospel. La lista la aprobó el comité del coro.",
+      "tags": ["concierto", "repertorio", "comité"],
+      "created": "2026-10-20"
+    },
+    {
+      "id": "es-e49",
+      "project": "port-booking",
+      "title": "Tarjeta de acceso nueva por 25 euros si se pierde",
+      "body": "Las tarjetas de acceso perdidas se reponen por 25 euros. La antigua se bloquea enseguida para que nadie cargue luz con ella.",
+      "tags": ["tarjeta", "pérdida", "tarifas"],
+      "created": "2026-08-03"
+    },
+    {
+      "id": "es-e50",
+      "project": "bakery",
+      "title": "Reparto a las cafeterías hasta las nueve",
+      "body": "El reparto a las cafeterías se hace entre las 6 y las 9 h. Quien pida más tarde recibe una segunda ruta por la tarde.",
+      "tags": ["reparto", "cafeterías", "ruta"],
+      "created": "2026-06-08"
+    },
+    {
+      "id": "es-e51",
+      "project": "weather-station",
+      "title": "Pendiente del terreno anotada en el acta",
+      "body": "La pendiente del terreno en la ladera se anota en el acta, porque afecta a la medida del viento. Las mediciones en la ladera solo valen tras compararlas con el punto llano.",
+      "tags": ["ubicación", "ladera", "acta"],
+      "created": "2026-02-11"
+    },
+    {
+      "id": "es-e52",
+      "project": "choir-site",
+      "title": "Fin de semana del coro solo por el formulario en línea",
+      "body": "El fin de semana del coro, en mayo, solo se inscribe por el formulario en línea. No aceptamos inscripciones por teléfono.",
+      "tags": ["fin de semana", "inscripción", "formulario"],
+      "created": "2026-02-09"
+    },
+    {
+      "id": "es-e53",
+      "project": "port-booking",
+      "title": "Tasa del puerto para visitantes de un día: ocho euros",
+      "body": "Los visitantes de un día pagan ocho euros en la máquina junto a la puerta del puerto. Quien se quede más de 24 horas tiene que reservar un amarre.",
+      "tags": ["visitantes", "tasas", "máquina"],
+      "created": "2026-04-11"
+    },
+    {
+      "id": "es-e54",
+      "project": "bakery",
+      "title": "Bolsas de papel en lugar de plástico desde mayo",
+      "body": "Desde mayo solo hay bolsas de papel. Las de plástico se entregan solo si se piden y cuestan diez céntimos de fianza.",
+      "tags": ["envase", "bolsas", "medio ambiente"],
+      "created": "2026-05-21"
+    },
+    {
+      "id": "es-e55",
+      "project": "weather-station",
+      "title": "Cables por tubo metálico contra martas",
+      "body": "Los cables van por tubo metálico para que las martas y los ratones no lleguen a la línea. Los tubos se revisan en otoño.",
+      "tags": ["cables", "protección", "mantenimiento"],
+      "created": "2026-10-12"
+    },
+    {
+      "id": "es-e56",
+      "project": "choir-site",
+      "title": "Entradas sueltas solo en taquilla la noche del concierto",
+      "body": "Las entradas sueltas para los conciertos solo se venden en taquilla, desde 45 minutos antes del inicio. La venta anticipada ya ha terminado.",
+      "tags": ["entradas", "concierto", "taquilla"],
+      "created": "2026-11-05"
+    },
+    {
+      "id": "es-e57",
+      "project": "port-booking",
+      "title": "Los pantalanes se revisan cada primavera",
+      "body": "Los pantalanes se revisan cada primavera por si hay daños. Los tramos cerrados se anuncian en la puerta del puerto hasta que termine la reparación.",
+      "tags": ["pantalanes", "mantenimiento", "cierre"],
+      "created": "2026-03-05"
+    },
+    {
+      "id": "es-e58",
+      "project": "bakery",
+      "title": "Masa demasiado ácida tras la noche en frío",
+      "body": "Situación: la masa estuvo más de 48 horas en la nevera y salió demasiado ácida. Acción: el reposo se limitó a 36 horas. Resultado: no hubo más quejas en otoño. Lección: pasadas 36 horas la masa se tira o se prepara de nuevo.",
+      "tags": ["masa", "nevera", "lección"],
+      "created": "2026-08-18"
+    },
+    {
+      "id": "es-e59",
+      "project": "weather-station",
+      "title": "Un rayo destruye el cable de la antena",
+      "body": "Situación: en julio cayó un rayo en el mástil y destruyó el cable de la antena. Acción: se cambió el cable. Resultado: tres días sin datos. Lección: la protección contra sobretensiones en la línea de la antena es obligatoria.",
+      "tags": ["rayo", "antena", "lección"],
+      "created": "2026-07-28"
+    },
+    {
+      "id": "es-e60",
+      "project": "choir-site",
+      "title": "Archivo de partituras digitalizado",
+      "body": "Todas las partituras hasta 2010 están digitalizadas y se pueden consultar en la zona de socios de la web. Las voces impresas solo se siguen usando para las obras nuevas.",
+      "tags": ["partituras", "archivo", "digital"],
+      "created": "2026-12-02"
+    }
+  ],
+  "queries": [
+    {"id": "es-q01", "project": "port-booking", "text": "¿Cuándo es gratis la cancelación de un amarre?", "kind": "same-words", "expected": ["es-e01"], "split": "tune"},
+    {"id": "es-q02", "project": "bakery", "text": "¿Hasta qué hora se pueden hacer encargos el día anterior?", "kind": "same-words", "expected": ["es-e02"], "split": "tune"},
+    {"id": "es-q03", "project": "weather-station", "text": "¿Cada cuánto hay que calibrar el pluviómetro?", "kind": "same-words", "expected": ["es-e03"], "split": "tune"},
+    {"id": "es-q04", "project": "choir-site", "text": "¿Cómo se reparten los ensayos de otoño entre cuerdas?", "kind": "same-words", "expected": ["es-e04"], "split": "eval"},
+    {"id": "es-q05", "project": "port-booking", "text": "¿Qué amarre corresponde según la eslora y el calado?", "kind": "same-words", "expected": ["es-e05"], "split": "eval"},
+    {"id": "es-q06", "project": "bakery", "text": "¿Cuándo hay que alimentar las masas madres?", "kind": "inflection-typo", "expected": ["es-e06"], "split": "tune"},
+    {"id": "es-q07", "project": "weather-station", "text": "¿Puede estar el receptr en el armario?", "kind": "inflection-typo", "expected": ["es-e07"], "split": "tune"},
+    {"id": "es-q08", "project": "choir-site", "text": "¿Cuándo se cobran las cuotas de los socios?", "kind": "inflection-typo", "expected": ["es-e08"], "split": "eval"},
+    {"id": "es-q09", "project": "port-booking", "text": "¿Cuántos amrres hay en el pantalán este?", "kind": "inflection-typo", "expected": ["es-e09"], "split": "eval"},
+    {"id": "es-q10", "project": "bakery", "text": "¿Cuándo hay curso de panadería para principantes?", "kind": "inflection-typo", "expected": ["es-e10"], "split": "eval"},
+    {"id": "es-q11", "project": "weather-station", "text": "¿A qué distancia de la antena puede ir el aparato que mide el viento?", "kind": "other-words", "expected": ["es-e11"], "split": "tune"},
+    {"id": "es-q12", "project": "choir-site", "text": "¿Quién puede entrar al local donde practicamos los sábados?", "kind": "other-words", "expected": ["es-e12"], "split": "tune"},
+    {"id": "es-q13", "project": "port-booking", "text": "¿Cuánto se paga al día por la corriente y el agua potable en el muelle?", "kind": "other-words", "expected": ["es-e13"], "split": "tune"},
+    {"id": "es-q14", "project": "bakery", "text": "¿Tengo que indicar algo especial en los productos con cereales si los vendo sueltos?", "kind": "other-words", "expected": ["es-e14"], "split": "eval"},
+    {"id": "es-q15", "project": "weather-station", "text": "¿Con qué frecuencia se comunica el aparato con la central?", "kind": "other-words", "expected": ["es-e15"], "split": "eval"},
+    {"id": "es-q16", "project": "bakery", "text": "¿Cuánto es la señal y hasta cuándo hay que pagarla?", "kind": "other-project", "expected": ["es-e17"], "split": "tune"},
+    {"id": "es-q17", "project": "weather-station", "text": "¿Cuánto tiempo guardamos los datos de medición antes de borrarlos?", "kind": "other-project", "expected": ["es-e20"], "split": "tune"},
+    {"id": "es-q18", "project": "choir-site", "text": "¿Con cuánta antelación hay que encargar los roscones de Reyes?", "kind": "other-project", "expected": ["es-e22"], "split": "eval"},
+    {"id": "es-q19", "project": "port-booking", "text": "¿Cuánto aguanta la energía de reserva si se va la luz en el muelle?", "kind": "other-project", "expected": ["es-e23"], "split": "eval"},
+    {"id": "es-q20", "project": "choir-site", "text": "¿Cada cuánto se sustituye el afinador del coro?", "kind": "other-project", "expected": ["es-e27"], "split": "eval"},
+    {"id": "es-q21", "project": "port-booking", "text": "¿Cuántas noches hay que quedarse como mínimo en el amarre de visita?", "kind": "changed-decision", "expected": ["es-e21"], "asOf": "2026-03-15", "split": "tune"},
+    {"id": "es-q22", "project": "port-booking", "text": "¿Cuántas noches hacen falta como mínimo para un amarre de visita?", "kind": "changed-decision", "expected": ["es-e25"], "split": "tune"},
+    {"id": "es-q23", "project": "bakery", "text": "¿Hasta qué hora se vende pan hoy?", "kind": "changed-decision", "expected": ["es-e30"], "asOf": "2026-05-20", "split": "tune"},
+    {"id": "es-q24", "project": "weather-station", "text": "¿Cómo se transmiten los datos de la estación?", "kind": "changed-decision", "expected": ["es-e35"], "asOf": "2026-06-10", "split": "eval"},
+    {"id": "es-q25", "project": "weather-station", "text": "¿Por qué medio llegan los datos del sensor a la base?", "kind": "changed-decision", "expected": ["es-e39"], "split": "eval"},
+    {"id": "es-q26", "project": "port-booking", "text": "¿Pueden los barcos dormir de noche con el motor en marcha?", "kind": "no-answer", "expected": [], "split": "tune"},
+    {"id": "es-q27", "project": "bakery", "text": "¿Qué seguro necesitan los repartidores de la furgoneta?", "kind": "no-answer", "expected": [], "split": "tune"},
+    {"id": "es-q28", "project": "weather-station", "text": "¿Cómo se calienta el sensor en invierno para que no se hiele?", "kind": "no-answer", "expected": [], "split": "eval"},
+    {"id": "es-q29", "project": "choir-site", "text": "¿Puede el coro pedir donativos en el mercadillo de Navidad?", "kind": "no-answer", "expected": [], "split": "eval"},
+    {"id": "es-q30", "project": "port-booking", "text": "¿Hay descuento para los residentes fijos en invierno?", "kind": "no-answer", "expected": [], "split": "eval"}
+  ]
+}

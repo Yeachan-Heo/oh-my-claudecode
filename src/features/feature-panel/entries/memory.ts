@@ -896,6 +896,10 @@ const memory: GroupFile = {
   ],
   internal: [
     {
+      name: 'OMC_MEMORY',
+      reason: 'Umbrella switch read by scripts/lib/memory-switch.cjs: with it set to 1, the index, recall, recall search, wiki history and off-record commands are on unless their own variable is set. No panel entry shows it yet; the panel lists the single switches.',
+    },
+    {
       name: 'OMC_RECALL_WORKER',
       reason: 'Set to 1 by the recall worker process itself (src/hooks/memory-recall/async.ts); users do not set it.',
     },
