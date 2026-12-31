@@ -42,6 +42,11 @@ describe('createPrWatchDaemonEnv', () => {
     expect(env).not.toHaveProperty('NoDefaultCurrentDirectoryInExePath');
   });
 
+  it('keeps OMC_DAEMON_HANDOFF, so a successor can hand off again', () => {
+    const env = onPlatform('linux', () => createPrWatchDaemonEnv({ ...SOURCE, OMC_DAEMON_HANDOFF: '1' }));
+    expect(env.OMC_DAEMON_HANDOFF).toBe('1');
+  });
+
   it('keeps the Windows exe-search guard in the child environment', () => {
     const env = onPlatform('win32', () => createPrWatchDaemonEnv(SOURCE));
     expect(env.NoDefaultCurrentDirectoryInExePath).toBe('1');

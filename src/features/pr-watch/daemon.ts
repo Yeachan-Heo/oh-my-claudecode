@@ -3,8 +3,8 @@
  * Delivery is not here: the hooks and the wake script claim the pending events (store.ts claimPending).
  */
 
-import { execFile, execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
@@ -12,8 +12,16 @@ import { childEnv } from '../../utils/windows-search.js';
 import { createBudgetGate, parseRateLimit, type BudgetGate } from './budget.js';
 import { commentsEvents, fetchPrComments, isGapExceeded, type CommentRead } from './comments.js';
 import { fetchPrFacts, runGh, type GhRunner } from './gh.js';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
-import { RUNNING_VERSION } from '../../lib/daemon-code.js';
+import {
+  loadsInChild,
+  nextDaemonCode,
+  RUNNING_VERSION,
+  rejectDaemonCode,
+  watchSuccessor,
+  type DaemonCode,
+} from '../../lib/daemon-code.js';
 import { listRecords, mutateRecord, prWatchRoot, type PrKey, type PrWatchRecord } from './store.js';
 import { transitionPr } from './transitions.js';
 
@@ -52,7 +60,7 @@ const LOG_FILE = 'daemon.log';
 const SEEN_KEYS_KEEP = 2000;
 const DAEMON_ENV_ALLOWLIST = [
   'PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'SystemRoot', 'SYSTEMROOT',
-  'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'OMC_HOME',
+  'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'OMC_HOME', 'OMC_DAEMON_HANDOFF',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
   'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GH_HOST', 'GH_CONFIG_DIR',
   'OMC_PR_WATCH', 'OMC_PR_WATCH_LIMIT', 'OMC_PR_WATCH_BUDGET_RESERVE', 'OMC_PR_WATCH_CYCLE_MS', 'OMC_PR_WATCH_WAKE_MAX_MS',
@@ -198,6 +206,7 @@ export async function runDaemonLoop(root: string, env: NodeJS.ProcessEnv): Promi
     log: (entry) => appendDaemonLog(root, entry),
   };
   for (;;) {
+    if (await handOffToNewerCode(root, env)) return;
     let delay = config.cycleMs;
     try {
       await runPrWatchCycle(ctx, state);
@@ -208,6 +217,69 @@ export async function runDaemonLoop(root: string, env: NodeJS.ProcessEnv): Promi
       ctx.log({ event: 'cycle_failed', error: error instanceof Error ? error.message : String(error), retryMs: delay });
     }
     await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
+/** The daemon module of an installed OMC root, the file the start path imports from dist/. */
+function daemonModulePath(root: string): string {
+  return join(root, 'dist', 'features', 'pr-watch', 'daemon.js');
+}
+
+/**
+ * Hands the watch to newer installed code when OMC_DAEMON_HANDOFF=1 announces it. Returns true when this process must stop:
+ * its successor is up, or someone stopped the successor on purpose. A failing check is logged and the loop goes on.
+ */
+export async function handOffToNewerCode(root: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const next = nextDaemonCode();
+  if (next === null) return false;
+  try {
+    return await handOff(root, env, next);
+  } catch (error) {
+    appendDaemonLog(root, { event: 'handoff_failed', version: next.version, error: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
+}
+
+/**
+ * Starts the successor from the newer code while the start lock is held, so no second start runs meanwhile. The successor's
+ * PID and version replace this process's record while the successor is watched. A successor that fails gives this process's
+ * record back and the loop goes on. The pending events live in the PR records and are not touched here.
+ */
+async function handOff(root: string, env: NodeJS.ProcessEnv, next: DaemonCode): Promise<boolean> {
+  const modulePath = daemonModulePath(next.root);
+  if (!(await loadsInChild(modulePath))) {
+    appendDaemonLog(root, { event: 'handoff_skipped', version: next.version, reason: 'does not load' });
+    rejectDaemonCode(next.version);
+    return false;
+  }
+  const ownStartToken = processStartToken(process.pid);
+  if (ownStartToken === undefined) {
+    appendDaemonLog(root, { event: 'handoff_skipped', version: next.version, reason: 'own start time is unreadable' });
+    return false;
+  }
+  const lock = acquireFileLockSync(join(root, START_LOCK_FILE));
+  // A start is spawning a daemon now: the next pass checks again.
+  if (lock === null) return false;
+  try {
+    const child = launchDaemon(root, env, modulePath);
+    const pid = child.pid;
+    const startToken = pid === undefined ? undefined : processStartToken(pid);
+    if (pid !== undefined && startToken !== undefined) {
+      writePidRecord(root, { pid, startToken, version: next.version });
+      if ((await watchSuccessor(child)) !== 'failed') {
+        appendDaemonLog(root, { event: 'handoff_moved', from: RUNNING_VERSION, to: next.version, pid });
+        return true;
+      }
+    } else {
+      // Without a start time the successor cannot be identified later, so it is not kept.
+      child.kill();
+    }
+    writePidRecord(root, { pid: process.pid, startToken: ownStartToken, version: RUNNING_VERSION });
+    rejectDaemonCode(next.version);
+    appendDaemonLog(root, { event: 'handoff_failed', version: next.version });
+    return false;
+  } finally {
+    releaseFileLockSync(lock);
   }
 }
 
@@ -300,9 +372,8 @@ export function startPrWatchDaemon(root: string, env: NodeJS.ProcessEnv, options
   }
 }
 
-function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath?: string }): DaemonResult {
-  if (prWatchDaemonStatus(root).running) return { success: false, message: 'pr-watch daemon is already running' };
-  const modulePath = options.modulePath ?? resolveDaemonModulePath(fileURLToPath(import.meta.url), ['features', 'pr-watch', 'daemon.js']);
+/** Starts the daemon module at `modulePath` as a detached process. A failed spawn is reported by the missing pid, not thrown. */
+function launchDaemon(root: string, env: NodeJS.ProcessEnv, modulePath: string): ChildProcess {
   const script = `import(${JSON.stringify(pathToFileURL(modulePath).href)})`
     + '.then((m) => m.runDaemonProcess()).catch((error) => { console.error(error); process.exit(1); });';
   const child = spawn(process.execPath, ['-e', script], {
@@ -311,7 +382,21 @@ function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath
     cwd: root,
     env: createPrWatchDaemonEnv(env),
   });
+  // Without a listener a failed spawn would throw its 'error' event into the caller.
+  child.on('error', () => {});
   child.unref();
+  return child;
+}
+
+/** Writes the pid file atomically, so a status or stop read never sees half of it. */
+function writePidRecord(root: string, record: { pid: number; startToken: string; version?: string }): void {
+  atomicWriteFileSync(join(root, PID_FILE), JSON.stringify(record));
+}
+
+function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath?: string }): DaemonResult {
+  if (prWatchDaemonStatus(root).running) return { success: false, message: 'pr-watch daemon is already running' };
+  const modulePath = options.modulePath ?? resolveDaemonModulePath(fileURLToPath(import.meta.url), ['features', 'pr-watch', 'daemon.js']);
+  const child = launchDaemon(root, env, modulePath);
   if (child.pid === undefined) return { success: false, message: 'pr-watch daemon did not start' };
   const startToken = processStartToken(child.pid);
   if (startToken === undefined) {
@@ -320,7 +405,7 @@ function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath
   }
   // The version is recorded only while OMC_DAEMON_HANDOFF=1; the daemon runs this same code.
   const version = env.OMC_DAEMON_HANDOFF === '1' ? { version: RUNNING_VERSION } : {};
-  writeFileSync(join(root, PID_FILE), JSON.stringify({ pid: child.pid, startToken, ...version }), { mode: 0o600 });
+  writePidRecord(root, { pid: child.pid, startToken, ...version });
   return { success: true, message: `pr-watch daemon started (pid ${child.pid})`, pid: child.pid };
 }
 
