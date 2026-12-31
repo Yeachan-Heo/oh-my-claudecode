@@ -22,7 +22,7 @@ import {
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
-import { AST_GREP_INSTALL_COMMAND } from "../features/enclosing-symbol/index.js";
+import { AST_GREP_INSTALL_COMMAND, EMPTY_LEAF_KINDS } from "../features/enclosing-symbol/index.js";
 export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
 export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 
@@ -224,10 +224,11 @@ export function preProcessAstPattern(language: string, pattern: string): string 
 }
 
 // True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
+// The empty leaves of EMPTY_LEAF_KINDS are not MISSING tokens.
 function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
   if (node.kind() === "ERROR") return true;
   const children = node.children();
-  if (children.length === 0) return node.kind() !== "" && node.text() === "";
+  if (children.length === 0) return node.kind() !== "" && !EMPTY_LEAF_KINDS.has(node.kind()) && node.text() === "";
   return children.some(hasParseError);
 }
 

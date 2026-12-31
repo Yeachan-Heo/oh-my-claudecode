@@ -25,6 +25,7 @@ import {
 } from '../../scripts/lib/edit-apply.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
+import { EMPTY_LEAF_KINDS } from '../features/enclosing-symbol/index.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file (a Read shows it only with OMC_HASHLINE=1).
@@ -368,10 +369,6 @@ function langOrNull(parser: AstModule, language: string): AstLang | null {
     return null;
   }
 }
-
-// Leaf kinds that the grammar emits with no text where the source has none, such as the raw text of `<script></script>`.
-// Such a leaf is an empty token, not a MISSING token the parser inserted to recover.
-const EMPTY_LEAF_KINDS = new Set(['raw_text']);
 
 // True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
 // The root is not judged as a leaf: an empty file is a zero-width program node.
