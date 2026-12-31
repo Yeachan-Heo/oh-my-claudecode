@@ -612,4 +612,61 @@ describe('omc recover offers', () => {
     expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual(resumed ? [] : [expect.stringContaining('lead: skipped, stopped before the restart')]);
     expect(startedSessions(f)).toEqual(resumed ? ['omc-recover-lead', 'omc-recover-newer'] : ['omc-recover-newer']);
   });
+
+  it.each([
+    ['its team is active', { leader_session_id: 'lead', lifecycle_state: 'active' }, true],
+    ['its team is shutting down', { leader_session_id: 'lead', lifecycle_state: 'shutting_down' }, true],
+    ['its team was saved without a lifecycle', { leader_session_id: 'lead' }, true],
+    ['its team is stopped', { leader_session_id: 'lead', lifecycle_state: 'stopped' }, false],
+    ['another session leads the team', { leader_session_id: 'other', lifecycle_state: 'active' }, false],
+  ])('the age limits spare the leader of a team that omc team started: %s', async (_name, config, resumed) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'lead', {}, boot - 3600 - 31 * 60);
+    sessionRow(f, 'newer', {}, boot - 3600);
+    // A team directory without a config and a stray file are not teams.
+    mkdirSync(join(f.omcRoot, 'state', 'team', 'empty'), { recursive: true });
+    writeFileSync(join(f.omcRoot, 'state', 'team', 'notes.txt'), '');
+    mkdirSync(join(f.omcRoot, 'state', 'team', 'alpha'));
+    writeFileSync(join(f.omcRoot, 'state', 'team', 'alpha', 'config.json'), JSON.stringify(config));
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual(resumed ? [] : [expect.stringContaining('lead: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(resumed ? ['omc-recover-lead', 'omc-recover-newer'] : ['omc-recover-newer']);
+  });
+
+  it.each(['{', '[]', '{"leader_session_id":5}'])('auto resumes nothing while a team config is damaged: %s', async (text) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'lead', {}, boot - 25 * 3600);
+    mkdirSync(join(f.omcRoot, 'state', 'team', 'alpha'), { recursive: true });
+    writeFileSync(join(f.omcRoot, 'state', 'team', 'alpha', 'config.json'), text);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(1);
+    expect(auto.lines.at(-1)).toMatch(/^age cutoffs not available: .*; nothing resumed$/);
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it.each([
+    ['ralph-state.json', '{"active":"true"}', 'active'],
+    ['turn.json', '{"state":1}', 'state'],
+  ])('auto resumes nothing while %s of the newest session has a field of the wrong type', async (name, text, field) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'early', {}, boot - 2 * 3600);
+    const path = join(f.omcRoot, 'state', 'sessions', 'late', name);
+    writeFileSync(path, text);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(1);
+    expect(auto.lines).toEqual([expect.stringContaining(`could not be read: ${path}: not a valid state: ${field} is not a `), 'the scan is not complete; nothing resumed']);
+    expect(startedSessions(f)).toEqual([]);
+    expect(existsSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'))).toBe(false);
+  });
 });

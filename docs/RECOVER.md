@@ -68,9 +68,9 @@ omc recover dismiss --all
   `<global state root>/recover/age-cutoffs.json` when `auto` runs, so a later `auto` run still applies its cutoff after the newest
   session of that start has resumed and no longer appears in the scan. Each cutoff records the machine id and host name that wrote it and
   applies only there; a cutoff saved before these were stored still applies conservatively until it expires. A session that leads an active team (its `team-state.json`
-  is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
+  is `active: true`, or the config of a team that `omc team` started names it and is not `stopped`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 - `auto` resumes nothing when a file it needs exists but cannot be read or parsed: the project index, a run ledger, a mode or turn
-  state, a session record, or the time of a transcript. It names the file. A session it cannot see could be the newest of its start.
+  state (also when `active` or `state` has the wrong type), a team config, a session record, or the time of a transcript. It names the file. A session it cannot see could be the newest of its start.
   A session from before the restart whose host cannot be checked, or whose pid another live Claude process has now, is not resumed,
   but its activity counts for the 30-minute limit.
   A crash can cut off the last line of the index or a ledger: `auto` then names the line and stays off until that line is removed.
