@@ -1,16 +1,29 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { RUNNING_VERSION } from '../../lib/daemon-code.js';
+import {
+  loadsInChild,
+  nextDaemonCode,
+  RUNNING_VERSION,
+  rejectDaemonCode,
+  SERVICE_RESTART_EXIT,
+  serviceUpdate,
+  watchSuccessor,
+} from '../../lib/daemon-code.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
+import { saveGithubHandoff } from './github.js';
+import { createWatcher, type Watcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
 import { FatalWatchError } from './types.js';
 import type { SubscriptionState } from './websocket.js';
 
 const FOREGROUND_POLL_MS = 1000;
+/** A background process checks for newer installed code at most this often. */
+const CODE_CHECK_MS = 30_000;
+/** Set on the background process by spawnDetached; runForeground reads it once and removes it from the environment. */
+const DETACHED_ENV = 'OMC_DAEMON_DETACHED';
 
 export interface DaemonRecord {
   pid: number;
@@ -23,6 +36,12 @@ export interface DaemonRecord {
 
 /** Starts a detached child from argv and returns its pid. */
 export type SpawnFn = (argv: string[]) => number;
+
+/** The observer of this process. It is closed while a handoff moves the watch to newer code, then reopened or left closed. */
+interface Observer {
+  watcher: Watcher;
+  open: boolean;
+}
 
 /** The detached daemon's stdout and stderr. */
 export function eventWatchLogFile(): string {
@@ -99,22 +118,31 @@ export function runningDaemon(): DaemonRecord | null {
   return record !== null && isDaemonAlive(record) ? record : null;
 }
 
-const defaultSpawn: SpawnFn = (argv) => {
+/**
+ * Starts `argv` detached with its output appended to the event-watch log. The environment marks the process as the
+ * background daemon, the only one that moves to newer installed code.
+ */
+function spawnDetached(argv: string[]): ChildProcess {
   mkdirSync(dirname(eventWatchLogFile()), { recursive: true });
   const log = openSync(eventWatchLogFile(), 'a');
   try {
     const child = spawn(process.execPath, argv, {
       detached: true,
       stdio: ['ignore', log, log],
-      env: process.env,
+      env: { ...process.env, [DETACHED_ENV]: '1' },
       windowsHide: true,
     });
     child.unref();
-    if (child.pid === undefined) throw new Error('could not start the event-watch process');
-    return child.pid;
+    return child;
   } finally {
     closeSync(log);
   }
+}
+
+const defaultSpawn: SpawnFn = (argv) => {
+  const pid = spawnDetached(argv).pid;
+  if (pid === undefined) throw new Error('could not start the event-watch process');
+  return pid;
 };
 
 /** Starts the watcher in the background unless a live daemon exists. */
@@ -136,34 +164,154 @@ export function stopBackground(): 'stopped' | 'not-running' {
   return alive ? 'stopped' : 'not-running';
 }
 
+/** The entry point of an omc install's background code: `bridge/cli.cjs` under the install root. */
+function bridgeCli(root: string): string {
+  return join(root, 'bridge', 'cli.cjs');
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Whether this process is the background daemon. The variable is removed, so no later spawn inherits it by accident. */
+function takeDetachedFlag(): boolean {
+  const detached = process.env[DETACHED_ENV] === '1';
+  delete process.env[DETACHED_ENV];
+  return detached;
+}
+
+/** Saves the GitHub state for a successor and closes the observer, so the successor opens its own subscriptions. */
+async function closeObserver(observer: Observer): Promise<void> {
+  saveGithubHandoff();
+  observer.open = false;
+  await observer.watcher.close();
+}
+
+/** Service run: exits with SERVICE_RESTART_EXIT when the service would start newer code that loads. */
+async function takeServiceCode(observer: Observer): Promise<boolean> {
+  const update = await serviceUpdate();
+  if (update === null) return false;
+  if (!(await loadsInChild(bridgeCli(update.root)))) {
+    console.error(`[event-watch] OMC ${update.version} does not load; staying on ${RUNNING_VERSION}`);
+    rejectDaemonCode(update.version);
+    return false;
+  }
+  console.error(`[event-watch] OMC ${update.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
+  await closeObserver(observer);
+  process.exit(SERVICE_RESTART_EXIT);
+  return true;
+}
+
+/**
+ * Starts the newer installed code as this process's successor and waits for it. 'up' and 'stopped' end this process
+ * (returns true). 'failed' takes this process's record back, saves the GitHub state again and starts a new observer
+ * (returns false), and the code is rejected for a while.
+ */
+async function handOff(
+  observer: Observer,
+  options: WatchOptions,
+  deps: WatchDeps,
+  next: { version: string; root: string },
+): Promise<boolean> {
+  await closeObserver(observer);
+  let child: ChildProcess | null = null;
+  let outcome: 'up' | 'stopped' | 'failed' = 'failed';
+  try {
+    child = spawnDetached([bridgeCli(next.root), ...process.argv.slice(2)]);
+    // The successor adds its own start identity when it starts; until then this record names it by pid and version.
+    if (child.pid !== undefined) {
+      writeDaemonRecord({ pid: child.pid, startedAt: new Date().toISOString(), version: next.version });
+    }
+    outcome = await watchSuccessor(child);
+  } catch (error) {
+    console.error(`[event-watch] could not start OMC ${next.version}: ${errorText(error)}`);
+  }
+  if (outcome !== 'failed') {
+    if (outcome === 'up') {
+      console.error(`[event-watch] moved from OMC ${RUNNING_VERSION} to ${next.version} (PID ${process.pid} -> ${child?.pid})`);
+    }
+    return true;
+  }
+  writeDaemonRecord(recordFor(process.pid));
+  saveGithubHandoff();
+  observer.watcher = createWatcher(options, deps);
+  observer.open = true;
+  rejectDaemonCode(next.version);
+  console.error(`[event-watch] OMC ${next.version} did not start; staying on ${RUNNING_VERSION}`);
+  return false;
+}
+
+/**
+ * Moves to newer installed code when this process may: a service run exits with SERVICE_RESTART_EXIT so its manager
+ * starts the newer code, and a detached daemon starts it as a successor. Returns true when this process must stop
+ * polling. A failing check is logged and polling goes on.
+ */
+async function takeNewerCode(observer: Observer, options: WatchOptions, deps: WatchDeps, detached: boolean): Promise<boolean> {
+  try {
+    if (process.env.OMC_SERVICE === '1') return await takeServiceCode(observer);
+    if (!detached) return false;
+    const next = nextDaemonCode();
+    if (next === null) return false;
+    if (!(await loadsInChild(bridgeCli(next.root)))) {
+      console.error(`[event-watch] OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`);
+      rejectDaemonCode(next.version);
+      return false;
+    }
+    return await handOff(observer, options, deps, next);
+  } catch (error) {
+    console.error(`[event-watch] code update check failed: ${errorText(error)}`);
+    // A handoff that failed after closing the observer must not leave this process watching nothing.
+    if (!observer.open) {
+      observer.watcher = createWatcher(options, deps);
+      observer.open = true;
+    }
+    return false;
+  }
+}
+
 /**
  * Runs the watcher in this process until SIGINT or SIGTERM. A fatal collector
  * error (for example gh not logged in) ends the run with exit code 1.
  */
 export async function runForeground(options: WatchOptions, deps: WatchDeps = {}): Promise<number> {
+  const detached = takeDetachedFlag();
   const existing = runningDaemon();
   if (existing !== null && existing.pid !== process.pid) {
     console.error('event-watch is already running');
     return 1;
   }
   writeDaemonRecord(recordFor(process.pid));
-  const watcher = createWatcher(options, deps);
+  const observer: Observer = { watcher: createWatcher(options, deps), open: true };
   try {
-    await watcher.tick();
+    await observer.watcher.tick();
     let failure: unknown = null;
     await new Promise<void>((resolve) => {
       let busy = false;
+      let lastCodeCheck = 0;
       const finish = (): void => {
         clearInterval(timer);
         process.off('SIGINT', finish);
         process.off('SIGTERM', finish);
         resolve();
       };
+      const codeCheckDue = (): boolean =>
+        process.env.OMC_DAEMON_HANDOFF === '1' &&
+        (detached || process.env.OMC_SERVICE === '1') &&
+        Date.now() - lastCodeCheck >= CODE_CHECK_MS;
+      const step = async (): Promise<void> => {
+        if (codeCheckDue()) {
+          lastCodeCheck = Date.now();
+          if (await takeNewerCode(observer, options, deps, detached)) {
+            finish();
+            return;
+          }
+        }
+        if (observer.open) await observer.watcher.tick();
+      };
       const timer = setInterval(() => {
         if (busy) return;
         busy = true;
-        watcher
-          .tick()
+        step()
           .catch((error: unknown) => {
             failure = error;
             finish();
@@ -184,7 +332,7 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
     }
     throw error;
   } finally {
-    await watcher.close();
+    if (observer.open) await observer.watcher.close();
     if (readDaemonRecord()?.pid === process.pid) rmSync(eventWatchDaemonFile(), { force: true });
   }
 }

@@ -1,10 +1,16 @@
 import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { promisify } from 'node:util';
+import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import type { WatchEmit } from './git.js';
 import { FatalWatchError, type WatchEvent } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
+/** A state saved for a successor is used only while it is at most this old. */
+const HANDOFF_MAX_AGE_MS = 10 * 60_000;
 const PR_LIMIT = 50;
 const RUN_LIMIT = 30;
 /** GitHub's search index and the clocks lag, so a pull request is fresh from this long before the previous poll started. */
@@ -56,6 +62,82 @@ export interface GithubState {
 
 export function createGithubState(): GithubState {
   return { started: false, prs: new Map(), runs: new Map(), open: new Set(), readAtMs: 0 };
+}
+
+/** The observer that last polled GitHub in this process; saveGithubHandoff writes its state. */
+let observed: { repo: string; state: GithubState } | null = null;
+
+/** What a handed-off observer saves for its successor. Maps are stored as entry lists, since JSON has no Map. */
+interface GithubHandoff {
+  repo: string;
+  savedAt: number;
+  prs: Array<[number, string]>;
+  runs: Array<[number, string]>;
+  open: number[];
+  readAtMs: number;
+}
+
+function githubHandoffFile(): string {
+  return getGlobalOmcStatePath('event-watch', 'github-handoff.json');
+}
+
+/**
+ * Saves the GitHub state of this process for a successor. Nothing is saved before the first successful poll, so the
+ * successor's first poll is a baseline, as it would be without a handoff.
+ */
+export function saveGithubHandoff(): void {
+  if (observed === null || !observed.state.started) return;
+  const { repo, state } = observed;
+  const handoff: GithubHandoff = {
+    repo,
+    savedAt: Date.now(),
+    prs: [...state.prs],
+    runs: [...state.runs],
+    open: [...state.open],
+    readAtMs: state.readAtMs,
+  };
+  mkdirSync(dirname(githubHandoffFile()), { recursive: true });
+  atomicWriteJsonSync(githubHandoffFile(), handoff);
+}
+
+const isPair = (value: unknown): value is [number, string] =>
+  Array.isArray(value) && typeof value[0] === 'number' && typeof value[1] === 'string';
+
+function parseGithubHandoff(value: unknown): GithubHandoff | null {
+  if (!isRecord(value) || typeof value.repo !== 'string' || typeof value.savedAt !== 'number' || typeof value.readAtMs !== 'number') {
+    return null;
+  }
+  const { prs, runs, open } = value;
+  if (!Array.isArray(prs) || !prs.every(isPair) || !Array.isArray(runs) || !runs.every(isPair)) return null;
+  if (!Array.isArray(open) || !open.every((id) => typeof id === 'number')) return null;
+  return { repo: value.repo, savedAt: value.savedAt, prs, runs, open, readAtMs: value.readAtMs };
+}
+
+function readGithubHandoff(file: string): GithubHandoff | null {
+  try {
+    return parseGithubHandoff(JSON.parse(readFileSync(file, 'utf8')) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Takes the state a predecessor saved and removes the file. The state is used only for the same repo and while the file
+ * is at most HANDOFF_MAX_AGE_MS old. A file that does not match leaves the observer at its first poll, the baseline.
+ */
+function takeGithubHandoff(repo: string, state: GithubState, nowMs: number): void {
+  const file = githubHandoffFile();
+  if (!existsSync(file)) return;
+  const saved = readGithubHandoff(file);
+  rmSync(file, { force: true });
+  if (saved === null || saved.repo !== repo) return;
+  const age = nowMs - saved.savedAt;
+  if (age < 0 || age > HANDOFF_MAX_AGE_MS) return;
+  state.prs = new Map(saved.prs);
+  state.runs = new Map(saved.runs);
+  state.open = new Set(saved.open);
+  state.readAtMs = saved.readAtMs;
+  state.started = true;
 }
 
 /** Runs the gh CLI with fixed arguments; no shell, no token in the arguments. */
@@ -172,6 +254,8 @@ async function noteRun(
  */
 export async function observeGithub(repo: string, state: GithubState, emit: WatchEmit, ghExec: GhExec = runGh): Promise<void> {
   const pollStartMs = Date.now();
+  observed = { repo, state };
+  if (!state.started) takeGithubHandoff(repo, state, pollStartMs);
   let prs: GhPr[];
   let runs: GhRun[];
   try {
