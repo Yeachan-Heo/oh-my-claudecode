@@ -110,6 +110,16 @@ describe('collectRules', () => {
     expect(textsOf([`Use ghs_123456_eyJ${'a'.repeat(20)}.${'b'.repeat(5000)}.${'c'.repeat(40)} here`])).toEqual(['Use ghs_**** here']);
   });
 
+  it('masks the value of a name that starts like a GitHub token with OMC_REDACT_KEY_SHAPES=1', () => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', '1');
+    const value = 'canary-value';
+    for (const text of textsOf([`ghs_eyJ_TOKEN=${value}`, `ghs_eyJ${'a'.repeat(20)}.${'b'.repeat(20)}.${'c'.repeat(20)}_TOKEN=${value}`])) {
+      expect(text).toMatch(/^ghs_\*{4}/);
+      expect(text).not.toContain(value);
+      expect(text).not.toContain('bbb');
+    }
+  });
+
   it('masks a key with an underscore at an edge of its parts', () => {
     const hex = '0a'.repeat(12);
     const texts = [`Use _${hex}.abcdefg__ only`, `See ...__${hex}.abcdefgh__`, `Use ${hex}.abcdefg_.`, `Use ${hex}.abcdefg_ only`, `Use api_key=${hex}.abcdefg_ only`, `Use api_key=${hex}._${'b'.repeat(14)} only`];

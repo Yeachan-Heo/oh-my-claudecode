@@ -17,8 +17,9 @@ export interface InstructionRule {
   text: string;
 }
 
-// A GitHub installation token with a JWT, whose parts after the dots redactTokens leaves. Without these parts the first one is consumed all
-// the same, so no text is searched again from the middle and the time stays linear.
+// A GitHub installation token with a JWT. redactTokens stops at its first dot, so maskKeys joins the parts to one word. A name such as
+// `TOKEN` at its end stays readable for redactTokens. Without the dots the first part is consumed all the same, so no text is searched again
+// from the middle and the time stays linear.
 const GITHUB_JWT = /(?<![A-Za-z0-9])ghs_(?:\d+_)?eyJ(?:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*[A-Za-z0-9-]|[A-Za-z0-9_-]*[A-Za-z0-9-])/g;
 // The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
 // end can be Markdown emphasis and stays.
@@ -28,7 +29,7 @@ const HEX_EDGES = /=(?=[0-9a-f]{24})|(?<=[A-Za-z0-9_-])(?=\.+(?![A-Za-z0-9_.-]))
 
 // A NUL is a word boundary for every pattern.
 const maskKeys = (text: string, keyShapes?: boolean): string => {
-  const tokens = redactTokens(text.replace(GITHUB_JWT, 'ghs_****'), { tokenShapedAuthorization: true, keyShapes });
+  const tokens = redactTokens(text.replace(GITHUB_JWT, (token) => token.replaceAll('.', '_')), { tokenShapedAuthorization: true, keyShapes });
   return maskKeyShapes(tokens.replace(UNMASKED_TAIL, '$1****').replace(HEX_EDGES, '$&\0')).replaceAll('\0', '');
 };
 
