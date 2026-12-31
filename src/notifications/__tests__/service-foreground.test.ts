@@ -33,8 +33,8 @@ const stateHome = await vi.hoisted(async () => {
 
 // A live process that stands for the daemon already running; the records name its PID.
 const live = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-const LIVE_PID = live.pid;
-if (LIVE_PID === undefined) throw new Error("the test could not start the process that stands for a running daemon");
+if (live.pid === undefined) throw new Error("the test could not start the process that stands for a running daemon");
+const LIVE_PID: number = live.pid;
 
 const STATE_DIR = join(stateHome, "state");
 const STATE_FILE = join(STATE_DIR, "reply-listener-state.json");

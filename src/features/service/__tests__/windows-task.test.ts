@@ -75,6 +75,7 @@ describe('renderTaskXml', () => {
       user: 'DESK\\anna',
       node: 'C:\\Program Files\\nodejs\\node.exe',
       launcher: 'C:\\Users\\anna\\.omc\\services\\launch.mjs',
+      envFile: 'C:\\Users\\anna\\.omc\\services\\wait.env.json',
       args: [],
     });
     const expected = [
@@ -113,8 +114,8 @@ describe('renderTaskXml', () => {
       '  </Settings>',
       '  <Actions Context="Author">',
       '    <Exec>',
-      '      <Command>C:\\Program Files\\nodejs\\node.exe</Command>',
-      '      <Arguments>C:\\Users\\anna\\.omc\\services\\launch.mjs wait --restart-self</Arguments>',
+      '      <Command>%SystemRoot%\\System32\\conhost.exe</Command>',
+      '      <Arguments>--headless &quot;C:\\Program Files\\nodejs\\node.exe&quot; C:\\Users\\anna\\.omc\\services\\launch.mjs wait --restart-self --env-file C:\\Users\\anna\\.omc\\services\\wait.env.json</Arguments>',
       '    </Exec>',
       '  </Actions>',
       '</Task>',
@@ -128,40 +129,72 @@ describe('renderTaskXml', () => {
       user: 'anna',
       node: 'node.exe',
       launcher: 'C:\\My Apps\\launch.mjs',
+      envFile: 'C:\\State\\event-watch.env.json',
       args: ['--git', 'C:\\Repo Dir\\', 'a&b'],
     });
     expect(xml).toContain(
-      String.raw`<Arguments>"C:\My Apps\launch.mjs" event-watch --restart-self --git "C:\Repo Dir\\" a&amp;b</Arguments>`,
+      String.raw`<Arguments>--headless node.exe &quot;C:\My Apps\launch.mjs&quot; event-watch --restart-self --env-file C:\State\event-watch.env.json --git &quot;C:\Repo Dir\\&quot; a&amp;b</Arguments>`,
     );
   });
 
   it('runs at logon without elevation and with no time limit', () => {
-    const xml = renderTaskXml({ name: 'recover', user: 'anna', node: 'node.exe', launcher: 'launch.mjs', args: [] });
+    const xml = renderTaskXml({
+      name: 'recover',
+      user: 'anna',
+      node: 'node.exe',
+      launcher: 'launch.mjs',
+      envFile: 'recover.env.json',
+      args: [],
+    });
     expect(xml).toContain('<LogonTrigger>');
     expect(xml).toContain('<RunLevel>LeastPrivilege</RunLevel>');
     expect(xml).toContain('<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>');
   });
 
   it('refuses a value with a line break', () => {
-    expect(() => renderTaskXml({ name: 'wait', user: 'anna', node: 'node.exe', launcher: 'a\nb', args: [] })).toThrow(
-      'single line',
-    );
+    expect(() =>
+      renderTaskXml({ name: 'wait', user: 'anna', node: 'node.exe', launcher: 'a\nb', envFile: 'env.json', args: [] }),
+    ).toThrow('single line');
   });
 });
 
 describe('renderTaskEnv', () => {
-  it('keeps the listed variables and the service switch only', () => {
-    const env = renderTaskEnv('recover', { PATH: '/bin', OMC_STATE_DIR: '/state', OMC_NOTIFY: '1', SECRET_TOKEN: 'x' });
-    expect(JSON.parse(env)).toEqual({ PATH: '/bin', OMC_STATE_DIR: '/state', OMC_RECOVER: '1' });
+  const markers = { OMC_SERVICE: '1', OMC_SERVICE_NAME: 'recover', OMC_SERVICE_LAUNCHER: 'launch.mjs' };
+
+  it('keeps the variables of the unit only, with the markers and the service switch', () => {
+    const env = renderTaskEnv('recover', 'launch.mjs', {
+      PATH: '/bin',
+      OMC_STATE_DIR: '/state',
+      OMC_NOTIFY: '1',
+      OMC_TELEGRAM: '1',
+      OMC_DISCORD: '0',
+      SECRET_TOKEN: 'x',
+    });
+    expect(JSON.parse(env)).toEqual({
+      ...markers,
+      PATH: '/bin',
+      OMC_STATE_DIR: '/state',
+      OMC_TELEGRAM: '1',
+      OMC_RECOVER: '1',
+    });
   });
 
   it('gives reply-listener the notification variables and no switch', () => {
-    const env = renderTaskEnv('reply-listener', { OMC_NOTIFY: '1', OMC_RECOVER: '1' });
-    expect(JSON.parse(env)).toEqual({ OMC_NOTIFY: '1' });
+    const env = renderTaskEnv('reply-listener', 'launch.mjs', { OMC_NOTIFY: '1', OMC_RECOVER: '1' });
+    expect(JSON.parse(env)).toEqual({
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'reply-listener',
+      OMC_SERVICE_LAUNCHER: 'launch.mjs',
+      OMC_NOTIFY: '1',
+    });
   });
 
   it('skips empty values', () => {
-    expect(JSON.parse(renderTaskEnv('wait', { OMC_STATE_DIR: '' }))).toEqual({});
+    expect(JSON.parse(renderTaskEnv('wait', 'launch.mjs', { OMC_STATE_DIR: '' }))).toEqual({
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'wait',
+      OMC_SERVICE_LAUNCHER: 'launch.mjs',
+    });
   });
 });
 
@@ -194,10 +227,15 @@ describe('installTask', () => {
     expect(bytes[0]).toBe(0xff);
     expect(bytes[1]).toBe(0xfe);
     const xml = bytes.subarray(2).toString('utf16le');
-    expect(xml).toContain('<Arguments>launch.mjs recover --restart-self</Arguments>');
+    expect(xml).toContain('<Command>%SystemRoot%\\System32\\conhost.exe</Command>');
+    expect(xml).toContain('<Arguments>--headless node.exe launch.mjs recover --restart-self --env-file ');
+    expect(xml).toContain(join(dir, 'recover.env.json'));
     expect(xml).toContain('<Description>Installed by omc service</Description>');
     expect(existsSync(join(dir, 'recover.task.xml'))).toBe(false);
     expect(JSON.parse(readFileSync(join(dir, 'recover.env.json'), 'utf8'))).toEqual({
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'recover',
+      OMC_SERVICE_LAUNCHER: 'launch.mjs',
       PATH: 'C:\\bin',
       OMC_STATE_DIR: dir,
       OMC_RECOVER: '1',

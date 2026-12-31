@@ -3,6 +3,17 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serviceCommand } from '../../../cli/commands/service.js';
+import { runReplyListenerForeground } from '../../../notifications/reply-listener.js';
+import { stopDaemon } from '../../rate-limit-wait/daemon.js';
+
+vi.mock('../../rate-limit-wait/daemon.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../rate-limit-wait/daemon.js')>()),
+  stopDaemon: vi.fn(),
+}));
+vi.mock('../../../notifications/reply-listener.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../notifications/reply-listener.js')>()),
+  runReplyListenerForeground: vi.fn(async () => 0),
+}));
 
 /*
  * `omc service install recover` and its neighbours, on Linux. Every command runs against a temporary home, state root and
@@ -17,6 +28,8 @@ const ENV_KEYS = [
   'CLAUDE_CONFIG_DIR',
   'OMC_RECOVER',
   'OMC_EVENT_WATCH',
+  'OMC_TELEGRAM',
+  'OMC_REPLY_ENABLED',
   'FAKE_LOG',
   'FAKE_LINGER',
 ] as const;
@@ -80,6 +93,9 @@ beforeEach(() => {
   process.env.FAKE_LINGER = 'no';
   delete process.env.OMC_RECOVER;
   delete process.env.OMC_EVENT_WATCH;
+  delete process.env.OMC_TELEGRAM;
+  delete process.env.OMC_REPLY_ENABLED;
+  vi.mocked(stopDaemon).mockClear();
   writeSettings({});
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
   errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -156,6 +172,76 @@ describe.runIf(process.platform === 'linux')('omc service install recover', () =
     expect(rows.find((row) => row.name === 'recover')?.reason).toBe(
       'session recording is off; run omc features enable recover',
     );
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service install over a unit that omc service did not write', () => {
+  const foreign = '[Unit]\nDescription=written by hand\n';
+
+  beforeEach(() => {
+    mkdirSync(join(home, '.config', 'systemd', 'user'), { recursive: true });
+    writeFileSync(unitPath('wait'), foreign);
+  });
+
+  it('leaves the file as it is, stops no daemon and exits 2', async () => {
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(2);
+    expect(readFileSync(unitPath('wait'), 'utf8')).toBe(foreign);
+    expect(stopDaemon).not.toHaveBeenCalled();
+    expect(calls()).toEqual([]);
+    expect(existsSync(join(stateDir, 'services', 'launch.mjs'))).toBe(false);
+    expect(printed(errorSpy)).toContain(`${unitPath('wait')} was not written by omc service`);
+  });
+
+  it('checks every name before it writes anything, so a refused name changes no other name either', async () => {
+    const code = await serviceCommand(['install', 'recover', 'wait']);
+
+    expect(code).toBe(2);
+    expect(existsSync(unitPath('recover'))).toBe(false);
+    expect(readFileSync(unitPath('wait'), 'utf8')).toBe(foreign);
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env).toEqual({});
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service platform switches', () => {
+  it('copies a platform switch that the shell sets to 1 into the unit', async () => {
+    process.env.OMC_TELEGRAM = '1';
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(0);
+    expect(readFileSync(unitPath('wait'), 'utf8')).toContain('Environment="OMC_TELEGRAM=1"\n');
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service run-reply-listener', () => {
+  it('starts the listener with OMC_REPLY_ENABLED that only settings.json sets', async () => {
+    writeSettings({ OMC_REPLY_ENABLED: '1' });
+    let seen: string | undefined;
+    vi.mocked(runReplyListenerForeground).mockImplementationOnce(async () => {
+      seen = process.env.OMC_REPLY_ENABLED;
+      return 0;
+    });
+
+    const code = await serviceCommand(['run-reply-listener']);
+
+    expect(code).toBe(0);
+    expect(seen).toBe('1');
+  });
+
+  it('keeps the value the shell sets over the one in settings.json', async () => {
+    writeSettings({ OMC_REPLY_ENABLED: '1' });
+    process.env.OMC_REPLY_ENABLED = '0';
+    let seen: string | undefined;
+    vi.mocked(runReplyListenerForeground).mockImplementationOnce(async () => {
+      seen = process.env.OMC_REPLY_ENABLED;
+      return 0;
+    });
+
+    await serviceCommand(['run-reply-listener']);
+
+    expect(seen).toBe('0');
   });
 });
 

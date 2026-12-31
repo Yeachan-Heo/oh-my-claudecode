@@ -6,14 +6,15 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
 import { applyChanges, loadPanel } from '../../features/feature-panel/panel.js';
 import { serviceInstalled, serviceStatePath, serviceStatus } from '../../features/service/status.js';
-import { renderUnit, type ServiceName } from '../../features/service/units.js';
-import { installTask, taskPath, uninstallTask } from '../../features/service/windows-task.js';
+import { renderUnit, type ServiceName, UNIT_MARKER } from '../../features/service/units.js';
+import { installTask, queryTaskXml, taskPath, uninstallTask } from '../../features/service/windows-task.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getPackageDir } from '../../utils/package-dir.js';
 
 const NAMES: readonly ServiceName[] = ['wait', 'recover', 'event-watch', 'reply-listener'];
@@ -154,6 +155,16 @@ function deactivate(name: ServiceName, platform: UnitPlatform): void {
   }
 }
 
+/** The unit file or Windows task of a service when one exists and omc service did not write it: its path or task name. */
+function foreignUnitOf(name: ServiceName, platform: Platform): string | null {
+  if (platform === 'win32') {
+    const xml = queryTaskXml(name);
+    return xml !== null && !xml.includes(UNIT_MARKER) ? taskPath(name) : null;
+  }
+  const path = unitPathOf(name, platform);
+  return existsSync(path) && !serviceInstalled(name) ? path : null;
+}
+
 async function installServices(names: ServiceName[], childArgs: string[]): Promise<number> {
   const platform = currentPlatform();
   if (platform === null) {
@@ -164,6 +175,14 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
   if (childArgs.length > 0 && other !== undefined) {
     console.error(`${other} takes no arguments after its name`);
     return 2;
+  }
+  // Every name is checked before anything is stopped, written or switched on, so a refusal changes nothing.
+  for (const name of names) {
+    const foreign = foreignUnitOf(name, platform);
+    if (foreign !== null) {
+      console.error(`${foreign} was not written by omc service. Nothing was changed: move it aside, then install again.`);
+      return 2;
+    }
   }
   if (names.includes('recover') && !(await enableSessionRecording())) return 2;
 
@@ -302,8 +321,30 @@ function statusServices(json: boolean): number {
   return 0;
 }
 
+/**
+ * Sets in process.env each OMC_* value of settings.json that the shell does not set. A listener that a hook starts gets these
+ * from the session, since Claude Code passes the settings.json env to hooks. The unit file never holds them, so a change in
+ * settings.json applies at the next start of the service.
+ */
+function loadSettingsEnv(): void {
+  const path = join(getClaudeConfigDir(), 'settings.json');
+  let data: unknown;
+  try {
+    if (!statSync(path).isFile()) return;
+    data = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return;
+  }
+  const env = typeof data === 'object' && data !== null ? (data as { env?: unknown }).env : undefined;
+  if (typeof env !== 'object' || env === null || Array.isArray(env)) return;
+  for (const [name, value] of Object.entries(env as Record<string, unknown>)) {
+    if (name.startsWith('OMC_') && typeof value === 'string' && process.env[name] === undefined) process.env[name] = value;
+  }
+}
+
 /** Hidden: the reply listener's service child. A run that finds a live listener exits with SERVICE_BUSY_EXIT. */
 async function runReplyListener(): Promise<number> {
+  loadSettingsEnv();
   const { runReplyListenerForeground } = await import('../../notifications/reply-listener.js');
   return runReplyListenerForeground();
 }

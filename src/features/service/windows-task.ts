@@ -4,19 +4,23 @@
  * without elevation and has no time limit; the program start keeps running and restarts its child itself (--restart-self).
  *
  * A task has no environment of its own, so the variables that the unit files carry on Linux and macOS go to
- * <globalRoot>/services/<name>.env.json, which the program start reads at each child start.
+ * <globalRoot>/services/<name>.env.json. The task passes that file with --env-file, and the program start merges it before
+ * it picks the code or the state directory.
  */
 
 import { execFileSync } from 'node:child_process';
 import { rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
-import { REPLY_ENV, SHARED_ENV, type ServiceName, SWITCH, UNIT_MARKER } from './units.js';
+import { type ServiceName, serviceEnv, UNIT_MARKER } from './units.js';
 
 /** Runs schtasks with the given arguments and returns its output as bytes; throws when it exits non-zero. */
 export type Schtasks = (args: readonly string[]) => Buffer;
 
 const COMMAND_TIMEOUT_MS = 30_000;
+
+/** The console host that runs the program start without a window, so closing a console cannot end the service. */
+const HEADLESS_HOST = '%SystemRoot%\\System32\\conhost.exe';
 
 export function runSchtasks(args: readonly string[]): Buffer {
   return execFileSync('schtasks', [...args], {
@@ -55,17 +59,9 @@ export function taskUser(env: NodeJS.ProcessEnv): string {
   return env.USERDOMAIN ? `${env.USERDOMAIN}\\${username}` : username;
 }
 
-/** The environment file the program start reads for a service: JSON with the copied variables and the service switch. */
-export function renderTaskEnv(name: ServiceName, env: NodeJS.ProcessEnv): string {
-  const copied = ['PATH', ...SHARED_ENV, ...(name === 'reply-listener' ? REPLY_ENV : [])];
-  const values: Record<string, string> = {};
-  for (const key of copied) {
-    const value = env[key];
-    if (value) values[key] = value;
-  }
-  const sw = SWITCH[name];
-  if (sw) values[sw] = '1';
-  return `${JSON.stringify(values, null, 2)}\n`;
+/** The environment file the program start reads for a service: the same variables a unit carries (serviceEnv), as JSON. */
+export function renderTaskEnv(name: ServiceName, launcher: string, env: NodeJS.ProcessEnv): string {
+  return `${JSON.stringify(serviceEnv(name, launcher, env), null, 2)}\n`;
 }
 
 export interface TaskXmlInput {
@@ -76,6 +72,8 @@ export interface TaskXmlInput {
   node: string;
   /** Path of the program start, <globalRoot>/services/launch.mjs. */
   launcher: string;
+  /** Path of the environment file the program start merges first, <globalRoot>/services/<name>.env.json. */
+  envFile: string;
   /** Arguments after the service name; only event-watch takes any. */
   args: readonly string[];
 }
@@ -83,7 +81,18 @@ export interface TaskXmlInput {
 /** The task definition for schtasks /Create /XML. The description carries UNIT_MARKER, so only OMC tasks are removed. */
 export function renderTaskXml(input: TaskXmlInput): string {
   const user = xmlText(input.user);
-  const commandArgs = [windowsArg(input.launcher), input.name, '--restart-self', ...input.args.map(windowsArg)].join(' ');
+  // Not checked on a live Windows host: that Task Scheduler expands %SystemRoot% in Command, that conhost.exe --headless
+  // behaves as expected (the flag is undocumented), and whether schtasks /End also ends the node child.
+  const commandArgs = [
+    '--headless',
+    windowsArg(input.node),
+    windowsArg(input.launcher),
+    input.name,
+    '--restart-self',
+    '--env-file',
+    windowsArg(input.envFile),
+    ...input.args.map(windowsArg),
+  ].join(' ');
   const lines = [
     '<?xml version="1.0" encoding="UTF-16"?>',
     '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
@@ -120,7 +129,7 @@ export function renderTaskXml(input: TaskXmlInput): string {
     '  </Settings>',
     '  <Actions Context="Author">',
     '    <Exec>',
-    `      <Command>${xmlText(input.node)}</Command>`,
+    `      <Command>${HEADLESS_HOST}</Command>`,
     `      <Arguments>${xmlText(commandArgs)}</Arguments>`,
     '    </Exec>',
     '  </Actions>',
@@ -184,7 +193,8 @@ export function installTask(input: TaskInstall, schtasks: Schtasks = runSchtasks
   if (existing !== null && !existing.includes(UNIT_MARKER)) {
     throw new Error(`${path} was not written by omc service`);
   }
-  writeFileSync(join(input.dir, `${input.name}.env.json`), renderTaskEnv(input.name, input.env));
+  const envFile = join(input.dir, `${input.name}.env.json`);
+  writeFileSync(envFile, renderTaskEnv(input.name, input.launcher, input.env));
   const xmlPath = join(input.dir, `${input.name}.task.xml`);
   writeFileSync(
     xmlPath,
@@ -194,6 +204,7 @@ export function installTask(input: TaskInstall, schtasks: Schtasks = runSchtasks
         user: taskUser(input.env),
         node: input.node,
         launcher: input.launcher,
+        envFile,
         args: input.args,
       }),
     ),

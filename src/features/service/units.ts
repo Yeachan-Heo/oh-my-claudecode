@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { platformAdapters, platformSwitchName } from '../../notifications/platforms/registry.js';
 
 export type ServiceName = 'wait' | 'recover' | 'event-watch' | 'reply-listener';
 
@@ -38,6 +39,8 @@ export const REPLY_ENV = [
 ];
 /** The variable each service sets to 1 to turn on its feature. */
 export const SWITCH: Partial<Record<ServiceName, string>> = { recover: 'OMC_RECOVER', 'event-watch': 'OMC_EVENT_WATCH' };
+/** The notification platform switches a service copies when they are set to 1; the chat adapters' switches are added to them. */
+const PLATFORM_SWITCHES = ['OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_FEISHU', 'OMC_WEBHOOK'];
 const SAFE_WORD = /^[A-Za-z0-9_./:=@+,-]+$/;
 const XML_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
 
@@ -47,20 +50,29 @@ function assertOneLine(value: string): void {
   if (/[\r\n]/.test(value)) throw new Error('service unit values must be a single line');
 }
 
-function serviceEnv(input: UnitInput): EnvPair[] {
-  const pairs: EnvPair[] = [
-    ['OMC_SERVICE', '1'],
-    ['OMC_SERVICE_NAME', input.name],
-    ['OMC_SERVICE_LAUNCHER', input.launcher],
-  ];
-  const copied = ['PATH', ...SHARED_ENV, ...(input.name === 'reply-listener' ? REPLY_ENV : [])];
+/**
+ * Every variable a service carries, by name: its markers, the variables it copies from `env`, each platform switch that is set
+ * to 1 there, and the feature switch of the service. Only the names listed here are read, so no other value, token included,
+ * reaches a unit. The Windows environment file takes the same list.
+ */
+export function serviceEnv(name: ServiceName, launcher: string, env: NodeJS.ProcessEnv): Record<string, string> {
+  const values: Record<string, string> = {
+    OMC_SERVICE: '1',
+    OMC_SERVICE_NAME: name,
+    OMC_SERVICE_LAUNCHER: launcher,
+  };
+  const copied = ['PATH', ...SHARED_ENV, ...(name === 'reply-listener' ? REPLY_ENV : [])];
   for (const key of copied) {
-    const value = input.env[key];
-    if (value) pairs.push([key, value]);
+    const value = env[key];
+    if (value) values[key] = value;
   }
-  const sw = SWITCH[input.name];
-  if (sw) pairs.push([sw, '1']);
-  return pairs;
+  const platforms = [...PLATFORM_SWITCHES, ...platformAdapters().map((adapter) => platformSwitchName(adapter.id))];
+  for (const key of platforms) {
+    if (env[key] === '1') values[key] = '1';
+  }
+  const sw = SWITCH[name];
+  if (sw) values[sw] = '1';
+  return values;
 }
 
 /** One systemd ExecStart word. Quoted when it is not plain; `$` and `%` are doubled so systemd does not expand them. */
@@ -82,7 +94,7 @@ function xml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => XML_ENTITIES[c]);
 }
 
-function systemdUnit(input: UnitInput, env: EnvPair[]): string {
+function systemdUnit(input: UnitInput, env: Record<string, string>): string {
   const recover = input.name === 'recover';
   const execStart = [input.node, input.launcher, input.name, ...input.args].map(execWord).join(' ');
   const lines = [
@@ -93,7 +105,7 @@ function systemdUnit(input: UnitInput, env: EnvPair[]): string {
     '[Service]',
     ...(recover ? ['Type=oneshot', 'RemainAfterExit=yes', 'KillMode=process'] : []),
     `ExecStart=${execStart}`,
-    ...env.map(environmentLine),
+    ...Object.entries(env).map(environmentLine),
     ...(recover ? [] : ['Restart=on-failure', 'RestartSec=10']),
     '',
     '[Install]',
@@ -102,7 +114,7 @@ function systemdUnit(input: UnitInput, env: EnvPair[]): string {
   return `${lines.join('\n')}\n`;
 }
 
-function launchdPlist(input: UnitInput, env: EnvPair[]): string {
+function launchdPlist(input: UnitInput, env: Record<string, string>): string {
   const recover = input.name === 'recover';
   const argument = (value: string) => `    <string>${xml(value)}</string>`;
   const lines = [
@@ -119,7 +131,7 @@ function launchdPlist(input: UnitInput, env: EnvPair[]): string {
     '  </array>',
     '  <key>EnvironmentVariables</key>',
     '  <dict>',
-    ...env.flatMap(([key, value]) => [`    <key>${xml(key)}</key>`, argument(value)]),
+    ...Object.entries(env).flatMap(([key, value]) => [`    <key>${xml(key)}</key>`, argument(value)]),
     '  </dict>',
     '  <key>RunAtLoad</key>',
     '  <true/>',
@@ -142,7 +154,7 @@ function launchdPlist(input: UnitInput, env: EnvPair[]): string {
 
 /** The unit file for one service: its path under the user's home and its exact content. Pure; writes nothing. */
 export function renderUnit(input: UnitInput): RenderedUnit {
-  const env = serviceEnv(input);
+  const env = serviceEnv(input.name, input.launcher, input.env);
   if (input.platform === 'linux') {
     return {
       path: join(homedir(), '.config', 'systemd', 'user', `omc-${input.name}.service`),

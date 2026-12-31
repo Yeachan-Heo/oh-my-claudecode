@@ -4,8 +4,19 @@
  * The waits between restarts are recorded through an injected sleep, so the tests do not wait for them.
  */
 
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -45,6 +56,8 @@ if (step.wait) {
   process.on('SIGTERM', () => { fs.appendFileSync(log, 'term\n'); process.exit(0); });
   fs.appendFileSync(log, 'ready\n');
   setInterval(() => {}, 1000);
+} else if (step.bytes) {
+  process.stdout.write('x'.repeat(step.bytes), () => process.exit(step.exit));
 } else {
   process.exit(step.exit);
 }
@@ -55,6 +68,7 @@ interface LaunchDeps {
   sleep: (ms: number) => Promise<void>;
   out: (text: string) => void;
   err: (text: string) => void;
+  platform?: NodeJS.Platform;
 }
 
 interface ChildRun {
@@ -233,6 +247,47 @@ describe('which code the program start runs', () => {
   });
 });
 
+describe('the environment file and the way the program start is run', () => {
+  it('finds the code and the state directory from the environment file alone', async () => {
+    const plugin = pluginRoot('5.32.0');
+    const envFile = join(tmp, 'wait.env.json');
+    writeFileSync(envFile, JSON.stringify({ CLAUDE_CONFIG_DIR: configDir, OMC_STATE_DIR: stateDir }));
+    setPlan([{ exit: 0 }]);
+    const bareEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: tmp,
+      USERPROFILE: tmp,
+      LAUNCH_TEST_LOG: logFile,
+      LAUNCH_TEST_PLAN: planFile,
+    };
+    for (const key of ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOME', 'XDG_STATE_HOME']) {
+      delete bareEnv[key];
+    }
+    const bare = { ...deps(), env: bareEnv };
+
+    expect(await runLaunch(['wait', '--which', '--env-file', envFile], bare)).toBe(0);
+    expect(stdout).toBe(`${JSON.stringify({ version: '5.32.0', root: plugin })}\n`);
+
+    expect(await runLaunch(['wait', '--env-file', envFile], bare)).toBe(0);
+    expect(childRuns()[0].root).toBe(plugin);
+    expect(record().version).toBe('5.32.0');
+  });
+
+  it('runs --which through a symlinked directory, as when the state directory is a link', () => {
+    const plugin = pluginRoot('5.32.0');
+    const real = join(tmp, 'real');
+    mkdirSync(real);
+    copyFileSync(LAUNCHER, join(real, 'launch.mjs'));
+    const link = join(tmp, 'link');
+    symlinkSync(real, link, 'junction');
+
+    const result = spawnSync(process.execPath, [join(link, 'launch.mjs'), 'wait', '--which'], { env, encoding: 'utf8' });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe(`${JSON.stringify({ version: '5.32.0', root: plugin })}\n`);
+  });
+});
+
 describe('failures, restarts and the give-up rule', () => {
   it('counts an announced root that has no usable code: six starts, the sixth gives up with exit 0', async () => {
     const broken = join(tmp, 'broken');
@@ -307,11 +362,11 @@ describe('failures, restarts and the give-up rule', () => {
 describe('what the child gets', () => {
   it('runs the service command with the service variables and the values of the environment file', async () => {
     const plugin = pluginRoot('5.32.0');
-    mkdirSync(join(stateDir, 'services'), { recursive: true });
-    writeFileSync(join(stateDir, 'services', 'wait.env.json'), JSON.stringify({ LAUNCH_TEST_EXAMPLE: 'from-file' }));
+    const envFile = join(tmp, 'wait.env.json');
+    writeFileSync(envFile, JSON.stringify({ LAUNCH_TEST_EXAMPLE: 'from-file' }));
     setPlan([{ exit: 0 }]);
 
-    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(await runLaunch(['wait', '--env-file', envFile], deps())).toBe(0);
     expect(childRuns()).toEqual([
       {
         root: plugin,
@@ -322,6 +377,33 @@ describe('what the child gets', () => {
         launcher: LAUNCHER,
       },
     ]);
+  });
+
+  it('keeps the child output in wait.log on Windows, and moves the log aside at 1 MiB', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ bytes: 2 * 1024 * 1024, exit: 0 }]);
+
+    expect(await runLaunch(['wait'], { ...deps(), platform: 'win32' })).toBe(0);
+    const log = join(stateDir, 'services', 'wait.log');
+    expect(statSync(log).size).toBeLessThanOrEqual(1024 * 1024);
+    expect(statSync(`${log}.1`).size).toBeGreaterThan(0);
+  });
+
+  it('writes the child output to wait.log on Windows, in full', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ bytes: 5, exit: 0 }]);
+
+    expect(await runLaunch(['wait'], { ...deps(), platform: 'win32' })).toBe(0);
+    expect(readFileSync(join(stateDir, 'services', 'wait.log'), 'utf8')).toBe('xxxxx');
+    expect(existsSync(join(stateDir, 'services', 'wait.log.1'))).toBe(false);
+  });
+
+  it('leaves the child output on the inherited streams outside Windows, and writes no log', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ bytes: 5, exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(existsSync(join(stateDir, 'services', 'wait.log'))).toBe(false);
   });
 
   it('passes the arguments given after event-watch to its foreground command', async () => {

@@ -90,6 +90,21 @@ describe('renderUnit systemd', () => {
   });
 });
 
+describe('renderUnit platform switches', () => {
+  it.each(['linux', 'darwin'] as const)('copies the platform switches that are 1 in the shell, and no token (%s)', (platform) => {
+    const env = { PATH: '/usr/bin', OMC_TELEGRAM: '1', OMC_DISCORD: '0', OMC_NTFY: '1', DISCORD_BOT_TOKEN: TOKEN };
+    const { content } = renderUnit(unit({ name: 'wait', platform, env }));
+    expect(content).toContain(
+      platform === 'linux' ? 'Environment="OMC_TELEGRAM=1"\n' : '    <key>OMC_TELEGRAM</key>\n    <string>1</string>\n',
+    );
+    expect(content).toContain(
+      platform === 'linux' ? 'Environment="OMC_NTFY=1"\n' : '    <key>OMC_NTFY</key>\n    <string>1</string>\n',
+    );
+    expect(content).not.toContain('OMC_DISCORD');
+    expect(content).not.toContain(TOKEN);
+  });
+});
+
 describe('renderUnit launchd', () => {
   it('writes the exact LaunchAgent plist for wait, with paths that contain spaces', () => {
     const rendered = renderUnit(unit({ name: 'wait', platform: 'darwin' }));

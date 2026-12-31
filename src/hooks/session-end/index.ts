@@ -1255,6 +1255,9 @@ export async function cleanupSessionReplies(sessionId: string): Promise<void> {
   const { removeSession, loadAllMappings } = await import('../../notifications/session-registry.js');
   if (!removeSession(sessionId)) throw new Error('reply-registry-remove-lock-failed');
   if (loadAllMappings().length === 0) {
+    // A running service owns the listener and keeps it for the next session; stopping it would end the service.
+    const { serviceOwns } = await import('../../features/service/status.js');
+    if (serviceOwns('reply-listener')) return;
     const { stopReplyListener } = await import('../../notifications/reply-listener.js');
     const result = await stopReplyListener();
     if (!result.success) throw new Error('reply-listener-stop-failed');

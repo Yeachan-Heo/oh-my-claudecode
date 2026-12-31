@@ -10,14 +10,27 @@
  *
  * Options after the name: --which prints {"version","root"} of the code that would run and changes nothing; --restart-self
  * keeps this process alive after a failure (it waits 10 s and runs the child again) on hosts whose manager does not restart
- * it. Any other argument is passed to the child, and only event-watch takes one.
+ * it; --env-file <path> merges the string values of that JSON file over the environment before anything else is decided, so
+ * the Windows task can carry its variables. On Windows the child's output goes to <globalRoot>/services/<name>.log (moved to
+ * <name>.log.1 at 1 MiB), because the task runs in a window-less console. Any other argument is passed to the child, and only
+ * event-watch takes one.
  */
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const SERVICE_RESTART_EXIT = 75;
 const SERVICE_BUSY_EXIT = 76;
@@ -114,7 +127,7 @@ function readState(path) {
   };
 }
 
-/** Environment values from <name>.env.json; the Windows task has no environment of its own, so its variables are kept here. */
+/** String values of the environment file given with --env-file; the Windows task has no environment of its own, so its variables are kept there. */
 function readEnvFile(path) {
   const parsed = readJson(path);
   if (!isRecord(parsed)) return {};
@@ -122,13 +135,41 @@ function readEnvFile(path) {
 }
 
 function childEnvOf(env, name, launcher) {
-  return {
-    ...env,
-    ...readEnvFile(join(servicesDirOf(env), `${name}.env.json`)),
-    OMC_SERVICE: '1',
-    OMC_SERVICE_NAME: name,
-    OMC_SERVICE_LAUNCHER: launcher,
+  return { ...env, OMC_SERVICE: '1', OMC_SERVICE_NAME: name, OMC_SERVICE_LAUNCHER: launcher };
+}
+
+const LOG_LIMIT_BYTES = 1024 * 1024;
+const DRAIN_TIMEOUT_MS = 1000;
+
+/** Appends child output to `path`; at the limit the file moves to `<path>.1`, so the two files stay bounded. */
+function childLogOf(path) {
+  return (chunk) => {
+    try {
+      if (existsSync(path) && statSync(path).size + chunk.length > LOG_LIMIT_BYTES) renameSync(path, `${path}.1`);
+      appendFileSync(path, chunk);
+    } catch {
+      // A log that cannot be written must not stop the service.
+    }
   };
+}
+
+/** Waits until the child's output pipes have closed, so its last lines reach the log; a grandchild that holds a pipe ends the wait after DRAIN_TIMEOUT_MS. */
+async function drainOutput(child) {
+  const closed = Promise.all(
+    [child.stdout, child.stderr].map(
+      (stream) =>
+        new Promise((resolve) => {
+          if (stream.destroyed) resolve();
+          else stream.once('close', resolve);
+        }),
+    ),
+  );
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, DRAIN_TIMEOUT_MS);
+  });
+  await Promise.race([closed, timeout]);
+  clearTimeout(timer);
 }
 
 const digitsOf = (text) => (text.match(/^\d+/)?.[0] ?? '0').replace(/^0+(?=\d)/, '');
@@ -287,16 +328,25 @@ function recordFailure(state, reason, at) {
 }
 
 /**
- * Runs the service in the foreground and returns the exit status. `deps` carries env, sleep(ms) → Promise, out and err. With
- * --which it prints the code that would run and returns 0, or returns 1 when there is none; nothing is started or written.
+ * Runs the service in the foreground and returns the exit status. `deps` carries env, sleep(ms) → Promise, out and err, and
+ * platform (default process.platform), which decides where the child's output goes. With --which it prints the code that would
+ * run and returns 0, or returns 1 when there is none; nothing is started or written.
  */
 export async function runLaunch(argv, deps) {
-  const { env, sleep, out, err } = deps;
-  const [name, ...rest] = argv;
+  const { env: processEnv, sleep, out, err } = deps;
+  const [name, ...given] = argv;
   if (!Object.hasOwn(SERVICES, name)) {
-    err(`usage: launch.mjs <${Object.keys(SERVICES).join('|')}> [--which] [--restart-self] [child arguments]\n`);
+    err(`usage: launch.mjs <${Object.keys(SERVICES).join('|')}> [--which] [--restart-self] [--env-file <path>] [child arguments]\n`);
     return 2;
   }
+  const envFileAt = given.indexOf('--env-file');
+  if (envFileAt !== -1 && given[envFileAt + 1] === undefined) {
+    err('--env-file takes a path\n');
+    return 2;
+  }
+  // Merged before anything else, so the state directory, the code and the child all see the file's variables.
+  const env = envFileAt === -1 ? processEnv : { ...processEnv, ...readEnvFile(given[envFileAt + 1]) };
+  const rest = given.filter((_, index) => index !== envFileAt && index !== envFileAt + 1);
   const which = rest.includes('--which');
   const restartSelf = rest.includes('--restart-self');
   const childArgs = rest.filter((arg) => arg !== '--which' && arg !== '--restart-self');
@@ -312,6 +362,7 @@ export async function runLaunch(argv, deps) {
   }
 
   const launcher = fileURLToPath(import.meta.url);
+  const logToFile = (deps.platform ?? process.platform) === 'win32';
   const statePath = join(servicesDirOf(env), `${name}.json`);
   const state = readState(statePath);
   Object.assign(state, {
@@ -381,15 +432,21 @@ export async function runLaunch(argv, deps) {
       writeJsonAtomic(statePath, state);
       const child = spawn(process.execPath, [join(found.root, 'bridge', 'cli.cjs'), ...SERVICES[name], ...childArgs], {
         env: childEnvOf(env, name, launcher),
-        stdio: 'inherit',
+        stdio: logToFile ? ['ignore', 'pipe', 'pipe'] : 'inherit',
         windowsHide: true,
       });
+      if (logToFile) {
+        const log = childLogOf(join(servicesDirOf(env), `${name}.log`));
+        child.stdout.on('data', log);
+        child.stderr.on('data', log);
+      }
       current = child;
       const exit = await new Promise((resolve) => {
         child.once('error', () => resolve({ code: null, signal: null }));
         child.once('exit', (code, signal) => resolve({ code, signal }));
       });
       current = null;
+      if (logToFile) await drainOutput(child);
       state.last_exit = exit.code;
       state.last_exit_at = nowIso();
       writeJsonAtomic(statePath, state);
@@ -412,7 +469,17 @@ export async function runLaunch(argv, deps) {
   }
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+// import.meta.url is the real path of this file, so argv[1] is compared through realpath: a symlinked services or script
+// directory on the path is still the entry.
+function isEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isEntry()) {
   process.exitCode = await runLaunch(process.argv.slice(2), {
     env: process.env,
     sleep: (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
