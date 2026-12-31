@@ -1,8 +1,8 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { isAbsolute, join, relative } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createWorkspaceCopies,
   resolveWorkspaceRepos,
@@ -74,6 +74,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(workspace, { recursive: true, force: true });
 });
 
@@ -150,6 +151,70 @@ describe('workspace copies', () => {
     expect(error.code).toBe('workspace_copy_failed');
     expect(error.message.startsWith('workspace_copy_failed: frontend: ')).toBe(true);
     expect(error.leftovers).toEqual([]);
+    expect(existsSync(folder)).toBe(false);
+    for (const repo of ['backend', 'frontend']) {
+      const repoRoot = join(workspace, repo);
+      expect(worktreeCount(repoRoot)).toBe(1);
+      expect(hasBranch(repoRoot, 'feat/login')).toBe(false);
+    }
+  });
+
+  it('refuses a path git still has registered after its folder was deleted, and succeeds after git worktree prune', () => {
+    const folder = join(workspace, 'tasks', 'login');
+    createWorkspaceCopies(folder, plansFor(workspace, ['backend', 'frontend'], 'feat/login'));
+    rmSync(folder, { recursive: true, force: true });
+
+    const plans = plansFor(workspace, ['backend', 'frontend'], 'feat/other');
+    const error = errorOf(() => createWorkspaceCopies(folder, plans));
+
+    expect(error.code).toBe('workspace_copy_registered');
+    expect(error.message).toContain('backend');
+    expect(error.message).toContain(`run "git worktree prune" in ${plans[0].repoRoot}`);
+    expect(existsSync(folder)).toBe(false);
+    for (const repo of ['backend', 'frontend']) {
+      expect(hasBranch(join(workspace, repo), 'feat/other')).toBe(false);
+    }
+
+    for (const repo of ['backend', 'frontend']) {
+      git(join(workspace, repo), ['worktree', 'prune']);
+    }
+    const copies = createWorkspaceCopies(folder, plansFor(workspace, ['backend', 'frontend'], 'feat/other'));
+    for (const copy of copies) {
+      expect(git(copy.path, ['branch', '--show-current'])).toBe('feat/other');
+    }
+  });
+
+  it('ignores GIT_DIR from the environment: plain folders stay rejected and copies go to the named repositories', () => {
+    // A git hook exports GIT_DIR for its own checkout; it must not redirect the repository check or the copies.
+    const folder = join(workspace, 'tasks', 'login');
+    mkdirSync(join(workspace, 'notes'));
+    vi.stubEnv('GIT_DIR', join(workspace, 'frontend', '.git'));
+
+    expect(errorOf(() => resolveWorkspaceRepos(workspace, ['notes'])).code).toBe('workspace_repo_not_git');
+    const copies = createWorkspaceCopies(folder, plansFor(workspace, ['backend', 'frontend'], 'feat/login'));
+
+    expect(copies.map((copy) => copy.repoRoot)).toEqual([join(workspace, 'backend'), join(workspace, 'frontend')]);
+    for (const copy of copies) {
+      expect(git(copy.path, ['branch', '--show-current'])).toBe('feat/login');
+    }
+    expect(worktreeCount(join(workspace, 'backend'))).toBe(2);
+    expect(worktreeCount(join(workspace, 'frontend'))).toBe(2);
+  });
+
+  it.skipIf(process.platform === 'win32')('rolls back when a post-checkout hook makes git worktree add fail', () => {
+    const frontend = join(workspace, 'frontend');
+    const hooks = join(frontend, '.git', 'hooks');
+    const hook = join(hooks, 'post-checkout');
+    // Local config: only frontend runs the hook. git runs post-checkout inside worktree add and returns its exit status.
+    git(frontend, ['config', 'core.hooksPath', hooks]);
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    chmodSync(hook, 0o755);
+    const folder = join(workspace, 'tasks', 'login');
+
+    const error = errorOf(() => createWorkspaceCopies(folder, plansFor(workspace, ['backend', 'frontend'], 'feat/login')));
+
+    expect(error.code).toBe('workspace_copy_failed');
+    expect(error.message.startsWith('workspace_copy_failed: frontend: ')).toBe(true);
     expect(existsSync(folder)).toBe(false);
     for (const repo of ['backend', 'frontend']) {
       const repoRoot = join(workspace, repo);

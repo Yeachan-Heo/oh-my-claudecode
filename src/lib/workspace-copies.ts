@@ -7,6 +7,7 @@
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmdirSync, rmSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { sameCanonicalPath } from './worktree-paths.js';
 
 export interface WorkspaceRepo {
   name: string;
@@ -47,9 +48,22 @@ function fail(code: string, detail: string, leftovers: string[] = []): Workspace
   return new WorkspaceCopyError(code, `${code}: ${detail}${suffix}`, leftovers);
 }
 
+/**
+ * The process environment without the variables that point git at another repository, index or object store.
+ * A git hook exports them for its own checkout, and they would redirect every command here.
+ */
+function gitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY']) {
+    delete env[key];
+  }
+  return env;
+}
+
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
     cwd,
+    env: gitEnv(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -113,7 +127,7 @@ function resolveWorkspaceRepo(workspaceRoot: string, entry: string): WorkspaceRe
 
 function isGitRepoRoot(dir: string): boolean {
   try {
-    if (realpathSync(git(dir, ['rev-parse', '--show-toplevel'])) !== dir) return false;
+    if (!sameCanonicalPath(git(dir, ['rev-parse', '--show-toplevel']), dir)) return false;
     git(dir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
     return true;
   } catch {
@@ -136,8 +150,8 @@ export function createWorkspaceCopies(
   const copies = checkWorkspaceCopyPlans(root, plans);
   onChecked?.(copies);
 
-  const createdFolder = !existsSync(root);
-  mkdirSync(root, { recursive: true });
+  // mkdirSync returns the first directory it created, or undefined when root already existed.
+  const createdFolder = mkdirSync(root, { recursive: true }) !== undefined;
   const made: Claim[] = [];
   for (const copy of copies) {
     const claim: Claim = { copy, pathMade: false, branchMade: false };
@@ -166,6 +180,10 @@ function checkWorkspaceCopyPlans(folder: string, plans: WorkspaceCopyPlan[]): Wo
     seen.add(key);
     const path = join(folder, name);
     if (existsSync(path)) throw fail('workspace_copy_exists', name);
+    // A folder deleted by hand leaves its worktree registered; git refuses such a path, so reject it before anything is created.
+    if (isRegisteredWorktree(repoRoot, path)) {
+      throw fail('workspace_copy_registered', `${name}: ${path} is still registered as a worktree; run "git worktree prune" in ${repoRoot}`);
+    }
     if (branch !== null) checkBranch(repoRoot, name, branch);
     return { name, repoRoot, path, branch, baseCommit };
   });
@@ -266,6 +284,7 @@ function removeFolder(folder: string, leftovers: string[]): void {
   }
 }
 
+/** Reports whether git still lists `path` as a worktree of `repoRoot`. Unknown when git fails, so it answers yes. */
 function isRegisteredWorktree(repoRoot: string, path: string): boolean {
   let listing: string;
   try {
@@ -273,19 +292,38 @@ function isRegisteredWorktree(repoRoot: string, path: string): boolean {
   } catch {
     return true;
   }
-  const target = canonicalPath(path);
   return listing
     .split('\n')
-    .some((line) => line.startsWith('worktree ') && canonicalPath(line.slice('worktree '.length)) === target);
+    .some((line) => line.startsWith('worktree ') && samePath(line.slice('worktree '.length), path));
 }
 
-/** Resolves the parent folder through realpath, so /var and /private/var compare equal. */
+/**
+ * Compares two paths through their real paths. sameCanonicalPath is not used here: it returns false for a path
+ * that does not exist, and a deleted task folder is exactly the registered path that must still match.
+ */
+function samePath(left: string, right: string): boolean {
+  const a = canonicalPath(left);
+  const b = canonicalPath(right);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Real path of an existing path, or of a missing one resolved through its nearest existing ancestor,
+ * so /var and /private/var compare equal.
+ */
 function canonicalPath(path: string): string {
-  const full = resolve(path);
-  try {
-    return join(realpathSync(dirname(full)), basename(full));
-  } catch {
-    return full;
+  const absolute = resolve(path);
+  const tail: string[] = [];
+  let existing = absolute;
+  for (;;) {
+    try {
+      return join(realpathSync.native(existing), ...tail);
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) return absolute;
+      tail.unshift(basename(existing));
+      existing = parent;
+    }
   }
 }
 
