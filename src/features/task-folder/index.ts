@@ -172,7 +172,8 @@ function runGit(
     encoding: 'utf8',
     timeout: options.timeout ?? GIT_TIMEOUT_MS,
     maxBuffer: GIT_MAX_BUFFER,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    // spawnSync drops `input` when stdin is 'ignore', so stdin is piped whenever there is input.
+    stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
   return {

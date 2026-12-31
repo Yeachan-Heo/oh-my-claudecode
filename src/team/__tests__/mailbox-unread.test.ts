@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { listOpenLeaderQuestions, messageKind } from '../mailbox-unread.js';
@@ -23,13 +23,20 @@ describe('mailbox readers for the leader', () => {
   let leaderMailbox: string;
   let leaderJsonl: string;
   let omcRoot: string;
+  let home: string;
+  let savedHome: { HOME: string | undefined; USERPROFILE: string | undefined };
 
   const writeLeaderMessages = (messages: Record<string, unknown>[]): void => {
     writeJson(leaderMailbox, { worker: 'leader-fixed', messages });
   };
 
   beforeEach(() => {
-    cwd = mkdtempSync(join(tmpdir(), 'omc-mailbox-unread-'));
+    // A temporary working directory is not a repository, so its team state lives under the home directory: give each case its own.
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-mailbox-home-')));
+    savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-mailbox-unread-')));
     omcRoot = teamOmcRoot(cwd);
     leaderMailbox = absPath(cwd, TeamPaths.mailbox(TEAM, 'leader-fixed'));
     leaderJsonl = leaderMailbox.replace(/\.json$/, '.jsonl');
@@ -45,7 +52,12 @@ describe('mailbox readers for the leader', () => {
   });
 
   afterEach(() => {
+    for (const [key, value] of Object.entries(savedHome)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   });
 
   it('keeps the kind of a message: a valid kind, else ACK in the body makes an ack, else a report', () => {

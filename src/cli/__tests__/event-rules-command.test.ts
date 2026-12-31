@@ -537,6 +537,7 @@ describe('omc event-rules disable and remove stop the rules-only watcher', () =>
   it.each(['disable', 'remove'] as const)('leaves a watcher that also runs the watchers alone on %s', async (action) => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     startBackground(['event-watch'], () => livePid, { rules: 'with-watch' });
+    logs.length = 0;
     expect(await runEventRules({ action, name: 'pr-rule' }, deps())).toBe(0);
     expect(logs).toEqual([action === 'disable' ? 'rule pr-rule is off' : 'rule pr-rule removed']);
     expect(runningDaemon()?.pid).toBe(livePid);

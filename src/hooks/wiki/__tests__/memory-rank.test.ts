@@ -291,6 +291,17 @@ describe('rankMemory counts the words no entry has', () => {
     expect(hits.map(hit => hit.candidate.id)).toEqual(['ja']);
   });
 
+  it('admits an entry by a Japanese title in which half of the characters are exact', () => {
+    const japanese = entry({ id: 'ja', title: 'デプロイの時間帯', body: 'デプロイは木曜日の14時から16時までです。' });
+    const hits = rankMemory(query('デプロイはいつ行われますか'), [japanese]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['ja']);
+  });
+
+  it('does not admit a Japanese title in which only two of its characters are exact', () => {
+    const japanese = entry({ id: 'ja', title: 'デプロイの時間帯' });
+    expect(rankMemory(query('デプ'), [japanese])).toEqual([]);
+  });
+
   it('keeps the one-character letters of Hindi, so that a Hindi word is found', () => {
     const hits = rankMemory(query('सेवा'), [entry({ id: 'e', title: 'सेवा' })]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
@@ -368,6 +379,17 @@ describe('rankMemory admits by title words', () => {
 
   it('admits an entry by its title when half of the title words are exact', () => {
     const hits = rankMemory(query('alfa zeta eta theta'), [entry({ id: 'e', title: 'Alfa beta' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('does not admit a four-word title of which only two common words are in the question', () => {
+    const candidate = entry({ id: 'e', title: 'Przypomnienie wysłane dwa razy' });
+    expect(rankMemory(query('Czy coś się dzieje dwa razy w tygodniu?'), [candidate])).toEqual([]);
+  });
+
+  it('admits a four-word title of which three words are in the question', () => {
+    const candidate = entry({ id: 'e', title: 'Przypomnienie wysłane dwa razy' });
+    const hits = rankMemory(query('Dlaczego ten efekt Reacta uruchamia się przypomnienie wysłane dwa?'), [candidate]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
   });
 

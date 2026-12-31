@@ -217,6 +217,13 @@ describe('readPaneInputField', () => {
     expect(readPaneInputField(captured)).toEqual({ kind: 'unknown' });
   });
 
+  it('closes a Codex draft at the flush divider above the footer', () => {
+    expect(readPaneInputField(`› first\n  second\n${RULE}\n  GPT-6-Astra medium · /private/tmp/work`))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
+    expect(readPaneInputField(`› first\nsecond\n${RULE}\n  GPT-6-Astra medium · /private/tmp/work`))
+      .toEqual({ kind: 'unknown' });
+  });
+
   it('reports an anchor-shaped Codex draft row touching the footer as unknown', () => {
     const captured = [
       '› look here',

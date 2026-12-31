@@ -451,7 +451,10 @@ function place(registry: ProjectRegistry, directory: ProjectDirectory): number {
 /** Registers the project a directory belongs to, without consent. A known checkout returns its entry. */
 export function registerProject(directory: string): ProjectEntry {
   const project = projectDirectory(directory);
-  return mutateRegistry((registry) => registry.projects[place(registry, project)]);
+  return mutateRegistry((registry) => {
+    const index = place(registry, project);
+    return registry.projects[index];
+  });
 }
 
 /**

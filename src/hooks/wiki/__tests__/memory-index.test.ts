@@ -1222,7 +1222,11 @@ describe('memory index: readOnly, now, refreshIndex and the memory location', ()
       directoryMap: {}, hotPaths: [], userDirectives: [],
     };
     try {
-      await add('Local deploy', 'Blue green deploy of this folder.', plain);
+      // The session runs in the folder, as the notepad test does: a folder outside the trusted repository is refused otherwise.
+      process.chdir(plain);
+      clearWorktreeCache();
+      const added = await add('Local deploy', 'Blue green deploy of this folder.', plain);
+      expect(added.isError === true ? added.content : undefined).toBeUndefined();
       mkdirSync(join(home, '.omc'), { recursive: true });
       writeFileSync(join(home, '.omc', 'project-memory.json'), JSON.stringify(sharedNote));
 
@@ -1241,6 +1245,8 @@ describe('memory index: readOnly, now, refreshIndex and the memory location', ()
       expect(notes?.matches).toEqual([]);
       expect(pages?.matches.map(match => match.doc.title)).toEqual(['Local deploy']);
     } finally {
+      process.chdir(root);
+      clearWorktreeCache();
       rmSync(plain, { recursive: true, force: true });
     }
   });

@@ -161,8 +161,9 @@ const ok = (payload: unknown): GhResult => ({ code: 0, stdout: JSON.stringify(pa
 
 /** One page of a list, by the `page=` and `per_page=` of the request. */
 function pageOf(items: unknown[], path: string): unknown[] {
-  const page = Number(/page=(\d+)/.exec(path)?.[1] ?? 1);
-  const perPage = Number(/per_page=(\d+)/.exec(path)?.[1] ?? 100);
+  // Anchored at ? or &: `page=` alone also matches inside `per_page=`, which read the wrong slice of every list.
+  const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
+  const perPage = Number(/[?&]per_page=(\d+)/.exec(path)?.[1] ?? 100);
   return items.slice((page - 1) * perPage, page * perPage);
 }
 

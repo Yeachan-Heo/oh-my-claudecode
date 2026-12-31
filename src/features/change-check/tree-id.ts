@@ -48,9 +48,10 @@ export function gitText(
 ): string {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
   for (const key of REPOSITORY_ENV) delete env[key];
+  // No encoding option: stdout is a Buffer, and a string input is written as UTF-8. 'buffer' is not an encoding name,
+  // so Node rejects it as soon as there is a string input.
   const result = spawnSync('git', [...args], {
     cwd,
-    encoding: 'buffer',
     env,
     input: options.input,
     maxBuffer: GIT_MAX_BUFFER_BYTES,
