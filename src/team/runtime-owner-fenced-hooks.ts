@@ -4,7 +4,8 @@ import { readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 
 import {
-  RESIDENT_RUNTIME_INSTANCE_ENV_KEY, belongsToTerminal, linuxAncestors, normalizeProcessRoots, pathIsWithinRoot, readLinuxProcStat,
+  RESIDENT_RUNTIME_INSTANCE_ENV_KEY, belongsToTerminal, linuxAncestors, linuxProcPath, normalizeProcessRoots, pathIsWithinRoot,
+  readLinuxProcStat,
 } from './scale-up-descendants.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 
@@ -103,7 +104,7 @@ function procErrorRead(error: unknown): ProcRead {
 
 function readLinuxProcCwd(pid: number): ProcRead {
   try {
-    return { kind: 'ok', value: readlinkSync(`/proc/${pid}/cwd`) };
+    return { kind: 'ok', value: readlinkSync(linuxProcPath(pid, 'cwd')) };
   } catch (error) {
     return procErrorRead(error);
   }
@@ -111,7 +112,7 @@ function readLinuxProcCwd(pid: number): ProcRead {
 
 function readLinuxHookEnvironment(pid: number): ProcRead {
   try {
-    return { kind: 'ok', value: readFileSync(`/proc/${pid}/environ`, 'utf8') };
+    return { kind: 'ok', value: readFileSync(linuxProcPath(pid, 'environ'), 'utf8') };
   } catch (error) {
     return procErrorRead(error);
   }
@@ -170,7 +171,7 @@ const isGit = (command: string): boolean => /^git(?:-|$)/.test(basename(command)
 function hiddenHookState(pid: number, marker: string): 'skip' | 'exited' | 'inconclusive' | 'blocking' {
   let words: string[];
   try {
-    words = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    words = readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0');
   } catch (error) {
     return procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive';
   }
@@ -201,7 +202,7 @@ function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | '
   if (!entries.includes(marker) || !entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return 'skip';
   let command: string;
   try {
-    command = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    command = readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8');
   } catch (error) {
     return procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive';
   }
@@ -379,7 +380,7 @@ export function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'kil
     if (stat.startTicks !== member.startTicks) return 'unknown';
     let environment: string;
     try {
-      environment = readFileSync(`/proc/${member.pid}/environ`, 'utf8');
+      environment = readFileSync(linuxProcPath(member.pid, 'environ'), 'utf8');
     } catch {
       return 'unknown';
     }

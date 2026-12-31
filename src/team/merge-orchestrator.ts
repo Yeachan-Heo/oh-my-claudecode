@@ -2250,15 +2250,6 @@ export async function startMergeOrchestrator(
         ? { base: baseSha }
         : { unproven: true };
     }
-    const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
-    const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
-    if (!proof) {
-      // The worker can have discarded the saved tip for a commit the leader still has, and then only committed.
-      const plain = evidence.baseSha
-        ? baseBelowPlainCommits({ baseSha: evidence.baseSha, originalSha: evidence.originalSha }, workerSha, leaderSha, worktreePath)
-        : undefined;
-      return plain?.base && plain.landed ? { base: plain.base } : { unproven: true };
-    }
     /** The saved base after the worker rewrote its own commits, while the leader neither has nor had them. */
     const baseOfOwnRewrite = (): { base?: string; unproven?: true } => {
       const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
@@ -2272,6 +2263,16 @@ export async function startMergeOrchestrator(
       }
       return { base: baseSha };
     };
+    const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
+    const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
+    if (!proof) {
+      // The worker can have discarded the saved tip for a commit the leader still has or for an own earlier one, and then only committed.
+      const plain = evidence.baseSha
+        ? baseBelowPlainCommits({ baseSha: evidence.baseSha, originalSha: evidence.originalSha }, workerSha, leaderSha, worktreePath)
+        : undefined;
+      if (plain?.rewound) return baseOfOwnRewrite();
+      return plain?.base && plain.landed ? { base: plain.base } : { unproven: true };
+    }
     if (proof.amended) return baseOfOwnRewrite();
     // The last leader commit a rebase targeted that is still in the worker's history is the base the rewrite landed on.
     let landed: string | undefined;
@@ -2484,13 +2485,14 @@ export async function startMergeOrchestrator(
   /**
    * The base of a worker that, by its HEAD reflog, only committed or amended since originalSha. A rebase that was aborted
    * changed nothing. A reset, checkout or fast-forward to a commit the leader still has discards what came before, so that
-   * commit is the base if only commits follow, and `landed` is set. Any other move is unproven. Undefined when the reflog cannot reach originalSha
+   * commit is the base if only commits follow, and `landed` is set. Any other move is unproven; `rewound` tells that it went
+   * back to a commit between the base and originalSha that the leader does not have. Undefined when the reflog cannot reach originalSha
    * or shows another rebase, so the normal rewrite proof decides. Entries that Git expired can have been resets, so a gap is
    * no proof either.
    */
   function baseBelowPlainCommits(
     { baseSha, originalSha }: Pick<RetiredBaseEvidence, 'baseSha' | 'originalSha'>, workerSha: string, leaderSha: string, wtPath: string,
-  ): { base?: string; landed?: true; unproven?: true } | undefined {
+  ): { base?: string; landed?: true; unproven?: true; rewound?: true } | undefined {
     const entries = readReflog(wtPath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) return { base: baseSha };
@@ -2526,10 +2528,12 @@ export async function startMergeOrchestrator(
     if (others.every((entry) => !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))) return undefined;
     const lastMove = others[others.length - 1]!;
     const landed = lastMove.newSha;
+    if (!reachesWorker(landed, rest.slice(rest.indexOf(lastMove) + 1))) return { unproven: true };
+    if (!isAncestor(landed, leaderSha)) {
+      return isAncestor(baseSha, landed) && isAncestor(landed, originalSha) ? { unproven: true, rewound: true } : { unproven: true };
+    }
     // Amending the leader's own commit would leave it out of the worker's history.
-    return reachesWorker(landed, rest.slice(rest.indexOf(lastMove) + 1)) && isAncestor(landed, leaderSha) && isAncestor(landed, workerSha)
-      ? { base: landed, landed: true }
-      : { unproven: true };
+    return isAncestor(landed, workerSha) ? { base: landed, landed: true } : { unproven: true };
   }
 
   /** True when a merge on the worker branch brought in commits the leader no longer contains. */

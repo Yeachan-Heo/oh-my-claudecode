@@ -6,12 +6,50 @@ import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 /** PF_EXITING in the flags of /proc/<pid>/stat: the kernel sets it before it drops the environment, and the state follows later. */
 const PROCESS_EXITING_FLAG = 0x4;
 
-export function readLinuxProcStat(
-  pid: number,
-): { state: string; ppid: number; pgid: number; session: number; tty: number; startTicks: number; exiting: boolean } | null {
+interface LinuxProcStat {
+  state: string; ppid: number; pgid: number; session: number; tty: number; startTicks: number; exiting: boolean;
+}
+
+/** The stat of a process. While its first thread has ended and another one still runs, it has the state of that one. */
+export function readLinuxProcStat(pid: number): LinuxProcStat | null {
+  const stat = readLinuxStatFile(`/proc/${pid}/stat`);
+  if (!stat?.exiting) return stat;
+  const thread = runningLinuxThread(pid);
+  return thread ? { ...stat, state: thread.state, exiting: false } : stat;
+}
+
+/** A running thread of a process whose first thread has ended. Such a process looks like a zombie but can still do work. */
+function runningLinuxThread(pid: number): { tid: number; state: string } | null {
+  const seen = new Set([String(pid)]);
+  for (;;) {
+    let threads: string[];
+    try {
+      threads = readdirSync(`/proc/${pid}/task`).filter((tid) => !seen.has(tid));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') return null;
+      throw error;
+    }
+    // A thread can start another one and end before it is read, so only a list without a new thread ends the search.
+    if (threads.length === 0) return null;
+    for (const tid of threads) {
+      seen.add(tid);
+      const stat = readLinuxStatFile(`/proc/${pid}/task/${tid}/stat`);
+      if (stat && !stat.exiting) return { tid: Number(tid), state: stat.state };
+    }
+  }
+}
+
+/** The path of a /proc file of a process. The first thread of a process loses its directory, environment and command line when it ends. */
+export function linuxProcPath(pid: number, file: 'cwd' | 'environ' | 'cmdline'): string {
+  const thread = readLinuxStatFile(`/proc/${pid}/stat`)?.exiting ? runningLinuxThread(pid) : null;
+  return thread ? `/proc/${pid}/task/${thread.tid}/${file}` : `/proc/${pid}/${file}`;
+}
+
+function readLinuxStatFile(path: string): LinuxProcStat | null {
   const stat = (() => {
     try {
-      return readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return readFileSync(path, 'utf8');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ESRCH') return null;
@@ -106,7 +144,7 @@ export function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unkn
 
 export function linuxProcCwd(pid: number): string | null {
   try {
-    return readlinkSync(`/proc/${pid}/cwd`);
+    return readlinkSync(linuxProcPath(pid, 'cwd'));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ESRCH') return null;
@@ -263,7 +301,7 @@ function scanScaleUpDescendants(
     const olderThanOperation = minTicks !== undefined && stat.startTicks < minTicks;
     let raw: string;
     try {
-      raw = readFileSync(`/proc/${pid}/environ`, 'utf8');
+      raw = readFileSync(linuxProcPath(pid, 'environ'), 'utf8');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ESRCH') {
