@@ -349,6 +349,11 @@ let handoffLock: FileLockHandle | null = null;
 /** How long a handoff waits for the listener to go idle, and how often it checks. */
 const HANDOFF_QUIET_MS = 10_000;
 const HANDOFF_QUIET_STEP_MS = 250;
+/** How long a one-time replacement waits for the start lock, and for the old listener to exit. */
+const REPLACE_LOCK_WAIT_MS = 10_000;
+const REPLACE_EXIT_MS = 5_000;
+/** How often a replacement retries the start lock and checks whether the old listener has exited. */
+const REPLACE_STEP_MS = 100;
 
 /** Whether the listener may move to newer installed code; the same switch as in lib/daemon-code. */
 function handoffEnabled(): boolean {
@@ -5263,6 +5268,104 @@ function startReplyListenerLocked(): DaemonResponse {
       message: "Failed to start daemon",
       error: errorText(error),
     };
+  }
+}
+
+/**
+ * Takes the start lock, retrying every REPLACE_STEP_MS until `timeoutMs` has passed. Each try is a single non-blocking
+ * attempt, so a holder in this process can finish while the caller waits.
+ */
+async function takeStartLock(timeoutMs: number): Promise<FileLockHandle | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
+    if (lock !== null) return lock;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, REPLACE_STEP_MS));
+  }
+}
+
+/**
+ * The listener a one-time replacement moves away from: the state and the PID record name the same live listener, which has
+ * a generation and a start identity and no version, so it runs code from before the version was recorded. Null when there
+ * is none.
+ */
+function listenerFromBeforeVersion(): { state: ReplyListenerState; pid: number; processStartIdentity: string } | null {
+  const state = readDaemonState();
+  const record = readPidRecord();
+  if (
+    state === null ||
+    record === null ||
+    !state.isRunning ||
+    state.version !== undefined ||
+    !state.generation ||
+    !state.processStartIdentity ||
+    record.pid !== state.pid ||
+    record.generation !== state.generation ||
+    record.processStartIdentity !== state.processStartIdentity
+  ) {
+    return null;
+  }
+  return { state, pid: record.pid, processStartIdentity: state.processStartIdentity };
+}
+
+/** Resolves true once the listener with this PID and start identity has exited, or false when the deadline passes first. */
+async function listenerExited(pid: number, processStartIdentity: string, deadlineAt: number): Promise<boolean> {
+  for (;;) {
+    const liveness = await isProcessIdentityLive(pid, processStartIdentity, deadlineAt);
+    if (liveness === "dead" || liveness === "mismatch") return true;
+    if (Date.now() >= deadlineAt) return false;
+    await new Promise((resolve) => setTimeout(resolve, REPLACE_STEP_MS));
+  }
+}
+
+/**
+ * One-time move of a listener from before the version was recorded (its state has no version). Session start runs it in
+ * a detached process and does not wait for it. The start lock is held throughout, so a start or a second replacement
+ * waits; a listener that has a version by then is left alone. Only the listener with the recorded PID and start identity
+ * is stopped, and it must exit within REPLACE_EXIT_MS, otherwise no new listener starts. Its code does not report that
+ * it is idle, so it is stopped without waiting for its chats: text it accepted in the debounce window before that may be
+ * lost. The new listener starts from the whole state the old one left on disk.
+ * @internal Exported for session start.
+ */
+export async function replaceUnversionedListener(): Promise<DaemonResponse> {
+  const lock = await takeStartLock(REPLACE_LOCK_WAIT_MS);
+  if (lock === null) return { success: false, message: "Reply listener start lock is held" };
+  try {
+    const old = listenerFromBeforeVersion();
+    if (old === null) return { success: true, message: "Reply listener needs no replacement" };
+    const deadlineAt = Date.now() + REPLACE_EXIT_MS;
+    const termination = await terminateOwnedProcessTree({
+      pid: old.pid,
+      expectedStartIdentity: old.processStartIdentity,
+      deadlineAt: new Date(deadlineAt).toISOString(),
+    });
+    // An identity mismatch means the old listener is gone already: its PID now belongs to another process, which is not signalled.
+    const stopped = termination === "terminated" || termination === "already-dead" || termination === "identity-mismatch";
+    // The termination signal does not wait for the exit, and the old listener writes its state while it exits: the state is
+    // read again only once it is gone.
+    if (!stopped || !(await listenerExited(old.pid, old.processStartIdentity, deadlineAt))) {
+      log(`Reply listener PID ${old.pid} from before this version was not stopped (${termination}); not replaced`);
+      return { success: false, message: `Reply listener PID ${old.pid} was not stopped (${termination})` };
+    }
+    const carried = readDaemonState() ?? old.state;
+    ensureStateDir();
+    const modulePath = resolveDaemonModulePath(__filename, ["notifications", "reply-listener.js"]);
+    const launched = launchListener(
+      modulePath,
+      createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true),
+      carried,
+      RUNNING_VERSION,
+      { command: process.execPath, cwd: existingCwd() },
+    );
+    if (launched === null) return { success: false, message: "Failed to start daemon process" };
+    const pid = launched.state.pid;
+    log(`Replaced the reply listener from before this version: PID ${old.pid} -> ${pid}`);
+    return { success: true, message: `Reply listener replaced (PID ${old.pid} -> ${pid})`, state: launched.state };
+  } catch (error) {
+    return { success: false, message: "Failed to replace daemon", error: errorText(error) };
+  } finally {
+    releaseFileLockSync(lock);
   }
 }
 
