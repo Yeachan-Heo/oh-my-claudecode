@@ -591,6 +591,46 @@ describe('retired merge base rewritten by the worker', () => {
     expect(isAncestor(newerWorkerSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(true);
   }, 30_000);
 
+  it.each([
+    ['holds', 'has no reflog', 'none', true],
+    ['holds', 'has only later commits in its reflog', 'truncated', true],
+    ['merges', 'only committed and has no reflog', 'none', false],
+  ])('%s a worker that %s after a retired merge whose publication was withdrawn and pruned (reflog: %s, moved: %s)', async (_verb, _name, reflog, moved) => {
+    const teamName = `merge-retired-withdrawn-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, worker } = await startRestartFixture(teamName);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const originalSha = await fixture.commitFile(worker.name, 'removed.txt', 'removed\n');
+    if (moved) {
+      git(repoRoot, 'merge', '-q', '--ff-only', worker.branch);
+      writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+      git(repoRoot, 'add', 'leader.txt');
+      git(repoRoot, 'commit', '-qm', 'leader after publish');
+      git(worker.worktreePath, 'rebase', '-q', fixture.leaderBranch);
+      git(repoRoot, 'reset', '-q', '--hard', base);
+    }
+    expireUnreachableLeaderReflog(repoRoot, fixture.leaderBranch);
+    for (const cwd of [repoRoot, worker.worktreePath]) {
+      const log = join(git(cwd, 'rev-parse', '--absolute-git-dir'), 'logs', 'HEAD');
+      rmSync(log, { force: true });
+      if (reflog === 'truncated' && cwd === worker.worktreePath) writeFileSync(log, '');
+    }
+    if (reflog === 'none') git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+    const later = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    const instanceId = randomUUID();
+    writeRetiredState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch, workerName: worker.name,
+      evidence: { baseSha: base, originalSha, ontoSha: base, kind: 'merge' },
+    });
+    const handle = await startHandle(repoRoot, teamName, instanceId);
+    await handle.registerWorker(worker.name);
+    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual(moved ? [{ workerName: worker.name, reason: 'worker-base-unknown' }] : []);
+    expect(isAncestor(later, fixture.getBranchSha(fixture.leaderBranch))).toBe(!moved);
+    expect(isAncestor(originalSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(!moved);
+  }, 30_000);
+
   it('merges a worker that ran reset --hard HEAD before committing after a retired merge', async () => {
     const teamName = `merge-retired-noop-${randomUUID().slice(0, 12)}`;
     const { repoRoot, worker } = await startRestartFixture(teamName);

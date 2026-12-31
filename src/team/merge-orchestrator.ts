@@ -2266,7 +2266,8 @@ export async function startMergeOrchestrator(
     }
     if (isAncestor(evidence.originalSha, workerSha)) {
       const plain = workerOnlyPlainCommits(evidence.originalSha, workerSha, wtPath);
-      if (plain && published && readReflog(wtPath)?.length === 0
+      // Without a worker reflog, a worker moved onto a leader that published this tip and withdrew it looks plain too.
+      if (plain && readReflog(wtPath)?.length === 0
         && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath)) return { unproven: true };
       if (plain) return { base: evidence.baseSha };
       if (plain === false) return { unproven: true };
