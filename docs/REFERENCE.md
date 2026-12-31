@@ -206,6 +206,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_BROWSER_SNAPSHOT_DELTA` | `0` | Set to `1` so that, after the first read of a page, a snapshot lists only the changed lines (or says there is no change). An element keeps the uid it has while it stays on the page, and the server refuses a uid whose element is gone. `full: true` on a read gives the whole tree; take_snapshot lists it in its schema only while this is on. Native Chrome profile only (`browser: "chrome"`, `driver: "native"`): other profiles and Firefox are not changed. |
 | `OMC_CADENCE_HINT` | `0` | Set to `1` to add the long-task cadence hint to persistent mode. |
 | `OMC_CHANNELS_OPS` | `0` | Set to `1` to turn on the channel operations: a queued, retried injection of replies with dead letters, the directory of chats and people, `omc channel status`, `dead-letters` and `directory`, and listener exit when every platform refuses its credentials. |
+| `OMC_CHECK_REUSE` | `1` | Set to `0` to turn off the reuse of passes in `omc check`, so every check runs. See the `omc check` section. |
 | `OMC_CODEX_DISCOVERY` | `0` | Set to `1` to ask the Codex app server for its model list during provider checks and `omc config --validate`. |
 | `OMC_CODEX_DISCOVERY_TIMEOUT_MS` | `10000` | Time limit of one Codex model discovery in milliseconds. Non-integer or non-positive values use the default. |
 | `OMC_COOKIE_EXPORT` | `0` | Set to `1` to allow `scripts/cookie-export.mjs`. Otherwise it refuses to run. |
@@ -2265,6 +2266,28 @@ Exit codes: 0 when the command ran, 1 when the controller refused the step, 4 wh
 `omc review plan [--base REF] [--max-units N] [--json] [--out FILE]` splits the change against the base into review units. It reads git and changes nothing, except the file named by `--out`.
 
 With `OMC_REVIEW_SUGGEST_UNITS=1` the plan also says whether the change is too large for one reader: `suggestUnits` is `true` at 30 or more included changed files or 1500 or more changed lines in them, and `extraPasses` is then two per unit, else 0. Excluded files (lockfiles, binary, generated, vendored, unreadable and OMC state files) are not counted. Unset, these keys are absent. The review skill (`skills/review/SKILL.md`) splits the review only when you agree.
+
+### `omc check`
+
+`omc check [--base <ref>] [--full] [--fresh] [--timeout <seconds>] [--json]` runs the lint, type and test checks of the change since its base, in that order. A failed check does not stop the others. Unless `--full` is given, only the tests related to the change run; the full suite stays in CI.
+
+- `--base <ref>`: commit or branch to compare with. Default: the first of `origin/HEAD`, `origin/main`, `origin/master`, `main` and `master` that exists.
+- `--full`: run every check of the repository, not only the tests related to the change.
+- `--fresh`: do not reuse a pass, but still record a success.
+- `--timeout <seconds>`: time limit of each command in seconds, at most `2147483`; a larger value exits `2`. Default: `1800`.
+- `--json`: print the result as JSON instead of text lines.
+
+Use --fresh after you rebuild ignored output such as dist/.
+
+A pass is remembered for 24 hours and reused while the tree is unchanged. `OMC_CHECK_REUSE=0` turns the reuse off.
+
+- A pass is remembered only when the tree, the `.env*` files and the `node_modules` lock files of the repository and of the command's directory are the same at the end of the run as at its start. Its key is that of the copy as the run left it. The key names the copy in two cases: every command other than `npm` and `npx` always names it; `npm` and `npx` name it only when an ignored entry of the start or of the end is not a known cache (such as `local-cache/`), because the run may have removed that entry.
+- The `.env*` files that are read are those at any depth in the repository, except under `node_modules` (never read) and under a folder named `.venv`, `venv`, `target`, `.omc`, `.cache`, `.turbo`, `.nx`, `.vitest` or `coverage` that git lists as ignored as a whole. A folder that holds a tracked file is read like any other, and so is a `.env*` file in a folder with another name.
+- A failure is never remembered. It also removes the remembered passes of that command and of the full command, for the tree the run started from and for the tree it left, each with and without the copy in its key, so the next run checks again. A timed-out or stopped run leaves the passes as they are.
+- On a passed run, the line `Only checks related to the change ran; the full suite stays in CI.` is printed unless every test command ran in full.
+- Each run writes its own log under the OMC state root, named with the process id; a log not written for a day is removed by a later run.
+
+Exit codes: `0` passed, nothing to check, or only documents changed; `1` failed or unknown; `2` bad usage. A stop by `SIGINT`, `SIGTERM` or `SIGHUP` exits `130`, `143` or `129`.
 
 ## CLI Commands: policy and secrets
 

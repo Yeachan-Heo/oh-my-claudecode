@@ -106,6 +106,13 @@ export const guide: GuideFile = {
       after: 'The saved result can be wrong if a test depends on something git does not track, such as an ignored file, a server or the date. A saved failure is reused too. Once all parts of the task are marked done, every check runs for real. It does not speed up omc ralph loop. Needs a project in git.',
       with: [],
     },
+    'check-reuse': {
+      does: 'omc check runs the lint, type and test checks of your change. When a command passed on the same files within the last 24 hours, omc check reports it as reused and does not start it again. A failure is never stored.',
+      when: 'Your test suite takes minutes, and you run omc check again on files that have not changed since the last pass.',
+      example: 'omc check prints the status reused and "same files passed" with the time. omc check --fresh runs every check again and still stores a pass.',
+      after: 'Only passes are stored. The record does not see every environment variable, so a check that depends on a server, the date or ignored build output can pass here while it would fail now. Use --fresh after you rebuild ignored output such as dist/. Set OMC_CHECK_REUSE=0 to turn the reuse off.',
+      with: [],
+    },
     'afk-user-settings': {
       does: 'Sessions that OMC starts with nobody watching load your personal Claude Code settings, with your permissions and hooks. Without this they read only the settings of the project. It covers omc ralph afk, the workers of omc ralph loop and chains of sessions.',
       when: 'Your own hook blocks certain commands, and it should do the same in a run that works overnight.',

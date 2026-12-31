@@ -361,4 +361,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'One command that prints the memory and CPU of each session and worker; it changes nothing.',
   },
+  {
+    feature: 'check-reuse',
+    kind: 'GENERAL_RULE',
+    reason: 'Changes only omc check runs; the other commands and sessions stay as they are.',
+  },
 ];

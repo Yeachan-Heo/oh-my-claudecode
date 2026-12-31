@@ -298,6 +298,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
   'long-running': [
     'RALPH_LOOP',
     'RALPH_VERIFY_REUSE',
+    'CHECK_REUSE',
     'FINALIZE',
     'CHANGE_WINDOW',
     'CRON',

@@ -138,6 +138,29 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md',
   },
   {
+    id: 'check-reuse',
+    group: 'long-running',
+    title: 'Reuse passed omc check runs',
+    summary: 'Let omc check skip a command that passed on the same files in the last 24 hours. Failures always run again.',
+    switch: { kind: 'env', env: 'OMC_CHECK_REUSE', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Passing runs are kept for 24 hours in the global OMC state folder.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'A check command is not run again while the files match a pass from the last 24 hours.',
+      },
+    ],
+    surface: 'cli',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
     id: 'finalize',
     group: 'long-running',
     title: 'Final commands before a task is done',
