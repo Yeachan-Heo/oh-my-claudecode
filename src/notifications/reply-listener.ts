@@ -39,7 +39,7 @@ import { randomUUID } from "crypto";
 import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
-import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from "../utils/paths.js";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
   capturePaneContent,
@@ -177,6 +177,12 @@ import {
   type ReactionPlatform,
 } from "./phase-reactions.js";
 import { getReplyConfig, getReplyListenerConfig, parseMentionAllowedMentions } from "./config.js";
+import {
+  replyFilePart,
+  replyTextFileEnabled,
+  saveReplyText,
+  stripControlChars,
+} from "./reply-text-file.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { paneAcceptsReply } from "../team/pane-readiness.js";
@@ -661,10 +667,7 @@ export function sanitizeReplyInput(text: string): string {
 
 /** First half of sanitizeReplyInput: removes and replaces characters, adds none. */
 function stripReplyInput(text: string): string {
-  return text
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "") // Strip control chars (keep \n, \r, \t)
-    .replace(/[\u202a-\u202e\u2066-\u2069]/g, "") // Strip bidi override characters
-    .replace(/\r\n|[\r\n]/g, " "); // Newlines -> spaces
+  return stripControlChars(text).replace(/\r\n|[\r\n]/g, " "); // Newlines -> spaces
 }
 
 /**
@@ -1822,6 +1825,60 @@ export function replyLogPreview(
   );
 }
 
+/** The header of a Feishu envelope: it stays in the pane, while the reply itself goes to the file. */
+const FEISHU_ENVELOPE_HEADER = /^\[Feishu \| [^\]\r\n]*\] /;
+
+/** The inbox of a pane's project, else of the directory the pane runs in, else the global state (Herdr, or tmux fails). */
+function replyFilesDir(paneId: string, mapping?: SessionMapping): string {
+  if (mapping?.projectPath) return join(getOmcRoot(mapping.projectPath), "inbox", "replies");
+  if (!isHerdrPaneId(paneId)) {
+    try {
+      const cwd = tmuxExec(["display-message", "-p", "-t", paneId, "#{pane_current_path}"], {
+        stripTmux: true,
+        timeout: 2000,
+      }).trim();
+      if (cwd) return join(getOmcRoot(cwd), "inbox", "replies");
+    } catch {
+      // the pane cannot be asked: the global state takes the file
+    }
+  }
+  return getGlobalOmcStatePath("notify", "replies");
+}
+
+/**
+ * The text to type into a pane for `text`: the reply itself, or, for a long or multi-line reply, a line with the path of
+ * the file that holds it (see reply-text-file.ts). A route (no mapping) cuts its multi-line reply to maxMessageLength
+ * before it is saved. Null when the file cannot be written; the reply is then not typed.
+ * @internal Exported for testing only.
+ */
+export function replyForPane(
+  paneId: string,
+  text: string,
+  platform: string,
+  config: Pick<ReplyListenerDaemonConfig, "includePrefix" | "maxMessageLength">,
+  mapping?: SessionMapping,
+): string | null {
+  if (!replyTextFileEnabled()) return text;
+  const at = text.indexOf(PARTS_SEPARATOR);
+  const senderText = at < 0 ? text : text.slice(0, at);
+  const partsText = at < 0 ? "" : text.slice(at + PARTS_SEPARATOR.length);
+  const header = platform === "feishu" ? (FEISHU_ENVELOPE_HEADER.exec(senderText)?.[0] ?? "") : "";
+  let body = senderText.slice(header.length);
+  const multiline = /[\r\n]/.test(body.trim());
+  // A one-line reply that fits is typed as it is; a route only gets a file for its multi-line text.
+  const fits = sanitizeReplyText(senderText, platform, config).length <= config.maxMessageLength;
+  if (!multiline && (mapping === undefined || fits)) return text;
+  if (mapping === undefined) body = body.slice(0, config.maxMessageLength);
+  let path: string;
+  try {
+    path = saveReplyText(replyFilesDir(paneId, mapping), body);
+  } catch {
+    log(`ERROR: Failed to save the reply for pane ${paneId}`);
+    return null;
+  }
+  return composeInboundText(header.trim(), [replyFilePart(path), partsText]);
+}
+
 export function buildReplyInjectionSteps(
   text: string,
   platform: string,
@@ -1940,9 +1997,6 @@ export async function injectReplyIntoHerdrPane(
     return false;
   }
 
-  const steps = buildReplyInjectionSteps(text, platform, config, mapping);
-  const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
-
   // A Herdr pane whose agent has exited shows its shell; Herdr tells whether the agent still runs.
   let running = false;
   try {
@@ -1955,10 +2009,15 @@ export async function injectReplyIntoHerdrPane(
     return false;
   }
 
+  const typed = replyForPane(paneId, text, platform, config, mapping);
+  if (typed === null) return false;
+  const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
+  const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
+
   try {
     await herdrSendPrompt(paneId, preview);
     log(
-      `Injected reply from ${platform} into herdr pane ${paneId}: "${replyLogPreview(text, platform, config)}"`,
+      `Injected reply from ${platform} into herdr pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
     );
     return true;
   } catch (error) {
@@ -2102,7 +2161,9 @@ async function injectReplyOutcome(
     return "not_attempted";
   }
 
-  const steps = buildReplyInjectionSteps(text, platform, config, mapping);
+  const typed = replyForPane(paneId, text, platform, config, mapping);
+  if (typed === null) return "not_attempted";
+  const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
   let outcome: PaneSendOutcome;
@@ -2115,7 +2176,7 @@ async function injectReplyOutcome(
 
   if (outcome === "delivered") {
     log(
-      `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(text, platform, config)}"`,
+      `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
     );
   } else {
     log(`ERROR: Failed to inject reply into pane ${paneId}`);

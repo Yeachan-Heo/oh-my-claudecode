@@ -408,12 +408,19 @@ describe("Telegram voice messages", () => {
   });
 
   it("cuts a transcript at maxMessageLength even when the recognizer prints the separator", async () => {
-    telegram.batches.push([voiceUpdate(50, { file_id: "sepa", duration: 5, file_size: 1000 })]);
+    const savedTextFile = process.env.OMC_REPLY_TEXT_FILE;
+    process.env.OMC_REPLY_TEXT_FILE = "0";
+    try {
+      telegram.batches.push([voiceUpdate(50, { file_id: "sepa", duration: 5, file_size: 1000 })]);
 
-    await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));
+      await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));
 
-    expect(mockSendToPane).toHaveBeenCalledTimes(1);
-    expect(mockSendToPane.mock.calls[0][1]).toBe(`[voice] ${"x".repeat(12)}`);
+      expect(mockSendToPane).toHaveBeenCalledTimes(1);
+      expect(mockSendToPane.mock.calls[0][1]).toBe(`[voice] ${"x".repeat(12)}`);
+    } finally {
+      if (savedTextFile === undefined) delete process.env.OMC_REPLY_TEXT_FILE;
+      else process.env.OMC_REPLY_TEXT_FILE = savedTextFile;
+    }
   });
 });
 
@@ -446,13 +453,20 @@ describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
 
 describe("Telegram text messages", () => {
   it("cuts a long reply at maxMessageLength even when the sender types the separator", async () => {
-    telegram.batches.push([
-      { update_id: 60, message: { message_id: 560, chat: { id: Number(CHAT_ID) }, from: { id: Number(SENDER_ID) }, reply_to_message: { message_id: 77 }, text: `${"x".repeat(30)}\uE000tail` } },
-    ]);
+    const savedTextFile = process.env.OMC_REPLY_TEXT_FILE;
+    process.env.OMC_REPLY_TEXT_FILE = "0";
+    try {
+      telegram.batches.push([
+        { update_id: 60, message: { message_id: 560, chat: { id: Number(CHAT_ID) }, from: { id: Number(SENDER_ID) }, reply_to_message: { message_id: 77 }, text: `${"x".repeat(30)}\uE000tail` } },
+      ]);
 
-    await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));
+      await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));
 
-    expect(mockSendToPane).toHaveBeenCalledTimes(1);
-    expect(mockSendToPane.mock.calls[0][1]).toBe("x".repeat(20));
+      expect(mockSendToPane).toHaveBeenCalledTimes(1);
+      expect(mockSendToPane.mock.calls[0][1]).toBe("x".repeat(20));
+    } finally {
+      if (savedTextFile === undefined) delete process.env.OMC_REPLY_TEXT_FILE;
+      else process.env.OMC_REPLY_TEXT_FILE = savedTextFile;
+    }
   });
 });

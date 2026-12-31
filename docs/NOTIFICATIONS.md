@@ -95,6 +95,7 @@ Example for ntfy, in `.omc-config.json` in the Claude config directory. Start wi
 ```
 
 - `OMC_REPLY_DEBOUNCE_MS` sets the debounce of one sender's texts in one conversation. The default is 1500 ms.
+- `OMC_REPLY_TEXT_FILE` is on by default. A chat reply with several lines or over `maxMessageLength` is saved to a file in `inbox/replies` of the project (or the global notify state folder), and the agent gets one line with the path instead of a cut text. Files older than 7 days are removed when the next one is saved. Set `OMC_REPLY_TEXT_FILE=0` to get the old behaviour: the reply is typed as one line and cut at `maxMessageLength`.
 - Telegram replies are typed only from the senders in `authorizedTelegramUserIds` or `OMC_REPLY_TELEGRAM_USER_IDS`. Ids may be
   numbers or strings. A private chat (the sender's id equals the chat id) needs no list. In a group an empty list rejects
   every sender, and the daemon logs a warning for each rejected group message. Send a message to the bot and read `from.id`
