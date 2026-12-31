@@ -40,7 +40,7 @@ import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from "../utils/paths.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
+import { getOmcRoot, projectOmcRoot } from "../lib/worktree-paths.js";
 import {
   capturePaneContent,
   sendToPane,
@@ -1830,14 +1830,14 @@ const FEISHU_ENVELOPE_HEADER = /^\[Feishu \| [^\]\r\n]*\] /;
 
 /** The inbox of a pane's project, else of the directory the pane runs in, else the global state (Herdr, or tmux fails). */
 function replyFilesDir(paneId: string, mapping?: SessionMapping): string {
-  if (mapping?.projectPath) return join(getOmcRoot(mapping.projectPath), "inbox", "replies");
+  if (mapping?.projectPath) return join(projectOmcRoot(mapping.projectPath), "inbox", "replies");
   if (!isHerdrPaneId(paneId)) {
     try {
       const cwd = tmuxExec(["display-message", "-p", "-t", paneId, "#{pane_current_path}"], {
         stripTmux: true,
         timeout: 2000,
       }).trim();
-      if (cwd) return join(getOmcRoot(cwd), "inbox", "replies");
+      if (cwd) return join(projectOmcRoot(cwd), "inbox", "replies");
     } catch {
       // the pane cannot be asked: the global state takes the file
     }

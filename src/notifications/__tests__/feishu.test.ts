@@ -299,7 +299,7 @@ describe("Feishu reply channel", () => {
       expect(injected).toContain("[message: ");
       expect(injected).not.toContain("xxxxx");
       const path = /\[message: (.+?)\] /.exec(injected)?.[1] ?? "";
-      expect(path).toContain(join(".omc", "inbox", "replies"));
+      expect(path.startsWith(join(projectDir, ".omc", "inbox", "replies"))).toBe(true);
       expect(readFileSync(path, "utf-8")).toBe("x".repeat(600));
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
