@@ -433,10 +433,12 @@ function refreshRuntimeClaudeJson(
   }
 
 
-  // A readable base file without an mcpServers key has no servers, so the servers the last start took are removed.
-  // A missing or unreadable base file (null) changes nothing.
-  const sourceMcpServers = mcpServersSourceJson && !hasOwn(mcpServersSourceJson, 'mcpServers')
-    ? {}
+  // A readable base file without an mcpServers key has no servers, so the servers the last start took from it are removed.
+  // Without a record of that start (null) the session servers cannot be told apart, so nothing is removed. A missing or
+  // unreadable base file (null) changes nothing.
+  const baseWithoutServerMap = mcpServersSourceJson !== null && !hasOwn(mcpServersSourceJson, 'mcpServers');
+  const sourceMcpServers = baseWithoutServerMap
+    ? (previousMcpServerNames === null ? undefined : {})
     : mcpServersSourceJson?.mcpServers;
   if (isJsonObject(sourceMcpServers)) {
     // Servers the session added survive. A base server wins over a runtime server with the same name, and a server
@@ -445,8 +447,12 @@ function refreshRuntimeClaudeJson(
     const sessionMcpServers = Object.fromEntries(
       Object.entries(runtimeMcpServers).filter(([name]) => previousMcpServerNames !== null && !previousMcpServerNames.includes(name)),
     );
-    runtimeClaudeJson.mcpServers = { ...sessionMcpServers, ...sourceMcpServers };
-    changed = true;
+    const mergedMcpServers = { ...sessionMcpServers, ...sourceMcpServers };
+    // A base without the key adds no server map to a runtime file that has none, unless a server is left to keep.
+    if (!baseWithoutServerMap || isJsonObject(runtimeClaudeJson.mcpServers) || Object.keys(mergedMcpServers).length > 0) {
+      runtimeClaudeJson.mcpServers = mergedMcpServers;
+      changed = true;
+    }
   }
 
   // A project entry the session changed survives while the base entry is the one the last start took. A base entry

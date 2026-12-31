@@ -3204,16 +3204,12 @@ describe('launch review findings', () => {
     expect(process.env.OMC_NOTIFY).toBe('0');
   });
 
-  it('keeps runtime mcpServers when the source .claude.json defines none, is invalid, or is absent', () => {
+  it('keeps runtime mcpServers when the source .claude.json is invalid or absent, and drops them once it defines none', () => {
     const configDir = join(tempRoot, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
     writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ mcpServers: { exa: { command: 'node' } } }));
     const runtimeClaudeJsonPath = join(prepareOmcLaunchConfigDir(configDir), '.claude.json');
-    expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).toHaveProperty('exa');
-
-    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ numStartups: 1 }));
-    prepareOmcLaunchConfigDir(configDir);
     expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).toHaveProperty('exa');
 
     writeFileSync(join(configDir, '.claude.json'), '{not json');
@@ -3223,5 +3219,10 @@ describe('launch review findings', () => {
     rmSync(join(configDir, '.claude.json'));
     prepareOmcLaunchConfigDir(configDir);
     expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).toHaveProperty('exa');
+
+    // A readable source without mcpServers removes the server the last start took from it (commit 83b5be7cb5).
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ numStartups: 1 }));
+    prepareOmcLaunchConfigDir(configDir);
+    expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).not.toHaveProperty('exa');
   });
 });
