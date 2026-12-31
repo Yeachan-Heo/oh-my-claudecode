@@ -889,6 +889,18 @@ describe('channel transport failure hints', () => {
     expect((discord as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
   });
 
+  it.each([
+    ['Telegram', () => telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, async (): Promise<HttpResponse> => ({ status: 200, body: '{}' }))],
+    ['Slack', () => slackDestination({ botToken: 'xoxb-1', channelId: 'C1' }, async (): Promise<HttpResponse> => ({ status: 200, body: '{}' }))],
+  ])('marks a 2xx %s reply without ok as possibly delivered', async (_platform, destination) => {
+    const failure = await destination()
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ChannelApiError);
+    expect((failure as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
+  });
+
   it('keeps a malformed 400 answer as a permanent refusal', async () => {
     const malformed = async (): Promise<HttpResponse> => ({ status: 400, body: 'bad gateway' });
 

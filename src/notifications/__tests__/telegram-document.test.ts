@@ -4,7 +4,7 @@ import { EventEmitter } from "events";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { TelegramNotificationConfig } from "../types.js";
-import { defaultChannelHttp, type HttpRequest } from "../channel-transports.js";
+import { ChannelApiError, defaultChannelHttp, telegramDestination, type HttpRequest } from "../channel-transports.js";
 import { SendNetworkError } from "../send-failure.js";
 
 // One fake Telegram endpoint: every https.request is recorded with its options, the bytes written to it and what happened to it.
@@ -619,5 +619,62 @@ describe("defaultChannelHttp Telegram call retry hint by connection state", () =
     expect(caught).toBeInstanceOf(SendNetworkError);
     expect((caught as SendNetworkError).message).toBe(kind === "error" ? "socket hang up" : "Request timeout");
     expect((caught as SendNetworkError).retry).toEqual({ delivered });
+  });
+});
+
+describe("defaultChannelHttp Telegram interrupted answer hints", () => {
+  const config = { botToken: TOKEN, chatId: "-1001" };
+
+  it("keeps the 429 status and Retry-After when the body stalls until the timeout", async () => {
+    telegram.status = 429;
+    telegram.responseHeaders = { "retry-after": "7" };
+    telegram.responseEnd = "timeout";
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toEqual({ delivered: "no", afterMs: 7000 });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("keeps refusedKey when a 401 answer is aborted before its body ends", async () => {
+    telegram.status = 401;
+    telegram.responseEnd = "aborted";
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toEqual({ delivered: "no", refusedKey: true });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("gives a permanent 400 refusal no retry hint when its body stalls", async () => {
+    telegram.status = 400;
+    telegram.responseEnd = "timeout";
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toBeUndefined();
+  });
+
+  it("treats a stalled 2xx answer as possibly delivered", async () => {
+    telegram.responseEnd = "timeout";
+
+    const caught = await defaultChannelHttp({
+      method: "POST",
+      url: `https://api.telegram.org/bot${TOKEN}/sendMessage`,
+      headers: {},
+      body: JSON.stringify({ chat_id: "-1001", text: "hi" }),
+    }).then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(SendNetworkError);
+    expect((caught as SendNetworkError).retry).toEqual({ delivered: "unknown" });
   });
 });
