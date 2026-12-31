@@ -41,7 +41,7 @@ To attach to your own browser, start it with its own data directory; the command
 
 ## Reading a page
 
-With `OMC_BROWSER_SNAPSHOT_DELTA=1` (off by default; native Chrome profiles only), the first read of a page (`take_snapshot`, or an action that returns a snapshot) gives the whole tree. A later read gives only the changed lines, marked `-` and `+`, or `No change on page <id> since snapshot #<k>.`; when the address changes or most of the tree changed, the whole tree comes back. An element that did not change keeps its uid. A uid whose element is gone is refused before it reaches the page: take a new snapshot with `take_snapshot` and use the uids it gives. `full: true` on a read gives the whole tree.
+With `OMC_BROWSER_SNAPSHOT_DELTA=1` (off by default; native Chrome profiles only), a later read gives only changed lines, `-` removed and `+` added, or `No change on page <id> since snapshot #<k>.`. `full: true` gives the whole tree. The server refuses a uid whose element is gone: take a new snapshot with `take_snapshot`. See [reference.md](reference.md).
 
 ## Dialogs
 

@@ -57,3 +57,18 @@ Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profi
 ## Windows of a native Chrome session
 
 Each native Chrome session opens its own window at start and closes its pages and that window at its end. `new_page` opens its page in that window and moves it to the URL. A cancelled `new_page` closes its page at once: the server answers no cancelled call, so the relay does not wait for it. The page of a fallback that is cancelled, or whose client leaves before the answer, stays open, because the relay cannot tell it from a page of the user. A call the client cancels after its answer has reached it leaves its page open. In a browser the skill started, popups opened from the session's pages close with the session; in an attached browser they stay open. A page that a fallback `new_page` opened outside the window is closed at the end only when it is certain to be the session's. All sessions of one Chrome profile share one Chrome. A playwright-driver session shares the tabs of the others. Pages opened with `isolatedContext`, and pages `new_page` opens when the window cannot take them, are not in that window and not in the `list_pages` footer. A window the user closes is opened again on the next `new_page`.
+
+## Page snapshots
+
+Switch: `OMC_BROWSER_SNAPSHOT_DELTA=1` (default `0`; see the variable in `docs/REFERENCE.md`). It applies to native Chrome profiles only; other profiles and Firefox are not changed. `take_snapshot` lists `full` in its schema only while the switch is on.
+
+What a read gives, per page and per view (`verbose` or not):
+
+- The first read of a page gives the whole tree, numbered `Snapshot #<k> of page <id>.`
+- A later read gives a header `changed since snapshot #<j> (- removed, + added)` and the changed nodes: `-` lines for the nodes that went, `+` lines for the nodes that came, in page order. The unchanged ancestors of changed nodes come first, with two spaces in place of a sign.
+- A tree the same as the last one gives `No change on page <id> since snapshot #<k>.`
+- The whole tree comes again when `full: true` is asked, when the address differs or is missing, when the comparison would be too large, or when the changed lines are at least half the bytes of the tree. A section of unknown shape is sent unchanged and the page's memory is dropped. `close_page` drops the memory of its page.
+- A node is the same node in two snapshots when its text is equal: the uid, the depth and the rest of its line.
+- A read that the client cancels is not kept: its answer is not the base of the next read.
+
+Uids: the relay does not check them. It passes them to the server unchanged; the only argument it changes is `full`, which the server does not accept. chrome-devtools-mcp 1.17.0 keeps the uid of a node that stays on the page and gives a new uid to a node that appears. A uid whose element is gone is refused by the server, so take a new snapshot with `take_snapshot` and use the uids it gives. After a compaction, or in another agent, use `take_snapshot` with `full: true` first: the reader may not have seen the page.
