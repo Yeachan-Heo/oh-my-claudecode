@@ -488,6 +488,8 @@ export class SharedMcpServer {
       child.once('close', () => { clearTimeout(drain); finish(); });
     });
     this.initRequestId = this.nextRequestId++;
+    // Armed before initialize is written: the answer can be handled inside that write, and it must find this timer to clear it.
+    this.startTimer = setTimeout(() => this.abandonChild(child, 'did not answer initialize within 2 minutes'), START_TIMEOUT_MS);
     this.writeChild(child, {
       jsonrpc: '2.0',
       id: this.initRequestId,
@@ -498,7 +500,6 @@ export class SharedMcpServer {
         clientInfo: { name: 'omc-mcp-shared', version: '1' },
       },
     });
-    this.startTimer = setTimeout(() => this.abandonChild(child, 'did not answer initialize within 2 minutes'), START_TIMEOUT_MS);
   }
 
   /** Gives up on the current child: its calls fail, and it is asked to exit. Shutdown waits for it to exit too. */

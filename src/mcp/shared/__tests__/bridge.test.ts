@@ -386,7 +386,8 @@ describe.skipIf(process.platform === 'win32')('bridge', () => {
     await startInitialized(open, first);
 
     first.break();
-    await run(60_000);
+    // The second connection succeeds at 30 s and its replay is never answered. The run stops there, before the replay's 25 s deadline.
+    await run(30_000);
 
     const afterBreak = times.slice(1);
     expect(afterBreak.map((time) => time - afterBreak[0])).toEqual([0, 1_000, 3_000, 7_000, 15_000, 30_000]);
