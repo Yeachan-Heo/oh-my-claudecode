@@ -303,6 +303,18 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(textOf(result)).toContain('  test/unit success (job_id 9)');
   });
 
+  it('reads a merge request of a project given by its numeric id live, every time, and keeps no stored view of it', async () => {
+    setRoutes([{ re: '^projects/42/merge_requests/5$', out: json(MR) }]);
+    const first = await tool.handler({ op: 'mr', project: '42', iid: 5 });
+    const second = await tool.handler({ op: 'mr', project: '42', iid: 5 });
+    expect(first.isError).toBeFalsy();
+    expect(textOf(second)).toContain('Fix login');
+    expect(glabArgs()).toEqual([
+      ['api', 'projects/42/merge_requests/5', '--hostname', 'gitlab.com'],
+      ['api', 'projects/42/merge_requests/5', '--hostname', 'gitlab.com'],
+    ]);
+  });
+
   it.each(['0', '-1', '4a'])('refuses the project %s, which is neither a group path nor a positive id, before glab runs', async (project) => {
     const result = await tool.handler({ op: 'pipeline_view', project, pipeline_id: 88 });
     expect(result.isError).toBe(true);
@@ -398,11 +410,29 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(result.isError).toBeFalsy();
     expect(lines).toContain('  test/unit failed (job_id 9)');
     expect(lines).toContain('  test/lint failed');
-    expect(lines).toContain('  deploy/child failed (downstream pipeline_id 88, project 42, failed)');
-    expect(lines).toContain('  deploy/noproject manual (downstream pipeline_id 89)');
+    expect(lines).toContain('  deploy/child failed (downstream pipeline_id 88, project 42, host gitlab.com, failed)');
+    expect(lines).toContain('  deploy/noproject manual (downstream pipeline_id 89, host gitlab.com)');
     expect(lines).toContain('  deploy/none manual (no downstream pipeline)');
     expect(textOf(result)).not.toContain('job_id 10');
     expect(textOf(result)).not.toContain('job_id 11');
+  });
+
+  it('gives the host of the request in a trigger job line, though the environment names another host', async () => {
+    process.env.GITLAB_HOST = 'gitlab.corp.example';
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.internal.example:g/s/p.git';
+    setRoutes([
+      ...baseRoutes(),
+      { re: `^projects/${PROJECT}/merge_requests/5/pipelines`, out: json([{ id: 77 }]) },
+      { re: `^projects/${PROJECT}/pipelines/77$`, out: json({ id: 77, status: 'failed', ref: SOURCE_BRANCH }) },
+      { re: `^projects/${PROJECT}/pipelines/77/jobs`, out: json([]) },
+      {
+        re: `^projects/${PROJECT}/pipelines/77/bridges`,
+        out: json([{ id: 10, name: 'child', stage: 'deploy', status: 'failed', downstream_pipeline: { id: 88, project_id: 42, status: 'failed' } }]),
+      },
+    ]);
+    const result = await tool.handler({ op: 'pipeline_view', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result).split('\n')).toContain('  deploy/child failed (downstream pipeline_id 88, project 42, host gitlab.internal.example, failed)');
   });
 
   it('answers an error for a watch timeout above 1800 s, before glab runs', async () => {

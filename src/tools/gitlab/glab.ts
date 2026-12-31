@@ -120,6 +120,11 @@ export function isProjectPath(value: string): boolean {
   return PROJECT_PATTERN.test(value) && value.split('/').every((segment) => !/^\.+$/.test(segment));
 }
 
+/** A numeric project id: a positive number, as GitLab's API takes it (projects/42). */
+export function isProjectId(value: string): boolean {
+  return PROJECT_ID_PATTERN.test(value);
+}
+
 /** The endpoint path of a project: the path with every slash encoded, as the GitLab API wants it. */
 export function projectEndpoint(project: string): string {
   return `projects/${encodeURIComponent(project)}`;
@@ -272,7 +277,7 @@ export async function resolveTarget(
   options: { needProject?: boolean; projectId?: boolean } = {},
 ): Promise<GitlabTarget> {
   const idAllowed = options.projectId === true;
-  const isId = idAllowed && PROJECT_ID_PATTERN.test(input.project ?? '');
+  const isId = idAllowed && isProjectId(input.project ?? '');
   if (input.project !== undefined && !isProjectPath(input.project) && !isId) {
     throw new Error(
       idAllowed

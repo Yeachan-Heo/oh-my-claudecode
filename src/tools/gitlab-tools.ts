@@ -5,7 +5,7 @@
  */
 
 import { z } from 'zod';
-import { credentialParts, resolveTarget } from './gitlab/glab.js';
+import { credentialParts, isProjectId, resolveTarget } from './gitlab/glab.js';
 import { SYSTEM_CLOCK, viewText, type Clock, type ViewOp } from './gitlab/view.js';
 import { WRITE_OPS, writeText } from './gitlab/write.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -21,7 +21,7 @@ const RESULT_MAX_BYTES = 40 * 1024;
 const NOTE_RESERVE_BYTES = 128;
 const FRAME_META = { tool: 'gitlab_view', source: 'gitlab' };
 const VIEW_MAX_BYTES = RESULT_MAX_BYTES - NOTE_RESERVE_BYTES - Buffer.byteLength(frameUntrusted('', FRAME_META));
-// The views that are kept in the view memory; pipelines, jobs and searches are always read live.
+// The views that are kept in the view memory; pipelines, jobs and searches, and a project given by its id, are read live.
 const STORED_OPS = new Set<ViewOp>(['mr', 'mr_diff', 'issue']);
 
 const VIEW_OPS = [
@@ -102,7 +102,8 @@ export async function gitlabView(args: unknown, clock: Clock = SYSTEM_CLOCK): Pr
     const target = await resolveTarget(parsed.data, { needProject: op !== 'search_projects', projectId: true });
     const fetchView = async (): Promise<string> =>
       capToolText(await viewText(op, target, parsed.data, clock), VIEW_MAX_BYTES);
-    if (!STORED_OPS.has(op)) {
+    // A view of a project named by its id is not kept: it would sit under the id, which gitlab_write does not drop (it drops by path).
+    if (!STORED_OPS.has(op) || isProjectId(target.project)) {
       return { content: [{ type: 'text', text: frameUntrusted(await fetchView(), FRAME_META) }] };
     }
     if (iid === undefined) throw new Error(`iid is required for ${op}`);

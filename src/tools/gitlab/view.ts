@@ -253,14 +253,16 @@ function jobLine(job: Job): string {
 
 /**
  * A trigger job line. Its own job_id is left out, because job_log cannot read it; the pipeline it started is printed with
- * the pipeline_id and project that pipeline_view takes.
+ * the pipeline_id, the project and the host that pipeline_view takes. The project number and the pipeline id belong to the
+ * GitLab server of the request, so the host is the host of the request.
  */
-function bridgeLine(bridge: Bridge): string {
+function bridgeLine(bridge: Bridge, host: string): string {
   const head = `  ${text(bridge.stage)}/${text(bridge.name)} ${text(bridge.status)}`;
   const downstream = bridge.downstream_pipeline;
   if (downstream?.id === undefined) return `${head} (no downstream pipeline)`;
   const parts = [`downstream pipeline_id ${downstream.id}`];
   if (downstream.project_id !== undefined) parts.push(`project ${downstream.project_id}`);
+  parts.push(`host ${host}`);
   if (downstream.status !== undefined) parts.push(downstream.status);
   return `${head} (${parts.join(', ')})`;
 }
@@ -292,7 +294,7 @@ async function pipelineState(target: GitlabTarget, id: number): Promise<{ status
   const warnings = jobs.complete && bridges.complete ? [] : [listIncomplete('jobs and bridges')];
   const lines = [...warnings, pipelineLine(pipeline)];
   for (const job of jobs.items) lines.push(jobLine(job));
-  for (const bridge of bridges.items) lines.push(bridgeLine(bridge));
+  for (const bridge of bridges.items) lines.push(bridgeLine(bridge, target.host));
   return { status, text: lines.join('\n') };
 }
 
