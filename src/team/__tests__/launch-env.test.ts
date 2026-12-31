@@ -75,12 +75,12 @@ describe('recordableLaunchEnv', () => {
 
   it('names a passthrough variable only when it is set here', () => {
     const result = recordableLaunchEnv('claude', { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'AWS_PROFILE' });
-    expect(result).toEqual({ stored: {}, namesOnly: [] });
+    expect(result).toEqual({ stored: { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'AWS_PROFILE' }, namesOnly: [] });
   });
 
   it('ignores passthrough entries that cannot be variable names', () => {
     const result = recordableLaunchEnv('claude', { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'BAD-NAME,', 'BAD-NAME': 'v' });
-    expect(result).toEqual({ stored: {}, namesOnly: [] });
+    expect(result).toEqual({ stored: { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'BAD-NAME,' }, namesOnly: [] });
   });
 
   it('records the gateway header by name only and never its value', () => {
@@ -149,6 +149,33 @@ describe('recordableLaunchEnv', () => {
   it('never stores the transparent proxy marker itself', () => {
     const env = { OMC_PROXY_TRANSPARENT: '1' };
     expect(recordableLaunchEnv('claude', env)).toEqual({ stored: {}, namesOnly: [] });
+  });
+
+  it('stores the passthrough list and the work point switches for every provider', () => {
+    const env = { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'AWS_PROFILE', OMC_PRESERVE_DIRTY: '0', OMC_AUTO_CHECKPOINT: '0' };
+    expect(recordableLaunchEnv('claude', env)).toEqual({ stored: env, namesOnly: [] });
+    expect(recordableLaunchEnv('codex', env)).toEqual({ stored: env, namesOnly: [] });
+  });
+
+  it('keeps a work point switch that the passthrough list names out of the record, and records only its name', () => {
+    const env = { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_PRESERVE_DIRTY', OMC_PRESERVE_DIRTY: 'require' };
+    const result = recordableLaunchEnv('claude', env);
+    expect(result).toEqual({ stored: { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_PRESERVE_DIRTY' }, namesOnly: ['OMC_PRESERVE_DIRTY'] });
+    expect(JSON.stringify(result)).not.toContain('require');
+  });
+
+  it('leaves a loopback base URL on the account pool port out of the record, without the transparent marker', () => {
+    for (const url of ['http://127.0.0.1:18787', 'http://localhost:18787']) {
+      const env = { OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787', ANTHROPIC_BASE_URL: url };
+      expect(recordableLaunchEnv('claude', env)).toEqual({ stored: {}, namesOnly: [] });
+    }
+  });
+
+  it('stores a loopback base URL that is not on the account pool port, or with no port set', () => {
+    const otherPort = { OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9999' };
+    expect(recordableLaunchEnv('claude', otherPort).stored).toEqual({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:9999' });
+    const noPort = { OMC_ACCOUNT_POOL: 'anthropic', ANTHROPIC_BASE_URL: 'http://127.0.0.1:18787' };
+    expect(recordableLaunchEnv('claude', noPort).stored).toEqual({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:18787' });
   });
 
   it('names a value over the record limit instead of storing it', () => {

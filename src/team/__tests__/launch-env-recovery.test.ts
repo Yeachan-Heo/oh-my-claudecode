@@ -6,6 +6,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
+import { LAUNCH_ENV_NAMES } from '../model-contract.js';
 
 // The launch environment a worker record keeps (launch_env, launch_env_missing_names), read back at recovery and scale-up.
 // Tmux, the provider launch and the binary resolver are mocked as in runtime-v2.pr-flow.test.ts; git and the team state files are real.
@@ -97,12 +98,7 @@ const TEAM = 'launch-env-recovery';
 const TASKS = [{ subject: 'Task', description: 'Do it' }];
 const SCALE_ENV = { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv;
 
-// Variables that shape a worker's launch environment. Each test starts without them, so only what it sets reaches the worker.
-const LAUNCH_ENV_NAMES = [
-  'ANTHROPIC_MODEL', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_MODEL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
-  'OMC_STATE_DIR', 'OMC_CODEX_DEFAULT_MODEL', 'OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL', 'OMC_MODEL_MEDIUM', 'OMC_ACCOUNT_POOL',
-  'OMC_TEAM_WORKER_ENV_PASSTHROUGH', 'OMC_TEAM_PR_FLOW', 'OMC_PROXY_TRANSPARENT', 'OMC_CLAUDE_CONFIG_DIR', 'CLAUDE_CONFIG_DIR',
-];
+// Each test starts without the variables of LAUNCH_ENV_NAMES (model-contract.ts), so only what it sets reaches the worker.
 
 function readJson(text: string): { workers: Array<Record<string, unknown>> } {
   return JSON.parse(text) as { workers: Array<Record<string, unknown>> };
@@ -248,6 +244,13 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     vi.stubEnv('ANTHROPIC_MODEL', 'current-model');
     const env = await recoveredEnv({ launch_env: { ANTHROPIC_MODEL: 'recorded-model' } });
     expect(env.ANTHROPIC_MODEL).toBe('current-model');
+  });
+
+  // A work point opt-out recorded at start reaches the recovered worker, as it reached the started one.
+  it('restores a recorded OMC_PRESERVE_DIRTY=0 and OMC_AUTO_CHECKPOINT=0 when the recovering process lacks them', async () => {
+    const env = await recoveredEnv({ launch_env: { OMC_PRESERVE_DIRTY: '0', OMC_AUTO_CHECKPOINT: '0' } });
+    expect(env.OMC_PRESERVE_DIRTY).toBe('0');
+    expect(env.OMC_AUTO_CHECKPOINT).toBe('0');
   });
 
   // A passthrough value is a secret the lead forwards by name: it must not reach config.json or the manifest, only its name does.
