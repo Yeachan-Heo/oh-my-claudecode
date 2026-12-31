@@ -162,8 +162,10 @@ while True:
     const { root, pid } = await runHook((outside, pidFile) => [
       '#!/bin/sh',
       `cd '${outside}'`,
-      `cp "$(command -v sleep)" ./${command}`,
-      `setsid sh -c 'echo $$ > "${pidFile}"; exec ./${command} 60' </dev/null >/dev/null 2>&1 &`,
+      // Not a copy of `sleep`: where that is a multi-call program, as in Ubuntu 26.04, it ends at once under another name.
+      `cp "$(command -v bash)" ./${command}`,
+      'mkfifo ./wait',
+      `setsid sh -c 'echo $$ > "${pidFile}"; exec ./${command} -c "read -rt 60 <>./wait"' </dev/null >/dev/null 2>&1 &`,
       '',
     ].join('\n'));
     await expect.poll(() => readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0]).toBe(`./${command}`);
