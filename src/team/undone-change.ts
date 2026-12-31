@@ -228,15 +228,16 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
 
 /**
  * Whether merging `tip` into the leader would remove a line that this commit removed without a replacement. Lines that
- * `tip` still has in any file do not count, because it can have moved them.
+ * `tip` added elsewhere do not count, because it can have moved them. A copy that `base` already had is no such move.
  */
 export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
   const removed = addedLines(repoRoot, commit, `${commit}^`, 0, true).flat(2);
   if (removed.length === 0) return false;
   const inLeader = new Set(addedLines(repoRoot, tip, leaderSha).flat(2));
   const inBase = new Set(addedLines(repoRoot, tip, base).flat(2));
+  const added = new Set(addedLines(repoRoot, base, tip).flat(2));
   return (removed.some(isTelling) ? removed.filter(isTelling) : removed)
-    .some((line) => inLeader.has(line) && inBase.has(line) && !hasLine(repoRoot, tip, line));
+    .some((line) => inLeader.has(line) && inBase.has(line) && !added.has(line));
 }
 
 /**

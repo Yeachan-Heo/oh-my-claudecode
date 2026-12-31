@@ -201,6 +201,7 @@ describe('dropped leader commits that a worker still has', () => {
     ['keeps the removal', 'ours', undefined, false, false],
     ['keeps the removal, after a restart', 'ours', undefined, true, false],
     ['keeps the removal and edits the line next to it', 'edit', undefined, false, false],
+    ['keeps the removal and edits the line next to it, while another file has the same line', 'edit', 'copy', false, false],
     ['keeps the removal but takes out another dropped commit', 'ours', 'extra', false, false],
     ['takes the line back', 'take', undefined, false, true],
     ['takes the line back and takes out another dropped commit', 'take', 'extra', false, true],
@@ -208,6 +209,7 @@ describe('dropped leader commits that a worker still has', () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
     const body = (...without: number[]): string => `${lines.filter((_, i) => !without.includes(i)).join('\n')}\n`;
+    if (extra === 'copy') commit(config.repoRoot, 'copy.ts', body());
     commit(config.repoRoot, 'x.ts', body());
     git(cwd, 'reset', '--hard', config.leaderBranch);
     const base = fixture.getBranchSha(config.leaderBranch);
@@ -216,7 +218,7 @@ describe('dropped leader commits that a worker still has', () => {
     mergeLeader(cwd);
     commit(cwd, 'newer.txt', 'newer work\n');
     commit(config.repoRoot, 'x.ts', body());
-    const other = extra ? commit(config.repoRoot, 'extra.txt', 'another dropped commit\n') : undefined;
+    const other = extra === 'extra' ? commit(config.repoRoot, 'extra.txt', 'another dropped commit\n') : undefined;
     git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
     if (resolve !== 'take') writeFileSync(join(cwd, 'x.ts'), resolve === 'edit' ? body(5).replace('line6 = 6', 'line6 = 66') : body(5));
     git(cwd, 'commit', '--no-edit', '-a');
