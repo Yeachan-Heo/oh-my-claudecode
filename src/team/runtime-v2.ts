@@ -404,6 +404,7 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { hostBootNow, isTeamFromEarlierBoot } from "./host-boot.js";
 
 export interface RecoverDeadWorkerV2Options {
   workerName: string;
@@ -1847,12 +1848,19 @@ async function getWorkerExecutionLiveness(
   > & {
     launch_descriptor?: WorkerLaunchDescriptor;
   },
+  teamConfig?: Pick<TeamConfig, "host_boot">,
 ): Promise<WorkerPaneLiveness> {
+  const nowBoot = hostBootNow();
   const providerLiveness = await getWorkerProviderLiveness(
     teamName,
     cwd,
     instanceId,
     worker,
+    {
+      // A team whose host restarted cannot still run the recorded pre-reboot provider;
+      // prove it ended with that boot by its launch-bound boot id before the provider probe sees a reused pid.
+      earlierBoot: teamConfig !== undefined && isTeamFromEarlierBoot(teamConfig, nowBoot),
+    },
   );
   return providerLiveness;
 }
@@ -6308,6 +6316,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 launch_attempt_id: currentLaunch.attempt_id,
                 launch_descriptor: launchDescriptor,
               },
+              config,
             );
             if (
               currentLiveness === "unknown" &&
@@ -6331,6 +6340,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   launch_attempt_id: currentLaunch.attempt_id,
                   launch_descriptor: launchDescriptor,
                 },
+                config,
               );
             }
             if (currentLaunch.context?.kind === "recovery") {
@@ -6428,6 +6438,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               launch_attempt_id: currentWorker.launch_attempt_id,
               launch_descriptor: launchDescriptor,
             },
+            config,
           );
         }
 
@@ -6437,6 +6448,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             input.cwd,
             instance.instance_id,
             currentWorker,
+            config,
           );
           if (committedReplacementLiveness === "unknown" && currentWorker.pane_id) {
             const launch =
@@ -6475,6 +6487,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 input.cwd,
                 instance.instance_id,
                 currentWorker,
+                config,
               );
             }
           }
@@ -6833,6 +6846,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               launch_attempt_id: currentLaunch.attempt_id,
               launch_descriptor: launchDescriptor,
             },
+            config,
           );
           if (currentLiveness !== "dead") {
             const context = currentLaunch.context;
@@ -9429,6 +9443,7 @@ export async function startTeamV2(
     });
 
     // Write initial v2 config
+    const hostBoot = hostBootNow();
     const teamConfig: TeamConfig = {
       name: sanitized,
       instance_id: instance.instance_id,
@@ -9436,6 +9451,7 @@ export async function startTeamV2(
         ? { tmux_server_identity: session.tmuxServerIdentity }
         : {}),
       state_revision: 0,
+      host_boot: hostBoot,
       task: config.tasks.map((t) => t.subject).join("; "),
       agent_type: agentTypes[0] || "claude",
       worker_launch_mode: "interactive",
@@ -9513,6 +9529,7 @@ export async function startTeamV2(
       schema_version: 2,
       state_revision: 0,
       name: sanitized,
+      host_boot: hostBoot,
       instance_id: instance.instance_id,
       ...(session.tmuxServerIdentity
         ? { tmux_server_identity: session.tmuxServerIdentity }

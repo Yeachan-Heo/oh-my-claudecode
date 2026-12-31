@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isProcessAlive } from '../../platform/process-utils.js';
+import { getProcessStartIdentity, isProcessAlive } from '../../platform/process-utils.js';
+import { hostBootNow } from '../host-boot.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
@@ -1556,6 +1557,71 @@ describe('recovery pane rollback evidence', () => {
     expect(evidenceFiles).toHaveLength(1);
     const evidence = JSON.parse(readFileSync(join(evidenceRoot, evidenceFiles[0]!), 'utf8'));
     expect(evidence).toMatchObject({ reason: 'pane_identity_leader_alias', pane_id: null, unaddressable: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('records a previous-boot end for a reused provider pid before recovery classifies liveness', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-reboot-proof-'));
+    const teamName = 'reboot-proof-team';
+    const requestId = 'reboot-proof-request';
+    const recoveryId = 'reboot-proof-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    const nowBoot = hostBootNow();
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      worker_count: 1,
+      workers: [{ name: 'worker-1', index: 1, ...launchMetadata, replacement_generation: 1 }],
+      agent_type: 'claude',
+      created_at: new Date().toISOString(),
+      tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active',
+      state_revision: 1,
+      leader_pane_id: '%leader',
+      host_boot: {
+        ...nowBoot,
+        boot_id: nowBoot.boot_id === null ? null : `${nowBoot.boot_id}-earlier`,
+        boot_time: nowBoot.boot_time - 10_000,
+      },
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, any>;
+    const attemptId = config.workers[0].launch_attempt_id as string;
+    const startedPath = absPath(cwd, TeamPaths.workerLaunchStarted(teamName, 'worker-1', attemptId));
+    const started = JSON.parse(readFileSync(startedPath, 'utf8')) as Record<string, unknown>;
+    const currentIdentity = await getProcessStartIdentity(process.pid);
+    expect(currentIdentity).toBeTruthy();
+    const reusedIdentity = currentIdentity!.startsWith('ticks:')
+      ? `ticks:${BigInt(currentIdentity!.slice('ticks:'.length)) + 1n}`
+      : String(BigInt(currentIdentity!) + 1n);
+    writeFileSync(startedPath, JSON.stringify({
+      ...started,
+      pid: process.pid,
+      process_start_identity: reusedIdentity,
+      boot_id: '22222222-2222-4222-8222-222222222222',
+      written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
+      process_group_id: 999_999,
+    }));
+    for (const suffix of ['.terminal', '.termination-complete']) {
+      try { unlinkSync(`${startedPath}${suffix}`); } catch { /* absent */ }
+    }
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    paneMocks.setPaneLiveness('%2', 'alive');
+
+    const result = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
+
+    expect(result).not.toMatchObject({ error: 'worker_liveness_unknown' });
+    expect(paneMocks.splitTeamWorkerPaneWithEvidence).toHaveBeenCalled();
+    const proof = JSON.parse(readFileSync(`${startedPath}.termination-complete`, 'utf8')) as Record<string, unknown>;
+    expect(proof).toMatchObject({
+      kind: 'worker_launch_termination_complete',
+      cleanup_verified: true,
+      pid: process.pid,
+      reason: 'previous_boot',
+    });
   });
 });
 

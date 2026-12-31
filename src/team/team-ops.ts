@@ -74,6 +74,7 @@ import type {
   RecoverDeadWorkerV2Result,
   RecoverDeadWorkerV2Warning,
 } from './types.js';
+import { isValidTeamHostBoot } from './types.js';
 
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
@@ -376,6 +377,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     name: manifest.name,
     ...(manifest.instance_id ? { instance_id: manifest.instance_id } : {}),
     ...(manifest.tmux_server_identity ? { tmux_server_identity: manifest.tmux_server_identity } : {}),
+    ...(manifest.host_boot !== undefined ? { host_boot: manifest.host_boot } : {}),
     task: manifest.task,
     agent_type: 'claude',
     policy: manifest.policy,
@@ -432,6 +434,7 @@ export async function teamReadConfig(teamName: string, cwd: string): Promise<Tea
   ]);
   if (!config && existsSync(configPath)) throw new Error('invalid_persisted_state');
   if (config && !isValidPersistedMaxWorkers(config.max_workers)) throw new Error('invalid_persisted_state');
+  if (config && config.host_boot !== undefined && !isValidTeamHostBoot(config.host_boot)) throw new Error('invalid_persisted_state');
   // Preserve raw V1 agentTypes provenance before any worker canonicalization.
   // Canonicalization must not erase the only signal used to route legacy cleanup.
   if (config && Array.isArray((config as { agentTypes?: unknown[] }).agentTypes)) {
@@ -457,6 +460,7 @@ export async function teamReadManifest(teamName: string, cwd: string): Promise<T
   const manifestPath = absPath(cwd, TeamPaths.manifest(teamName));
   const manifest = await readJsonSafe<TeamManifestV2>(manifestPath);
   if (!manifest && existsSync(manifestPath)) throw new Error('invalid_persisted_state');
+  if (manifest && manifest.host_boot !== undefined && !isValidTeamHostBoot(manifest.host_boot)) throw new Error('invalid_persisted_state');
   return manifest ? normalizeTeamManifest(manifest) : null;
 }
 

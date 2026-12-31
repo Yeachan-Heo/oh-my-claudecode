@@ -588,6 +588,52 @@ describe('team config revision transaction', () => {
         .rejects.toThrow('invalid_persisted_state');
     });
 
+    const INVALID_HOST_BOOTS: Array<[string, unknown]> = [
+      ['machine_id missing', { hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+      ['machine_id empty', { machine_id: '', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+      ['hostname not a string', { machine_id: 'machine-a', hostname: 42, boot_id: 'boot-1', boot_time: 1_000_000 }],
+      ['boot_id not a string or null', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 42, boot_time: 1_000_000 }],
+      ['boot_time a string', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: '1000000' }],
+      ['boot_time negative', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: -1 }],
+      ['boot_time fractional', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1.5 }],
+      ['boot_time zero', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 0 }],
+      ['host_boot null', null],
+      ['host_boot an array', []],
+    ];
+
+    it.each(INVALID_HOST_BOOTS)('rejects a revisioned config with host_boot (%s) through every reader and migration', async (_label, hostBoot) => {
+      writeConfig({ ...initialConfig(), host_boot: hostBoot } as any);
+
+      await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+      await expect(teamReadConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+      await expect(readRevisionedTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+      await expect(migrateTeamConfigRevision(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+    });
+
+    it.each(INVALID_HOST_BOOTS)('refuses to persist host_boot (%s) through both writers and leaves the stored config unchanged', async (_label, hostBoot) => {
+      writeConfig(initialConfig());
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      const stored = readFileSync(configPath, 'utf8');
+
+      await expect(saveTeamConfig({ ...initialConfig(), host_boot: hostBoot } as any, cwd)).rejects.toThrow('invalid_persisted_state');
+      await expect(saveTeamConfigAtRevision({ ...initialConfig(), host_boot: hostBoot, state_revision: 2 } as any, 1, cwd))
+        .rejects.toThrow('invalid_persisted_state');
+      expect(readFileSync(configPath, 'utf8')).toBe(stored);
+    });
+
+    const VALID_HOST_BOOTS: Array<[string, TeamConfig['host_boot']]> = [
+      ['a valid host_boot', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+      ['a host_boot with boot_id null', { machine_id: 'ioplatform:UUID-1', hostname: 'mac-a', boot_id: null, boot_time: 1_000_000 }],
+      ['an absent host_boot', undefined],
+    ];
+
+    it.each(VALID_HOST_BOOTS)('reads %s through readTeamConfig and teamReadConfig without changing it', async (_label, hostBoot) => {
+      writeConfig(hostBoot === undefined ? initialConfig() : { ...initialConfig(), host_boot: hostBoot });
+
+      expect((await readTeamConfig(teamName, cwd))?.host_boot).toEqual(hostBoot);
+      expect((await teamReadConfig(teamName, cwd))?.host_boot).toEqual(hostBoot);
+    });
+
     it.each([1, 20])('keeps configured boundary cap %s valid through both readers', async maxWorkers => {
       writeLegacyConfig(maxWorkers);
       writeMergeManifest();

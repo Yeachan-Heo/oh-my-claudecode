@@ -34,7 +34,7 @@ import type {
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { assertTeamInstanceUnderLock } from './team-instance.js';
-import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
+import { isValidLeaderSessionId, isValidTeamHostBoot, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
 import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 
 // ---------------------------------------------------------------------------
@@ -93,6 +93,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     name: manifest.name,
     instance_id: manifest.instance_id,
     tmux_server_identity: manifest.tmux_server_identity,
+    ...(manifest.host_boot !== undefined ? { host_boot: manifest.host_boot } : {}),
     task: manifest.task,
     agent_type: 'claude',
     policy: manifest.policy,
@@ -262,6 +263,7 @@ function isTeamConfig(value: unknown, requireRevision: boolean, expectedTeamName
   if (!isRecord(value) || !isNonEmptyString(value.name) || (expectedTeamName !== undefined && value.name !== expectedTeamName)
     || (value.instance_id !== undefined && !isValidTeamInstanceId(value.instance_id))
     || (value.tmux_server_identity !== undefined && !isValidTmuxServerIdentity(value.tmux_server_identity))
+    || (value.host_boot !== undefined && !isValidTeamHostBoot(value.host_boot))
     || !isNonEmptyString(value.agent_type)
     || (value.task !== undefined && typeof value.task !== 'string')
     || (value.worker_launch_mode !== undefined && !['interactive', 'prompt'].includes(value.worker_launch_mode as string))
@@ -472,10 +474,14 @@ function sameTmuxServerIdentity(a: TmuxServerIdentity, b: TmuxServerIdentity): b
 }
 
 function assertMatchingProjectionIdentity(
-  config: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity'> | null,
-  manifest: Pick<TeamManifestV2, 'instance_id' | 'tmux_server_identity'> | null,
+  config: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity' | 'host_boot'> | null,
+  manifest: Pick<TeamManifestV2, 'instance_id' | 'tmux_server_identity' | 'host_boot'> | null,
 ): void {
   if (!config || !manifest) return;
+  if ((config.host_boot !== undefined && !isValidTeamHostBoot(config.host_boot))
+    || (manifest.host_boot !== undefined && !isValidTeamHostBoot(manifest.host_boot))) {
+    throw new Error('invalid_persisted_state');
+  }
   if ((config.instance_id !== undefined && !isValidTeamInstanceId(config.instance_id))
     || (manifest.instance_id !== undefined && !isValidTeamInstanceId(manifest.instance_id))) {
     throw new Error('invalid_persisted_state');
