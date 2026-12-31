@@ -705,6 +705,16 @@ describe('sendToWorker cmux trust guards', () => {
     expect(mockedCalls.cmuxArgs.some(args => args[0] === 'send-key-surface' || args[0] === 'send-key')).toBe(false);
   });
 
+  it('does not type into a generic choice dialog on cmux', async () => {
+    mockedCalls.cmuxCaptures = ['Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n'];
+
+    await expect(sendToWorker('cmux:workspace-1', 'surface-worker-1', 'Read inbox.md, execute now.'))
+      .resolves.toBe(false);
+
+    expect(mockedCalls.cmuxArgs.some(args => args[0] === 'send-surface' || args[0] === 'send')).toBe(false);
+    expect(mockedCalls.cmuxArgs.some(args => args[0] === 'send-key-surface' || args[0] === 'send-key')).toBe(false);
+  });
+
   it.each([
     ['Do you trust the files in this folder?', 'Yes, proceed'],
     ['Quick safety check: Is this a project you created or one you trust?', 'Yes, I trust this folder'],
