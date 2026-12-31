@@ -132,10 +132,16 @@ const HANDOFF_ENV_ALLOWLIST = ['OMC_HOME', 'XDG_STATE_HOME', 'OMC_DAEMON_HANDOFF
  */
 export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  const keys: readonly string[] = handoffEnabled() ? [...DAEMON_ENV_ALLOWLIST, ...HANDOFF_ENV_ALLOWLIST] : DAEMON_ENV_ALLOWLIST;
-  for (const key of keys) {
+  for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
+    }
+  }
+  if (handoffEnabled()) {
+    for (const key of HANDOFF_ENV_ALLOWLIST) {
+      if (process.env[key] !== undefined) {
+        env[key] = process.env[key];
+      }
     }
   }
   return env;

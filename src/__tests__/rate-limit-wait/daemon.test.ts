@@ -174,12 +174,12 @@ describe('daemon', () => {
     });
 
     it('drops a version that an earlier run with the switch on recorded', () => {
-      writeFileSync(testConfig.stateFilePath, JSON.stringify({ isRunning: false, pid: null, version: '0.0.0-old' }));
+      writeFileSync(testConfig.stateFilePath!, JSON.stringify({ isRunning: false, pid: null, version: '0.0.0-old' }));
 
       const result = startDaemon(testConfig);
 
       expect(result.success).toBe(true);
-      expect(JSON.parse(readFileSync(testConfig.stateFilePath, 'utf-8'))).not.toHaveProperty('version');
+      expect(JSON.parse(readFileSync(testConfig.stateFilePath!, 'utf-8'))).not.toHaveProperty('version');
     });
 
     it('reports a config file that cannot be written with the old message and no error field', () => {
