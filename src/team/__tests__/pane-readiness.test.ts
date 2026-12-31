@@ -78,7 +78,6 @@ describe('the Claude resume offer', () => {
     expect(paneAcceptsReply(ask, true, 'claude')).toBe(true);
   });
 });
-
 describe('paneShowsChoiceDialog without typed text', () => {
   it('reads a focused numbered line as an open choice dialog', () => {
     expect(paneShowsChoiceDialog('❯ 1. Fix the build\n', 'claude')).toBe(true);

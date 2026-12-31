@@ -699,7 +699,6 @@ export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType,
 export function paneHasChoiceDialog(captured: string, provider?: CliAgentType): boolean {
   return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine);
 }
-
 // A numbered line with its focus marker and frame border left out, white space removed: "1. Yes", "2) No".
 const NUMBERED_CHOICE_TEXT = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[❯›]\s*)?(\d+[.)]\s.*?)\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u;
 
