@@ -287,25 +287,6 @@ describe('importGbrainPages', () => {
       expect(storedText()).not.toMatch(/hidden|private>/i);
     });
 
-    it('name the wiki pages that may still hold them from an earlier import, and change none of these', async () => {
-      const importAs = async (minute: number, title: string, text: string): Promise<string[]> => {
-        pageFile('people-ana', text, '', title);
-        listing([{ slug: 'people-ana', updated: at(minute), title }]);
-        return (await importGbrainPages({ ...base(), apply: true })).mayHoldPrivate;
-      };
-      const [first, second] = ['First', 'Second'].map(title => resolvePageFilename(project, title));
-      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
-      expect(await importAs(1, 'First', 'Hidden body.')).toEqual([]);
-      expect(await importAs(2, 'Second', 'Hidden body.')).toEqual([]);
-      // The page under the same title is replaced; the one under the older title is named.
-      expect(await importAs(3, 'Second', 'Open. <private>Hidden body.</private>')).toEqual([first]);
-      expect(readPage(project, second)?.content).not.toMatch(/hidden/i);
-      ingestKnowledge(project, { title: 'Second', content: 'A local update.', tags: [], category: 'reference', sources: [] });
-      expect((await importAs(4, '<private>Second</private>', '<private>Hidden body.</private>')).sort()).toEqual([first, second].sort());
-      expect(readPage(project, first)?.content).toContain('Hidden body.');
-      expect(readPage(project, second)?.content).toContain('A local update.');
-    });
-
     it('are kept out when they span two tags', async () => {
       vi.stubEnv('OMC_PRIVATE_TAGS', '1');
       onePage('Ana runs the team.');

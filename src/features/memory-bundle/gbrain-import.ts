@@ -69,8 +69,6 @@ export interface GbrainImportReport {
   failed: number;
   /** Pages not written: both the title and `<title> (<slug>)` are held by pages of another origin. Recorded, so they are not retried. */
   titleTaken: number;
-  /** Wiki pages with text of an earlier import of a gbrain page that holds private blocks now. They are not changed: a local note may stand there. */
-  mayHoldPrivate: string[];
 }
 
 interface ListedPage {
@@ -263,14 +261,6 @@ function contentOf(title: string, body: string, previous: string | undefined): s
   return `${head.trimEnd()}${previous.slice(at).trimEnd()}\n`;
 }
 
-/** The wiki pages that carry the source of a gbrain page and hold more than `body`, the text this run wrote for it. */
-function pagesWithOlderText(root: string, page: ListedPage, body: string): string[] {
-  return listPages(root).filter(name => {
-    const stored = readPage(root, name);
-    return stored?.frontmatter.sources.includes(sourceTagOf(page)) === true && !stored.content.trimEnd().endsWith(body.trimEnd());
-  });
-}
-
 /**
  * Writes one gbrain page under its title. The page under that title is replaced only when this gbrain page wrote it (its sources hold the
  * tag). Any other page under the title, written by hand, by another import, or unreadable, is left alone, and the gbrain page goes under
@@ -336,7 +326,6 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     skippedEmpty: 0,
     failed: 0,
     titleTaken: 0,
-    mayHoldPrivate: [],
   };
   const fresh: ListedPage[] = [];
   for (const page of listed) {
@@ -374,11 +363,11 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     taken += 1;
     const key = keyOf(page);
     const content = withoutPrivate(fetched.page);
-    const body = pageText(content, page.slug);
     if (content.compiledTruth.trim() === '' && content.timeline.trim() === '') {
       report.skippedEmpty += 1;
     } else {
       const title = [content.title, importText(page.title)].find(text => text.trim() !== '') ?? page.slug;
+      const body = pageText(content, page.slug);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {
         assertNotBlacklisted(options.projectRoot, [title, body]);
@@ -388,10 +377,6 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
       const outcome = placePage(options.projectRoot, title, page, body, new Date().toISOString());
       if (outcome === 'title-taken') report.titleTaken += 1;
       else report.wikiPagesWritten += 1;
-    }
-    const { title, type, tags, compiledTruth, timeline } = fetched.page;
-    if ([page.title, title, type, tags.join(', '), `${compiledTruth}\n${timeline}`].some(text => importText(text) !== text)) {
-      report.mayHoldPrivate.push(...pagesWithOlderText(options.projectRoot, page, body));
     }
     // Recorded after each page, so a run that stops partway keeps what it took in. A page left as title-taken is recorded too: it is
     // not retried until gbrain changes it, so it cannot block the pages after it.
