@@ -515,9 +515,34 @@ function editsSpaces(mine: Place, theirs: Place): boolean {
     && own.some((line) => spaces(line) && !dropped.includes(line));
 }
 
-/** Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. */
+/**
+ * Whether the history from `commit` to `tip` put a line of `mine` in place of a line of `theirs`: a single line for a single one with words, or
+ * as many list entries, but not a setting with another name. Two entries such as `- fast` and `- slow` have nothing in common, and only this tells an edit from an own new entry.
+ */
+function replacesLineOf(repoRoot: string, commit: string, tip: string, path: string, pairs: ReadonlyArray<readonly [Place, Place]>): boolean {
+  const changed = (text: string, sign: '+' | '-'): string[] => (
+    text.split('\n').filter((line) => line.startsWith(sign)).map((line) => line.slice(1).trim())
+  );
+  const isEntry = (line: string): boolean => /^(?:[-*+]|\d+[.)])\s+\S/.test(line);
+  const steps = git(
+    repoRoot, '--literal-pathspecs', ...LOG_CONFIG, 'log', '-m', '-p', '--format=', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames',
+    '--no-ext-diff', '--no-textconv', '--no-color', `${commit}..${tip}`, '--', path,
+  ).toString('utf-8').split(/^diff --git /m).flatMap(parseHunks).map(({ text }) => [changed(text, '-'), changed(text, '+')] as const)
+    .filter(([from, to]) => from.length === to.length && ((from.length === 1 && /[\p{L}\p{N}]/u.test(from[0]!)) || [...from, ...to].every(isEntry)));
+  return pairs.some(([mine, theirs]) => {
+    const [own, dropped] = [changed(mine.text, '+'), changed(theirs.text, '+').filter(Boolean)];
+    return steps.some(([from, to]) => from.some((line, i) => !own.includes(line) && dropped.includes(line) && to[i] !== '' && own.includes(to[i]!)
+      && settingOf(line) === settingOf(to[i]!)));
+  });
+}
+
+/**
+ * Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. With `since`, a
+ * dropped commit in the history of `tip`, a line that the history put in place of a dropped one counts too, whatever its text is.
+ */
 function editsHunksOf(
   repoRoot: string, leaderSha: string, tip: string, path: string, hunks: Place[], mine = hunksOf(repoRoot, leaderSha, tip, path),
+  since?: { commit: string; path: string },
 ): boolean {
   const pairs = mine.flatMap((own) => hunks.filter((theirs) => samePlace(own, theirs)).map((theirs) => [own, theirs] as const));
   if (pairs.length === 0) return false;
@@ -525,7 +550,8 @@ function editsHunksOf(
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
   return pairs.some(([own, theirs]) => theirs.start < theirs.end
-    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs));
+    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs))
+    || (since !== undefined && replacesLineOf(repoRoot, since.commit, tip, since.path, pairs));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
@@ -599,7 +625,7 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     const own = edited.get(path);
     if (own && own.to.mode !== NO_FILE) {
       const undone = undoneIn(path);
-      if (undone.length > 0 && (editsSymlink(own.to, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone))) return true;
+      if (undone.length > 0 && (editsSymlink(own.to, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, undefined, { commit, path }))) return true;
     }
     // The worker can have the file under another name or as a copy, whatever is at the path now.
     renames ??= renamesSince(repoRoot, commit, tip, touched);
@@ -612,7 +638,7 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
       const target = edited.get(name)!.to;
       if (leader && target.mode === leader.mode && target.sha === leader.sha) return false;
       return editsSymlink(target, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, leader
-        ? entryHunksOf(repoRoot, leader, target) : hunksOf(repoRoot, leaderSha, tip, name));
+        ? entryHunksOf(repoRoot, leader, target) : hunksOf(repoRoot, leaderSha, tip, name), { commit, path: name });
     });
   });
 }
