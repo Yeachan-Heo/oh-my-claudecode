@@ -212,36 +212,59 @@ function endOfGroup(src: string, start: number): number {
   return src.length;
 }
 
+/** The control words of TEXT_WORDS that mean a break or cell structure: they are never the fallback of a \u escape. */
+const STRUCTURE_WORDS: ReadonlySet<string> = new Set([
+  'par',
+  'line',
+  'tab',
+  'cell',
+  'nestcell',
+  'row',
+  'nestrow',
+  'page',
+  'sect',
+]);
+
+/** The control symbols that stand for a character, and so may be the fallback of a \u escape. */
+const CHARACTER_SYMBOLS: ReadonlySet<string> = new Set(['\\', '{', '}', '~', '_', '-']);
+
 /**
- * The index after the `count` characters that a \u escape replaces. Each is one character, one \'hh escape, one control
- * word with its parameter and delimiting space, or one control symbol (\\, \{, \}, \~, \_, \-, ...). A group brace ends
- * the skipping. Line breaks are not text in RTF, so a generator may put one between the escape and its fallback; they are
- * skipped uncounted.
+ * The index after the `count` characters that a \u escape replaces. Each character is one unit: a plain character, a
+ * \'hh escape, a control symbol that stands for a character (\~, \_, \-, \\, \{, \}), or a control word that is a key
+ * of TEXT_WORDS other than a break or cell structure, such as \emdash with its delimiter space. Any other control word
+ * or control symbol ends the skipping: a writer may leave the fallback out, and then the text after the escape, such as a
+ * paragraph break, must still be read. A brace ends it too. Line breaks are not text in RTF, so a generator may put one
+ * between the escape and its fallback; they are skipped uncounted.
  */
 function skipFallback(src: string, start: number, count: number): number {
   let i = start;
   let units = 0;
   while (units < count && i < src.length) {
     const c = src[i];
-    if (c === '\r' || c === '\n') i++;
-    // The next \u escape is text, never a fallback: some generators leave the fallback out.
-    else if (c === '{' || c === '}' || /^\\u-?\d/.test(src.slice(i, i + 4))) break;
-    else if (c !== '\\') {
+    if (c === '\r' || c === '\n') {
+      i++;
+      continue;
+    }
+    if (c === '{' || c === '}') break;
+    if (c !== '\\') {
       i++;
       units++;
+      continue;
+    }
+    CONTROL_WORD.lastIndex = i;
+    const word = CONTROL_WORD.exec(src);
+    if (word !== null) {
+      const name = word[1];
+      if (!TEXT_WORDS.has(name) || STRUCTURE_WORDS.has(name)) break;
+      i = CONTROL_WORD.lastIndex;
     } else if (src[i + 1] === "'") {
       i += 4;
-      units++;
-    } else if (/[a-zA-Z]/.test(src[i + 1] ?? '')) {
-      CONTROL_WORD.lastIndex = i;
-      const match = CONTROL_WORD.exec(src);
-      i = CONTROL_WORD.lastIndex;
-      if (match?.[1] === 'bin' && match[2] !== undefined) i += Math.max(0, Number(match[2]));
-      units++;
-    } else {
+    } else if (CHARACTER_SYMBOLS.has(src[i + 1])) {
       i += 2;
-      units++;
+    } else {
+      break;
     }
+    units++;
   }
   return i;
 }

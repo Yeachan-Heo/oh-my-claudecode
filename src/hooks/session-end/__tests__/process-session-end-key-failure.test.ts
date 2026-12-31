@@ -27,10 +27,10 @@ vi.mock('../../../lib/worktree-paths.js', async () => {
 
 import { processSessionEnd } from '../index.js';
 import { publishSessionEndBootstrap } from '../foreground-bootstrap.js';
-import { sessionEndJobsDirectory } from '../cleanup-manifest.js';
+import { sessionEndJobPath, sessionEndJobsDirectory } from '../cleanup-manifest.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 
-type KeyFailure = 'unreadable' | 'cannot-be-created';
+type KeyFailure = 'unreadable' | 'parent-is-a-file';
 
 describe('session end when the job key is unavailable', () => {
   let tmpDir: string;
@@ -69,7 +69,7 @@ describe('session end when the job key is unavailable', () => {
       // A directory in place of the key fails to read as well for root.
       fs.mkdirSync(keyPath, { recursive: true });
     } else {
-      // The key's parent cannot be a directory, so the missing key cannot be created.
+      // The key's parent is a file, so reading the key fails with ENOTDIR before any creation is tried.
       const statePath = path.dirname(keyPath);
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
       fs.writeFileSync(statePath, 'not-a-directory');
@@ -107,8 +107,8 @@ describe('session end when the job key is unavailable', () => {
     expect(exits).toContain('provenance-key-unavailable');
   }
 
-  it.each<KeyFailure>(['unreadable', 'cannot-be-created'])(
-    'runs local cleanup and summary export once when the key is %s',
+  it.each<KeyFailure>(['unreadable', 'parent-is-a-file'])(
+    'runs local cleanup and writes the summary when the key cannot be read (%s)',
     async (mode) => {
       const sessionId = `key-${mode}`;
       const seeded = seedEndingSession(sessionId);
@@ -129,7 +129,7 @@ describe('session end when the job key is unavailable', () => {
     },
   );
 
-  it('runs local cleanup and summary export once on the plugin bootstrap path when the key is unreadable', async () => {
+  it('runs local cleanup and writes the summary on the plugin bootstrap path when the key is unreadable', async () => {
     const sessionId = 'key-bootstrap-unreadable';
     const seeded = seedEndingSession(sessionId);
     const keyPath = breakKey('unreadable');
@@ -147,7 +147,46 @@ describe('session end when the job key is unavailable', () => {
     expectKeyReported(keyPath, stderrSpy);
   });
 
-  it('runs cleanup and summary export once on a normal session end', async () => {
+  it.each([
+    ['session end', processSessionEnd],
+    ['plugin bootstrap', publishSessionEndBootstrap],
+  ])('runs local cleanup and summary export on the %s path when the job cannot be written', async (_name, end) => {
+    const sessionId = 'job-unwritable';
+    const seeded = seedEndingSession(sessionId);
+    const jobs = sessionEndJobsDirectory(tmpDir);
+    fs.mkdirSync(path.dirname(jobs), { recursive: true });
+    // A file in place of the jobs folder fails to take a job for root as well.
+    fs.writeFileSync(jobs, 'not-a-directory');
+
+    await expect(end(input(sessionId))).resolves.toEqual({ continue: true });
+
+    expect(fs.existsSync(seeded.modeState)).toBe(false);
+    expect(fs.existsSync(seeded.marker)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, '.omc', 'sessions', `${sessionId}.json`))).toBe(true);
+    expect(claimsModule.releaseOwnerClaims).toHaveBeenCalledTimes(1);
+    expect(workerModule.spawnSessionEndWorker).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['session end', processSessionEnd],
+    ['plugin bootstrap', publishSessionEndBootstrap],
+  ])('leaves the state to the process that holds the job on the %s path', async (_name, end) => {
+    const sessionId = 'key-busy';
+    const seeded = seedEndingSession(sessionId);
+    const lock = `${sessionEndJobPath(tmpDir, sessionId)}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    const holder = { pid: process.pid, processStartIdentity: null, nonce: 'other', createdAt: new Date().toISOString() };
+    fs.writeFileSync(lock, JSON.stringify(holder));
+
+    await expect(end(input(sessionId))).resolves.toEqual({ continue: true });
+
+    expect(fs.existsSync(seeded.modeState)).toBe(true);
+    expect(fs.existsSync(seeded.marker)).toBe(true);
+    expect(claimsModule.releaseOwnerClaims).not.toHaveBeenCalled();
+    expect(workerModule.spawnSessionEndWorker).not.toHaveBeenCalled();
+  });
+
+  it('runs cleanup and writes the summary on a normal session end', async () => {
     const sessionId = 'key-normal';
     const seeded = seedEndingSession(sessionId);
     const summaryPath = path.join(tmpDir, '.omc', 'sessions', `${sessionId}.json`);
@@ -176,5 +215,17 @@ describe('session end when the job key is unavailable', () => {
     expect(fs.existsSync(seeded.marker)).toBe(true);
     expect(claimsModule.releaseOwnerClaims).not.toHaveBeenCalled();
     expect(workerModule.spawnSessionEndWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns continue:true when the sessions directory cannot be created', async () => {
+    const sessionId = 'key-sessions-blocked';
+    breakKey('unreadable');
+    // A file where .omc should be: .omc/sessions cannot be created below it, whoever runs the test.
+    fs.writeFileSync(path.join(tmpDir, '.omc'), 'not-a-directory');
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+
+    await expect(processSessionEnd(input(sessionId))).resolves.toEqual({ continue: true });
+
+    expect(workerModule.spawnSessionEndWorker).not.toHaveBeenCalled();
   });
 });

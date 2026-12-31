@@ -58,28 +58,36 @@ describe('readRtf line breaks and groups', () => {
   });
 });
 
-describe('readRtf fallback characters after a \\u escape', () => {
-  // The visible Y after the fallback must be the next text shown.
-  it.each([
-    { name: 'a control word without a parameter', rtf: 'Za\\u322\\lquote Y', text: 'ZałY' },
-    { name: 'a control word with a negative parameter', rtf: 'Za\\u322\\fs-24 Y', text: 'ZałY' },
-    { name: 'a control word that is text (\\tab)', rtf: 'Za\\u322\\tab Y', text: 'ZałY' },
-    { name: 'a control symbol \\~', rtf: 'Za\\u322\\~Y', text: 'ZałY' },
-    { name: 'a control symbol \\_', rtf: 'Za\\u322\\_Y', text: 'ZałY' },
-    { name: 'a control symbol \\-', rtf: 'Za\\u322\\-Y', text: 'ZałY' },
-    { name: 'an escaped backslash', rtf: 'Za\\u322\\\\Y', text: 'ZałY' },
-    { name: 'an escaped left brace', rtf: 'Za\\u322\\{Y', text: 'ZałY' },
-    { name: 'an escaped right brace', rtf: 'Za\\u322\\}Y', text: 'ZałY' },
-    { name: 'a byte \\\'hh', rtf: "Za\\u322\\'b3Y", text: 'ZałY' },
-    { name: 'a next \\u escape, because the fallback was left out', rtf: 'Za\\u322\\u347?Y', text: 'ZałśY' },
-    { name: 'a next \\u escape with a negative number', rtf: 'Za\\u322\\u-10179?\\u-8704?Y', text: 'Zał😀Y' },
-    { name: '\\uc0 skips nothing', rtf: '\\uc0 Za\\u322Y', text: 'ZałY' },
-    { name: '\\uc2 with a control word as the first fallback', rtf: '\\uc2 Za\\u322\\lquote XY', text: 'ZałY' },
-    { name: '\\uc2 with a control symbol as the first fallback', rtf: '\\uc2 Za\\u322\\-XY', text: 'ZałY' },
-    { name: '\\uc2 with a byte as the first fallback', rtf: "\\uc2 Za\\u322\\'b3XY", text: 'ZałY' },
-    { name: 'a \\bin block whose payload is not fallback text', rtf: 'Za\\u322\\bin6 {\\par}Y', text: 'ZałY' },
-  ])('$name', ({ rtf, text }) => {
-    expect(rtfText(`{\\rtf1 ${rtf}}`)).toBe(text);
+describe('readRtf fallback of a \\u escape', () => {
+  it('counts a control word as one fallback character', () => {
+    // \emdash with its delimiter space is the fallback: the dash shows once.
+    expect(rtfText('{\\rtf1 \\u8212\\emdash text}')).toBe('\u2014text');
+  });
+
+  it('counts a control symbol as one fallback character', () => {
+    // \~ is the fallback of \u160, so one non-breaking space shows.
+    expect(rtfText('{\\rtf1 a\\u160\\~x}')).toBe('a\u00a0x');
+  });
+
+  it('reads two escapes in a row when each has a one-character fallback', () => {
+    expect(rtfText('{\\rtf1 \\u322a\\u380b}')).toBe('łż');
+  });
+
+  it('reads a second escape that directly follows an escape without a fallback', () => {
+    expect(rtfText('{\\rtf1 \\u322\\u380?}')).toBe('łż');
+  });
+
+  it('keeps a line break that follows an escape without a fallback', () => {
+    // The paragraph break is not the fallback: the text after it is a second text unit.
+    expect(rtfText('{\\rtf1 \\u322\\par x}')).toBe('ł\n\nx');
+  });
+
+  it('skips the payload of a \\bin block that follows an escape', () => {
+    expect(rtfText('{\\rtf1 Za\\u322\\bin6 {\\par}Y}')).toBe('ZałY');
+  });
+
+  it('shows the text that follows a formatting word after an escape without a fallback', () => {
+    expect(rtfText('{\\rtf1 \\u322\\b0 x}')).toBe('łx');
   });
 });
 

@@ -1284,14 +1284,16 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const payload = buildDurableSessionEndPayload(directory, input, metrics);
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
     const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
-    exportSessionSummary(directory, metrics);
+    // Another process holds the job and does the cleanup. It can still need the state that the cleanup removes.
+    if (manifest === 'busy') return { continue: true };
+    try { exportSessionSummary(directory, metrics); } catch { /* an unwritable sessions directory never blocks session end */ }
     // The manifest already carries the enqueued chain, so the worker must be
     // launched even when inline cleanup or core sealing fails — the worker's
     // post-grace path owns deferred foreground cleanup + recovery, and without
     // a spawn the enqueued chain stalls with no executor at all.
     let foregroundOutcome: Record<string, unknown> | undefined;
     try { foregroundOutcome = await runForegroundSessionEndCleanup(directory, input.session_id, false); } catch { /* worker post-grace path recovers */ }
-    // Without a signed job only job-dependent work is skipped; local cleanup and the summary do not need the key.
+    // Without a job only its own work is skipped; the local cleanup and the summary do not need it.
     if (!manifest) return { continue: true };
     if (foregroundOutcome !== undefined) {
       try { completeForegroundCleanupAndSealCore(directory, input.session_id, foregroundOutcome); } catch { /* another writer holds the lease; it continues */ }
