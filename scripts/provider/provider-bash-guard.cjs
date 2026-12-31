@@ -440,6 +440,8 @@ const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TE
 // The same canonical spelling as scripts/lib/team-api-text-command.mjs: the header, the quoted here-document marker alone on the last line, no marker line inside the body,
 // and JSON that re-serializes to the exact text OMC renders. Anything else (an unquoted delimiter, a second command, trailing text on the marker line) is read as any other command.
 function teamApiStdinChannel(raw) {
+  // Bash drops NUL bytes when it reads the script, so a command with NUL is never a rendered form.
+  if (raw.includes('\0')) return false;
   const lines = raw.split('\n');
   if (lines.length < 3 || lines[lines.length - 1] !== TEAM_API_STDIN_MARKER) return false;
   const first = lines[0];

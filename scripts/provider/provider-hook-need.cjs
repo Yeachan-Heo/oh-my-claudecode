@@ -82,6 +82,8 @@ const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_STDIN_PREFIX}[a-z-]+ --
 
 // The command line of a canonical rendered stdin form, without its quoted here-document; null for every other command.
 function teamApiStdinHead(command) {
+  // Bash drops NUL bytes when it reads the script, so a command with NUL is never a rendered form (it is read as any other command).
+  if (command.includes('\0')) return null;
   const lines = command.split('\n');
   if (lines.length < 3 || lines[lines.length - 1] !== TEAM_API_STDIN_MARKER) return null;
   const first = lines[0];

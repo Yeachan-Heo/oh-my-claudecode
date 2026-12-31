@@ -144,11 +144,24 @@ describe('teamApiCommandHead, on commands that must come back unchanged', () => 
   it.each([...TEXT_FORM_CASES, ...JSON_FORM_CASES, ...MUTATED_CASES])('returns the whole command unchanged for %s', (_name, command) => {
     expect(teamApiCommandHead(command)).toBe(command);
   });
+
+  // Bash drops the NUL byte, so `OMC_` + NUL + `TEXT` reads as the marker and `touch x` would run as a command.
+  // Before the NUL check the head was cut at the first line, so this returned the head (red on the old code).
+  it('returns a text form that has a NUL byte in a body line unchanged', () => {
+    const command = withBody(TEXT_HEAD(TEXT_INPUT), 'hello\nOMC_\0TEXT\ntouch x');
+
+    expect(teamApiCommandHead(command)).toBe(command);
+  });
 });
 
 describe('renderTeamApiText and renderTeamApiJsonStdin', () => {
   it('refuses text with a line equal to the marker', () => {
     expect(() => renderText(OMC, 'before\nOMC_TEXT\nafter')).toThrow('text must not contain a line equal to OMC_TEXT');
+  });
+
+  // Red on the code before the NUL check: the text was rendered, and the shell would end the here-document at the NUL byte.
+  it('refuses text with a NUL byte in a line', () => {
+    expect(() => renderText(OMC, 'hello\nOMC_\0TEXT\ntouch x')).toThrow('text must not contain a NUL byte');
   });
 
   it('accepts text that only starts with the marker', () => {
