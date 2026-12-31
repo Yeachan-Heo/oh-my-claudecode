@@ -3190,4 +3190,39 @@ describe('M6: restart recovery', () => {
       unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
     });
   });
+
+  it('keeps holding a reset --soft worker when the dropped commit becomes reachable by its revert', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker own work\n');
+    const dropped = commit(config.repoRoot, 'removed.txt', 'leader work later dropped\n');
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    git(worker.worktreePath, 'reset', '--soft', base);
+    git(worker.worktreePath, 'commit', '-m', 'worker commit keeping removed.txt');
+    expect(refHasFile(worker.branch, 'removed.txt')).toBe(true);
+    git(config.repoRoot, 'reset', '--hard', base);
+
+    await handle.pollOnce();
+    expect(withdrawnNoticeCount()).toBe(1);
+
+    // The leader merges a branch with the dropped commit followed by its revert: the commit is reachable again,
+    // but its change stays out of the leader.
+    git(config.repoRoot, 'checkout', '-b', 'restore-removed', dropped);
+    git(config.repoRoot, 'checkout', config.leaderBranch);
+    git(config.repoRoot, 'merge', '--no-ff', 'restore-removed', '-m', 'merge dropped commit');
+    git(config.repoRoot, 'revert', '--no-edit', dropped);
+    expect(ancestryStatus(dropped)).toBe(0);
+    expect(refHasFile(config.leaderBranch, 'removed.txt')).toBe(false);
+
+    await handle.pollOnce();
+
+    expect(withdrawnNoticeCount()).toBe(1);
+    expect(refHasFile(config.leaderBranch, 'removed.txt')).toBe(false);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
 });

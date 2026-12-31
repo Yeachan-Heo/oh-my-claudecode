@@ -1050,16 +1050,12 @@ export async function startMergeOrchestrator(
     return remerge(config.repoRoot, parent, sha, leaderSha) !== 'same';
   }
 
-  /** True when a leader reflog tip is no longer on the leader and the leader still lacks its change. */
+  /**
+   * True when a recorded dropped leader commit's change is still missing from the leader. The commit can be reachable
+   * again without its change, for example when the leader merged a branch with the commit followed by its revert.
+   */
   function isDroppedLeaderCommit(sha: string, leaderSha: string): boolean {
-    if (!OBJECT_SHA.test(sha) || sha === leaderSha) return false;
-    try {
-      if (isAncestor(sha, leaderSha)) return false;
-    } catch (err) {
-      if (isMissingObject(sha)) return false;
-      throw err;
-    }
-    return lacksLeaderCommitChange(sha, leaderSha);
+    return OBJECT_SHA.test(sha) && sha !== leaderSha && lacksLeaderCommitChange(sha, leaderSha);
   }
 
   /**
