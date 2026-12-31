@@ -575,10 +575,31 @@ describe('teleport GitHub PR worktrees', () => {
 
       const result = await teleportCommand(prUrl, { worktreePath, json: true });
 
-      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
-      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/alice/repo.git');
-      expect(dryRun(result.worktreePath!)).toContain('alice/repo.git');
-      expect(dryRun(result.worktreePath!)).not.toContain('mallory');
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['Remote alice has a pushurl that does not point to alice/repo. No push target was set.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+      expect(() => git('config', '--get', 'remote.omc-pr-42.url')).toThrow();
+    });
+
+    it('sets no push target when a pushurl is not a repository address, even though the url names the author repository', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+      git('remote', 'add', 'alice', 'https://github.com/alice/repo.git');
+      git('config', 'remote.alice.pushurl', 'no_push');
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['Remote alice has a pushurl that does not point to alice/repo. No push target was set.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+      expect(() => git('config', '--get', 'remote.omc-pr-42.url')).toThrow();
     });
 
     it('does not copy credentials from the author address into the push remote', async () => {
