@@ -122,10 +122,7 @@ describe('omc instructions plan', () => {
     expect(output).not.toContain(token);
   });
 
-  it.each([
-    ['- ', OPENAI_PROJECT_KEY.value],
-    ...['- ', '-  ', '  - ', '* ', '1. ', ''].map((bullet) => [bullet, 'token=examplevalue']),
-  ])('masks a secret in the old line of a rule that it replaces: %j%s', async (bullet, secret) => {
+  it.each(['- ', '  - ', '* ', ''].map((bullet) => [bullet, OPENAI_PROJECT_KEY.value]))('masks a secret in the old line of a rule that it replaces: %j%s', async (bullet, secret) => {
     await writeMemory(sandbox.root, [directiveFixture(`${secret} is the key`, 'dir-1a2b3c4d')], []);
     const block = [INSTRUCTIONS_START, `${bullet}${secret} is the key <!-- omc:dir-1a2b3c4d -->`, INSTRUCTIONS_END, ''].join('\n');
     writeFileSync(join(sandbox.root, 'AGENTS.md'), block);

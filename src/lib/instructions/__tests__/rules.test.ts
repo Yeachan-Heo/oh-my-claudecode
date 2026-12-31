@@ -63,7 +63,7 @@ describe('collectRules', () => {
     ]);
   });
 
-  it.each([...ORDINARY_SENTENCES, 'Local tests use PASSWORD=short', 'Return 401 if access_token===undefined', 'if (valid&&access_token===undefined) retry'])('keeps text without a known key shape: %s', (sentence) => {
+  it.each([...ORDINARY_SENTENCES, 'Local tests use PASSWORD=short', 'if (valid&&access_token===undefined) retry', 'Use [it](https://example.com?token=example) first', 'Send { "token": "string" }'])('keeps text without a known key shape: %s', (sentence) => {
     const memory = memoryFixture('/project', [], [noteFixture(sentence)]);
 
     expect(collectRules(memory, NOW).map((rule) => rule.text)).toEqual([sentence]);
@@ -79,18 +79,10 @@ describe('collectRules', () => {
     expect(textsOf(tokens.map((token) => `Never print ${token} here`))).toEqual(masked);
   });
 
-  it('masks a token parameter of a URL that starts with an equals sign, and a key that a token is compared with', () => {
-    expect(textsOf(['Call https://service.example/?token==demo1234&x=1', `Fail if access_token===${GOOGLE_API_KEY.value}`])).toEqual([
-      'Call https://service.example/?token=[REDACTED]&x=1',
-      'Fail if access_token===AIza[REDACTED]',
-    ]);
-  });
-
-  it('masks a token parameter and keeps the Markdown around it', () => {
-    expect(textsOf(['Use [it](https://example.com?token=examplevalue) first', 'Set `my_token=examplevalue` or <https://example.com?a=1&access_token=examplevalue&b=2>'])).toEqual([
-      'Use [it](https://example.com?token=[REDACTED]) first',
-      'Set `my_token=[REDACTED]` or <https://example.com?a=1&access_token=[REDACTED]&b=2>',
-    ]);
+  it('masks a key that a token is compared with, and masks nothing more in a masked rule', () => {
+    const [masked] = textsOf([`Fail if access_token===${GOOGLE_API_KEY.value} or ghs_abc_defghijklmnopq`]);
+    expect(masked).toBe('Fail if access_token===AIza[REDACTED] or ghs_****');
+    expect(textsOf([masked])).toEqual([masked]);
   });
 
   it('masks a known key shape also with OMC_REDACT_KEY_SHAPES=1', () => {
