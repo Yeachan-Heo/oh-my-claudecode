@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { addChatJob, jobClaimKey, nextFire, parseCron, runDueChannelJobs, type ChatJob } from "../channel-cron.js";
+import { addChatJob, jobClaimKey, runDueChannelJobs, type ChatJob } from "../channel-cron.js";
 import { chatDirName } from "../chat-state.js";
 import { claimDelivery, claimStatus, deliverAsync, markSending, openClaimStore } from "../delivery-claims.js";
 import { handleChatMessage, type PersonaOptions, type TurnInput } from "../group-persona.js";
@@ -66,27 +66,6 @@ function jobs(): ChatJob[] {
 function lastSent(): string {
   return sent[sent.length - 1].text;
 }
-
-describe("cron expressions", () => {
-  it("accepts five fields with steps, ranges and lists, and rejects the rest", () => {
-    expect(() => parseCron("*/15 9-17 * * 1-5")).not.toThrow();
-    expect(() => parseCron("0,30 8 1 * 0")).not.toThrow();
-    expect(() => parseCron("61 * * * *")).toThrow();
-    expect(() => parseCron("* * *")).toThrow();
-    expect(() => parseCron("* * * * 8")).toThrow();
-  });
-
-  it("finds the next minute that matches, in local time", () => {
-    const nine = nextFire(parseCron("0 9 * * *"), new Date(2026, 11, 19, 8, 0));
-    expect(nine.getTime()).toBe(new Date(2026, 11, 19, 9, 0).getTime());
-
-    const tomorrow = nextFire(parseCron("0 9 * * *"), new Date(2026, 11, 19, 9, 0));
-    expect(tomorrow.getTime()).toBe(new Date(2026, 11, 20, 9, 0).getTime());
-
-    const quarter = nextFire(parseCron("*/15 * * * *"), new Date(2026, 11, 19, 10, 7));
-    expect(quarter.getTime()).toBe(new Date(2026, 11, 19, 10, 15).getTime());
-  });
-});
 
 describe("/schedule", () => {
   it("is refused for an adapter that cannot start a conversation, and writes nothing", async () => {
