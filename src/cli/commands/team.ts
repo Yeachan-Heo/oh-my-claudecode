@@ -85,7 +85,9 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team show <team-name|instance-id> [--json]
        omc team hooks status [--codex-home <dir>]
        omc team hooks install codex [--codex-home <dir>] [--yes]
+       omc team hooks install cursor [--yes]
        omc team hooks remove codex [--codex-home <dir>]
+       omc team hooks remove cursor
        omc team api <operation> [--input <json>] [--json]
        omc team api --help
 
@@ -1031,11 +1033,11 @@ function codexHooksInstalled(scriptPath: string): boolean {
 }
 
 /**
- * A start with a Codex worker refreshes the installed hook script when there is one. It never changes the user's hooks.json.
- * Once per project it says on stderr when no OMC hooks are installed. Problems are warnings: the start goes on.
+ * A start with a Codex or Cursor worker refreshes the installed hook script when there is one. It never changes the user's hooks files.
+ * Once per project it says on stderr when no Codex OMC hooks are installed. Problems are warnings: the start goes on.
  */
-async function prepareCodexHooks(agentTypes: readonly string[], cwd: string): Promise<void> {
-  if (!agentTypes.includes('codex')) return;
+async function prepareProviderHooks(agentTypes: readonly string[], cwd: string): Promise<void> {
+  if (!agentTypes.includes('codex') && !agentTypes.includes('cursor')) return;
   const scriptPath = getGlobalOmcStatePath('provider-hooks', CODEX_HOOK_SCRIPT_NAME);
   try {
     if (existsSync(scriptPath)) {
@@ -1043,8 +1045,9 @@ async function prepareCodexHooks(agentTypes: readonly string[], cwd: string): Pr
       installHookScript();
     }
   } catch (error) {
-    console.error(`warning: the Codex hook script was not refreshed: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`warning: the provider hook script was not refreshed: ${error instanceof Error ? error.message : String(error)}`);
   }
+  if (!agentTypes.includes('codex')) return;
   try {
     const hintPath = join(getOmcRoot(replanStateAnchor(cwd)), 'state', 'codex-hooks-hint.json');
     if (existsSync(hintPath) || codexHooksInstalled(scriptPath)) return;
@@ -1115,7 +1118,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   });
   if (!spend.ok) throw new Error(spend.reason);
   for (const warning of spend.warnings) console.error(warning);
-  await prepareCodexHooks(agentTypes, cwd);
+  await prepareProviderHooks(agentTypes, cwd);
 
   let runtime: Awaited<ReturnType<typeof startTeamV2>>;
   try {
@@ -2408,33 +2411,42 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// omc team hooks: Codex status hooks. Handled before the default start, so none of it starts a team.
+// omc team hooks: OMC status hooks for Codex and Cursor. Handled before the default start, so none of it starts a team.
 // ---------------------------------------------------------------------------
 
 const HOOKS_ACTIONS = new Set(['status', 'install', 'remove']);
 
+type TeamHooksProvider = 'codex' | 'cursor';
+
 interface TeamHooksArgs {
   action: string;
-  codexHome: string;
+  provider: TeamHooksProvider;
+  /** The Codex home or the Cursor home that holds the hooks file. */
+  home: string;
   yes: boolean;
 }
 
-/** Reads the arguments after `hooks`: `status [--codex-home <dir>]`, `install codex [--codex-home <dir>] [--yes]`, `remove codex [--codex-home <dir>]`. */
+function hooksUsage(action: string): string {
+  const yes = action === 'install' ? ' [--yes]' : '';
+  return `Usage: omc team hooks ${action} codex [--codex-home <dir>]${yes} | cursor${yes}`;
+}
+
+/** Reads the arguments after `hooks`: `status [--codex-home <dir>]`, `install|remove codex [--codex-home <dir>]`, `install cursor [--yes]`, `remove cursor`. */
 function parseTeamHooksArgs(args: string[]): TeamHooksArgs {
   const action = (args[0] ?? '').toLowerCase();
   const rest = args.slice(1);
+  let provider: TeamHooksProvider = 'codex';
   if (action !== 'status') {
-    const provider = rest.shift();
-    if (provider !== 'codex') {
-      throw new Error(`Usage: omc team hooks ${action} codex [--codex-home <dir>]${action === 'install' ? ' [--yes]' : ''}`);
-    }
+    const name = rest.shift();
+    if (name !== 'codex' && name !== 'cursor') throw new Error(hooksUsage(action));
+    provider = name;
   }
   let codexHome: string | undefined;
   let yes = false;
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
     const value = rest[i + 1];
-    if (arg === '--codex-home') {
+    if (arg === '--codex-home' && provider === 'codex') {
       if (value === undefined || value.trim() === '' || value.startsWith('--')) {
         throw new Error(`--codex-home needs a directory: omc team hooks ${action} codex --codex-home <dir>`);
       }
@@ -2446,12 +2458,13 @@ function parseTeamHooksArgs(args: string[]): TeamHooksArgs {
       throw new Error(`Unknown option for omc team hooks ${action}: ${arg}`);
     }
   }
+  if (provider === 'cursor') return { action, provider, home: join(homedir(), '.cursor'), yes };
   // Workers get CODEX_HOME from the passthrough list, not from the leader, so the directory must be named.
   const passthrough = (process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map((name) => name.trim());
   if (codexHome === undefined && passthrough.includes('CODEX_HOME')) {
     throw new Error('Workers get CODEX_HOME from OMC_TEAM_WORKER_ENV_PASSTHROUGH; name the directory with --codex-home <dir>.');
   }
-  return { action, codexHome: resolvePath(codexHome ?? join(homedir(), '.codex')), yes };
+  return { action, provider, home: resolvePath(codexHome ?? join(homedir(), '.codex')), yes };
 }
 
 /** Asks one yes/no question on the terminal. Anything but y or yes is no. */
@@ -2468,27 +2481,35 @@ async function askYesNoOnTerminal(question: string): Promise<boolean> {
   }
 }
 
-/** `omc team hooks status|install codex|remove codex`: manages the OMC status hooks in a Codex home. Exit 1 on any failure. */
+/** The consent question for an install without --yes. Codex also asks Codex to trust the hooks; Cursor has no trust step. */
+function installQuestion(parsed: TeamHooksArgs): string {
+  const file = join(parsed.home, 'hooks.json');
+  return parsed.provider === 'cursor'
+    ? `Add OMC status hooks to ${file}? They run a small local script in every Cursor session, and it does nothing outside omc team workers. [y/N] `
+    : `Add OMC status hooks to ${file} and mark them as trusted in Codex? They run a small local script in every Codex session, and it does nothing outside omc team workers. [y/N] `;
+}
+
+/** `omc team hooks` for Codex and Cursor: manages the OMC status hooks in a provider home. Exit 1 on any failure. */
 async function handleTeamHooks(args: string[]): Promise<void> {
   try {
     const parsed = parseTeamHooksArgs(args);
     if (!HOOKS_ACTIONS.has(parsed.action)) throw new Error(`Unsupported hooks command "${parsed.action}".`);
-    const { codexHooksStatus, installCodexHooks, removeCodexHooks } = await import('../../team/provider-hooks.js');
-    const options = { codexHome: parsed.codexHome };
+    const { codexHooksStatus, installCodexHooks, removeCodexHooks, installCursorHooks, removeCursorHooks } = await import('../../team/provider-hooks.js');
+    if (parsed.action === 'install' && !parsed.yes) {
+      if (!process.stdin.isTTY) throw new Error('Not installed: run this in a terminal or add --yes.');
+      const approved = await askYesNoOnTerminal(installQuestion(parsed));
+      if (!approved) throw new Error('Not installed.');
+    }
     let result: CodexHooksResult;
-    if (parsed.action === 'status') {
-      result = await codexHooksStatus(options);
+    if (parsed.provider === 'cursor') {
+      const options = { cursorHome: parsed.home };
+      result = parsed.action === 'remove' ? removeCursorHooks(options) : installCursorHooks(options);
+    } else if (parsed.action === 'status') {
+      result = await codexHooksStatus({ codexHome: parsed.home });
     } else if (parsed.action === 'remove') {
-      result = removeCodexHooks(options);
+      result = removeCodexHooks({ codexHome: parsed.home });
     } else {
-      if (!parsed.yes) {
-        if (!process.stdin.isTTY) throw new Error('Not installed: run this in a terminal or add --yes.');
-        const approved = await askYesNoOnTerminal(
-          `Add OMC status hooks to ${join(parsed.codexHome, 'hooks.json')} and mark them as trusted in Codex? They run a small local script in every Codex session, and it does nothing outside omc team workers. [y/N] `,
-        );
-        if (!approved) throw new Error('Not installed.');
-      }
-      result = await installCodexHooks(options);
+      result = await installCodexHooks({ codexHome: parsed.home });
     }
     if (!result.ok) throw new Error(result.message);
     console.log(result.message);
@@ -2512,7 +2533,7 @@ async function handleTeamHooks(args: string[]): Promise<void> {
  *   omc team shutdown <team-name> [--force] -> Shutdown
  *   omc team retry <team-name> <task-id> [...] -> Run a failed task again
  *   omc team api <operation> [--input] ...  -> Worker CLI API
- *   omc team hooks status|install|remove codex -> Codex status hooks
+ *   omc team hooks status|install|remove codex, install|remove cursor -> OMC status hooks
  */
 export async function teamCommand(args: string[]): Promise<void> {
   const cwd = process.cwd();
@@ -2651,7 +2672,7 @@ export async function teamCommand(args: string[]): Promise<void> {
     return;
   }
 
-  // omc team hooks status | install codex | remove codex. `hooks` is a subcommand only with one of these actions.
+  // omc team hooks status | install codex|cursor | remove codex|cursor. `hooks` is a subcommand only with one of these actions.
   if (subcommand === 'hooks' && HOOKS_ACTIONS.has((args[1] ?? '').toLowerCase())) {
     await handleTeamHooks(args.slice(1));
     return;

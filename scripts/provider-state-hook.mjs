@@ -101,11 +101,16 @@ function readInput() {
   });
 }
 
-/** The hook input as an object; null when the text is missing, not JSON, or not an object. */
+/**
+ * The hook input as an object; null when the text is missing, has no brace, is not JSON, or is not an object. Cursor on Windows
+ * may prefix the input with a byte order mark, sometimes garbled into latin-1 text, so everything before the first brace is dropped.
+ */
 function parseInput(text) {
   if (text === null) return null;
+  const start = text.indexOf('{');
+  if (start === -1) return null;
   try {
-    const value = JSON.parse(text);
+    const value = JSON.parse(text.slice(start));
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : null;
   } catch {
     return null;
@@ -165,11 +170,13 @@ function turnEnded(current) {
 
 /**
  * Whether the event takes the record over from another session of the same launch. A clear always does. A startup, fork or
- * resume does when the record is idle or its turn has ended. A prompt does only over an idle record, so a turn that is still
+ * resume does when the record is idle or its turn has ended. A Codex prompt does only over an idle record. A Cursor prompt takes
+ * over any record that is not working, so a new conversation takes over the record of a finished turn, while a turn that is still
  * working keeps its state.
  */
 function takesOver(event, input, current) {
   if (event === 'UserPromptSubmit') return current?.state === 'idle';
+  if (event === 'beforeSubmitPrompt') return current?.state !== 'working';
   if (event !== 'SessionStart') return false;
   if (input.source === 'clear') return true;
   return ['startup', 'fork', 'resume'].includes(input.source) && current !== null && (current.state === 'idle' || turnEnded(current));
@@ -235,13 +242,13 @@ async function main() {
   const next = stateOf(provider, event, input);
   if (next === null) return;
 
-  // Cursor names the conversation by conversation_id. Without it nested-session protection cannot apply, so its events are accepted.
+  // Cursor names the conversation by conversation_id. Without it, or with a record that has no session_id, nested-session protection cannot apply, so the event is accepted.
   const sessionId = provider === 'cursor' ? (typeof input.conversation_id === 'string' ? input.conversation_id : null) : input.session_id;
 
   // The worker directory must already exist; it is never created here, so a missing one ends the hook silently.
   const file = join(stateRoot, 'workers', workerName, 'provider-state.json');
   const current = readRecord(file);
-  const ownershipKnown = provider === 'codex' || sessionId !== null;
+  const ownershipKnown = provider === 'codex' || (sessionId !== null && typeof current?.session_id === 'string');
   if (ownershipKnown && ownedByOtherSession(current, launchAttemptId, sessionId) && !takesOver(event, input, current)) return;
 
   const record = {

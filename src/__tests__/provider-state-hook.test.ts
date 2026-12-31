@@ -324,6 +324,50 @@ describe('provider state hook for cursor', () => {
     expect(readFileSync(stateFile()).equals(before)).toBe(true);
   });
 
+  it.each([
+    { name: 'a byte order mark', prefix: '\uFEFF' },
+    { name: 'a byte order mark garbled into latin-1 text', prefix: '\u00ef\u00bb\u00bf' },
+  ])('writes working when the input starts with $name', ({ prefix }) => {
+    const run = runCursorHook('beforeSubmitPrompt', prefix + cursorInput(), cursorEnv());
+
+    expect(run.status).toBe(0);
+    expect(readStateFile()).toMatchObject({ state: 'working', session_id: 'conv-1' });
+  });
+
+  it.each(['completed', 'error'])('lets a prompt of another conversation take over after a stop with status %s', (status) => {
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv()).status).toBe(0);
+    expect(runCursorHook('stop', cursorInput({ status }), cursorEnv()).status).toBe(0);
+
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput({ conversation_id: 'conv-2' }), cursorEnv()).status).toBe(0);
+
+    expect(readStateFile()).toMatchObject({ state: 'working', session_id: 'conv-2' });
+  });
+
+  it('keeps the working record byte for byte against a prompt of another conversation', () => {
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv()).status).toBe(0);
+    const before = readFileSync(stateFile());
+
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput({ conversation_id: 'conv-2' }), cursorEnv()).status).toBe(0);
+
+    expect(readFileSync(stateFile()).equals(before)).toBe(true);
+  });
+
+  it('accepts an event of a conversation over a record that has no session_id', async () => {
+    const record = {
+      schema_version: 1,
+      provider: 'cursor',
+      source: 'hook',
+      launch_attempt_id: ATTEMPT,
+      state: 'working',
+      updated_at: new Date().toISOString(),
+    };
+    await writeFile(stateFile(), `${JSON.stringify(record)}\n`);
+
+    expect(runCursorHook('stop', cursorInput({ status: 'completed' }), cursorEnv()).status).toBe(0);
+
+    expect(readStateFile()).toMatchObject({ state: 'idle', session_id: 'conv-1' });
+  });
+
   it('accepts an event without conversation_id, since nested-session protection cannot apply to it', () => {
     expect(runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv()).status).toBe(0);
 

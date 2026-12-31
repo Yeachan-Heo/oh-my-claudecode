@@ -26,6 +26,16 @@ interface HooksDocument {
   hooks: Record<string, HookGroup[]>;
 }
 
+interface FlatEntry {
+  command: string;
+  timeout?: number;
+}
+
+interface FlatDocument {
+  version?: number;
+  hooks: Record<string, FlatEntry[]>;
+}
+
 const USER_GROUP: HookGroup = { hooks: [{ type: 'command', command: 'user-stop-script', timeout: 10 }] };
 
 let root = '';
@@ -96,6 +106,10 @@ function install(path: string, command: string): HookFileEdit {
 
 function readDocument(path: string): HooksDocument {
   return JSON.parse(readFileSync(path, 'utf8')) as HooksDocument;
+}
+
+function readFlatDocument(path: string): FlatDocument {
+  return JSON.parse(readFileSync(path, 'utf8')) as FlatDocument;
 }
 
 describe('planHookInstall and writeHookFile', () => {
@@ -261,6 +275,74 @@ describe('planHookRemoval', () => {
 
     expect(edit.changed).toBe(false);
     expect(edit.before).toBeNull();
+  });
+});
+
+describe('flat entries (Cursor shape)', () => {
+  const FLAT_USER: FlatEntry = { command: 'user-stop-script', timeout: 10 };
+
+  function flatEntry(command: string): FlatEntry {
+    return { command, timeout: 3 };
+  }
+
+  function flatInstall(path: string, command: string): HookFileEdit {
+    const edit = planHookInstall({
+      path,
+      scriptPath: scriptPathFor(),
+      entries: { stop: flatEntry(command) },
+      topLevel: { version: 1 },
+    });
+    writeHookFile(edit);
+    return edit;
+  }
+
+  it('keeps a user entry first, appends ours, and a second install leaves the bytes unchanged', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, `${JSON.stringify({ hooks: { stop: [FLAT_USER] } }, null, 2)}\n`);
+    flatInstall(path, commandFor('ours'));
+    const first = readFileSync(path);
+
+    const again = planHookInstall({
+      path,
+      scriptPath: scriptPathFor(),
+      entries: { stop: flatEntry(commandFor('ours')) },
+      topLevel: { version: 1 },
+    });
+    expect(again.changed).toBe(false);
+
+    expect(readFlatDocument(path).hooks.stop).toEqual([FLAT_USER, flatEntry(commandFor('ours'))]);
+    expect(readFileSync(path).equals(first)).toBe(true);
+  });
+
+  it('a reinstall replaces our flat entry in place', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, `${JSON.stringify({ hooks: { stop: [FLAT_USER] } }, null, 2)}\n`);
+    flatInstall(path, commandFor('old'));
+
+    flatInstall(path, commandFor('new'));
+
+    expect(readFlatDocument(path).hooks.stop).toEqual([FLAT_USER, flatEntry(commandFor('new'))]);
+  });
+
+  it('removal drops our flat entries and keeps the user entry', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, `${JSON.stringify({ hooks: { stop: [FLAT_USER] } }, null, 2)}\n`);
+    flatInstall(path, commandFor('ours'));
+    flatInstall(path, commandFor('ours'));
+
+    writeHookFile(planHookRemoval({ path, scriptPath: scriptPathFor() }));
+
+    expect(readFlatDocument(path).hooks.stop).toEqual([FLAT_USER]);
+    expect(readFileSync(path, 'utf8')).not.toContain(scriptPathFor());
+  });
+
+  it('removal deletes an event list that only held our flat entry', () => {
+    const path = join(codexHome(), 'hooks.json');
+    flatInstall(path, commandFor('ours'));
+
+    writeHookFile(planHookRemoval({ path, scriptPath: scriptPathFor() }));
+
+    expect(readFlatDocument(path).hooks).toEqual({});
   });
 });
 
