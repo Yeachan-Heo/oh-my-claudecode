@@ -386,12 +386,14 @@ describe('disableExternalLLM and the external memory tools', () => {
 
   it('refuses a call made under the switch of the user config, with no request', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
-    const env = envWith(REMOTE);
+    // The user config home is named in the environment the tools are built from, on every platform (XDG on POSIX, APPDATA on Windows).
+    const configHome = join(dir, 'xdg');
+    const env = { ...envWith(REMOTE), XDG_CONFIG_HOME: configHome, APPDATA: configHome };
     const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
     if (!tool) throw new Error('external_memory_get is not registered without the switch');
 
-    mkdirSync(join(dir, 'xdg', 'claude-omc'), { recursive: true });
-    writeFileSync(join(dir, 'xdg', 'claude-omc', 'config.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    mkdirSync(join(configHome, 'claude-omc'), { recursive: true });
+    writeFileSync(join(configHome, 'claude-omc', 'config.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
     const result = await tool.handler({ memoryId: MEMORY_ID });
 
     expect(result.isError).toBe(true);
@@ -405,7 +407,8 @@ describe('disableExternalLLM and the external memory tools', () => {
     const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
     if (!tool) throw new Error('external_memory_get is not registered without the switch');
 
-    process.env.OMC_SECURITY = 'strict';
+    // The tool reads the switch from the environment it was built from, which is the live process environment in production.
+    env.OMC_SECURITY = 'strict';
     const result = await tool.handler({ memoryId: MEMORY_ID });
 
     expect(result.isError).toBe(true);

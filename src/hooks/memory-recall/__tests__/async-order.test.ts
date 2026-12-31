@@ -265,7 +265,8 @@ describe('runRecallWorker with the local gate (OMC_MEMORY=1)', () => {
   });
 
   it('settles no entry beyond the first three, so an injected one does not bring in the fourth', async () => {
-    const slots = Array.from({ length: 5 }, (_, i) => approvedPage(`Deployment window slot ${i + 1} on Thursday`, `slot-${i + 1}.md`, `Deployment window slot ${i + 1}`));
+    // The slots carry the words of the question, so each one is an entry the question names: the test checks their order.
+    const slots = Array.from({ length: 5 }, (_, i) => approvedPage(`Das Deployment-Fenster ist donnerstags, Slot ${i + 1}.`, `slot-${i + 1}.md`, `Deployment window slot ${i + 1}`));
     const prompt = 'Wann ist das Deployment-Fenster?';
     const top = ids(await runWorker({ prompt, env: LOCAL, pages: slots }));
     expect(top).toHaveLength(3);

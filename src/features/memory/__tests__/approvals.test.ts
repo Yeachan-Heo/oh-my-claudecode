@@ -151,6 +151,16 @@ describe('approvals', () => {
     expect(isApproved(worktree, 'deploy.md', HASH_A)).toBe(true);
   });
 
+  it('returns the entry with the checkout it registered, also for a new worktree of a known repository', () => {
+    const repo = join(base, 'repo');
+    const worktree = join(base, 'repo-feature');
+    makeRepo(repo, 'https://example.com/acme/tool.git');
+    registerProject(repo);
+    git(repo, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
+
+    expect(registerProject(worktree).paths.map((checkout) => checkout.path)).toContain(realpathSync.native(worktree));
+  });
+
   it('keeps approvals when the repository moves', () => {
     const before = join(base, 'before');
     const after = join(base, 'after');

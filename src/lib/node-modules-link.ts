@@ -273,7 +273,7 @@ function dependencyFilesDiffer(repoRoot: string, worktreePath: string): boolean 
 /** True when git tracks anything under node_modules, or cannot say: such a copy's links are not OMC's to remove. */
 function hasTrackedNodeModules(worktreePath: string): boolean {
   try {
-    return execFileSync('git', ['ls-files', '--', 'node_modules'], {
+    return execFileSync('git', ['-c', 'core.fsmonitor=false', '--no-optional-locks', 'ls-files', '--', 'node_modules'], {
       cwd: worktreePath,
       encoding: 'utf-8',
       stdio: 'pipe',
@@ -286,7 +286,7 @@ function hasTrackedNodeModules(worktreePath: string): boolean {
 
 function isIgnoredByGit(worktreePath: string): boolean {
   try {
-    execFileSync('git', ['check-ignore', '-q', '--', 'node_modules'], {
+    execFileSync('git', ['-c', 'core.fsmonitor=false', '--no-optional-locks', 'check-ignore', '-q', '--', 'node_modules'], {
       cwd: worktreePath,
       stdio: 'pipe',
       windowsHide: true,

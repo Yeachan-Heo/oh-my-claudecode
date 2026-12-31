@@ -334,14 +334,14 @@ describe('task folder removal: blockers', () => {
     const workspace = makeWorkspace();
     const created = createTask(workspace);
     write(
-      join(created.folder, '.omc', 'state', 'team', 't', 'config.json'),
+      join(created.folder, '.omc', 'state', 'team', 'beta', 'config.json'),
       JSON.stringify({ leader_cwd: created.folder }),
     );
 
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(false);
-    expect(result.blockers).toContain('task folder: .omc/state/team/t/config.json exists only here');
+    expect(result.blockers).toContain('task folder: .omc/state/team/beta/config.json exists only here');
     expect(existsSync(created.folder)).toBe(true);
   });
 
@@ -612,26 +612,28 @@ describe('task folder removal: blockers', () => {
     const workspace = makeWorkspace();
     const created = createTask(workspace);
     write(
-      join(getOmcRoot(created.folder), 'state', 'team', 't', 'config.json'),
+      join(getOmcRoot(created.folder), 'state', 'team', 'beta', 'config.json'),
       JSON.stringify({ leader_cwd: created.folder }),
     );
 
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(false);
-    expect(result.blockers).toContain('task folder: team t has its leader in this folder');
+    expect(result.blockers).toContain('task folder: team beta has its leader in this folder');
     expect(existsSync(created.folder)).toBe(true);
   });
 
   it('keeps the folder when a team config in it cannot be read', () => {
     const workspace = makeWorkspace();
     const created = createTask(workspace);
-    write(join(created.folder, '.omc', 'state', 'team', 't', 'config.json'), '{ broken');
+    // A temp directory is a sensitive state location: without OMC_STATE_DIR the state would lie in HOME/.omc, outside the folder.
+    vi.stubEnv('OMC_STATE_DIR', join(created.folder, 'state'));
+    write(join(getOmcRoot(created.folder), 'state', 'team', 'alpha', 'config.json'), '{ broken');
 
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(false);
-    expect(result.blockers).toContain('task folder: team t config cannot be read');
+    expect(result.blockers).toContain('task folder: team alpha config cannot be read');
     expect(existsSync(created.folder)).toBe(true);
   });
 });
@@ -640,7 +642,7 @@ describe('task folder removal: clean folders', () => {
   it('removes the folder with an empty team worktrees folder', () => {
     const workspace = makeWorkspace();
     const created = createTask(workspace);
-    mkdirSync(join(created.folder, '.omc', 'team', 't', 'worktrees'), { recursive: true });
+    mkdirSync(join(created.folder, '.omc', 'team', 'beta', 'worktrees'), { recursive: true });
 
     const result = removeFrom(workspace, created.folder);
 

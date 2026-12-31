@@ -291,6 +291,17 @@ describe('rankMemory counts the words no entry has', () => {
     expect(hits.map(hit => hit.candidate.id)).toEqual(['ja']);
   });
 
+  it('admits an entry by a Japanese title in which half of the characters are exact', () => {
+    const japanese = entry({ id: 'ja', title: 'デプロイの時間帯', body: 'デプロイは木曜日の14時から16時までです。' });
+    const hits = rankMemory(query('デプロイはいつ行われますか'), [japanese]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['ja']);
+  });
+
+  it('does not admit a Japanese title in which only two of its characters are exact', () => {
+    const japanese = entry({ id: 'ja', title: 'デプロイの時間帯' });
+    expect(rankMemory(query('デプ'), [japanese])).toEqual([]);
+  });
+
   it('keeps the one-character letters of Hindi, so that a Hindi word is found', () => {
     const hits = rankMemory(query('सेवा'), [entry({ id: 'e', title: 'सेवा' })]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);

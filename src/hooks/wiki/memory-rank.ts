@@ -170,6 +170,13 @@ function isQueryTerm(token: string): boolean {
 }
 
 /**
+ * A two-character CJK token: the bigram of a CJK run, which repeats the characters of the run (see searchTokens).
+ */
+function isCjkBigram(token: string): boolean {
+  return Array.from(token).length > 1 && CJK_CHAR.test(token);
+}
+
+/**
  * Query terms: the unique search tokens. A one-character token is a term only when KEPT_SINGLE_CHAR keeps it.
  */
 function queryTermsOf(text: string): QueryTerm[] {
@@ -292,7 +299,8 @@ function matchTerm(
 /**
  * A title, alias or tag field. Each of its texts is judged alone: an exact word of a text admits the entry only when the
  * query's exact words make up at least half of that text's words, so the aliases of one entry do not dilute each other.
- * A word that no query term can be (see isQueryTerm) is left out of that half.
+ * A word that no query term can be (see isQueryTerm) is left out of that half, and so is a CJK bigram: it repeats two
+ * characters of its run, so a CJK text is judged by its characters.
  */
 function headFieldOf(weight: number, texts: readonly string[], termTexts: ReadonlySet<string>): Field {
   const words = new Set<string>();
@@ -303,7 +311,7 @@ function headFieldOf(weight: number, texts: readonly string[], termTexts: Readon
     let countable = 0;
     for (const word of own) {
       words.add(word);
-      if (!isQueryTerm(word)) continue;
+      if (!isQueryTerm(word) || isCjkBigram(word)) continue;
       countable++;
       if (termTexts.has(word)) hits++;
     }

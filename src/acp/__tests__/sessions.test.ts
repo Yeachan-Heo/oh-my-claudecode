@@ -1,5 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -36,6 +38,16 @@ function listedRecordNaming(cwd: string, other: string, id: string, agentSession
     updatedAt: OLD,
   };
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(record));
+}
+
+/**
+ * A second project with a state root of its own. Projects outside git share the root `non-git` under OMC_STATE_DIR, so a record saved
+ * into one of them would also read as saved into the other; a fresh git repository has a root of its own.
+ */
+function gitProject(): string {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-acp-other-')));
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  return dir;
 }
 
 describe('omc acp spawn, sessions, steer and cancel (end to end through the stub agent)', () => {
@@ -127,7 +139,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
 
   it('closes a record the project lists even when its cwd field names another project, and saves it in this project', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
-    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    const other = gitProject();
     listedRecordNaming(cwd, other, 'acp-moved');
     await runAcp(['close', 'acp-moved', '--cwd', cwd]);
 
@@ -137,7 +149,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
 
   it('resumes a record the project lists even when its cwd field names another project, and saves it in this project', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
-    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    const other = gitProject();
     listedRecordNaming(cwd, other, 'acp-moved', 'agent-s1');
 
     expect(await runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', 'acp-moved'])).toEqual(['pong']);
@@ -232,7 +244,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
 
   it('reaps a record into the project it was listed from, not the project its cwd field names', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
-    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    const other = gitProject();
     const dir = join(getOmcRoot(cwd), 'state', 'acp', 'sessions');
     mkdirSync(dir, { recursive: true });
     writeFileSync(
