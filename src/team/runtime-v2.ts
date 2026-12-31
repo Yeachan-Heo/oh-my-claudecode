@@ -317,14 +317,17 @@ import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import { registerLocalTeam, unregisterLocalTeam } from "./local-teams.js";
 import { admitHostLoadForStart } from "../lib/host-load-gate.js";
 import {
+  claimRefusedForPlanApproval,
   completionMetadataFor,
   teamAdoptRecoveryReservations,
   teamListTasks,
   teamMarkTaskCompleted,
+  teamReadConfig,
   teamReadMonitorSnapshot,
   teamReadTask,
   teamReleaseRecoveryReservation,
   teamRequeueRecoveredTask,
+  teamStackBaseRefusal,
   recordTeamTrackRecordOutcome,
   teamTransitionTaskStatus,
   teamWriteMonitorSnapshot,
@@ -2681,8 +2684,29 @@ export function promptModeRecoveryRequiresProgressEvidence(
 }
 
 /**
+ * Whether this worker already took a task under the startup attempt: a claim it still holds, or one that reached a
+ * terminal status. Either proves the start, so a replay of that attempt must not publish, signal or wait again.
+ */
+async function workerClaimedInStartupAttempt(
+  teamName: string,
+  workerName: string,
+  startupAttemptId: string,
+  cwd: string,
+): Promise<boolean> {
+  return (await teamListTasks(teamName, cwd)).some((task) => {
+    if (task.owner !== workerName) return false;
+    if (task.status === "in_progress")
+      return task.claim?.launch_attempt_id === startupAttemptId;
+    if (task.status === "completed" || task.status === "failed")
+      return task.last_claim_launch_attempt_id === startupAttemptId;
+    return false;
+  });
+}
+
+/**
  * The pending task this worker owns and may take now: no claim or recovery reservation, every dependency
- * completed, and the failure limit not reached. Tasks reopened most recently come first, then the lowest id.
+ * completed, the failure limit not reached, and no plan approval or stacked base refusing its claim. Tasks reopened
+ * most recently come first, then the lowest id.
  */
 export async function findPendingOwnedTask(
   teamName: string,
@@ -2692,6 +2716,7 @@ export async function findPendingOwnedTask(
   const limit = resolveTaskFailureLimit(
     (await readTeamConfig(teamName, cwd))?.task_failure_limit,
   );
+  const governance = getConfigGovernance(await teamReadConfig(teamName, cwd));
   const candidates: Array<{ task: TeamTask; lastRetryAt: string | undefined }> = [];
   for (const task of await teamListTasks(teamName, cwd)) {
     if (
@@ -2706,6 +2731,10 @@ export async function findPendingOwnedTask(
       readTask: teamReadTask,
     });
     if (!readiness.ready) continue;
+    if (await claimRefusedForPlanApproval(teamName, cwd, governance, task))
+      continue;
+    if ((await teamStackBaseRefusal(teamName, task.id, cwd)) !== undefined)
+      continue;
     const retries = readTaskFailureRecord(task).retries;
     const lastRetryAt = retries.reduce<string | undefined>(
       (latest, retry) => (latest === undefined || retry.at > latest ? retry.at : latest),
@@ -6313,6 +6342,53 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       }
       return false;
     };
+    /**
+     * Points the worker's config output_file at outputFile under the launch-attempt fence. The verdict collector reads
+     * that config path, so it must name the file the worker's inbox tells it to write. A lost revision check means a
+     * concurrent writer moved the revision: re-read and retry before reporting it as stale.
+     */
+    const alignWorkerOutputFile = (
+      startupContext: StartupPaneContext,
+      workerName: string,
+      outputFile: string,
+    ) =>
+      withWorkerLaunchAttemptFence(
+        startupContext.attempt,
+        async (): Promise<"aligned" | "missing" | "stale"> => {
+          await ensureFence();
+          for (let round = 0; round < 3; round += 1) {
+            const current = await readRevisionedTeamConfig(
+              input.teamName,
+              input.cwd,
+            );
+            if (!current) return "missing";
+            if (
+              current.config.workers.find(
+                (candidate) => candidate.name === workerName,
+              )?.output_file === outputFile
+            )
+              return "aligned";
+            const next: TeamConfig = {
+              ...current.config,
+              workers: current.config.workers.map((candidate) =>
+                candidate.name === workerName
+                  ? { ...candidate, output_file: outputFile }
+                  : candidate,
+              ),
+              state_revision: current.stateRevision + 1,
+            };
+            if (
+              await saveTeamConfigAtRevision(
+                next,
+                current.stateRevision,
+                input.cwd,
+              )
+            )
+              return "aligned";
+          }
+          return "stale";
+        },
+      );
     let committedReplacementLiveness: WorkerPaneLiveness | null = null;
 
     const deps: RecoverySagaDependencies = {
@@ -7732,44 +7808,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               assignmentId: `${sagaInput.recoveryId}-${sagaInput.replacementGeneration}`,
             },
           );
-          const aligned = await withWorkerLaunchAttemptFence(
-            pending.startupContext.attempt,
-            async (): Promise<"aligned" | "missing" | "stale"> => {
-              await ensureFence();
-              // A lost revision check means a concurrent writer moved the
-              // revision: re-read and retry before reporting it as stale.
-              for (let round = 0; round < 3; round += 1) {
-                const current = await readRevisionedTeamConfig(
-                  input.teamName,
-                  input.cwd,
-                );
-                if (!current) return "missing";
-                if (
-                  current.config.workers.find(
-                    (candidate) => candidate.name === sagaInput.workerName,
-                  )?.output_file === outputFile
-                )
-                  return "aligned";
-                const next: TeamConfig = {
-                  ...current.config,
-                  workers: current.config.workers.map((candidate) =>
-                    candidate.name === sagaInput.workerName
-                      ? { ...candidate, output_file: outputFile }
-                      : candidate,
-                  ),
-                  state_revision: current.stateRevision + 1,
-                };
-                if (
-                  await saveTeamConfigAtRevision(
-                    next,
-                    current.stateRevision,
-                    input.cwd,
-                  )
-                )
-                  return "aligned";
-              }
-              return "stale";
-            },
+          const aligned = await alignWorkerOutputFile(
+            pending.startupContext,
+            sagaInput.workerName,
+            outputFile,
           );
           if (!aligned.ok || aligned.value === "missing")
             return { ok: false, error: "worker_activation_failed" };
@@ -7797,6 +7839,20 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
         const startupContext = pending.startupContext;
         const startupAttemptId = startupContext.attempt.attempt_id;
+        // A task this worker already took in this startup attempt proves the start. A replay then publishes nothing,
+        // signals nothing and waits for nothing: the pane is working, not idle.
+        if (
+          continuations.length === 0 &&
+          (await workerClaimedInStartupAttempt(
+            input.teamName,
+            sagaInput.workerName,
+            startupAttemptId,
+            input.cwd,
+          ))
+        ) {
+          pendingRecoveryPanes.delete(sagaInput.recoveryId);
+          return;
+        }
         // An idle worker that still owns a pending task gets that task. A continuation takes precedence.
         const ownedTask =
           continuations.length === 0
@@ -7830,6 +7886,19 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             outputFile && shouldInjectContract(recoveryRole, pending.agentType)
               ? renderCliWorkerOutputContract(recoveryRole, outputFile)
               : undefined;
+          if (pending.agentType === "cursor" && contract && outputFile) {
+            // The config keeps the output file persistActive named after the first assigned task, or verdict.json when
+            // there is none. The inbox names this task's file, so the config must name the same one.
+            const aligned = await alignWorkerOutputFile(
+              startupContext,
+              sagaInput.workerName,
+              outputFile,
+            );
+            if (!aligned.ok || aligned.value === "missing")
+              throw new Error("worker_activation_failed");
+            if (aligned.value === "stale")
+              throw new Error("stale_state_revision");
+          }
           ownedTaskInstruction = buildV2TaskInstruction(
             input.teamName,
             sagaInput.workerName,

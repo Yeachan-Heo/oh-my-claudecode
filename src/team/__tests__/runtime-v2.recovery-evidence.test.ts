@@ -24,7 +24,7 @@ const environmentIsolation = await vi.hoisted(async () => {
 
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { findPendingOwnedTask, hasCurrentWorkerStartupEvidence, isExactRecoverySidecar } from '../runtime-v2.js';
-import { teamClaimTask, teamCreateTask, teamReopenFailedTask, teamTransitionTaskStatus, teamUpdateTask } from '../team-ops.js';
+import { teamClaimTask, teamCreateTask, teamReopenFailedTask, teamTransitionTaskStatus, teamUpdateTask, teamWriteTaskApproval } from '../team-ops.js';
 import type { RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
 import type { TeamConfig, TeamTask } from '../types.js';
 
@@ -102,10 +102,14 @@ describe('startup evidence of a claim that finished quickly', () => {
   });
 });
 
-async function setTaskFailureLimit(cwd: string, limit: number): Promise<void> {
+async function patchTeamConfig(cwd: string, patch: Record<string, unknown>): Promise<void> {
   const path = join(getOmcRoot(cwd), 'state', 'team', teamName, 'config.json');
   const config = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-  await writeFile(path, JSON.stringify({ ...config, task_failure_limit: limit }, null, 2), 'utf8');
+  await writeFile(path, JSON.stringify({ ...config, ...patch }, null, 2), 'utf8');
+}
+
+async function setTaskFailureLimit(cwd: string, limit: number): Promise<void> {
+  await patchTeamConfig(cwd, { task_failure_limit: limit });
 }
 
 /** Creates a task, fails it under its claim and reopens it for the same worker. */
@@ -168,6 +172,62 @@ describe('owned pending tasks offered to an idle recovery', () => {
     const second = await createReopenedTask(cwd, 'Reopened second', 'worker-1');
 
     await expect(findPendingOwnedTask(teamName, 'worker-1', cwd)).resolves.toMatchObject({ id: second });
+  });
+});
+
+describe('owned pending tasks a claim would refuse', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-recovery-refused-'));
+    await writeTeamConfig(cwd);
+  });
+
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it('does not offer a code-change task until the team requires no plan or the plan is approved', async () => {
+    await patchTeamConfig(cwd, { governance: { plan_approval_required: true } });
+    const created = await teamCreateTask(teamName, {
+      subject: 'Change code',
+      description: 'needs an approved plan first',
+      status: 'pending',
+      owner: 'worker-1',
+      requires_code_change: true,
+    }, cwd);
+    await expect(teamClaimTask(teamName, created.id, 'worker-1', null, cwd)).resolves.toMatchObject({ ok: false, error: 'blocked_dependency' });
+    await expect(findPendingOwnedTask(teamName, 'worker-1', cwd)).resolves.toBeUndefined();
+
+    await teamWriteTaskApproval(teamName, {
+      task_id: created.id,
+      required: true,
+      status: 'approved',
+      reviewer: 'leader',
+      decision_reason: 'plan accepted',
+      decided_at: timestamp,
+    }, cwd);
+    await expect(findPendingOwnedTask(teamName, 'worker-1', cwd)).resolves.toMatchObject({ id: created.id, owner: 'worker-1' });
+  });
+
+  it('does not offer a stacked task whose base task completed without a completion commit', async () => {
+    await patchTeamConfig(cwd, { stack_base: true, worktree_mode: 'named' });
+    const base = await teamCreateTask(teamName, { subject: 'Base', description: 'base work', status: 'pending', owner: 'worker-1' }, cwd);
+    const claimed = await teamClaimTask(teamName, base.id, 'worker-1', null, cwd);
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error}`);
+    const done = await teamTransitionTaskStatus(teamName, base.id, 'in_progress', 'completed', claimed.claimToken, cwd, { result: 'done' });
+    expect(done.ok).toBe(true);
+    const stacked = await teamCreateTask(teamName, {
+      subject: 'Stacked',
+      description: 'builds on the base',
+      status: 'pending',
+      owner: 'worker-1',
+      depends_on: [base.id],
+      base_task_id: base.id,
+    }, cwd);
+
+    await expect(teamClaimTask(teamName, stacked.id, 'worker-1', null, cwd)).resolves.toMatchObject({ ok: false, error: 'stack_base_unavailable' });
+    await expect(findPendingOwnedTask(teamName, 'worker-1', cwd)).resolves.toBeUndefined();
   });
 });
 
