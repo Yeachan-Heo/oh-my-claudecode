@@ -2,96 +2,98 @@
  * Snapshot memory of the native Chrome relay (browser-relay.mjs), switched on by OMC_BROWSER_SNAPSHOT_DELTA=1.
  *
  * A read of a page (take_snapshot, or an action with includeSnapshot) answers with "## Latest page snapshot" and the tree of the
- * page: one node per line, each line led by `uid=<id>` and indented two spaces per depth. chrome-devtools-mcp 1.17.0 gives every
- * snapshot new uids (`<snapshotId>_<n>`) and resolves only the uids of its latest snapshot (TextSnapshot.js, McpPage.js), so a
- * uid the agent holds stops naming its element after the next read. This module:
+ * page: one node per line, each line led by `uid=<id>` and indented two spaces per depth. chrome-devtools-mcp 1.17.0 keeps the uid
+ * of a node that stays on the page from one snapshot to the next (TextSnapshot.js, uniqueBackendNodeIdToMcpId), and gives a new uid
+ * to a node that appears. So a uid the agent holds keeps naming its element while the element stays, and the server refuses it once
+ * the element is gone. This module:
  *   - keeps, per page and view (verbose or not), the tree the agent was last given, and answers the next read with the changed
- *     lines only, or with "No change" when nothing changed;
- *   - keeps the agent's uids working. A node is the same node in two snapshots when its line and the lines of its ancestors are
- *     equal and unique in both. Its agent uid is then sent to the server as the uid of the node in the latest snapshot. A uid
- *     that no longer names one node is refused before anything is sent, and the agent is asked to read the page again.
+ *     lines only, or with "No change" when nothing changed. A node is the same node in two snapshots when its text is equal: the
+ *     uid, the depth and the rest of its line (a value that runs over several lines is part of its node);
+ *   - puts the unchanged ancestors of the changed nodes before the changes, with their uids, as context;
+ *   - adds `full` to the schema of take_snapshot in tools/list, and takes it out of the arguments of the calls.
  * The whole section is sent again when: the read is the first of its page and view, `full` is asked, the address differs or is
  * missing, the comparison would take more than COMPARE_LIMIT pairs of lines, or the changed lines are at least half the bytes of
- * the section. A section of an unknown shape is sent unchanged, and the memory of its page is dropped.
+ * the section. A section of an unknown shape is sent unchanged, and the memory of its page is dropped. A close_page drops the
+ * memory of its page. A read that the client cancels is not kept: browser-relay.mjs forgets it.
  */
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
 
 export const SNAPSHOT_HEADING = '## Latest page snapshot';
-// A node line: indentation, `uid=<id>`, then the attributes (empty or starting with a space).
-const NODE_LINE = /^( *)uid=(\S+)(.*)$/;
+// A node line: indentation, then `uid=<id>`. The rest of the line is the attributes, which start with a space or are empty.
+const NODE_LINE = /^( *)uid=\S+/;
 const FIRST_NODE_LINE = /^ *uid=/;
+const ROOT_LINE = /^uid=\S+ RootWebArea/;
+// The headings that the server writes after a snapshot section (McpResponse.js). A section ends at the first of them, so a value
+// that runs over several lines may hold other `## ` lines.
+const SECTION_END = new Set([
+  SNAPSHOT_HEADING,
+  '## Opened pages',
+  '## Pages',
+  '## Extension Pages',
+  '## Extension Service Workers',
+  '## Lighthouse audit results',
+  '## Heap Snapshot Data',
+  '## Extensions',
+  '## Third-party developer tools',
+  '## WebMCP tools',
+  '## Network requests',
+  '## Console messages',
+  '## Console errors during this call',
+]);
 // The comparison of two snapshots is cut to this many pairs of lines once their common start and end are removed.
 const COMPARE_LIMIT = 4_000_000;
-// More uids known for one page than this drop the memory of the page: its uids then go to the server unchanged.
-const MAX_KNOWN_UIDS = 100_000;
-// Arguments that carry an element uid (chrome-devtools-mcp 1.17.0 schemas): uid, from_uid, to_uid, elements[].uid of fill_form,
-// and each string of args of evaluate_script.
-const UID_FIELDS = ['uid', 'from_uid', 'to_uid'];
+// Said after every "No change" and every header of a change: after a compaction, or in another agent, the reader may not have seen the page.
+const FULL_HINT = 'take_snapshot with full: true gives the whole page, because after a compaction or in another agent the reader may not have seen it.';
+// The schema of `full` in tools/list, added to take_snapshot only.
+const FULL_PROPERTY = { type: 'boolean', description: 'Give the whole page, not only the lines that changed since the last read of the page.' };
 
-const digest = (text) => createHash('sha256').update(text).digest('hex');
-
-function countKeys(nodes) {
-  const counts = new Map();
-  for (const node of nodes) counts.set(node.key, (counts.get(node.key) ?? 0) + 1);
-  return counts;
-}
-
-// The text of a node line with `uid` in place of its own uid.
-const nodeLine = (node, uid) => `${' '.repeat(node.depth * 2)}uid=${uid}${node.rest}`;
-
-// The tree of the section that starts at line `heading`, or null when the section does not have the shape this module knows:
-// a blank line is skipped, any other line must be a node, the first node is the root (RootWebArea) and each node is at most one
-// depth below the node before it.
+// The tree of the section that starts at line `heading`, or null when the section does not have the shape this module knows: the
+// first node is the root (RootWebArea) at depth 0, the indentation is even, and each node is at most one depth below the node before
+// it. A line without `uid=` belongs to the node before it, as the rest of a value that runs over several lines.
 function readSection(lines, heading) {
   let end = heading + 1;
-  while (end < lines.length && !lines[end].startsWith('## ')) end += 1;
+  while (end < lines.length && !SECTION_END.has(lines[end])) end += 1;
   let first = heading + 1;
   while (first < end && !FIRST_NODE_LINE.test(lines[first])) first += 1;
   if (first === end) return null;
-  const nodes = [];
-  // The key of the node at each depth of the path to the current node.
+  // first and last: the lines of a node, `parent`: the index in `spans` of its parent, or -1 for the root.
+  const spans = [];
+  // The index in `spans` of the last node at each depth of the path to the current node.
   const path = [];
   for (let index = first; index < end; index += 1) {
     const line = lines[index];
-    if (line.trim() === '') continue;
     const match = NODE_LINE.exec(line);
-    if (match === null || match[1].length % 2 !== 0) return null;
+    if (match === null) {
+      if (line.trim() !== '') spans.at(-1).last = index;
+      continue;
+    }
+    if (match[1].length % 2 !== 0) return null;
     const depth = match[1].length / 2;
-    if (depth > path.length || (depth === 0 && nodes.length > 0)) return null;
-    const rest = match[3];
-    // A node's key covers its own attributes and the key of its parent, so it names the node by its ancestors too. The address of
-    // the root counts without its fragment.
-    const keyed = depth === 0 ? rest.replace(/ url="([^"]*)"/, (_, address) => ` url="${address.split('#')[0]}"`) : rest;
-    const key = digest(`${depth === 0 ? '' : path[depth - 1]}\n${keyed}`);
+    if (spans.length === 0 ? depth !== 0 : depth === 0 || depth > spans.at(-1).depth + 1) return null;
+    spans.push({ depth, first: index, last: index, parent: depth === 0 ? -1 : path[depth - 1] });
     path.length = depth;
-    path.push(key);
-    nodes.push({ index, depth, rest, uid: match[2], key });
+    path.push(spans.length - 1);
   }
-  const root = nodes[0];
-  if (root.depth !== 0 || !root.rest.startsWith(' RootWebArea')) return null;
-  const address = / url="([^"]*)"/.exec(root.rest);
+  const rootLine = lines[spans[0].first];
+  if (!ROOT_LINE.test(rootLine)) return null;
+  const address = / url="([^"]*)"/.exec(rootLine);
   // The address without its fragment; an empty one counts as missing.
   const url = address === null ? null : address[1].split('#')[0] || null;
-  return { first, end, nodes, url, last: nodes.at(-1).index };
+  const nodes = spans.map((span) => {
+    const text = lines.slice(span.first, span.last + 1).join('\n');
+    // The key of a node is its text. The fragment of the root's address does not count.
+    const key = span.depth === 0 ? text.replace(/ url="([^"]*)"/, (_, value) => ` url="${value.split('#')[0]}"`) : text;
+    return { depth: span.depth, parent: span.parent, text, key };
+  });
+  return { first, last: spans.at(-1).last, end, nodes, url };
 }
 
-// The nodes that the baseline and the new tree share, and the lines that went (-) or came (+), in order. A node is shared when its
-// key is unique in both trees and its baseline uid still names it. Null when the comparison is larger than COMPARE_LIMIT.
-function compare(baseline, now, known) {
-  const baseCount = countKeys(baseline);
-  const nowCount = countKeys(now);
-  const nowByKey = new Map();
-  for (const node of now) if (nowCount.get(node.key) === 1) nowByKey.set(node.key, node);
-  const shared = new Map();
-  for (const node of baseline) {
-    if (baseCount.get(node.key) !== 1) continue;
-    const target = nowByKey.get(node.key);
-    if (target !== undefined && known.get(node.uid) === target.uid) shared.set(node.key, target);
-  }
-  // Lines that are not shared get a sentinel that equals nothing, so the common subsequence can only pair shared nodes.
-  const left = baseline.map((node, i) => (shared.has(node.key) ? node.key : `\u0000-${i}`));
-  const right = now.map((node, j) => (shared.get(node.key) === node ? node.key : `\u0000+${j}`));
+// The difference of the tree the agent was given (`baseline`) and the new tree (`now`): `changes`, the lines of the nodes that went (`-`)
+// and came (`+`) in order, and `context`, the texts of the unchanged ancestors of the changed nodes in the order of `now`. Null when the
+// comparison is larger than COMPARE_LIMIT.
+function compare(baseline, now) {
+  const left = baseline.map((node) => node.key);
+  const right = now.map((node) => node.key);
   let head = 0;
   while (head < left.length && head < right.length && left[head] === right[head]) head += 1;
   let leftEnd = left.length;
@@ -103,6 +105,7 @@ function compare(baseline, now, known) {
   const rows = leftEnd - head;
   const cols = rightEnd - head;
   if (rows * cols > COMPARE_LIMIT) return null;
+  // The nodes that stay: [index in baseline, index in now], in order.
   const pairs = [];
   for (let i = 0; i < head; i += 1) pairs.push([i, i]);
   const width = cols + 1;
@@ -129,102 +132,86 @@ function compare(baseline, now, known) {
     }
   }
   for (let k = 0; k < left.length - leftEnd; k += 1) pairs.push([leftEnd + k, rightEnd + k]);
+  const stays = new Map(pairs);
+  const staysNow = new Set(stays.values());
   const changes = [];
   let a = 0;
   let b = 0;
   for (const [pa, pb] of pairs) {
-    while (a < pa) changes.push({ sign: '-', node: baseline[a++] });
-    while (b < pb) changes.push({ sign: '+', node: now[b++] });
+    while (a < pa) changes.push({ sign: '-', tree: baseline, index: a++ });
+    while (b < pb) changes.push({ sign: '+', tree: now, index: b++ });
     a = pa + 1;
     b = pb + 1;
   }
-  while (a < baseline.length) changes.push({ sign: '-', node: baseline[a++] });
-  while (b < now.length) changes.push({ sign: '+', node: now[b++] });
-  // The index in `now` of each shared node, with the uid the agent already has for it.
-  const kept = new Map(pairs.map(([pa, pb]) => [pb, baseline[pa].uid]));
-  return { changes, kept };
+  while (a < baseline.length) changes.push({ sign: '-', tree: baseline, index: a++ });
+  while (b < now.length) changes.push({ sign: '+', tree: now, index: b++ });
+  const context = new Set();
+  for (const { sign, tree, index } of changes) {
+    for (let parent = tree[index].parent; parent !== -1; parent = tree[parent].parent) {
+      if (sign === '+') {
+        if (staysNow.has(parent)) context.add(parent);
+      } else if (stays.has(parent)) {
+        context.add(stays.get(parent));
+      }
+    }
+  }
+  return {
+    context: [...context].sort((x, y) => x - y).map((index) => now[index].text),
+    changes: changes.map(({ sign, tree, index }) => `${sign} ${tree[index].text}`),
+  };
 }
 
-// True when the changed lines are at least half the bytes of the whole section.
-function tooLargeForDelta(changes, nodes) {
-  const deltaBytes = changes.reduce((sum, { sign, node }) => sum + Buffer.byteLength(`${sign} ${nodeLine(node, node.uid)}`) + 1, 0);
-  const fullBytes = nodes.reduce((sum, node) => sum + Buffer.byteLength(nodeLine(node, node.uid)) + 1, 0);
+// True when the lines of the delta are at least half the bytes of the whole section.
+function tooLargeForDelta(deltaLines, nodes) {
+  const deltaBytes = deltaLines.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+  const fullBytes = nodes.reduce((sum, node) => sum + Buffer.byteLength(node.text) + 1, 0);
   return deltaBytes * 2 >= fullBytes;
 }
 
-// The uid the agent gets for a node of a section (a uid of the server's latest snapshot).
-const viewNode = (node, uid) => ({ key: node.key, depth: node.depth, rest: node.rest, uid });
-
 export function createSnapshotMemory() {
-  // pageId -> { nodes: nodes of the server's latest snapshot, known: agent uid -> server uid, dead: agent uids that name nothing now,
-  //             views: variant -> { rootKey, url, readNo, nodes: what the agent was given last (uids as the agent has them) } }
+  // pageId -> { views: variant -> { url, readNo, nodes: the tree the agent was given last } }
   const pages = new Map();
   let readCount = 0;
 
   const pageOf = (pageId) => {
     let page = pages.get(pageId);
     if (page === undefined) {
-      page = { nodes: [], known: new Map(), dead: new Set(), views: new Map() };
+      page = { views: new Map() };
       pages.set(pageId, page);
     }
     return page;
   };
 
-  // Moves the agent's uids to the new snapshot of the page. A uid is kept when its node is the same node in both snapshots.
-  const carry = (page, now) => {
-    const before = countKeys(page.nodes);
-    const after = countKeys(now);
-    const nowByKey = new Map();
-    for (const node of now) if (after.get(node.key) === 1) nowByKey.set(node.key, node);
-    const beforeByUid = new Map(page.nodes.map((node) => [node.uid, node]));
-    const known = new Map();
-    const dead = new Set();
-    for (const [agentUid, serverUid] of page.known) {
-      const old = beforeByUid.get(serverUid);
-      if (old !== undefined && before.get(old.key) === 1 && after.get(old.key) === 1) known.set(agentUid, nowByKey.get(old.key).uid);
-      else dead.add(agentUid);
-    }
-    page.nodes = now;
-    page.known = known;
-    page.dead = dead;
-  };
-
   // The text of the section, shaped for the agent: the lines before the tree stay in every answer.
-  const applySection = ({ pageId, variant, full }, lines, heading, section) => {
-    const page = pages.get(pageId);
-    const rootKey = section.nodes[0].key;
+  const applySection = (page, { pageId, variant, full }, lines, heading, section) => {
     const view = page.views.get(variant);
     const head = lines.slice(heading, section.first);
     const tail = lines.slice(section.last + 1, section.end);
     const after = lines.slice(section.end);
-    let diff = null;
-    if (!full && view !== undefined && view.rootKey === rootKey && section.url !== null && view.url === section.url) {
-      diff = compare(view.nodes, section.nodes, page.known);
-    }
+    const diff = !full && view !== undefined && section.url !== null && view.url === section.url
+      ? compare(view.nodes, section.nodes)
+      : null;
     if (diff !== null && diff.changes.length === 0) {
-      return [...lines.slice(0, heading), ...head, `No change on page ${pageId} since snapshot #${view.readNo}.`, ...tail, ...after].join('\n');
+      return [...lines.slice(0, heading), ...head, `No change on page ${pageId} since snapshot #${view.readNo}. ${FULL_HINT}`, ...tail, ...after]
+        .join('\n');
     }
-    if (diff !== null && !tooLargeForDelta(diff.changes, section.nodes)) {
-      readCount += 1;
-      const number = readCount;
-      const header = `Snapshot #${number} of page ${pageId}, changed since snapshot #${view.readNo} (- removed, + added):`;
-      const changeLines = diff.changes.map(({ sign, node }) => `${sign} ${nodeLine(node, node.uid)}`);
-      const nodes = section.nodes.map((node, j) => {
-        const uid = diff.kept.get(j);
-        if (uid !== undefined) return viewNode(node, uid);
-        page.known.set(node.uid, node.uid);
-        return viewNode(node, node.uid);
-      });
-      page.views.set(variant, { rootKey, url: section.url, readNo: number, nodes });
-      return [...lines.slice(0, heading), ...head, header, ...changeLines, ...tail, ...after].join('\n');
+    if (diff !== null) {
+      // The unchanged ancestors come as context, with two spaces in place of the sign.
+      const deltaLines = [...diff.context.map((text) => `  ${text}`), ...diff.changes];
+      if (!tooLargeForDelta(deltaLines, section.nodes)) {
+        readCount += 1;
+        const number = readCount;
+        page.views.set(variant, { url: section.url, readNo: number, nodes: section.nodes });
+        const header = `Snapshot #${number} of page ${pageId}, changed since snapshot #${view.readNo} (- removed, + added). ${FULL_HINT}`;
+        return [...lines.slice(0, heading), ...head, header, ...deltaLines, ...tail, ...after].join('\n');
+      }
     }
     // The whole section, as the server wrote it.
     readCount += 1;
     const number = readCount;
     const body = lines.slice(heading, section.end);
     body.splice(section.last - heading + 1, 0, `Snapshot #${number} of page ${pageId}.`);
-    for (const node of section.nodes) page.known.set(node.uid, node.uid);
-    page.views.set(variant, { rootKey, url: section.url, readNo: number, nodes: section.nodes.map((node) => viewNode(node, node.uid)) });
+    page.views.set(variant, { url: section.url, readNo: number, nodes: section.nodes });
     return [...lines.slice(0, heading), ...body, ...after].join('\n');
   };
 
@@ -241,59 +228,28 @@ export function createSnapshotMemory() {
       pages.delete(pageId);
       return text;
     }
-    carry(pageOf(pageId), section.nodes);
-    const shaped = applySection({ pageId, variant, full }, lines, headings[0], section);
-    if (pages.get(pageId).known.size > MAX_KNOWN_UIDS) pages.delete(pageId);
-    return shaped;
+    return applySection(pageOf(pageId), { pageId, variant, full }, lines, headings[0], section);
   };
 
-  // The arguments of a call to the server: the uids the agent gave are replaced by the server's uids, and `full` is taken out (the
-  // server's schemas do not take it). `refusal` is the text of an answer that the call gets without reaching the server.
-  // `read` says which page and view the call reads, or is null.
+  // The arguments of a call to the server: `full` is taken out, because the server's schemas do not take it. `read` says which page
+  // and view the call reads, or is null. A close_page drops the memory of its page.
   const prepareCall = (message) => {
     const params = message.params ?? {};
     const args = params.arguments;
-    if (args === null || typeof args !== 'object' || Array.isArray(args)) return { message, refusal: null, read: null };
-    const next = { ...args };
-    const full = next.full === true;
-    const hasFull = Object.hasOwn(next, 'full');
-    delete next.full;
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return { message, read: null };
     const pageId = Number.isInteger(args.pageId) ? args.pageId : null;
-    const page = pageId === null ? undefined : pages.get(pageId);
-    let changed = hasFull;
-    let refusal = null;
-    if (page !== undefined) {
-      const resolve = (value) => {
-        if (typeof value !== 'string') return value;
-        if (page.known.has(value)) {
-          if (page.known.get(value) !== value) changed = true;
-          return page.known.get(value);
-        }
-        if (page.dead.has(value)) {
-          refusal ??= `uid ${value} does not name an element of page ${pageId} any more: take a new snapshot with take_snapshot and use the uids it gives.`;
-        }
-        return value;
-      };
-      for (const field of UID_FIELDS) {
-        if (typeof next[field] === 'string') next[field] = resolve(next[field]);
-      }
-      if (Array.isArray(next.elements)) {
-        next.elements = next.elements.map((element) => (element !== null && typeof element === 'object' && typeof element.uid === 'string'
-          ? { ...element, uid: resolve(element.uid) }
-          : element));
-      }
-      if (params.name === 'evaluate_script' && Array.isArray(next.args)) next.args = next.args.map(resolve);
-    }
-    if (refusal !== null) return { message, refusal, read: null };
-    const read = pageId === null ? null : { pageId, variant: args.verbose === true ? 'verbose' : 'default', full };
-    if (!changed) return { message, refusal: null, read };
-    return { message: { ...message, params: { ...params, arguments: next } }, refusal: null, read };
+    if (params.name === 'close_page' && pageId !== null) pages.delete(pageId);
+    const read = pageId === null ? null : { pageId, variant: args.verbose === true ? 'verbose' : 'default', full: args.full === true };
+    if (!Object.hasOwn(args, 'full')) return { message, read };
+    const next = { ...args };
+    delete next.full;
+    return { message: { ...message, params: { ...params, arguments: next } }, read };
   };
 
   // The answer of a call that read a page: its snapshot section is shaped. Any other answer is returned as it is.
   const answer = (read, message) => {
     const result = message.result;
-    if (read === null || result === null || typeof result !== 'object' || result.isError === true || !Array.isArray(result.content)) return message;
+    if (result === null || typeof result !== 'object' || result.isError === true || !Array.isArray(result.content)) return message;
     const blocks = [];
     result.content.forEach((block, index) => {
       if (block?.type === 'text' && typeof block.text === 'string' && block.text.split('\n').includes(SNAPSHOT_HEADING)) blocks.push(index);
@@ -310,5 +266,14 @@ export function createSnapshotMemory() {
     return { ...message, result: { ...result, content } };
   };
 
-  return { apply, prepareCall, answer };
+  // The answer to tools/list with `full` in the schema of take_snapshot. The other tools are returned as they are.
+  const describeTools = (result) => {
+    if (result === null || typeof result !== 'object' || !Array.isArray(result.tools)) return result;
+    const tools = result.tools.map((tool) => (tool?.name === 'take_snapshot' && tool.inputSchema !== null && typeof tool.inputSchema === 'object'
+      ? { ...tool, inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, full: FULL_PROPERTY } } }
+      : tool));
+    return { ...result, tools };
+  };
+
+  return { apply, prepareCall, answer, describeTools };
 }

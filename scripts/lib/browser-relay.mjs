@@ -13,9 +13,9 @@
  *   - A window that was closed by someone else is opened again, and that is reported on stderr.
  *   - list_pages names the pages this session opened.
  *   - The answer to initialize carries the sign-in rule (SIGN_IN_RULE) at the end of its `instructions`.
- *   - With `snapshots` (OMC_BROWSER_SNAPSHOT_DELTA=1), the uids of a call are replaced by the uids of the latest snapshot, a call with a
- *     uid that names nothing any more is refused, and the snapshot section of an answer is shaped by the memory of
- *     browser-snapshot-delta.mjs. Without `snapshots` no message is changed.
+ *   - With `snapshots` (OMC_BROWSER_SNAPSHOT_DELTA=1), the answer to tools/list describes `full` for take_snapshot, the calls go through
+ *     the memory of browser-snapshot-delta.mjs (which takes `full` out of their arguments), and the snapshot section of a read is
+ *     shaped by it. A read that the client cancels is not kept. Without `snapshots` no message is changed.
  * While a new_page is being opened, tools/call messages from the client wait behind it. A waiting call the client cancelled is
  * dropped, and so is a waiting new_page once the client's input has ended. Everything else passes at once.
  * Answers to the relay's own requests never reach the client.
@@ -110,7 +110,8 @@ function isOpenable(message) {
  * Relays the messages of one session between its client (`input`, `output`) and its server (`server`: a child process with
  * pipes for stdin and stdout). `sessionWindow` is `{ wsUrl, targetId, tabs }`: the window the session opened, and the array of
  * the pages it opened in it, which this relay fills and the launcher closes. With `sessionWindow` null every message is passed
- * on unchanged, except that the answer to initialize still carries the sign-in rule and the calls go through `snapshots`.
+ * on unchanged, except that the answer to initialize still carries the sign-in rule, and that the answer to tools/list and the calls
+ * go through `snapshots`.
  * `snapshots` is a memory from createSnapshotMemory (browser-snapshot-delta.mjs), or null for no snapshot change.
  *
  * Returns `{ drained }`, a promise that resolves once the server has exited and no new_page is being opened.
@@ -150,18 +151,13 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
   // The snapshot read that each call sent to the server asks for, by the key of its id (see sendCall).
   const reads = new Map();
 
-  // Sends a tools/call to the server. With snapshots, its uids are replaced by the latest snapshot's, and a call that names a uid
-  // which is gone is answered here with an error, and nothing is sent.
+  // Sends a tools/call to the server. With snapshots, `full` is taken out of its arguments and a read is remembered by its id.
   const sendCall = (line, message) => {
     if (snapshots === null) {
       toServer(line);
       return;
     }
     const prepared = snapshots.prepareCall(message);
-    if (prepared.refusal !== null) {
-      toClient(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: prepared.refusal }], isError: true } }));
-      return;
-    }
     if (prepared.read !== null) reads.set(keyOf(message.id), prepared.read);
     toServer(prepared.message === message ? line : JSON.stringify(prepared.message));
   };
@@ -431,6 +427,8 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
   const cancelRequest = (requestId) => {
     if (requestId === undefined) return;
     const key = keyOf(requestId);
+    // A read that the client cancelled is not kept: its answer is not the base of the next read.
+    reads.delete(key);
     const pending = clientPending.get(key);
     // A call that was sent is dropped at once: nothing waits for its answer, and an answer that comes later is ignored.
     if (pending !== undefined && 'opened' in pending) {
@@ -454,6 +452,7 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
     const message = parse(line);
     if (message?.method === 'notifications/cancelled') cancelRequest(message.params?.requestId);
     if (message?.method === 'initialize' && message.id !== undefined) clientPending.set(keyOf(message.id), { initialize: true });
+    if (message?.method === 'tools/list' && message.id !== undefined && snapshots !== null) clientPending.set(keyOf(message.id), { toolsList: true });
     // Only requests (tools/call with an id) wait behind a new_page, and only with a window. Notifications, ping and answers pass at once.
     if (message?.method !== 'tools/call' || message.id === undefined) {
       toServer(line);
@@ -507,6 +506,10 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
     if ('fallback' in pending) {
       toClient(line);
       track(finishFallback(pending, message.result ?? { isError: true }));
+      return;
+    }
+    if ('toolsList' in pending) {
+      toClient(message.result === undefined ? line : JSON.stringify({ ...message, result: snapshots.describeTools(message.result) }));
       return;
     }
     if (message.result === undefined || message.result.isError) {
