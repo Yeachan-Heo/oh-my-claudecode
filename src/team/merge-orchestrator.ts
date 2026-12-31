@@ -87,7 +87,7 @@ import {
 } from './merge-tip-refs.js';
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
 import {
-  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsLinesOf, movesLinesOf, remerge, tookVersionOf,
+  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
 } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -1053,11 +1053,12 @@ export async function startMergeOrchestrator(
         .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
       const workerBases = mergeBases(workerSha, leaderSha);
       // The worker can have kept what one commit changed although a later one undid it, which the result does not show.
-      const keepsUndone = (sha: string, parent: string): boolean => (
-        editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
-          || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha) === 'altered')
-          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha))
-      );
+      const keepsUndone = (sha: string, parent: string): boolean => {
+        const renamed = renamedAfterRestore(repoRoot, sha, tip, workerSha);
+        return editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
+          || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha, renamed) === 'altered')
+          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha, renamed));
+      };
       if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
         // The leader has the result again. Text that one of these commits added and a later one removed is not in that
         // result, so a worker that kept a part of it or moved it to another file would bring it back, unless the leader

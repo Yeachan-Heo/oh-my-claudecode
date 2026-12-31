@@ -549,6 +549,62 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
+  const restoredFile = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+  const restoredText = (edit?: string): string => `${restoredFile.map((line, i) => (i === 5 && edit !== undefined ? edit : line)).join('\n')}\n`;
+
+  it.each([
+    ['renamed the restored file', 'moved.ts', restoredText(), true],
+    ['renamed and edited the restored file', 'moved.ts', restoredText('const line5 = 50;'), true],
+    ['edited the restored file', 'x.ts', restoredText('const line5 = 50;'), true],
+    ['removed a line of the restored file', 'x.ts', restoredText(''), true],
+    ['deleted the restored file', undefined, '', false],
+  ])('when the leader drops the deletion of a file and its restoration, handles a worker that %s', async (_name, target, mine, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    commit(config.repoRoot, 'x.ts', restoredText());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    git(config.repoRoot, 'rm', '-q', 'x.ts');
+    git(config.repoRoot, 'commit', '-m', 'Delete x');
+    commit(config.repoRoot, 'x.ts', restoredText());
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    if (target === undefined) git(cwd, 'rm', '-q', 'x.ts');
+    else {
+      if (target !== 'x.ts') git(cwd, 'mv', 'x.ts', target);
+      writeFileSync(join(cwd, target), mine);
+      git(cwd, 'add', '--', target);
+    }
+    git(cwd, 'commit', '-m', 'Change x');
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect(leaderFiles().includes('x.ts')).toBe(!expected || target === 'x.ts');
+    if (expected) expect(git(config.repoRoot, 'show', `${config.leaderBranch}:${target}`)).toBe(mine.trim());
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it('holds a worker that kept the rename of a dropped commit which the leader had undone', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    commit(config.repoRoot, 'x.ts', restoredText());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    for (const [from, to] of [['x.ts', 'dropped.ts'], ['dropped.ts', 'x.ts']]) {
+      git(config.repoRoot, 'mv', from!, to!);
+      git(config.repoRoot, 'commit', '-m', `Rename ${from}`);
+    }
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(cwd, 'mv', 'x.ts', 'dropped.ts');
+    git(cwd, 'commit', '-m', 'Keep the rename');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('dropped.ts');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
+  });
+
   it('holds a worker that renamed a dropped file and edited its line', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const base = fixture.getBranchSha(config.leaderBranch);

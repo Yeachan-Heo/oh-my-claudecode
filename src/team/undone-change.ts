@@ -165,8 +165,8 @@ function driverSettles(repoRoot: string, paths: string[], leaderSha: string): bo
  * conflict; a file edited at the same lines conflicts in the real merge too, so it cannot come back unnoticed unless a
  * merge driver settles it.
  */
-export function remerge(repoRoot: string, base: string, commit: string, ontoSha: string): RemergeResult {
-  const { altered, conflicts } = remergeTree(repoRoot, base, commit, ontoSha) ?? remergePaths(repoRoot, base, commit, ontoSha);
+export function remerge(repoRoot: string, base: string, commit: string, ontoSha: string, ignored?: Set<string>): RemergeResult {
+  const { altered, conflicts } = remergeTree(repoRoot, base, commit, ontoSha, ignored) ?? remergePaths(repoRoot, base, commit, ontoSha, ignored);
   if (altered) return 'altered';
   if (conflicts.length === 0) return 'same';
   return driverSettles(repoRoot, conflicts, ontoSha) ? 'altered' : 'conflict';
@@ -286,21 +286,41 @@ function lackedLines(repoRoot: string, from: string, to: string, blank = false):
   return lacked;
 }
 
-/** The files of `from` that `to` does not have, by the header line that lackedLines() uses. */
-function deletedFiles(repoRoot: string, from: string, to: string): Set<string> {
+/** The files of `from`, or of these `paths` in it, that `to` does not have, by the header line that lackedLines() uses. */
+function deletedFiles(repoRoot: string, from: string, to: string, paths: string[] = []): Set<string> {
   return new Set(git(
-    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
-    '--diff-filter=D', from, to,
+    repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
+    '--diff-filter=D', from, to, '--', ...paths,
   ).toString('utf-8').split('\n').filter((line) => line.startsWith('diff ')));
+}
+
+/**
+ * The files that this commit deleted, a later one up to `formerTip` restored, and `tip` renamed since. Such a worker has the
+ * restored file under a new name, so it did not keep the deletion. A name that the commit itself gave the file does not count.
+ */
+export function renamedAfterRestore(repoRoot: string, commit: string, formerTip: string, tip: string): Set<string> {
+  const changes = changedPaths(repoRoot, `${commit}^`, commit);
+  const restored = Array.from(changes).filter(([path, { to }]) => (
+    to.mode === NO_FILE && hasPath(repoRoot, formerTip, path) && !hasPath(repoRoot, tip, path)
+  )).map(([path]) => path);
+  if (restored.length === 0) return new Set();
+  const renames = renamesSince(repoRoot, formerTip, tip);
+  return new Set(restored.filter((path) => {
+    const target = renames.get(path);
+    return target !== undefined && changes.get(target)?.from.mode !== NO_FILE && hasPath(repoRoot, tip, target);
+  }));
 }
 
 /**
  * Whether merging `tip` into the leader would remove a line that this commit removed. The worker's history does not tell
  * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker. The place
  * does: the commit and the worker must lack the same line of `base`. Equal text elsewhere, such as `}`, says nothing. A
- * worker that deleted or renamed the whole file did not keep the removal, unless the commit deleted the file as well.
+ * worker that deleted or renamed the whole file did not keep the removal, unless the commit deleted the file as well. And
+ * where the commit deleted the file, a worker that has it, also as one of the `renamed` ones, did not keep the deletion.
  */
-export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+export function dropsLinesOf(
+  repoRoot: string, commit: string, base: string, leaderSha: string, tip: string, renamed: Set<string>,
+): boolean {
   const lines = (from: string, to: string): Set<string> => {
     const file = (place: string): string => place.slice(0, place.lastIndexOf('\0'));
     return new Set(Array.from(lackedLines(repoRoot, from, to, true), ([place, line]) => `${file(place)}\0${line}`));
@@ -309,12 +329,12 @@ export function dropsLinesOf(repoRoot: string, commit: string, base: string, lea
   if (removed.size === 0) return false;
   const inLeader = lines(leaderSha, tip);
   const byCommit = lackedLines(repoRoot, base, commit, true);
-  const byBoth = deletedFiles(repoRoot, base, commit);
-  const ownDeletions = new Set(Array.from(deletedFiles(repoRoot, base, tip)).filter((file) => !byBoth.has(file)));
+  const [deleted, gone] = [deletedFiles(repoRoot, base, commit), deletedFiles(repoRoot, base, tip)];
+  const moved = renamed.size > 0 ? deletedFiles(repoRoot, base, tip, Array.from(renamed)) : new Set<string>();
   return Array.from(lackedLines(repoRoot, base, tip, true)).some(([place, line]) => {
     const file = place.slice(0, place.lastIndexOf('\0'));
     const key = `${file}\0${line}`;
-    return !ownDeletions.has(file) && byCommit.has(place) && removed.has(key) && inLeader.has(key);
+    return deleted.has(file) === gone.has(file) && !moved.has(file) && byCommit.has(place) && removed.has(key) && inLeader.has(key);
   });
 }
 
@@ -481,7 +501,9 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     return hunksOf(repoRoot, leaderSha, commit, path).filter(({ start, text }) => !newer.has(`${start} ${text}`));
   };
   let renames: Map<string, string> | undefined;
-  return Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).some((path) => {
+  return Array.from(changedPaths(repoRoot, `${commit}^`, commit)).some(([path, { to }]) => {
+    // A file that the worker has is no edited form of its deletion.
+    if (to.mode === NO_FILE) return false;
     const own = edited.get(path);
     if (own && own.to.mode !== NO_FILE) {
       const undone = undoneIn(path);
