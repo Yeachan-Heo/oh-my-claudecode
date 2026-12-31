@@ -19,6 +19,7 @@ interface McpListRecord {
 
 interface HookRun {
   status: number | null;
+  stdout: string;
   stderr: string;
 }
 
@@ -119,7 +120,7 @@ function runHook(script: string, fixture: Fixture, { recording, configVariable =
     encoding: 'utf8',
     timeout: 60_000,
   });
-  return { status: result.status, stderr: result.stderr };
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
 function readRecord(fixture: Fixture, sessionId: string): McpListRecord {
@@ -148,6 +149,23 @@ describe.each([
     const run = runHook(script, fixture, { recording: false });
     expect(run.status, run.stderr).toBe(0);
     expect(existsSync(join(fixture.omcHome, 'state', 'mcp-lists'))).toBe(false);
+  }, 60_000);
+
+  it('writes no record for a broken .mcp.json, and prints one JSON the same with recording on or off', () => {
+    const recorded = createFixture();
+    writeFileSync(join(recorded.project, '.mcp.json'), '{ "mcpServers": ');
+    const on = runHook(script, recorded, { recording: true });
+    expect(on.status, on.stderr).toBe(0);
+    expect(existsSync(join(recorded.omcHome, 'state', 'mcp-lists'))).toBe(false);
+
+    const plain = createFixture();
+    writeFileSync(join(plain.project, '.mcp.json'), '{ "mcpServers": ');
+    const off = runHook(script, plain, { recording: false });
+    expect(off.status, off.stderr).toBe(0);
+
+    // JSON.parse throws when the hook prints more than one JSON value.
+    expect(JSON.parse(on.stdout)).toMatchObject({ continue: true });
+    expect(off.stdout).toBe(on.stdout);
   }, 60_000);
 
   it('records the config directory of OMC_CLAUDE_CONFIG_DIR when it is the only one set', () => {

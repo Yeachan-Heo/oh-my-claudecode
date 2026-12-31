@@ -345,6 +345,31 @@ describe('recordMcpList', () => {
     expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), servers: mcpFingerprint(servers('t', ['t'], true)) });
   });
 
+  it('with identityTimeoutMs 0 the record is still written, with the identity the probe gives at once', () => {
+    expect(startup('s-1', { identityTimeoutMs: 0 })).toBe(true);
+    expect(readRecord('s-1')).toMatchObject({ host_start: processStartIdentity(HOST, 0) });
+  });
+
+  it('takes a known start identity without probing, and a resume carries the record of it', () => {
+    expect(startup('s-1', { now: NOW, knownHostStart: 'ticks:4242' })).toBe(true);
+    expect(readRecord('s-1')).toMatchObject({ host_start: 'ticks:4242' });
+
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, knownHostStart: 'ticks:4242', servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW), host_start: 'ticks:4242', servers: mcpFingerprint(servers()) });
+  });
+
+  it('a known start identity that is null is unknown: a resume writes the current list', () => {
+    expect(startup('s-1', { now: NOW, knownHostStart: null, identityTimeoutMs: 0 })).toBe(true);
+    expect(readRecord('s-1')).toMatchObject({ host_start: null });
+
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, knownHostStart: null, servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), host_start: null, servers: mcpFingerprint(servers('t', ['t'], true)) });
+  });
+
   it('a clear ignores a newer record of another host process on the same pane', () => {
     startup('s-1', { now: NOW });
     startup('child', { hostPid: HOST + 1, servers: () => servers('child', ['child-only']), now: NOW + HOUR_MS });

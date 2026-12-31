@@ -261,6 +261,19 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     expect(session).toMatchObject({ state: 'stale', added: ['linear'] });
   });
 
+  it('reports a clear record that another host process wrote as unknown, even when the config changed', async () => {
+    recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: () => configuredServersFor(projectDir, configDir), now: START - 86_400_000, ...CLEAR_TARGET });
+    recordMcpList({ sessionId: SESSION, source: 'clear', cwd: projectDir, configDir, now: START, ...CLEAR_TARGET });
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    // The record names the test process as its host; a session of another pid (its parent, which is alive) did not write it.
+    setHost([sessionRow(SESSION, { pid: process.ppid })]);
+
+    const result = await findStaleSessions(process.env);
+
+    expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown', added: [], changed: [], removed: [] })]);
+    expect(await runMcpStale({})).toBe(0);
+  });
+
   it('reports a clear whose carried-over record came more than 120 s after the start as unknown', async () => {
     recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: () => configuredServersFor(projectDir, configDir), now: START + 300_000, ...CLEAR_TARGET });
     recordMcpList({ sessionId: SESSION, source: 'clear', cwd: projectDir, configDir, now: START + 300_000, ...CLEAR_TARGET });
@@ -330,7 +343,7 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     expect(await runMcpStale({})).toBe(0);
   });
 
-  it('reports a changed plugin server as ~name, plugins only, and says to run /reload-plugins', async () => {
+  it('reports a changed plugin server as ~name, plugins only, and says that /reload-plugins does not clear it', async () => {
     installPlugin('https://demo.example.com/mcp');
     recordStart();
     installPlugin('https://demo.example.com/v2/mcp');
@@ -340,7 +353,7 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
 
     expect(session).toMatchObject({ state: 'stale', changed: ['plugin:demo:demo'], restartable: false, plugins_only: true });
     expect(await runMcpStale({})).toBe(1);
-    expect(printed()).toContain('~plugin:demo:demo; run /reload-plugins in that session');
+    expect(printed()).toContain('~plugin:demo:demo; /reload-plugins does not clear it: the list is compared with the start of the session');
     expect(printed()).not.toContain('; or run');
   });
 

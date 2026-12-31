@@ -17,7 +17,7 @@ export const guide: GuideFile = {
     'mcp-servers': {
       does: 'You can search a public list of MCP servers, the programs that give Claude extra tools, and add one from the terminal. Claude is also told at session start when a server that you listed as required is not connected.',
       when: 'You use several servers and notice only in the middle of a task that one of them is not running.',
-      after: 'The search works even with this bundle off. The warning says nothing until you list servers under mcp.required in ~/.claude/.omc-config.json, and shows the last check, not the current moment. Starting servers on request, calling them from the terminal and saving the server list at start stay off until you turn them on.',
+      after: 'The search works even with this bundle off. The warning normally says nothing until you list servers under mcp.required in ~/.claude/.omc-config.json, and shows the last check, not now. Starting servers on request, calling them from the terminal and saving the server list at start stay off until you turn them on.',
       youNeed: 'For the warning: OMC as a Claude Code plugin and a project in git. For servers from the list: npx, which comes with Node.js.',
     },
     'special-files': {

@@ -26,6 +26,11 @@ export interface RecordMcpListOptions {
    * earlier record of the same host process is carried over; null then writes nothing.
    */
   servers?: () => ReadonlyMap<string, ConfiguredServer> | null;
+  /**
+   * The start identity of the host process, when the caller has read it already (null: unknown). Given, no probe runs and
+   * identityTimeoutMs is not used.
+   */
+  knownHostStart?: string | null;
   /** Upper bound in milliseconds for the start identity probe of the host process (Windows starts PowerShell for it). Default 3000. */
   identityTimeoutMs?: number;
   /** Milliseconds since the epoch, for recorded_at. */

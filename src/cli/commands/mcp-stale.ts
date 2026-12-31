@@ -59,6 +59,7 @@ interface HostRead {
 
 interface HostSession {
   sessionId: string;
+  pid: number;
   cwd: string | null;
   status: string | null;
   startedAt: number | null;
@@ -73,6 +74,7 @@ interface McpListRecord {
   cwd: string;
   source: string;
   recordedAt: string;
+  hostPid: number | null;
   configDir: string | null;
   servers: Map<string, ServerRecord>;
   disabled: Set<string>;
@@ -143,6 +145,7 @@ function liveSessionsOf(rows: unknown[]): HostSession[] {
     if (sessionId === null || typeof pid !== 'number' || !isProcessAlive(pid)) continue;
     sessions.push({
       sessionId,
+      pid,
       cwd: textOf(row.cwd),
       status: textOf(row.status),
       startedAt: timeOf(row.startedAt),
@@ -161,7 +164,7 @@ function readRecord(sessionId: string): McpListRecord | null {
     return null;
   }
   if (!isRecord(parsed) || parsed.schema !== RECORD_SCHEMA) return null;
-  const { cwd, source, recorded_at: recordedAt, servers, disabled } = parsed;
+  const { cwd, source, recorded_at: recordedAt, host_pid: hostPid, servers, disabled } = parsed;
   if (typeof cwd !== 'string' || typeof source !== 'string' || typeof recordedAt !== 'string') return null;
   let configDir: string | null;
   if (parsed.config_dir === undefined || parsed.config_dir === null) configDir = null;
@@ -180,6 +183,7 @@ function readRecord(sessionId: string): McpListRecord | null {
     cwd,
     source,
     recordedAt,
+    hostPid: typeof hostPid === 'number' ? hostPid : null,
     configDir,
     servers: serverRecords,
     disabled: new Set(disabled.filter((name): name is string => typeof name === 'string')),
@@ -254,6 +258,8 @@ function configuredServersOf(cwd: string, configDir: string, onUnreadable: () =>
 function evaluateSession(session: HostSession): McpStaleSession {
   const record = readRecord(session.sessionId);
   if (record === null) return unknownSession(session, session.cwd);
+  // A clear copies the record of its own host process only: a clear record that another process wrote is not this session's list.
+  if (record.source === 'clear' && record.hostPid !== session.pid) return unknownSession(session, record.cwd);
   // A startup record written after the start is the hook's own delay, so it is not judged as late. A clear written before
   // the start copies the record of the session it replaces, which is older, so it is not judged as early.
   if (session.startedAt !== null) {
@@ -300,7 +306,7 @@ function lineOf(session: McpStaleSession): string {
     ...session.changed.map((name) => `~${name}`),
     ...session.removed.map((name) => `-${name}`),
   ];
-  const hint = session.plugins_only ? '; run /reload-plugins in that session' : '';
+  const hint = session.plugins_only ? '; /reload-plugins does not clear it: the list is compared with the start of the session' : '';
   return `  ${session.session_id.slice(0, 4)}...  ${session.cwd ?? '-'}  ${session.status ?? '-'}  ${changes.join(' ')}${hint}`;
 }
 

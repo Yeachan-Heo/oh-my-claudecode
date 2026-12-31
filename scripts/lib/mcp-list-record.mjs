@@ -181,8 +181,9 @@ function removeOldRecords(keepSessionId, nowMs) {
  * (OMC_MCP_LIST_RECORD is not 1), the source is compact, the session id is malformed, a clear has no tmux pane or host process,
  * a clear has no earlier record of the same host process, working directory, tmux pane and socket, or `servers` returns null.
  * `servers` is a function that returns the Map configuredServers returns, or null when the configuration cannot be read
- * completely. It is called only when nothing is carried over. `identityTimeoutMs` bounds the start identity probe of the host
- * process. A resume, fork or clear with an earlier record of the same host process copies servers, disabled and recorded_at from
+ * completely. It is called only when nothing is carried over. `knownHostStart` is the start identity of the host process when the
+ * caller has read it already (null: unknown); the probe does not run then and `identityTimeoutMs` is not used. Otherwise
+ * `identityTimeoutMs` bounds the start identity probe of the host process. A resume, fork or clear with an earlier record of the same host process copies servers, disabled and recorded_at from
  * it and does not call `servers`; otherwise a resume or fork writes the current list. Throws on an unknown source, on a `servers`
  * that is not a function, on a value it returns that is neither a Map nor null, and on I/O errors.
  */
@@ -195,6 +196,7 @@ export function recordMcpList({
   hostPid = null,
   configDir = null,
   servers = () => new Map(),
+  knownHostStart,
   identityTimeoutMs = 3000,
   now = Date.now(),
 }) {
@@ -206,7 +208,7 @@ export function recordMcpList({
   // A clear continues the record of its tmux pane and host process: without either there is nothing to continue, so no probe runs.
   if (source === 'clear' && (tmuxPane === null || hostPid === null)) return false;
 
-  const hostStart = startIdentityOf(hostPid, identityTimeoutMs);
+  const hostStart = knownHostStart === undefined ? startIdentityOf(hostPid, identityTimeoutMs) : knownHostStart;
   // A resume, fork or clear continues the record of its host process when that process wrote one: its connections are to the
   // servers of that record, not to the ones configured now.
   let carried = null;
