@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { runClaimWrite, type ClaimWriteInput } from '../hooks/wiki/claims.js';
 import { claimTimeline, claimView, searchClaims } from '../hooks/wiki/claims-query.js';
 import { listClaims } from '../hooks/wiki/claims.js';
@@ -65,10 +66,10 @@ export const wikiEvidenceTool: ToolDefinition<typeof wikiEvidenceSchema> = {
         const input: EvidenceAttachInput = {
           kind: args.kind,
           path: args.path,
-          ref: args.ref,
-          attribution: args.attribution,
+          ref: maskForStorage(args.ref),
+          attribution: maskForStorage(args.attribution),
           lines: args.lineFrom !== undefined && args.lineTo !== undefined ? { from: args.lineFrom, to: args.lineTo } : undefined,
-          quote: args.quote,
+          quote: maskForStorage(args.quote),
           weight: args.weight,
           confidence: args.confidence,
           privacyTier: args.privacyTier,
@@ -125,10 +126,10 @@ function claimWriteInput(args: WikiClaimArgs, requestId: string): ClaimWriteInpu
     requestId,
     id: args.id,
     subject: args.subject,
-    text: args.text,
+    text: maskForStorage(args.text),
     claimKind: args.claimKind,
     assertionOrigin: args.assertionOrigin,
-    attribution: args.attribution,
+    attribution: maskForStorage(args.attribution),
     confidence: args.confidence,
     occurredAt: args.occurredAt,
     dueAt: args.dueAt,
@@ -139,13 +140,13 @@ function claimWriteInput(args: WikiClaimArgs, requestId: string): ClaimWriteInpu
     to: args.to,
     relationType: args.relationType,
     relation: args.relation,
-    recallSummary: args.recallSummary,
-    recallTriggers: args.recallTriggers,
+    recallSummary: maskForStorage(args.recallSummary),
+    recallTriggers: args.recallTriggers?.map(trigger => maskForStorage(trigger)),
     recallImportance: args.recallImportance,
     recallProjects: args.recallProjects,
     expectedRevision: args.expectedRevision,
     expectedOntologyFingerprint: args.expectedOntologyFingerprint,
-    reason: args.reason,
+    reason: maskForStorage(args.reason),
   };
 }
 

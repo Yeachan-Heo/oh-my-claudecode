@@ -550,6 +550,7 @@ describe("sendTelegram", () => {
       platform: "telegram",
       success: true,
       messageId: "12345",
+      lastText: "Test notification message",
     });
   });
 
@@ -932,7 +933,7 @@ describe("sendTelegram", () => {
 
     const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
 
-    expect(result).toEqual({ platform: "telegram", success: true, messageId: "4242" });
+    expect(result).toEqual({ platform: "telegram", success: true, messageId: "4242", lastText: "Test notification message" });
     expect(req.destroy).not.toHaveBeenCalled();
   });
 

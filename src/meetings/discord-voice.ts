@@ -17,6 +17,8 @@ import type {
 } from '@discordjs/voice';
 import type { RESTOptions } from '@discordjs/rest';
 import { appendUtterance, markEnded } from './transcript.js';
+import { getSecurityConfig } from '../lib/security-config.js';
+import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
 
 /** GUILDS, bit 0: GUILD_CREATE arrives with it, and each guild gets the /vc command when it does. */
 const GUILDS_INTENT = 1 << 0;
@@ -632,6 +634,12 @@ export function productionDeps(): DiscordVoiceDeps {
   return {
     loadLibs: loadDiscordLibs,
     transcribe: async (wavPath, lang) => {
+      // Same refusal as transcribeRecording in src/notifications/reply-listener.ts: a recording goes to a remote
+      // recognizer only when external models are allowed. The error is logged per utterance by recognise; nothing retries it.
+      const url = process.env.OMC_VOICE_STT_URL?.trim();
+      if (!process.env.OMC_VOICE_STT_CMD?.trim() && url && !isLoopbackJevEndpoint(url) && getSecurityConfig().disableExternalLLM) {
+        throw new Error('disableExternalLLM is set, so the recording is not sent to OMC_VOICE_STT_URL');
+      }
       const { transcribe } = await import('../voice/stt.js');
       return (await transcribe(wavPath, { lang })).text;
     },

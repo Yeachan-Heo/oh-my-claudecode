@@ -19,9 +19,10 @@ import {
   replyEnabledOf,
 } from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
+import { readProjectConfigObject } from '../../../scripts/lib/finalize-config.mjs';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
-import type { ConfigRead } from './config-store.js';
+import type { ConfigJson, ConfigRead } from './config-store.js';
 import type { CheckName, ConfigFile, Gap, Need, NeedWhen, OnOff, Registry, Switch, SwitchId } from './types.js';
 
 export interface NeedContext {
@@ -318,6 +319,38 @@ export function activeLeafNeeds(needs: readonly Need[], context: NeedContext): N
   });
 }
 
+/**
+ * The value of a key of the project file, `.claude/omc.jsonc` of the repository, read as omc finalize reads it. A missing file has no keys;
+ * a file that cannot be read is reported as a problem.
+ */
+function projectConfigRead(path: string, cwd: string): ConfigRead {
+  try {
+    let node: unknown = readProjectConfigObject(cwd);
+    for (const key of path.split('.')) {
+      if (!isObjectValue(node) || !Object.hasOwn(node, key)) return { ok: true, present: false };
+      node = node[key];
+    }
+    return { ok: true, present: true, value: node as ConfigJson };
+  } catch (error) {
+    return { ok: false, problem: error instanceof Error ? error.message : 'unknown error' };
+  }
+}
+
+/** The keys that omc reads from the project file as well as the user file: the loader merges both. */
+const PROJECT_AND_USER_PREFIXES = ['autopilot.', 'companyContext.'];
+
+/**
+ * The read of a config need as omc reads it. An omc-jsonc key that omc reads from the project file is looked up there: `finalize.*` only
+ * there (omc finalize ignores the user file), the others in the project file or else in the user file.
+ */
+function configReadOf(context: NeedContext, file: ConfigFile, path: string): ConfigRead {
+  if (file !== 'omc-jsonc') return context.config(file, path);
+  if (path.startsWith('finalize.')) return projectConfigRead(path, context.cwd ?? process.cwd());
+  if (!PROJECT_AND_USER_PREFIXES.some((prefix) => path.startsWith(prefix))) return context.config(file, path);
+  const project = projectConfigRead(path, context.cwd ?? process.cwd());
+  return project.ok && project.present && !holdsNothing(project.value) ? project : context.config(file, path);
+}
+
 function missingOf(need: Need, context: NeedContext, registry: Registry): string[] {
   // A need with a condition is not checked while the condition does not hold.
   if (!needActive(need, context)) return [];
@@ -354,7 +387,7 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
       if (need.file === 'omc-config' && need.path === 'notifications.enabled' && !notificationsFileIsJson()) {
         return ['The config file .omc-config.json is not valid JSON, so OMC does not read it: remove comments and trailing commas.'];
       }
-      const read = context.config(need.file, need.path);
+      const read = configReadOf(context, need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
       if (need.path === 'notifications.enabled') return notificationsNeedOf(context, need.file, need.blockRequired === true);
       return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];

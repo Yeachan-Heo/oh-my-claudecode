@@ -22,7 +22,7 @@ import {
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
-import { AST_GREP_INSTALL_COMMAND } from "../features/enclosing-symbol/index.js";
+import { AST_GREP_INSTALL_COMMAND, EMPTY_LEAF_KINDS } from "../features/enclosing-symbol/index.js";
 export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
 export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 
@@ -172,6 +172,9 @@ export const AST_GREP_TIME_BUDGET_MS = 20_000;
 /** Most changes that ast_grep_replace lists in its output; the count still covers every change. */
 const MAX_SHOWN_CHANGES = 50;
 
+/** Most skipped files that ast_grep_replace names in its output; the rest are counted by reason. */
+const MAX_SHOWN_SKIPPED = 20;
+
 export interface AstToolRunOptions {
   /** Wall-clock budget in milliseconds; defaults to AST_GREP_TIME_BUDGET_MS. */
   timeBudgetMs?: number;
@@ -221,10 +224,11 @@ export function preProcessAstPattern(language: string, pattern: string): string 
 }
 
 // True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
+// The empty leaves of EMPTY_LEAF_KINDS are not MISSING tokens.
 function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
   if (node.kind() === "ERROR") return true;
   const children = node.children();
-  if (children.length === 0) return node.kind() !== "" && node.text() === "";
+  if (children.length === 0) return node.kind() !== "" && !EMPTY_LEAF_KINDS.has(node.kind()) && node.text() === "";
   return children.some(hasParseError);
 }
 
@@ -613,6 +617,24 @@ function rewriteExcludedFiles(searchRoot: string, files: string[]): Map<string, 
     }
   }
   return excluded;
+}
+
+/**
+ * One `Skipped` line per excluded file, up to MAX_SHOWN_SKIPPED; the files after them are counted by reason.
+ */
+function skippedNoteLines(excluded: Map<string, string>): string[] {
+  const entries = [...excluded];
+  const lines = entries
+    .slice(0, MAX_SHOWN_SKIPPED)
+    .map(([file, reason]) => `Skipped ${file}: ${reason}`);
+  const rest = entries.slice(MAX_SHOWN_SKIPPED);
+  if (rest.length > 0) {
+    const counts = new Map<string, number>();
+    for (const [, reason] of rest) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+    const byReason = [...counts].map(([reason, count]) => `${count} ${reason}`).join(", ");
+    lines.push(`... and ${rest.length} more skipped files: ${byReason}`);
+  }
+  return lines;
 }
 
 /**
@@ -1084,7 +1106,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       }
 
       // Files left out of the search, each with its reason. They are not counted as searched.
-      const skippedNotes = [...excluded].map(([file, reason]) => `Skipped ${file}: ${reason}`);
+      const skippedNotes = skippedNoteLines(excluded);
 
       const timeLimitReached = scope.truncated || timeLimited;
       if (changes.length === 0 && failed.length === 0 && unchanged.length === 0) {

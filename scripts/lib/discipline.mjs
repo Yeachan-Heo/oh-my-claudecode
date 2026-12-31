@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { claimsCompletion } from './completion-claim.mjs';
+import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const DISCIPLINE_STATE_NAME = 'discipline';
@@ -15,6 +16,8 @@ export const DISCIPLINE_STATE_FILE = 'discipline.json';
 const DISCIPLINE_CONFIG_FILE = 'discipline.json';
 const MAX_BLOCKS_PER_EDIT = 3;
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+// The shell tools whose check counts: Bash, and PowerShell on Windows, where Claude Code runs the commands in PowerShell.
+const CHECK_TOOLS = new Set(['Bash', 'PowerShell']);
 const VERIFY_TOOLS = new Set(['vitest', 'jest', 'tsc', 'eslint', 'ruff', 'mypy', 'pytest', 'phpunit', 'rspec']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 // Flags that make a runner print or list instead of checking: `eslint --version` verifies nothing.
@@ -162,20 +165,38 @@ function update(path, change) {
   }
 }
 
-/** True for an edit of code: not a Markdown or text file, and not a file under `.omc`. */
+// A team worker's worktree is `<repo>/.omc/team/<team>/worktrees/<worker>`: the files under its root are code, not tool state.
+// The greedy prefix stops at the innermost worktree root.
+const TEAM_WORKTREE_ROOT = /^(?:.*\/)?\.omc\/team\/[^/]+\/worktrees\/[^/]+\//;
+
+/** True for an edit of code: not a Markdown or text file, and not a file under `.omc` outside a team worktree. */
 function isCodeEdit(filePath) {
   if (typeof filePath !== 'string' || filePath === '') return true;
-  const normalized = filePath.replace(/\\/g, '/');
+  const normalized = filePath.replace(/\\/g, '/').replace(TEAM_WORKTREE_ROOT, '');
   if (normalized.split('/').includes('.omc')) return false;
   return !NON_CODE_EXTENSIONS.has(extname(normalized).toLowerCase());
 }
 
-/** Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). Sequence numbers only grow. */
-export function recordDisciplineEvent(path, { toolName, command, filePath, failed = false, background = false }) {
+/**
+ * True for an edit call that writes code. An edit_file call writes the paths its input text names: it is code when one of them
+ * is. When the input text is not known, or names no path, the call counts, as a write without a path does.
+ */
+function isCodeEditCall(toolName, filePath, input) {
+  if (!isEditFileTool(toolName)) return isCodeEdit(filePath);
+  if (typeof input !== 'string') return true;
+  const targets = editFileTargets(input);
+  return targets.length === 0 || targets.some((target) => isCodeEdit(target));
+}
+
+/**
+ * Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). `input` is the input text of an
+ * edit_file call. Sequence numbers only grow.
+ */
+export function recordDisciplineEvent(path, { toolName, command, filePath, input, failed = false, background = false }) {
   if (failed) return;
-  const isEdit = EDIT_TOOLS.has(toolName);
+  const isEdit = EDIT_TOOLS.has(toolName) || isEditFileTool(toolName);
   // A check started with run_in_background is still running when PostToolUse arrives: it has not passed yet.
-  if (isEdit ? !isCodeEdit(filePath) : !(toolName === 'Bash' && !background && isVerifyCommand(command))) return;
+  if (isEdit ? !isCodeEditCall(toolName, filePath, input) : !(CHECK_TOOLS.has(toolName) && !background && isVerifyCommand(command))) return;
   const field = isEdit ? 'lastEditSeq' : 'lastVerifySeq';
   update(path, (state) => {
     const seq = (Number.isInteger(state.seq) ? state.seq : 0) + 1;

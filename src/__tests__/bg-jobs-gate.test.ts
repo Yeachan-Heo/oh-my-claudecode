@@ -3,7 +3,7 @@
 // Stop scenarios run scripts/persistent-mode.mjs as a child process, as Claude Code does.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -315,6 +315,207 @@ describe("main Stop: host background_tasks and session_crons decide (OMC_BG_JOBS
 
     expect(output.continue).toBe(true);
     expect(output.decision).toBeUndefined();
+  });
+});
+
+describe("main Stop: a background omc team wait ends the turn (no switches)", () => {
+  let f: StopFixture;
+
+  beforeEach(() => {
+    f = makeStopFixture();
+    activeTeam(f);
+  });
+
+  afterEach(() => {
+    rmSync(join(f.project, ".."), { recursive: true, force: true });
+  });
+
+  it("lets the turn end while a running omc team wait is in background_tasks", () => {
+    const output = runStop(
+      f,
+      { background_tasks: [{ id: "b1", type: "shell", status: "running", command: "omc team wait alpha" }] },
+      {},
+    );
+
+    expect(output.continue).toBe(true);
+    expect(output.suppressOutput).toBe(true);
+    expect(output.decision).toBeUndefined();
+  });
+
+  it("blocks in team-exec once the omc team wait has completed", () => {
+    const output = runStop(
+      f,
+      { background_tasks: [{ id: "b1", type: "shell", status: "completed", command: "omc team wait alpha" }] },
+      {},
+    );
+
+    expect(output.decision).toBe("block");
+    expect(String(output.reason)).toContain("[TEAM - Phase: team-exec]");
+  });
+
+  it("blocks in team-exec when the only running background job is npm test", () => {
+    const output = runStop(
+      f,
+      { background_tasks: [{ id: "b2", type: "shell", status: "running", command: "npm test" }] },
+      {},
+    );
+
+    expect(output.decision).toBe("block");
+    expect(String(output.reason)).toContain("[TEAM - Phase: team-exec]");
+  });
+
+  it("blocks in team-exec when the payload has no background_tasks list", () => {
+    const output = runStop(f, {}, {});
+
+    expect(output.decision).toBe("block");
+    expect(String(output.reason)).toContain("[TEAM - Phase: team-exec]");
+  });
+});
+
+describe.each([
+  ["no switches", {}],
+  ["OMC_BG_JOBS_GATE=1", { OMC_BG_JOBS_GATE: "1" }],
+])("main Stop: a background omc team wait refreshes the live modes' heartbeat (%s)", (_label, switches) => {
+  let f: StopFixture;
+
+  const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60 * 1000).toISOString();
+  const stateFile = (name: string) => join(f.project, ".omc", "state", "sessions", SESSION, name);
+  const ralph = (startedAt: string, extra: Record<string, unknown> = {}) => ({
+    active: true,
+    session_id: SESSION,
+    iteration: 3,
+    max_iterations: 100,
+    prompt: "ship it",
+    started_at: startedAt,
+    updated_at: startedAt,
+    last_checked_at: startedAt,
+    ...extra,
+  });
+  const waitStop = () => runStop(
+    f,
+    { background_tasks: [{ id: "b1", type: "shell", status: "running", command: "omc team wait alpha" }] },
+    switches,
+  );
+
+  beforeEach(() => {
+    f = makeStopFixture();
+  });
+
+  afterEach(() => {
+    rmSync(join(f.project, ".."), { recursive: true, force: true });
+  });
+
+  it("stamps a ralph state 90 minutes old with a new last_checked_at and keeps its other fields", () => {
+    const old = minutesAgo(90);
+    const before = ralph(old);
+    writeSessionJson(f, "ralph-state.json", before);
+
+    const output = waitStop();
+
+    expect(output.continue).toBe(true);
+    const after = JSON.parse(readFileSync(stateFile("ralph-state.json"), "utf8")) as Record<string, unknown>;
+    expect(Date.parse(String(after.last_checked_at))).toBeGreaterThan(Date.parse(old));
+    expect({ ...after, last_checked_at: old }).toEqual(before);
+  });
+
+  it("stamps an ultragoal state 90 minutes old with a new last_checked_at and keeps its other fields", () => {
+    const old = minutesAgo(90);
+    const before = { active: true, session_id: SESSION, current_phase: "executing", started_at: old, updated_at: old, last_checked_at: old };
+    writeSessionJson(f, "ultragoal-state.json", before);
+
+    waitStop();
+
+    const after = JSON.parse(readFileSync(stateFile("ultragoal-state.json"), "utf8")) as Record<string, unknown>;
+    expect(Date.parse(String(after.last_checked_at))).toBeGreaterThan(Date.parse(old));
+    expect({ ...after, last_checked_at: old }).toEqual(before);
+  });
+
+  it("stamps a team state in team-exec 90 minutes old and keeps its other fields", () => {
+    const old = minutesAgo(90);
+    const before = { active: true, session_id: SESSION, current_phase: "team-exec", started_at: old, last_checked_at: old };
+    writeSessionJson(f, "team-state.json", before);
+
+    waitStop();
+
+    const after = JSON.parse(readFileSync(stateFile("team-state.json"), "utf8")) as Record<string, unknown>;
+    expect(Date.parse(String(after.last_checked_at))).toBeGreaterThan(Date.parse(old));
+    expect({ ...after, last_checked_at: old }).toEqual(before);
+  });
+
+  it("leaves a ralph state three hours old untouched", () => {
+    writeSessionJson(f, "ralph-state.json", ralph(minutesAgo(180)));
+    const before = readFileSync(stateFile("ralph-state.json"), "utf8");
+
+    waitStop();
+
+    expect(readFileSync(stateFile("ralph-state.json"), "utf8")).toBe(before);
+  });
+
+  it("leaves an inactive ralph state untouched", () => {
+    writeSessionJson(f, "ralph-state.json", ralph(minutesAgo(90), { active: false }));
+    const before = readFileSync(stateFile("ralph-state.json"), "utf8");
+
+    waitStop();
+
+    expect(readFileSync(stateFile("ralph-state.json"), "utf8")).toBe(before);
+  });
+
+  it("leaves another session's ralph state untouched", () => {
+    const path = join(f.project, ".omc", "state", "sessions", "other-session", "ralph-state.json");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(ralph(minutesAgo(90), { session_id: "other-session" })));
+    const before = readFileSync(path, "utf8");
+
+    waitStop();
+
+    expect(readFileSync(path, "utf8")).toBe(before);
+  });
+
+  it("leaves a live ralph state untouched while a cancel signal is in progress", () => {
+    writeSessionJson(f, "ralph-state.json", ralph(minutesAgo(90)));
+    const now = Date.now();
+    writeSessionJson(f, "cancel-signal-state.json", {
+      active: true,
+      requested_at: new Date(now).toISOString(),
+      expires_at: new Date(now + 20_000).toISOString(),
+    });
+    const before = readFileSync(stateFile("ralph-state.json"), "utf8");
+
+    waitStop();
+
+    expect(readFileSync(stateFile("ralph-state.json"), "utf8")).toBe(before);
+  });
+});
+
+describe("main Stop: another background job leaves the live modes' heartbeat as it is (OMC_BG_JOBS_GATE=1)", () => {
+  let f: StopFixture;
+
+  beforeEach(() => {
+    f = makeStopFixture();
+  });
+
+  afterEach(() => {
+    rmSync(join(f.project, ".."), { recursive: true, force: true });
+  });
+
+  it("leaves ralph and ultragoal states 90 minutes old untouched while the running job is not an omc team wait", () => {
+    const old = new Date(Date.now() - 90 * 60 * 1000).toISOString();
+    const modes = {
+      "ralph-state.json": { active: true, session_id: SESSION, iteration: 3, max_iterations: 100, prompt: "ship it", started_at: old, updated_at: old, last_checked_at: old },
+      "ultragoal-state.json": { active: true, session_id: SESSION, current_phase: "executing", started_at: old, updated_at: old, last_checked_at: old },
+    };
+    for (const [file, state] of Object.entries(modes)) writeSessionJson(f, file, state);
+    const paths = Object.keys(modes).map((file) => join(f.project, ".omc", "state", "sessions", SESSION, file));
+    const before = paths.map((path) => readFileSync(path, "utf8"));
+
+    const output = runStop(
+      f,
+      { background_tasks: [{ id: "b9", type: "shell", status: "running", command: "npm test" }] },
+      { OMC_BG_JOBS_GATE: "1" },
+    );
+
+    expect(output.continue).toBe(true);
+    expect(paths.map((path) => readFileSync(path, "utf8"))).toEqual(before);
   });
 });
 

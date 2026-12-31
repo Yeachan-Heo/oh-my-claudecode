@@ -24,6 +24,7 @@ import {
 import { isSharedMemoryEnabled, listEntries, listNamespaces, readEntry } from '../lib/shared-memory.js';
 import { getOmcRoot, validateWorkingDirectory, validateWorkingDirectoryOrLinkedWorktree } from '../lib/worktree-paths.js';
 import { searchSessionHistory } from '../features/session-history-search/index.js';
+import { maskSessionText } from './session-history-tools.js';
 import {
   closeStore,
   ftsStoreUnavailableReason,
@@ -256,9 +257,10 @@ async function outputsReader(ctx: RecallContext): Promise<RecallHit[]> {
 }
 
 async function sessionsReader(ctx: RecallContext): Promise<RecallHit[]> {
-  // The history skips the recall_search calls and replies (RECALL_CALL) before it counts its matches.
+  // The history skips the recall_search calls and replies (RECALL_CALL) before it counts its matches. Like session_search, it leaves
+  // out the off-record sessions and masks the text of the others before a match is taken from it.
   const report = await searchSessionHistory(
-    { query: ctx.query, limit: ctx.limit, workingDirectory: ctx.root },
+    { query: ctx.query, limit: ctx.limit, workingDirectory: ctx.root, skipOffRecord: true, maskText: maskSessionText },
     (text) => RECALL_CALL.test(text),
   );
   // The history keeps only the entries that hold every query word or the phrase, so each hit has all of them.

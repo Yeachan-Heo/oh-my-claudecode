@@ -665,13 +665,18 @@ class AnthropicEvents {
     return false;
   }
 
+  // The usage of message_delta. A translator with more counts than the input and output tokens extends it (see KiroStream).
+  usage() {
+    return { input_tokens: this.inputTokens, output_tokens: this.outputTokens };
+  }
+
   finish(stopReason) {
     if (this.finished) return;
     const reason = this.shimText !== null ? this.emitShimAnswer(stopReason) : stopReason;
     this.closeAll();
     this.emit('message_delta', {
       delta: { stop_reason: reason, stop_sequence: null },
-      usage: { input_tokens: this.inputTokens, output_tokens: this.outputTokens },
+      usage: this.usage(),
     });
     this.emit('message_stop', {});
     this.finished = true;
@@ -930,6 +935,7 @@ module.exports = {
   ToolIds,
   PING_FRAME,
   wireApiFor,
+  bareModelId,
   toolShimFor,
   offersCalls,
   usesTranslation,

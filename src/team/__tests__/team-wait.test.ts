@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { TeamSnapshotV2 } from '../runtime-v2.js';
+import { sleepStopsWorkers, type TeamSnapshotV2 } from '../runtime-v2.js';
 import type { ProviderStateRecord } from '../provider-state.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
@@ -14,7 +14,7 @@ import {
   waitForTeam,
   type TeamWaitResult,
 } from '../team-wait.js';
-import type { TeamConfig, TeamTask } from '../types.js';
+import type { TeamConfig, TeamSleepState, TeamTask } from '../types.js';
 
 // A failed write stands in for a busy lifecycle lock: the write returns false and the wait goes on.
 const writeFaults = vi.hoisted(() => ({ failNext: 0 }));
@@ -600,6 +600,93 @@ describe('team wait: takeover and state', () => {
       ok: false,
       error: { code: 'state_unreadable', message: `Team state for ${TEAM} cannot be read: invalid_persisted_state` },
     });
+  });
+});
+
+describe('team wait: sleep', () => {
+  // The owner's identity is this test process; a pid that does not exist is a dead owner.
+  const identity = currentProcessStartIdentity(process.pid) ?? '';
+  const sleeping = (phase: TeamSleepState['phase'], pid = process.pid): TeamSleepState => ({
+    phase,
+    reason: 'user',
+    owner: { pid, process_started_at: identity },
+    requested_at: iso(T0),
+    updated_at: iso(T0),
+  });
+  const items = [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')];
+  // The sleep is in progress for the first two rounds, then the team reads as asleep.
+  const settled = (at: number, phase: TeamSleepState['phase']): TeamSleepState =>
+    sleeping(at < T0 + 2 * TEAM_WAIT_POLL_MS ? phase : 'asleep');
+  // The monitor flags the workers stopped on purpose by the sleep of their team, as monitorTeamV2 does.
+  const monitored = (snapshot: TeamSnapshotV2, cfg: TeamConfig): TeamSnapshotV2 => ({
+    ...snapshot,
+    workers: snapshot.workers.map((w) => (sleepStopsWorkers(cfg) ? { ...w, stoppedOnPurpose: true as const } : w)),
+  });
+
+  it.each(['stopping', 'waking'] as const)(
+    'does not end a %s team with a live owner on its dead worker, and ends with team_asleep once asleep',
+    async (phase) => {
+      const partly = snapshotOf([worker('worker-1'), dead('worker-2')], items);
+
+      const result = await runWait(cwd, {
+        snapshot: (at) => monitored(partly, config(['worker-1', 'worker-2'], { sleep: settled(at, phase) })),
+        config: (at) => config(['worker-1', 'worker-2'], { sleep: settled(at, phase) }),
+      });
+
+      expect(result).toMatchObject({ ok: true, reason: 'team_asleep', waited_ms: 2 * TEAM_WAIT_POLL_MS, workers: [] });
+    },
+  );
+
+  it('does not end a stopping team with a live owner when every worker is dead', async () => {
+    const allGone = snapshotOf([dead('worker-1'), dead('worker-2')], items);
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => monitored(allGone, config(['worker-1', 'worker-2'], { sleep: settled(at, 'stopping') })),
+      config: (at) => config(['worker-1', 'worker-2'], { sleep: settled(at, 'stopping') }),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_asleep', waited_ms: 2 * TEAM_WAIT_POLL_MS });
+  });
+
+  it.each<['stopping' | 'waking', RegExp]>([
+    ['stopping', /^The sleep of the team stopped before it finished\. Run .*team sleep demo again, or .*team wake demo to bring the team back\.$/],
+    ['waking', /^The wake of the team stopped before it finished\. Run .*team wake demo to finish it\.$/],
+  ])(
+    'ends a %s team whose owner is dead at once with sleep_interrupted, not with worker_dead',
+    async (phase, next) => {
+      const cfg = config(['worker-1', 'worker-2'], { sleep: sleeping(phase, 999_999) });
+      const partly = monitored(snapshotOf([worker('worker-1'), dead('worker-2')], items), cfg);
+
+      const result = await runWait(cwd, { snapshot: () => partly, config: () => cfg });
+
+      expect(result).toMatchObject({ ok: true, reason: 'sleep_interrupted', waited_ms: 0, workers: [] });
+      expect(result.ok && result.next).toMatch(next);
+    },
+  );
+
+  it('flags the workers of a sleep as stopped on purpose, except under a dead owner that is stopping or waking', () => {
+    const flagged = (sleep: TeamSleepState | undefined): boolean => sleepStopsWorkers(config(['worker-1'], sleep ? { sleep } : {}));
+
+    expect(flagged(sleeping('stopping'))).toBe(true);
+    expect(flagged(sleeping('waking'))).toBe(true);
+    expect(flagged(sleeping('stopping', 999_999))).toBe(false);
+    expect(flagged(sleeping('waking', 999_999))).toBe(false);
+    expect(flagged(sleeping('partial', 999_999))).toBe(true);
+    expect(flagged(sleeping('asleep', 999_999))).toBe(true);
+    expect(flagged(undefined)).toBe(false);
+  });
+
+  it.each(['asleep', 'partial'] as const)('ends at once with team_asleep when the team is %s', async (phase) => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      config: () => config(['worker-1'], { sleep: sleeping(phase) }),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_asleep', waited_ms: 0 });
+    expect(result.ok && result.next).toMatch(/^The team is asleep\. Run .*team wake demo\.$/);
   });
 });
 

@@ -9,6 +9,7 @@
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
   unlinkSync,
@@ -18,7 +19,7 @@ import { getReadmeInjectorStoragePath } from './constants.js';
 import type { InjectedPathsData } from './types.js';
 
 /**
- * Get storage file path for a session.
+ * Get storage file path for a store key: the session id, or the session and subagent id (see injectedRulesStoreKey).
  */
 function getStoragePath(sessionID: string): string {
   return join(getReadmeInjectorStoragePath(), `${sessionID}.json`);
@@ -59,11 +60,16 @@ export function saveInjectedPaths(sessionID: string, paths: Set<string>): void {
 }
 
 /**
- * Clear injected paths for a session.
+ * Clear injected paths for a session and for each of its subagents. A subagent record is stored as `<session>.<agent>.json`.
  */
 export function clearInjectedPaths(sessionID: string): void {
-  const filePath = getStoragePath(sessionID);
-  if (existsSync(filePath)) {
-    unlinkSync(filePath);
+  const storagePath = getReadmeInjectorStoragePath();
+  if (!existsSync(storagePath)) return;
+
+  const subagentPrefix = `${sessionID}.`;
+  for (const name of readdirSync(storagePath)) {
+    if (name === `${sessionID}.json` || (name.startsWith(subagentPrefix) && name.endsWith('.json'))) {
+      unlinkSync(join(storagePath, name));
+    }
   }
 }

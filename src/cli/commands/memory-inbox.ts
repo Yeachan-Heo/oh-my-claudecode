@@ -4,13 +4,10 @@
  * guard (OMC_MEMORY_GUARD=1) judges the candidate. Rejecting only removes the row.
  */
 
-import { mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { readInbox, withInboxLock, writeInbox, type InboxRow } from '../../hooks/memory-capture/inbox.js';
 import { addDirective } from '../../hooks/project-memory/directive-detector.js';
 import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
-import { getMemoryPath, loadProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
-import { atomicWriteJson } from '../../lib/atomic-write.js';
+import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { resolvePageFilename } from '../../hooks/wiki/index.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
@@ -132,15 +129,6 @@ async function requireMemory(root: string): Promise<ProjectMemory> {
   return memory;
 }
 
-/**
- * Writes project memory and throws when the file cannot be written. saveProjectMemory only logs such an error, and an
- * accept must then keep its candidate in the inbox. The path and the format are those of saveProjectMemory.
- */
-async function persistMemory(root: string, memory: ProjectMemory): Promise<void> {
-  await mkdir(dirname(getMemoryPath(root)), { recursive: true });
-  await atomicWriteJson(getMemoryPath(root), memory);
-}
-
 async function acceptNote(root: string, row: InboxRow): Promise<void> {
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
@@ -149,7 +137,8 @@ async function acceptNote(root: string, row: InboxRow): Promise<void> {
     const id = `note:${note.timestamp}`;
     const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id);
     settleMemoryWrite(root, memory, id, decision);
-    await persistMemory(root, memory);
+    // Throws on a failed write, so the candidate stays in the inbox; the publish queue gets the note as on every other save.
+    await saveProjectMemory(root, memory, { throwOnError: true });
   });
 }
 
@@ -175,7 +164,7 @@ async function acceptDirective(root: string, row: InboxRow): Promise<void> {
     const stored = findMemoryItem(memory, id);
     const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, id) : null;
     settleMemoryWrite(root, memory, id, decision);
-    await persistMemory(root, memory);
+    await saveProjectMemory(root, memory, { throwOnError: true });
   });
 }
 

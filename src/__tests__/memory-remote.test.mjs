@@ -7,7 +7,8 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { flushRemoteSpool, loadRemoteIngestConfig } from '../lib/memory-provider/remote-ingest.ts';
+import { flushRemoteSpool, loadRemoteIngestConfig, refusedKeyNameNotice } from '../lib/memory-provider/remote-ingest.ts';
+import { advisoryMarkClaimed, claimAdvisoryMark } from '../../scripts/lib/advisory-marks.mjs';
 
 const PACKAGE_ROOT = process.cwd();
 const NODE = process.execPath;
@@ -54,13 +55,13 @@ function startServer(respond, port = 0) {
   });
 }
 
-function writeClaudeMemConfig(cwd, baseUrl) {
+function writeClaudeMemConfig(cwd, baseUrl, timeoutMs = 1500) {
   // Outside the project: a file inside it is refused.
   const file = join(tempDir('cmem-config-'), 'external-memory.json');
   writeFileSync(file, JSON.stringify({
     provider: { type: 'claude-mem', baseUrl, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
     scope: { userId: 'test-user' },
-    autoRecall: { repositoryRoot: cwd, timeoutMs: 1500 },
+    autoRecall: { repositoryRoot: cwd, timeoutMs },
   }));
   return file;
 }
@@ -69,8 +70,8 @@ function ingestEnv(url) {
   return {
     OMC_MEMORY_REMOTE_INGEST: '1',
     OMC_MEMORY_REMOTE_URL: url,
-    OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
-    OMC_TEST_REMOTE_KEY: 'test-remote-key',
+    OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_MEMORY_TEST_REMOTE_KEY',
+    OMC_MEMORY_TEST_REMOTE_KEY: 'test-remote-key',
   };
 }
 
@@ -81,13 +82,17 @@ function runChild(script, cwd, input, env, timeoutMs) {
     const child = spawn(NODE, [script], { cwd, env });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    let stdoutAt = 0;
+    child.stdout.on('data', (chunk) => {
+      if (stdoutAt === 0) stdoutAt = Date.now();
+      stdout += chunk;
+    });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.stdin.on('error', () => {});
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
     child.on('close', (status) => {
       clearTimeout(timer);
-      resolve({ status, stdout, stderr });
+      resolve({ status, stdout, stderr, stdoutAt, closedAt: Date.now() });
     });
     child.stdin.end(input);
   });
@@ -100,6 +105,17 @@ function runObservation(payload, env) {
     JSON.stringify({ hook_event_name: 'PostToolUse', ...payload }),
     { ...process.env, OMC_OBSERVATIONS: '', ...env },
     20_000,
+  );
+}
+
+// A SessionStart hook run for one session and source.
+function runSessionStart(cwd, sessionId, source, env) {
+  return runChild(
+    SESSION_START_SCRIPT,
+    cwd,
+    JSON.stringify({ hook_event_name: 'SessionStart', session_id: sessionId, cwd, source }),
+    { ...process.env, ...env },
+    60_000,
   );
 }
 
@@ -135,6 +151,12 @@ function spoolLines(cwd) {
 // The hash by which the spool state names a line.
 function lineSha(line) {
   return createHash('sha256').update(line).digest('hex');
+}
+
+// The systemMessage of the SessionStart output, or null when it printed nothing.
+function systemMessageOf(stdout) {
+  const text = stdout.trim();
+  return text === '' ? null : JSON.parse(text).systemMessage;
 }
 
 // The untrusted envelope line that SessionStart adds to additionalContext.
@@ -230,6 +252,30 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
     });
     // 'ż' takes two bytes, so 6 KB holds exactly 3 072 of them.
     expect(JSON.parse(text).untrusted_external_context.context).toBe('ż'.repeat(3072));
+  });
+
+  it('a silent service and a large timeoutMs do not hold the hook after the output is written', async () => {
+    // The answer comes after the 5 s timeoutMs (the schema maximum), so only the budget of the start can end the request.
+    const server = await startServer(() => ({ status: 200, body: JSON.stringify({ context: 'X' }), delayMs: 20_000 }));
+    const cwd = tempDir('cmem-silent-');
+    const env = {
+      OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url, 5000),
+      OMC_TEST_CMEM_TOKEN: 'cmem-token',
+      OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+    };
+    const result = await runChild(
+      SESSION_START_SCRIPT,
+      cwd,
+      JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'cmem-silent', cwd, source: 'startup' }),
+      { ...process.env, ...env },
+      60_000,
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdoutAt, `hook stderr: ${result.stderr.slice(-1500)}`).toBeGreaterThan(0);
+    expect(server.requests.filter(request => request.url.startsWith('/api/hooks/context'))).toHaveLength(1);
+    // Without the budget on the request, the hook stays alive until the 5 s timeoutMs from its start: about 2 s after the 3 s start budget
+    // writes its output. With the budget, the gap is only the process exit; 1 s leaves room for a slow CI machine and still separates the two.
+    expect(result.closedAt - result.stdoutAt).toBeLessThan(1000);
   });
 });
 
@@ -739,8 +785,8 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const cwd = tempDir('remote-none-');
     const hook = await runObservation(bashPayload(cwd, 'ingest-7', 'tu-none', 'echo none'), {
       OMC_MEMORY_REMOTE_URL: server.url,
-      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
-      OMC_TEST_REMOTE_KEY: 'test-remote-key',
+      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_MEMORY_TEST_REMOTE_KEY',
+      OMC_MEMORY_TEST_REMOTE_KEY: 'test-remote-key',
     });
     expect(hook.status).toBe(0);
     expect(hook.stdout.trim()).toBe('');
@@ -780,6 +826,103 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(sent).toEqual([]);
     expect(spoolLines(cwd)).toEqual([preEnvelope(cwd, 'pre-off')]);
     expect(inboxFiles(cwd)).toEqual([]);
+  });
+
+  it('reads the key only from an OMC_MEMORY_ variable name: any other name gives no configuration, so nothing is sent', () => {
+    const base = ingestEnv('https://ingest.example.com');
+    expect(loadRemoteIngestConfig(base)).not.toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY', OMC_TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'TEST_REMOTE_KEY', TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' })).toBeNull();
+  });
+
+  it('names a refused key variable in the notice, never its value; nothing for an accepted name or the switch off', () => {
+    const base = ingestEnv('https://ingest.example.com');
+    expect(refusedKeyNameNotice(base)).toBeNull();
+    expect(refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_INGEST: '', OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN' })).toBeNull();
+    const refused = refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' });
+    expect(refused).toContain('"GITHUB_TOKEN"');
+    expect(refused).not.toContain('test-remote-key');
+    // A key pasted into the name setting names no variable, so it stays out of the notice.
+    const pasted = refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'pasted-test-value' });
+    expect(pasted).toContain('does not name a variable');
+    expect(pasted).not.toContain('pasted-test-value');
+  });
+
+  // The notice comes from the SessionStart hook: a PostToolUse hook runs asynchronously, so its systemMessage does not reach the user.
+  it('shows the refused key name once per session at SessionStart, never its value, and again after a compact', async () => {
+    const cwd = tempDir('remote-name-');
+    const env = {
+      ...ingestEnv('https://ingest.example.com'),
+      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
+      OMC_TEST_REMOTE_KEY: 'test-remote-key',
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-config-'),
+    };
+    const capture = await runObservation(bashPayload(cwd, 'name-1', 'tu-name-1', 'echo one'), env);
+    expect(capture.status).toBe(0);
+    expect(capture.stdout.trim()).toBe('');
+    const first = await runSessionStart(cwd, 'name-1', 'startup', env);
+    expect(first.status).toBe(0);
+    expect(first.stdout.trim().split('\n')).toHaveLength(1);
+    expect(systemMessageOf(first.stdout)).toContain('OMC_MEMORY_REMOTE_KEY_ENV names "OMC_TEST_REMOTE_KEY"');
+    expect(first.stdout + first.stderr).not.toContain('test-remote-key');
+    const again = await runSessionStart(cwd, 'name-1', 'resume', env);
+    expect(systemMessageOf(again.stdout) ?? '').not.toContain('OMC_MEMORY_REMOTE_KEY_ENV');
+    const compacted = await runSessionStart(cwd, 'name-1', 'compact', env);
+    expect(systemMessageOf(compacted.stdout)).toContain('"OMC_TEST_REMOTE_KEY"');
+    const otherSession = await runSessionStart(cwd, 'name-2', 'startup', env);
+    expect(systemMessageOf(otherSession.stdout)).toContain('"OMC_TEST_REMOTE_KEY"');
+    expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('reports a claimed remote-key-name mark without creating one', () => {
+    const configDir = tempDir('remote-mark-check-config-');
+    expect(advisoryMarkClaimed(configDir, 'mark-check', '', 'remote-key-name')).toBe(false);
+    expect(existsSync(join(configDir, '.session-advisories'))).toBe(false);
+    expect(claimAdvisoryMark(configDir, 'mark-check', '', 'remote-key-name')).toBe(true);
+    expect(advisoryMarkClaimed(configDir, 'mark-check', '', 'remote-key-name')).toBe(true);
+    expect(advisoryMarkClaimed(configDir, '', '', 'remote-key-name')).toBe(false);
+  });
+
+  it('names no variable at SessionStart for a value pasted into the name setting', async () => {
+    const cwd = tempDir('remote-pasted-');
+    const env = {
+      ...ingestEnv('https://ingest.example.com'),
+      OMC_MEMORY_REMOTE_KEY_ENV: 'pasted-test-value',
+      CLAUDE_CONFIG_DIR: tempDir('remote-pasted-config-'),
+    };
+    const hook = await runSessionStart(cwd, 'pasted-1', 'startup', env);
+    expect(hook.status).toBe(0);
+    expect(systemMessageOf(hook.stdout)).toContain('OMC_MEMORY_REMOTE_KEY_ENV does not name a variable');
+    expect(hook.stdout + hook.stderr).not.toContain('pasted-test-value');
+  });
+
+  it('shows no notice at SessionStart for a key name in the OMC_MEMORY_ form, and none while the switch is off', async () => {
+    const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
+    const cwd = tempDir('remote-name-ok-');
+    const accepted = await runSessionStart(cwd, 'name-ok', 'startup', {
+      ...ingestEnv(server.url),
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-ok-config-'),
+    });
+    expect(accepted.status).toBe(0);
+    expect(systemMessageOf(accepted.stdout) ?? '').not.toContain('OMC_MEMORY_REMOTE_KEY_ENV');
+    const capture = await runObservation(bashPayload(cwd, 'name-ok', 'tu-name-ok', 'echo ok'), {
+      ...ingestEnv(server.url),
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-ok-capture-'),
+    });
+    expect(capture.status).toBe(0);
+    expect(server.requests.length).toBe(1);
+
+    const off = await runSessionStart(cwd, 'name-off', 'startup', {
+      OMC_MEMORY_REMOTE_INGEST: '',
+      OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN',
+      GITHUB_TOKEN: 'test-remote-key',
+      OMC_MEMORY_REMOTE_URL: 'https://ingest.example.com',
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-off-config-'),
+    });
+    expect(off.status).toBe(0);
+    expect(systemMessageOf(off.stdout) ?? '').not.toContain('OMC_MEMORY_REMOTE_KEY_ENV');
   });
 
   it('a flush with disableExternalLLM sends nothing to a remote address and leaves the spool as it was', async () => {

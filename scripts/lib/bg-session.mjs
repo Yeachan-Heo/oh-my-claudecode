@@ -116,12 +116,12 @@ export function settingsPathFor({ dir, name }) {
 }
 
 // Writes the settings file of a background session: the `env` block (the role variables, the advisor switch, and extraEnv),
-// plus the hooks and the permissions the caller gives. The file is created with mode 0600 and never overwrites another session's file.
+// plus the hooks, disableAllHooks (written only when the caller gives it), the permissions and the autoMode block (its classifier environment) the caller gives. The file is created with mode 0600 and never overwrites another session's file.
 // JSON.stringify leaves out undefined keys, so a caller without a name gets no OMC_SESSION_NAME.
-export function writeSettings(path, { name, role, coordinator, noAdvisor, extraEnv = {}, hooks, model, permissions }) {
+export function writeSettings(path, { name, role, coordinator, noAdvisor, extraEnv = {}, hooks, disableAllHooks, model, permissions, autoMode }) {
   mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
   const sessionEnv = { OMC_SESSION_ROLE: role, OMC_SESSION_NAME: name, ...(coordinator ? { OMC_SESSION_COORDINATOR: coordinator } : {}), ...(noAdvisor ? { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' } : {}), ...extraEnv };
-  const body = { env: sessionEnv, ...(model ? { model } : {}), ...(hooks ? { hooks } : {}), ...(permissions ? { permissions } : {}) };
+  const body = { env: sessionEnv, ...(model ? { model } : {}), ...(hooks ? { hooks } : {}), ...(disableAllHooks !== undefined ? { disableAllHooks } : {}), ...(permissions ? { permissions } : {}), ...(autoMode ? { autoMode } : {}) };
   writeFileSync(path, JSON.stringify(body, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   return path;
 }

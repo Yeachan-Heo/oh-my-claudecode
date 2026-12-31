@@ -10,7 +10,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { InboundMessage } from "../inbound-router.js";
-import type { InboundHandler } from "./registry.js";
+import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
 const MAX_BODY_BYTES = 256 * 1024;
 /** A message id is remembered this long, so a redelivered webhook is handled once. */
@@ -37,6 +37,8 @@ export interface WebhookChannelOptions {
   port: number;
   /** Sender gate: a message this returns false for is dropped before the handler. */
   allowed(message: InboundMessage): boolean;
+  /** Called with the sender id of each message the gate drops. Only pairing uses it: the message text goes nowhere. */
+  refused?(senderId: string): void;
   onMessage: InboundHandler;
   log: (message: string) => void;
 }
@@ -50,6 +52,22 @@ export interface WebhookChannel {
 /** HMAC-SHA256 as lowercase hex, for platforms that sign with a shared secret. */
 export function hmacSha256Hex(key: string, data: string): string {
   return createHmac("sha256", key).update(data, "utf-8").digest("hex");
+}
+
+/**
+ * The refused hook of a webhook adapter: a sender the gate refuses gets the adapter's pairing code, sent to its owner.
+ * Fire and forget, so the webhook answer does not wait for the send; a failure is logged.
+ */
+export function pairRefusedSender(adapter: PlatformAdapter, log: (line: string) => void): (senderId: string) => void {
+  return (senderId) => {
+    // Loaded here, not imported: pairing.ts reaches this module through inbound.ts and the registry, so a static import is a cycle.
+    import("./pairing.js")
+      .then(({ requestPairing }) => requestPairing(adapter, senderId))
+      .then((result) => {
+        if (result?.success === false) log(`WARN: ${adapter.id} pairing send failed: ${result.error ?? "no reason given"}`);
+      })
+      .catch((error: unknown) => log(`WARN: ${adapter.id} pairing request failed: ${String(error)}`));
+  };
 }
 
 /** Constant-time string equality; unequal lengths are not equal. */
@@ -104,7 +122,7 @@ async function handle(
   options: WebhookChannelOptions,
   seen: SeenKeys,
 ): Promise<void> {
-  const { route, allowed, onMessage, log } = options;
+  const { route, allowed, refused, onMessage, log } = options;
   const url = new URL(request.url ?? "/", "http://localhost");
   if (request.method === "GET" && route.health === true && url.pathname === "/health") return respond(response, 200, "ok");
   if (url.pathname !== route.path) return respond(response, 404);
@@ -130,6 +148,7 @@ async function handle(
   for (const message of messages) {
     if (!allowed(message)) {
       log(`${message.platform} message from a sender outside the allow list ignored`);
+      refused?.(message.senderId);
       continue;
     }
     const key = `${message.platform}:${message.messageId}`;

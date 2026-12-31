@@ -70,11 +70,11 @@ describe('batch engine: writing one target without hard links', () => {
     dir = undefined;
   });
 
-  it('writes the answer once through an exclusive create, never overwrites it, and leaves no temporary file', () => {
+  it.each(['EPERM', 'EISDIR'])('writes the answer once through an exclusive create when linkSync fails with %s, never overwrites it, and leaves no temporary file', (code) => {
     dir = mkdtempSync(join(tmpdir(), 'batch-link-fallback-'));
     fs.linkSync = () => {
-      const error = new Error('operation not permitted');
-      error.code = 'EPERM';
+      const error = new Error(`${code}: operation not permitted`);
+      error.code = code;
       throw error;
     };
     expect(engine.writeTarget(dir, 'out/f.md', 'FIRST')).toBeNull();

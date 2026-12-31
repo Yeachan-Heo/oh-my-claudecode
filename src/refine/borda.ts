@@ -4,7 +4,8 @@
  * (MIT): optional-skills/research/research-paper-writing/references/autoreason-methodology.md.
  * Each ranking gives 3 points to its first label, 2 to the second and 1 to the third. The highest sum wins; a tie
  * that includes A goes to A (the incumbent), and any other tie goes to AB. A panel is 3 rankings, or 7 for the final
- * comparison. The run converges when A wins two rounds in a row, and it stops at 25 rounds.
+ * comparison. The run converges when A wins two rounds in a row, and it stops at 25 rounds. A stopped run still takes
+ * rankings after target_met, rounds, stall or borda-converged; after borda-converged only one final comparison of 7 rankings.
  *
  * A round has two steps. openBordaRound draws the presentation order from a seed and writes it to borda.jsonl before
  * the panel judges, so the order the panel saw is on record. bordaRound records the rankings for that open round by its
@@ -12,12 +13,14 @@
  */
 
 import { randomInt } from 'node:crypto';
-import { BORDA_FILE, appendRow, loadRun, readRows, RefineError, stopRun } from './ledger.js';
+import { BORDA_FILE, appendRow, loadRun, readRows, RefineError, stopRun, type RunRecord, type StopReason } from './ledger.js';
 
 export const BORDA_LABELS = ['A', 'AB', 'B'] as const;
 export type BordaLabel = (typeof BORDA_LABELS)[number];
 export const MAX_BORDA_RUNS = 25;
 export const CONVERGE_AFTER = 2;
+// Stops after which rankings are still read: the loop is over, but the host may record a round or the final comparison.
+const RANKABLE_AFTER_STOP: ReadonlySet<StopReason> = new Set<StopReason>(['target_met', 'rounds', 'stall', 'borda-converged']);
 
 export type BordaSums = Record<BordaLabel, number>;
 
@@ -95,13 +98,21 @@ function openRound(rows: BordaRow[]): BordaOpened | undefined {
   return last?.phase === 'open' ? last : undefined;
 }
 
-function assertRunAccepts(runDir: string, now: Date): void {
+function assertRunAccepts(runDir: string, now: Date): RunRecord {
   const run = loadRun(runDir);
-  if (run.stop) throw new RefineError(run.stop.reason, `run is stopped: ${run.stop.reason}`);
+  if (run.stop && !RANKABLE_AFTER_STOP.has(run.stop.reason)) throw new RefineError(run.stop.reason, `run is stopped: ${run.stop.reason}`);
   if (now.getTime() > Date.parse(run.deadline)) {
     stopRun(runDir, 'time', now);
     throw new RefineError('time', 'run passed its deadline');
   }
+  return run;
+}
+
+// The index of the judged row that converged the run, or -1 unless the run is stopped with borda-converged. That stop is set by
+// the first converged row, so the rows after this index are the only ones a final comparison may follow.
+function convergedIndex(run: RunRecord, rows: BordaRow[]): number {
+  if (run.stop?.reason !== 'borda-converged') return -1;
+  return rows.findIndex((row) => row.phase === 'judged' && row.converged);
 }
 
 /**
@@ -111,7 +122,7 @@ function assertRunAccepts(runDir: string, now: Date): void {
 export function openBordaRound(input: { runDir: string; seed?: number; now?: Date }): BordaOpened {
   const { runDir } = input;
   const now = input.now ?? new Date();
-  assertRunAccepts(runDir, now);
+  const run = assertRunAccepts(runDir, now);
   const rows = readRows<BordaRow>(runDir, BORDA_FILE);
   const open = openRound(rows);
   if (open) {
@@ -121,7 +132,15 @@ export function openBordaRound(input: { runDir: string; seed?: number; now?: Dat
     return open;
   }
   const opened = rows.filter((row) => row.phase === 'open').length;
-  if (opened >= MAX_BORDA_RUNS) throw new RefineError('borda-ceiling', `borda-ceiling: ${MAX_BORDA_RUNS} runs are the maximum`);
+  if (run.stop?.reason === 'borda-converged') {
+    // The final comparison is the one round after convergence; the run ceiling does not apply to it.
+    const converged = convergedIndex(run, rows);
+    if (converged < 0 || rows.length - 1 > converged) {
+      throw new RefineError('borda-converged', 'run is stopped: borda-converged; its final comparison is already recorded');
+    }
+  } else if (opened >= MAX_BORDA_RUNS) {
+    throw new RefineError('borda-ceiling', `borda-ceiling: ${MAX_BORDA_RUNS} runs are the maximum`);
+  }
   const seed = input.seed ?? randomInt(0, 2 ** 31);
   const row: BordaOpened = { phase: 'open', run: opened + 1, seed, order: presentationOrder(seed), at: now.toISOString() };
   appendRow(runDir, BORDA_FILE, row);
@@ -135,12 +154,15 @@ export function openBordaRound(input: { runDir: string; seed?: number; now?: Dat
 export function bordaRound(input: { runDir: string; round: number; ranks: string[][]; now?: Date }): BordaJudged {
   const { runDir, round } = input;
   const now = input.now ?? new Date();
-  assertRunAccepts(runDir, now);
+  const run = assertRunAccepts(runDir, now);
   const rows = readRows<BordaRow>(runDir, BORDA_FILE);
   const open = openRound(rows);
   if (!open || open.run !== round) throw new RefineError('round-not-open', `round ${round} is not open for judging`);
 
   const sums = bordaSums(input.ranks);
+  if (run.stop?.reason === 'borda-converged' && input.ranks.length !== 7) {
+    throw new RefineError('invalid-ranking', 'the final comparison after borda-converged takes 7 rankings');
+  }
   const winner = pickWinner(sums);
   const previous = rows.filter((row): row is BordaJudged => row.phase === 'judged').at(-1);
   const streak = winner === 'A' ? (previous?.streak ?? 0) + 1 : 0;
@@ -156,7 +178,10 @@ export function bordaRound(input: { runDir: string; round: number; ranks: string
     at: now.toISOString(),
   };
   appendRow(runDir, BORDA_FILE, row);
-  if (row.converged) stopRun(runDir, 'borda-converged', now);
-  else if (round >= MAX_BORDA_RUNS) stopRun(runDir, 'borda-ceiling', now);
+  // A run that is already stopped keeps the reason it was stopped with.
+  if (!run.stop) {
+    if (row.converged) stopRun(runDir, 'borda-converged', now);
+    else if (round >= MAX_BORDA_RUNS) stopRun(runDir, 'borda-ceiling', now);
+  }
   return row;
 }

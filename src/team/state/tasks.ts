@@ -9,6 +9,7 @@ import {
   MAX_RECORDED_RETRIES,
   readTaskFailureRecord,
   recordTaskFailure,
+  resolveTaskFailureLimit,
 } from './task-failures.js';
 import type { Dirent } from 'fs';
 import type { TeamTaskStatus } from '../contracts.js';
@@ -191,6 +192,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
   readTeamConfig: (teamName: string, cwd: string) => Promise<{
     workers: Array<{ name: string }>;
     active_recovery?: { recovery_id: string; worker_name: string };
+    task_failure_limit?: number;
   } | null>;
   withTaskClaimLock: <T>(teamName: string, taskId: string, cwd: string, fn: () => Promise<T>) => Promise<{ ok: true; value: T } | { ok: false }>;
   normalizeTask: (task: TeamTask) => TeamTaskV2;
@@ -239,6 +241,17 @@ export async function claimTask(
     if (expectedVersion !== null && v.version !== expectedVersion) return { ok: false as const, error: 'claim_conflict' as const };
     if (v.status === 'in_progress') return { ok: false as const, error: 'claim_conflict' as const };
     if (v.recovery_reservation) return { ok: false as const, error: 'claim_conflict' as const };
+    // Only a team that stored its failure limit refuses a claim; a team without the field claims as before.
+    if (cfg.task_failure_limit !== undefined) {
+      const limit = resolveTaskFailureLimit(cfg.task_failure_limit);
+      if (isTaskBlockedAfterFailures(v, limit)) {
+        return {
+          ok: false as const,
+          error: 'task_blocked_after_failures' as const,
+          reason: `Task ${taskId} failed ${readTaskFailureRecord(v).count} times; the leader decides with omc team retry --override.`,
+        };
+      }
+    }
 
     if (v.status === 'pending' || v.status === 'blocked') {
       if (v.claim) return { ok: false as const, error: 'claim_conflict' as const };
@@ -535,7 +548,7 @@ export type ReopenFailedTaskResult =
  * A reopen that already ran: the task is pending for this worker with no claim, and its
  * newest retry is not older than its newest failure. A repeated request then writes nothing.
  */
-function isReplayedReopen(task: TeamTaskV2, worker: string): boolean {
+export function isReplayedReopen(task: TeamTask, worker: string): boolean {
   if (task.status !== 'pending' || task.owner !== worker || task.claim) return false;
   const record = readTaskFailureRecord(task);
   const lastRetry = record.retries[record.retries.length - 1];

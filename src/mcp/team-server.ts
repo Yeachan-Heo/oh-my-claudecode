@@ -964,7 +964,7 @@ const TOOLS = [
   },
   {
     name: 'omc_run_team_wait',
-    description: '[DEPRECATED] Still runs; prefer monitoring with `omc team status <team-name>`.',
+    description: '[DEPRECATED] Still runs; prefer waiting with `omc team wait <team-name>`.',
     inputSchema: {
       type: 'object' as const,
       properties: {

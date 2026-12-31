@@ -36,8 +36,8 @@ const HELD_UNSAFE = 'unsafe-target';
 const HELD_WRITE = 'write-failed';
 // Holds whose paid answer is kept in the record, so retry can deliver it once the target can be written.
 const STORED_HOLDS = Object.freeze([HELD_CONFLICT, HELD_UNSAFE, HELD_WRITE]);
-// Link errors of a filesystem without hard links: the answer is then written with an exclusive create instead.
-const NO_LINK_CODES = Object.freeze(['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV']);
+// Link errors of a filesystem without hard links (libuv reports FAT and exFAT as EISDIR): the answer is then written with an exclusive create instead.
+const NO_LINK_CODES = Object.freeze(['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV', 'EISDIR']);
 const DELIVERABLE_STOPS = Object.freeze(['end_turn', 'stop_sequence']);
 const TRUNCATING_STOPS = Object.freeze(['max_tokens', 'model_context_window_exceeded']);
 

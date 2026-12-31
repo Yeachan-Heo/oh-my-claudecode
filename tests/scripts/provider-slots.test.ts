@@ -534,10 +534,10 @@ describe('session slots', () => {
     expect(JSON.parse(r.stdout), r.stderr).toEqual({ lockCreates: 0, links: 1 });
   });
 
-  it('a file system without hard links takes the lock by exclusive create and leaves no private file behind', () => {
+  it.each(['EPERM', 'EISDIR'])('a file system without hard links (%s) takes the lock by exclusive create and leaves no private file behind', (code) => {
     const noLink = [
       'const fs = require("node:fs");',
-      'fs.linkSync = () => { const e = new Error("EPERM: simulated file system without hard links"); e.code = "EPERM"; throw e; };',
+      `fs.linkSync = () => { const e = new Error("${code}: simulated file system without hard links"); e.code = "${code}"; throw e; };`,
       'const file = require(process.argv[1]).tryAcquireSlot(process.argv[2], 1);',
       'console.log(JSON.stringify({ taken: Boolean(file) }));',
     ].join('\n');

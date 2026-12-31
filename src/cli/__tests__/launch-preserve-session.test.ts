@@ -69,4 +69,41 @@ describe('omc launch in preserve mode keeps the files of the previous session', 
 
     expect(readFileSync(transcript, 'utf-8')).toBe('{"type":"user"}\n');
   });
+
+  it('a base file without mcpServers removes the servers the last start took and keeps the ones the session added', () => {
+    const configDir = makeConfigDir();
+    const baseJsonPath = join(tempRoot, 'home', '.claude.json');
+    writeFileSync(baseJsonPath, JSON.stringify({ mcpServers: { removed: { command: 'removed-cmd' } } }));
+    const firstRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+    const firstRuntimeJsonPath = join(firstRuntimeDir, '.claude.json');
+    const withSession = JSON.parse(readFileSync(firstRuntimeJsonPath, 'utf-8'));
+    withSession.mcpServers.session = { command: 'session-cmd' };
+    writeFileSync(firstRuntimeJsonPath, JSON.stringify(withSession));
+
+    writeFileSync(baseJsonPath, JSON.stringify({ hasCompletedOnboarding: true }));
+    const secondRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+    const afterSecond = JSON.parse(readFileSync(join(secondRuntimeDir, '.claude.json'), 'utf-8'));
+    expect(Object.keys(afterSecond.mcpServers)).toEqual(['session']);
+
+    const thirdRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+    const afterThird = JSON.parse(readFileSync(join(thirdRuntimeDir, '.claude.json'), 'utf-8'));
+    expect(Object.keys(afterThird.mcpServers)).toEqual(['session']);
+  });
+
+  it('an unreadable base file removes no server and keeps the record of the last start for the next start', () => {
+    const configDir = makeConfigDir();
+    const baseJsonPath = join(tempRoot, 'home', '.claude.json');
+    writeFileSync(baseJsonPath, JSON.stringify({ mcpServers: { base: { command: 'base-cmd' } } }));
+    prepareOmcLaunchConfigDir(configDir);
+
+    writeFileSync(baseJsonPath, '{not json');
+    const brokenRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+    const afterBroken = JSON.parse(readFileSync(join(brokenRuntimeDir, '.claude.json'), 'utf-8'));
+    expect(Object.keys(afterBroken.mcpServers)).toEqual(['base']);
+
+    writeFileSync(baseJsonPath, JSON.stringify({ hasCompletedOnboarding: true }));
+    const restoredRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+    const afterRestored = JSON.parse(readFileSync(join(restoredRuntimeDir, '.claude.json'), 'utf-8'));
+    expect(afterRestored.mcpServers).toEqual({});
+  });
 });

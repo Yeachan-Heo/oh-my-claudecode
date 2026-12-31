@@ -58,10 +58,31 @@ interface ClaimOwner {
   startedAt: string | null;
 }
 
+/** Errno codes of a file system without hard links (exFAT, network shares; libuv reports FAT and exFAT as EISDIR): the claim is created with flag wx there instead. */
+const NO_HARD_LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR'];
+
+/** A claim that is still empty after this pause has no live writer: a writer on a file system without hard links writes it at once. */
+const EMPTY_CLAIM_PAUSE_MS = 100;
+
+/**
+ * Publishes the staged owner at the claim path, failing with EEXIST when the claim is held: a hard link, which makes the claim appear
+ * complete at once. On a file system without hard links the claim is created with flag wx and the owner is written into it.
+ */
+function publishClaim(staging: string, path: string, owner: ClaimOwner): void {
+  try {
+    linkSync(staging, path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === undefined || !NO_HARD_LINK_CODES.includes(code)) throw error;
+    writeFileSync(path, JSON.stringify(owner), { flag: 'wx' });
+  }
+}
+
 /**
  * Claim of a session's turn: .omc/state/acp/<id>.claim, holding the owner (JSON). The owner is written to a private file first and then
- * hard linked to the claim path, so the claim appears complete or not at all (a crash cannot leave an empty claim), and two turns of one
- * session cannot both hold it. A claim is taken over only when its owner is certainly gone (see isClaimStale).
+ * hard linked to the claim path, so the claim appears complete or not at all, and two turns of one session cannot both hold it. Where
+ * the file system has no hard links, the claim is created with flag wx, so an empty claim there is a writer that has not written yet or
+ * one that died first. A claim is taken over only when its owner is certainly gone (see isClaimStale).
  */
 export function claimSessionTurn(cwd: string, id: string): () => void {
   const path = join(acpDir(cwd), `${id}.claim`);
@@ -72,9 +93,19 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
   const staging = `${path}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
   try {
     writeFileSync(staging, JSON.stringify(owner), { flag: 'wx' });
+    // null when the claim is gone. A claim that cannot be read is held by a live owner.
+    const readClaim = (): string | null => {
+      try {
+        return readFileSync(path, 'utf8');
+      } catch (readError) {
+        // Released between the failed publish and this read: the next attempt decides. Any other failure leaves the owner live.
+        if ((readError as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw busy();
+      }
+    };
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        linkSync(staging, path);
+        publishClaim(staging, path, owner);
         return () => {
           try {
             unlinkSync(path);
@@ -84,14 +115,12 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
         };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        let content: string;
-        try {
-          content = readFileSync(path, 'utf8');
-        } catch (readError) {
-          // Released between the failed link and this read: the next attempt decides. Any other failure leaves the owner live.
-          if ((readError as NodeJS.ErrnoException).code === 'ENOENT') continue;
-          throw busy();
+        let content = readClaim();
+        if (content === '') {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, EMPTY_CLAIM_PAUSE_MS);
+          content = readClaim();
         }
+        if (content === null) continue;
         if (!isClaimStale(content)) throw busy();
         try {
           unlinkSync(path);
@@ -113,9 +142,9 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
 
 /**
  * Whether a claim names an owner that is certainly gone: its pid does not run, or it runs with another start identity (the pid was
- * handed to another process). An empty claim names no owner: a claim is linked into place only once it holds its owner, so its writer
- * died first. A bare number is the claim of v5.27.0 to v5.29.1, which held only the pid. A claim that cannot be parsed, a pid that cannot
- * be read, or an identity that cannot be read now, all leave the owner live.
+ * handed to another process). An empty claim names no owner: its writer died before it wrote the owner (claimSessionTurn reads an empty
+ * claim again after a pause first). A bare number is the claim of v5.27.0 to v5.29.1, which held only the pid. A claim that cannot be
+ * parsed, a pid that cannot be read, or an identity that cannot be read now, all leave the owner live.
  */
 function isClaimStale(content: string): boolean {
   if (content.trim() === '') return true;

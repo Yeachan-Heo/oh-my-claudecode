@@ -22,7 +22,7 @@ import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRo
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
-import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
+import { commandAsWritten, unwrapSecretProxy } from './lib/secret-substitute.mjs';
 import { resolveAutoCompactAnchor, resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -1065,6 +1065,18 @@ function clipToolOutputForAnalysis(toolName, output) {
   };
 }
 
+// The text of a tool result that <remember> tags are read from: a string as it is; an object only through the text blocks of its
+// content, never its prompt or other fields.
+function agentResultText(response) {
+  if (typeof response === 'string') return response;
+  const blocks = isRecord(response) ? contentBlocks(response) : null;
+  if (!blocks) return '';
+  return blocks
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
 // Agent output is untrusted text: a remember tag is stored with its source and a frame that says so.
 function framedAgentText(text, source) {
   return `[untrusted agent output from ${source}]\n${text}`;
@@ -1901,7 +1913,7 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue, deliver
  * to the free share of the context window (see pressureStage). (4) The text of the
  * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
  * `contentRules` already matched. (5) The message, now with that text, is masked with the profile of
- * the result, and with the stored literals alone without OMC_REDACT_TOOL_OUTPUT=1. (6) The replacement of the tool result is present only when a cut changed something, or when the masking changed something and the replacement is masked: with the masking on, with a stored literal, or with OMC_COMPRESS_OUTPUT=1 for a tool the compression takes. With OMC_COMPRESS_OUTPUT unset and the masking off, a result that no filter or rule shortens stays as the host sent it. A failure of the
+ * the result, and with the stored literals alone without OMC_REDACT_TOOL_OUTPUT=1. (6) The replacement of the tool result is present only when a cut changed something, or when the masking changed something and the replacement is masked: with the masking on, with a stored literal, or with OMC_COMPRESS_OUTPUT=1 for a tool the compression takes. A stored literal alone (the masking off, no OMC_COMPRESS_OUTPUT=1) builds the replacement from the literals only, so a credential pattern alone is not published. With OMC_COMPRESS_OUTPUT unset and the masking off, a result that no filter or rule shortens stays as the host sent it. A failure of the
  * element tree cut skips it, with a notice and a log row, and the result stays masked as in (1). A failed
  * compression keeps the result as it was, and a failed masking of the result skips the compression and sets no replacement. A failure of the content rules is
  * caught by the caller before this call, which skips them without a notice. A failure of the masking of the result replaces the
@@ -1975,11 +1987,15 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
         }
       } else if (!NO_REPLACE.has(toolName)) {
         const observed = cut(masked.value);
+        // Without the masking switch and without the compression of this tool (OMC_COMPRESS_OUTPUT=1), a stored literal alone builds the
+        // replacement: a change of the credential patterns is then not published. The compression below still runs on the full masked text.
+        const literalOnly = patterns && maskRequired && !redactOn && !compressing;
+        const literal = literalOnly ? redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns: false }) : masked;
         // The masked value replaces the result when masking changed it and the replacement is masked (the masking on, a stored
         // secret literal, or the compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
         const maskReplaces = maskRequired || compressing;
-        const replaces = observed.changed || (masked.changed && maskReplaces);
-        if (replaces) composed.updatedToolOutput = observed.value;
+        const replaces = observed.changed || (literal.changed && maskReplaces);
+        if (replaces) composed.updatedToolOutput = observed.changed ? observed.value : literal.value;
         // A withheld part is logged with the masking on, and also when it is in the replacement with the compression alone.
         if (masked.unscanned > 0 && (redactOn || replaces)) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
       }
@@ -2193,6 +2209,19 @@ async function main() {
         await clearPendingAskForHook(data);
       } catch {
         // Recovery is advisory.
+      }
+    }
+
+    // Open questions (OMC_NOTIFY_OUTBOX=1): the answer to an AskUserQuestion settles its note on the phone. Not part of the recovery switch.
+    if (process.env.OMC_NOTIFY_OUTBOX === '1') {
+      try {
+        const sessionId = data?.session_id || data?.sessionId;
+        if ((data?.tool_name || data?.toolName) === 'AskUserQuestion' && typeof sessionId === 'string' && sessionId) {
+          const { settleAskFromHook } = await import(new URL('./lib/settle-ask.mjs', import.meta.url));
+          settleAskFromHook(sessionId, 'answered');
+        }
+      } catch {
+        // Advisory: a phone note never blocks the hook.
       }
     }
 
@@ -2414,7 +2443,13 @@ async function main() {
       toolName === 'TaskUpdate'
     ) {
       // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
-      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory, toolName);
+      if (!offRecordMarkedSync(sessionId)) {
+        // The tags are read from the masked text of the result (its content blocks), never from the JSON of the whole result.
+        const rememberOutput = process.env.OMC_REDACT_TOOL_OUTPUT === '1' && secretLiterals.length > 0
+          ? maskStoredSecretsWith(agentResultText(rawResponse), secretLiterals, maskHighConfidenceSecrets)
+          : maskSecretLiterals(agentResultText(rawResponse), secretLiterals);
+        processRememberTags(clipToolOutputForAnalysis(toolName, rememberOutput).clipped, directory, toolName);
+      }
     }
 
     let requirementsText = '';
@@ -2465,8 +2500,9 @@ async function main() {
         let backgroundResult = null;
         let backgroundRead = null;
         if (isBashTool) {
-          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the writes and the test are the inner command's.
-          const command = unwrapSecretProxy(typeof toolInput.command === 'string' ? toolInput.command : '');
+          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`, and a secret read runs before it (`OMC_SECRET_X="$(omc secret get ...)" && {`).
+          // commandAsWritten takes both off, so the writes and the test are the command the model wrote, with its secret markers.
+          const command = commandAsWritten(typeof toolInput.command === 'string' ? toolInput.command : '');
           edit = tddFieldsOfBashWrite(command, directory, await rules());
           if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
             const launchText = tddResponseText(rawResponse, clippedToolOutput);
@@ -2545,13 +2581,16 @@ async function main() {
         const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
         discipline.recordDisciplineEvent(writePath, {
           toolName,
-          command: toolInput?.command,
+          // The command as written, so a rewritten secret read and wrapper do not hide the check (see the TDD guard above).
+          command: commandAsWritten(toolInput?.command),
           filePath: toolInput?.file_path ?? toolInput?.notebook_path,
-          // A Bash check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
-          failed: toolName === 'Bash'
+          input: toolInput?.input,
+          // A Bash or PowerShell check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
+          failed: toolName === 'Bash' || toolName === 'PowerShell'
             ? isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput)
             : structuredWriteFailure === true,
-          background: isBackgroundToolInvocation(toolInput),
+          // A check moved to the background (run_in_background, or a backgroundTaskId in the response) has not passed yet.
+          background: isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string',
         });
       }
     } catch { /* never breaks the hook */ }

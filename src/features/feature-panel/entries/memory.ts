@@ -48,6 +48,24 @@ const memory: GroupFile = {
       docs: 'docs/REFERENCE.md#omc-memory-changes-omc_memory_history1',
     },
     {
+      id: 'project-move',
+      group: 'memory',
+      title: 'Notice a moved project folder',
+      summary: 'After you rename or move a project, offer to copy its memory to the new place.',
+      switch: { kind: 'env', env: 'OMC_PROJECT_MOVE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The last path of the project is kept in its .git folder, or in the OMC state directory without git.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'memory-capture',
       group: 'memory',
       title: 'Collect notes from your messages',
@@ -78,7 +96,7 @@ const memory: GroupFile = {
           text: 'Conflicting notes are marked; with newest_wins the older one is removed or superseded.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md#write-guard-omc_memory_guard1',
     },
@@ -139,7 +157,7 @@ const memory: GroupFile = {
           text: 'Writes each queued entry as a file in the publish queue under the OMC state directory.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [
         {
           kind: 'env',
@@ -245,7 +263,7 @@ const memory: GroupFile = {
           text: 'Each rebuild makes one model call per earlier session, which uses your Claude usage.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [{ kind: 'program', anyOf: ['claude'] }],
       docs: 'docs/HOOKS.md',
     },
@@ -753,7 +771,7 @@ const memory: GroupFile = {
       feature: 'memory-capture',
     },
     { kind: 'value', name: 'OMC_MEMORY_MODE', feature: 'memory-capture' },
-    { kind: 'value', name: 'OMC_MEMORY_CONFLICT_POLICY', feature: 'memory-guard' },
+    { kind: 'value', name: 'OMC_MEMORY_CONFLICT_POLICY', feature: 'memory-guard', readByOmc: true },
     {
       kind: 'option',
       name: 'OMC_MEMORY_MMR',
@@ -823,8 +841,8 @@ const memory: GroupFile = {
         },
       ],
     },
-    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', feature: 'memory-publish' },
-    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_EXCLUDE', feature: 'memory-publish' },
+    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', feature: 'memory-publish', readByOmc: true },
+    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_EXCLUDE', feature: 'memory-publish', readByOmc: true },
     { kind: 'value', name: 'OMC_MEMORY_REMOTE_URL', feature: 'memory-remote-ingest' },
     { kind: 'value', name: 'OMC_MEMORY_REMOTE_KEY_ENV', feature: 'memory-remote-ingest' },
     {

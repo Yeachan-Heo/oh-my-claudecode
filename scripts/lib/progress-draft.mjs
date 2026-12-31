@@ -60,6 +60,7 @@ const ROW_KINDS = new Map([
   ['PostToolUse', 'tool'],
   ['Stop', 'end'],
   ['StopFailure', 'error'],
+  ['Interrupt', 'interrupt'],
 ]);
 
 /** The channel stream flags named by OMC_CHANNEL_STREAM; unknown names are ignored. */
@@ -185,7 +186,7 @@ function currentPane(env) {
 
 /**
  * Records one hook event for the channel stream. `event` is the hook event name
- * (UserPromptSubmit, PostToolUse, Stop, StopFailure); other events
+ * (UserPromptSubmit, PostToolUse, Stop, StopFailure, Interrupt); other events
  * and a session id that is not a plain identifier record nothing.
  * Returns true when a row was written.
  */

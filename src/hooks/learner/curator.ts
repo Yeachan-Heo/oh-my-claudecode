@@ -366,8 +366,8 @@ export function moveFile(from: string, to: string): void {
   }
 }
 
-/** Errors from linkSync that mean a hard link is not possible here: another device, or a filesystem without hard links. */
-const NO_HARD_LINK_CODES = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP']);
+/** Errors from linkSync that mean a hard link is not possible here: another device, or a filesystem without hard links (libuv reports FAT and exFAT as EISDIR). */
+const NO_HARD_LINK_CODES = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP', 'EISDIR']);
 
 /**
  * Moves a file without ever replacing an existing destination. A hard link is atomic and refuses an existing file. Where

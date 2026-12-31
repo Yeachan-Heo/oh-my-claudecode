@@ -12,12 +12,17 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSy
 import { dirname, join } from 'path';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { advisorConfig, advisorDir, appendInboxEntry, capBytes, NOTE_MAX_BYTES, readAdvisorState, releaseRunLock, releaseReservation, SEVERITIES, updateAdvisorStateWhenFree, VERDICTS } from './lib/advisor.mjs';
 import { maskSecrets } from './lib/jev-mask.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
+
+const require = createRequire(import.meta.url);
+const { childBinary } = require('./provider/lib/claude-child.cjs');
+const { starterCommand } = require('./provider/lib/settings.cjs');
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const TRANSCRIPT_BYTES = 60 * 1024;
@@ -149,7 +154,7 @@ function failureDetail(stdout, stderr) {
   return maskSecrets([...reason, stderr.trim()].filter(Boolean).join(' ')).slice(0, 200);
 }
 
-function askClaude(prompt, config, directory) {
+export function askClaude(prompt, config, directory) {
   const args = [
     '-p',
     ...(config.model ? ['--model', config.model] : []),
@@ -163,7 +168,11 @@ function askClaude(prompt, config, directory) {
     '--json-schema', JSON.stringify(VERDICT_SCHEMA),
   ];
   return new Promise((resolve, reject) => {
-    const child = spawn(config.claudeBin, args, {
+    // With OMC_ADVISOR_CLAUDE_BIN the given program runs as before. Otherwise the claude binary is found as the provider child call finds it,
+    // and on Windows an npm-installed claude.cmd starts through its script, not through cmd.exe.
+    const explicit = String(process.env.OMC_ADVISOR_CLAUDE_BIN ?? '').trim() !== '';
+    const invocation = explicit ? { file: config.claudeBin, args } : starterCommand(childBinary(process.env), args, { env: process.env });
+    const child = spawn(invocation.file, invocation.args, {
       cwd: directory || undefined,
       env: { ...process.env, DISABLE_OMC: '1', OMC_ADVISOR_CHILD: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],

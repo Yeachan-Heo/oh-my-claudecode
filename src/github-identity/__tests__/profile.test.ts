@@ -151,7 +151,7 @@ describe.skipIf(IS_WINDOWS)('githubIdentity profile', () => {
     const bot = new GitHubProvider(identityProcessEnv(botProfile, identityEnv(botProfile, claudeDir)));
     expect(bot.viewPR(1)?.title).toBe('t');
     expect(logged().at(-1)).toEqual({
-      args: ['pr', 'view', '1', '--json', 'title,headRefName,baseRefName,body,url,author'],
+      args: ['pr', 'view', '1', '--json', 'title,headRefName,baseRefName,body,url,author,isCrossRepository,headRepository,headRepositoryOwner,maintainerCanModify'],
       configDir: join(claudeDir, '.omc', 'gh', 'bot'),
       token: 'bot-token',
     });

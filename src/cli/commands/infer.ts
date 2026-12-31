@@ -42,6 +42,8 @@ const MEDIA_WAIT_MS = 1_800_000;
 const MEDIA_POLL_MS = 500;
 const OUTPUT_LIMIT_BYTES = 10 * 1024 * 1024;
 const ERROR_EXCERPT_CHARS = 300;
+// UTF-8 uses at most 3 bytes per UTF-16 unit, so this window always holds ERROR_EXCERPT_CHARS characters of text.
+const ERROR_EXCERPT_BYTES = 4 * ERROR_EXCERPT_CHARS;
 const MAX_DURATION_SECONDS = 7200;
 const MAX_RESOLUTION_CHARS = 32;
 const MAX_ASPECT_RATIO_CHARS = 16;
@@ -113,8 +115,13 @@ function promptTooLarge(): InferError {
   return new InferError('prompt_too_large', 'the prompt is over 1 MiB (1048576 bytes of UTF-8)');
 }
 
+/** The end of an error text: the reason comes last, after a provider's long settings header. */
 function excerpt(text: string): string {
-  return text.trim().slice(0, ERROR_EXCERPT_CHARS);
+  return text.trim().slice(-ERROR_EXCERPT_CHARS);
+}
+
+function errorTail(bytes: Buffer): string {
+  return excerpt(bytes.subarray(Math.max(0, bytes.length - ERROR_EXCERPT_BYTES)).toString('utf8'));
 }
 
 function textOf(output: Output): string {
@@ -380,10 +387,10 @@ function callProvider(
       stdoutChunks.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBytes < ERROR_EXCERPT_CHARS) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
-      }
+      stderrChunks.push(chunk);
+      stderrBytes += chunk.length;
+      // Only the last bytes reach the error text: drop the oldest chunks while the rest still fills the window.
+      while (stderrBytes - stderrChunks[0].length >= ERROR_EXCERPT_BYTES) stderrBytes -= stderrChunks.shift()!.length;
     });
     child.stdin.on('error', () => undefined);
     child.on('error', (error: NodeJS.ErrnoException) =>
@@ -402,7 +409,7 @@ function callProvider(
           : rejectCall(
               new InferError(
                 'provider_failed',
-                `${binary} exited with code ${code}: ${excerpt(Buffer.concat(stderrChunks).toString('utf8'))}`,
+                `${binary} exited with code ${code}: ${errorTail(Buffer.concat(stderrChunks)) || errorTail(Buffer.concat(stdoutChunks))}`,
               ),
             ),
       ),

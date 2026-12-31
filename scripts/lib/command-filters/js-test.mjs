@@ -9,7 +9,8 @@ import { dropProgressLines } from './grouped.mjs';
 // A passing file line of the default reporter (`✓ src/a.test.ts (3 tests) 12ms`) or a Jest `PASS src/a.test.ts` line.
 const JS_PASS = /^\s*(?:[✓✔√]\s+\S+\s+\(\d+ tests?\b[^)]*\)|PASS\s+\S+)/;
 const JS_SUMMARY = /^\s*(?:Test Files|Tests|Test Suites|Snapshots|Start at|Duration|Time)\b/;
-const GO_NOISE = /^(?:=== (?:RUN|PAUSE|CONT)\s|\s*--- PASS|PASS$|ok\s|\?\s)/;
+// An ok line with a coverage figure (go test -cover without -v) carries the result of its package, so it stays.
+const GO_NOISE = /^(?:=== (?:RUN|PAUSE|CONT)\s|\s*--- PASS|PASS$|ok\s(?!.*coverage:)|\?\s)/;
 const GO_NEXT = /^(?:=== |--- |PASS$|ok\s|\?\s)/;
 const PKG_PROGRESS = /^(?:Progress: |npm (?:http|timing) )/;
 const PKG_NEXT = /^(?:added \d|up to date|removed \d|changed \d|found \d|audited |npm (?:http|timing) )/;

@@ -742,6 +742,22 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('git push origin --all'))).toContain('local_path');
   });
 
+  it('reads the branches of a matching refspec, : or +:, as those of --branches', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git push origin :'))).toContain('local_path');
+    expect(reasonOf(bash('git push origin +:'))).toContain('local_path');
+  });
+
+  it('reads the command behind a wrapper option that takes no value (sudo -n) and behind one that does (nice -n, sudo -nu, time -o, exec -a)', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`sudo -n git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`sudo -nu nobody git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`nice -n 10 git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`time -o /dev/null git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`exec -a x git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash('sudo -n gh issue create --title t --body "/home/ala/x"'))).toContain('local_path');
+  });
+
   it('maps a push to a URL onto the remote with that push URL, and leaves out the refs of a public remote', () => {
     commitNotes('clean\n/home/ala/x\n');
     git(['remote', 'add', 'pub', 'https://github.com/pub/r']);

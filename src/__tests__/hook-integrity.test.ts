@@ -663,13 +663,14 @@ describe('hook integrity baseline and verification', () => {
   // With OMC_STATE_DIR set to <home>/.omc the state root is <home>/.omc/<id> (the id names the repository), so the baseline is reached
   // through a wildcard for the id. A tilde is the home directory, a wildcard names the paths it matches, and a variable the scanner
   // cannot place is refused when the command names .omc or hook-integrity (the state root is not a home directory in every install).
-  const bashGuard = (command: string, env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+  const shellGuard = (toolName: string, command: string, env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
     cwd: plugin,
     encoding: 'utf8',
-    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' }),
+    input: JSON.stringify({ tool_name: toolName, tool_input: { command }, cwd: plugin, session_id: 'sess-1' }),
     timeout: 20000,
     env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), ...env },
   });
+  const bashGuard = (command: string, env: Record<string, string>) => shellGuard('Bash', command, env);
 
   it.each([
     'rm -rf ~/.omc',
@@ -740,6 +741,31 @@ describe('hook integrity baseline and verification', () => {
   ])('pre-tool-enforcer refuses a Bash command that runs omc hook-integrity store: %s', (command) => {
     const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
     expect(run.stdout).toContain('"permissionDecision":"deny"');
+  });
+
+  // PowerShell has no path scanner, so its text is judged by its words: a write cmdlet, a move, a removal or a > or >> redirection that
+  // names the baseline is refused, and so is a move or removal of the whole .omc or .omc/state directory. Monitor is judged as Bash.
+  it.each([
+    ['PowerShell', 'Set-Content -Path "$env:OMC_STATE_DIR/hook-integrity/x.json" -Value 1'],
+    ['PowerShell', 'ri -Recurse $env:OMC_STATE_DIR/hook-integrity'],
+    ['PowerShell', 'echo 1 >> $env:OMC_STATE_DIR/hook-integrity/x.json'],
+    ['PowerShell', 'omc hook-integrity store'],
+    ['PowerShell', 'Remove-Item -Recurse -Force .omc/state'],
+    ['PowerShell', 'Move-Item .omc D:/backup'],
+    ['Monitor', 'omc hook-integrity store'],
+  ])('pre-tool-enforcer refuses a %s command that writes the baseline or its parent: %s', (toolName, command) => {
+    const run = shellGuard(toolName, command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('hook-integrity: the baseline');
+  });
+
+  it.each([
+    'Get-Content .omc/notepad.md',
+    'Set-Content .omc/notepad.md',
+  ])('pre-tool-enforcer lets a PowerShell command on the notepad under .omc pass: %s', (command) => {
+    const run = shellGuard('PowerShell', command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.error).toBeUndefined();
+    expect(run.stdout).not.toContain('"permissionDecision":"deny"');
   });
 
   it('pre-tool-enforcer lets a Bash command read the baseline directory', async () => {

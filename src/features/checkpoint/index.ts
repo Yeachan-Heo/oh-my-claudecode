@@ -14,6 +14,7 @@
  *   refs/omc/ changes at snapshot time). Outside a repository, automatic
  *   checkpoints fall back to a shadow git directory under the OMC state root.
  * - Rollback removes only the files the pre-rollback point holds and the checkpoint lacks, so ignored files and untracked secrets stay.
+ *   A secret file that an automatic point left out stays too, whether it is untracked, tracked or changed now.
  *   It requires --force when the working tree is dirty, because it discards uncommitted work.
  *   Every rollback first records a `pre-rollback` point, so it can be undone.
  * - The `.omc/` state directory is never part of an automatic checkpoint and never removed
@@ -1196,8 +1197,9 @@ export function warmSnapshotIndex(cwd: string, options: WorkPointOptions = {}): 
 
 /**
  * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
- * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
- * under the label. The alias is set by the first call of the turn only. Returns the checkpoint id the turn points to.
+ * point, provided the next pruning keeps that point (see survivesPruning): the turn's alias names that point, which holds the
+ * state the turn started from. Otherwise the point is written under the label. The alias is set by the first call of the turn
+ * only. Returns the checkpoint id the turn points to.
  */
 export function recordTurnPoint(
   cwd: string,
@@ -1210,14 +1212,28 @@ export function recordTurnPoint(
     throw new CheckpointError(`invalid session "${session}" or turn ${turn}`);
   }
   const { repo, exclude, tree } = automaticTree(cwd, label, options);
-  const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
+  const listed = listRefs(repo);
+  const sessionPoints = listed.filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
   const newest = sessionPoints[sessionPoints.length - 1];
-  const point = newest?.tree === tree
+  const point = newest !== undefined && newest.tree === tree && survivesPruning(listed, newest)
     ? newest.sha
     : snapshotCommit(repo, label, { exclude, tree });
   const alias = `${TURN_PREFIX}${session}/${turn}`;
   if (!refExists(repo, alias)) git(repo, ["update-ref", alias, point]);
   return point.slice(0, 12);
+}
+
+/**
+ * Whether the next pruning keeps an automatic point: it lies in the newer half of the kept auto points and is younger than half the
+ * age limit, the bounds recordWorkPoint reuses by. A point outside them can be removed right after a turn names it, and the turn's
+ * alias would then point to nothing.
+ */
+function survivesPruning(listed: readonly RefEntry[], entry: RefEntry): boolean {
+  const { keep, maxAgeMs } = autoCheckpointLimits();
+  // The prefix pruneCheckpoints is called with by the automatic point hook.
+  const auto = listed.filter((candidate) => candidate.label.startsWith("auto "));
+  const newerHalf = auto.slice(Math.max(0, auto.length - Math.floor(keep / 2)));
+  return newerHalf.some((candidate) => candidate.ref === entry.ref) && Date.parse(entry.createdAt) > Date.now() - maxAgeMs / 2;
 }
 
 export interface CheckpointEntry {
@@ -1325,6 +1341,16 @@ function filtersIn(repo: Repo): string[] {
 interface ResolvedCheckpoint {
   readonly sha: string;
   readonly work: boolean;
+  /** Whether the point was taken without the untracked secrets (see leavesSecretsOut). */
+  readonly secretsLeftOut: boolean;
+}
+
+/**
+ * Whether a point was taken without the untracked secret files (see snapshotSecretPath): a work point, an automatic turn point, or a
+ * pre-rollback point. A manual point holds them. Labels are the ones the automatic hooks and the rollback write (see AUTO_TURN_LABEL).
+ */
+function leavesSecretsOut(entry: RefEntry): boolean {
+  return entry.ref.startsWith(WORK_PREFIX) || AUTO_TURN_LABEL.test(entry.label) || entry.label.startsWith("pre-rollback ");
 }
 
 /** Resolve a checkpoint id (a sha prefix) to its commit, see ResolvedCheckpoint. */
@@ -1350,7 +1376,7 @@ function resolveCheckpoint(repo: Repo, checkpointId: string): ResolvedCheckpoint
   if (objectType !== "commit") {
     throw new CheckpointError(`checkpoint "${checkpointId}" is not a valid snapshot`);
   }
-  return { sha: found.sha, work: found.ref.startsWith(WORK_PREFIX) };
+  return { sha: found.sha, work: found.ref.startsWith(WORK_PREFIX), secretsLeftOut: leavesSecretsOut(found) };
 }
 
 /**
@@ -1460,7 +1486,7 @@ interface RestorePlan {
  * Plans a restore of the checkpoint's files in scope over the worktree; `snapshot` holds the files of the pre-rollback point. The plan
  * refuses, naming every offending path, what the restore would overwrite, write through or remove without the pre-rollback point
  * holding it. A file or link where the checkpoint has a directory, and a directory where it has a file, go first when the pre-rollback
- * point holds them, so either way round the restore goes through. Untracked files the checkpoint leaves out (`leftOut`) are never removed:
+ * point holds them, so either way round the restore goes through. Files the checkpoint leaves out (`leftOut`) are never removed:
  * they are listed as kept, and one in the way of the restore refuses it. Nothing is changed here: a refused rollback writes no point.
  */
 function planRestore(
@@ -1482,7 +1508,7 @@ function planRestore(
     if (!inScope(file)) continue;
     const ancestor = firstNonDirectoryAncestor(worktree, file);
     if (ancestor !== undefined) {
-      if (leftOut.has(ancestor)) refused.push(`"${file}" lies under "${ancestor}", which the checkpoint leaves out for its size`);
+      if (leftOut.has(ancestor)) refused.push(`"${file}" lies under "${ancestor}", which the checkpoint leaves out`);
       else if (snapshot.has(ancestor)) remove.add(ancestor);
       else refused.push(`"${file}" lies under "${ancestor}", which is neither a directory nor in the pre-rollback point`);
       continue;
@@ -1545,7 +1571,7 @@ function collectDirectoryInTheWay(
   for (const entry of readdirSync(join(worktree, dir), { withFileTypes: true })) {
     const path = `${dir}/${entry.name}`;
     if (entry.isDirectory()) collectDirectoryInTheWay(worktree, path, snapshot, leftOut, remove, dirs, refused);
-    else if (leftOut.has(path)) refused.push(`"${path}" is in the way of "${dir}" and the checkpoint leaves it out for its size`);
+    else if (leftOut.has(path)) refused.push(`"${path}" is in the way of "${dir}" and the checkpoint leaves it out`);
     else if (snapshot.has(path)) remove.add(path);
     else refused.push(`"${path}" is in the way of "${dir}" and is not in the pre-rollback point (ignored, nested or secret)`);
   }
@@ -1803,8 +1829,8 @@ export interface RollbackOptions {
  *
  * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
  * A full rollback removes the files the pre-rollback point holds and the checkpoint lacks, and nothing else (ignored files, nested repositories and untracked secrets stay)
- * and refuses when the worktree is dirty unless force is set. An untracked file the checkpoint leaves out for its size is never removed
- * and is returned in `kept`. A full rollback also refuses, before anything is written, when a
+ * and refuses when the worktree is dirty unless force is set. A file the checkpoint leaves out, an untracked one for its size or a secret
+ * an automatic point left out, is never removed and is returned in `kept`. A full rollback also refuses, before anything is written, when a
  * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
  * only the listed paths; it refuses a listed path the checkpoint leaves out.
  */
@@ -1839,13 +1865,16 @@ export function rollbackToCheckpoint(
   // secrets out, so only files it holds are ever removed. The `.omc` state is never restored or removed.
   const preTree = snapshotTree(repo, [], "skip", false, true);
   const { checkpoint, snapshot, undecodable } = restoreListings(repo, full, preTree);
-  const leftOut = leftOutOf(repo, point);
+  // An automatic point leaves the untracked secrets out, so a secret file it lacks may have existed before it. Whether it is untracked,
+  // tracked or changed now, the rollback keeps it: it is listed as kept and the restore leaves it alone. A manual point holds its secrets.
+  const secretsKept = point.secretsLeftOut ? [...snapshot].filter((file) => snapshotSecretPath(file) && !checkpoint.has(file)) : [];
+  const leftOut = new Set([...leftOutOf(repo, point), ...secretsKept]);
   const inScope = (file: string): boolean =>
     !file.split("/").includes(".omc") && (targets === undefined || targets.some((target) => within(target.spec, file)));
   for (const target of targets ?? []) {
     if (leftOut.has(target.spec) && !checkpoint.has(target.spec)) {
       throw new CheckpointError(
-        `path "${target.path}" is not in the checkpoint: the point left it out for its size, so a rollback does not touch it; nothing was changed`,
+        `path "${target.path}" is not in the checkpoint: the point left it out (for its size, or as a secret), so a rollback does not touch it; nothing was changed`,
       );
     }
     if (![...checkpoint.keys(), ...snapshot].some((file) => within(target.spec, file) && !file.split("/").includes(".omc"))) {

@@ -146,6 +146,14 @@ describe.skipIf(WINDOWS)('policy adapter', () => {
     expect(result.message).toContain('project or local switch file');
   }, 120_000);
 
+  it('disables a policy of the user file when the working directory is the home directory', async () => {
+    const atHome = createAdapters((): Site => ({ cwd: home, home, omc: [process.execPath, '--import', TSX_LOADER, CLI_ENTRY] })).policy;
+    expect((await atHome.apply('on', { env: commandEnv(), item: POLICY })).ok).toBe(true);
+    const result = await atHome.apply('off', { env: commandEnv(), item: POLICY });
+    expect(result).toEqual({ ok: true, message: 'Disabled in your user switch file.' });
+    expect(atHome.read(POLICY)).toEqual({ state: 'off' });
+  }, 120_000);
+
   it('refuses a name that is not in the catalog without running a command', async () => {
     const result = await adapters().policy.apply('on', { env: commandEnv(), item: 'no-such-policy' });
     expect(result).toEqual({ ok: false, message: 'Unknown policy; nothing was changed.' });

@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { beginEffect, readEffectRecord, sha256Hex } from '../../features/effect-journal/journal.js';
 import type { ToolDef } from '../../mcp/tool-registry.js';
 import { createA2aCancelTool, createA2aSendTool, createA2aStatusTool } from '../../tools/a2a-tools.js';
@@ -33,7 +34,12 @@ interface Fake {
   errorOnSend: boolean;
   /** When set, the send answers with this task id instead of the stored one. */
   taskIdOverride?: string;
+  /** The A2A-Version header of each request, in arrival order; undefined when the request has none. */
+  a2aVersions: (string | undefined)[];
 }
+
+/** The 1.0 method names: a 1.0 agent refuses these unless the request names the version it speaks. */
+const V1_RPC_METHODS = ['SendMessage', 'GetTask', 'CancelTask'];
 
 let root: string;
 let stateDir: string;
@@ -52,6 +58,7 @@ function startFake(): Promise<Fake> {
     cancels: 0,
     cancelIgnored: false,
     errorOnSend: false,
+    a2aVersions: [],
   };
   fake.server.on('request', (req: IncomingMessage, res: ServerResponse) => {
     if (fake.redirectTo) {
@@ -65,8 +72,15 @@ function startFake(): Promise<Fake> {
     });
     req.on('end', () => {
       const rpc = JSON.parse(body) as { id: string; method: string; params: { id?: string; message?: { messageId: string } } };
+      const version = req.headers['a2a-version'];
+      fake.a2aVersions.push(typeof version === 'string' ? version : undefined);
+      if (V1_RPC_METHODS.includes(rpc.method) && version !== '1.0') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: { code: -32600, message: 'A2A-Version 1.0 is required' } }));
+        return;
+      }
       let result: unknown;
-      if (rpc.method === 'message/send') {
+      if (rpc.method === 'message/send' || rpc.method === 'SendMessage') {
         fake.sends++;
         const messageId = rpc.params.message?.messageId ?? '';
         let task = fake.tasks.get(messageId);
@@ -75,11 +89,11 @@ function startFake(): Promise<Fake> {
           fake.tasks.set(messageId, task);
         }
         result = { kind: 'task', id: fake.taskIdOverride ?? task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts };
-      } else if (rpc.method === 'tasks/get') {
+      } else if (rpc.method === 'tasks/get' || rpc.method === 'GetTask') {
         fake.gets++;
         const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
         result = task ? { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts } : undefined;
-      } else if (rpc.method === 'tasks/cancel') {
+      } else if (rpc.method === 'tasks/cancel' || rpc.method === 'CancelTask') {
         fake.cancels++;
         const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
         if (task && !fake.cancelIgnored) task.state = 'canceled';
@@ -93,7 +107,7 @@ function startFake(): Promise<Fake> {
           JSON.stringify(
             failed
               ? { jsonrpc: '2.0', id: rpc.id, error: { code: -32603, message: 'duplicate messageId' } }
-              : { jsonrpc: '2.0', id: rpc.id, result },
+              : { jsonrpc: '2.0', id: rpc.id, result: rpc.method === 'SendMessage' ? { task: result } : result },
           ),
         );
       }, fake.delayMs);
@@ -193,6 +207,40 @@ describe('deliverOnce: delivery and idempotency key', () => {
   });
 });
 
+describe('A2A-Version header on RPC requests', () => {
+  it('sends A2A-Version 1.0 on send, read and cancel to a 1.0 card, which refuses requests without it', async () => {
+    const fake = await startFake();
+    const url = `${fake.baseUrl}/rpc`;
+    const entry = agent(url, { agentCardJson: { name: 'Peer', protocolVersion: '1.0', url } });
+    const key = { agent: entry, idempotencyKey: 'k1', stateDir, env: {} };
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await deliveryStatus(key)).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancelDelivery(key)).toEqual({ status: 'canceled', taskId: 'task-1' });
+    expect(fake.a2aVersions).toEqual(['1.0', '1.0', '1.0', '1.0']);
+    expect(fake.sends).toBe(1);
+    expect(fake.gets).toBe(2);
+    expect(fake.cancels).toBe(1);
+  });
+
+  it('sends A2A-Version 1.0 to a 1.0 card that names no protocolVersion', async () => {
+    const fake = await startFake();
+    const url = `${fake.baseUrl}/rpc`;
+    const entry = agent(url, { agentCardJson: { name: 'Peer', url } });
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(fake.a2aVersions).toEqual(['1.0']);
+  });
+
+  it('sends no A2A-Version header to a pre-1.0 card, on send, read and cancel', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    const key = { agent: entry, idempotencyKey: 'k1', stateDir, env: {} };
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await deliveryStatus(key)).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancelDelivery(key)).toEqual({ status: 'canceled', taskId: 'task-1' });
+    expect(fake.a2aVersions).toEqual([undefined, undefined, undefined, undefined]);
+  });
+});
+
 describe('deliverOnce: address guard', () => {
   it('refuses a plain http endpoint outside the loopback before any record or request', async () => {
     const entry = agent('http://example.com/rpc');
@@ -219,6 +267,32 @@ describe('deliverOnce: remote states', () => {
     fake.artifacts = [];
     const entry = agent(`${fake.baseUrl}/rpc`);
     expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'unclosed', taskId: 'task-1' });
+  });
+});
+
+describe('deliverOnce: A2A 1.0 card with supportedInterfaces', () => {
+  it('sends to the address of its JSONRPC interface and reads the task id from result.task', async () => {
+    const fake = await startFake();
+    const sdkCard = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'a2a-sdk', 'es-empty-capabilities.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    (sdkCard.supportedInterfaces as Record<string, unknown>[])[0]!.url = `${fake.baseUrl}/rpc`;
+    // The address is changed, so the fixture's signature no longer covers the card; no trusted signer is set here.
+    delete sdkCard.signatures;
+    const entry = agent(`${fake.baseUrl}/rpc`, { agentCardJson: sdkCard });
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(fake.sends).toBe(1);
+  });
+
+  it('refuses a non-https interface address as it refuses a card url, before any record or request', async () => {
+    const card = {
+      name: 'Peer',
+      supportedInterfaces: [{ url: 'http://example.com/rpc', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }],
+      capabilities: {},
+    };
+    const entry = agent('http://example.com/rpc', { agentCardJson: card });
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'a2a_url_not_https' });
+    expect(existsSync(join(stateDir, 'effects'))).toBe(false);
   });
 });
 

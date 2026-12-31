@@ -617,6 +617,8 @@ export interface TeamLeaderProcess {
   boot_id: string | null;
   /** PID namespace of the process, or null outside Linux. */
   pid_namespace: string | null;
+  /** Machine id of the host, or null when it is unknown or needs a process to read (macOS). Absent on records written before this field. */
+  machine_id?: string | null;
 }
 
 /** A leader session the team had before the current one. */
@@ -914,7 +916,7 @@ export type TaskReadiness =
 /** Result of claiming a task */
 export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
-  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[]; reason?: string };
+  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable' | 'task_blocked_after_failures'; dependencies?: string[]; reason?: string };
 
 /** Result of transitioning a task status */
 export type TransitionTaskResult =

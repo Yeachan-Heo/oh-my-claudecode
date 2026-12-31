@@ -67,6 +67,9 @@ export declare const CLAIM_LEASE_MS: number;
 
 export declare function sharedProjectDir(directory: string): string;
 
+/** `cd <directory> && <command>`, or `cd <directory>; <command>` on win32; the directory is quoted when it has other characters. */
+export declare function cdCommand(directory: string, command: string, platform?: string): string;
+
 /** An open ask. session_id and agent_id are null until the PostToolUse of the ask_later call stamps the owner. */
 export interface AskRecord {
   ask_id: string;

@@ -214,7 +214,7 @@ describe('session link', () => {
     const found = findSessionForPane(omcRoot, '%7', TEST_TMUX_SOCKET);
     expect(found).toEqual({
       ok: true,
-      link: { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
+      link: { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-b', transcriptPath: '/t/b.jsonl', cwd: '/unused' },
     });
   });
 

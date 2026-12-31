@@ -372,6 +372,55 @@ describe('runtime-v2 PR flow wiring', () => {
     expect(manifest.task_failure_limit).toBe(5);
   });
 
+  // An unset or invalid variable stores no field, so the team counts the default limit and its claims are not refused by a stored limit.
+  it.each([
+    ['unset', undefined],
+    ['invalid', 'x'],
+    ['out-of-range', '101'],
+  ] as const)('stores no task failure limit when OMC_TEAM_TASK_FAILURE_LIMIT is %s', async (label, value) => {
+    vi.stubEnv('OMC_TEAM_TASK_FAILURE_LIMIT', value);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    // A team name is cut to 30 characters (sanitizeTeamName), so the name stays short enough to find its state directory.
+    const teamName = `limit-${label}`;
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const stateDir = join(cwd, '.omc', 'state', 'team', teamName);
+    const config = JSON.parse(await readFile(join(stateDir, 'config.json'), 'utf8')) as Record<string, unknown>;
+    const manifest = JSON.parse(await readFile(join(stateDir, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    expect(config).not.toHaveProperty('task_failure_limit');
+    expect(manifest).not.toHaveProperty('task_failure_limit');
+  });
+
+  // 0 is a valid explicit value: it is stored, and it turns the limit off.
+  it('stores 0 from OMC_TEAM_TASK_FAILURE_LIMIT in config.json and manifest.json', async () => {
+    vi.stubEnv('OMC_TEAM_TASK_FAILURE_LIMIT', '0');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const teamName = 'task-failure-limit-0';
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const stateDir = join(cwd, '.omc', 'state', 'team', teamName);
+    const config = JSON.parse(await readFile(join(stateDir, 'config.json'), 'utf8')) as { task_failure_limit?: number };
+    const manifest = JSON.parse(await readFile(join(stateDir, 'manifest.json'), 'utf8')) as { task_failure_limit?: number };
+    expect(config.task_failure_limit).toBe(0);
+    expect(manifest.task_failure_limit).toBe(0);
+  });
+
   // Without config.json the team config is rebuilt from the manifest alone: both readers must keep the switch.
   it('reads the track-record switch from the manifest when config.json is gone', async () => {
     vi.stubEnv('OMC_TEAM_TRACK_RECORD', '1');

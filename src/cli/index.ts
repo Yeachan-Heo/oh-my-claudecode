@@ -132,6 +132,7 @@ import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { registerMemoryChangesCommand } from './commands/memory-changes.js';
+import { registerMemoryRelocateCommand } from './commands/memory-relocate.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
@@ -272,6 +273,9 @@ import { registerTermCommand } from './commands/term.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { voiceCommand } from './commands/voice-serve.js';
+import { phoneCommand } from './commands/phone.js';
+import { createClaudeDriver } from '../phone/drivers/claude.js';
+import { bridgeAccess } from '../phone/drivers/bridge-access.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
 import { commitmentsCommand } from './commands/commitments.js';
@@ -291,6 +295,7 @@ import { ledgerQueryCommand, ledgerStatusCommand, ledgerVerifyCommand } from './
 import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
 import { relayCommand } from './commands/relay.js';
 import { addConfigSchema } from './config-schema.js';
+import { suggestCommand } from './command-typo.js';
 
 hardenWindowsExeSearch();
 
@@ -369,6 +374,15 @@ async function defaultAction() {
   // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
   if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
     console.error(`error: unknown command '${args[0]}'`);
+    process.exit(1);
+  }
+
+  // A single word close to a command name is a mistyped command, not a prompt for Claude.
+  const visibleNames = program.createHelp().visibleCommands(program).flatMap((command) => [command.name(), ...command.aliases()]);
+  const suggestion = suggestCommand(args, [...visibleNames, 'help']);
+  if (suggestion) {
+    console.error(`error: unknown command '${args[0]}'. Did you mean 'omc ${suggestion}'?`);
+    console.error(`To start Claude with this word as the prompt, run: omc launch ${args[0]}`);
     process.exit(1);
   }
 
@@ -2192,6 +2206,7 @@ registerMemoryBundleCommands(memoryCmd);
 registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 registerMemoryChangesCommand(memoryCmd);
+registerMemoryRelocateCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd
@@ -3809,15 +3824,19 @@ prCmd
 
 const attention = program
   .command('attention')
-  .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
+  .description('List the sessions and OMC items that wait for you (replies need OMC_ATTENTION=1)')
   .option('--json', 'Print the queue as JSON')
   .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
+  .option('--agents', 'Show every Claude session and team worker by directory, with its state')
+  .addOption(new Option('--exclude-off-record', 'With --agents: leave out the sessions switched off-record and count them').hideHelp())
   .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
   .action(async (options) => {
     const { attentionCommand } = await import('./commands/attention.js');
     const result = await attentionCommand({
       json: options.json ?? false,
       all: options.all ?? false,
+      agents: options.agents ?? false,
+      excludeOffRecord: options.excludeOffRecord ?? false,
       refreshCache: options.refreshCache ?? false,
     });
     console.log(result.stdout);
@@ -4500,6 +4519,7 @@ if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 if (trackerSwitchOn(process.env)) program.addCommand(trackerCommand());
 program.addCommand(toolsCommand());
 program.addCommand(voiceCommand());
+program.addCommand(phoneCommand({ driver: createClaudeDriver({ starter: 'claude', access: bridgeAccess }) }));
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(buildPolicyCommand());

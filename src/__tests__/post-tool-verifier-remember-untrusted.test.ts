@@ -14,6 +14,8 @@ const SESSION = 'post-tool-verifier-remember-untrusted';
 const OLD_PRIORITY = 'OLD PRIORITY FACT kept by the user';
 const AGENT_PRIORITY = 'NEW PRIORITY FROM AGENT OUTPUT';
 const AGENT_NOTE = 'AGENT WORKING NOTE';
+const PROMPT_NOTE = 'PROMPT ONLY NOTE FROM THE CALLER';
+const MULTI_NOTE = 'first line "quoted"\nsecond line';
 
 type NotepadModule = {
   initNotepad: (directory: string) => boolean;
@@ -39,7 +41,7 @@ async function loadNotepad(): Promise<NotepadModule> {
 }
 
 // The verifier as the hook starts it, after a Task call whose output carries remember tags.
-function runVerifierAfterTask(repo: string, output: string) {
+function runVerifierAfterTask(repo: string, output: unknown) {
   const payload = JSON.stringify({
     session_id: SESSION,
     cwd: repo,
@@ -83,5 +85,27 @@ describe('remember tags from agent output', () => {
     expect(content, 'agent text must be stored').toContain(AGENT_NOTE);
     expect(content, 'stored agent text must name its source').toContain('untrusted agent output from Task');
     expect(content, 'stored agent text must be framed as untrusted content').toMatch(/untrusted/i);
+  }, 30_000);
+
+  it('a remember tag that only the prompt of an object result carries stays out of the notepad', async () => {
+    const { dir, notepad } = await repoWithPriority('object-prompt-only');
+    runVerifierAfterTask(dir, {
+      prompt: `<remember>${PROMPT_NOTE}</remember>`,
+      content: [{ type: 'text', text: `done\n<remember>${AGENT_NOTE}</remember>` }],
+    });
+    const content = notepad.readNotepad(dir) ?? '';
+    expect(content, 'the agent text must be stored').toContain(AGENT_NOTE);
+    expect(content, 'the prompt of the result must not be stored').not.toContain(PROMPT_NOTE);
+  }, 30_000);
+
+  it('a multi-line note from the content text keeps its line ends and quotes', async () => {
+    const { dir, notepad } = await repoWithPriority('object-multi-line');
+    runVerifierAfterTask(dir, {
+      prompt: 'remember tags',
+      content: [{ type: 'text', text: `done\n<remember>${MULTI_NOTE}</remember>` }],
+    });
+    const content = notepad.readNotepad(dir) ?? '';
+    expect(content, 'the note must keep its real line end and quotes').toContain(MULTI_NOTE);
+    expect(content, 'the note must not hold escaped quotes').not.toContain(String.raw`first line \"quoted\"`);
   }, 30_000);
 });

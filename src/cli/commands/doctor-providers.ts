@@ -10,7 +10,6 @@
  * whatever it finds; a config that cannot be loaded exits 1, as `omc doctor team-routing` does.
  */
 
-import { spawnSync } from 'node:child_process';
 import { resolveExternalModel } from '../../team/stage-router.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -21,7 +20,7 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
 import { apiKeyIsSet } from './jev-status.js';
 import { codexDiscoveryTimeoutMs, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
-import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
+import { probeCli, probeTeamCli, runResolvedCli, type CliProbeResult } from '../../team/cli-detection.js';
 import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
 import { parseJsonc } from '../../utils/jsonc.js';
 import {
@@ -84,11 +83,7 @@ export function versionBelow(version: string, floor: string): boolean {
 
 /** Login state of claude from `claude auth status`: exit 0 is logged in (JSON), anything else is not. */
 function claudeAuth(path: string): string {
-  const run = spawnSync(path, ['auth', 'status'], {
-    encoding: 'utf8',
-    timeout: AUTH_TIMEOUT_MS,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const run = runResolvedCli(path, ['auth', 'status'], AUTH_TIMEOUT_MS);
   if (run.error || run.signal) return 'unknown';
   if (run.status !== 0) return 'none';
   try {
@@ -109,7 +104,8 @@ function cliAuth(provider: TeamRoleProvider, probe: CliProbeResult): string {
       if (existsSync(join(homedir(), '.codex', 'auth.json'))) return 'oauth';
       return nonEmpty(process.env.OPENAI_API_KEY) ? 'env_key' : 'none';
     case 'cursor':
-      return nonEmpty(process.env.CURSOR_API_KEY) ? 'env_key' : 'none';
+      // cursor-agent keeps its own login (`cursor-agent login`), which is not read here, so an unset key is not 'none'.
+      return nonEmpty(process.env.CURSOR_API_KEY) ? 'env_key' : 'unknown';
     default:
       // The login state of gemini, grok and antigravity is not known from their documentation yet.
       return 'unknown';

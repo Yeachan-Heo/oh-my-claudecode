@@ -256,11 +256,13 @@ export async function resolveSecret(
 }
 
 function runSecretCommand(command: string, env: NodeJS.ProcessEnv): Promise<string> {
-  const [file, args] = process.platform === 'win32'
-    ? ['cmd', ['/d', '/s', '/c', command]]
+  const windows = process.platform === 'win32';
+  // cmd /s strips the outer pair of quotes; the command is passed verbatim so Node does not escape the quotes inside it.
+  const [file, args] = windows
+    ? ['cmd', ['/d', '/s', '/c', `"${command}"`]]
     : ['/bin/sh', ['-c', command]];
   return new Promise((resolve, reject) => {
-    execFile(file, args, { env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true }, (error, stdout) => {
+    execFile(file, args, { env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true, windowsVerbatimArguments: windows }, (error, stdout) => {
       if (error) {
         // The command text is not echoed: it may contain a secret.
         reject(new Error(`!command for a secret value failed (exit ${String(error.code ?? 'unknown')})`));

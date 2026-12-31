@@ -5,6 +5,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { checkOutwardEntry } from './guard.js';
 import {
   listPublishQueue,
   publishQueueDir,
@@ -55,7 +56,11 @@ export interface DrainReport {
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. */
+/**
+ * Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. Each attempt passes the entry
+ * through checkOutwardEntry first. A refusal about the entry itself skips it with a reason, and the sink does not see it. A refusal about
+ * the publisher's state (an off-record session, an unreadable store or rules file) stops the sink, and the entry stays queued.
+ */
 export async function drainPublishQueue(project: string, sinks: PublishSink[], options: DrainOptions = {}): Promise<DrainReport> {
   const sleep = options.sleep ?? defaultSleep;
   const log = options.log ?? (line => console.error(line));
@@ -85,7 +90,7 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
         Object.assign(entry, patch);
         atomicWriteFileSync(join(dir, name), `${JSON.stringify(entry)}\n`);
       };
-      const outcome = await publishWithRetry(sink, entry, maxRetries, sleep, log, progress);
+      const outcome = await publishWithRetry(project, sink, entry, maxRetries, sleep, log, progress);
       if (outcome.kind === 'stop') {
         report.stopped[sink.name] = outcome.reason;
         log(`[memory-publish] ${sink.name} stopped: ${outcome.reason}; the remaining entries stay queued`);
@@ -112,6 +117,7 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
 }
 
 async function publishWithRetry(
+  project: string,
   sink: PublishSink,
   entry: PublishEntry,
   maxRetries: number,
@@ -120,7 +126,19 @@ async function publishWithRetry(
   progress: PublishProgress,
 ): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'stop'; reason: string }> {
   for (let attempt = 0; ; attempt++) {
-    const result = await sink.publish(entry, progress);
+    // Asked again on every attempt: a session switched off-record or a store that stops reading while the drain runs holds the sink from
+    // its next attempt on, and a source switched off-record skips the entry from then on.
+    const check = checkOutwardEntry(project, entry);
+    if ('refusal' in check) {
+      if (check.refusal.kind === 'transient') return { kind: 'stop', reason: check.refusal.reason };
+      log(`[memory-publish] ${sink.name} skipped ${entry.key}: ${check.refusal.reason}`);
+      if (sink.name === 'notion' && entry.notionPage !== undefined) {
+        // The page was not finished: 'pending' means its create call was in flight, so the page under the key may exist in Notion.
+        log(`[memory-publish] notion left the page of ${entry.key} unfinished: ${entry.notionPage}`);
+      }
+      return { kind: 'skip' };
+    }
+    const result: PublishResult = await sink.publish(check.entry, progress);
     if (result.kind === 'done') return { kind: 'done' };
     if (result.kind === 'stop') return { kind: 'stop', reason: result.reason };
     if (result.kind === 'skip') {

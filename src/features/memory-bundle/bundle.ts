@@ -131,8 +131,9 @@ function splitFrontmatter(text: string): { block: string; body: string } {
   return { block: text.slice(4, end), body: text.slice(end + 5) };
 }
 
-const TOP_LINE = /^([A-Za-z][A-Za-z0-9_-]*):(?: (.*))?$/;
-const NESTED_LINE = /^ {2}([A-Za-z][A-Za-z0-9_-]*): (.*)$/;
+// The `s` flag lets `.` match U+2028 and U+2029, which JSON.stringify writes as they are and which `.` would not match.
+const TOP_LINE = /^([A-Za-z][A-Za-z0-9_-]*):(?: (.*))?$/s;
+const NESTED_LINE = /^ {2}([A-Za-z][A-Za-z0-9_-]*): (.*)$/s;
 
 export interface ParsedDocument {
   data: Record<string, unknown>;

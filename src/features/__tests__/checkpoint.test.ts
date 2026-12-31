@@ -493,6 +493,42 @@ describe("rollback across swapped entry types and links, refusals that name path
     for (const name of names.slice(3)) expect(held).not.toContain(name);
   });
 
+  const automaticPoints: Array<[string, (dir: string) => string]> = [
+    ["a work point", (dir) => {
+      recordWorkPoint(dir, "work s/a in r: before Bash");
+      return listCheckpoints(dir)[0].id;
+    }],
+    ["a turn point", (dir) => recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: before the edit")],
+  ];
+  for (const [name, takePoint] of automaticPoints) {
+    it(`keeps a secret file that ${name} did not hold, tracked and changed since, with its content`, () => {
+      const dir = makeRepo();
+      writeFileSync(join(dir, "credentials.json"), '{"token":"fake-value"}\n');
+      const id = takePoint(dir);
+      git(dir, ["add", "credentials.json"]);
+      commit(dir, "track credentials");
+      writeFileSync(join(dir, "credentials.json"), '{"token":"edited"}\n');
+
+      const result = rollbackToCheckpoint(dir, id, true);
+
+      expect(readFileSync(join(dir, "credentials.json"), "utf8")).toBe('{"token":"edited"}\n');
+      expect(result.kept).toContain("credentials.json");
+    });
+  }
+
+  it("still removes a file that a manual point lacks, when it is tracked now", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "manual");
+    writeFileSync(join(dir, "credentials.json"), "created later\n");
+    git(dir, ["add", "credentials.json"]);
+    commit(dir, "track credentials");
+
+    const result = rollbackToCheckpoint(dir, id, true);
+
+    expect(existsSync(join(dir, "credentials.json"))).toBe(false);
+    expect(result.kept).toEqual([]);
+  });
+
   it("removes the copies of killed snapshots older than ten minutes, and nothing else", () => {
     const dir = makeRepo();
     const gitDir = join(dir, ".git");
@@ -1068,6 +1104,67 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
     expect(() => checkpointIdForTurn(dir, 1)).toThrow(/--session[\s\S]*s-old[\s\S]*s-new/);
     expect(checkpointIdForTurn(dir, 1, { session: "s-new" })).toBe(newer);
     expect(checkpointIdForTurn(dir, 1, { session: "s-old" })).toBe(older);
+  });
+
+  /** Runs `run` with the given environment variables set, and restores the previous values afterwards. */
+  function withEnv(values: Record<string, string>, run: () => void): void {
+    const previous = Object.fromEntries(Object.keys(values).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, values);
+    try {
+      run();
+    } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  it("writes a new turn point for an unchanged tree when the session's newest point is older than the age limit", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const older = recordTurnPoint(dir, "s1", 1, "auto t1 s1/main: task");
+    // Dates have one-second resolution: wait so the older point is past a zero age limit.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+
+    let newer = "";
+    withEnv({ OMC_AUTO_CHECKPOINT_DAYS: "0" }, () => {
+      newer = recordTurnPoint(dir, "s1", 2, "auto t2 s1/main: task");
+    });
+    expect(newer).not.toBe(older);
+    expect(checkpointIdForTurn(dir, 2)).toBe(newer);
+
+    // The alias of turn 2 names the point that is kept: the older point is the one removed.
+    expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 50, maxAgeMs: 0 })).toBe(1);
+    expect(checkpointIdForTurn(dir, 2)).toBe(newer);
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(["auto t2 s1/main: task"]);
+  });
+
+  it("writes a new turn point for an unchanged tree when the session's newest point is outside the newer half of the kept points", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const first = recordTurnPoint(dir, "s1", 1, "auto t1 s1/main: task");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    // Dates have one-second resolution: wait so the points are told apart by age order.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    recordTurnPoint(dir, "s2", 1, "auto t1 s2/main: task");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    recordTurnPoint(dir, "s3", 1, "auto t1 s3/main: task");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+
+    // The tree is the one of `first`, but with 2 kept points only the newest of the three is in the newer half.
+    let second = "";
+    withEnv({ OMC_AUTO_CHECKPOINT_KEEP: "2" }, () => {
+      second = recordTurnPoint(dir, "s1", 2, "auto t2 s1/main: task");
+    });
+    expect(second).not.toBe(first);
+    expect(checkpointIdForTurn(dir, 2)).toBe(second);
+
+    // The alias of turn 2 still names an existing point after pruning: the point it names is the newest and is kept.
+    expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 2, maxAgeMs: Number.MAX_SAFE_INTEGER })).toBe(2);
+    expect(checkpointIdForTurn(dir, 2)).toBe(second);
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(["auto t1 s3/main: task", "auto t2 s1/main: task"]);
   });
 });
 

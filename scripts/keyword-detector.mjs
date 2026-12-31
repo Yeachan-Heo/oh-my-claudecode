@@ -3282,6 +3282,15 @@ async function main() {
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('UserPromptSubmit', data), () => {});
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
+    // Open questions (OMC_NOTIFY_OUTBOX=1): a new prompt drops the idle notes this session queued. Not part of the recovery switch.
+    if (process.env.OMC_NOTIFY_OUTBOX === '1' && typeof sessionId === 'string' && sessionId) {
+      try {
+        const { dropQueuedIdle } = await import(new URL('./lib/settle-ask.mjs', import.meta.url));
+        dropQueuedIdle(sessionId);
+      } catch {
+        // Advisory: a queued note never blocks a prompt.
+      }
+    }
     // Turn start for the interrupted-session scan. Gated like recoverEnabled() in lib/session-recover.mjs, so no git probe runs without it.
     if (process.env.OMC_RECOVER === '1') {
       try {

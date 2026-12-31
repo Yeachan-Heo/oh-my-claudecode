@@ -77,12 +77,13 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
 }
 
 /**
- * The directory the adapter process starts in. npx runs a built-in adapter from its working directory and reads that directory's
- * node_modules/.bin and .npmrc, so a built-in adapter starts in the home directory. A project command starts in the project. The
- * session directory goes over the protocol either way; with no project directory (doctor) the caller's default applies.
+ * The directory the adapter process starts in. npx runs an adapter from its working directory and reads that directory's
+ * node_modules/.bin and .npmrc, so only a project command starts in the project, the one origin the repo's files can supply. A
+ * built-in or user-config adapter starts in the home directory. The session directory goes over the protocol either way; with no
+ * project directory (doctor) the caller's default applies.
  */
 export function adapterStartDir(spec: AcpAgentSpec, projectCwd: string | undefined, home: string): string | undefined {
-  return spec.origin === 'default' ? home : projectCwd;
+  return spec.origin === 'project' ? projectCwd : home;
 }
 
 /**
