@@ -35,6 +35,14 @@ describe('paneActivityText', () => {
     expect(paneActivityText(frame.replace('? for shortcuts', '41% context left'), 'codex')).toBe(early);
   });
 
+  it.each([['is empty', '❯  '], ['holds a draft', '❯ a']])('ignores the HUD below a framed Claude input box that %s', (_name, prompt) => {
+    const frame = readFileSync(join(FRAMES_ROOT, 'claude/2.1.142/idle-gutter.txt'), 'utf8').trimEnd().replace(/❯ {2}/u, prompt);
+    expect(frame).toContain(`│ ${prompt}`);
+    const screen = (hud: string): string => `${frame}\n${hud}\nrow 2\nrow 3\nrow 4`;
+    expect(paneActivityText(screen('HUD 58%'), 'claude')).toBe(paneActivityText(screen('HUD 41%'), 'claude'));
+    expect(paneActivityText(screen('HUD 41%'), 'claude')).toContain('Welcome to Claude Code');
+  });
+
   it('ignores the HUD below a Claude input box that holds a draft', () => {
     const rule = '─'.repeat(40);
     const screen = (hud: string): string => ['⏺ Done', rule, '❯ a draft', rule, hud, 'row 2', 'row 3', 'row 4'].join('\n');
