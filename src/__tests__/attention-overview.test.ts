@@ -428,7 +428,7 @@ describe('omc attention: the command', () => {
       source: 'host',
       kind: 'permission',
       severity: 'high',
-      waiting_on: 'permission prompt',
+      waiting_on: 'user',
       session_id: 's1',
       location: '/home/me/shop',
       started_at: null,
