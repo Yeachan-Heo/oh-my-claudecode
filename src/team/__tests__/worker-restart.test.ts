@@ -322,13 +322,159 @@ describe('updateWorkerLaunch', () => {
       config: config({ workers: [worker({ launch_descriptor: containerDescriptor() })] }),
       stateRevision: 4,
     });
-    vi.mocked(assertHostRecordedLaunch).mockImplementationOnce(() => {
-      throw new Error('team_container_launch_unrecorded: team/worker-1');
-    });
+    // The old descriptor and the change are both checked, and neither is recorded.
+    vi.mocked(assertHostRecordedLaunch)
+      .mockImplementationOnce(() => {
+        throw new Error('team_container_launch_unrecorded: team/worker-1');
+      })
+      .mockImplementationOnce(() => {
+        throw new Error('team_container_launch_unrecorded: team/worker-1');
+      });
 
     expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: containerDescriptor() }))
       .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
     expect(recordContainerLaunch).not.toHaveBeenCalled();
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+  });
+});
+
+describe('updateWorkerLaunch against the host launch registry', () => {
+  const OLD = containerDescriptor();
+  const NEW = { ...containerDescriptor(), args: ['run', '--name', 'y'] };
+  const TAMPERED = { ...containerDescriptor(), args: ['run', '--privileged', '--name', 'x'] };
+  const HOST = descriptor();
+  let registry: WorkerLaunchDescriptor | undefined;
+
+  // Models the record of one worker: a container launch must equal the recorded one, and a host launch needs a record
+  // only once the registry holds one, as in the real check.
+  beforeEach(() => {
+    registry = OLD;
+    vi.mocked(recordContainerLaunch).mockImplementation((_cwd, _team, _worker, launch) => {
+      registry = launch;
+    });
+    vi.mocked(assertHostRecordedLaunch).mockImplementation((launch) => {
+      if (launch.binary !== '/usr/bin/docker' && registry === undefined) return;
+      if (registry === undefined || JSON.stringify(registry) !== JSON.stringify(launch)) {
+        throw new Error('team_container_launch_unrecorded: team/worker-1');
+      }
+    });
+  });
+
+  afterEach(() => {
+    vi.mocked(assertHostRecordedLaunch).mockReset();
+    vi.mocked(recordContainerLaunch).mockReset();
+  });
+
+  function configWithWorker(launch: WorkerLaunchDescriptor | undefined): void {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({
+      config: config({ workers: [worker({ launch_descriptor: launch })] }),
+      stateRevision: 4,
+    });
+  }
+
+  it('a failed commit followed by a successful one ends with the registry on the new launch', async () => {
+    configWithWorker(OLD);
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW })).toEqual({ ok: true });
+    expect(registry).toEqual(NEW);
+  });
+
+  it('three failed commits end with stale_state_revision and the registry back on the old launch', async () => {
+    configWithWorker(OLD);
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'stale_state_revision' });
+    expect(registry).toEqual(OLD);
+  });
+
+  it('a commit that throws ends with config_commit_failed and the registry back on the old launch', async () => {
+    configWithWorker(OLD);
+    vi.mocked(saveTeamConfigAtRevision).mockRejectedValue(new Error('disk full'));
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'config_commit_failed' });
+    expect(registry).toEqual(OLD);
+  });
+
+  it('a block found by the next attempt ends with the registry back on the old launch', async () => {
+    vi.mocked(readRevisionedTeamConfig)
+      .mockResolvedValueOnce({ config: config({ workers: [worker({ launch_descriptor: OLD })] }), stateRevision: 4 })
+      .mockResolvedValueOnce({
+        config: config({ workers: [worker({ launch_descriptor: OLD })], active_recovery: { phase: 'ready' } as TeamRecoveryAttempt }),
+        stateRevision: 4,
+      });
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(registry).toEqual(OLD);
+  });
+
+  it('a config whose old launch is recorded by an earlier crashed call commits the new launch', async () => {
+    registry = NEW;
+    configWithWorker(OLD);
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(true);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW })).toEqual({ ok: true });
+    expect(registry).toEqual(NEW);
+    const [savedConfig] = vi.mocked(saveTeamConfigAtRevision).mock.calls[0]!;
+    expect(savedConfig.workers[0]!.launch_descriptor).toEqual(NEW);
+  });
+
+  it('a tampered config launch is refused with no registry write and no commit', async () => {
+    registry = OLD;
+    configWithWorker(TAMPERED);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(registry).toEqual(OLD);
+  });
+
+  it('a different old launch found by a later attempt is checked again and refused', async () => {
+    vi.mocked(readRevisionedTeamConfig)
+      .mockResolvedValueOnce({ config: config({ workers: [worker({ launch_descriptor: OLD })] }), stateRevision: 4 })
+      .mockResolvedValueOnce({ config: config({ workers: [worker({ launch_descriptor: TAMPERED })] }), stateRevision: 5 });
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
+    expect(saveTeamConfigAtRevision).toHaveBeenCalledTimes(1);
+    expect(registry).toEqual(OLD);
+  });
+
+  it('a host old launch is written back to the registry when the update fails after the container record', async () => {
+    registry = undefined;
+    configWithWorker(HOST);
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'stale_state_revision' });
+    expect(registry).toEqual(HOST);
+  });
+
+  it('a host old launch that a start could not run is left alone when the update fails', async () => {
+    registry = OLD;
+    configWithWorker(HOST);
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'stale_state_revision' });
+    expect(registry).toEqual(NEW);
+  });
+
+  it('a failing registry restore does not replace the update result', async () => {
+    configWithWorker(OLD);
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
+    vi.mocked(recordContainerLaunch).mockImplementation((_cwd, _team, _worker, launch) => {
+      if (JSON.stringify(launch) === JSON.stringify(OLD)) throw new Error('disk full');
+      registry = launch;
+    });
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+      .toEqual({ ok: false, error: 'stale_state_revision' });
   });
 });
