@@ -1797,6 +1797,10 @@ const internal: GroupFile['internal'] = [
     reason: 'Set by the team launch for each worker to team/worker; the guards and the team API read it.',
   },
   {
+    name: 'OMC_TEAM_WORKER_TRANSPORT',
+    reason: 'Read by scripts/provider-state-hook.mjs: acp leaves the worker provider state to the ACP host, so the hook writes nothing. No file in src sets it.',
+  },
+  {
     name: 'OMC_TEAM_WORKTREE_PATH',
     reason: 'Set by the team launch for each worker to its worktree; the advisor and the provider settings read it.',
   },

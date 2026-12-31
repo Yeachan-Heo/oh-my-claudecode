@@ -343,7 +343,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       };
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       const runArgs = descriptor.args.slice(0, descriptor.args.indexOf('img:1'));
-      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'OMC_WORKER_LAUNCH_ATTEMPT_ID', 'ANTHROPIC_API_KEY']) {
+      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_WORKER_AGENT_TYPE', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'OMC_WORKER_LAUNCH_ATTEMPT_ID', 'ANTHROPIC_API_KEY']) {
         expect(runArgs.filter((arg, index) => arg === name && runArgs[index - 1] === '-e'), name).toHaveLength(1);
       }
       expect(descriptor.args.some((arg) => arg.includes('OMC_TEAM_STATE_ROOT='))).toBe(false);
