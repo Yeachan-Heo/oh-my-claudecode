@@ -1478,6 +1478,16 @@ const settings: SettingEntry[] = [
     effects: [],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_LEADER_DRAFT_GUARD',
+    feature: 'team-runtime',
+    title: 'Keep your draft from team messages',
+    summary: 'With OMC_TEAM_MAIL_RETRY=1, a team message waits while you have unsent text in the leader panel.',
+    switch: { kind: 'env', env: 'OMC_TEAM_LEADER_DRAFT_GUARD', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS',
     feature: 'team-runtime',

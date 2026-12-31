@@ -129,6 +129,11 @@ import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
+import { mailRetryEnabled } from "./mailbox-reasons.js";
+import {
+  alertBlockedLeader,
+  type LeaderBlockReason,
+} from "./leader-wait-alert.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);
@@ -1575,6 +1580,8 @@ export async function invokeDirectMailboxEffect(
         identity: tmuxServerIdentity,
         lockWaitMs: options.retry ? PANE_LOCK_SHORT_WAIT_MS : PANE_LOCK_WAIT_MS,
         serverIdentityDependencies: dependencies.serverIdentityDependencies,
+        protectDraft:
+          target.recipientRole === "leader" && leaderDraftGuardEnabled(),
       });
       return directMailboxEffectFromGuarded(
         result,
@@ -4416,6 +4423,11 @@ const INPUT_SUBMIT_ATTEMPTS = 2;
 const PANE_LOCK_WAIT_MS = 5_000;
 const PANE_LOCK_SHORT_WAIT_MS = 1_000;
 const PASTED_TEXT_MARKER = "[Pasted text";
+/** A leader send that finds a draft runs again this many times, each after the pane lock is released. */
+const DRAFT_RETRY_LIMIT = 4;
+const DRAFT_RETRY_WAIT_MS = 1_000;
+/** A leader message that has waited this long gets one notice, once per wait. */
+const LEADER_ALERT_AFTER_MS = 600_000;
 
 /** SHA-256 of the text with all whitespace removed: the form in which a pane input field is compared. */
 function paneInputHash(text: string): string {
@@ -4457,6 +4469,93 @@ function setTypedHash(
 }
 
 /**
+ * Whether the leader draft guard is on. It holds a leader message only while mail retry sends it later;
+ * OMC_TEAM_LEADER_DRAFT_GUARD=0 turns it off.
+ */
+function leaderDraftGuardEnabled(): boolean {
+  return mailRetryEnabled() && process.env.OMC_TEAM_LEADER_DRAFT_GUARD !== "0";
+}
+
+/** The hash of the field when it is styled and holds `typed` with more text added by a person. */
+function humanAdditionHash(field: PaneInputField, typed: string): string | undefined {
+  if (field.kind !== "text" || !field.styled) return undefined;
+  if (!inputFieldHolds(field, typed) || inputFieldIsExactly(field, typed)) return undefined;
+  return paneInputHash(field.text);
+}
+
+/**
+ * The hash of the field when it is styled text that is neither `text` nor the text OMC typed last: someone's
+ * unsent draft. A placeholder reads as empty, so it is not one.
+ */
+function draftHash(
+  field: PaneInputField,
+  text: string,
+  typedSha256: string | undefined,
+): string | undefined {
+  if (field.kind !== "text" || !field.styled || inputFieldIsExactly(field, text)) return undefined;
+  const hash = paneInputHash(field.text);
+  return hash === typedSha256 ? undefined : hash;
+}
+
+/** Replaces the `wait` of the pane record and keeps its typed hash. Neither left: the record is removed. */
+function setPaneWait(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  wait: PaneInputRecord["wait"],
+): void {
+  const previous = readPaneInputRecord(identity, paneId);
+  if (previous?.wait === undefined && wait === undefined) return;
+  const next: PaneInputRecord = { schema_version: 1, server_pid: identity.server_pid };
+  if (previous?.typed_sha256 !== undefined) next.typed_sha256 = previous.typed_sha256;
+  if (wait !== undefined) next.wait = wait;
+  writePaneInputRecord(identity, paneId, next);
+}
+
+/**
+ * Records under the pane input lock why a leader message waits. The same reason and draft keep the start of the wait
+ * and its notice; anything else starts a new wait. Returns the reason when the wait is old enough for its one notice,
+ * which the caller sends after the lock is released.
+ */
+function setLeaderWait(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  reason: LeaderBlockReason,
+  draftSha256: string | undefined,
+): LeaderBlockReason | undefined {
+  const previous = readPaneInputRecord(identity, paneId)?.wait;
+  const kept =
+    previous?.reason === reason && previous.draft_sha256 === draftSha256 ? previous : undefined;
+  const nowIso = new Date().toISOString();
+  const wait: NonNullable<PaneInputRecord["wait"]> = {
+    reason,
+    since: kept?.since ?? nowIso,
+  };
+  if (draftSha256 !== undefined) wait.draft_sha256 = draftSha256;
+  if (kept?.alerted_at !== undefined) wait.alerted_at = kept.alerted_at;
+  if (kept?.stash_tried_at !== undefined) wait.stash_tried_at = kept.stash_tried_at;
+  const notify =
+    wait.alerted_at === undefined && Date.now() - Date.parse(wait.since) >= LEADER_ALERT_AFTER_MS;
+  if (notify) wait.alerted_at = nowIso;
+  setPaneWait(identity, paneId, wait);
+  return notify ? reason : undefined;
+}
+
+/** The wait a refused or held leader send leaves in the record. Other outcomes leave the record as it is. */
+function recordLeaderWait(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  result: GuardedInputResult,
+): LeaderBlockReason | undefined {
+  if (result.kind === "not_attempted" && result.reason === "pane_in_copy_mode")
+    return setLeaderWait(identity, paneId, "pane_in_copy_mode", undefined);
+  if (result.kind === "not_attempted" && result.reason === "leader_draft_pending" && result.draftSha256 !== undefined)
+    return setLeaderWait(identity, paneId, "leader_draft_pending", result.draftSha256);
+  if (result.kind === "held" && result.draftSha256 !== undefined)
+    return setLeaderWait(identity, paneId, "leader_draft_pending", result.draftSha256);
+  return undefined;
+}
+
+/**
  * Whether `typed` is still waiting in the field after Enter: our text is in it, a paste placeholder is,
  * or it is unchanged from `before`. Enter has not taken it yet.
  */
@@ -4482,6 +4581,7 @@ async function submitTypedText(
   identity: TmuxServerIdentity,
   serverIdentityDependencies: TmuxServerIdentityDependencies | undefined,
   typed: string,
+  protectDraft: boolean,
 ): Promise<GuardedInputResult> {
   for (let round = 1; round <= INPUT_SUBMIT_ATTEMPTS; round++) {
     // The typed text is on the input line now: a numbered line that echoes it is not a choice dialog.
@@ -4495,6 +4595,9 @@ async function submitTypedText(
       return { kind: "uncertain", cause: "returned_false" };
     if (blockReason) return { kind: "held" };
     const before = await readInputField(paneId, identity);
+    // A person added text to ours in the field: Enter would send their text too.
+    const addition = protectDraft ? humanAdditionHash(before, typed) : undefined;
+    if (addition !== undefined) return { kind: "held", draftSha256: addition };
     const enter = await runGuardedNativeTmuxCommand(
       identity,
       tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
@@ -4524,8 +4627,14 @@ type GuardedInputResult =
   | {
       kind: "not_attempted";
       reason: PaneInputBlockReason | "pane_input_busy" | "leader_draft_pending";
+      /** With `leader_draft_pending`: the hash of the draft in the field. */
+      draftSha256?: string;
     }
-  | { kind: "held" }
+  | {
+      kind: "held";
+      /** When a person added text to ours: the hash of the whole field. */
+      draftSha256?: string;
+    }
   | { kind: "uncertain"; cause: "returned_false" | "threw" };
 
 type TypeAndSubmitRequest = DirectMailboxEffectOptions & {
@@ -4534,6 +4643,8 @@ type TypeAndSubmitRequest = DirectMailboxEffectOptions & {
   identity: TmuxServerIdentity;
   lockWaitMs: number;
   serverIdentityDependencies?: TmuxServerIdentityDependencies;
+  /** Leader panel: hold the text while a draft or a person's added text is in the field. */
+  protectDraft?: boolean;
 };
 
 /** The steps of one guarded input. They run while the pane's input lock is held. */
@@ -4541,6 +4652,7 @@ async function typeAndSubmitSteps(
   request: TypeAndSubmitRequest,
 ): Promise<GuardedInputResult> {
   const { paneId, text, identity, serverIdentityDependencies } = request;
+  const protectDraft = request.protectDraft === true;
   const blockReason = await paneInputBlockReason(
     paneId,
     identity,
@@ -4550,15 +4662,19 @@ async function typeAndSubmitSteps(
   let field = await readInputField(paneId, identity);
   const recordHash = readPaneInputRecord(identity, paneId)?.typed_sha256;
   const typedHash = paneInputHash(text);
-  if (inputFieldIsExactly(field, text))
-    return submitTypedText(paneId, identity, serverIdentityDependencies, text);
+  if (inputFieldIsExactly(field, text)) {
+    if (protectDraft) setPaneWait(identity, paneId, undefined);
+    return submitTypedText(paneId, identity, serverIdentityDependencies, text, protectDraft);
+  }
   if (request.mode === "submit_only") {
     // Our text with more in the field, or a paste placeholder, belongs to someone else: Enter would send it too.
     if (
       field.kind === "text" &&
       (field.text.includes(PASTED_TEXT_MARKER) || inputFieldHolds(field, text))
-    )
-      return { kind: "held" };
+    ) {
+      const addition = protectDraft ? humanAdditionHash(field, text) : undefined;
+      return addition === undefined ? { kind: "held" } : { kind: "held", draftSha256: addition };
+    }
     if (recordHash === typedHash) {
       // An unreadable field may still hold our text: Enter could submit something else.
       if (field.kind === "unknown") return { kind: "held" };
@@ -4579,11 +4695,17 @@ async function typeAndSubmitSteps(
       identity,
       serverIdentityDependencies,
       field.text,
+      protectDraft,
     );
     if (residue.kind !== "submitted")
       return { kind: "not_attempted", reason: "pane_input_busy" };
     field = await readInputField(paneId, identity);
   }
+  // Someone's unsent draft: nothing is typed, so the text stays out of the field until it is gone.
+  const draft = protectDraft ? draftHash(field, text, recordHash) : undefined;
+  if (draft !== undefined)
+    return { kind: "not_attempted", reason: "leader_draft_pending", draftSha256: draft };
+  if (protectDraft && field.kind !== "unknown") setPaneWait(identity, paneId, undefined);
   setTypedHash(identity, paneId, typedHash);
   const literal = await runGuardedNativeTmuxCommand(
     identity,
@@ -4604,28 +4726,45 @@ async function typeAndSubmitSteps(
     field = await readInputField(paneId, identity);
     if (field.kind === "unknown" || inputFieldHolds(field, text)) break;
   }
-  return submitTypedText(paneId, identity, serverIdentityDependencies, text);
+  return submitTypedText(paneId, identity, serverIdentityDependencies, text, protectDraft);
 }
 
-/** Types `text` into the pane's input field and submits it, under the pane's input lock. */
+/**
+ * Types `text` into the pane's input field and submits it, under the pane's input lock. A leader send that finds a
+ * draft, without `retry`, runs again after the lock is released, up to DRAFT_RETRY_LIMIT times.
+ */
 async function typeAndSubmitGuarded(
   request: TypeAndSubmitRequest,
 ): Promise<GuardedInputResult> {
-  const outcome = await withPaneInputLock(
-    request.identity.socket_path,
-    request.paneId,
-    request.lockWaitMs,
-    async () => {
-      const result = await typeAndSubmitSteps(request);
-      // A submitted text leaves no hash for the next text to take for residue.
-      if (result.kind === "submitted")
-        setTypedHash(request.identity, request.paneId, undefined);
-      return result;
-    },
-  );
-  return outcome === PANE_INPUT_BUSY
-    ? { kind: "not_attempted", reason: "pane_input_busy" }
-    : outcome;
+  const retriesDraft = request.protectDraft === true && request.retry !== true;
+  for (let run = 0; ; run += 1) {
+    const outcome = await withPaneInputLock(
+      request.identity.socket_path,
+      request.paneId,
+      request.lockWaitMs,
+      async () => {
+        const result = await typeAndSubmitSteps(request);
+        // A submitted text leaves no hash for the next text to take for residue.
+        if (result.kind === "submitted")
+          setTypedHash(request.identity, request.paneId, undefined);
+        if (request.protectDraft !== true) return { result, notify: undefined };
+        if (result.kind === "submitted")
+          setPaneWait(request.identity, request.paneId, undefined);
+        return {
+          result,
+          notify: recordLeaderWait(request.identity, request.paneId, result),
+        };
+      },
+    );
+    if (outcome === PANE_INPUT_BUSY)
+      return { kind: "not_attempted", reason: "pane_input_busy" };
+    if (outcome.notify !== undefined) await alertBlockedLeader(outcome.notify);
+    const drafted =
+      outcome.result.kind === "not_attempted" &&
+      outcome.result.reason === "leader_draft_pending";
+    if (!retriesDraft || !drafted || run >= DRAFT_RETRY_LIMIT) return outcome.result;
+    await sleep(DRAFT_RETRY_WAIT_MS);
+  }
 }
 
 export type PaneInputBlockReason =
@@ -5954,6 +6093,7 @@ export async function injectToLeaderPane(
       text: prefixed,
       identity: tmuxServerIdentity,
       lockWaitMs: PANE_LOCK_WAIT_MS,
+      protectDraft: leaderDraftGuardEnabled(),
     });
     return result.kind === "submitted";
   }
