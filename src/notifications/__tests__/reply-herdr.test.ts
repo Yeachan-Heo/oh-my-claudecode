@@ -62,6 +62,7 @@ import {
   createMinimalDaemonEnv,
   injectReplyIntoHerdrPane,
 } from "../reply-listener.js";
+import { saveReplyText } from "../reply-text-file.js";
 
 const config = {
   includePrefix: true,
@@ -257,6 +258,7 @@ describe("injectReplyIntoHerdrPane and the reply file", () => {
 
   it("types one line with the path of a file that holds the whole long multi-line reply", async () => {
     const text = ["Pierwsza linia: zażółć gęślą jaźń", "b".repeat(600), "- `$(x)` \\ \"koniec\"", ""].join("\n");
+    const expectedPath = saveReplyText(join(projectDir, ".omc", "inbox", "replies"), text);
 
     await expect(
       injectReplyIntoHerdrPane(PANE, text, "discord", config, mappingWith({ projectPath: projectDir })),
@@ -264,9 +266,25 @@ describe("injectReplyIntoHerdrPane and the reply file", () => {
 
     const prompt = promptSent();
     expect(prompt).not.toMatch(/[\r\n]/);
+    expect(pathIn(prompt)).toBe(expectedPath);
+    expect(prompt).toBe(`[reply:discord] [message: ${expectedPath}] The user's message is in this file. Read all of it before you answer.`);
+    expect(readFileSync(expectedPath)).toEqual(Buffer.from(text, "utf-8"));
+  });
+
+  it("passes the complete reply-file path even when the limit is shorter than the path", async () => {
+    const text = "x".repeat(600);
+    const shortConfig = { ...config, maxMessageLength: 20 } as unknown as Parameters<typeof injectReplyIntoHerdrPane>[3];
+
+    await expect(
+      injectReplyIntoHerdrPane(PANE, text, "discord", shortConfig, mappingWith({ projectPath: projectDir })),
+    ).resolves.toBe(true);
+
+    const prompt = promptSent();
     const path = pathIn(prompt);
-    expect(path.startsWith(join(projectDir, ".omc", "inbox", "replies"))).toBe(true);
-    expect(readFileSync(path)).toEqual(Buffer.from(text, "utf-8"));
+    expect(path.startsWith(join(projectDir, ".omc", "inbox", "replies", "reply-"))).toBe(true);
+    expect(path).toMatch(/reply-[0-9a-f]{16}\.txt$/);
+    expect(prompt).not.toContain("x".repeat(21));
+    expect(readFileSync(path, "utf-8")).toBe(text);
   });
 
   it("saves a mapping without projectPath to the global reply directory, and the line names that file", async () => {
