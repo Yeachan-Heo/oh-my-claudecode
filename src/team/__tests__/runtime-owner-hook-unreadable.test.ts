@@ -57,7 +57,7 @@ vi.mock('node:fs', async (importOriginal) => {
 import {
   inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup,
 } from '../runtime-owner-process-tree.js';
-import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxBootId, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
 const DEAD_OWNER_PID = 2_147_483_647;
@@ -441,13 +441,9 @@ while True:
     }
   }, 20_000);
 
+  /** Start `git checkout`, in a shell that owns the session if `owned`, and wait until its hook has left and hidden itself. */
   // A process that really hides (PR_SET_DUMPABLE=0) also looks unreadable to the test files that run at the same time.
-  it.each([
-    ['is the hook file, also after Git has ended', 'hook', false],
-    ['is a program that the hook became, while Git waits for it', 'helper', false],
-    ['is the hook file with its own terminal, also after Git has ended', 'hook', true],
-    ['is a program with its own terminal that the hook became, while Git waits for it', 'helper', true],
-  ])('waits for a process that hides its directory and environment and %s', async (_name, kind, terminal) => {
+  async function startHiddenHook(kind: string, terminal: boolean, owned = false) {
     const root = tempDir('omc-hidden-root-');
     const outside = tempDir('omc-hidden-outside-');
     const pidFile = join(outside, 'pid');
@@ -474,7 +470,9 @@ while True:
       writeFileSync(hook, `#!/bin/sh\nexec python3 '${join(root, 'helper.py')}'\n`);
     }
     chmodSync(hook, 0o755);
-    const gitChild = track(spawn('git', [...identity, 'checkout', '-b', 'next'], { cwd: root, env, stdio: 'ignore' }));
+    const gitChild = track(owned
+      ? spawn('sh', ['-c', 'git checkout -b next; sleep 60'], { cwd: root, env, stdio: 'ignore', detached: true })
+      : spawn('git', [...identity, 'checkout', '-b', 'next'], { cwd: root, env, stdio: 'ignore' }));
     const gitEnded = new Promise((done) => gitChild.once('exit', done));
     let pid = 0;
     await waitFor(() => {
@@ -489,6 +487,16 @@ while True:
     expect(readLinuxProcStat(pid)?.tty !== 0).toBe(terminal);
     fault.environDenied.add(pid);
     fault.cwdDenied.add(pid);
+    return { root, pid, gitChild, gitEnded };
+  }
+
+  it.each([
+    ['is the hook file, also after Git has ended', 'hook', false],
+    ['is a program that the hook became, while Git waits for it', 'helper', false],
+    ['is the hook file with its own terminal, also after Git has ended', 'hook', true],
+    ['is a program with its own terminal that the hook became, while Git waits for it', 'helper', true],
+  ])('waits for a process that hides its directory and environment and %s', async (_name, kind, terminal) => {
+    const { root, pid, gitChild, gitEnded } = await startHiddenHook(kind, terminal);
     const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
     const inspect = () => inspectServiceOwnerGroup(DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], 'outside-instance');
     const waits = async (): Promise<void> => {
@@ -509,5 +517,21 @@ while True:
     process.kill(pid, 'SIGKILL');
     await gitEnded;
     await waitFor(() => inspect().status === 'stopped');
+  }, 30_000);
+
+  it('does not end a live owner while its Git waits for a hidden program that the hook became', async () => {
+    const { root, pid, gitChild: owner, gitEnded: ownerEnded } = await startHiddenHook('helper', false, true);
+    const ticks = readLinuxProcStat(owner.pid!)!.startTicks;
+    const terminate = (deadlineMs: number) => terminateServiceOwnerProcessGroup(
+      owner.pid!, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`, deadlineMs, [root], 'outside-instance',
+    );
+
+    await expect(terminate(500)).resolves.toBe('unknown');
+    expect(owner.signalCode).toBeNull();
+    expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
+
+    process.kill(pid, 'SIGKILL');
+    await expect(terminate(5_000)).resolves.toBe('terminated');
+    await ownerEnded;
   }, 30_000);
 });

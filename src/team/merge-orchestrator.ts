@@ -88,6 +88,7 @@ import {
 } from './merge-tip-refs.js';
 import { isReplayOf } from './rebase-copy.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
+import { isSameReflogFile, leaderReflogFileId } from './leader-reflog-file.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -154,8 +155,16 @@ interface RetiredBaseEvidence {
   completed?: boolean;
   /** The commit the rebase targeted, also when it is not in the leader. Absent when it could not be read. */
   target?: string;
+  /** The leader's reflog file when a scratch merge started. Once Git replaced it, it cannot show that nothing was published. */
+  leaderLog?: string;
   /** Scratch merge retired before this rebase: its publication must be checked before any base is restored. */
-  mergeRetired?: { originalSha: string; ontoSha: string };
+  mergeRetired?: MergeFence;
+}
+
+type MergeFence = Pick<RetiredBaseEvidence, 'originalSha' | 'ontoSha' | 'leaderLog'>;
+
+function mergeFenceOf({ originalSha, ontoSha, leaderLog }: RetiredBaseEvidence): MergeFence {
+  return { originalSha, ontoSha, ...(leaderLog ? { leaderLog } : {}) };
 }
 
 interface PendingRegistrationBase {
@@ -262,16 +271,18 @@ function isPendingRegistrationBase(value: unknown): value is PendingRegistration
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Partial<RetiredBaseEvidence>;
-  const fence = candidate.mergeRetired as { originalSha?: unknown; ontoSha?: unknown } | undefined;
+  const fence = candidate.mergeRetired as { originalSha?: unknown; ontoSha?: unknown; leaderLog?: unknown } | undefined;
   const fenceOk = fence === undefined || (fence !== null && typeof fence === 'object' && !Array.isArray(fence)
     && typeof fence.originalSha === 'string' && OBJECT_SHA.test(fence.originalSha)
-    && typeof fence.ontoSha === 'string' && OBJECT_SHA.test(fence.ontoSha));
+    && typeof fence.ontoSha === 'string' && OBJECT_SHA.test(fence.ontoSha)
+    && (fence.leaderLog === undefined || typeof fence.leaderLog === 'string'));
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
     && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)
     && typeof candidate.ontoSha === 'string' && OBJECT_SHA.test(candidate.ontoSha)
     && (candidate.kind === undefined || candidate.kind === 'rebase' || candidate.kind === 'merge')
     && (candidate.observed === undefined || typeof candidate.observed === 'boolean')
     && (candidate.completed === undefined || typeof candidate.completed === 'boolean')
+    && (candidate.leaderLog === undefined || typeof candidate.leaderLog === 'string')
     && (candidate.target === undefined || (typeof candidate.target === 'string' && OBJECT_SHA.test(candidate.target)))
     && fenceOk;
 }
@@ -1334,7 +1345,7 @@ export async function startMergeOrchestrator(
         || (earlier?.incomplete === true && saved === earlier.evidence);
       if (replaceRetired) {
         const fence = saved?.kind === 'merge'
-          ? { originalSha: saved.originalSha, ontoSha: saved.ontoSha }
+          ? mergeFenceOf(saved)
           : saved?.mergeRetired;
         const adopted: RetiredBaseEvidence = fence ? { ...evidence, mergeRetired: fence } : evidence;
         entry.retiredBase = adopted;
@@ -2179,7 +2190,7 @@ export async function startMergeOrchestrator(
       ontoSha?: string;
       observedOnto?: string;
       target?: string;
-      mergeRetired?: { originalSha: string; ontoSha: string };
+      mergeRetired?: MergeFence;
       /** The leader tip seen with `originalSha`, when no rebase was seen. */
       leaderSha?: string;
     },
@@ -2469,7 +2480,7 @@ export async function startMergeOrchestrator(
         originalSha: evidence.originalSha,
         ontoSha: evidence.ontoSha,
         leaderSha: evidence.ontoSha,
-        mergeRetired: { originalSha: evidence.originalSha, ontoSha: evidence.ontoSha },
+        mergeRetired: mergeFenceOf(evidence),
       },
       workerSha,
       leaderSha,
@@ -2558,9 +2569,10 @@ export async function startMergeOrchestrator(
    * A reflog entry whose commit object was pruned (verified with git cat-file, not a read error) cannot prove
    * publication either. Entries older than the retirement snapshot ontoSha cannot have published this worker
    * after retirement, so a pruned old tip is normal gc and is skipped. A pruned candidate newer than ontoSha is
-   * real doubt and stays inconclusive (throws) so missing evidence never authorizes restoring the base.
+   * real doubt and stays inconclusive (throws) so missing evidence never authorizes restoring the base. So is a reflog
+   * that Git has rewritten since a scratch merge started: the publication can have been expired from it without a gap.
    */
-  function workerWasPublishedAndRemoved(evidence: { originalSha: string; ontoSha: string }, leaderSha: string): boolean {
+  function workerWasPublishedAndRemoved(evidence: MergeFence, leaderSha: string): boolean {
     const entries = gitOutput(
       config.repoRoot,
       'reflog',
@@ -2590,6 +2602,9 @@ export async function startMergeOrchestrator(
         continue;
       }
       if (matched) return true;
+    }
+    if (evidence.leaderLog && !isSameReflogFile(evidence.leaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName))) {
+      throw new Error('leader reflog was rewritten and cannot prove the worker was not published');
     }
     return false;
   }
@@ -2753,7 +2768,7 @@ export async function startMergeOrchestrator(
                 other.rebase.onto = candidateOnto;
                 const saved = other.retiredBase ?? other.rebase.evidence;
                 const fence = saved?.kind === 'merge'
-                  ? { originalSha: saved.originalSha, ontoSha: saved.ontoSha }
+                  ? mergeFenceOf(saved)
                   : saved?.mergeRetired;
                 if (pendingBase) {
                   const next: RetiredBaseEvidence = {
@@ -3090,11 +3105,13 @@ export async function startMergeOrchestrator(
             if (config.instanceId) {
               const previousRetired = entry.retiredBase;
               if (entry.baseSha) {
+                const leaderLog = leaderReflogFileId(config.repoRoot, leaderBranchName);
                 const evidence: RetiredBaseEvidence = {
                   baseSha: entry.baseSha,
                   originalSha: workerSha,
                   ontoSha: tips.leaderSha,
                   kind: 'merge',
+                  ...(leaderLog ? { leaderLog } : {}),
                 };
                 entry.retiredBase = evidence;
                 try {

@@ -70,7 +70,7 @@ const OWNER_SCAN_PASSES = 25;
 function scanLinuxOwnerGroup(
   groupId: number | null,
   settled: Set<string>,
-  scanState: { ownUnreadable: boolean },
+  scanState: { ownUnreadable: boolean; blocking?: boolean },
   fencedHooks?: FencedOwnerHookContext,
   hookExclusion?: HookScanExclusion,
 ): OwnerGroupInspection | null {
@@ -141,7 +141,7 @@ function scanLinuxOwnerGroup(
         continue;
       }
       if (hook.status === 'inconclusive') {
-        if (hook.blocking) blockingInconclusive = true;
+        if (hook.blocking) blockingInconclusive = scanState.blocking = true;
         inconclusive = true;
         scanState.ownUnreadable = true;
         continue;
@@ -191,6 +191,21 @@ function inspectLinuxFencedHooksOnly(
     if (state !== null) return state;
   }
   return scanState.ownUnreadable ? { status: 'unknown' } : { status: 'stopped' };
+}
+
+/**
+ * Whether Git waits for a process that left the owner's session and may only be recognized by that Git process. Ending the
+ * owner would end Git, and nothing would then tell the process from an unrelated one.
+ */
+function gitWaitsForEscapedHook(ownerPid: number, fencedHooks: FencedOwnerHookContext): boolean {
+  const settled = new Set<string>();
+  const scanState = { ownUnreadable: false, blocking: false };
+  for (let pass = 0; pass < OWNER_SCAN_PASSES; pass += 1) {
+    const state = scanLinuxOwnerGroup(ownerPid, settled, scanState, fencedHooks);
+    if (scanState.blocking) return true;
+    if (state !== null) return false;
+  }
+  return false;
 }
 
 function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext): OwnerGroupInspection {
@@ -556,6 +571,11 @@ export async function terminateServiceOwnerProcessGroup(
     // Only marked hooks re-verified below by start time and marker may be signalled.
   } else if (initial.leaderAlive && process.platform === 'linux') {
     if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
+    const fencedHooks = linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
+    while (fencedHooks && gitWaitsForEscapedHook(pid, fencedHooks)) {
+      if (Date.now() >= deadline) return 'unknown';
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
     const terminated = await terminateOwnedProcessGroup({
       pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
       deadlineAt: new Date(deadline).toISOString(), force: true,
