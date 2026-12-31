@@ -514,6 +514,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
   ],
   sessions: [
     'AUTO_CHECKPOINT',
+    'CHECKPOINT_WARMUP',
     'RECOVER',
     'SESSION_ARCHIVE',
     'SESSION_RESOURCES',
