@@ -50,11 +50,14 @@ const workerDirOf = (root) => join(root, 'workers', WORKER);
 const failureFileOf = (root) => join(workerDirOf(root), 'provider-failure.json');
 const readFailure = (root) => JSON.parse(readFileSync(failureFileOf(root), 'utf8'));
 
-// The environment of a worker process: the given variables only (undefined values are dropped), plus PATH and a per-run HOME.
+// The environment of a worker process: the given variables only (undefined values are dropped), plus PATH. HOME and USERPROFILE
+// are the leader's cwd: outside git the team state root is <home>/.omc (getOmcRoot), so the leader's API reads the fixture's
+// <cwd>/.omc. Any other home makes the API look in <home>/.omc, where the fixture's team does not exist.
 function workerEnv(root, cwd, extra = {}) {
   const base = {
     PATH: process.env.PATH ?? '',
-    HOME: lane,
+    HOME: cwd,
+    USERPROFILE: cwd,
     OMC_TEAM_WORKER_REPORTS: '1',
     OMC_TEAM_WORKER: `${TEAM}/${WORKER}`,
     OMC_TEAM_STATE_ROOT: root,
