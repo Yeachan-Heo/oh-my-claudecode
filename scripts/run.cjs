@@ -1008,14 +1008,16 @@ import(targetUrl).then(
 `;
 
 /**
- * git-guardrails.mjs is a no-op when explicitly disabled; skip starting its
- * worker entirely. A team worker under the PR flow (OMC_TEAM_PR_FLOW=1 with
- * OMC_TEAM_WORKER set) has its own enforcement, which git-guardrails.mjs applies
- * whatever OMC_GIT_GUARDRAILS says, so the worker starts then. Returns 0 to exit,
- * or null to run the worker.
+ * git-guardrails.mjs is a no-op when explicitly disabled (OMC_GIT_GUARDRAILS=0); skip
+ * starting its worker entirely. Two cases still start it: a team worker under the PR flow
+ * (OMC_TEAM_PR_FLOW=1 with OMC_TEAM_WORKER set), whose enforcement applies whatever
+ * OMC_GIT_GUARDRAILS says, and the shared checkout guard (OMC_SHARED_CHECKOUT_GUARD=1),
+ * which is independent of OMC_GIT_GUARDRAILS and refuses branch changes on its own.
+ * Returns 0 to exit, or null to run the worker.
  */
 function gitGuardrailsPreCheck() {
   if (process.env.OMC_TEAM_PR_FLOW === '1' && process.env.OMC_TEAM_WORKER) return null;
+  if (process.env.OMC_SHARED_CHECKOUT_GUARD === '1') return null;
   if (process.env.OMC_GIT_GUARDRAILS === '0') return 0;
   return null;
 }

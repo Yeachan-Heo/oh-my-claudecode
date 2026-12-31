@@ -4937,6 +4937,17 @@ async function main() {
     const toolName = extractJsonField(input, 'tool_name') || extractJsonField(input, 'toolName', 'unknown');
     const directory = extractJsonField(input, 'cwd') || extractJsonField(input, 'directory', process.cwd());
 
+    // The shared checkout guard (OMC_SHARED_CHECKOUT_GUARD=1) records the checkout this session works in. A subagent has its own copy and leaves the
+    // session's entry alone. A failure here does not change the verdict of this hook.
+    if (process.env.OMC_SHARED_CHECKOUT_GUARD === '1' && isValidSessionId(data?.session_id) && !(data?.agent_id || data?.agentId)) {
+      try {
+        const { recordSessionCheckout } = await import('./lib/shared-checkout-guard.mjs');
+        recordSessionCheckout({ sessionId: data.session_id, cwd: directory });
+      } catch {
+        // The entry is a hint: the previous one stays.
+      }
+    }
+
     // Resolve the .omc state root once, honoring OMC_STATE_DIR.
     // All helpers receive stateDir so they stay in sync with the centralized
     // resolver used by session-start.mjs and persistent-mode (issue #2518, PR #2532).

@@ -56,6 +56,16 @@ export const guide: GuideFile = {
         { feature: 'auto-commit', why: 'Its omc undo is refused to Claude; you run it yourself.' },
       ],
     },
+    'shared-checkout-guard': {
+      does: 'Two sessions in one project folder share its git branch, so a switch in one changes the files under the other. OMC stops the first such command, names the other session and suggests a separate copy (git worktree add). Removing a worktree another session works in is stopped too.',
+      when: 'You run several sessions or team workers in one project, and one of them wants to go to another branch.',
+      example: 'Claude runs git switch main while the session api-fix works in the same folder. The command does not run, and Claude is told about api-fix. The same command run again switches the branch.',
+      after: 'It warns once and does not lock: later branch changes of this session in that folder go through until a further session joins. If OMC cannot list the sessions within 3 seconds, the command runs. Git inside a script is not checked, and your own editor or terminal does not count as a session. Plugin install only.',
+      with: [
+        { feature: 'git-guardrails', why: 'Refuses git worktree remove --force every time; this one stops a removal only once.' },
+        { feature: 'team-ops', why: 'Its worktreeMode gives each worker its own copy, so they do not share a branch.' },
+      ],
+    },
     'preserve-dirty': {
       does: "Right before Claude runs a shell command or another program, OMC stores the state of your files in the project's .git folder. If a script, make or a wrong rm destroys something, you take the files back from the last copy.",
       when: 'Claude runs build scripts or other commands, and you cannot tell in advance which files they change.',
