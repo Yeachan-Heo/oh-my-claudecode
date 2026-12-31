@@ -41,6 +41,18 @@ compact-start. Three events are sent at any verbosity once they are switched on:
 - Pairing: an unknown sender triggers a pairing code that the adapter sends to the owner. The owner approves it with
   `omc notify pair approve <platform> <code>`. The approval adds the sender to `allow-<platform>.json` in the global
   notify state directory.
+- `omc notify pair list` prints every chat sender with access: the pairing file, `OMC_<ID>_ALLOWED_USERS`, the reply
+  user id lists (`OMC_REPLY_TELEGRAM_USER_IDS`, `OMC_REPLY_DISCORD_USER_IDS`, `OMC_REPLY_SLACK_USER_IDS`, or the same
+  lists in `notifications.reply`), the Feishu open ids, the chat routes (read only with `OMC_REPLY_ROUTES=1`), the X
+  `allowFrom` authors and the private Telegram chat. Each row shows the date the sender was granted and last used, and
+  where it is listed. Environment entries are read from the shell that runs the command, so a running reply listener
+  keeps the values it started with.
+- `omc notify pair revoke <platform> <sender>` takes the sender as the list prints it. It removes the sender from the
+  pairing file and names each other place that still lists it. It exits 0 only when it removed something and no other
+  place lists the sender; remove the sender from the named place and restart the reply listener. A message already in
+  the chat is not taken back. `discord` also covers `discord-bot`, and `slack` also covers `slack-bot`.
+- Neither command prints tokens or other secrets. A config part that does not parse is reported on stderr and exits 1;
+  `revoke` changes nothing while any pairing file or config part does not parse.
 
 ## Handoff gate
 

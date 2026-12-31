@@ -1348,3 +1348,100 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     x,
   };
 }
+
+/** A chat sender allowed outside the pairing file. `variable` is set when the source is an environment variable. */
+export interface ReplyAccessSource {
+  platform: string;
+  sender: string;
+  /** "environment", "reply config", "reply config x", "feishu config", "route <platform> <chat>" or "private chat". */
+  source: string;
+  variable?: string;
+}
+
+/**
+ * The chat senders allowed outside the pairing file: the reply user id lists, the Feishu open ids, the chat routes, the X
+ * authors and the private Telegram chat. Reads the environment and the config file whether or not reply listening is on,
+ * because a listed sender keeps access until it is removed. A part that does not parse is passed to onUnreadable and adds
+ * nothing; the other parts are still listed. Mirrors what the listener reads: an environment list that holds a valid id
+ * replaces the config list.
+ */
+export function replyAccessSources(
+  onUnreadable: (problem: string) => void = (problem) => console.warn(`[notifications] ${problem}`),
+): ReplyAccessSource[] {
+  const env = process.env;
+  const sources: ReplyAccessSource[] = [];
+  if (!notificationsFileIsJson()) {
+    onUnreadable(`${configFilePath()} does not parse; its reply senders are not listed`);
+    return sources;
+  }
+
+  const raw = readRawConfig();
+  const replyRaw = (raw?.notifications as any)?.reply;
+  const feishuRaw = (raw?.notifications as any)?.feishu;
+
+  const userLists: Array<{ platform: string; variable: string; fromEnv: string[]; fromConfig: string[] }> = [
+    {
+      platform: "telegram",
+      variable: "OMC_REPLY_TELEGRAM_USER_IDS",
+      fromEnv: parseTelegramUserIds(env.OMC_REPLY_TELEGRAM_USER_IDS, undefined),
+      fromConfig: parseTelegramUserIds(undefined, replyRaw?.authorizedTelegramUserIds),
+    },
+    {
+      platform: "discord-bot",
+      variable: "OMC_REPLY_DISCORD_USER_IDS",
+      fromEnv: parseDiscordUserIds(env.OMC_REPLY_DISCORD_USER_IDS, undefined),
+      fromConfig: parseDiscordUserIds(undefined, replyRaw?.authorizedDiscordUserIds),
+    },
+    {
+      platform: "slack-bot",
+      variable: "OMC_REPLY_SLACK_USER_IDS",
+      fromEnv: parseSlackUserIds(env.OMC_REPLY_SLACK_USER_IDS, undefined),
+      fromConfig: parseSlackUserIds(undefined, replyRaw?.authorizedSlackUserIds),
+    },
+  ];
+  for (const list of userLists) {
+    if (list.fromEnv.length > 0) {
+      for (const sender of list.fromEnv) sources.push({ platform: list.platform, sender, source: "environment", variable: list.variable });
+    } else {
+      for (const sender of list.fromConfig) sources.push({ platform: list.platform, sender, source: "reply config" });
+    }
+  }
+
+  // Feishu: the environment list and the config list are both listed, so a sender in either is never reported as removed.
+  for (const sender of parseFeishuOpenIds(env.OMC_FEISHU_AUTHORIZED_OPEN_IDS)) {
+    sources.push({ platform: "feishu", sender, source: "environment", variable: "OMC_FEISHU_AUTHORIZED_OPEN_IDS" });
+  }
+  if (Array.isArray(feishuRaw?.authorizedOpenIds)) {
+    for (const sender of feishuRaw.authorizedOpenIds) {
+      if (typeof sender === "string" && sender !== "") sources.push({ platform: "feishu", sender, source: "feishu config" });
+    }
+  }
+
+  // Routes count only with OMC_REPLY_ROUTES=1, as the listener reads them.
+  if (env.OMC_REPLY_ROUTES === "1") {
+    try {
+      for (const route of parseReplyRoutes(replyRaw?.routes)) {
+        for (const sender of route.allowFrom) sources.push({ platform: route.platform, sender, source: `route ${route.platform} ${route.chat}` });
+      }
+    } catch (error) {
+      onUnreadable(`notifications.reply.routes does not parse: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // X counts only when enabled; its allowFrom authors are read by the X adapter.
+  if (replyRaw?.x?.enabled === true) {
+    try {
+      for (const sender of parseXReplyConfig(replyRaw.x)?.allowFrom ?? []) sources.push({ platform: "x", sender, source: "reply config x" });
+    } catch (error) {
+      onUnreadable(`notifications.reply.x does not parse: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // A positive Telegram chat id is a private chat: its sender needs no list.
+  const chatId = String(getReplyListenerPlatformConfig(getNotificationConfig(undefined, () => env, { quiet: true })).telegramChatId ?? "");
+  if (/^[1-9]\d*$/.test(chatId)) {
+    sources.push({ platform: "telegram", sender: chatId, source: "private chat" });
+  }
+
+  return sources;
+}

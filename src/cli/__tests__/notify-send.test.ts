@@ -454,7 +454,10 @@ describe("notifyCommand", () => {
 
       expect(process.exitCode).toBeUndefined();
       expect(console.log).toHaveBeenCalledWith("Paired pair-chat sender alice");
-      expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice"] });
+      expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({
+        senders: ["alice"],
+        granted: { alice: expect.any(String) },
+      });
     } finally {
       rmSync(paths.pendingFile, { force: true });
       rmSync(paths.allowFile, { force: true });
