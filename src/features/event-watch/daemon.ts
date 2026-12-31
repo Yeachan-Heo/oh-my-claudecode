@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { RUNNING_VERSION } from '../../lib/daemon-code.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
@@ -16,6 +17,8 @@ export interface DaemonRecord {
   startedAt: string;
   /** Start identity of the pid (getProcessStartIdentitySync); absent where the platform has none. */
   processStartIdentity?: string;
+  /** omc version the daemon runs; recorded only while OMC_DAEMON_HANDOFF=1. */
+  version?: string;
 }
 
 /** Starts a detached child from argv and returns its pid. */
@@ -34,6 +37,7 @@ function readDaemonRecord(): DaemonRecord | null {
     if (typeof parsed.pid !== 'number' || typeof parsed.startedAt !== 'string') return null;
     const record: DaemonRecord = { pid: parsed.pid, startedAt: parsed.startedAt };
     if (typeof parsed.processStartIdentity === 'string') record.processStartIdentity = parsed.processStartIdentity;
+    if (typeof parsed.version === 'string') record.version = parsed.version;
     return record;
   } catch {
     return null;
@@ -60,13 +64,17 @@ export function subscriptionStates(): Record<string, SubscriptionState> {
   }
 }
 
-/** The record for a pid, with its start identity so a reused pid is never taken for the daemon. */
+/**
+ * The record for a pid, with its start identity so a reused pid is never taken for the daemon. The version is recorded
+ * only while OMC_DAEMON_HANDOFF=1, so a record without it marks a daemon that runs code from before the handoff existed.
+ */
 function recordFor(pid: number): DaemonRecord {
   const identity = getProcessStartIdentitySync(pid);
   return {
     pid,
     startedAt: new Date().toISOString(),
     ...(identity === null ? {} : { processStartIdentity: identity }),
+    ...(process.env.OMC_DAEMON_HANDOFF === '1' ? { version: RUNNING_VERSION } : {}),
   };
 }
 

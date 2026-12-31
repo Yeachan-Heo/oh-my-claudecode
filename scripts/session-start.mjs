@@ -18,6 +18,7 @@ import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './
 import { clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
@@ -2263,6 +2264,23 @@ function batchCollectMessage(directory) {
   return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
 }
 
+// The notes about background daemons that still run code from before the update. Shown at most once per 24 h: the time of the
+// last showing is kept in the global state. A write error throws to the caller, which adds no note.
+const DAEMON_RESTART_NOTICE_MS = 24 * 60 * 60 * 1000;
+function daemonRestartNotes(notes, now = Date.now()) {
+  if (notes.length === 0) return [];
+  const file = getGlobalOmcStatePath('daemon-restart-notice.json');
+  try {
+    const shownAt = Date.parse(JSON.parse(readFileSync(file, 'utf-8')).shownAt);
+    if (Number.isFinite(shownAt) && now - shownAt >= 0 && now - shownAt < DAEMON_RESTART_NOTICE_MS) return [];
+  } catch {
+    // No notice shown yet, or the record is unreadable: show the notes.
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ shownAt: new Date(now).toISOString() }));
+  return notes;
+}
+
 // Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
 // the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
 // final context. Without the media group nothing is forked and the result is null.
@@ -3396,6 +3414,24 @@ ${framed}
           projectPath: directory,
           timestamp: new Date().toISOString(),
         });
+
+        // Background daemons (off unless OMC_DAEMON_HANDOFF=1): this plugin's code is announced for the daemons to move to, and
+        // the notes about daemons still on older code are shown. Without the switch the module is not imported and nothing is written.
+        if (process.env.OMC_DAEMON_HANDOFF === '1') {
+          const daemonCode = await import(pathToFileURL(join(pluginRoot, 'dist', 'lib', 'daemon-code.js')).href).catch(() => null);
+          if (daemonCode !== null) {
+            try {
+              if (daemonCode.codeSource(pluginRoot).startsWith('plugin:')) daemonCode.announceDaemonCode(pluginRoot);
+            } catch {
+              // The announcement is advisory: never break session start on it.
+            }
+            try {
+              userMessages.push(...daemonRestartNotes(daemonCode.unversionedDaemons()));
+            } catch {
+              // The notes are advisory: never break session start on them.
+            }
+          }
+        }
 
         // Start reply listener daemon if notification reply config is available
         try {

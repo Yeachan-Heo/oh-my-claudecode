@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from 'fs';
+import { mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -150,6 +150,60 @@ describe('daemon', () => {
       expect(result.message).toContain('Daemon started with PID 4242');
       expect(mockSpawn).toHaveBeenCalledOnce();
       expect(readFileSync(testConfig.pidFilePath!, 'utf-8').split('\n')[0]).toBe('4242');
+    });
+  });
+
+  describe('startDaemon without OMC_DAEMON_HANDOFF=1', () => {
+    const originalEnv = { ...process.env };
+
+    beforeEach(() => {
+      // Keep usage-profile lookups inside the test directory.
+      process.env.HOME = testDir;
+      process.env.USERPROFILE = testDir;
+      process.env.CLAUDE_CONFIG_DIR = join(testDir, '.claude');
+      process.env.OMC_STATE_DIR = join(testDir, 'state');
+      delete process.env.OMC_DAEMON_HANDOFF;
+      // A PID left by an earlier test would make startDaemon report that a daemon is already running.
+      rmSync(testConfig.pidFilePath!, { force: true });
+      mockSpawn.mockReset();
+      mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn(), on: vi.fn() });
+    });
+
+    afterEach(() => {
+      process.env = { ...originalEnv };
+    });
+
+    it('drops a version that an earlier run with the switch on recorded', () => {
+      writeFileSync(testConfig.stateFilePath, JSON.stringify({ isRunning: false, pid: null, version: '0.0.0-old' }));
+
+      const result = startDaemon(testConfig);
+
+      expect(result.success).toBe(true);
+      expect(JSON.parse(readFileSync(testConfig.stateFilePath, 'utf-8'))).not.toHaveProperty('version');
+    });
+
+    it('reports a config file that cannot be written with the old message and no error field', () => {
+      // A config that cannot be serialized makes the config write fail before anything is spawned.
+      const unserializable = { ...testConfig, pollIntervalMs: BigInt(1) } as unknown as DaemonConfig;
+
+      expect(startDaemon(unserializable)).toEqual({ success: false, message: 'Failed to write daemon config file' });
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+
+    it('removes the config file when the start fails after the spawn', () => {
+      // A directory where the PID file belongs makes the PID write fail after the daemon was spawned.
+      const pidDir = join(testDir, 'pid-dir');
+      mkdirSync(pidDir);
+      const configFiles = () => readdirSync(testDir).filter((name) => name.startsWith('.daemon-config-'));
+      const before = configFiles();
+
+      const result = startDaemon({ ...testConfig, pidFilePath: pidDir });
+
+      expect(mockSpawn).toHaveBeenCalledOnce();
+      expect(result.success).toBe(false);
+      expect(result.message).toBe('Failed to start daemon');
+      expect(result.error).toBeDefined();
+      expect(configFiles()).toEqual(before);
     });
   });
 
@@ -490,5 +544,41 @@ describe('daemon child environment allowlist', () => {
   it('forwards TMUX_TMPDIR, so the daemon reaches the default tmux server the team was started on', () => {
     process.env = { ...originalEnv, TMUX_TMPDIR: '/custom/tmux-sockets' };
     expect(createMinimalDaemonEnv().TMUX_TMPDIR).toBe('/custom/tmux-sockets');
+  });
+
+  it.each(['0', ''])('forwards none of OMC_HOME, XDG_STATE_HOME and OMC_DAEMON_HANDOFF while the switch is %j', (value) => {
+    process.env = { ...originalEnv, OMC_HOME: '/custom/omc', XDG_STATE_HOME: '/custom/state', OMC_DAEMON_HANDOFF: value };
+    const env = createMinimalDaemonEnv();
+    expect(env).not.toHaveProperty('OMC_HOME');
+    expect(env).not.toHaveProperty('XDG_STATE_HOME');
+    expect(env).not.toHaveProperty('OMC_DAEMON_HANDOFF');
+  });
+
+  it('forwards none of OMC_HOME, XDG_STATE_HOME and OMC_DAEMON_HANDOFF when the switch is unset', () => {
+    process.env = { ...originalEnv, OMC_HOME: '/custom/omc', XDG_STATE_HOME: '/custom/state' };
+    delete process.env.OMC_DAEMON_HANDOFF;
+    const env = createMinimalDaemonEnv();
+    expect(env).not.toHaveProperty('OMC_HOME');
+    expect(env).not.toHaveProperty('XDG_STATE_HOME');
+    expect(env).not.toHaveProperty('OMC_DAEMON_HANDOFF');
+  });
+
+  it('forwards OMC_HOME, XDG_STATE_HOME and OMC_DAEMON_HANDOFF, and not the service variables', () => {
+    process.env = {
+      ...originalEnv,
+      OMC_HOME: '/custom/omc',
+      XDG_STATE_HOME: '/custom/state',
+      OMC_DAEMON_HANDOFF: '1',
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'omc',
+      OMC_SERVICE_LAUNCHER: '/custom/launcher.js',
+    };
+    const env = createMinimalDaemonEnv();
+    expect(env.OMC_HOME).toBe('/custom/omc');
+    expect(env.XDG_STATE_HOME).toBe('/custom/state');
+    expect(env.OMC_DAEMON_HANDOFF).toBe('1');
+    expect(env.OMC_SERVICE).toBeUndefined();
+    expect(env.OMC_SERVICE_NAME).toBeUndefined();
+    expect(env.OMC_SERVICE_LAUNCHER).toBeUndefined();
   });
 });

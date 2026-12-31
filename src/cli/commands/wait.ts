@@ -193,6 +193,9 @@ export async function waitStatusCommand(options: WaitStatusOptions): Promise<voi
       }
       console.log(chalk.dim(`    Resume attempts: ${daemonStatus.state.totalResumeAttempts}`));
       console.log(chalk.dim(`    Successful: ${daemonStatus.state.successfulResumes}`));
+      if (process.env.OMC_DAEMON_HANDOFF === '1') {
+        console.log(chalk.dim(`    Version: ${daemonStatus.state.version ?? 'from before version tracking'}`));
+      }
     } else {
       console.log(chalk.gray('  ○ Not running'));
     }

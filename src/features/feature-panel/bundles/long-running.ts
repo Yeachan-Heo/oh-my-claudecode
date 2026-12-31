@@ -200,6 +200,11 @@ export const bundles: readonly BundleEntry[] = [
         startsOff: 'It runs in the background and spends your quota with nobody watching. Needs tmux.',
       },
       {
+        feature: 'daemon-handoff',
+        without: 'After an OMC update, omc wait stays on the old version until you restart it.',
+        startsOff: 'It is of use only while omc wait or another OMC watcher runs in the background.',
+      },
+      {
         feature: 'recover',
         without: 'After a restart you have to find and reopen each long run yourself.',
         startsOff: 'Each session you resume uses tokens. It needs tmux.',

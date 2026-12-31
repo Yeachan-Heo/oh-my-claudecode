@@ -1189,6 +1189,7 @@ Examples:
         if (!options.quiet) {
           console.log(chalk.green(`\n✓ You are running the latest version (${checkResult.currentVersion})`));
         }
+        for (const note of await announceInstalledDaemonCode()) console.error(note);
         return;
       }
 
@@ -1271,6 +1272,26 @@ Examples:
   });
 
 /**
+ * Announces the installed code to the background daemons and returns the notes about daemons still on older code.
+ * Does nothing and imports nothing unless OMC_DAEMON_HANDOFF=1. Never throws: an update must not fail on it.
+ */
+async function announceInstalledDaemonCode(): Promise<string[]> {
+  if (process.env.OMC_DAEMON_HANDOFF !== '1') return [];
+  const daemonCode = await import('../lib/daemon-code.js').catch(() => null);
+  if (daemonCode === null) return [];
+  try {
+    daemonCode.announceDaemonCode(getPackageDir());
+  } catch {
+    // The announcement is advisory: a state file that cannot be written must not fail the update.
+  }
+  try {
+    return daemonCode.unversionedDaemons();
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Update reconcile command - Internal command for post-update reconciliation
  * Called automatically after npm install to ensure hooks/settings are updated with NEW code
  */
@@ -1292,6 +1313,7 @@ program
       if (options.verbose) {
         console.log(chalk.green(reconcileResult.message));
       }
+      for (const note of await announceInstalledDaemonCode()) console.error(note);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(chalk.red(`Reconciliation error: ${message}`));
