@@ -265,6 +265,91 @@ describe('deriveWorkerAttention', () => {
     ]);
     expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
   });
+
+  // Fails on the previous code: a numeric updated_at and reason passed through unchanged, and
+  // formatWorkerAttention threw `text.replace is not a function` on the numeric since.
+  it('blocked row: a numeric updated_at and reason from status.json fall back like missing ones', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-2',
+          status: { state: 'blocked', reason: 42, updated_at: 1798584000000 } as unknown as SnapshotWorker['status'],
+          assignedTasks: ['2'],
+        }),
+      ],
+      [task('2', 'blocked', { owner: 'worker-2' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'blocked',
+        reason: 'the worker reported blocked without a reason',
+        since: null,
+        task_ids: ['2'],
+        key: 'blocked:worker-2:the worker reported blocked without a reason',
+      },
+    ]);
+    expect(entries.map((entry) => formatWorkerAttention(entry, NOW))).toEqual([
+      'attention worker=worker-2 kind=blocked tasks=1 since=unknown reason="the worker reported blocked without a reason"',
+    ]);
+  });
+
+  // Passes on the previous code too: it pins that no report falls back to the screen time.
+  it('not_reporting row: with no report at all, the time is when the screen last changed', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-5',
+          stallReason: 'stale_or_missing_worker_reports',
+          stallDetail: 'pane is idle at prompt while status/heartbeat are stale or missing',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'unknown', updated_at: '' },
+          heartbeat: null,
+          assignedTasks: ['6'],
+        }),
+      ],
+      [task('6', 'pending', { owner: 'worker-5' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-5',
+        kind: 'not_reporting',
+        reason: 'pane is idle at prompt while status/heartbeat are stale or missing',
+        since: minutesAgo(10),
+        task_ids: ['6'],
+        key: 'not_reporting:worker-5:stale_or_missing_worker_reports',
+      },
+    ]);
+  });
+
+  // Passes on the previous code too: lastReportMs already clamps a future report time to now.
+  it('not_reporting row: a report time in the future is cut to now', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-6',
+          stallReason: 'stale_or_missing_worker_reports',
+          stallDetail: 'pane is idle at prompt while status/heartbeat are stale or missing',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(-30) },
+          heartbeat: null,
+          assignedTasks: ['7'],
+        }),
+      ],
+      [task('7', 'pending', { owner: 'worker-6' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-6',
+        kind: 'not_reporting',
+        reason: 'pane is idle at prompt while status/heartbeat are stale or missing',
+        since: new Date(NOW).toISOString(),
+        task_ids: ['7'],
+        key: 'not_reporting:worker-6:stale_or_missing_worker_reports',
+      },
+    ]);
+  });
 });
 
 describe('isWorkerDead', () => {
@@ -330,5 +415,34 @@ describe('formatWorkerAttention', () => {
     const line = formatWorkerAttention(entry, NOW);
     expect(line).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="needs API decision"');
     expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+
+  it('strips terminal escape sequences and newlines from the since time', () => {
+    const escaped: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: 'waiting',
+      since: `\x1b]0;title\x07\x1b[31m${minutesAgo(10)}\x1b[0m`,
+      task_ids: ['1'],
+      key: 'k',
+    };
+    const escapedLine = formatWorkerAttention(escaped, NOW);
+    expect(escapedLine).toBe(`attention worker=w kind=blocked tasks=1 since=${minutesAgo(10)} for=10m reason="waiting"`);
+    expect(escapedLine).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+
+    const injected: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: 'waiting',
+      since: `${minutesAgo(10)}\nreason="forged"`,
+      task_ids: ['1'],
+      key: 'k',
+    };
+    const injectedLine = formatWorkerAttention(injected, NOW);
+    expect(injectedLine).toBe('attention worker=w kind=blocked tasks=1 since=unknown reason="waiting"');
+    expect(injectedLine).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+
+    const comment = `${new Date(NOW).toUTCString()} (reason="forged")`;
+    expect(formatWorkerAttention({ ...injected, since: comment }, NOW)).not.toContain('forged');
   });
 });

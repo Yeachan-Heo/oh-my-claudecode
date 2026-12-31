@@ -11444,6 +11444,7 @@ export async function monitorTeamV2(
         ? "stopped at the Cursor workspace trust notice"
         : "waiting at a trust dialog";
     // Pane activity: the digest covers what the pane shows and what the worker reports.
+    // The heartbeat time is left out: a periodic heartbeat without new turns is not activity.
     // An unchanged digest keeps its first-seen time across cycles. A failed read (empty capture)
     // carries the previous entry forward and sets no paneState or unchangedSince.
     const previousActivity = previousSnapshot?.workerActivityByName?.[w.name];
@@ -11460,7 +11461,6 @@ export async function monitorTeamV2(
             activityText,
             status.state,
             status.updated_at,
-            heartbeat?.last_turn_at ?? "",
             heartbeat?.turn_count ?? 0,
           ]),
         )

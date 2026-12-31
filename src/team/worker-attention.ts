@@ -47,10 +47,18 @@ export function workableTaskIds(worker: SnapshotWorker, tasks: SnapshotTasks): s
     .map((task) => task.id);
 }
 
+/** Worker-written JSON may hold any type; only a non-empty string counts as text. */
+function textOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
 /** The later valid of the status and heartbeat timestamps, never after `now`. */
 function lastReportMs(worker: SnapshotWorker, now: number): number | null {
   const times = [worker.status.updated_at, worker.heartbeat?.last_turn_at]
-    .map((value) => (value ? Date.parse(value) : Number.NaN))
+    .map((value) => {
+      const text = textOrNull(value);
+      return text === null ? Number.NaN : Date.parse(text);
+    })
     .filter(Number.isFinite);
   if (times.length === 0) return null;
   return Math.min(Math.max(...times), now);
@@ -65,14 +73,15 @@ function attentionFor(
   const open = openTasks(worker, tasks).map((task) => task.id);
   const workable = workableTaskIds(worker, tasks);
   // NaN when the screen has no valid unchangedSince; every comparison below is then false.
-  const idleMs = now - (worker.unchangedSince === undefined ? Number.NaN : Date.parse(worker.unchangedSince));
+  const unchangedSince = textOrNull(worker.unchangedSince);
+  const idleMs = unchangedSince === null ? Number.NaN : now - Date.parse(unchangedSince);
 
   if (isWorkerDead(worker) && open.length > 0) {
     return {
       worker: worker.name,
       kind: 'dead',
       reason: 'the worker process has exited',
-      since: worker.unchangedSince ?? null,
+      since: unchangedSince,
       task_ids: open,
       key: `dead:${worker.name}:${open.join(',')}`,
     };
@@ -80,26 +89,26 @@ function attentionFor(
 
   const { state, reason, updated_at } = worker.status;
   if ((state === 'blocked' || state === 'failed') && open.length > 0) {
-    const blockedReason = reason || `the worker reported ${state} without a reason`;
+    const blockedReason = textOrNull(reason) ?? `the worker reported ${state} without a reason`;
     return {
       worker: worker.name,
       kind: 'blocked',
       reason: blockedReason,
-      since: updated_at || null,
+      since: textOrNull(updated_at),
       task_ids: open,
       key: `blocked:${worker.name}:${blockedReason}`,
     };
   }
 
-  if (worker.stallReason && worker.unchangedSince) {
+  if (worker.stallReason && unchangedSince !== null) {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       const lastReport = lastReportMs(worker, now);
       return {
         worker: worker.name,
         kind: 'not_reporting',
-        reason: worker.stallDetail ?? worker.stallReason,
-        since: lastReport === null ? (worker.unchangedSince ?? null) : new Date(lastReport).toISOString(),
+        reason: textOrNull(worker.stallDetail) ?? worker.stallReason,
+        since: lastReport === null ? unchangedSince : new Date(lastReport).toISOString(),
         task_ids: taskIds,
         key: `not_reporting:${worker.name}:${worker.stallReason}`,
       };
@@ -111,7 +120,7 @@ function attentionFor(
       worker: worker.name,
       kind: 'silent',
       reason: `no change on screen for ${Math.floor(idleMs / MINUTE_MS)}m`,
-      since: worker.unchangedSince ?? null,
+      since: unchangedSince,
       task_ids: workable,
       key: `silent:${worker.name}`,
     };
@@ -149,13 +158,15 @@ function stripTerminalControls(text: string): string {
 
 /** One line for `omc team status` and `wait`. */
 export function formatWorkerAttention(entry: WorkerAttention, now: number = Date.now()): string {
-  const sinceMs = entry.since === null ? Number.NaN : Date.parse(entry.since);
+  // The time comes from the worker's file and Date.parse() ignores some extra text, so the parsed time is printed.
+  const sinceMs = Date.parse(stripTerminalControls(entry.since ?? '').trim());
+  const since = Number.isFinite(sinceMs) ? new Date(sinceMs).toISOString() : 'unknown';
   const parts = [
     'attention',
     `worker=${entry.worker}`,
     `kind=${entry.kind}`,
     `tasks=${entry.task_ids.length}`,
-    `since=${entry.since ?? 'unknown'}`,
+    `since=${since}`,
   ];
   if (Number.isFinite(sinceMs)) parts.push(`for=${Math.max(0, Math.floor((now - sinceMs) / MINUTE_MS))}m`);
   const reason = stripTerminalControls(entry.reason)
