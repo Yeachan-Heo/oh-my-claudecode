@@ -138,13 +138,37 @@ function endIndex(lines) {
   return lines.length - (lines[lines.length - 1] === '' ? 1 : 0);
 }
 
+// True when a block has the shape lineHunks gives: an index from 0 and the removed and added lines as strings. A row saved
+// before `at` existed has no index and is not a block.
+function isBlock(hunk) {
+  return (
+    typeof hunk === 'object' &&
+    hunk !== null &&
+    Number.isInteger(hunk.at) &&
+    hunk.at >= 0 &&
+    Array.isArray(hunk.removed) &&
+    Array.isArray(hunk.added) &&
+    hunk.removed.every((line) => typeof line === 'string') &&
+    hunk.added.every((line) => typeof line === 'string')
+  );
+}
+
+// True when the added lines of a block are in `lines` at its index and the block stays inside the lines. An insertion may
+// not go after the final line break of the text.
+function fits(lines, { at, added }) {
+  if (at + added.length > lines.length) return false;
+  if (added.length === 0 && at === lines.length && lines[lines.length - 1] === '') return false;
+  return sameLines(lines, at, added);
+}
+
 // The lines with the blocks taken back exactly, last block first: each block with added lines must be where it was
-// written, and its removed lines go back in its place. Null when a block is not there.
+// written, and its removed lines go back in its place. Null when a block does not fit.
 function undoBlocks(lines, hunks) {
   let result = lines;
   for (let k = hunks.length - 1; k >= 0; k--) {
-    const { at, removed, added } = hunks[k];
-    if (!sameLines(result, at, added)) return null;
+    const hunk = hunks[k];
+    if (!isBlock(hunk) || !fits(result, hunk)) return null;
+    const { at, removed, added } = hunk;
     result = [...result.slice(0, at), ...removed, ...result.slice(at + added.length)];
   }
   return result;
@@ -173,8 +197,9 @@ function moveRange({ s, e }, hunks) {
 // first: the result must be the text right after the change, with the change's blocks where they were written. Otherwise
 // the history does not match the text ('chain'). Each block of the change is then moved forward through the later changes,
 // and the moved blocks are taken back in `current`. A block that a later change cuts through is a conflict ('later'),
-// except a removed block with no added lines under appendAtEnd: its lines go to the end of the text, skipping the ones
-// already there. When the text already lacks the change, it stays as it is.
+// except a removed block with no added lines under appendAtEnd: all its lines go to the end of the text, in order, even
+// when the same lines are there already. A block that does not fit its text is a 'chain' conflict. When the text already
+// lacks the change, it stays as it is.
 // Returns { ok: true, text } or { ok: false, reason }.
 export function undoChange(current, hunks, later = [], { appendAtEnd = false } = {}) {
   let after = current.split('\n');
@@ -198,20 +223,15 @@ export function undoChange(current, hunks, later = [], { appendAtEnd = false } =
     else return { ok: false, reason: 'later' };
   }
   let result = current.split('\n');
-  for (const { s, e, removed, added } of moved.sort((x, y) => y.s - x.s)) {
-    if (!sameLines(result, s, added)) return { ok: false, reason: 'chain' };
+  // Last block first: the blocks keep their order, so the place of each block before it stays where it is.
+  for (let k = moved.length - 1; k >= 0; k--) {
+    const { s, e, removed, added } = moved[k];
+    if (!fits(result, { at: s, added })) return { ok: false, reason: 'chain' };
     result = [...result.slice(0, s), ...removed, ...result.slice(e)];
   }
   if (appended.length > 0) {
-    const present = new Set(result);
-    const extra = [];
-    for (const line of appended) {
-      if (present.has(line)) continue;
-      present.add(line);
-      extra.push(line);
-    }
     const end = endIndex(result);
-    result = [...result.slice(0, end), ...extra, ...result.slice(end)];
+    result = [...result.slice(0, end), ...appended, ...result.slice(end)];
   }
   return { ok: true, text: result.join('\n') };
 }

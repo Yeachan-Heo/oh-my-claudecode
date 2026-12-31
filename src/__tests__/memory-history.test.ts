@@ -187,7 +187,7 @@ describe('recordMemoryChanges', () => {
     expect(JSON.stringify(rows[0]).length).toBeLessThan(1024);
   });
 
-  it('drops a row older than 90 days on the next write', () => {
+  it('drops a row older than 90 days on a write once the daily prune is due', () => {
     put('MEMORY.md', 'A\n');
     record('s1', 'start');
     put('MEMORY.md', 'A\nZ\n');
@@ -205,6 +205,8 @@ describe('recordMemoryChanges', () => {
     put('MEMORY.md', 'A\nX\nY\n');
     record('s2', 'tool', { 'MEMORY.md': { before: 'A\n', after: 'A\nX\nY\n' } }, T0 + 1000);
     expect(rowsOf()).toHaveLength(1);
+    // The late hook runs after the file was touched again, so the write is looked at, not skipped by the stat.
+    put('MEMORY.md', 'A\nX\nY\n');
     applyMemoryChanges({ memoryDir: memory, sessionId: 's2', event: 'tool', own: { 'MEMORY.md': { before: 'A\n', after: 'A\nX\nY\n' } }, now: T0 + 2000 });
     const rows = rowsOf();
     expect(rows).toHaveLength(1);
@@ -385,6 +387,61 @@ describe('recordMemoryChanges', () => {
     expectChain(rows, 'MEMORY.md', 'A\n', ['---\nname: x\n---\nA\nB\n']);
   });
 
+  it('keeps a header field that another session changed as an uncertain row of its own', () => {
+    const header = '---\nname: x\ndescription: stare\n---\n';
+    put('MEMORY.md', `${header}A\n`);
+    record('s1', 'start');
+    // Another session changes the description after the author wrote B and before the hook runs.
+    put('MEMORY.md', '---\nname: x\ndescription: nowe\n---\nA\nB\n');
+    record('s1', 'tool', { 'MEMORY.md': { before: `${header}A\n`, after: `${header}A\nB\n` } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows.map((row) => row.certain)).toEqual([true, false]);
+    expect(addedOf(rows[0])).toEqual(['B']);
+    expect(removedOf(rows[1])).toEqual(['description: stare']);
+    expect(addedOf(rows[1])).toEqual(['description: nowe']);
+    expectChain(rows, 'MEMORY.md', `${header}A\n`, [`${header}A\nB\n`, '---\nname: x\ndescription: nowe\n---\nA\nB\n']);
+  });
+
+  it('keeps the removal of a header by another session as an uncertain row of its own', () => {
+    const header = '---\nname: x\n---\n';
+    put('MEMORY.md', `${header}A\n`);
+    record('s1', 'start');
+    // Another session removes the header after the author wrote B and before the hook runs.
+    put('MEMORY.md', 'A\nB\n');
+    record('s1', 'tool', { 'MEMORY.md': { before: `${header}A\n`, after: `${header}A\nB\n` } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows.map((row) => row.certain)).toEqual([true, false]);
+    expect(addedOf(rows[0])).toEqual(['B']);
+    expect(removedOf(rows[1])).toEqual(['---', 'name: x', '---']);
+    expectChain(rows, 'MEMORY.md', `${header}A\n`, [`${header}A\nB\n`, 'A\nB\n']);
+  });
+
+  it('writes one certain row when another session adds a field to the header under the author write', () => {
+    const header = '---\nname: x\n---\n';
+    put('MEMORY.md', `${header}A\n`);
+    record('s1', 'start');
+    const disk = '---\nname: x\nowner: y\n---\nA\nB\n';
+    put('MEMORY.md', disk);
+    record('s1', 'tool', { 'MEMORY.md': { before: `${header}A\n`, after: `${header}A\nB\n` } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ certain: true, event: 'tool' });
+    expectChain(rows, 'MEMORY.md', `${header}A\n`, [disk]);
+  });
+
+  it('writes the line another session added by hand and the author write removed, when no hook saw it', () => {
+    put('MEMORY.md', 'A\n');
+    record('s1', 'start');
+    // The line X is added by hand and removed by the author's write before the hook runs: the disk text is A again.
+    put('MEMORY.md', 'A\n');
+    record('s1', 'tool', { 'MEMORY.md': { before: 'A\nX\n', after: 'A\n' } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows.map((row) => row.certain)).toEqual([false, true]);
+    expect(addedOf(rows[0])).toEqual(['X']);
+    expect(removedOf(rows[1])).toEqual(['X']);
+    expectChain(rows, 'MEMORY.md', 'A\n', ['A\nX\n', 'A\n']);
+  });
+
   it('writes one certain row for an Edit that empties new_string, and removes the line break with it', () => {
     const before = '# Rules\n- keep A\n- never push\n- keep C\n';
     put('MEMORY.md', before);
@@ -449,6 +506,21 @@ describe('recordMemoryChanges', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ certain: false, files: [{ name: 'MEMORY.md', kind: 'edit' }] });
     expect(addedOf(rows[0])).toEqual(['X']);
+  });
+
+  it('keeps a row older than 90 days on disk until the daily prune is due', () => {
+    put('MEMORY.md', 'A\n');
+    record('s1', 'start');
+    put('MEMORY.md', 'A\nX\n');
+    record('s1', 'tool', {}, T0 + 1000);
+    // The write at 89.5 days is due for the daily prune (the last one was at T0) and prunes nothing: the row is 89.5 days old.
+    // The write after it, 90 days in, is half a day after that prune, so it is not due and keeps the row on disk.
+    put('MEMORY.md', 'A\nX\nZ\n');
+    record('s1', 'tool', {}, T0 + 89.5 * DAY);
+    put('MEMORY.md', 'A\nX\nZ\nW\n');
+    record('s1', 'tool', {}, T0 + 90 * DAY + 2000);
+    expect(readFileSync(historyFile('changes.jsonl'), 'utf8')).toContain(new Date(T0 + 1000).toISOString());
+    expect(JSON.parse(readFileSync(historyFile('pruned.json'), 'utf8')).at).toBe(T0 + 89.5 * DAY);
   });
 
   it('hides a row older than 90 days from readChanges, and pruneChanges removes it from disk', () => {

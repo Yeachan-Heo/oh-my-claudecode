@@ -19,7 +19,7 @@ import {
   type MemoryFileChange,
   type MemoryWrittenPair,
 } from '../../../scripts/lib/memory-history.mjs';
-import { lineHunks, maskModified, undoChange, unmaskModified, type LineHunk } from '../../../scripts/lib/line-changes.mjs';
+import { maskModified, undoChange, unmaskModified, type LineHunk } from '../../../scripts/lib/line-changes.mjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockSync } from '../../../scripts/lib/state-lock.mjs';
 
@@ -65,11 +65,14 @@ interface Plan {
   current: string | null;
   /** The text after the undo: null when the file is to be removed. */
   after: string | null;
+  /** True when removed lines went to the end of the file. */
+  atEnd: boolean;
 }
 
 type Reason = 'chain' | 'later';
 
-type Step = { ok: true; after: string | null } | { ok: false; reason: Reason };
+// `atEnd` is true when removed lines had no place left and went to the end of the file.
+type Step = { ok: true; after: string | null; atEnd?: boolean } | { ok: false; reason: Reason };
 
 function conflict(reason: Reason): Step {
   return { ok: false, reason };
@@ -243,8 +246,9 @@ function isUndone(rows: MemoryChangeRow[], id: string, memo = new Map<string, bo
   return undone;
 }
 
-// The blocks of each later change of a file, oldest first: an edit gives its blocks, and a delete with the create that
-// follows it gives the blocks from the deleted text to the created one. Null for any other later change.
+// The blocks of each later change of a file, oldest first: an edit gives its blocks. A delete followed by a create of the
+// same text is one change that touches no line. Null for any other later change, and for a delete followed by a create of
+// other text: no line of the history links the two texts.
 function stepsOf(files: MemoryFileChange[]): LineHunk[][] | null {
   const steps: LineHunk[][] = [];
   for (let k = 0; k < files.length; k++) {
@@ -252,8 +256,8 @@ function stepsOf(files: MemoryFileChange[]): LineHunk[][] | null {
     const next = files[k + 1];
     if (file?.kind === 'edit') {
       steps.push(file.hunks);
-    } else if (file?.kind === 'delete' && next?.kind === 'create') {
-      steps.push(lineHunks(file.text, next.text));
+    } else if (file?.kind === 'delete' && next?.kind === 'create' && next.text === file.text) {
+      steps.push([]);
       k++;
     } else {
       return null;
@@ -282,9 +286,12 @@ function undoEdit(
   if (steps === null) return conflict('later');
   if (current === null) return conflict('chain');
   const masked = maskModified(current.replace(/\r\n/g, '\n'));
-  const result = undoChange(masked.text, file.hunks, steps, { appendAtEnd: file.name === MEMORY_INDEX });
+  const appendAtEnd = file.name === MEMORY_INDEX;
+  const result = undoChange(masked.text, file.hunks, steps, { appendAtEnd });
   if (!result.ok) return conflict(result.reason);
-  return { ok: true, after: restoreLineEndings(unmaskModified(result.text, masked.line), current) };
+  // Lines went to the end only when the undo without appendAtEnd cannot place them.
+  const atEnd = appendAtEnd && !undoChange(masked.text, file.hunks, steps).ok;
+  return { ok: true, after: restoreLineEndings(unmaskModified(result.text, masked.line), current), atEnd };
 }
 
 // A created file goes away, unless it still holds the same text. MEMORY.md keeps the lines that later changes wrote around
@@ -353,7 +360,13 @@ function planUndo(
     const laterFiles = later.flatMap((other) => other.files.filter((change) => change.name === file.name));
     const step = undoFile(file, current, laterFiles);
     if (!step.ok) return { message: conflictMessage(row.id, file.name, step.reason) };
-    plans.push({ name: file.name, path, current, after: step.after === null ? null : stampModified(step.after, now) });
+    plans.push({
+      name: file.name,
+      path,
+      current,
+      after: step.after === null ? null : stampModified(step.after, now),
+      atEnd: step.atEnd === true,
+    });
   }
   return { plans };
 }
@@ -418,7 +431,9 @@ function undoUnderLock(memoryDir: string, id: string): Outcome {
       `change ${terminalText(id)} was undone in ${names}; the files are restored, but the history was not written: ${errorMessage(error)}`,
     );
   }
-  return success(`Undid change ${terminalText(id)}: ${names}`);
+  const ends = plans.filter((plan) => plan.atEnd).map((plan) => terminalText(plan.name));
+  const placed = ends.length === 0 ? '' : `; lines that had no place left went to the end of ${ends.join(', ')}`;
+  return success(`Undid change ${terminalText(id)}: ${names}${placed}`);
 }
 
 /** `omc memory changes --undo <id>`: takes one change back, keeping the later ones. Needs OMC_MEMORY_HISTORY=1. */

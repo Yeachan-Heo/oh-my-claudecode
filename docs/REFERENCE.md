@@ -1330,10 +1330,10 @@ omc memory changes --clear [--project <dir>]
 - The list shows the newest changes first, at most five lines per file. `--show <id>` prints every line of one change.
 - `--json` applies to the list and to `--show`; it prints the change rows as JSON.
 - `--project <dir>` names the project whose memory the command reads; the current directory is the default for every form.
-- `--undo <id>` takes one change back and keeps the later ones; it needs the switch on. When a later change touches the same lines, nothing is written and the command names the change. A memory file that is a link, or a name outside the memory folder, is never written or deleted.
+- `--undo <id>` takes one change back and keeps the later ones; it needs the switch on. When a later change touches the same lines, nothing is written and the command names the change. For MEMORY.md, a removed block with no added lines that a later change cuts through is not refused: its lines go to the end of the file, skipping the lines already there. A memory file that is a link, or a name outside the memory folder, is never written or deleted.
 - `--clear` deletes all recorded changes of this project at once, also with the switch off. Other projects keep theirs.
 - Where the project settings or the switch of Claude Code keep the memory elsewhere (`autoMemoryDirectory`, `autoMemoryEnabled`), nothing is recorded for the project.
-- Recorded text, also text you deleted on purpose, stays on this computer. Changes older than 90 days are never listed or undone; with `OMC_MEMORY_HISTORY=1` the next Claude Code event in this project removes them from disk. `--clear` removes all recorded changes of the project at once, the ones younger than 90 days too.
+- Recorded text, also text you deleted on purpose, stays on this computer. Changes older than 90 days are never listed or undone; with `OMC_MEMORY_HISTORY=1` the next Claude Code event in this project removes them from disk, at most once a day. `--clear` removes all recorded changes of the project at once, the ones younger than 90 days too.
 
 ### `omc session stuck`
 

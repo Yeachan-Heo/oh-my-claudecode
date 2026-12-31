@@ -199,22 +199,35 @@ describe('omc memory changes --undo', () => {
 
   it('refuses a change with a later conflict, and --show prints every removed line', async () => {
     const lines = Array.from({ length: 30 }, (_, index) => `L${index + 1}`);
-    writeMemory('MEMORY.md', ['H', ...lines, 'T', ''].join('\n'));
+    writeMemory('topic.md', ['H', ...lines, 'T', ''].join('\n'));
     baseline();
-    sessionWrite('s1', { 'MEMORY.md': 'H\nT\n' });
+    sessionWrite('s1', { 'topic.md': 'H\nT\n' });
     const id = idOf('s1');
 
     expect(await memoryChangesListCommand(scopeOf())).toBe(0);
     expect(stdoutText()).toContain(`     25 more lines: omc memory changes --show ${id}`);
 
-    outsideWrite('MEMORY.md', 'R\n');
-    const before = readMemory('MEMORY.md');
+    outsideWrite('topic.md', 'R\n');
+    const before = readMemory('topic.md');
     expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
-    expect(readMemory('MEMORY.md')).toBe(before);
+    expect(readMemory('topic.md')).toBe(before);
+    expect(stderrText()).toContain('later changes touch the same lines of topic.md');
 
     stdout = [];
     expect(await memoryChangesShowCommand(id, scopeOf())).toBe(0);
     for (const line of lines) expect(stdout).toContain(`     - ${line}`);
+  });
+
+  it('puts the lines of a removed block at the end of MEMORY.md when a later change took their place', async () => {
+    const lines = Array.from({ length: 30 }, (_, index) => `L${index + 1}`);
+    writeMemory('MEMORY.md', ['H', ...lines, 'T', ''].join('\n'));
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'H\nT\n' });
+    outsideWrite('MEMORY.md', 'R\n');
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe(['R', ...lines, ''].join('\n'));
+    expect(stdoutText()).toContain('lines that had no place left went to the end of MEMORY.md');
   });
 
   it('puts back the modified field as it is now when it undoes a topic file', async () => {
@@ -454,6 +467,42 @@ describe('omc memory changes --undo', () => {
     expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(1);
     expect(existsSync(join(memoryDir, 'x.md'))).toBe(false);
     expect(stderrText()).toContain('later changes touch the same lines of x.md');
+  });
+
+  it('leaves a file that a later change deleted and wrote again with other text as it is', async () => {
+    writeMemory('x.md', 'A\nB\n');
+    baseline();
+    sessionWrite('s1', { 'x.md': 'A\n' });
+    const id = idOf('s1');
+    unlinkSync(join(memoryDir, 'x.md'));
+    recordMemoryChanges({ memoryDir, sessionId: '', event: 'cli' });
+    writeMemory('x.md', 'B\n');
+    recordMemoryChanges({ memoryDir, sessionId: '', event: 'cli' });
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
+    expect(readMemory('x.md')).toBe('B\n');
+    expect(stderrText()).toContain('later changes touch the same lines of x.md');
+  });
+
+  it('refuses an undo whose saved hunks have no index, and writes nothing', async () => {
+    writeMemory('MEMORY.md', 'A\nB\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\n' });
+    const id = idOf('s1');
+    const file = join(historyDirOf(memoryDir), 'changes.jsonl');
+    const rows = readFileSync(file, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => {
+        const row = JSON.parse(line);
+        for (const change of row.files) for (const hunk of change.hunks ?? []) delete hunk.at;
+        return JSON.stringify(row);
+      });
+    writeFileSync(file, `${rows.join('\n')}\n`);
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
+    expect(readMemory('MEMORY.md')).toBe('A\n');
+    expect(stderrText()).toContain('the saved history of MEMORY.md does not match its text now');
   });
 
   it('takes an earlier edit back after an undo brings back the file that a later change deleted', async () => {

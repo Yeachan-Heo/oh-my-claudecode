@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { changedLines, lineHunks, maskModified, undoChange, unmaskModified } from '../../scripts/lib/line-changes.mjs';
+import {
+  changedLines,
+  lineHunks,
+  maskModified,
+  undoChange,
+  unmaskModified,
+  type LineHunk,
+} from '../../scripts/lib/line-changes.mjs';
 
 // Pairs whose lines are distinct within each text, so every block has a single place to go back to. The last pair
 // removes a section with the blank line in front of it, so the blank line is part of the removed block.
@@ -148,12 +155,50 @@ describe('undoChange', () => {
     expect(undoChange(afterFirst, firstHunks)).toEqual({ ok: true, text: before });
   });
 
-  it('adds a removed block that a later change cut through at the end only when appendAtEnd is set', () => {
+  it('appends a removed block that a later change cut through at the end only when appendAtEnd is set', () => {
     const hunks = lineHunks('A\nB\nC\n', 'A\nC\n');
     const later = [lineHunks('A\nC\n', 'X\n')];
     expect(undoChange('X\n', hunks, later)).toEqual({ ok: false, reason: 'later' });
     expect(undoChange('X\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: true, text: 'X\nB\n' });
-    expect(undoChange('X\nB\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: true, text: 'X\nB\n' });
+    // B is there already, and the block still goes back whole.
+    expect(undoChange('X\nB\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: true, text: 'X\nB\nB\n' });
+  });
+
+  it('appends a removed block whole at the end, repeated and blank lines included', () => {
+    // The first change removes two sections; the second removes the lines around them and writes new ones.
+    const t0 = 'P\n## A\n**Steps:**\n- x\n\n## B\n**Steps:**\n- y\nQ\n';
+    const t1 = 'P\nQ\n';
+    const t2 = 'R\n**Steps:**\n- z\n';
+    const hunks = lineHunks(t0, t1);
+    const later = [lineHunks(t1, t2)];
+    expect(undoChange(t2, hunks, later)).toEqual({ ok: false, reason: 'later' });
+    expect(undoChange(t2, hunks, later, { appendAtEnd: true })).toEqual({
+      ok: true,
+      text: 'R\n**Steps:**\n- z\n## A\n**Steps:**\n- x\n\n## B\n**Steps:**\n- y\n',
+    });
+  });
+
+  it('puts blocks that later changes moved to one place back in their order', () => {
+    // The first change removes X and Y, which sit on both sides of L; the second change removes L.
+    const t0 = 'a\nX\nL\nY\nb\n';
+    const t1 = 'a\nL\nb\n';
+    const t2 = 'a\nb\n';
+    expect(undoChange(t2, lineHunks(t0, t1), [lineHunks(t1, t2)])).toEqual({ ok: true, text: 'a\nX\nY\nb\n' });
+    // The first change also swaps Y for Z, so after the second change both of its blocks sit at one place.
+    const u1 = 'a\nL\nZ\nb\n';
+    const u2 = 'a\nZ\nb\n';
+    expect(undoChange(u2, lineHunks(t0, u1), [lineHunks(u1, u2)])).toEqual({ ok: true, text: 'a\nX\nY\nb\n' });
+  });
+
+  it('refuses a block without an index, one past the end, or one after the final line break', () => {
+    const noIndex = [{ prev: 'A', removed: ['Z'], added: [], next: null }] as unknown as LineHunk[];
+    expect(undoChange('A\n', noIndex)).toEqual({ ok: false, reason: 'chain' });
+    const pastEnd: LineHunk[] = [{ at: 5, prev: null, removed: [], added: [], next: null }];
+    expect(undoChange('A\n', pastEnd)).toEqual({ ok: false, reason: 'chain' });
+    const afterBreak: LineHunk[] = [{ at: 2, prev: 'A', removed: ['X'], added: [], next: null }];
+    expect(undoChange('A\n', afterBreak)).toEqual({ ok: false, reason: 'chain' });
+    const hunks = lineHunks('A\n', 'A\nB\n');
+    expect(undoChange('A\nB\n', hunks, [noIndex])).toEqual({ ok: false, reason: 'chain' });
   });
 
   it('puts a removed section back in place after a later change edited the line before it', () => {

@@ -2,7 +2,8 @@
  * History of the changes Claude Code makes to the memory files of a project (the *.md files of its memory directory).
  * Off unless OMC_MEMORY_HISTORY=1. The history lives in the global OMC state, under a key made from the real path of
  * the memory directory, so every worktree of a project shares one history. Files in that directory:
- *   index.json    size, mtime and skipped flag of each file as of the last record
+ *   index.json    size, mtime, skipped flag and priorHash of each file as of the last record. priorHash is the sha256 of
+ *                 the text before the last recorded change of the file (null for no text), absent when that is unknown.
  *   texts.json    the last known text of each tracked file
  *   changes.jsonl one row per recorded change
  *   pruned.json   the time of the last prune of changes.jsonl
@@ -62,11 +63,16 @@ function readJson(path) {
   }
 }
 
+// The prior hash of a file in the index: a sha256 hex string, null for no text, or absent when unknown.
+function isPriorHash(value) {
+  return value === undefined || value === null || (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
+}
+
 function isIndex(value) {
   if (!value || typeof value !== 'object' || value.version !== 1) return false;
   const files = value.files;
   if (!files || typeof files !== 'object' || Array.isArray(files)) return false;
-  return Object.values(files).every((entry) => entry && typeof entry.size === 'number' && typeof entry.mtimeMs === 'number');
+  return Object.values(files).every((entry) => entry && typeof entry.size === 'number' && typeof entry.mtimeMs === 'number' && isPriorHash(entry.priorHash));
 }
 
 // The tracked files of the index, or null when the index is missing or unusable.
@@ -128,21 +134,20 @@ function writeChangeLines(dir, entries) {
   atomicWriteFileSync(join(dir, 'changes.jsonl'), entries.map((entry) => `${entry.line}\n`).join(''));
 }
 
-// Rewrites changes.jsonl with `rows` appended. Rows older than 90 days at `now` go first, then the oldest rows beyond
-// MAX_ROWS or MAX_HISTORY_BYTES. Lines that are not rows stay where they are.
-function storeChanges(dir, rows, now) {
+// Rewrites changes.jsonl with `rows` appended. Rows older than 90 days are left to pruneChanges, which runs at most once a
+// day. When the count or the size is over its limit, the oldest rows go first. Lines that are not rows stay where they are.
+function storeChanges(dir, rows) {
   const entries = readChangeLines(dir).concat(rows.map((row) => ({ line: JSON.stringify(row), row })));
-  const kept = withinKeep(entries, now);
-  let count = kept.filter((entry) => entry.row).length;
-  let bytes = kept.reduce((sum, entry) => sum + Buffer.byteLength(entry.line) + 1, 0);
-  for (const entry of kept) {
+  let count = entries.filter((entry) => entry.row).length;
+  let bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(entry.line) + 1, 0);
+  for (const entry of entries) {
     if (count <= MAX_ROWS && bytes <= MAX_HISTORY_BYTES) break;
     if (!entry.row) continue;
     entry.dropped = true;
     count -= 1;
     bytes -= Buffer.byteLength(entry.line) + 1;
   }
-  writeChangeLines(dir, kept.filter((entry) => !entry.dropped));
+  writeChangeLines(dir, entries.filter((entry) => !entry.dropped));
 }
 
 // The time of the last prune recorded in pruned.json, or null when there is none.
@@ -213,10 +218,12 @@ function scanMemory(memoryDir) {
   return { status: 'ok', present, stats };
 }
 
-// The index entry of a file with the stat `st`. A file too large to read is kept with skipped set, so a later shrink
-// is taken as the state of the file and not as a new file.
-function entryOf(st) {
-  return st.tooLarge ? { size: st.size, mtimeMs: st.mtimeMs, skipped: true } : { size: st.size, mtimeMs: st.mtimeMs };
+// The index entry of a file with the stat `st` and the prior hash of its text (absent when unknown). A file too large to
+// read is kept with skipped set, so a later shrink is taken as the state of the file and not as a new file.
+function entryOf(st, priorHash) {
+  const entry = st.tooLarge ? { size: st.size, mtimeMs: st.mtimeMs, skipped: true } : { size: st.size, mtimeMs: st.mtimeMs };
+  if (priorHash !== undefined) entry.priorHash = priorHash;
+  return entry;
 }
 
 function sameIndexEntry(a, b) {
@@ -265,7 +272,7 @@ function sameFiles(a, b) {
   if (a.size !== b.size) return false;
   for (const [name, entry] of a) {
     const other = b.get(name);
-    if (!other || !sameIndexEntry(other, entry)) return false;
+    if (!other || !sameIndexEntry(other, entry) || other.priorHash !== entry.priorHash) return false;
   }
   return true;
 }
@@ -293,6 +300,43 @@ function addChange(list, change) {
   if (change) list.push(change);
 }
 
+// The sha256 hex of a comparable text, or null for no text.
+function hashOf(text) {
+  return text === null ? null : createHash('sha256').update(text).digest('hex');
+}
+
+// The text before the last change, given the texts a file passed in order, the last one being its disk text: the last text
+// that differs from the disk text. { hash } of that text (null for no text), or null when no change was passed.
+function priorOf(passed) {
+  const disk = passed.at(-1);
+  for (let i = passed.length - 2; i >= 0; i -= 1) if (passed[i] !== disk) return { hash: hashOf(passed[i]) };
+  return null;
+}
+
+// Adds the changes of one file of a record to the lists { earlier, certain, later }, and returns the texts the file passed,
+// oldest first, ending with its disk text. Without a pair: base -> disk to `earlier`. With a pair: base -> before to
+// `earlier`, before -> after to `certain`, after -> disk to `later`. `textless` leaves out the base step. When base is the
+// after text, another hook recorded the write already, if the text before the last recorded change is the text before the
+// write (`priorHash`, a hash of comparable text, undefined when unknown): then only base -> disk is left, uncertain.
+function addFileChanges(name, pair, { base, disk, priorHash, textless }, { earlier, certain, later }) {
+  if (pair === null) {
+    if (textless) return [];
+    addChange(earlier, fileChange(name, base, disk));
+    return [base, disk];
+  }
+  const ownBefore = pair.before === null ? null : comparable(pair.before);
+  const written = pair.after === null ? null : comparable(pair.after);
+  if (base === written && base !== ownBefore && priorHash !== undefined && priorHash === hashOf(ownBefore)) {
+    addChange(earlier, fileChange(name, base, disk));
+    return [base, disk];
+  }
+  const ownAfter = differsOnlyInHeader(written, disk) ? disk : written;
+  if (!textless) addChange(earlier, fileChange(name, base, ownBefore));
+  addChange(certain, fileChange(name, ownBefore, ownAfter));
+  addChange(later, fileChange(name, ownAfter, disk));
+  return textless ? [ownBefore, ownAfter, disk] : [base, ownBefore, ownAfter, disk];
+}
+
 // The row of one list of changes of a record: one row names every file of the list, once each.
 function rowOf(files, certain, { at, sessionId, event, undoes }) {
   const uncertainEvent = event === 'undo' || event === 'relocate' ? 'cli' : event;
@@ -302,18 +346,37 @@ function rowOf(files, certain, { at, sessionId, event, undoes }) {
   return row;
 }
 
-// The text under the YAML header of `text`: what follows its closing `---` line, or the whole text when it has no header.
-function bodyUnderHeader(text) {
+// The YAML header of `text` as the lines between its opening and closing `---` lines, with the text under it. null when
+// the text has no header.
+function splitHeader(text) {
   const lines = text.split('\n');
-  if (lines.length < 2 || lines[0] !== '---') return text;
+  if (lines[0] !== '---') return null;
   const end = lines.indexOf('---', 1);
-  return end === -1 ? text : lines.slice(end + 1).join('\n');
+  if (end === -1) return null;
+  return { header: lines.slice(1, end), body: lines.slice(end + 1).join('\n') };
 }
 
-// True when two texts (null for a missing file) differ and are equal under their YAML headers, which Claude Code can
-// add or change on a Write or Edit of a memory file.
-function differsOnlyInHeader(a, b) {
-  return a !== null && b !== null && a !== b && bodyUnderHeader(a) === bodyUnderHeader(b);
+// True when the lines of `part` occur in `whole` in the same order, other lines allowed between them.
+function inOrder(part, whole) {
+  let from = 0;
+  for (const line of part) {
+    const at = whole.indexOf(line, from);
+    if (at === -1) return false;
+    from = at + 1;
+  }
+  return true;
+}
+
+// True when `disk` differs from `written` (both non-null) only in its YAML header, which Claude Code can add or change on a
+// Write or Edit of a memory file. The text under the header is the same, and every header line of `written` is still in the
+// header of `disk`, in the same order: a field another session added keeps its own row, a changed or removed one does not.
+// The modified field is masked in both texts already.
+function differsOnlyInHeader(written, disk) {
+  if (written === null || disk === null || written === disk) return false;
+  const have = splitHeader(disk);
+  if (have === null) return false;
+  const want = splitHeader(written);
+  return (want === null ? written : want.body) === have.body && inOrder(want?.header ?? [], have.header);
 }
 
 // True for { before, after } where each side is a string or null.
@@ -373,8 +436,9 @@ export function recordMemoryChanges(input) {
  * list is one row, in that order, so a record gives at most three rows, and a file is named at most once in a row. The
  * text of a file after one row is the text before the next row of that file, because each file has at most one change
  * in each list. Two cases change the pair:
- * - base === after while base !== before: another hook recorded the write already, so only base -> disk is left, uncertain.
- * - the after text and the disk differ only in their YAML header (Claude Code can write it): the disk is the after text.
+ * - base === after while base !== before, and the text before the last recorded change is `before` (priorHash in the index):
+ *   another hook recorded the write already, so only base -> disk is left, uncertain. Without that proof the pair is recorded.
+ * - the after text and the disk differ only in their YAML header (see differsOnlyInHeader): the disk is the after text.
  * A file too large to read keeps its last known text, so a later shrink is compared with that text. A file skipped
  * with no known text starts its chain at the author's before, with no first step, and gets no row without a pair.
  *
@@ -409,42 +473,42 @@ export function applyMemoryChanges(input) {
     if (st && old && sameEntry(old, st)) {
       if (!st.tooLarge && !texts.has(name)) {
         const raw = readRaw(memoryDir, name);
-        if (raw !== null) texts.set(name, raw);
+        if (raw !== null) {
+          texts.set(name, raw);
+          // The text is new to the record, so the prior hash of the old one no longer describes it.
+          files.set(name, entryOf(st));
+        }
       }
       continue;
     }
     // A file too large to read keeps its last known text: it is the base when the file is back under the limit.
     if (st?.tooLarge) {
-      files.set(name, entryOf(st));
+      files.set(name, entryOf(st, old?.priorHash));
       continue;
     }
     const raw = st ? readRaw(memoryDir, name) : null;
     if (st && raw === null) continue;
-    if (st) files.set(name, entryOf(st));
-    else files.delete(name);
-    if (raw === null) texts.delete(name);
-    else texts.set(name, raw);
-    if (baseline) continue;
     const prev = oldTexts.get(name);
     const base = prev === undefined ? null : comparable(prev);
     const disk = raw === null ? null : comparable(raw);
-    const pair = isWrittenPair(own[name]) ? own[name] : null;
     // A file skipped as too large with no known text: only the author's write can start its chain.
     const textless = old?.skipped === true && prev === undefined;
-    if (pair === null) {
-      if (!textless) addChange(earlier, fileChange(name, base, disk));
-      continue;
+    const passed = baseline
+      ? []
+      : addFileChanges(name, isWrittenPair(own[name]) ? own[name] : null, { base, disk, priorHash: old?.priorHash, textless }, { earlier, certain, later });
+    // The prior hash after this record: the text before the last change recorded now. Without one, the old hash stays when
+    // the text did not change, and is unknown when the text changed with no change recorded.
+    const last = priorOf(passed);
+    let priorHash = old?.priorHash;
+    if (last) priorHash = last.hash;
+    else if (base !== disk) priorHash = undefined;
+    if (raw === null) {
+      files.delete(name);
+      texts.delete(name);
+    } else {
+      files.set(name, entryOf(st, priorHash));
+      texts.set(name, raw);
     }
-    const ownBefore = pair.before === null ? null : comparable(pair.before);
-    const written = pair.after === null ? null : comparable(pair.after);
-    if (base === written && base !== ownBefore) {
-      addChange(earlier, fileChange(name, base, disk));
-      continue;
-    }
-    const ownAfter = differsOnlyInHeader(written, disk) ? disk : written;
-    if (!textless) addChange(earlier, fileChange(name, base, ownBefore));
-    addChange(certain, fileChange(name, ownBefore, ownAfter));
-    addChange(later, fileChange(name, ownAfter, disk));
   }
   const meta = { at: new Date(now).toISOString(), sessionId, event, undoes };
   const rows = [
@@ -452,7 +516,8 @@ export function applyMemoryChanges(input) {
     [certain, true],
     [later, false],
   ].filter(([list]) => list.length > 0).map(([list, isCertain]) => rowOf(list, isCertain, meta));
-  if (rows.length > 0) storeChanges(dir, rows, now);
+  if (rows.length > 0) storeChanges(dir, rows);
+  if (pruneDue(dir, now)) pruneUnderLock(dir, now);
   if (!baseline && rows.length === 0 && sameFiles(files, oldFiles) && sameTexts(texts, oldTexts)) return;
   saveState(dir, memoryDir, files, texts);
 }
