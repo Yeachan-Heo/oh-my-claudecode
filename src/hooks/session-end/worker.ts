@@ -44,7 +44,7 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
  * A session that started again after its job was created or last refreshed is live: its state, teams, Python bridge, replies and session summary belong to it
  * now, so the cleanups and the summary of that job must not touch them. Read right before each destructive call, since a resume can land during a run.
  */
-function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
+export function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
   const job = readSessionEndJob(directory, sessionId);
   return job !== null && sessionStartedAfterJob(directory, sessionId, job);
 }

@@ -218,6 +218,8 @@ Plan attestation notice (`OMC_PLAN_ATTEST_GUARD=1`, off by default): `keyword-de
 
 Question gate (`OMC_KEYWORD_QUESTION_GATE=1`, off by default; only the value `1` turns it on). With it on, a keyword inside a question does not start its mode: `should I use ralph to fix src/auth.ts?` and `does ralph handle merge conflicts?` start nothing, while `ralph fix the auth bug ok?` still starts ralph. An explicit `/ralph` or `force:` prefix still counts. A line that opens with `cancelomc` or `stopomc` still cancels, even when the line is a question; the same word in the middle of a question does not cancel. With the variable unset, keyword detection keeps the behaviour of dev for these cases.
 
+With `OMC_NOTIFY_OUTBOX=1` a prompt also removes the `session-idle` notices this session still has in the chat queue; the notices of other sessions and the other kinds stay. A queued notice whose lock is held is skipped at once and stays queued, and a lock left behind by a dead process is not taken over, so that notice stays too. The prompt never waits for the queue (see Question notices in `NOTIFICATIONS.md`). Without the switch the queue is not read.
+
 ### SessionStart
 
 Fires when a new session begins.
@@ -372,6 +374,8 @@ Fires after a tool use completes.
 Injects additional guidance based on Read, Write, Edit, and Bash results. For example, after reading a file it may hint "consider using parallel reads."
 With `OMC_HASHLINE=1` the hook context of a Read (appended after the Read result) starts with `[PATH#TAG]`, where TAG is the first 4 hex characters of the file's SHA-256 (CRLF read as LF, UTF-8 BOM removed); the tag line comes before the rules and directory context (`scripts/lib/hashline-state.mjs`). A file over 4 MB, a directory and an unreadable file get no tag line, and neither does a file whose tag line would pass 120 characters (the path is never cut). The switch is off by default. Nothing reads the tag yet. The `edit_file` tool that checks it arrives in p3/w0-e17-s5, which is planned to refuse an anchor on a line longer than 2000 characters; until that PR lands, the switch only changes the hook output.
 These exact canonical shipped scripts, except `vision-bridge.mjs` (a child process), use the trusted Worker path without changing their manifest timeout budgets. The verifier retains statistics for the current session and the 99 most recently updated historical sessions so per-tool writes stay bounded. With `OMC_SHELL_CHECKS=1`, `post-tool-verifier.mjs` also records known shell error classes of Bash and PowerShell results (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)). Disable all four with `DISABLE_OMC=1` (or `DISABLE_OMC=true`) or `OMC_SKIP_HOOKS=post-tool-use`; `project-memory-posttool` also accepts its script-specific token.
+
+With `OMC_NOTIFY_OUTBOX=1`, `post-tool-verifier.mjs` also settles the session's open question when an `AskUserQuestion` call returns its answer: the chat message of the question gets the note `✅ Answered. No reply is needed.` below its text. The edit runs in a detached child, so the hook waits for nothing. Without the switch the hook does not touch the chat.
 
 #### Task List (`scripts/lib/jev-task-list.mjs`)
 
@@ -531,6 +535,8 @@ Fires when a tool use fails.
 | `post-tool-use-failure.mjs` | Provides recovery guidance for failed tool use | 3s |
 
 With `OMC_SHELL_CHECKS=1`, the script also records known shell error classes of failed Bash and PowerShell calls (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
+
+With `OMC_NOTIFY_OUTBOX=1`, a failed `AskUserQuestion` call closes the session's open question on the chat: the chat message of the question gets the note `Closed. No reply is needed.` below its text. The edit runs in a detached child, so the hook waits for nothing. Without the switch the hook does not touch the chat.
 
 With `OMC_JEV_POOL=1`, the script also releases the agent-pool reservation of a failed Agent/Task call by its `tool_use_id`. It runs before the early returns of the script and also when the script is skipped; with the variable unset the pool module is not loaded.
 
@@ -728,10 +734,10 @@ Fires when the user interrupts a turn.
 
 | Script | Role | Timeout |
 |--------|------|---------|
-| `pending-ask.mjs` | Removes the saved pending `AskUserQuestion` of the session | 3s |
+| `pending-ask.mjs` | Removes the saved pending `AskUserQuestion` of the session (`OMC_RECOVER=1`); closes the session's open question on the chat (`OMC_NOTIFY_OUTBOX=1`) | 3s |
 | `channel-stream-hook.mjs` | Records the interrupt row of the channel stream (see the channel stream section); with `OMC_CHANNEL_STREAM` unset it writes nothing | 5s |
 
-Only with `OMC_RECOVER=1`: the question the session had open is kept on disk for a later resume (see `docs/RECOVER.md`). The hook writes no context.
+With `OMC_RECOVER=1` the hook removes the saved pending question of the session, which an interrupted turn leaves unanswered (see `docs/RECOVER.md`). With `OMC_NOTIFY_OUTBOX=1` it also closes the session's open question on the chat: the chat message of the question gets the note `Closed. No reply is needed.` below its text (see `NOTIFICATIONS.md`, Question notices). The two switches are independent. The hook writes no context.
 
 ## Core Hooks
 

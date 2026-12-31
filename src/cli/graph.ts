@@ -9,7 +9,9 @@ import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
 import { ZodError } from 'zod';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { budgetOmcRoot } from '../lib/worktree-paths.js';
 import {
   canonicalJson,
@@ -32,10 +34,11 @@ import {
   createRemoteApprovalGate,
   listPendingApprovals,
   readRecordedApprovalDecision,
+  withQuestionSettlement,
   writeApprovalDecision,
   writeHumanAnswer,
 } from '../graph/runtime/remote-approval.js';
-import type { PendingApprovalRecord } from '../graph/runtime/remote-approval.js';
+import type { PendingApprovalRecord, SettleOutcome } from '../graph/runtime/remote-approval.js';
 import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
 import { fenceText } from '../notifications/formatter.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
@@ -334,6 +337,10 @@ async function runAction(
 
   const approvalMode = approvalOptions.approvalMode ?? 'stdin';
   const timeoutPolicy = approvalOptions.approvalTimeoutPolicy ?? 'deny';
+  // Chat questions are recorded and settled only with the chat queue on (OMC_NOTIFY_OUTBOX=1, open-alerts.ts). Off, the graph
+  // neither settles nor edits a record that an earlier run with the queue on left behind.
+  const { outboxEnabled } = await import('../notifications/outbox.js');
+  const settleChatQuestion = outboxEnabled() ? settleChatQuestionDetached : undefined;
 
   let prompter;
   if (approvalMode === 'remote') {
@@ -344,6 +351,12 @@ async function runAction(
         ? { timeoutMs: approvalOptions.approvalTimeout * 1000 }
         : {}),
       timeoutPolicy: timeoutPolicy === 'approve' ? 'approved' : 'denied',
+      ...(settleChatQuestion === undefined
+        ? {}
+        : {
+            onSettled: (request, outcome) =>
+              settleChatQuestion(`approval:${request.run_id}:${request.activation_id}`, outcome),
+          }),
       notifier: async (request, record) => {
         // Lazy import keeps `omc graph --help` free of the notifications stack.
         const { notify } = await import('../notifications/index.js');
@@ -390,12 +403,21 @@ async function runAction(
         message: questionMessage(request, record, runsRoot),
         projectPath: process.cwd(),
         reason: `graph question: ${record.node_id}`,
+        subject: `ask:${record.run_id}:${record.activation_id}`,
         // An empty pane and session opt out of the current-pane default: a chat reply must not be typed into a shell.
         tmuxPaneId: '',
         tmuxSession: '',
       });
     },
   });
+
+  // A question is settled `answered` when its answer was polled, `closed` otherwise, as the runner closes it.
+  const askSettlement =
+    settleChatQuestion === undefined
+      ? undefined
+      : withQuestionSettlement(askPrompter, (request, outcome) =>
+          settleChatQuestion(`ask:${request.run_id}:${request.activation_id}`, outcome),
+        );
 
   // Gates read files and gh; an escalating gate that fails or expires posts one line to the approval-request channel.
   const gatePrompter = createGatePrompter({
@@ -428,7 +450,7 @@ async function runAction(
       new AgentNodeExecutor(undefined, resolvedTarget?.workdir, spend),
     ],
     prompter,
-    askPrompter,
+    askPrompter: askSettlement?.prompter ?? askPrompter,
     gatePrompter,
     suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
     reporter: createAsciiProgressReporter(),
@@ -455,6 +477,42 @@ async function runAction(
   } finally {
     if (spend.wasRefused) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
     setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
+    await askSettlement?.settled();
+  }
+}
+
+/**
+ * Arguments of the child that settles a chat question with open-alerts.ts. The child imports the module that sits next to
+ * moduleUrl. In the CLI and MCP bundles (bridge/*.cjs) that module is in the package's dist build, where the bundle's
+ * import.meta.url points one level too shallow; flushChildArgs (outbox.ts) recognises the bundles the same way.
+ */
+export function settleChildArgs(moduleUrl: string, subject: string, outcome: SettleOutcome): string[] {
+  const file = fileURLToPath(moduleUrl);
+  const base = basename(file);
+  const bundled = basename(dirname(file)) === 'bridge' && (base === 'cli.cjs' || base === 'mcp-server.cjs');
+  const openAlertsUrl = new URL(bundled ? '../dist/notifications/open-alerts.js' : '../notifications/open-alerts.js', moduleUrl).href;
+  const childSource = `import(${JSON.stringify(openAlertsUrl)})\n` +
+    `  .then((alerts) => alerts.settleAlert(${JSON.stringify(subject)}, ${JSON.stringify(outcome)}))\n` +
+    `  .catch(() => {});`;
+  return ['--input-type=module', '-e', childSource];
+}
+
+/**
+ * Settles a chat question in a detached process (open-alerts.ts), as the session end does: the edit makes its own requests and
+ * retries, so the command never waits for it. Never throws.
+ */
+async function settleChatQuestionDetached(subject: string, outcome: SettleOutcome): Promise<void> {
+  try {
+    const child = spawn(process.execPath, settleChildArgs(import.meta.url, subject, outcome), {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: process.env,
+    });
+    child.on('error', () => undefined);
+    child.unref();
+  } catch {
+    // Best effort: the chat message keeps its state.
   }
 }
 

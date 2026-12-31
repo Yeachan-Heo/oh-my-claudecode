@@ -151,7 +151,8 @@ import {
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 import { replyMappingOf } from "./reply-mapping.js";
-import { outboxEnabled } from "./outbox.js";
+import { deliverySessionIds, outboxEnabled } from "./outbox.js";
+import type { OpenMessage } from "./open-alerts.js";
 
 import { replyMessageIds } from "./dispatcher.js";
 
@@ -264,6 +265,15 @@ const CHAT_QUEUE_PLATFORMS: ReadonlySet<string> = new Set(["telegram", "discord"
  */
 export function willRetryByItself(result: NotificationResult): boolean {
   return result.queued === true && CHAT_QUEUE_PLATFORMS.has(result.platform) && result.retry?.refusedKey !== true;
+}
+
+/**
+ * The subject an open question is recorded under when the caller names none: an ask-user-question's session, or an approval's gate.
+ */
+function defaultAlertSubject(event: NotificationEvent, payload: NotificationPayload): string | undefined {
+  if (event === "ask-user-question") return `ask:${payload.sessionId}`;
+  if (payload.approval !== undefined) return `approval:${payload.approval.runId}:${payload.approval.activationId}`;
+  return undefined;
 }
 
 /**
@@ -414,6 +424,7 @@ export async function notify(
       approval: data.approval,
       compactTrigger: data.compactTrigger,
       cronOutput: data.cronOutput,
+      subject: data.subject,
     };
 
     // Capture tmux tail for events that benefit from it
@@ -502,8 +513,25 @@ export async function notify(
     // With the chat queue on (OMC_NOTIFY_OUTBOX=1), a session-end message for a chat goes to the queue at once: the hook
     // does not wait for the network, and the queue's worker sends it. A platform the queue did not take is sent directly.
     const chatQueue = outboxEnabled() ? await import("./chat-outbox.js") : undefined;
+    // With the chat queue on, a question is recorded under its subject before it is sent, so an answer can edit its chat
+    // messages (open-alerts.ts). A record that cannot be written does not stop the notification: it goes out unrecorded.
+    const openAlerts = chatQueue !== undefined ? await import("./open-alerts.js") : undefined;
+    const alertSubject = payload.subject ?? defaultAlertSubject(event, payload);
+    let alert: { subject: string; id: string } | undefined;
+    // Messages of the questions this notification closes: the one it replaces, and its own when it is settled while sent. They
+    // are noted after the reply register holds this notification's messages (below).
+    const closedAfterReply: OpenMessage[] = [];
+    if (openAlerts !== undefined && alertSubject !== undefined) {
+      try {
+        const opened = openAlerts.openAlert(alertSubject, deliverySessionIds(payload.sessionId));
+        alert = { subject: alertSubject, id: opened.id };
+        closedAfterReply.push(...opened.previous);
+      } catch {
+        // Not recorded: the notification is sent all the same.
+      }
+    }
     const queuedNow = chatQueue !== undefined && event === "session-end"
-      ? chatQueue.queueChatNow(config, event, payload, platformMessages, activePlatforms)
+      ? chatQueue.queueChatNow(config, event, payload, platformMessages, activePlatforms, alert)
       : [];
     for (const queued of queuedNow) activePlatforms.delete(queued.platform);
     // The worker starts before the direct sends: a slow webhook must not end the session before the queue's process starts.
@@ -519,9 +547,21 @@ export async function notify(
     if (chatQueue !== undefined) {
       // A failed chat send that may be repeated is queued. The worker is started again here, also when nothing failed, so
       // entries left by an earlier run go out. A queued message counts as accepted, so no other path sends it again.
-      chatQueue.queueFailedChats(config, event, payload, platformMessages, result.results);
+      chatQueue.queueFailedChats(config, event, payload, platformMessages, result.results, alert);
       if (result.results.some((r) => r.queued)) result.anySuccess = true;
       chatQueue.ensureChatWorker();
+    }
+    if (chatQueue !== undefined && openAlerts !== undefined && alert !== undefined) {
+      // The chat messages sent now are recorded under the question. A question settled while they were on their way is noted
+      // closed with the messages it replaced.
+      const messages = chatQueue.openMessagesOf(config, event, payload, platformMessages, result.results);
+      let stillOpen = true;
+      try {
+        stillOpen = openAlerts.addAlertMessages(alert.subject, alert.id, messages);
+      } catch {
+        // Not recorded: the messages stay as they were sent.
+      }
+      if (!stillOpen) closedAfterReply.push(...messages);
     }
 
     if (ledgerRecord !== null && result.anySuccess) {
@@ -538,6 +578,10 @@ export async function notify(
       } catch {
         // Non-fatal: reply correlation is best-effort
       }
+    }
+    if (openAlerts !== undefined && closedAfterReply.length > 0) {
+      // After the reply register: a reply to the new question finds its session before the closed notes are edited.
+      await openAlerts.noteSettled(closedAfterReply, "closed");
     }
 
     // Voice note after the text message: only for a session-idle reply with the switch on. It goes to the chat and bot of

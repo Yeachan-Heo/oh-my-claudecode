@@ -7,10 +7,15 @@ const fetchMock = vi.fn();
 const LEGACY_URL = 'https://hooks.slack.com/services/T000/B000/LEGACY';
 
 const workerMocks = vi.hoisted(() => ({
+  processSessionEndWorker: vi.fn(),
   spawnSessionEndWorker: vi.fn(() => true),
 }));
 
-vi.mock('../worker.js', () => workerMocks);
+vi.mock('../worker.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../worker.js')>()),
+  processSessionEndWorker: workerMocks.processSessionEndWorker,
+  spawnSessionEndWorker: workerMocks.spawnSessionEndWorker,
+}));
 
 vi.mock('../../../features/auto-update.js', () => ({
   getOMCConfig: vi.fn(() => ({

@@ -740,6 +740,7 @@ async function sendChunks(
 ): Promise<NotificationResult> {
   const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
   const messageIds: string[] = [];
+  let lastText: string | undefined;
   for (const [index, text] of chunks.entries()) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
@@ -758,6 +759,7 @@ async function sendChunks(
     const sent = await withinBudget(send(text), remaining);
     if (sent?.success) {
       if (sent.messageId) messageIds.push(sent.messageId);
+      lastText = sent.lastText ?? text;
       continue;
     }
     // A part that ran out of series time or failed with an unknown outcome may already be in the chat: it is the
@@ -785,7 +787,7 @@ async function sendChunks(
     success: true,
     messageId: messageIds[messageIds.length - 1],
     messageIds,
-    lastText: chunks.at(-1),
+    lastText,
   };
 }
 
@@ -880,7 +882,9 @@ async function sendTelegramText(
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
       sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined), ...markup });
     }
-    return sent.result;
+    // The text without the parse-mode escapes of the task label: an edit of the message is sent as plain text, so this is the
+    // text it shows. Set on success only; the chat queue records it for a later edit (open-alerts.ts).
+    return sent.result.success ? { ...sent.result, lastText: textFor(undefined) } : sent.result;
   } catch (error) {
     return {
       platform: "telegram",
