@@ -3,7 +3,7 @@
     "file": "working.txt",
     "class": "working",
     "source": "synthetic",
-    "origin": "src/team/pane-rules.json:shared.busyLines",
+    "origin": "src/team/pane-readiness.ts:SHARED_PATTERNS",
     "alive": true,
     "pane_unchanged_ms": 0,
     "transcript_unchanged_ms": 0,
