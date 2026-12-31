@@ -15,7 +15,7 @@ import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
-import { claimAdvisoryMark, clearMainSessionMarks } from './lib/advisory-marks.mjs';
+import { advisoryMarkClaimed, claimAdvisoryMark, clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
@@ -2020,9 +2020,10 @@ async function policyDriftAtSessionStart(directory) {
 
 /**
  * Notice for a remote memory key variable name that the ingest refuses (OMC_MEMORY_REMOTE_KEY_ENV, the bridge's refusedKeyNameNotice).
- * Loaded only with OMC_MEMORY_REMOTE_INGEST=1. It goes to the user (systemMessage) once per session: the mark is claimed here, and a
- * compact or clear clears it (clearSessionAdvisories), so the notice comes back after them. A session without an id, or a mark that
- * cannot be written, shows it. Any failure leaves session start unchanged.
+ * Loaded only with OMC_MEMORY_REMOTE_INGEST=1. It goes to the user (systemMessage) once per session. Returns { notice, commit }, or null:
+ * the mark is claimed only by commit, which the caller runs after the output that carries the notice is written, so a start that fails
+ * before its output shows the notice again. A compact or clear clears the mark (clearSessionAdvisories), so the notice comes back after
+ * them. A session without an id shows it with no mark. Any failure leaves session start unchanged.
  */
 function remoteKeyNameNoticeAtSessionStart(sessionId) {
   if (String(process.env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() !== '1') return null;
@@ -2030,12 +2031,18 @@ function remoteKeyNameNoticeAtSessionStart(sessionId) {
     const bridge = loadRecallBridge();
     const notice = bridge ? bridge.refusedKeyNameNotice(process.env) : null;
     if (notice === null) return null;
-    if (sessionId === '') return notice;
-    try {
-      return claimAdvisoryMark(configDir, sessionId, '', 'remote-key-name') ? notice : null;
-    } catch {
-      return notice;
-    }
+    if (sessionId === '') return { notice, commit() {} };
+    if (advisoryMarkClaimed(configDir, sessionId, '', 'remote-key-name')) return null;
+    return {
+      notice,
+      commit() {
+        try {
+          claimAdvisoryMark(configDir, sessionId, '', 'remote-key-name');
+        } catch {
+          // A mark that cannot be written: the notice shows again at the next start.
+        }
+      },
+    };
   } catch {
     return null;
   }
@@ -2753,7 +2760,7 @@ async function main() {
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
       const noWorkspaceRemoteKey = remoteKeyNameNoticeAtSessionStart(noWorkspaceSessionId);
-      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired, noWorkspaceRemoteKey].filter(Boolean).join('\n'));
+      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired, noWorkspaceRemoteKey?.notice].filter(Boolean).join('\n'));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
@@ -2780,6 +2787,7 @@ async function main() {
           ...(noWorkspaceMessage ? { systemMessage: noWorkspaceMessage } : {}),
           ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
         }));
+        if (noWorkspaceRemoteKey && noWorkspaceMessage.includes(noWorkspaceRemoteKey.notice)) noWorkspaceRemoteKey.commit();
         return;
       }
       console.log(JSON.stringify({ continue: true }));
@@ -2966,8 +2974,8 @@ async function main() {
     if (policyDrift) userMessages.push(policyDrift);
 
     // A refused remote memory key name is named once per session (see remoteKeyNameNoticeAtSessionStart); a lean worker start shows none.
-    const remoteKeyNotice = leanStart ? null : remoteKeyNameNoticeAtSessionStart(sessionId);
-    if (remoteKeyNotice) userMessages.push(remoteKeyNotice);
+    const remoteKey = leanStart ? null : remoteKeyNameNoticeAtSessionStart(sessionId);
+    if (remoteKey) userMessages.push(remoteKey.notice);
 
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
@@ -3760,6 +3768,8 @@ ${framed}
         };
       }
       console.log(JSON.stringify(output));
+      // The mark is claimed only now, with the output that carries the notice.
+      if (remoteKey && output.systemMessage?.includes(remoteKey.notice) === true) remoteKey.commit();
       if (presenceLine && additionalContext.includes(presenceLine)) commitPresenceLine();
       if (pendingImport && additionalContext.includes(pendingImport.pointer)) clearPendingImport(pendingImport.pendingPath, pendingImport.markerSha256);
       if (hudReminder && additionalContext.includes(hudReminder)) {

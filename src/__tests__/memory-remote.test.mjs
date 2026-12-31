@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { flushRemoteSpool, loadRemoteIngestConfig, refusedKeyNameNotice } from '../lib/memory-provider/remote-ingest.ts';
+import { advisoryMarkClaimed, claimAdvisoryMark } from '../../scripts/lib/advisory-marks.mjs';
 
 const PACKAGE_ROOT = process.cwd();
 const NODE = process.execPath;
@@ -152,7 +153,7 @@ function lineSha(line) {
   return createHash('sha256').update(line).digest('hex');
 }
 
-// The systemMessage the observation hook printed, or null when it printed nothing.
+// The systemMessage of the SessionStart output, or null when it printed nothing.
 function systemMessageOf(stdout) {
   const text = stdout.trim();
   return text === '' ? null : JSON.parse(text).systemMessage;
@@ -873,6 +874,15 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const otherSession = await runSessionStart(cwd, 'name-2', 'startup', env);
     expect(systemMessageOf(otherSession.stdout)).toContain('"OMC_TEST_REMOTE_KEY"');
     expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('reports a claimed remote-key-name mark without creating one', () => {
+    const configDir = tempDir('remote-mark-check-config-');
+    expect(advisoryMarkClaimed(configDir, 'mark-check', '', 'remote-key-name')).toBe(false);
+    expect(existsSync(join(configDir, '.session-advisories'))).toBe(false);
+    expect(claimAdvisoryMark(configDir, 'mark-check', '', 'remote-key-name')).toBe(true);
+    expect(advisoryMarkClaimed(configDir, 'mark-check', '', 'remote-key-name')).toBe(true);
+    expect(advisoryMarkClaimed(configDir, '', '', 'remote-key-name')).toBe(false);
   });
 
   it('names no variable at SessionStart for a value pasted into the name setting', async () => {

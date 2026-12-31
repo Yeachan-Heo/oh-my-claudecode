@@ -137,7 +137,7 @@ export const guide: GuideFile = {
     'memory-remote-ingest': {
       does: 'An outside memory service gets your successful tool calls and can build a memory of your work from them. Each message holds the input and result of one call, the project folder and the session id. The service must accept the format of claude-mem, a separate memory program.',
       when: 'You already run a service that works with claude-mem, and your OMC sessions should feed it too.',
-      after: 'Up to 16 KB per call of input and result leave this computer, file contents too; known secrets hidden. Needs the plugin, OMC_MEMORY_REMOTE_URL (https, no path) and OMC_MEMORY_REMOTE_KEY_ENV, an OMC_MEMORY_ name. Without them or disableExternalLLM, nothing is sent. Session start shows a refused key name, not its value.',
+      after: 'Max 16 KB each of input and result per call go out, file contents too; known secrets hidden. Needs plugin, OMC_MEMORY_REMOTE_URL (https, no path) and OMC_MEMORY_REMOTE_KEY_ENV, a name starting with OMC_ then MEMORY_. Without them or with disableExternalLLM, none is sent. SessionStart names a refused key, not its value.',
       with: [
         { feature: 'obs-remote', why: 'Sends only a short record of each call, to a server of your own.' },
       ],
