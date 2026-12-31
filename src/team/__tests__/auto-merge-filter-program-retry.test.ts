@@ -69,6 +69,35 @@ describe('auto-merge with filter and merge driver programs', () => {
     expect(mergerData()).toBe('BASE\n');
   });
 
+  it('converts files with the new version of a tracked filter program that the leader updated', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const policy = leaderPolicy();
+    const useVersion = (version: string): void => {
+      git(repoRoot, 'config', '--file', policy, 'filter.version.clean', `sed s/^${version}://`);
+      git(repoRoot, 'config', '--file', policy, 'filter.version.smudge', './z-filter');
+      git(repoRoot, 'config', '--file', policy, 'filter.version.required', 'true');
+      writeFileSync(join(repoRoot, 'z-filter'), `#!/bin/sh\nexec sed s/^/${version}:/\n`, { mode: 0o755 });
+      writeFileSync(join(repoRoot, 'data.txt'), `${version}:data ${version}\n`);
+      writeFileSync(join(repoRoot, 'd\u00e9j\u00e0 vu.txt'), `${version}:other ${version}\n`);
+      git(repoRoot, 'add', '.gitattributes', 'z-filter', '*.txt');
+      git(repoRoot, 'commit', '-m', `filter ${version}`);
+    };
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=version\n');
+    useVersion('OLD');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const handle = await start();
+    expect(mergerData()).toBe('OLD:data OLD\n');
+    await handle.registerWorker(worker.name, base);
+    useVersion('NEW');
+    const sha = await fixture.commitFile(worker.name, 'work.md', 'worker\n');
+    await handle.pollOnce();
+
+    expect(mergerData()).toBe('NEW:data NEW\n');
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it.each(['filter', 'merge driver'])('tries the same tips again when the configuration of a failed %s changes', async (kind) => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];

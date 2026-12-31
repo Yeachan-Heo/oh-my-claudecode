@@ -201,7 +201,7 @@ export function postMergeHookConfigOverrides(
  * override repository config that a hook, filter or merge driver updates
  * before its child Git commands.
  */
-function hookConfigOverrides(cwd: string, settings: GitConfigSetting[]): GitConfigSetting[] {
+export function hookConfigOverrides(cwd: string, settings: GitConfigSetting[]): GitConfigSetting[] {
   if (settings.length === 0) return [];
   const effective = new Map<string, Array<string | null>>();
   try {

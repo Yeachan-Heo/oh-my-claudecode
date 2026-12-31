@@ -71,7 +71,7 @@ import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
-import { asciiLowerCase, canonicalConfigKey, configSettingsOverrides, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, parseGitConfigSettings, postMergeHookConfigOverrides, type GitConfigOverrides, type GitConfigSetting, type HookSource } from './merge-config.js';
+import { asciiLowerCase, canonicalConfigKey, configSettingsOverrides, createPostMergeSuppressedHookDir, gitConfigParameterWord, hookConfigOverrides, mergeConfigArgs, parseGitConfigSettings, postMergeHookConfigOverrides, type GitConfigOverrides, type GitConfigSetting, type HookSource } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
@@ -1797,26 +1797,64 @@ function readPatchSet(cwd: string, args: string[]): PatchSet {
   return { byCommit, ids, counts, commitCount };
 }
 
+const isFilterSetting = (setting: GitConfigSetting): boolean => canonicalConfigKey(setting.key).startsWith('filter.');
+
+/** Write the files again whose filter comes only from the leader's configuration, now that their programs are in place. */
+function reconvertLeaderFilteredFiles(worktreePath: string, settings: GitConfigSetting[]): void {
+  const filters = new Set(hookConfigOverrides(worktreePath, settings.filter(isFilterSetting))
+    .map(({ key }) => key.slice('filter.'.length, key.lastIndexOf('.'))));
+  if (filters.size === 0) return;
+  const conversions = conversionArgs(worktreePath, settings);
+  const run = (input: string, ...args: string[]): string => execFileSync(
+    'git', ['-c', 'core.hooksPath=/dev/null', ...conversions.args, ...args], {
+      cwd: worktreePath, input, encoding: 'latin1', stdio: 'pipe', windowsHide: true, maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+      env: { ...process.env, ...conversions.env },
+    },
+  );
+  // latin1 keeps every byte of a path. Links and submodules are not converted.
+  const files = run('', 'ls-files', '--stage', '-z').split('\0')
+    .filter(entry => entry.startsWith('100')).map(entry => entry.slice(entry.indexOf('\t') + 1));
+  if (files.length === 0) return;
+  const attributes = run(`${files.join('\0')}\0`, 'check-attr', '-z', '--stdin', 'filter').split('\0');
+  const filtered: string[] = [];
+  for (let index = 0; index + 2 < attributes.length; index += 3) {
+    if (filters.has(Buffer.from(attributes[index + 2]!, 'latin1').toString('utf-8'))) filtered.push(attributes[index]!);
+  }
+  if (filtered.length === 0) return;
+  // Git does not write a file again that still matches its index entry.
+  for (const path of filtered) rmSync(Buffer.from(`${Buffer.from(worktreePath).toString('latin1')}/${path}`, 'latin1'), { force: true });
+  run(`${filtered.join('\0')}\0`, 'checkout-index', '--force', '--index', '-z', '--stdin');
+}
+
 /**
  * Run a checkout of `tree` whose filters may be programs in that same tree. Git writes files in path order, so a
- * filtered file can come before its program. Only when the checkout fails, write every file without filters first and
- * run it again: the empty index makes it write every file again, now with the programs in place.
+ * filtered file can come before its program. When the checkout fails, write every file without filters first and
+ * run it again: the empty index makes it write every file again, now with the programs in place. When it succeeds, a
+ * file may still have been converted by the previous version of its program, so convert those files again, unless
+ * the caller has already prepared this tree (`prepared`).
  */
 function withTrackedFilterPrograms(
   worktreePath: string,
   settings: GitConfigSetting[],
   tree: string,
+  prepared: boolean,
   checkout: () => void,
 ): void {
-  const isFilter = (setting: GitConfigSetting): boolean => canonicalConfigKey(setting.key).startsWith('filter.');
+  const hasFilters = settings.some(isFilterSetting);
+  const changes = hasFilters && !prepared && gitOutput(worktreePath, 'diff-index', '--cached', '--name-only', tree, '--') !== '';
+  let written = false;
   try {
     checkout();
-    return;
+    written = true;
   } catch (err) {
-    if (!settings.some(isFilter)) throw err;
+    if (!hasFilters) throw err;
   }
-  const filters = new Set(settings.filter(isFilter).map(({ key }) => key.slice(0, key.lastIndexOf('.'))));
-  const unfiltered = conversionArgs(worktreePath, settings.filter(setting => !isFilter(setting)));
+  if (written) {
+    if (changes) reconvertLeaderFilteredFiles(worktreePath, settings);
+    return;
+  }
+  const filters = new Set(settings.filter(isFilterSetting).map(({ key }) => key.slice(0, key.lastIndexOf('.'))));
+  const unfiltered = conversionArgs(worktreePath, settings.filter(setting => !isFilterSetting(setting)));
   // Git skips a filter whose commands are empty.
   const disabled = configSettingsOverrides(Array.from(filters).flatMap(filter => [
     { key: `${filter}.process`, value: '' },
@@ -1844,9 +1882,9 @@ const MAX_ATTRIBUTES_PASSES = 5;
  * the others, so a single checkout can convert files before their rules, or a filter program the rules need, exist.
  * The first pass writes the tree without that file's rules. Later passes write every file again with them, because an
  * empty index makes Git treat no file as up to date, until a pass starts with the same rules it leaves behind.
- * No pass runs checkout hooks; the caller's checkout follows.
+ * No pass runs checkout hooks; the caller's checkout follows. Returns whether it prepared the checkout.
  */
-function materializeTrackedAttributes(worktreePath: string, settings: GitConfigSetting[], tree: string): void {
+function materializeTrackedAttributes(worktreePath: string, settings: GitConfigSetting[], tree: string): boolean {
   let attributesPath: string | undefined;
   for (const setting of settings) {
     if (canonicalConfigKey(setting.key) !== 'core.attributesfile' || setting.value === null) continue;
@@ -1856,7 +1894,7 @@ function materializeTrackedAttributes(worktreePath: string, settings: GitConfigS
       && unresolvedCheckoutPath(worktreePath, path) !== undefined;
     attributesPath = own ? path : undefined;
   }
-  if (attributesPath === undefined) return;
+  if (attributesPath === undefined) return false;
   // Git opens the config path relative to the checkout and follows symlinks before `..`. Keep the traversal as written:
   // join() would collapse `link/..` before the filesystem can follow the link.
   const source = `${worktreePath}${sep}${attributesPath}`;
@@ -1880,20 +1918,21 @@ function materializeTrackedAttributes(worktreePath: string, settings: GitConfigS
   };
   try {
     run(...conversions.args, 'diff-index', '--quiet', tree, '--');
-    return; // The checkout already has this tree.
+    return true; // The checkout already has this tree.
   } catch {
     // It differs or cannot be compared: write it again.
   }
   const checkout = ['read-tree', '--reset', '-u', '--no-recurse-submodules', tree];
-  withTrackedFilterPrograms(worktreePath, settings, tree, () => {
+  withTrackedFilterPrograms(worktreePath, settings, tree, true, () => {
     run(...conversions.args, '-c', 'core.attributesFile=', ...checkout);
   });
   for (let pass = 0; pass < MAX_ATTRIBUTES_PASSES; pass += 1) {
     const before = rules();
     run('read-tree', '--empty');
-    withTrackedFilterPrograms(worktreePath, settings, tree, () => run(...conversions.args, ...checkout));
-    if (rules() === before) return;
+    withTrackedFilterPrograms(worktreePath, settings, tree, true, () => run(...conversions.args, ...checkout));
+    if (rules() === before) break;
   }
+  return true;
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {
@@ -1952,8 +1991,8 @@ function createMergerWorktree(
   });
   const settings = leaderMergeConfig(repoRoot, leaderBranch, mergerPath, detachedFallback ?? mergerPath);
   const conversions = conversionArgs(mergerPath, settings);
-  materializeTrackedAttributes(mergerPath, settings, 'HEAD');
-  withTrackedFilterPrograms(mergerPath, settings, 'HEAD', () => {
+  const prepared = materializeTrackedAttributes(mergerPath, settings, 'HEAD');
+  withTrackedFilterPrograms(mergerPath, settings, 'HEAD', prepared, () => {
     execFileSync('git', [...conversions.args, 'read-tree', '--reset', '-u', '--no-recurse-submodules', 'HEAD'], {
       cwd: mergerPath,
       stdio: 'pipe',
@@ -1998,9 +2037,9 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
       attached = false; // detached HEAD: symbolic-ref --quiet exits 1
     }
     if (attached) {
-      materializeTrackedAttributes(mergerPath, settings, 'HEAD');
+      const prepared = materializeTrackedAttributes(mergerPath, settings, 'HEAD');
       try {
-        withTrackedFilterPrograms(mergerPath, settings, 'HEAD', () => {
+        withTrackedFilterPrograms(mergerPath, settings, 'HEAD', prepared, () => {
           execFileSync('git', [...conversions.args, 'checkout', '--force', '--detach', '--no-recurse-submodules'], {
             cwd: mergerPath,
             stdio: 'pipe',
@@ -4718,7 +4757,7 @@ export async function startMergeOrchestrator(
         const setupConfig = readMergeConfig(setupContext, mergerPath, workerSha);
         const conversions = conversionArgs(mergerPath, setupConfig);
         const conversionsEnv = { ...process.env, ...conversions.env };
-        materializeTrackedAttributes(mergerPath, setupConfig, tips.leaderSha);
+        const prepared = materializeTrackedAttributes(mergerPath, setupConfig, tips.leaderSha);
         let leaderWtBefore: string | undefined;
         try {
           leaderWtBefore = leaderWorktreePath(config.repoRoot, leaderBranchName);
@@ -4728,7 +4767,7 @@ export async function startMergeOrchestrator(
         // Detach even a legacy merger that still shares the leader branch. Work that cannot merge only refreshes
         // the scratch index and files, without writing the shared leader ref.
         const refresh = status === 'eligible' ? ['checkout', '--detach', '--force'] : ['read-tree', '--reset', '-u'];
-        withTrackedFilterPrograms(mergerPath, setupConfig, tips.leaderSha, () => {
+        withTrackedFilterPrograms(mergerPath, setupConfig, tips.leaderSha, prepared, () => {
           gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, ...refresh, '--no-recurse-submodules', tips.leaderSha);
         });
 
