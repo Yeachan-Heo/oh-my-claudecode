@@ -3,7 +3,8 @@
  *
  * approve-reads allows tool calls that only read, refuses the rest. deny refuses all, approve-all allows all.
  * ask needs a person: a non-interactive run cannot ask, so it fails the turn, or refuses when
- * acp.nonInteractivePermissions is "deny"; an interactive session holds the request until the turn is cancelled.
+ * acp.nonInteractivePermissions is "deny"; an interactive session holds the request until the turn is cancelled, or until
+ * the context's ask callback answers it.
  */
 import type { AcpConfig } from './config.js';
 import { AcpError } from './jsonrpc.js';
@@ -29,6 +30,8 @@ export interface PermissionContext {
   nonInteractiveDeny: boolean;
   /** A persistent session driven by a person: the ask policy holds the request instead of failing. */
   interactive: boolean;
+  /** Answers a held request; without it a held request waits until the turn is cancelled. */
+  ask?: (params: PermissionParams) => Promise<'allow' | 'refuse'>;
 }
 
 /** The context of a run from the loaded acp config. */
@@ -46,7 +49,7 @@ interface PermissionOption {
 }
 
 export interface PermissionParams {
-  toolCall?: { kind?: string };
+  toolCall?: { kind?: string; title?: string };
   options?: PermissionOption[];
 }
 
@@ -105,6 +108,16 @@ export class PermissionGate {
         resolve(result);
       };
       this.held.add(release);
+      const ask = this.context.ask;
+      if (ask) {
+        ask(params).then(
+          (answer) => release(resultFor(answer, params)),
+          (error: unknown) => {
+            this.onFatal(error instanceof AcpError ? error : new AcpError(ACP_PERMISSION_PROMPT_UNAVAILABLE, `permission prompt failed: ${String(error)}`));
+            release(CANCELLED_PERMISSION_RESULT);
+          },
+        );
+      }
     });
   }
 

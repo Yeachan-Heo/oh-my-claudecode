@@ -7,6 +7,8 @@
 // --mode crash (writes to stderr and exits during the prompt), --mode refuse (answers with stopReason refusal),
 // --log-keys (with --log: one `keys` line with the *_API_KEY variables of its environment),
 // --model-option (offers a model config option), --set-model (answers session/set_model). Both reject the model "nope".
+// --mode markdown (a line of agent text in two chunks, then a quote line), --mode control (text with an ESC clear-screen sequence),
+// --mode hang (never answers a prompt and ignores session/cancel). A prompt whose text is "break" gets a JSON-RPC error.
 import { appendFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -69,6 +71,16 @@ async function prompt(params) {
   const text = (params.prompt ?? []).map((block) => block.text ?? '').join('');
   record(`prompt ${text}`);
   if (promptCount === 1 && delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  if (mode === 'hang') return new Promise(() => undefined);
+  if (mode === 'markdown') {
+    update(params.sessionId, '* Runn');
+    update(params.sessionId, 'ing the tests...\n> quote');
+    return { stopReason: 'end_turn' };
+  }
+  if (mode === 'control') {
+    update(params.sessionId, '\u001b[2Jhi there');
+    return { stopReason: 'end_turn' };
+  }
   if (mode === 'crash') {
     process.stderr.write('stub-boom\n');
     setTimeout(() => process.exit(3), 200);
@@ -130,9 +142,12 @@ function handleRequest(message) {
       if (params.value === 'nope') return fail(-32602, 'unknown model');
       reply({ configOptions });
       return;
-    case 'session/prompt':
+    case 'session/prompt': {
+      const text = (params.prompt ?? []).map((block) => block.text ?? '').join('');
+      if (text === 'break') return fail(-32000, 'model overloaded');
       prompt(params).then((result) => reply(result));
       return;
+    }
     default:
       break;
   }

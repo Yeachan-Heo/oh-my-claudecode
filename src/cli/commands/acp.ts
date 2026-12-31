@@ -191,9 +191,9 @@ export function acpCommand(): Command {
     .command('doctor [alias]')
     .description('Show the adapter command of each agent alias, its --version, and which session a target resolves to')
     .option('--cwd <dir>', 'Project directory', process.cwd())
-    .option('--reap', 'Only stop the adapters of orphaned records (owner gone, not updated for 15 minutes)')
+    .option('--reap', 'Only stop the adapters of orphaned records (owner gone, not updated for 15 minutes); works without OMC_ACP')
     .action(async (alias: string | undefined, options: { cwd: string; reap?: boolean }) => {
-      assertAcpEnabled();
+      // Reaping only stops the adapters of records already saved and starts nothing, so it runs without the switch.
       if (options.reap) {
         const { reaped, unstopped } = await reapOrphans(options.cwd);
         console.log(`reaped: ${reaped.length > 0 ? reaped.join(', ') : 'none'}`);
@@ -202,6 +202,7 @@ export function acpCommand(): Command {
         }
         return;
       }
+      assertAcpEnabled();
       const config = loadAcpConfig(options.cwd);
       // Without a name, doctor probes the defaults and the user config only: a project alias runs only when it is named.
       const aliases = alias === undefined ? Object.keys(config.agents).filter((name) => !config.projectAliases.includes(name)) : [alias];

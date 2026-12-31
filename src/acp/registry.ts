@@ -18,6 +18,8 @@ export interface SessionRecord {
   id: string;
   label?: string;
   alias: string;
+  /** Set for a record a team worker writes (`<team>/<worker>`). Without a target, resolveSessionTarget never picks such a record. */
+  team_worker?: string;
   /** Absolute project directory the run or session was started in. */
   cwd: string;
   mode: 'run' | 'session';
@@ -195,13 +197,13 @@ export function listSessions(cwd: string): SessionRecord[] {
 }
 
 /**
- * The record a target names: its id or label, or, without a target, the project's most recent record.
+ * The record a target names: its id or label, or, without a target, the project's most recent record that no team worker owns.
  * Anything else is an error, never a new session.
  */
 export function resolveSessionTarget(cwd: string, target?: string): SessionRecord {
   const records = listSessions(cwd);
   const found = target === undefined
-    ? records.find((record) => record.cwd === resolve(cwd))
+    ? records.find((record) => record.cwd === resolve(cwd) && record.team_worker === undefined)
     : records.find((record) => record.id === target || record.label === target);
   if (!found) {
     const named = target === undefined ? '' : ` "${target}"`;

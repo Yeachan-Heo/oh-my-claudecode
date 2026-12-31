@@ -264,6 +264,11 @@ export interface OpenOptions {
   env?: NodeJS.ProcessEnv;
   /** Provider credentials of this adapter only (see credentials.ts); added after the base allowlist. */
   credentials?: Record<string, string>;
+  /**
+   * The adapter gets the helper's own environment unchanged, and no store credentials. Only for a built-in or user spec: a 'project' spec
+   * is refused with ACP_CONFIG_INVALID.
+   */
+  inheritEnv?: true;
   onUpdate(params: unknown): void;
   permission: PermissionContext;
   /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
@@ -318,6 +323,9 @@ export class AcpConnection {
     const env = options.env ?? process.env;
     // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
     const limit = maxMessageBytes(env);
+    if (options.inheritEnv && options.spec.origin === 'project') {
+      throw new AcpError('ACP_CONFIG_INVALID', `"${options.spec.command}" comes from the project config and cannot inherit the helper environment`);
+    }
     const startDir = adapterStartDir(options.spec, options.cwd, env.HOME ?? homedir());
     // A missing program is reported here: on Windows the start through cmd.exe reports it only on stderr, not as an 'error' event.
     const program = process.platform === 'win32' ? unquoteForCmd(options.spec.command) : options.spec.command;
@@ -336,7 +344,7 @@ export class AcpConnection {
     }
     const child = spawn(invocation.command, invocation.args, {
       cwd: startDir,
-      env: { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
+      env: options.inheritEnv ? { ...env } : { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       // Windows starts a .cmd shim such as npx through cmd.exe; resolveAdapterInvocation quotes every value for it. Any other

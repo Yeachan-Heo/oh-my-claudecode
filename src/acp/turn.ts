@@ -15,14 +15,8 @@ import { listenControl, type ControlServer } from './control.js';
 import { AcpError } from './jsonrpc.js';
 import type { PermissionContext } from './permissions.js';
 import { processStartedAt } from './process-identity.js';
-import {
-  claimSessionTurn,
-  newControlEndpoint,
-  readSession,
-  saveSession,
-  touch,
-  type SessionRecord,
-} from './registry.js';
+import { claimSessionTurn, newControlEndpoint, type SessionRecord } from './registry.js';
+import { beatSession, recordTurnEnd, recordTurnStart } from './session-record.js';
 
 /** After a cancel the adapter gets this long to answer the prompt before the turn ends anyway. */
 const CANCEL_GRACE_MS = 1000;
@@ -132,18 +126,12 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       : await withDeadline(connection.newSession(cwd), options.timeoutMs, 'session/new');
     const adapterStartedAt = connection.pid !== undefined ? processStartedAt(connection.pid) : undefined;
     const controlEndpoint = isSession ? newControlEndpoint(cwd, base.id) : undefined;
-    const running: SessionRecord = {
-      ...base,
-      agentSessionId: sessionId,
-      protocolVersion: connection.protocolVersion,
-      loadSession: connection.loadSession,
-      status: 'running',
-      ownerPid: process.pid,
-      ...(connection.pid !== undefined ? { adapterPid: connection.pid } : {}),
-      ...(adapterStartedAt !== undefined ? { adapterStartedAt } : {}),
-      ...(controlEndpoint !== undefined ? { controlEndpoint } : {}),
-    };
-    saveSession(touch(running));
+    const running = recordTurnStart(
+      base,
+      sessionId,
+      { protocolVersion: connection.protocolVersion, loadSession: connection.loadSession, pid: connection.pid, startedAt: adapterStartedAt },
+      controlEndpoint,
+    );
     heartbeat = setInterval(() => beatSession(cwd, running.id), HEARTBEAT_MS);
     heartbeat.unref();
 
@@ -185,35 +173,6 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     releaseClaim();
     for (const stop of STOP_SIGNALS) process.off(stop, onSignal);
   }
-}
-
-/**
- * One liveness beat: rewrites the record's updatedAt. It runs from a timer, where a throw would end the MCP server process, so a failed
- * beat (a disk error, a record cut short by a concurrent write) is ignored; the turn's end writes the record again.
- */
-export function beatSession(cwd: string, id: string): void {
-  try {
-    const latest = readSession(cwd, id);
-    if (latest) saveSession(touch(latest));
-  } catch {
-    // Ignored: the beat is only a liveness signal.
-  }
-}
-
-/**
- * Writes the record after a turn: a run is closed; a session is idle again unless it was closed while the turn ran.
- * The owner and adapter pids and the control endpoint are cleared, so the record no longer names a running adapter or a listening turn.
- */
-function recordTurnEnd(cwd: string, base: SessionRecord, isSession: boolean, stopReason: string | undefined): void {
-  const latest = readSession(cwd, base.id) ?? base;
-  const closed = !isSession || latest.status === 'closed';
-  const next: SessionRecord = { ...latest, status: closed ? 'closed' : 'idle' };
-  delete next.ownerPid;
-  delete next.adapterPid;
-  delete next.adapterStartedAt;
-  delete next.controlEndpoint;
-  if (stopReason !== undefined) next.lastStopReason = stopReason;
-  saveSession(touch(next));
 }
 
 /**
