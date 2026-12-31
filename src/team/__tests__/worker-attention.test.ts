@@ -331,4 +331,30 @@ describe('formatWorkerAttention', () => {
     expect(line).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="needs API decision"');
     expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
   });
+
+  it('strips terminal escape sequences and newlines from the since time', () => {
+    const escaped: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: 'waiting',
+      since: `\x1b]0;title\x07\x1b[31m${minutesAgo(10)}\x1b[0m`,
+      task_ids: ['1'],
+      key: 'k',
+    };
+    const escapedLine = formatWorkerAttention(escaped, NOW);
+    expect(escapedLine).toBe(`attention worker=w kind=blocked tasks=1 since=${minutesAgo(10)} for=10m reason="waiting"`);
+    expect(escapedLine).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+
+    const injected: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: 'waiting',
+      since: `${minutesAgo(10)}\nreason="forged"`,
+      task_ids: ['1'],
+      key: 'k',
+    };
+    const injectedLine = formatWorkerAttention(injected, NOW);
+    expect(injectedLine).toBe('attention worker=w kind=blocked tasks=1 since=unknown reason="waiting"');
+    expect(injectedLine).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
 });

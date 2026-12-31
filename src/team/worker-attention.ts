@@ -149,13 +149,15 @@ function stripTerminalControls(text: string): string {
 
 /** One line for `omc team status` and `wait`. */
 export function formatWorkerAttention(entry: WorkerAttention, now: number = Date.now()): string {
-  const sinceMs = entry.since === null ? Number.NaN : Date.parse(entry.since);
+  const rawSince = entry.since === null ? '' : stripTerminalControls(entry.since).replace(/\s/g, '');
+  const sinceMs = Date.parse(rawSince);
+  const since = Number.isFinite(sinceMs) ? rawSince : 'unknown';
   const parts = [
     'attention',
     `worker=${entry.worker}`,
     `kind=${entry.kind}`,
     `tasks=${entry.task_ids.length}`,
-    `since=${entry.since ?? 'unknown'}`,
+    `since=${since}`,
   ];
   if (Number.isFinite(sinceMs)) parts.push(`for=${Math.max(0, Math.floor((now - sinceMs) / MINUTE_MS))}m`);
   const reason = stripTerminalControls(entry.reason)
