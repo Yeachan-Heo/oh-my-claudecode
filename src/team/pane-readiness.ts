@@ -527,17 +527,20 @@ const DURATION = /\b\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h)\b/gi;
 // The rule Claude Code draws above its input box.
 const INPUT_BOX_RULE = /^─{10,}/u;
 
+// A row with a border on both sides, as in the frame that some layouts draw around the input box.
+const BOXED_ROW = /^\s*[│┃║▌▐▏▕╎┆┊].*[│┃║▌▐▏▕╎┆┊]\s*$/u;
+
 // An input box has at most its own status rows below it. Codex draws a model row and a key hint row.
 const MAX_ROWS_BELOW_INPUT = 3;
 
 /**
  * Whether a prompt row is the input box. An input box can hold a draft or a placeholder, so its text says nothing. A
- * submitted prompt has the same marker, but it has no rule above it, and the worker's spinner or output is below it.
+ * submitted prompt has the same marker, but it has no frame or rule around it, and the worker's spinner or output is below it.
  */
 function isInputRow(lines: readonly string[], index: number, patterns: ProviderPanePatterns): boolean {
   const match = patterns.idlePromptLine.exec(lines[index]!);
   if (!match) return false;
-  if (lines[index]!.slice(match[0].length).trim() === '' || INPUT_BOX_RULE.test(lines[index - 1] ?? '')) return true;
+  if (lines[index]!.slice(match[0].length).trim() === '' || BOXED_ROW.test(lines[index]!) || INPUT_BOX_RULE.test(lines[index - 1] ?? '')) return true;
   const below = lines.slice(index + 1);
   return below.length <= MAX_ROWS_BELOW_INPUT && !anyLineMatches(below, patterns.busyLines);
 }
