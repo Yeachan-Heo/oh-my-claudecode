@@ -67,4 +67,23 @@ describe('paneShowsChoiceDialog with the typed text on the input line', () => {
     expect(paneShowsChoiceDialog('❯ 1. a\n  2. b\n', 'claude', '1. a\n2. b')).toBe(false);
     expect(paneShowsChoiceDialog('› 1. a\n  2. b\n', 'codex', '1. a\n2. b')).toBe(false);
   });
+
+  it('accepts a wrapped echo that holds a dialog footer inside the typed text', () => {
+    const typed = 'Update the dialog documentation: rename Esc to cancel to Esc to close.';
+    const screen = [
+      '❯ Update the dialog documentation: rename',
+      '  Esc to cancel to Esc to close.',
+    ].join('\n');
+    expect(paneShowsChoiceDialog(screen, 'claude', typed)).toBe(false);
+  });
+
+  it('keeps a dialog footer below the wrapped echo as an open dialog', () => {
+    const typed = 'Update the dialog documentation: rename Esc to cancel to Esc to close.';
+    const screen = [
+      '❯ Update the dialog documentation: rename',
+      '  Esc to cancel to Esc to close.',
+      'Esc to cancel',
+    ].join('\n');
+    expect(paneShowsChoiceDialog(screen, 'claude', typed)).toBe(true);
+  });
 });

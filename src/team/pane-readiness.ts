@@ -611,7 +611,7 @@ export function paneAcceptsReply(
 
 /**
  * Whether a choice dialog is open: typed text or Enter would answer it. `typedText` is the text the caller has just
- * typed into the input line; a numbered line that echoes it is that input, not a choice.
+ * typed into the input line; a numbered line or a dialog footer that echoes it is that input, not a choice.
  */
 export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType, typedText?: string): boolean {
   return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine, typedText);
@@ -638,6 +638,36 @@ function echoesTypedText(lines: readonly string[], index: number, typedText: str
   });
 }
 
+// A line with its frame border left out, white space removed.
+function framedLineText(line: string): string {
+  return squeeze(
+    line
+      .replace(/^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?/u, '')
+      .replace(/\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u, ''),
+  );
+}
+
+// The echoed input starts on the prompt line and wraps over the lines below it. Each line up to `index` must continue
+// the typed text, so a footer label inside the typed text is input, while a footer below the input is a dialog.
+function echoRunsThrough(
+  lines: readonly string[],
+  prompt: number,
+  index: number,
+  promptLine: RegExp,
+  typedText: string,
+): boolean {
+  const typed = squeeze(typedText);
+  const first = framedLineText(lines[prompt]!.replace(promptLine, ''));
+  if (!first || !typed.startsWith(first)) return false;
+  let offset = first.length;
+  for (let line = prompt + 1; line <= index; line++) {
+    const text = framedLineText(lines[line]!);
+    if (!text || !typed.startsWith(text, offset)) return false;
+    offset += text.length;
+  }
+  return true;
+}
+
 function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedText?: string): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
@@ -650,6 +680,14 @@ function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedT
     ) ||
     lines
       .slice(prompt + 1)
-      .some((line) => CHOICE_FOOTER_LINE.test(line) && !BUSY_TIMER_LINE.test(line))
+      .some(
+        (line, index) =>
+          CHOICE_FOOTER_LINE.test(line) &&
+          !BUSY_TIMER_LINE.test(line) &&
+          !(
+            typedText !== undefined &&
+            echoRunsThrough(lines, prompt, prompt + 1 + index, promptLine, typedText)
+          ),
+      )
   );
 }
