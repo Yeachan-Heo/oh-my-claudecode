@@ -1,6 +1,6 @@
 /**
  * Memory snapshots: the memory set of a project (project memory, notepad, wiki pages, project skills and the events database) written
- * as a backup archive (features/backup) under `<omcRoot>/backups/memory/`. Snapshots are kept per count, listed with their
+ * as a backup archive (features/backup) under `<memory .omc>/backups/memory/` (memoryOmcRootOf). Snapshots are kept per count, listed with their
  * verification, restored with a pre-restore snapshot first, and their age decides when a session start takes a new one.
  * Every entry point takes a directory inside the project and works on the root of its working tree.
  */
@@ -12,6 +12,7 @@ import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from
 import { type BackupFile, encodeBackup, parseBackup } from '../backup/index.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
+import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -19,7 +20,7 @@ import { getOmcRoot, getProjectIdentifier, getWorktreeRoot, resolveToWorktreeRoo
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockAtPathSync } from '../../../scripts/lib/state-lock.mjs';
-import { notepadFileOf, skillsDirOf } from './collect.js';
+import { memoryOmcRootOf, projectMemoryRootOf, skillsDirOf } from './collect.js';
 
 const DEFAULT_RETAIN = 7;
 const DEFAULT_INTERVAL_HOURS = 24;
@@ -116,10 +117,19 @@ function projectRootOf(directory: string): string {
 }
 
 /**
- * The files of the memory set as they are now, by their archive path. Reads the events database through VACUUM INTO. A refused notepad
- * location leaves the notepad out and names it in `skipped`; the rest of the memory set is still kept.
+ * The project root of a snapshot, checked first: a refused memory location throws before anything is read or a directory is made there.
  */
-export function collectMemorySet(directory: string, skipped: string[] = []): BackupFile[] {
+function checkedProjectRootOf(directory: string): string {
+  const projectRoot = projectRootOf(directory);
+  projectMemoryRootOf(projectRoot);
+  return projectRoot;
+}
+
+/**
+ * The files of the memory set as they are now, by their archive path. Reads the events database through VACUUM INTO. A refused memory
+ * location throws with its reason before anything is read.
+ */
+export function collectMemorySet(directory: string): BackupFile[] {
   const projectRoot = projectRootOf(directory);
   const omcRoot = getOmcRoot(projectRoot);
   const files: BackupFile[] = [];
@@ -127,10 +137,8 @@ export function collectMemorySet(directory: string, skipped: string[] = []): Bac
     if (!existsSync(file)) return;
     files.push({ path, mode: statSync(file).mode & 0o777, data: readFileSync(file) });
   };
-  add('project-memory.json', getMemoryPath(projectRoot));
-  const notepad = notepadFileOf(projectRoot);
-  if ('refusal' in notepad) skipped.push(`notepad: ${notepad.refusal}; the notepad is left out`);
-  else add('notepad.md', notepad.path);
+  add('project-memory.json', getMemoryPath(projectMemoryRootOf(projectRoot)));
+  add('notepad.md', getNotepadPath(projectRoot));
   for (const name of markdownNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
   for (const name of markdownNames(skillsDirOf(projectRoot))) add(`skills/${name}`, join(skillsDirOf(projectRoot), name));
 
@@ -209,8 +217,6 @@ export interface RunBackupResult {
   path: string;
   records: number;
   files: number;
-  /** What the snapshot does not hold, as `path: reason`. */
-  skipped: string[];
 }
 
 /** Snapshots of one project are taken one at a time: the lock lives beside the snapshots, not inside them. */
@@ -222,14 +228,13 @@ function withSnapshotLock<T>(omcRoot: string, fn: () => T): T {
 
 function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: NodeJS.ProcessEnv, now: Date): RunBackupResult {
   const { retain } = memoryBackupSettings(env);
-  const omcRoot = getOmcRoot(projectRoot);
+  const omcRoot = memoryOmcRootOf(projectRoot);
   const dir = snapshotDir(omcRoot);
   mkdirSync(dir, { recursive: true });
   const name = `${options.prefix ?? ''}${snapshotName(now)}`;
   const path = join(dir, `${name}.ndjson`);
   if (existsSync(path)) throw new Error(`snapshot ${name} already exists`);
-  const skipped: string[] = [];
-  const files = collectMemorySet(projectRoot, skipped);
+  const files = collectMemorySet(projectRoot);
   const encoded = encodeBackup({
     createdAt: now.toISOString(),
     omcVersion: getRuntimePackageVersion(),
@@ -240,13 +245,13 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   writeFileSync(temp, encoded.text, { flag: 'wx', mode: 0o600 });
   renameSync(temp, path);
   pruneSnapshots(omcRoot, retain);
-  return { name, path, records: encoded.records, files: files.length, skipped };
+  return { name, path, records: encoded.records, files: files.length };
 }
 
 /** Writes a snapshot of the memory set and applies the retention. The snapshot name is the time, so it must be new. */
 export function runMemoryBackup(options: RunBackupOptions): RunBackupResult {
-  const projectRoot = projectRootOf(options.projectRoot);
-  return withSnapshotLock(getOmcRoot(projectRoot), () => writeSnapshot(projectRoot, options, options.env ?? process.env, options.now ?? new Date()));
+  const projectRoot = checkedProjectRootOf(options.projectRoot);
+  return withSnapshotLock(memoryOmcRootOf(projectRoot), () => writeSnapshot(projectRoot, options, options.env ?? process.env, options.now ?? new Date()));
 }
 
 /**
@@ -254,10 +259,10 @@ export function runMemoryBackup(options: RunBackupOptions): RunBackupResult {
  * that start together take one snapshot between them. Returns null when no snapshot was due.
  */
 export function runMemoryBackupIfDue(options: RunBackupOptions): RunBackupResult | null {
-  const projectRoot = projectRootOf(options.projectRoot);
+  const projectRoot = checkedProjectRootOf(options.projectRoot);
   const env = options.env ?? process.env;
   const now = options.now ?? new Date();
-  const omcRoot = getOmcRoot(projectRoot);
+  const omcRoot = memoryOmcRootOf(projectRoot);
   return withSnapshotLock(omcRoot, () => {
     const newest = listSnapshotFiles(omcRoot).find((snapshot) => !snapshot.preRestore) ?? null;
     if (newest && now.getTime() - newest.time < memoryBackupSettings(env).intervalHours * HOUR_MS) return null;
@@ -283,7 +288,7 @@ function snapshotFault(snapshot: SnapshotFile): string | null {
 
 /** Every snapshot of the project, newest first, with whether its verification passes. */
 export function listMemoryBackups(directory: string): SnapshotStatus[] {
-  return listSnapshotFiles(getOmcRoot(projectRootOf(directory))).map((snapshot) => {
+  return listSnapshotFiles(memoryOmcRootOf(checkedProjectRootOf(directory))).map((snapshot) => {
     const reason = snapshotFault(snapshot);
     return reason === null ? { name: snapshot.name, bad: false } : { name: snapshot.name, bad: true, reason };
   });
@@ -302,7 +307,7 @@ export interface BackupStatusReport {
 
 export function memoryBackupStatus(directory: string, env: NodeJS.ProcessEnv = process.env, now: Date = new Date()): BackupStatusReport {
   const { intervalHours } = memoryBackupSettings(env);
-  const newest = listSnapshotFiles(getOmcRoot(projectRootOf(directory))).find((snapshot) => !snapshot.preRestore) ?? null;
+  const newest = listSnapshotFiles(memoryOmcRootOf(checkedProjectRootOf(directory))).find((snapshot) => !snapshot.preRestore) ?? null;
   const ageHours = newest ? (now.getTime() - newest.time) / HOUR_MS : null;
   const newestBad = newest !== null && snapshotFault(newest) !== null;
   return {
@@ -316,15 +321,11 @@ export function memoryBackupStatus(directory: string, env: NodeJS.ProcessEnv = p
 }
 
 /** Where an archive path lands in the project, or null for a path outside the memory set. */
-function targetOf(projectRoot: string, omcRoot: string, path: string): string | null {
-  if (path === 'project-memory.json') return getMemoryPath(projectRoot);
-  if (path === 'notepad.md') {
-    const notepad = notepadFileOf(projectRoot);
-    if ('refusal' in notepad) throw new Error(`the snapshot holds the notepad, but its memory location is refused: ${notepad.refusal}; nothing was restored`);
-    return notepad.path;
-  }
-  if (path === EVENTS_DB) return eventsDbPath(omcRoot);
-  if (path === EVENTS_DB_WAL) return `${eventsDbPath(omcRoot)}-wal`;
+function targetOf(projectRoot: string, stateRoot: string, path: string): string | null {
+  if (path === 'project-memory.json') return getMemoryPath(projectMemoryRootOf(projectRoot));
+  if (path === 'notepad.md') return getNotepadPath(projectRoot);
+  if (path === EVENTS_DB) return eventsDbPath(stateRoot);
+  if (path === EVENTS_DB_WAL) return `${eventsDbPath(stateRoot)}-wal`;
   const wiki = /^wiki\/([^/]+\.md)$/.exec(path);
   if (wiki) return join(getWikiDir(projectRoot), wiki[1]);
   const skill = /^skills\/([^/]+\.md)$/.exec(path);
@@ -333,12 +334,11 @@ function targetOf(projectRoot: string, omcRoot: string, path: string): string | 
 }
 
 /** The files of the memory set on disk now, as restore targets. */
-function currentTargets(projectRoot: string, omcRoot: string): string[] {
-  const notepad = notepadFileOf(projectRoot);
+function currentTargets(projectRoot: string, stateRoot: string): string[] {
   const names = [
-    getMemoryPath(projectRoot),
-    ...('path' in notepad ? [notepad.path] : []),
-    eventsDbPath(omcRoot),
+    getMemoryPath(projectMemoryRootOf(projectRoot)),
+    getNotepadPath(projectRoot),
+    eventsDbPath(stateRoot),
     ...markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name)),
     ...markdownNames(skillsDirOf(projectRoot)).map((name) => join(skillsDirOf(projectRoot), name)),
   ];
@@ -381,11 +381,15 @@ export async function restoreMemoryBackup(options: {
   /** Restore a snapshot taken in another project (its project identifier differs). */
   otherProject?: boolean;
 }): Promise<RestoreResult> {
-  const projectRoot = projectRootOf(options.projectRoot);
-  const omcRoot = getOmcRoot(projectRoot);
+  const projectRoot = checkedProjectRootOf(options.projectRoot);
+  const memoryRoot = projectMemoryRootOf(projectRoot);
+  const memoryFile = getMemoryPath(memoryRoot);
+  // The snapshots are read from the memory's .omc; the events database is restored into the state root, where its writers keep it.
+  const memoryOmc = memoryOmcRootOf(projectRoot);
+  const stateRoot = getOmcRoot(projectRoot);
   const match = SNAPSHOT_NAME.exec(options.name);
   if (!match) throw new Error(`not a snapshot name: ${options.name}`);
-  const path = join(snapshotDir(omcRoot), `${options.name}.ndjson`);
+  const path = join(snapshotDir(memoryOmc), `${options.name}.ndjson`);
   if (!existsSync(path)) throw new Error(`no snapshot ${options.name}`);
   const parsed = parseBackup(readFileSync(path, 'utf8'));
   const here = getProjectIdentifier(projectRoot, options.env ?? process.env);
@@ -395,7 +399,7 @@ export async function restoreMemoryBackup(options: {
 
   const targets = new Map<string, string>();
   for (const file of parsed.files) {
-    const target = targetOf(projectRoot, omcRoot, file.path);
+    const target = targetOf(projectRoot, stateRoot, file.path);
     if (target === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
     targets.set(file.path, target);
   }
@@ -410,7 +414,7 @@ export async function restoreMemoryBackup(options: {
       if (file.path === 'observations/events.db' || (target !== undefined && generated.has(target))) continue;
       const text = file.data.toString('utf8');
       try {
-        if (target === getMemoryPath(projectRoot)) assertNoBlacklistedField(projectRoot, JSON.parse(text));
+        if (target === memoryFile) assertNoBlacklistedField(projectRoot, JSON.parse(text));
         else assertNotBlacklisted(projectRoot, [text]);
       } catch (error) {
         throw new Error(`${(error as Error).message} (snapshot file ${file.path})`);
@@ -418,11 +422,11 @@ export async function restoreMemoryBackup(options: {
     }
   }
 
-  return withProjectMemoryLock(projectRoot, async () => {
+  return withProjectMemoryLock(memoryRoot, async () => {
     const preRestore = runMemoryBackup({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' });
     const keep = new Set(targets.values());
     let removed = 0;
-    for (const current of currentTargets(projectRoot, omcRoot)) {
+    for (const current of currentTargets(projectRoot, stateRoot)) {
       if (keep.has(current)) continue;
       unlinkSync(current);
       for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });

@@ -55,12 +55,26 @@ export function resolveSessionMemoryRoot(dir: string): SessionMemoryRoot {
 }
 
 /**
- * Root of the memory utility data (observations, their projection and the effects recall reads): the git top level of
- * `cwd`, the directory that resolveWikiRoot gives memory_feedback and wiki_query. Outside git it is
- * resolveProjectMemoryRoot(cwd). The recall state and the project memory stay at resolveProjectMemoryRoot(cwd).
+ * The project memory root a hook reads and writes for `dir`, or null when it has none. Under OMC_MEMORY=1 it is the root of
+ * resolveSessionMemoryRoot, and a location it refuses is null, so the hook reads and writes nothing. Otherwise it is the
+ * nearest project marker, as before.
+ */
+export function resolveHookMemoryRoot(dir: string): string | null {
+  if (!memorySwitch('memory', process.env)) return findProjectRoot(dir);
+  const session = resolveSessionMemoryRoot(dir);
+  return session.ok ? session.root : null;
+}
+
+/**
+ * Root of the memory utility data (observations, their projection and the effects recall reads). Under OMC_MEMORY=1 it is
+ * the root of resolveSessionMemoryRoot(cwd), and a refused location throws with its reason. Otherwise it is the git top
+ * level of `cwd`, or resolveProjectMemoryRoot(cwd) outside git.
  */
 export function resolveMemoryUtilityRoot(cwd: string): string {
-  return getGitTopLevel(cwd) ?? resolveProjectMemoryRoot(cwd);
+  if (!memorySwitch('memory', process.env)) return getGitTopLevel(cwd) ?? resolveProjectMemoryRoot(cwd);
+  const session = resolveSessionMemoryRoot(cwd);
+  if (!session.ok) throw new Error(`Memory location refused: ${session.reason}`);
+  return session.root;
 }
 
 /**

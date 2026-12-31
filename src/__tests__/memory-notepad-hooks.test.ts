@@ -1,11 +1,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
+import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { resolveMemoryLocation } from "../lib/memory-location.js";
-import { memoryOmcRoot } from "../../scripts/lib/state-root.mjs";
+import { memoryOmcRoot, memoryProjectRootOf } from "../../scripts/lib/state-root.mjs";
 import { copyHookLibDir } from "./helpers/hook-lib.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -181,7 +181,7 @@ describe("memoryOmcRoot", () => {
 
   beforeEach(() => {
     vi.stubEnv("OMC_STATE_DIR", undefined);
-    root = realpathSync(mkdtempSync(join(tmpdir(), "omc-memory-root-")));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-memory-root-")));
     home = join(root, "home");
     mkdirSync(home);
     vi.stubEnv("HOME", home);
@@ -218,7 +218,107 @@ describe("memoryOmcRoot", () => {
       for (const dir of [repo, join(worktree, "src"), plain, folderInHomeRepo, home]) {
         const location = resolveMemoryLocation(dir);
         expect(await memoryOmcRoot(dir)).toBe(location.ok ? location.omcRoot : null);
+        expect(memoryProjectRootOf(dir)).toBe(location.ok ? location.projectRoot : null);
       }
+    },
+    HOOK_TIMEOUT_MS,
+  );
+
+  it(
+    "gives a linked worktree of a bare repository, and a submodule with its linked worktree, the location resolveMemoryLocation gives",
+    async () => {
+      const repo = join(root, "repo");
+      mkdirSync(repo);
+      git(repo, "init", "-q");
+      git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+      const bare = join(root, "bare.git");
+      execFileSync("git", ["clone", "-q", "--bare", repo, bare]);
+      const bareWorktree = join(root, "bare-worktree");
+      git(bare, "worktree", "add", "-q", bareWorktree, "-b", "feature");
+
+      const origin = join(root, "origin");
+      mkdirSync(origin);
+      git(origin, "init", "-q");
+      git(origin, "commit", "-q", "--allow-empty", "-m", "init");
+      const superproject = join(root, "superproject");
+      mkdirSync(superproject);
+      git(superproject, "init", "-q");
+      git(superproject, "-c", "protocol.file.allow=always", "submodule", "add", "-q", origin, "sub");
+      const sub = join(superproject, "sub");
+      const subWorktree = join(root, "sub-worktree");
+      git(sub, "worktree", "add", "-q", subWorktree, "-b", "feature");
+
+      expect(await memoryOmcRoot(bareWorktree)).toBe(join(bare, ".omc"));
+      expect(await memoryOmcRoot(sub)).toBe(join(superproject, ".omc"));
+      expect(await memoryOmcRoot(subWorktree)).toBe(join(superproject, ".omc"));
+      for (const dir of [bareWorktree, sub, subWorktree]) {
+        const location = resolveMemoryLocation(dir);
+        expect(location.ok).toBe(true);
+        expect(await memoryOmcRoot(dir)).toBe(location.ok ? location.omcRoot : null);
+        expect(memoryProjectRootOf(dir)).toBe(location.ok ? location.projectRoot : null);
+      }
+    },
+    HOOK_TIMEOUT_MS,
+  );
+
+  it(
+    "centralizes a repository and a bare repository under OMC_STATE_DIR, and keeps a folder in its own .omc",
+    async () => {
+      const state = join(root, "state");
+      vi.stubEnv("OMC_STATE_DIR", state);
+      const repo = join(root, "repo");
+      mkdirSync(repo);
+      git(repo, "init", "-q");
+      git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+      const bare = join(root, "bare.git");
+      execFileSync("git", ["clone", "-q", "--bare", repo, bare]);
+      const folder = join(root, "folder");
+      mkdirSync(folder);
+
+      expect((await memoryOmcRoot(repo))?.startsWith(state)).toBe(true);
+      expect((await memoryOmcRoot(bare))?.startsWith(state)).toBe(true);
+      expect(await memoryOmcRoot(bare)).not.toContain("non-git");
+      expect(await memoryOmcRoot(folder)).toBe(join(folder, ".omc"));
+      for (const dir of [repo, bare, folder]) {
+        const location = resolveMemoryLocation(dir);
+        expect(await memoryOmcRoot(dir)).toBe(location.ok ? location.omcRoot : null);
+      }
+    },
+    HOOK_TIMEOUT_MS,
+  );
+});
+
+// A workspace marker counts only outside the temp directory (isSensitiveStateLocation), so this fixture lives in the home
+// directory of the run instead.
+describe("memoryOmcRoot in a workspace inside a repository", () => {
+  let root: string;
+
+  beforeEach(() => {
+    vi.stubEnv("OMC_STATE_DIR", undefined);
+    root = realpathSync.native(mkdtempSync(join(homedir(), "omc-memory-workspace-")));
+    const home = join(root, "home");
+    mkdirSync(home);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it(
+    "gives the workspace its own .omc, as resolveMemoryLocation does, and does not use the repository's",
+    async () => {
+      const repo = join(root, "repo");
+      const workspace = join(repo, "ws");
+      mkdirSync(join(workspace, "app"), { recursive: true });
+      git(repo, "init", "-q");
+      writeFileSync(join(workspace, ".omc-workspace"), "{}\n");
+
+      expect(await memoryOmcRoot(join(workspace, "app"))).toBe(join(workspace, ".omc"));
+      expect(memoryProjectRootOf(join(workspace, "app"))).toBe(workspace);
+      expect(resolveMemoryLocation(join(workspace, "app"))).toMatchObject({ ok: true, projectRoot: workspace, omcRoot: join(workspace, ".omc") });
     },
     HOOK_TIMEOUT_MS,
   );

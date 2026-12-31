@@ -711,7 +711,7 @@ const memory: GroupFile = {
       },
       whenUnset: {
         state: 'depends',
-        note: 'Local with OMC_MEMORY=1 and no external memory server with autoRecall; escalate otherwise.',
+        note: 'Local with OMC_MEMORY=1 and no external memory server with autoRecall: nothing leaves this computer. Otherwise escalate: a past question can go to a judge, reranker, embedding or external server that is set, or start a paid Claude call with async delivery and OMC_MEMORY_SELECTOR=model.',
       },
       effects: [
         {
@@ -727,11 +727,6 @@ const memory: GroupFile = {
           text: 'With prompt recall on and a judge, reranker, embedding or external memory server set, the text of a question about the past can go there.',
         },
         {
-          kind: 'sends-data',
-          when: 'off',
-          text: 'Off is the default. With OMC_MEMORY=1 and no external memory server with autoRecall, the prompt search sends nothing off this computer. Otherwise, with prompt recall on, a question about the past can go to a judge, reranker, embedding or external memory server that is set.',
-        },
-        {
           kind: 'costs-money',
           when: 'on',
           mode: 'always',
@@ -743,11 +738,6 @@ const memory: GroupFile = {
           mode: 'escalate',
           text: 'With async delivery and OMC_MEMORY_SELECTOR=model, a question about the past can start a paid Claude call that gets the prompt text and note summaries.',
         },
-        {
-          kind: 'costs-money',
-          when: 'off',
-          text: 'Off is the default. Without OMC_MEMORY=1, or with an external memory server that has autoRecall, a question about the past can start a paid Claude call with async delivery and OMC_MEMORY_SELECTOR=model.',
-        },
       ],
     },
     {
@@ -755,24 +745,24 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_SELECTOR',
       feature: 'memory-recall',
       title: 'Let a model pick more notes',
-      summary: 'With Pick notes in the background on, a Claude model also picks notes, on top of word matching.',
+      summary: 'Lets a Claude model pick notes too. Needs Pick notes in the background and the escalate or always gate.',
       switch: { kind: 'env', env: 'OMC_MEMORY_SELECTOR', on: 'model', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With async delivery, the question and the titles and summaries of approved notes go to a model call that picks the notes.',
+          text: 'With async delivery and the escalate or always gate, the question and the titles and summaries of approved notes go to a model call that picks the notes. Escalate sends only questions about the past.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'With async delivery, a Claude child process runs for each question about the past that the worker checks.',
+          text: 'With async delivery and the escalate or always gate, a Claude child process can run for each prompt the worker checks; escalate checks only questions about the past.',
         },
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'With async delivery, each such question starts one model call, which uses your Claude usage.',
+          text: 'With async delivery and the escalate or always gate, each such check can start one model call, which uses your Claude usage.',
         },
       ],
     },

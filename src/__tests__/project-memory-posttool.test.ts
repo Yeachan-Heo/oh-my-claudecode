@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -229,6 +229,59 @@ describe('project-memory-posttool through run.cjs', () => {
 
     runDirect(root, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logFile }, 'project-memory-posttool-unreadable');
     expect(hotPathsAfter(root)).toEqual([]);
+  }, 60_000);
+});
+
+describe('project-memory-posttool under OMC_MEMORY=1', () => {
+  // The hook loads its learner from dist/, so a run without a build would skip the write silently. On CI that absence must fail.
+  const itWithDist = existsSync(DIST_LEARNER_PATH) || process.env.CI ? it : it.skip;
+
+  function gitIn(cwd: string, args: string[]): void {
+    const result = spawnSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+      cwd,
+      encoding: 'utf8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+  }
+
+  itWithDist('writes a Read from a linked worktree to the memory of the shared root, and not to the home directory', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'project-memory-posttool-worktree-')));
+    tempDirs.push(base);
+    const repo = join(base, 'repo');
+    const worktree = join(base, 'linked');
+    const home = join(base, 'home');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(home);
+    writeFileSync(join(repo, 'src', 'app.ts'), 'export const app = 1;\n');
+    gitIn(repo, ['init', '-q']);
+    gitIn(repo, ['add', '.']);
+    gitIn(repo, ['commit', '-q', '-m', 'init']);
+    gitIn(repo, ['worktree', 'add', '-q', worktree, '-b', 'linked']);
+    mkdirSync(join(repo, '.omc'));
+    writeFileSync(join(repo, '.omc', 'project-memory.json'), seededProjectMemory(repo));
+
+    const result = spawnSync(process.execPath, [SCRIPT_PATH], {
+      cwd: worktree,
+      encoding: 'utf8',
+      input: JSON.stringify({
+        session_id: 'project-memory-posttool-worktree',
+        cwd: worktree,
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Read',
+        tool_input: { file_path: join(repo, 'src', 'app.ts') },
+        tool_response: 'ok',
+      }),
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', OMC_MEMORY: '1', HOME: home },
+      timeout: 30_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+
+    const memory = JSON.parse(readFileSync(join(repo, '.omc', 'project-memory.json'), 'utf8')) as {
+      hotPaths: Array<{ path: string; type: string }>;
+    };
+    expect(memory.hotPaths.map(({ path, type }) => ({ path, type }))).toEqual([{ path: 'src/app.ts', type: 'file' }]);
+    expect(existsSync(join(worktree, '.omc', 'project-memory.json'))).toBe(false);
+    expect(existsSync(join(home, '.omc', 'project-memory.json'))).toBe(false);
   }, 60_000);
 });
 

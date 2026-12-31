@@ -118,6 +118,10 @@ describe('remember-request marks', () => {
     'remember-me token expires too early',
     '记住密码功能失效了',
     '记住我',
+    '记住密码',
+    'remember me',
+    'remember forever',
+    'Bunu hatırlamıyorum.',
     'Remember that bug from yesterday? It is back.',
   ])(
     'makes no mark for a prompt that is not a remember request: %s',
@@ -179,6 +183,59 @@ describe('remember-request marks', () => {
   });
 
   it.each([
+    'remember, the deploy is on Friday',
+    'remember: deploy only on Thursday',
+    'remember we use pnpm',
+    'remember i prefer tabs',
+    'remember our rule is no force push',
+    'remember my token expires monthly',
+    'remember all of the migrations',
+    'remember always squash',
+    'remember never push to main',
+    'remember for the next sprint',
+  ])('makes a mark for an English remember request with a comma or one of these words: %s', (prompt) => {
+    const dir = plainDir('alpha');
+    registerProject(dir);
+
+    expect(recordUserRequest(dir, 'sess-1', prompt)).toBe(true);
+    expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+  });
+
+  it.each(['记住：部署只在周四', '记住:部署只在周四', '记住，部署只在周四', '记住,部署只在周四', '记住、部署只在周四', '记住以后用pnpm', '记住我们的约定'])(
+    'makes a mark for a Chinese remember request before a colon, a comma, 以后 or 我们: %s',
+    (prompt) => {
+      const dir = plainDir('alpha');
+      registerProject(dir);
+
+      expect(recordUserRequest(dir, 'sess-1', prompt)).toBe(true);
+      expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+    },
+  );
+
+  it.each(['Bunu hatırla.', 'Bunu hatırla!', 'Bunu hatırla…', 'これを覚えておいて。', 'これを覚えておいて！', 'これを覚えておいて．'])(
+    'makes a mark for a remember request that ends with final punctuation: %s',
+    (prompt) => {
+      const dir = plainDir('alpha');
+      registerProject(dir);
+
+      expect(recordUserRequest(dir, 'sess-1', prompt)).toBe(true);
+      expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+    },
+  );
+
+  it.each([
+    'remember this: https://example.com/list?limit=10',
+    'remember this: user?.name is null',
+    'zapamiętaj: https://example.com/list?limit=10',
+  ])('makes a mark when a question mark is inside a word: %s', (prompt) => {
+    const dir = plainDir('alpha');
+    registerProject(dir);
+
+    expect(recordUserRequest(dir, 'sess-1', prompt)).toBe(true);
+    expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+  });
+
+  it.each([
     'Erinnerst du dich, was wir vereinbart haben?',
     '¿Recuerdas lo que acordamos?',
     'Recuerda lo que dijimos?',
@@ -190,6 +247,8 @@ describe('remember-request marks', () => {
     '记住了吗',
     '你还记得我们定了什么吗？',
     'Remember this?',
+    'remember this? yes',
+    '覚えて？これは木曜',
   ])('makes no mark for a question about memory: %s', (prompt) => {
     const dir = plainDir('alpha');
     registerProject(dir);

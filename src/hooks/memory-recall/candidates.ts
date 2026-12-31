@@ -23,6 +23,7 @@ import type { MemoryRankCandidate, MemoryRankKind } from '../wiki/memory-rank.js
 export interface Candidate {
   /** Public id: wiki:<slug>, claim:<id>, directive:<timestamp> or note:<timestamp>. */
   id: string;
+  /** The page title; empty for a claim or a note, whose text is all there is to match. */
   title: string;
   /** The approved text that may be injected. */
   text: string;
@@ -84,7 +85,7 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     const summary = claim.frontmatter.recall_summary?.trim() ?? '';
     if (summary === '') continue;
     if (expired(claim.frontmatter.valid_until, now) || expired(claim.frontmatter.expires_at, now)) continue;
-    add(`claim:${claim.frontmatter.id}`, 'wiki', Date.parse(claim.frontmatter.recorded_at), summary, summary);
+    add(`claim:${claim.frontmatter.id}`, 'wiki', Date.parse(claim.frontmatter.recorded_at), '', summary);
   }
 
   const memory = await loadProjectMemory(root);
@@ -103,7 +104,7 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     if (typeof note.content !== 'string') return;
     const id = publicMemoryItemId(seenIds, 'note', timestampOf(note.timestamp), index);
     if (note.conflicted || note.content.trim() === '') return;
-    add(id, 'note', timestampOf(note.timestamp), note.content, note.content);
+    add(id, 'note', timestampOf(note.timestamp), '', note.content);
   });
   return out;
 }

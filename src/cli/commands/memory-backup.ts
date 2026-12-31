@@ -40,7 +40,6 @@ export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Pro
       return 0;
     }
     console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
-    for (const item of result.skipped) console.error(`skipped: ${item}`);
     return 0;
   } catch (error) {
     console.error(`memory backup failed: ${errorMessage(error)}`);

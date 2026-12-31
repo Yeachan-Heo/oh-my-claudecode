@@ -11,7 +11,7 @@ import { searchMemoryWiki, memoryIndexEnabled, globalWikiDir } from '../wiki/mem
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
-import { loadClaudeMemConfig, loadProviderConfig } from '../../lib/memory-provider/config.js';
+import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig } from '../../lib/memory-provider/config.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
 import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, wordsOf, type Candidate } from './candidates.js';
@@ -22,11 +22,16 @@ import {
   type JudgeConfig, type JudgeFailure,
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
-import { externalRecallText } from './external.js';
+import { externalForbidden, externalRecallText } from './external.js';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 export interface RecallInput {
+  /**
+   * The hook payload's working directory. The repository check and the external switch read it, so a linked worktree
+   * is judged by its own directory as well as by the memory root.
+   */
+  cwd: string;
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
   root: string;
   /** Memory utility root (resolveMemoryUtilityRoot): where the utility observations and their effects are. */
@@ -98,13 +103,16 @@ export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env
 }
 
 /**
- * Whether an external memory service is configured with autoRecall (OMC_MEMORY_EXTERNAL_CONFIG). Only the configuration file
- * is read, so nothing is sent by the check.
+ * Whether an external memory service is configured with autoRecall (OMC_MEMORY_EXTERNAL_CONFIG) for the working directory `cwd`:
+ * inside its repositoryRoot, and not forbidden by the switch of `cwd` or `root`. Only the configuration file is read, so
+ * nothing is sent by the check.
  */
-export function externalAutoRecallOn(root: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (loadClaudeMemConfig(env, root) !== null) return true;
+export function externalAutoRecallOn(cwd: string, root: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (externalForbidden(cwd, root)) return false;
+  const claudeMem = loadClaudeMemConfig(env, root);
+  if (claudeMem !== null) return isInsideRepository(claudeMem.repositoryRoot, cwd);
   const config = loadProviderConfig(env, root);
-  return config !== null && config.autoRecall !== null;
+  return config !== null && config.autoRecall !== null && isInsideRepository(config.autoRecall.repositoryRoot, cwd);
 }
 
 export function dedupedRecently(state: RecallState, id: string): boolean {
@@ -340,7 +348,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   }));
   // The local gate (the default with OMC_MEMORY=1) gives no directive: the session start and the summary before a
   // compaction already show them, so the hook does not repeat them on every prompt.
-  const gate = recallGate(env, externalAutoRecallOn(input.root, env));
+  const gate = recallGate(env, externalAutoRecallOn(input.cwd, input.root, env));
   const local = gate === 'local';
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id) && !(local && candidate.kind === 'directive'));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
@@ -364,8 +372,10 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
   // The local gate sends nothing beyond this machine: no judge, reranker, vectors or external service.
-  const judge = deterministic || local ? null : judgeConfigFrom(env, input.root);
-  const rerank = deterministic || local ? null : rerankConfigFrom(env, input.root);
+  // A forbidden working directory or root sends no judge or reranker request, as it sends no external service request.
+  const forbidden = externalForbidden(input.cwd, input.root);
+  const judge = deterministic || local || forbidden ? null : judgeConfigFrom(env, input.root);
+  const rerank = deterministic || local || forbidden ? null : rerankConfigFrom(env, input.root);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = !local && hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
@@ -375,7 +385,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
   // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
   const externalSearch = mode === 'on' && pastOK && !local && judgeBudget(input.deadline) > 0
-    ? externalRecallText(input.root, query, env, mask).catch(() => null)
+    ? externalRecallText(input.cwd, input.root, query, env, mask).catch(() => null)
     : null;
   if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.

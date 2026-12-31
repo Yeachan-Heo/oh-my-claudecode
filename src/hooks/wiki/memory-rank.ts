@@ -21,13 +21,9 @@ const FRAGMENT_FACTOR = 0.5;
  */
 const FRAGMENT_MIN_SHARE = 0.5;
 /**
- * Weight of a query word that no entry of the current project, team or library has (see rankMemory). Starting value;
- * the measurement sets it.
- */
-const ABSENT_WORD_WEIGHT = 1.2;
-/**
- * A query word found in a title, alias or tag admits its entry on its own when it weighs at least this much: a word in
- * at most two thirds of the entries that set the weights. Starting value; the measurement sets it.
+ * A query word found exactly in a title, alias or tag admits its entry on its own when it weighs at least this much (see
+ * wordWeight): a word in at most the square root of N + 1 of the entries that set the weights. Starting value; the
+ * measurement sets it.
  */
 const HEAD_WORD_MIN_WEIGHT = 1.5;
 /**
@@ -46,8 +42,12 @@ const DAY_MS = 86_400_000;
 
 /** A CJK ideograph, kana or Hangul syllable. Same ranges as memory-index.ts. */
 const CJK_CHAR = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
-/** A CJK run, or a letter and digit run with no CJK character. Same pattern as memory-index.ts. */
-const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{N}])+/gu;
+/** A CJK run, or a run of letters, marks and digits with no CJK character. Same pattern as memory-index.ts. */
+const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{M}\p{N}])+/gu;
+/** A word of a run with no CJK character: a letter or digit, then letters, marks and digits. Same pattern as memory-index.ts. */
+const WORD_TOKEN = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
+/** A Latin, Greek or Cyrillic letter with the combining marks after it: fold removes the marks, the diacritics. */
+const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{M}+/gu;
 /**
  * A one-character query term that is kept: a letter outside Latin, Greek and Cyrillic (Hindi, Thai and Tamil letters, CJK
  * characters). A one-letter Latin, Greek or Cyrillic word is a preposition or an article, and it finds only noise.
@@ -130,7 +130,7 @@ export function searchTokens(text: string): string[] {
         if (i + 1 < run.length) tokens.push(run.slice(i, i + 2));
       }
     } else {
-      tokens.push(...(fold(run).match(/[\p{L}\p{N}]+/gu) ?? []));
+      tokens.push(...(fold(run).match(WORD_TOKEN) ?? []));
     }
   }
   return tokens;
@@ -138,7 +138,7 @@ export function searchTokens(text: string): string[] {
 
 /** Same folding as `foldText` in memory-index.ts: lowercase, no diacritics, `ł` as `l`. */
 function fold(text: string): string {
-  return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
+  return text.toLowerCase().normalize('NFD').replace(DIACRITICS, '$1').replace(/ł/g, 'l');
 }
 
 /**
@@ -177,16 +177,29 @@ function admits(term: string): boolean {
   return Array.from(term).length > 1 || !CJK_CHAR.test(term);
 }
 
-/** The folded words of one field, all of its texts together, with the field weight. `head` is a title, alias or tag. */
+/**
+ * Weight of a query word: 1 + ln((N + 1) / n) / ln(N + 1), where n is the number of entries of the current project, team
+ * and library that have the word, and N is the number of those entries. A word that no entry has counts as one entry, so
+ * it weighs as the rarest word does. Every weight lies between 1 and 2. With no entry to weigh against, N counts as one.
+ */
+function wordWeight(count: number, weighing: number): number {
+  const pool = Math.max(weighing, 1);
+  return 1 + Math.log((pool + 1) / Math.max(count, 1)) / Math.log(pool + 1);
+}
+
+/**
+ * The folded words of one field, all of its texts together, with the field weight. `headAdmits`: the field is a title, alias
+ * or tag whose exact query words make up half of its words (see fieldsOf).
+ */
 interface Field {
   weight: number;
   words: Set<string>;
-  head: boolean;
+  headAdmits: boolean;
 }
 
 /**
  * One query term found in an entry: the best field value, whether a word matched exactly, and whether a title, alias or
- * tag word matched.
+ * tag word admits the entry.
  */
 interface TermMatch {
   term: string;
@@ -206,6 +219,25 @@ function gramSetOf(word: string, cache: Map<string, Set<string>>): Set<string> {
 }
 
 /**
+ * Trigrams a word must share with a term for a fragment match: half of the term's trigrams, and at least two of them, or all
+ * of them when the term has fewer.
+ */
+function fragmentNeed(grams: readonly string[]): number {
+  return Math.max(Math.min(2, grams.length), FRAGMENT_MIN_SHARE * grams.length);
+}
+
+/**
+ * Whether a word of the entry can match the term through trigrams. Every trigram a word shares with the term is one of the
+ * entry's trigrams, so an entry that has too few of them is skipped before any word is compared.
+ */
+function fragmentPossible(grams: readonly string[], entryGrams: ReadonlySet<string>): boolean {
+  if (grams.length === 0) return false;
+  let shared = 0;
+  for (const gram of grams) if (entryGrams.has(gram)) shared++;
+  return shared >= fragmentNeed(grams);
+}
+
+/**
  * A fragment match is one word that shares enough of the term's trigrams. Each word is compared alone, never with the
  * other words of its field. A term of one trigram must start the word, so that `the` does not match inside `other`; a
  * longer term matches anywhere in the word, so that a compound (Freigabefenster) and a word with an article in front
@@ -214,7 +246,7 @@ function gramSetOf(word: string, cache: Map<string, Set<string>>): Set<string> {
 function hasFragment(grams: readonly string[], words: ReadonlySet<string>, cache: Map<string, Set<string>>): boolean {
   const first = grams[0];
   if (first === undefined) return false;
-  const need = Math.max(Math.min(2, grams.length), FRAGMENT_MIN_SHARE * grams.length);
+  const need = fragmentNeed(grams);
   for (const word of words) {
     if (grams.length === 1 && !word.startsWith(first)) continue;
     const own = gramSetOf(word, cache);
@@ -225,14 +257,24 @@ function hasFragment(grams: readonly string[], words: ReadonlySet<string>, cache
   return false;
 }
 
-/** The best match of a term in the fields of an entry, or null when no field matches it. */
-function matchTerm(term: QueryTerm, fields: readonly Field[], cache: Map<string, Set<string>>): TermMatch | null {
+/**
+ * The best match of a term in the fields of an entry, or null when no field matches it. `grams` are the trigrams of all the
+ * words of the entry. Only an exact word of a title, alias or tag admits the entry, and only in a field that admits it (see
+ * fieldsOf).
+ */
+function matchTerm(
+  term: QueryTerm,
+  fields: readonly Field[],
+  grams: ReadonlySet<string>,
+  cache: Map<string, Set<string>>,
+): TermMatch | null {
+  const fragments = fragmentPossible(term.grams, grams);
   let best: { value: number; exact: boolean } | null = null;
   let head = false;
   for (const field of fields) {
     const exact = field.words.has(term.text);
-    if (!exact && !hasFragment(term.grams, field.words, cache)) continue;
-    head = head || field.head;
+    if (!exact && !(fragments && hasFragment(term.grams, field.words, cache))) continue;
+    head = head || (exact && field.headAdmits);
     const value = field.weight * (exact ? 1 : FRAGMENT_FACTOR);
     if (best === null || value > best.value) best = { value, exact };
   }
@@ -248,20 +290,37 @@ function wordsOf(texts: readonly string[]): Set<string> {
 }
 
 /**
- * The fields of an entry, and its dedupe key: its body words, or its id when the body is empty. An empty body is never
- * a duplicate of another entry.
+ * A title, alias or tag field. Its exact words admit the entry only when the query's exact words make up at least half of
+ * the field's words.
  */
-function fieldsOf(candidate: MemoryRankCandidate): { fields: Field[]; key: string } {
+function headFieldOf(weight: number, texts: readonly string[], termTexts: ReadonlySet<string>): Field {
+  const words = wordsOf(texts);
+  let hits = 0;
+  for (const word of words) if (termTexts.has(word)) hits++;
+  return { weight, words, headAdmits: hits > 0 && hits * 2 >= words.size };
+}
+
+/**
+ * The fields of an entry, its dedupe key, and the trigrams of all its words, collected once for the entry. The key is its
+ * body words, or its id when the body is empty: an empty body is never a duplicate of another entry.
+ */
+function fieldsOf(
+  candidate: MemoryRankCandidate,
+  termTexts: ReadonlySet<string>,
+  cache: Map<string, Set<string>>,
+): { fields: Field[]; key: string; grams: Set<string> } {
   const body = searchTokens(candidate.body);
-  return {
-    fields: [
-      { weight: TITLE_WEIGHT, words: wordsOf([candidate.title]), head: true },
-      { weight: ALIAS_WEIGHT, words: wordsOf(candidate.aliases), head: true },
-      { weight: TAG_WEIGHT, words: wordsOf(candidate.tags), head: true },
-      { weight: BODY_WEIGHT, words: new Set(body), head: false },
-    ],
-    key: body.length === 0 ? `id:${candidate.id}` : `body:${body.join(' ')}`,
-  };
+  const fields: Field[] = [
+    headFieldOf(TITLE_WEIGHT, [candidate.title], termTexts),
+    headFieldOf(ALIAS_WEIGHT, candidate.aliases, termTexts),
+    headFieldOf(TAG_WEIGHT, candidate.tags, termTexts),
+    { weight: BODY_WEIGHT, words: new Set(body), headAdmits: false },
+  ];
+  const grams = new Set<string>();
+  for (const field of fields) {
+    for (const word of field.words) for (const gram of gramSetOf(word, cache)) grams.add(gram);
+  }
+  return { fields, key: body.length === 0 ? `id:${candidate.id}` : `body:${body.join(' ')}`, grams };
 }
 
 /**
@@ -331,11 +390,11 @@ interface Row {
  * for a query with no words.
  *
  * Which entries are returned is decided by the word share: the weight of the query terms an entry matches, divided by
- * the weight of all query terms, including those no entry has. A term weighs `(entries + 1) / entries that have it`,
- * counting only the entries of the current project, team and library, so another project's entries never change it. A
- * term none of them has weighs ABSENT_WORD_WEIGHT, so it lowers the share of every entry. An entry is also returned
- * when a title, alias or tag word of it weighs at least HEAD_WORD_MIN_WEIGHT. The field weights and the age only order
- * the hits. A replaced entry is returned only for a date before its replacement.
+ * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
+ * the current project, team and library, so another project's entries never change it. A term none of them has weighs as
+ * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
+ * HEAD_WORD_MIN_WEIGHT, and its exact words make up half of that field (see fieldsOf). The field weights and the age only
+ * order the hits. A replaced entry is returned only for a date before its replacement.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {
   const terms = queryTermsOf(query.text);
@@ -343,13 +402,14 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   const at = query.asOf ?? query.today;
   const cache = new Map<string, Set<string>>();
 
+  const termTexts = new Set(terms.map(term => term.text));
   const rows: Row[] = [];
   for (const candidate of candidates) {
     if (!inForce(candidate, at)) continue;
-    const { fields, key } = fieldsOf(candidate);
+    const { fields, key, grams } = fieldsOf(candidate, termTexts, cache);
     const matches: TermMatch[] = [];
     for (const term of terms) {
-      const match = matchTerm(term, fields, cache);
+      const match = matchTerm(term, fields, grams, cache);
       if (match !== null) matches.push(match);
     }
     rows.push({ candidate, group: groupOf(candidate, query.project), key, matches });
@@ -365,8 +425,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   const weights = new Map<string, number>();
   let total = 0;
   for (const term of terms) {
-    const count = docs.get(term.text) ?? 0;
-    const weight = count === 0 ? ABSENT_WORD_WEIGHT : (weighing + 1) / count;
+    const weight = wordWeight(docs.get(term.text) ?? 0, weighing);
     weights.set(term.text, weight);
     total += weight;
   }
@@ -379,7 +438,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     const words: string[] = [];
     const fragments: string[] = [];
     for (const match of row.matches) {
-      const weight = weights.get(match.term) ?? ABSENT_WORD_WEIGHT;
+      const weight = weights.get(match.term) ?? 0;
       if (admits(match.term)) {
         matched += weight;
         if (match.head && weight >= HEAD_WORD_MIN_WEIGHT) head = true;

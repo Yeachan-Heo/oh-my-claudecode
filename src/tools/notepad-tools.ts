@@ -25,9 +25,20 @@ import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { guardWikiRoot } from './wiki-root.js';
 import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { ToolDefinition } from './types.js';
 
 const SECTION_NAMES: [string, ...string[]] = ['all', 'priority', 'working', 'manual'];
+
+/** A memory location refused under OMC_MEMORY=1 is reported as an error with its reason. */
+function isRefusal(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('Memory location refused: ');
+}
+
+/** The notepad root of a call: the memory root under OMC_MEMORY=1, which throws with the reason when refused. */
+function notepadRootOf(workingDirectory?: string): string {
+  return memorySwitch('memory', process.env) ? memoryRootOf(workingDirectory) : validateWorkingDirectory(workingDirectory);
+}
 
 // ============================================================================
 // notepad_read - Read notepad content
@@ -47,7 +58,7 @@ export const notepadReadTool: ToolDefinition<{
     const { section = 'all', workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = notepadRootOf(workingDirectory);
 
       if (section === 'all') {
         const content = formatFullNotepad(root);
@@ -102,6 +113,7 @@ export const notepadReadTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error reading notepad: ${error instanceof Error ? error.message : String(error)}`
@@ -129,7 +141,7 @@ export const notepadWritePriorityTool: ToolDefinition<{
     const { content, workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = notepadRootOf(workingDirectory);
 
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
       const result = setPriorityContext(root, maskForStorage(content));
@@ -157,6 +169,7 @@ export const notepadWritePriorityTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error writing to Priority Context: ${error instanceof Error ? error.message : String(error)}`
@@ -184,7 +197,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
     const { content, workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = notepadRootOf(workingDirectory);
 
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
       const success = addWorkingMemoryEntry(root, maskForStorage(content));
@@ -207,6 +220,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error writing to Working Memory: ${error instanceof Error ? error.message : String(error)}`
@@ -234,7 +248,7 @@ export const notepadWriteManualTool: ToolDefinition<{
     const { content, workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = notepadRootOf(workingDirectory);
 
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
       const success = addManualEntry(root, maskForStorage(content));
@@ -257,6 +271,7 @@ export const notepadWriteManualTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error writing to MANUAL: ${error instanceof Error ? error.message : String(error)}`
@@ -284,7 +299,7 @@ export const notepadPruneTool: ToolDefinition<{
     const { daysOld = DEFAULT_CONFIG.workingMemoryDays, workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = notepadRootOf(workingDirectory);
       const result = pruneOldEntries(root, daysOld);
 
       return {
@@ -295,6 +310,7 @@ export const notepadPruneTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error pruning notepad: ${error instanceof Error ? error.message : String(error)}`
@@ -320,7 +336,7 @@ export const notepadStatsTool: ToolDefinition<{
     const { workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = notepadRootOf(workingDirectory);
       const stats = getNotepadStats(root);
 
       if (!stats.exists) {
@@ -349,6 +365,7 @@ export const notepadStatsTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error getting notepad stats: ${error instanceof Error ? error.message : String(error)}`

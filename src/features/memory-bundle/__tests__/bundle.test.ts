@@ -1,6 +1,7 @@
 /**
  * Sub-step a of the memory bundle: export, offline lint and import of the project memory set.
  */
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1347,33 +1348,84 @@ describe('omc memory bundle of the notepad under OMC_MEMORY=1', () => {
     rmSync(base, { recursive: true, force: true });
   });
 
-  it('exports the notepad of a folder outside git, and leaves the notepad of a home directory out with a note', async () => {
+  it('exports the notepad of a folder outside git', async () => {
     const project = join(base, 'project');
     writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
     writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v1\n');
 
     const files = await buildMemoryBundle({ projectRoot: project, bundleId: 'bundle-a' });
     expect(files.has(`${KIND_DIR.notepad}/notepad.md`)).toBe(true);
-
-    const skipped: string[] = [];
-    const fromHome = await buildMemoryBundle({ projectRoot: home, bundleId: 'bundle-b', skipped });
-    expect(skipped).toEqual([expect.stringMatching(/^notepad: .*home directory.*; the notepad is left out$/)]);
-    expect(fromHome.has(`${KIND_DIR.notepad}/notepad.md`)).toBe(false);
   });
 
-  it('imports the other files of a bundle into a home directory, and fails only the notepad part without writing it', async () => {
+  it('refuses to export a home directory with its reason and writes nothing there', async () => {
+    writeText(join(home, '.omc', 'notepad.md'), 'home notes\n');
+
+    await expect(buildMemoryBundle({ projectRoot: home, bundleId: 'bundle-b' })).rejects.toThrow('Memory location refused: ');
+    expect(readdirSync(join(home, '.omc'))).toEqual(['notepad.md']);
+  });
+
+  it('refuses to import into a home directory with its reason, dry run included, and writes nothing there', async () => {
     const project = join(base, 'project');
     writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
     writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v1\n');
     const files = await buildMemoryBundle({ projectRoot: project, bundleId: 'bundle-a' });
 
-    const report = await importMemoryBundle({ projectRoot: home, files });
+    for (const dryRun of [true, false]) {
+      const report = await importMemoryBundle({ projectRoot: home, files, dryRun });
+      expect(report.code).toBe(2);
+      expect(report.refused).toMatch(/^Memory location refused: /);
+    }
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+});
+
+/** A repository with one commit, and a linked worktree of it, both under `base`. */
+function linkedWorktreeOf(base: string): { main: string; linked: string } {
+  const main = join(base, 'main');
+  const linked = join(base, 'linked');
+  execFileSync('git', ['init', '-q', main]);
+  execFileSync('git', ['-C', main, '-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init']);
+  execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'linked', linked]);
+  return { main, linked };
+}
+
+describe('omc memory bundle of a linked worktree under OMC_MEMORY=1', () => {
+  let base: string;
+
+  beforeEach(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-bundle-linked-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('exports the project memory of the main worktree from a linked worktree', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    await writeProjectMemory(main, [note('main note')]);
+
+    const files = await buildMemoryBundle({ projectRoot: linked, bundleId: 'bundle-a' });
+
+    expect([...files.values()].some((text) => text.includes('main note'))).toBe(true);
+  });
+
+  it('imports into the project memory of the main worktree from a linked worktree', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const source = join(base, 'source');
+    execFileSync('git', ['init', '-q', source]);
+    await writeProjectMemory(source, [note('imported note')]);
+    const files = await buildMemoryBundle({ projectRoot: source, bundleId: 'bundle-s' });
+
+    const report = await importMemoryBundle({ projectRoot: linked, files });
 
     expect(report.refused).toBeUndefined();
-    expect(report.code).toBe(1);
-    expect(report.warnings).toEqual([expect.stringMatching(/^notepad was not imported: .*home directory/)]);
-    expect(report.failed.map((element) => element.kind)).toEqual(['notepad']);
-    expect(existsSync(join(home, '.omc', 'notepad.md'))).toBe(false);
-    expect(readFileSync(join(home, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill v1\n');
+    expect((await loadProjectMemory(main))?.customNotes.map((entry) => entry.content)).toEqual(['imported note']);
+    expect(existsSync(join(linked, '.omc', 'project-memory.json'))).toBe(false);
   });
 });

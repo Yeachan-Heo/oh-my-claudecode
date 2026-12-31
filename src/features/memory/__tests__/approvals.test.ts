@@ -13,16 +13,10 @@ import {
   approvalStorePath,
   approveEntry,
   isApproved,
-  removeProjectApprovals,
+  removeProjectAndApprovals,
   revokeApproval,
 } from '../approvals.js';
-import {
-  grantProjectConsent,
-  projectStorageKey,
-  registerProject,
-  removeProject,
-  resolveProject,
-} from '../projects.js';
+import { grantProjectConsent, listProjects, registerProject, resolveProject } from '../projects.js';
 
 const APPROVALS_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'approvals.ts')).href;
 // One process: approve the entry named in ENTRY_ID for the directory named in PROJECT_DIR. Several run at once to test no approval is lost.
@@ -187,23 +181,28 @@ describe('approvals', () => {
     expect(revokeApproval(dir, 'deploy.md')).toBe(false);
   });
 
-  it('removes every approval of a project, so registering its directory again starts with none', () => {
-    const alpha = plainDir('alpha');
-    const beta = plainDir('beta');
-    const entry = registerProject(alpha);
-    const key = projectStorageKey(entry);
-    approveEntry(alpha, 'deploy.md', HASH_A);
-    approveEntry(alpha, 'other.md', HASH_A);
-    approveEntry(beta, 'deploy.md', HASH_B);
+  it('removes a project with the approvals of all its storages, so its directories start with none when registered again', () => {
+    const first = join(base, 'a', 'tool');
+    const second = join(base, 'b', 'tool');
+    const other = plainDir('other');
+    makeRepo(first, 'https://example.com/acme/tool.git');
+    makeRepo(second, 'https://example.com/acme/tool.git');
+    const { id } = registerProject(first);
+    approveEntry(first, 'deploy.md', HASH_A);
+    approveEntry(first, 'other.md', HASH_A);
+    approveEntry(second, 'deploy.md', HASH_B);
+    approveEntry(other, 'deploy.md', HASH_B);
 
-    expect(removeProject(entry.id)).toBe(true);
-    expect(removeProjectApprovals(key)).toBe(true);
+    expect(removeProjectAndApprovals(id)).toBe(true);
+    expect(removeProjectAndApprovals(id)).toBe(false);
+    expect(listProjects().map((project) => project.id)).not.toContain(id);
 
-    registerProject(alpha);
-    expect(isApproved(alpha, 'deploy.md', HASH_A)).toBe(false);
-    expect(isApproved(alpha, 'other.md', HASH_A)).toBe(false);
-    expect(isApproved(beta, 'deploy.md', HASH_B)).toBe(true);
-    expect(removeProjectApprovals(key)).toBe(false);
+    registerProject(first);
+    registerProject(second);
+    expect(isApproved(first, 'deploy.md', HASH_A)).toBe(false);
+    expect(isApproved(first, 'other.md', HASH_A)).toBe(false);
+    expect(isApproved(second, 'deploy.md', HASH_B)).toBe(false);
+    expect(isApproved(other, 'deploy.md', HASH_B)).toBe(true);
   });
 
   it('does not change consent: approving an entry does not grant consent to the project', () => {
@@ -233,7 +232,7 @@ describe('approvals', () => {
 
   it('grants nothing and does not overwrite a damaged store', () => {
     const dir = plainDir('alpha');
-    const key = projectStorageKey(registerProject(dir));
+    const { id } = registerProject(dir);
     const path = approvalStorePath();
     mkdirSync(dirname(path), { recursive: true });
     const damaged = '{"schemaVersion":1,"approvals":[{"storageKey":';
@@ -242,8 +241,9 @@ describe('approvals', () => {
     expect(() => isApproved(dir, 'deploy.md', HASH_A)).toThrow(ApprovalError);
     expect(() => approveEntry(dir, 'deploy.md', HASH_A)).toThrow(ApprovalError);
     expect(() => revokeApproval(dir, 'deploy.md')).toThrow(ApprovalError);
-    expect(() => removeProjectApprovals(key)).toThrow(ApprovalError);
+    expect(() => removeProjectAndApprovals(id)).toThrow(ApprovalError);
     expect(readFileSync(path, 'utf8')).toBe(damaged);
+    expect(listProjects()).toHaveLength(1);
   });
 
   it('does not read a record in the old identifier shape as an approval, and does not overwrite it', () => {

@@ -18,7 +18,7 @@ import { saveProjectMemory } from '../../project-memory/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { isPastQuestion, isUserPrompt, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
-import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear } from '../recall.js';
+import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear, type RecallResult } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { emptyState, readState, writeState, type RecallState } from '../state.js';
 import { loadApprovedCandidates } from '../candidates.js';
@@ -243,7 +243,7 @@ async function storeSecrets(values: Array<[string, string]>): Promise<string> {
 describe('injection through runRecall', () => {
   it('injects an approved page for a past question, inside the untrusted envelope', async () => {
     writePage(root, deployPage());
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.mode).toBe('on');
     expect(result.context).toContain('<recalled-memory>');
     expect(result.context).toContain('czwartek');
@@ -252,7 +252,7 @@ describe('injection through runRecall', () => {
 
   it('injects nothing for a request that does not ask about the past', async () => {
     writePage(root, deployPage());
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'napisz funkcję sortującą', env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'napisz funkcję sortującą', env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
@@ -262,21 +262,21 @@ describe('injection through runRecall', () => {
       recall_summary: 'remember deploy cutoff Fridays',
     }));
     const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
   it('is off by default and when the turn is no-recall', async () => {
     writePage(root, deployPage());
-    expect((await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: {}, now: Date.now() })).context).toBeNull();
-    const noRecall = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: `omc: no-recall ${PAST_PROMPT}`, env: { ...ON, OMC_OFF_RECORD: '1' }, now: Date.now() });
+    expect((await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: {}, now: Date.now() })).context).toBeNull();
+    const noRecall = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: `omc: no-recall ${PAST_PROMPT}`, env: { ...ON, OMC_OFF_RECORD: '1' }, now: Date.now() });
     expect(noRecall.context).toBeNull();
   });
 
   it('excludes conflicted and withdrawn pages', async () => {
     writePage(root, wikiPage('a.md', 'Conflicted', 'x', { recall: true, recall_summary: 'Deploy w piątek', conflicted: true }));
     writePage(root, wikiPage('b.md', 'Withdrawn', 'x', { recall: true, recall_summary: 'Deploy w sobotę', lifecycle: 'withdrawn' }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
@@ -287,7 +287,7 @@ describe('injection through runRecall', () => {
     try {
       const result = await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -307,32 +307,32 @@ describe('injection through runRecall', () => {
       userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' }],
       customNotes: [],
     }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toContain('Deploy only on Thursdays');
   });
 
   it('does not inject the same item twice within the dedupe window', async () => {
     writePage(root, deployPage());
-    const first = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
-    const second = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const first = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const second = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(first.context).not.toBeNull();
     expect(second.context).toBeNull();
   });
 
   it('adds one reminder when an injected page is deleted, then no more', async () => {
     writePage(root, deployPage());
-    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     deletePage(root, 'deploy.md');
-    const reminded = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const reminded = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(reminded.context?.match(/No longer in memory/g)?.length).toBe(1);
     expect(reminded.context).toContain('wiki:deploy');
-    const after = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const after = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(after.context ?? '').not.toContain('No longer in memory');
   });
 
   it('writes a shadow row and injects nothing in shadow mode', async () => {
     writePage(root, deployPage());
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: { OMC_MEMORY_RECALL: 'shadow' }, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: { OMC_MEMORY_RECALL: 'shadow' }, now: Date.now() });
     expect(result.mode).toBe('shadow');
     expect(result.context).toBeNull();
     const rows = readShadowTail(root, 10);
@@ -343,12 +343,12 @@ describe('injection through runRecall', () => {
 
   it('lists the injected items for the pre-compaction summary and clears dedupe after compaction', async () => {
     writePage(root, deployPage());
-    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     const summary = preCompactText(root, SESSION);
     expect(summary).toContain('wiki:deploy');
     expect(summary.length).toBeLessThanOrEqual(1500);
     postCompactClear(root, SESSION);
-    const again = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const again = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(again.context).toContain('czwartek');
     expect(preCompactText(root, 'session-without-items')).toBe('');
   });
@@ -369,7 +369,7 @@ describe('judge and wiki hits', () => {
     try {
       const result = await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -391,9 +391,9 @@ describe('judge and wiki hits', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     const env = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
     try {
-      const first = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+      const first = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
       expect(first.context).not.toBeNull();
-      const second = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+      const second = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
       expect(second.context).toBeNull();
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     } finally {
@@ -412,7 +412,7 @@ describe('judge and wiki hits', () => {
     try {
       const result = await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -451,7 +451,7 @@ describe('judge and wiki hits', () => {
       );
       const result = await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -479,7 +479,7 @@ describe('judge and wiki hits', () => {
     try {
       const result = await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -502,7 +502,7 @@ describe('judge and wiki hits', () => {
     try {
       const result = await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -527,7 +527,7 @@ describe('approved items, reminders and the deadline', () => {
         { id: 'd2', timestamp: 1, directive: 'Deploy never on Fridays', source: 'explicit', priority: 'high' },
       ],
     }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toContain('Deploy only on Thursdays');
     expect(result.context).toContain('Deploy never on Fridays');
     const summary = preCompactText(root, SESSION);
@@ -546,7 +546,7 @@ describe('approved items, reminders and the deadline', () => {
     }));
     recordFeedback(root, { id: 'directive:1:1', verdict: 'harmful' });
     const result = await runRecall({
-      root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+      root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
       env: { ...ON, OMC_MEMORY_UTILITY: '1' }, now: Date.now(),
     });
     expect(result.context).toContain('Deploy only on Thursdays');
@@ -582,19 +582,19 @@ describe('approved items, reminders and the deadline', () => {
     await fsp.writeFile(path.join(claimsDir, `${annotation.frontmatter.id}.md`), serializeClaim(annotation));
 
     expect(listLiveClaims(root)).toEqual([]);
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
   it('reports an edited page once, with its recalled and its current text', async () => {
     writePage(root, deployPage());
-    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w piątek' }));
-    const edited = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const edited = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(edited.context).toContain('- Updated: wiki:deploy');
     expect(edited.context).toContain('Recalled as: Deploy tylko w czwartek po 14:00');
     expect(edited.context).toContain('Now: Deploy tylko w piątek');
-    const after = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const after = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(after.context ?? '').not.toContain('Updated: wiki:deploy');
   });
 
@@ -603,7 +603,7 @@ describe('approved items, reminders and the deadline', () => {
       userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high', expiresAt: 1000 }],
       customNotes: [{ timestamp: 2, source: 'manual', category: 'inbox', content: 'Deploy notes live in the wiki' }],
     }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toContain('Deploy notes live in the wiki');
     expect(result.context ?? '').not.toContain('Deploy only on Thursdays');
   });
@@ -626,7 +626,7 @@ describe('approved items, reminders and the deadline', () => {
       init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
     }));
     try {
-      const late = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: start, deadline });
+      const late = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: start, deadline });
       expect(late.context).toBeNull();
       const saved = readState(root, SESSION);
       expect(saved.judgeTimeouts).toBe(1);
@@ -634,7 +634,7 @@ describe('approved items, reminders and the deadline', () => {
       expect(saved.freeInjected).toEqual({});
       clockSpy.mockRestore();
       fetchSpy.mockImplementation(async () => judgeAnswer([1]));
-      const next = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+      const next = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
       expect(next.context).toContain('Deploy only on Thursdays');
     } finally {
       clockSpy.mockRestore();
@@ -654,7 +654,7 @@ describe('approved items, reminders and the deadline', () => {
     writeState(root, SESSION, { ...emptyState(), turn: 1, injected });
     const contexts: string[] = [];
     for (let turn = 0; turn < 6; turn += 1) {
-      const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+      const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
       const context = result.context ?? '';
       expect(Buffer.byteLength(context, 'utf8')).toBeLessThanOrEqual(600);
       if (context === '') break;
@@ -669,7 +669,7 @@ describe('approved items, reminders and the deadline', () => {
 
   it('records nothing for a turn whose deadline has passed', async () => {
     writePage(root, deployPage());
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now(), deadline: Date.now() - 1 });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now(), deadline: Date.now() - 1 });
     expect(result.context).toBeNull();
     expect(readState(root, SESSION).injected).toEqual({});
   });
@@ -746,7 +746,7 @@ describe('memory utility effects on recall', () => {
   it('keeps a page the owner marked helpful in automatic recall', async () => {
     writePage(root, deployPage());
     recordFeedback(root, { id: 'wiki:deploy', verdict: 'helpful' });
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: UTILITY_ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: UTILITY_ON, now: Date.now() });
     expect(result.context).toContain('czwartek');
   });
 
@@ -754,7 +754,7 @@ describe('memory utility effects on recall', () => {
     writePage(root, deployPage());
     recordFeedback(root, { id: 'wiki:deploy', verdict: 'helpful' });
     recordFeedback(root, { id: 'wiki:deploy', verdict: 'outdated' });
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: UTILITY_ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: UTILITY_ON, now: Date.now() });
     expect(utilityEffects(root).get('wiki:deploy')).toMatchObject({ attenuated: true });
     expect(result.context).toBeNull();
   });
@@ -767,7 +767,7 @@ describe('approval, past questions and secrets', () => {
       recall_summary: 'Deploy tylko w czwartek po 14:00',
       valid_until: '2020-01-01T00:00:00.000Z',
     }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
@@ -784,7 +784,7 @@ describe('approval, past questions and secrets', () => {
 
   it('does not treat the words of a question about the past as a topic match', async () => {
     writePage(root, wikiPage('lint.md', 'Lint', 'x', { recall: true, recall_summary: 'Remember to run lint before commit' }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'do you remember the port?', env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'do you remember the port?', env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
@@ -935,7 +935,7 @@ describe('approval, past questions and secrets', () => {
     try {
       await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: `${PAST_PROMPT} password=violet amber meadow`,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -964,7 +964,7 @@ describe('approval, past questions and secrets', () => {
     try {
       await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: `${PAST_PROMPT} <private>acquisition date is Friday</private>`,
         env: { ...ON, OMC_PRIVATE_TAGS: '1', OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
@@ -1064,7 +1064,7 @@ describe('approval, past questions and secrets', () => {
     try {
       const result = await runRecall({
         root,
-        utilityRoot: root,
+        cwd: root, utilityRoot: root,
         sessionId: SESSION,
         prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_RERANK_URL: 'http://127.0.0.1:9' },
@@ -1176,7 +1176,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
       return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
     });
     try {
-      await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
       expect(bodies.length).toBeGreaterThan(0);
       // result.context is not checked: it masks only stored secrets and high-confidence shapes (decision #5980), so a plain `password=` value stays there.
       for (const body of bodies) expect(body).not.toContain(secret);
@@ -1200,7 +1200,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
       return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
     });
     try {
-      await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
       expect(bodies.length).toBeGreaterThan(0);
       // result.context is not checked: the token prefix stays there, since only stored secrets and high-confidence shapes are masked (decision #5980).
       for (const body of bodies) expect(body).not.toContain(TOKEN.slice(0, 10));
@@ -1216,7 +1216,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
     // The token starts at index 480, so a 500-character cut before masking would leave its first 20 characters.
     const summary = `Deploy checklist. ${'ok '.repeat(154)}${TOKEN} end`;
     // The first run records the candidates seen so far; the page written next is new to the hint.
-    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: summary }));
     const bodies: string[] = [];
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -1224,7 +1224,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
       return judgeAnswer('{"changes":true,"sentence":"ok"}');
     });
     try {
-      await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
       expect(bodies.length).toBeGreaterThan(0);
       for (const body of bodies) expect(body).not.toContain(TOKEN.slice(0, 10));
       expect(bodies.join('')).toContain('[redacted]');
@@ -1407,7 +1407,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
     process.env.OMC_EMBED_MODEL = 'model-one';
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
     try {
-      const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'Kiedy robimy deploy na produkcji?', env: LOCAL, now: Date.now() });
+      const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'Kiedy robimy deploy na produkcji?', env: LOCAL, now: Date.now() });
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(result.context).toContain('Deploy tylko w czwartek po 14:00');
     } finally {
@@ -1417,19 +1417,19 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('injects nothing for a question unrelated to the memory', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'Napisz funkcję sortującą tablicę liczb całkowitych', env: LOCAL, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'Napisz funkcję sortującą tablicę liczb całkowitych', env: LOCAL, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
   it('injects nothing for an unrelated Japanese question when eight languages are stored', async () => {
     writeLanguagePages();
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: '天気が良いので散歩に行きましょう', env: LOCAL, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: '天気が良いので散歩に行きましょう', env: LOCAL, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
   it.each(LANGUAGES)('recalls the approved text for a question in %s', async (lang, _title, text, prompt) => {
     writeLanguagePages();
-    const result = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-${lang}`, prompt, env: LOCAL, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-${lang}`, prompt, env: LOCAL, now: Date.now() });
     expect(result.context).toContain(text);
   });
 
@@ -1439,10 +1439,10 @@ describe('local gate (OMC_MEMORY=1)', () => {
       customNotes: [],
     }));
     const prompt = 'Which package manager should I use for installs with pnpm?';
-    const local = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    const local = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
     expect(local.context ?? '').not.toContain('Always use pnpm');
     const always = await runRecall({
-      root, utilityRoot: root, sessionId: `${SESSION}-always`, prompt,
+      root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-always`, prompt,
       env: { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_RECALL_GATE: 'always' }, now: Date.now(),
     });
     expect(always.context).toContain('Always use pnpm for installs');
@@ -1451,7 +1451,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
   it('keeps the escalate gate: an ordinary prompt gets no approved text', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
     const result = await runRecall({
-      root, utilityRoot: root, sessionId: SESSION, prompt: 'Kiedy robimy deploy na produkcji?',
+      root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'Kiedy robimy deploy na produkcji?',
       env: { OMC_MEMORY: '1', OMC_MEMORY_RECALL_GATE: 'escalate' }, now: Date.now(),
     });
     expect(result.context).toBeNull();
@@ -1460,7 +1460,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
   it('shows the title of an own unapproved page, and no title of a team page', async () => {
     writePage(root, wikiPage('team.md', 'Deploy team plan', 'Deploy team plan notes.', { origin: 'team', created: OLD }));
     writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'Jaki jest plan deploy na produkcji?', env: LOCAL, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'Jaki jest plan deploy na produkcji?', env: LOCAL, now: Date.now() });
     expect(result.context).toContain('Deploy own plan');
     expect(result.context ?? '').not.toContain('Deploy team plan');
   });
@@ -1468,16 +1468,16 @@ describe('local gate (OMC_MEMORY=1)', () => {
   it('does not show the same title in the next turn', async () => {
     writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
     const prompt = 'Jaki jest plan deploy na produkcji?';
-    const first = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    const first = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
     expect(first.context).toContain('Deploy own plan');
-    const second = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    const second = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
     expect(second.context ?? '').not.toContain('Deploy own plan');
   });
 
   it('keeps a shown title out of the injected records, the pre-compaction list and the memory-utility observations', async () => {
     writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
     const prompt = 'Jaki jest plan deploy na produkcji?';
-    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
     const state = readState(root, SESSION);
     expect(Object.keys(state.pointed)).toEqual(['wiki:own']);
     expect(state.injected).toEqual({});
@@ -1503,12 +1503,12 @@ describe('local gate (OMC_MEMORY=1)', () => {
   it('gives no recall for an omc: no-recall turn with OMC_MEMORY=1 alone, and an explicit OMC_OFF_RECORD=0 keeps the recall', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
     const question = 'Kiedy robimy deploy na produkcji?';
-    const muted = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-muted`, prompt: `omc: no-recall ${question}`, env: LOCAL, now: Date.now() });
+    const muted = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-muted`, prompt: `omc: no-recall ${question}`, env: LOCAL, now: Date.now() });
     expect(muted.context).toBeNull();
-    const plain = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-plain`, prompt: question, env: LOCAL, now: Date.now() });
+    const plain = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-plain`, prompt: question, env: LOCAL, now: Date.now() });
     expect(plain.context).toContain('Deploy tylko w czwartek po 14:00');
     const explicit = await runRecall({
-      root, utilityRoot: root, sessionId: `${SESSION}-explicit`, prompt: `omc: no-recall ${question}`,
+      root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-explicit`, prompt: `omc: no-recall ${question}`,
       env: { ...LOCAL, OMC_OFF_RECORD: '0' }, now: Date.now(),
     });
     expect(explicit.context).toContain('Deploy tylko w czwartek po 14:00');
@@ -1524,26 +1524,102 @@ describe('local gate (OMC_MEMORY=1)', () => {
     const external = { OMC_MEMORY: '1', OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ context: 'earlier work' })));
     try {
-      expect(externalAutoRecallOn(root, external)).toBe(true);
-      expect(externalAutoRecallOn(root, { OMC_MEMORY: '1' })).toBe(false);
+      expect(externalAutoRecallOn(root, root, external)).toBe(true);
+      expect(externalAutoRecallOn(root, root, { OMC_MEMORY: '1' })).toBe(false);
       expect(fetchSpy).not.toHaveBeenCalled();
 
-      const past = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-external`, prompt: PAST_PROMPT, env: external, now: Date.now() });
+      const past = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-external`, prompt: PAST_PROMPT, env: external, now: Date.now() });
       expect(past.context).toContain('earlier work');
       expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-      const ordinary = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-ordinary`, prompt: 'Napisz funkcję sortującą tablicę', env: external, now: Date.now() });
+      const ordinary = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-ordinary`, prompt: 'Napisz funkcję sortującą tablicę', env: external, now: Date.now() });
       expect(ordinary.context).toBeNull();
       expect(fetchSpy).toHaveBeenCalledTimes(1);
 
       const explicitLocal = await runRecall({
-        root, utilityRoot: root, sessionId: `${SESSION}-explicit`, prompt: PAST_PROMPT,
+        root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-explicit`, prompt: PAST_PROMPT,
         env: { ...external, OMC_MEMORY_RECALL_GATE: 'local' }, now: Date.now(),
       });
       expect(explicitLocal.context ?? '').not.toContain('earlier work');
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe('external switch by repository and working directory', () => {
+  const relevantVerdict = (): Response => new Response(JSON.stringify({
+    choices: [{ message: { content: '{"verdicts":[{"n":1,"verdict":"relevant"}]}' } }],
+  }));
+
+  it('leaves a second project on the local gate when another repository is configured for autoRecall', async () => {
+    const repoA = path.join(root, 'repo-a');
+    const repoB = path.join(root, 'repo-b');
+    await fsp.mkdir(repoA);
+    await fsp.mkdir(repoB);
+    const file = path.join(home, 'external-memory-a.json');
+    await fsp.writeFile(file, JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: 'user-1' },
+      autoRecall: { repositoryRoot: repoA },
+    }));
+    const env = { OMC_MEMORY: '1', OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
+    expect(externalAutoRecallOn(repoA, repoA, env)).toBe(true);
+    expect(externalAutoRecallOn(repoB, repoB, env)).toBe(false);
+    expect(recallGate(env, externalAutoRecallOn(repoB, repoB, env))).toBe('local');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ context: 'earlier work' })));
+    try {
+      await runRecall({ root: repoB, cwd: repoB, utilityRoot: repoB, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('sends no judge, reranker or external request from a worktree that forbids external LLM, and sends them once it does not', async () => {
+    const main = path.join(root, 'main');
+    const worktree = path.join(root, 'worktree');
+    await fsp.mkdir(main);
+    execFileSync('git', ['init', '-q'], { cwd: main });
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'init'], { cwd: main });
+    execFileSync('git', ['worktree', 'add', '-q', worktree], { cwd: main });
+    clearWorktreeCache();
+    const file = path.join(home, 'external-memory-worktree.json');
+    await fsp.writeFile(file, JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: 'user-1' },
+      autoRecall: { repositoryRoot: worktree },
+    }));
+    const forbiddenFile = path.join(worktree, '.claude', 'omc.jsonc');
+    const judgeEnv = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
+    const rerankEnv = { ...ON, OMC_MEMORY_RERANK_URL: 'http://127.0.0.1:9/rerank' };
+    const externalEnv = { ...ON, OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
+    const ask = (cwd: string, env: NodeJS.ProcessEnv, sessionId: string): Promise<RecallResult> =>
+      runRecall({ root: main, cwd, utilityRoot: main, sessionId, prompt: PAST_PROMPT, env, now: Date.now() });
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(main, wikiPage('checklist.md', 'Deploy checklist', 'Deploy notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relevantVerdict());
+    try {
+      await fsp.mkdir(path.dirname(forbiddenFile), { recursive: true });
+      await fsp.writeFile(forbiddenFile, JSON.stringify({ security: { disableExternalLLM: true } }));
+      expect(externalAutoRecallOn(worktree, main, externalEnv)).toBe(false);
+      await ask(worktree, judgeEnv, `${SESSION}-judge`);
+      await ask(worktree, rerankEnv, `${SESSION}-rerank`);
+      await ask(worktree, externalEnv, `${SESSION}-service`);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      await fsp.rm(forbiddenFile);
+      expect(externalAutoRecallOn(worktree, main, externalEnv)).toBe(true);
+      await ask(worktree, judgeEnv, `${SESSION}-judge-allowed`);
+      expect(fetchSpy).toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      clearWorktreeCache();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
     }
   });
 });
@@ -1597,7 +1673,7 @@ describe('memory text masking and pre-compaction filtering', () => {
     });
     try {
       const result = await runRecall({
-        root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+        root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, now: Date.now(),
       });
       expect(body).not.toContain(SECRET);
@@ -1624,7 +1700,7 @@ describe('memory text masking and pre-compaction filtering', () => {
     });
     try {
       const result = await runRecall({
-        root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+        root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, now: Date.now(),
       });
       expect(body).not.toContain(SECRET.slice(0, 6));
@@ -1641,7 +1717,7 @@ describe('memory text masking and pre-compaction filtering', () => {
       // only if the mask runs first. The cut may leave a part of the marker, so only the secret's fragments are checked.
       recall_summary: `Deploy ${'y'.repeat(191)}${SECRET} end`,
     }));
-    const approved = await runRecall({ root, utilityRoot: root, sessionId: secondSession, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const approved = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: secondSession, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(approved.context).toContain('wiki:summary');
     expect(approved.context).not.toContain(SECRET.slice(0, 6));
     expect(readState(root, secondSession).injected['wiki:summary']?.preview ?? '').not.toContain(SECRET.slice(0, 6));
@@ -1651,13 +1727,13 @@ describe('memory text masking and pre-compaction filtering', () => {
     const savedIndex = process.env.OMC_MEMORY_INDEX;
     await storeSecrets([['DEPLOY', SECRET]]);
     writePage(root, wikiPage('deploy.md', `Deploy ${SECRET}`, `Deploy ${SECRET} notes`, { recall: true, recall_summary: `Deploy ${SECRET} Thursday` }));
-    const first = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const first = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(first.context).not.toContain(SECRET);
     expect(first.context).toContain('[REDACTED]');
     expect(preCompactText(root, SESSION)).not.toContain(SECRET);
     expect(preCompactText(root, SESSION)).toContain('[REDACTED]');
     writePage(root, wikiPage('deploy.md', `Deploy ${SECRET}`, `Deploy ${SECRET} notes`, { recall: true, recall_summary: `Deploy ${SECRET} Friday` }));
-    const edited = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() + 1 });
+    const edited = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() + 1 });
     expect(edited.context).toContain('- Updated: wiki:deploy');
     expect(edited.context).not.toContain(SECRET);
     expect(edited.context).toContain('[REDACTED]');
@@ -1667,7 +1743,7 @@ describe('memory text masking and pre-compaction filtering', () => {
     deletePage(root, 'deploy.md');
     writePage(root, wikiPage('pointer.md', `Deploy ${SECRET}`, 'Deploy notes in full.'));
     try {
-      const pointer = await runRecall({ root, utilityRoot: root, sessionId: pointerSession, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+      const pointer = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: pointerSession, prompt: PAST_PROMPT, env: ON, now: Date.now() });
       expect(pointer.context).toContain('Pamięć może zawierać');
       expect(pointer.context).not.toContain(SECRET);
     } finally {
@@ -1682,7 +1758,7 @@ describe('memory text masking and pre-compaction filtering', () => {
       recall: true,
       recall_summary: `Deploy ${'x'.repeat(487)}${SECRET} end`,
     }));
-    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
       recall: true,
       recall_summary: `Deploy ${'x'.repeat(487)}${SECRET} changed`,
@@ -1694,7 +1770,7 @@ describe('memory text masking and pre-compaction filtering', () => {
     });
     try {
       const second = await runRecall({
-        root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+        root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, now: Date.now() + 1,
       });
       // The secret starts at 494, so the 500-character hint cut would show all of 'violet' if it were not masked first.
@@ -1719,14 +1795,14 @@ describe('memory text masking and pre-compaction filtering', () => {
       turn: 1,
       injected: { 'wiki:deploy': { turn: 1, sha256: 'x', preview: 'Deploy recorded earlier' } },
     });
-    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
     expect(preCompactText(root, SESSION)).toBe('');
   });
 
   it('leaves a deleted or withdrawn page out of the pre-compaction list', async () => {
     writePage(root, deployPage());
-    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(preCompactText(root, SESSION)).toContain('wiki:deploy');
     deletePage(root, 'deploy.md');
     expect(preCompactText(root, SESSION)).not.toContain('wiki:deploy');
@@ -1750,7 +1826,7 @@ describe('wiki hit preview', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     try {
       const result = await runRecall({
-        root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+        root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
         env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, now: Date.now(),
       });
       return { preview: readState(root, SESSION).freeInjected['wiki:long']?.preview ?? '', context: result.context };

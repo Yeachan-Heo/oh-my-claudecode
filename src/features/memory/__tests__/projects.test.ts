@@ -3,12 +3,24 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  borrowsForeignGitDir,
   grantProjectConsent,
   listProjects,
   ProjectRegistryError,
@@ -26,8 +38,25 @@ const { registerProject } = await import(process.env.PROJECTS_URL);
 registerProject(process.env.PROJECT_DIR);
 `;
 const SLOW = 60_000;
-// Bind mounts need root on Linux. They give a copy with the same inode and creation time as the original.
-const canBindMount = process.platform === 'linux' && process.getuid?.() === 0;
+// A bind mount gives a copy with the same inode and creation time as the original. Whether this process may make one depends on
+// its privileges, so it is probed with a real mount rather than read from the user id.
+function probeBindMount(): boolean {
+  if (process.platform !== 'linux') return false;
+  const from = mkdtempSync(join(tmpdir(), 'omc-bind-from-'));
+  const to = mkdtempSync(join(tmpdir(), 'omc-bind-to-'));
+  let mounted = false;
+  try {
+    execFileSync('mount', ['--bind', from, to], { stdio: 'ignore' });
+    mounted = true;
+  } catch {
+    // This process may not bind mount: the tests that need it are skipped.
+  }
+  if (mounted) execFileSync('umount', [to], { stdio: 'ignore' });
+  rmSync(from, { recursive: true, force: true });
+  rmSync(to, { recursive: true, force: true });
+  return mounted;
+}
+const canBindMount = probeBindMount();
 
 let base = '';
 let savedOmcHome: string | undefined;
@@ -300,6 +329,22 @@ describe('project registry', () => {
     expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(moved)]);
   });
 
+  it.skipIf(process.platform === 'win32')('keeps consent when a repository moves and a link is left at its old path', () => {
+    const before = join(base, 'before');
+    const after = join(base, 'after');
+    makeRepo(before, 'https://example.com/acme/linked-move.git');
+    const entry = grantProjectConsent(before);
+
+    renameSync(before, after);
+    symlinkSync(after, before, 'dir');
+    const moved = registerProject(after);
+
+    expect(moved).toMatchObject({ id: entry.id, name: 'after', consent: true });
+    expect(moved.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(after)]);
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(before)?.consent).toBe(true);
+  });
+
   it('refuses a copy of a linked worktree, whose git link names the checkout that still exists', () => {
     const repo = join(base, 'repo');
     const worktree = join(base, 'repo-feature');
@@ -333,6 +378,51 @@ describe('project registry', () => {
     } finally {
       execFileSync('umount', [copy]);
     }
+  });
+
+  it("refuses a directory whose .git file names another repository's git directory, and gives it no consent", () => {
+    const repo = join(base, 'repo');
+    const borrowing = join(base, 'borrowing');
+    makeRepo(repo, 'https://example.com/acme/lent.git');
+    grantProjectConsent(repo);
+    mkdirSync(borrowing);
+    writeFileSync(join(borrowing, '.git'), `gitdir: ${join(repo, '.git')}\n`);
+
+    expect(() => registerProject(borrowing)).toThrow(ProjectRegistryError);
+    expect(() => grantProjectConsent(borrowing)).toThrow(ProjectRegistryError);
+    expect(() => resolveProject(borrowing)).toThrow(ProjectRegistryError);
+    expect(borrowsForeignGitDir(borrowing)).toBe(true);
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(repo)?.consent).toBe(true);
+  });
+
+  it('keeps a repository whose git directory lives elsewhere (--separate-git-dir) as its own storage', () => {
+    const work = join(base, 'work');
+    const gitDir = join(base, 'elsewhere.git');
+    mkdirSync(work);
+    git(base, ['init', '-q', '--separate-git-dir', gitDir, work]);
+
+    expect(borrowsForeignGitDir(work)).toBe(false);
+    expect(grantProjectConsent(work)).toMatchObject({ consent: true });
+    expect(resolveProject(work)?.consent).toBe(true);
+  });
+
+  it('keeps a submodule as its own storage, apart from its superproject', () => {
+    const parent = join(base, 'parent');
+    const lib = join(base, 'lib');
+    makeRepo(lib, 'https://example.com/acme/lib.git');
+    makeRepo(parent, 'https://example.com/acme/parent.git');
+    git(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'vendor/lib']);
+    const submodule = join(parent, 'vendor', 'lib');
+
+    grantProjectConsent(parent);
+    const entry = registerProject(submodule);
+
+    expect(borrowsForeignGitDir(submodule)).toBe(false);
+    expect(entry).toMatchObject({ consent: false });
+    expect(entry.anchor).not.toEqual(resolveProject(parent)?.anchor);
+    expect(resolveProject(parent)?.consent).toBe(true);
+    expect(listProjects()).toHaveLength(2);
   });
 
   it('refuses a directory whose git metadata cannot be used, and registers nothing', () => {

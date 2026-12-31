@@ -5,7 +5,9 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../lib/worktree-paths.js';
 import { onSessionStart } from '../hooks/wiki/session-hooks.js';
-import { resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
+import { contextCollector } from '../features/context-injector/collector.js';
+import { registerProjectMemoryContext } from '../hooks/project-memory/index.js';
+import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { appendInboxRows, readInbox, type InboxRow } from '../hooks/memory-capture/inbox.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand } from '../cli/commands/memory-inbox.js';
@@ -49,7 +51,7 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
   beforeEach(() => {
     originalCwd = process.cwd();
     for (const name of ENV_NAMES) originalEnv.set(name, process.env[name]);
-    base = realpathSync(mkdtempSync(join(tmpdir(), 'memory-root-agreement-')));
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-root-agreement-')));
     home = join(base, 'home');
     mkdirSync(home);
     process.env.HOME = home;
@@ -252,6 +254,74 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
     expect(openConflicts(session)).toEqual([{ a: 'note:1000', b: 'note:2000' }]);
     // A home directory is refused, so the default root throws with the reason rather than reading another directory.
     expect(() => openConflicts(home)).toThrow('Memory location refused: ');
+  });
+
+  /** Accepts a candidate into the notes of the memory root, the way `omc memory inbox accept --as note` does. */
+  async function acceptNote(session: string, root: string, text: string): Promise<void> {
+    const row = { ...CANDIDATE, text };
+    appendInboxRows(root, [row]);
+    const { logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(row.id, { as: 'note', workingDirectory: session }, logger)).toBe(0);
+  }
+
+  it('a note added in a linked worktree is in the session start of that worktree, from the repository memory', async () => {
+    const repo = join(base, 'repo');
+    const worktree = join(base, 'wt');
+    mkdirSync(repo);
+    writeFileSync(join(repo, 'package.json'), '{}\n');
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=memory-test', '-c', 'user.email=memory-test@example.invalid', 'commit', '-q', '-m', 'init'], { cwd: repo });
+    execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: repo });
+    enterSession(worktree);
+
+    const location = resolveSessionMemoryRoot(worktree);
+    if (!location.ok) throw new Error(location.reason);
+    expect(location.root).toBe(repo);
+
+    const written = await projectMemoryWriteTool.handler({ memory: { techStack: { languages: ['TypeScript'] } }, workingDirectory: worktree });
+    expect(written.isError).not.toBe(true);
+    await acceptNote(worktree, location.root, 'Worktree deploy note.');
+
+    expect(await registerProjectMemoryContext('session-worktree', worktree)).toBe(true);
+    expect(contextCollector.getPending('session-worktree').merged).toContain('Worktree deploy note.');
+  });
+
+  it('a note added in app/src without git is in the session start of app/src, from the file the tool wrote', async () => {
+    const app = join(base, 'app');
+    const session = join(app, 'src');
+    mkdirSync(session, { recursive: true });
+    writeFileSync(join(app, 'package.json'), '{}\n');
+    enterSession(session);
+
+    const location = resolveSessionMemoryRoot(session);
+    if (!location.ok) throw new Error(location.reason);
+    await projectMemoryWriteTool.handler({ memory: { techStack: { languages: ['TypeScript'] } }, workingDirectory: session });
+    await acceptNote(session, location.root, 'App source deploy note.');
+
+    expect(await registerProjectMemoryContext('session-app-src', session)).toBe(true);
+    expect(contextCollector.getPending('session-app-src').merged).toContain('App source deploy note.');
+  });
+
+  it('a home directory gets no memory file from the session start and the utility root refuses it', async () => {
+    enterSession(home);
+
+    expect(await registerProjectMemoryContext('session-home', home)).toBe(false);
+    expect(contextCollector.getPending('session-home').hasContent).toBe(false);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+    expect(() => resolveMemoryUtilityRoot(home)).toThrow('Memory location refused: ');
+  });
+
+  it('the utility root under OMC_MEMORY=1 is the session root of app/src', () => {
+    const app = join(base, 'app');
+    const session = join(app, 'src');
+    mkdirSync(session, { recursive: true });
+    writeFileSync(join(app, 'package.json'), '{}\n');
+    enterSession(session);
+
+    const location = resolveSessionMemoryRoot(session);
+    if (!location.ok) throw new Error(location.reason);
+    expect(resolveMemoryUtilityRoot(session)).toBe(location.root);
   });
 
   it('tells a project outside git once that its older pages are in the shared wiki, and moves nothing', () => {

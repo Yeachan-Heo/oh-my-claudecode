@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { projectStorageKey, registerProject, resolveProject } from './projects.js';
+import { listProjects, projectStorageKey, registerProject, removeProject, resolveProject } from './projects.js';
 
 export interface Approval {
   /** Storage key of the project, see projectStorageKey. */
@@ -142,14 +142,24 @@ export function revokeApproval(root: string, entryId: string): boolean {
   });
 }
 
-/**
- * Removes every approval of the project with this storage key, so a directory registered again under that storage starts with none.
- * Returns false when there was none. Throws ApprovalError when the store is damaged, and writes nothing then.
- */
-export function removeProjectApprovals(storageKey: string): boolean {
-  return mutateStore((store) => {
-    const before = store.approvals.length;
-    store.approvals = store.approvals.filter((a) => a.storageKey !== storageKey);
-    return store.approvals.length !== before;
+// Removes the approvals of the storages with these keys.
+function removeApprovalsOf(storageKeys: readonly string[]): void {
+  mutateStore((store) => {
+    store.approvals = store.approvals.filter((a) => !storageKeys.includes(a.storageKey));
   });
+}
+
+/**
+ * Removes the project with this identifier, and the approvals of every storage it had, so a directory registered again under one of
+ * those storages starts with none. The storage keys are collected before the entries go. The approvals go first: a failure after
+ * that leaves the project without approvals. Returns false when there is no such project. Throws ApprovalError when the approval
+ * store is damaged, and removes nothing then.
+ */
+export function removeProjectAndApprovals(id: string): boolean {
+  const storageKeys = listProjects()
+    .filter((project) => project.id === id)
+    .map((project) => projectStorageKey(project));
+  if (storageKeys.length === 0) return false;
+  removeApprovalsOf(storageKeys);
+  return removeProject(id);
 }

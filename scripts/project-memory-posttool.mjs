@@ -7,6 +7,8 @@
 
 import { readStdin } from './lib/stdin.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { memorySwitch } from './lib/memory-switch.cjs';
+import { memoryProjectRootOf } from './lib/state-root.mjs';
 
 // Debug logging helper - gated behind OMC_DEBUG env var
 const debugLog = (...args) => {
@@ -91,14 +93,17 @@ async function main() {
     await loadRuntimeModules();
 
     // Early exit if imports failed
-    if (!learnFromToolOutput || !findProjectRoot) {
+    if (!learnFromToolOutput) {
       answer(mediaContext);
       return;
     }
 
-    // Extract directory and find project root
+    // The project memory root of the directory. Under OMC_MEMORY=1 it is memoryProjectRootOf, the root the memory tools address,
+    // and null when that location is refused, so nothing is read or written. Otherwise it is the nearest project marker.
     const directory = data.cwd || data.directory || process.cwd();
-    const projectRoot = findProjectRoot(directory);
+    const projectRoot = memorySwitch('memory', process.env)
+      ? memoryProjectRootOf(directory)
+      : (findProjectRoot?.(directory) ?? null);
 
     // An off-record session (OMC_OFF_RECORD=1 and its marker) teaches the project memory nothing.
     if (projectRoot && !offRecordMarkedSync(data.session_id || data.sessionId)) {

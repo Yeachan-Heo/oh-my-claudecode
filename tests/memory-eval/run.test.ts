@@ -35,6 +35,10 @@ describe('measureLanguage', () => {
     expect(plain.all.violations.unlabeled).toBe(0);
   });
 
+  it('scores all 13 ordinary prompts of the language', () => {
+    expect(plain.ordinary.total).toBe(13);
+  });
+
   it('gives the same measurement when the umbrella and publishing switches are on', async () => {
     vi.stubEnv('OMC_MEMORY', '1');
     vi.stubEnv('OMC_MEMORY_PUBLISH', '1');

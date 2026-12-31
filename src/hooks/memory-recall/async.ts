@@ -137,6 +137,7 @@ function stopWorker(handle: RecallHandle | null): void {
  * previous handle's claim is dropped. The worker reads the prompt from its stdin.
  */
 export function startRecallWorker(input: {
+  cwd: string;
   root: string;
   sessionId: string;
   prompt: string;
@@ -170,7 +171,7 @@ export function startRecallWorker(input: {
       writeHandle(path, { ...current, pid: child.pid, procStart: strictProcessStartIdentityForPlatform(child.pid) });
     }
   }
-  child.stdin?.end(JSON.stringify({ root: input.root, sessionId: input.sessionId, prompt: input.prompt, runId }));
+  child.stdin?.end(JSON.stringify({ cwd: input.cwd, root: input.root, sessionId: input.sessionId, prompt: input.prompt, runId }));
   return runId;
 }
 
@@ -280,6 +281,7 @@ function localChoice(pool: Candidate[], prompt: string, state: RecallState, root
  * the model selector cannot answer. The local gate (OMC_MEMORY=1) ranks the approved items without a model.
  */
 export async function runRecallWorker(input: {
+  cwd: string;
   root: string;
   sessionId: string;
   prompt: string;
@@ -294,12 +296,12 @@ export async function runRecallWorker(input: {
   let items: RecallItem[] = [];
   // As in the synchronous path (runRecall): without a readable secret store nothing is selected.
   const secrets = loadSecretLiterals();
-  const gate = recallGate(process.env, externalAutoRecallOn(input.root));
+  const gate = recallGate(process.env, externalAutoRecallOn(input.cwd, input.root));
   // The local gate serves every prompt; the other gates serve a prompt only when it asks about the past (or always).
   const served = secrets.notice === '' && (gate === 'local' || gate === 'always' || isPastQuestion(input.prompt));
   if (served) {
     const state = readState(input.root, input.sessionId);
-    const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.root));
+    const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.cwd));
     // Masked before the selector and before the handle, as runRecall masks the candidates it injects. sha256 stays the candidate's.
     const pool = (await loadApprovedCandidates(input.root, now))
       .map(candidate => ({

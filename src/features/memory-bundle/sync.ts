@@ -31,7 +31,7 @@ import {
   versionOf,
   writeBundleDir,
 } from './bundle.js';
-import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, skillPathOf } from './collect.js';
+import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, memoryOmcRootOf, skillPathOf } from './collect.js';
 import { blacklistRefusalOf, copyName, importMemoryBundle, syncKeyOf, unreadableReason } from './import.js';
 import { lintBundle } from './lint.js';
 
@@ -125,7 +125,7 @@ interface SyncState {
 const CONFLICT_KINDS = new Set(['note', 'directive', 'wiki', 'skill', 'notepad']);
 
 function baseFile(projectRoot: string): string {
-  return join(getOmcRoot(projectRoot), 'state', 'memory-sync', 'base.json');
+  return join(memoryOmcRootOf(projectRoot), 'state', 'memory-sync', 'base.json');
 }
 
 function readState(projectRoot: string): SyncState {
@@ -229,13 +229,13 @@ async function planConflicts(projectRoot: string, incoming: Map<string, string>,
 /** Synchronises with the shared folder. Pulls first, so the push carries what was pulled. */
 export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   const now = options.now ?? new Date();
-  const omcRoot = getOmcRoot(options.projectRoot);
+  const memoryOmc = memoryOmcRootOf(options.projectRoot);
   const identity = deviceIdOf(options.projectRoot);
   const device = identity.id;
   const shared = resolve(options.dir);
   mkdirSync(shared, { recursive: true });
   const report: SyncReport = { changed: 0, pulled: [], rejected: [], pushed: 0, warnings: identity.warning ? [identity.warning] : [], code: 0 };
-  const conflictDir = join(omcRoot, 'state', 'memory-sync', 'conflicts');
+  const conflictDir = join(memoryOmc, 'state', 'memory-sync', 'conflicts');
   const state = readState(options.projectRoot);
 
   if (options.pull) {
@@ -336,7 +336,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   }
 
   if (options.pull) {
-    mkdirSync(join(omcRoot, 'state', 'memory-sync'), { recursive: true });
+    mkdirSync(join(memoryOmc, 'state', 'memory-sync'), { recursive: true });
     atomicWriteFileSync(baseFile(options.projectRoot), `${JSON.stringify(state, null, 2)}\n`);
   }
   report.code = report.rejected.length > 0 ? 2 : 0;

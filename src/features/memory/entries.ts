@@ -13,20 +13,21 @@
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { basename, join } from 'path';
-import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { sha256Hex } from '../../hooks/wiki/history.js';
 import { checkDecidedAt, localDay, runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
 import {
+  appendLogUnsafe,
   getWikiDir,
   isPageFilename,
   pageFileExists,
   parseFrontmatter,
   resolvePageFilename,
-  serializePage,
   titleToSlug,
+  updateIndexUnsafe,
   withWikiLock,
+  writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
 import {
   WIKI_SCHEMA_VERSION,
@@ -103,12 +104,19 @@ export function createEntry(project: string, input: EntryInput): EntryRef {
   assertNotBlacklisted(root, entryTexts(input));
   const decidedOn = decisionDay(input.decidedOn);
   return withWikiLock(root, () => {
-    const page = newPage(input, decidedOn, nowIso(), []);
+    const now = nowIso();
+    const page = newPage(input, decidedOn, now, []);
     const taken = [resolvePageFilename(root, input.title), page.filename].find(name => pageFileExists(root, name));
     if (taken !== undefined) throw new Error(`an entry already exists: ${taken}`);
-    const path = join(getWikiDir(root), page.filename);
-    atomicWriteFileSync(path, serializePage(page));
-    return { id: page.filename, path };
+    writePageUnsafe(root, page, { op: 'create' });
+    updateIndexUnsafe(root);
+    appendLogUnsafe(root, {
+      timestamp: now,
+      operation: 'add',
+      pagesAffected: [page.filename],
+      summary: `Created entry "${input.title}"`,
+    });
+    return { id: page.filename, path: join(getWikiDir(root), page.filename) };
   });
 }
 

@@ -12,6 +12,16 @@ import {
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
 
+/** A memory location that OMC_MEMORY=1 refuses. `reason` is the text a command or a tool shows; the message carries it too. */
+export class MemoryLocationRefused extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`Memory location refused: ${reason}`);
+    this.reason = reason;
+  }
+}
+
 /**
  * Resolve the wiki root for a tool call, rejecting foreign-repository
  * workingDirectory values visibly (#3858). The rejection reaches the MCP
@@ -40,7 +50,7 @@ export function resolveWikiRoot(
   if (!memorySwitch('memory', process.env)) return { ok: true, root: resolution.root };
 
   const session = resolveSessionMemoryRoot(workingDirectory || process.cwd());
-  if (!session.ok) return { ok: false, error: new Error(`Memory location refused: ${session.reason}`) };
+  if (!session.ok) return { ok: false, error: new MemoryLocationRefused(session.reason) };
   return { ok: true, root: session.root };
 }
 

@@ -3,8 +3,8 @@
  * Ensures project memory (especially user directives) survives compaction
  */
 
-import { findProjectRoot } from '../rules-injector/finder.js';
 import { isTunerOn } from '../../features/tuner/state.js';
+import { resolveHookMemoryRoot } from './root.js';
 import { loadProjectMemory } from './storage.js';
 import { activeDirectives } from './directive-lifecycle.js';
 import {
@@ -34,7 +34,7 @@ export interface PreCompactOutput {
  */
 export async function processPreCompact(input: PreCompactInput): Promise<PreCompactOutput> {
   try {
-    const projectRoot = findProjectRoot(input.cwd);
+    const projectRoot = resolveHookMemoryRoot(input.cwd);
     if (!projectRoot) {
       return { continue: true };
     }

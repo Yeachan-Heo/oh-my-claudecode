@@ -14,8 +14,20 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 
 const SEARCH_LIMIT = 5;
 
-/** The envelope text for one prompt, or null when the service is off, out of scope, failing, or empty. */
+/**
+ * Whether the external service is forbidden for a prompt: security.disableExternalLLM set for the working directory or for the
+ * memory root. The working directory counts because a linked worktree may carry its own project file.
+ */
+export function externalForbidden(cwd: string, root: string): boolean {
+  return isExternalLLMDisabled(cwd) || isExternalLLMDisabled(root);
+}
+
+/**
+ * The envelope text for one prompt, or null when the service is off, out of scope, forbidden, failing, or empty. The working
+ * directory `cwd` decides the repository check and the switch; `root` is the memory root whose configuration is read.
+ */
 export async function externalRecallText(
+  cwd: string,
   root: string,
   query: string,
   env: NodeJS.ProcessEnv,
@@ -23,15 +35,15 @@ export async function externalRecallText(
 ): Promise<string | null> {
   const claudeMem = loadClaudeMemConfig(env, root);
   if (claudeMem !== null) {
-    if (!isInsideRepository(claudeMem.repositoryRoot, root) || isExternalLLMDisabled(root)) return null;
+    if (!isInsideRepository(claudeMem.repositoryRoot, cwd) || externalForbidden(cwd, root)) return null;
     const context = await claudeMemContext(claudeMem, env, { scope: 'agent', query });
     return context === null ? null : claudeMemEnvelope(mask(context));
   }
   const config = loadProviderConfig(env, root);
   if (config === null || config.autoRecall === null) return null;
-  if (!isInsideRepository(config.autoRecall.repositoryRoot, root)) return null;
+  if (!isInsideRepository(config.autoRecall.repositoryRoot, cwd)) return null;
   // The query is the prompt: under disableExternalLLM only a loopback provider is searched. A refused search is a failed one.
-  if (isExternalLLMDisabled(root) && !isLoopbackJevEndpoint(config.baseUrl)) return null;
+  if (externalForbidden(cwd, root) && !isLoopbackJevEndpoint(config.baseUrl)) return null;
   const result = await createMemoryProvider(config, env).search(query, SEARCH_LIMIT, config.autoRecall.timeoutMs);
   if (!result.ok) return null;
   return externalEnvelope(EXTERNAL_NOTICE, result.value.map(memory => ({ id: mask(memory.id), content: mask(memory.content) })));

@@ -52,6 +52,7 @@ describe('startRecallWorker records the worker pid before the prompt is written'
       seen.runId = JSON.parse(data).runId;
     };
     const runId = startRecallWorker({
+      cwd: root,
       root,
       sessionId: 'order-1',
       prompt: 'jak cofnąć deploy?',
@@ -69,7 +70,7 @@ const PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
 // The environment the worker reads. A run sets what it needs and every other name is unset, so no run depends on the machine.
 const ENV_NAMES = [
   'HOME', 'OMC_HOME', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_RECALL_GATE', 'OMC_MEMORY_SELECTOR',
-  'OMC_PRIVATE_TAGS',
+  'OMC_PRIVATE_TAGS', 'OMC_MEMORY_EXTERNAL_CONFIG', 'OMC_TEST_CMEM_TOKEN',
 ];
 const RUN_SESSION = 'worker-run-1';
 
@@ -126,13 +127,14 @@ async function workerItems(summary: string, store: 'readable' | 'corrupt'): Prom
     else await fsp.writeFile(path.join(dir, 'store.json'), '{not json');
     writePage(project, approvedPage(summary));
     const runId = startRecallWorker({
+      cwd: project,
       root: project,
       sessionId: 'mask-1',
       prompt: PROMPT,
       workerScript: path.join(project, 'unused-worker.mjs'),
       env: {},
     });
-    await runRecallWorker({ root: project, sessionId: 'mask-1', prompt: PROMPT, runId });
+    await runRecallWorker({ cwd: project, root: project, sessionId: 'mask-1', prompt: PROMPT, runId });
     const handle = JSON.parse(readFileSync(recallHandlePath(project, 'mask-1'), 'utf-8')) as { items: Array<{ text: string; preview: string }> };
     return handle.items;
   });
@@ -195,13 +197,14 @@ async function runWorker(run: WorkerRun): Promise<SettledItem[]> {
       writeState(project, RUN_SESSION, state);
     }
     const runId = startRecallWorker({
+      cwd: project,
       root: project,
       sessionId: RUN_SESSION,
       prompt: run.prompt,
       workerScript: path.join(project, 'unused-worker.mjs'),
       env: {},
     });
-    await runRecallWorker({ root: project, sessionId: RUN_SESSION, prompt: run.prompt, runId, runModel: run.runModel });
+    await runRecallWorker({ cwd: project, root: project, sessionId: RUN_SESSION, prompt: run.prompt, runId, runModel: run.runModel });
     const handle = JSON.parse(readFileSync(recallHandlePath(project, RUN_SESSION), 'utf-8')) as { items: SettledItem[] };
     return handle.items;
   });
@@ -284,5 +287,42 @@ describe('runRecallWorker keeps the escalate and always gates', () => {
     expect(ids(await runWorker({ prompt: GERMAN_QUESTION, env: { OMC_MEMORY_RECALL_GATE: 'always' }, pages: pages() }))).toEqual([
       'wiki:deployment-window',
     ]);
+  });
+});
+
+describe('runRecallWorker keeps a switch of the working directory out of the background', () => {
+  // One worker of a past question, run from a subdirectory of a project whose external service is on. Returns its model calls.
+  async function modelCalls(switchInWorkdir: boolean): Promise<number> {
+    return inProject({ OMC_MEMORY: '1', OMC_MEMORY_SELECTOR: 'model' }, async (project) => {
+      // The configuration lies beside the project, not in it.
+      const file = path.join(process.env.HOME ?? '', 'external-memory.json');
+      await fsp.writeFile(file, JSON.stringify({
+        provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+        scope: { userId: 'user' },
+        autoRecall: { repositoryRoot: project },
+      }));
+      Object.assign(process.env, { OMC_MEMORY_EXTERNAL_CONFIG: file, OMC_TEST_CMEM_TOKEN: 'cmem-token' });
+      const cwd = path.join(project, 'packages', 'app');
+      await fsp.mkdir(cwd, { recursive: true });
+      if (switchInWorkdir) {
+        await fsp.mkdir(path.join(cwd, '.claude'), { recursive: true });
+        await fsp.writeFile(path.join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+      }
+      writePage(project, approvedPage('Deployment window is Thursday from 14 to 16.'));
+      const runModel = vi.fn(async (): Promise<string | null> => '{"ids":[]}');
+      const runId = startRecallWorker({
+        cwd, root: project, sessionId: RUN_SESSION, prompt: PROMPT, workerScript: path.join(project, 'unused-worker.mjs'), env: {},
+      });
+      await runRecallWorker({ cwd, root: project, sessionId: RUN_SESSION, prompt: PROMPT, runId, runModel });
+      return runModel.mock.calls.length;
+    });
+  }
+
+  it('calls the model for a past question when no switch forbids the external service', async () => {
+    expect(await modelCalls(false)).toBe(1);
+  });
+
+  it('calls no model when a switch in the working directory alone forbids the external service', async () => {
+    expect(await modelCalls(true)).toBe(0);
   });
 });

@@ -12,7 +12,8 @@
 import { z } from 'zod';
 import { readNotepad } from '../hooks/notepad/index.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
-import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { resolveProjectMemoryRoot, resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   foldText,
@@ -102,6 +103,20 @@ export interface RecallOptions {
 export interface RecallResult {
   hits: RankedRecallHit[];
   scopeErrors: RecallScope[];
+  /** The reason OMC_MEMORY=1 refuses the call's directory for project memory; that scope reads nothing. */
+  refusal?: string;
+}
+
+type ScopeOutcome = { scope: RecallScope; kept: RankedRecallHit[]; failed: boolean; refusal?: string };
+
+/** Raised by the project-memory scope when OMC_MEMORY=1 refuses the call's directory. */
+class MemoryLocationRefused extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`Memory location refused: ${reason}`);
+    this.reason = reason;
+  }
 }
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -168,9 +183,9 @@ function leafStrings(value: unknown, path = ''): Array<{ ref: string; text: stri
   return [];
 }
 
-/** The memory index answers for the given kinds; null when it cannot be used, so the keyword reader runs instead. */
-async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: RecallScope): Promise<RecallHit[] | null> {
-  const search = await searchMemoryWiki(ctx.root, ctx.query, { kinds, limit: ctx.limit, mode: 'any' });
+/** The memory index answers for the given kinds in `root`; null when it cannot be used, so the keyword reader runs instead. */
+async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: RecallScope, root = ctx.root): Promise<RecallHit[] | null> {
+  const search = await searchMemoryWiki(root, ctx.query, { kinds, limit: ctx.limit, mode: 'any' });
   if (!search) return null;
   return search.matches.map((match) => ({
     scope,
@@ -191,12 +206,25 @@ async function notepadReader(ctx: RecallContext): Promise<RecallHit[]> {
     .filter((hit) => hit.text !== '' && !hit.text.startsWith('#'));
 }
 
+/**
+ * The roots the project-memory scope reads: `index` for the memory index and `memory` for the stored memory. Under OMC_MEMORY=1 both
+ * are the root project_memory_* writes to, so a note written in a linked worktree is read back; a refused location throws. Without
+ * the switch they are as before.
+ */
+function projectMemoryRoots(ctx: RecallContext): { index: string; memory: string } {
+  if (!memorySwitch('memory', process.env)) return { index: ctx.root, memory: resolveProjectMemoryRoot(ctx.root) };
+  const session = resolveSessionMemoryRoot(ctx.workingDirectory || process.cwd());
+  if (!session.ok) throw new MemoryLocationRefused(session.reason);
+  return { index: session.root, memory: session.root };
+}
+
 async function projectMemoryReader(ctx: RecallContext): Promise<RecallHit[]> {
+  const roots = projectMemoryRoots(ctx);
   if (memoryIndexEnabled()) {
-    const hits = await memoryIndexHits(ctx, ['note', 'directive'], 'project-memory');
+    const hits = await memoryIndexHits(ctx, ['note', 'directive'], 'project-memory', roots.index);
     if (hits) return hits;
   }
-  const memory = await loadProjectMemory(resolveProjectMemoryRoot(ctx.root));
+  const memory = await loadProjectMemory(roots.memory);
   if (!memory) return [];
   return leafStrings(memory).map((leaf) => ({ scope: 'project-memory' as const, ref: leaf.ref, text: leaf.text }));
 }
@@ -318,7 +346,7 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   };
   const minimum = Math.ceil(queryWords.length / 2);
 
-  const outcomes = await Promise.all(scopes.map(async (scope) => {
+  const outcomes = await Promise.all(scopes.map(async (scope): Promise<ScopeOutcome> => {
     try {
       const hits = await runScope(readers[scope], ctx);
       const kept = hits.flatMap((hit): RankedRecallHit[] => {
@@ -327,8 +355,8 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
         return matched >= minimum ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length }] : [];
       });
       return { scope, kept, failed: false };
-    } catch {
-      return { scope, kept: [] as RankedRecallHit[], failed: true };
+    } catch (error) {
+      return { scope, kept: [], failed: true, refusal: error instanceof MemoryLocationRefused ? error.reason : undefined };
     }
   }));
 
@@ -346,23 +374,26 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   return {
     hits: hits.slice(0, limit),
     scopeErrors: outcomes.filter((outcome) => outcome.failed).map((outcome) => outcome.scope),
+    refusal: outcomes.find((outcome) => outcome.refusal !== undefined)?.refusal,
   };
 }
 
 /** The reply text: one block per hit with its scope, ref and score, then scope_errors when a scope failed. */
 export function formatRecall(query: string, result: RecallResult): string {
-  const errors = result.scopeErrors.length > 0 ? `scope_errors:${JSON.stringify(result.scopeErrors)}` : '';
+  const refusal = result.refusal === undefined ? '' : `Memory location refused: ${result.refusal}`;
+  const scopeErrors = result.scopeErrors.length > 0 ? `scope_errors:${JSON.stringify(result.scopeErrors)}` : '';
+  const notices = [refusal, scopeErrors].filter(Boolean).join('\n');
   if (result.hits.length === 0) {
-    return [`recall_search: no hit for "${query}"`, errors].filter(Boolean).join('\n');
+    return [`recall_search: no hit for "${query}"`, notices].filter(Boolean).join('\n');
   }
   const lead = `recall_search: ${result.hits.length} hit(s) for "${query}"`;
-  const reserved = bytes(lead) + (errors ? bytes(errors) + 1 : 0);
+  const reserved = bytes(lead) + (notices ? bytes(notices) + 1 : 0);
   const share = Math.floor((REPLY_MAX_BYTES - reserved) / result.hits.length);
   const blocks = result.hits.map((hit, index) => {
     const head = `[${index + 1}] scope=${hit.scope} ref=${hit.ref} score=${hit.score.toFixed(2)}`;
     return `${head}\n${capBytes(hit.text, Math.max(0, share - bytes(head) - 1))}`;
   });
-  return capBytes([lead, errors, ...blocks].filter(Boolean).join('\n'), REPLY_MAX_BYTES);
+  return capBytes([lead, notices, ...blocks].filter(Boolean).join('\n'), REPLY_MAX_BYTES);
 }
 
 /** The tool's reply for already-validated arguments: a hit list, or an error reply when the query has no words. */

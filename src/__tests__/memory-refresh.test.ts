@@ -153,7 +153,8 @@ describe('memory refresh', () => {
       expect(existsSync(lockPath)).toBe(false);
     });
 
-    it('does nothing and takes no lock when the memory location is refused (null root)', async () => {
+    it('releases the lock and does nothing when the memory location is refused (null root)', async () => {
+      writeLock('4321');
       const bridge: MemoryRefreshBridge = {
         refreshMemoryIndex: vi.fn(async (_root: string | null) => {}),
         anchoredMemoryRoot: vi.fn((_cwd: string) => null),

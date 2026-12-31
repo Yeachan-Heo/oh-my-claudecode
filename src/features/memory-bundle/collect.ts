@@ -9,11 +9,13 @@ import { createHash } from 'node:crypto';
 import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getOmcRoot, OmcPaths } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
@@ -23,6 +25,7 @@ import {
   openEvents,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
 import { type BundleElement, elementsOf, isConceptPath, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
@@ -260,31 +263,33 @@ function skillElements(projectRoot: string, skipped: string[], unreadable: strin
   return elements;
 }
 
-/** The prefix getNotepadPath puts before the reason its memory location is refused. */
-const REFUSED_PREFIX = 'Memory location refused: ';
-
 /**
- * The notepad file of a project, or the reason its memory location is refused (under OMC_MEMORY=1 a home directory or a filesystem root has
- * no notepad). Any other error is thrown.
+ * The root that holds the project memory of `projectRoot`. Under OMC_MEMORY=1 it is the root of resolveSessionMemoryRoot, so a linked
+ * worktree reads and writes the project memory of its main worktree; otherwise it is `projectRoot` itself. Throws
+ * `Memory location refused: ...` when the memory location is refused, before anything is read or written.
  */
-export function notepadFileOf(projectRoot: string): { path: string } | { refusal: string } {
-  try {
-    return { path: getNotepadPath(projectRoot) };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.startsWith(REFUSED_PREFIX)) return { refusal: message.slice(REFUSED_PREFIX.length) };
-    throw error;
-  }
+export function projectMemoryRootOf(projectRoot: string): string {
+  if (!memorySwitch('memory', process.env)) return projectRoot;
+  const session = resolveSessionMemoryRoot(projectRoot);
+  if (!session.ok) throw new Error(`Memory location refused: ${session.reason}`);
+  return session.root;
 }
 
-/** The notepad, or none when it does not exist. A refused memory location leaves it out with a note in `skipped`, and the rest of the bundle goes on. */
-function notepadElement(projectRoot: string, skipped: string[], unreadable: string[] | undefined): BundleElement | null {
-  const file = notepadFileOf(projectRoot);
-  if ('refusal' in file) {
-    skipped.push(`notepad: ${file.refusal}; the notepad is left out`);
-    return null;
-  }
-  const path = file.path;
+/**
+ * The .omc that holds the snapshots, the import journals and the sync state of `projectRoot`. Under OMC_MEMORY=1 it is the .omc of its memory
+ * location (resolveMemoryLocation), so a linked worktree keeps them in its main worktree and they outlive `git worktree remove`; otherwise
+ * getOmcRoot. Throws `Memory location refused: ...` as projectMemoryRootOf does. The events database does not use it: it stays in getOmcRoot.
+ */
+export function memoryOmcRootOf(projectRoot: string): string {
+  if (!memorySwitch('memory', process.env)) return getOmcRoot(projectRoot);
+  const location = resolveMemoryLocation(projectRoot, process.env);
+  if (!location.ok) throw new Error(`Memory location refused: ${location.reason}`);
+  return location.omcRoot;
+}
+
+/** The notepad, or none when it does not exist. A refused memory location throws with its reason, from getNotepadPath. */
+function notepadElement(projectRoot: string, unreadable: string[] | undefined): BundleElement | null {
+  const path = getNotepadPath(projectRoot);
   if (!existsSync(path)) return null;
   const body = readTextOf(path, 'notepad', unreadable);
   return body === undefined ? null : { kind: 'notepad', id: 'notepad', updated: fileTime(path), body, meta: {} };
@@ -341,10 +346,10 @@ export function maskElement(element: BundleElement): BundleElement {
 
 /** Every element of the memory set of `projectRoot`. Order: notes, directives, wiki, skills, notepad, observations. */
 export async function collectElements(projectRoot: string, options: CollectOptions = {}): Promise<BundleElement[]> {
-  const memory = await loadProjectMemory(projectRoot);
+  const memory = await loadProjectMemory(projectMemoryRootOf(projectRoot));
   const pages = await readAllPages(projectRoot);
   const skipped = options.skipped ?? [];
-  const notepad = notepadElement(projectRoot, skipped, options.unreadable);
+  const notepad = notepadElement(projectRoot, options.unreadable);
   const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),

@@ -38,28 +38,32 @@ export class UserRequestError extends Error {
 const SIGN_LIFETIME_MS = 30 * 60 * 1000;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 // The first line of a prompt is the marker `omc: remember`, or a remember request of en, pl, de, es, tr, ar, ja or zh. Any other
-// prompt makes no mark and ends the mark of its session: a mark holds only for the turn of its request. A question mark anywhere
-// in the first line makes it a question, not a request.
+// prompt makes no mark and ends the mark of its session: a mark holds only for the turn of its request. A question mark followed
+// by a space or the end of the line makes the first line a question, not a request; a full-width question mark always does.
 // Spaced languages end a word at a letter boundary. Japanese and Chinese have no spaces, so their forms are listed: a Chinese
-// form is a request only before a referent (这, 那, 它, 一下, 吧) or the end of the line; a Japanese form may not be followed by
-// kana or kanji. Turkish and Japanese put the verb last, so their forms also count at the end of the first line.
+// form is a request only before a referent (这, 那, 它, 一下, 吧, 以后, 我们), a colon or comma, or the end of the line; a Japanese
+// form may not be followed by kana or kanji. Turkish and Japanese put the verb last, so their forms also count at the end of the
+// first line, after final punctuation.
 const MARKER_LINE = /^omc:\s*remember(?!\p{L})/iu;
 // A polite word of eight languages may come before the remember word, with spaces or punctuation between.
 const POLITE = String.raw`(?:(?:please|proszę|bitte|por favor|lütfen|من فضلك|请|帮我|お願い(?:します)?)[\s,，、]*)?`;
-// English "remember" is a request only before this, that, it and similar words, before a colon or at the end of the line:
-// "remember me" and "remember-me" are not.
-const EN_REMEMBER = String.raw`remember(?=\s+(?:this|that|these|those|it|the|to|about)(?!\p{L})|\s*:|$)`;
+// English "remember" is a request only before this, that, it and similar words, before a colon or a comma, or at the end of the
+// line: "remember me" and "remember-me" are not.
+const EN_REMEMBER = String.raw`remember(?=\s+(?:this|that|these|those|it|the|to|about|we|i|our|my|all|always|never|for)(?!\p{L})|\s*[:,]|$)`;
 const SPACED_REMEMBER = String.raw`(?:zapamiętaj|zapamietaj|pamiętaj|pamietaj|merk dir|merke dir|merken sie sich|recuerda|recuerde|acuérdate|hatırla|hatirla|hatırlayın|hatirlayin|تذكر|تذكري|تذكروا)(?!\p{L})`;
-const ZH_REMEMBER = String.raw`记住(?=这|那|它|一下|吧|$)(?!.*[了吗么呢]$)`;
+const ZH_REMEMBER = String.raw`记住(?=[:：,，、]|这|那|它|一下|吧|以后|我们|$)(?!.*[了吗么呢]$)`;
 const JA_FORMS = String.raw`覚えておいてください|覚えておいてね|覚えておいて|覚えてください|覚えてね|覚えてて|覚えといて|覚えて`;
 const REMEMBER_START = new RegExp(
   String.raw`^${POLITE}(?:${EN_REMEMBER}|${SPACED_REMEMBER}|${ZH_REMEMBER}|(?:${JA_FORMS})(?![\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]))`,
   'iu',
 );
 const REMEMBER_END = new RegExp(String.raw`(?:^|\s)(?:hatırla|hatirla|hatırlayın|hatirlayin)$|(?:${JA_FORMS})$`, 'iu');
+// Final punctuation does not change a word, so it is removed before REMEMBER_END is matched.
+const FINAL_PUNCTUATION = /[\s.!。．！…]+$/;
 // Arabic vowel marks and tatweel do not change a word, so they are removed before matching.
 const ARABIC_MARKS = /[\u0640\u064B-\u065F\u0670]/g;
-const QUESTION_MARK = /[?？؟]/u;
+// A question mark inside a word, as in a URL (?limit=10) or user?.name, does not make a question.
+const QUESTION_MARK = /[?؟](?=\s|$)|？/u;
 
 const requestSchema = z.object({
   storageKey: z.string().min(1),
@@ -80,7 +84,7 @@ function isRememberRequest(prompt: string): boolean {
   const firstLine = (prompt.split(/\r?\n/, 1)[0] ?? '').normalize('NFC').replace(ARABIC_MARKS, '').trim();
   if (MARKER_LINE.test(firstLine)) return true;
   if (QUESTION_MARK.test(firstLine)) return false;
-  return REMEMBER_START.test(firstLine) || REMEMBER_END.test(firstLine);
+  return REMEMBER_START.test(firstLine) || REMEMBER_END.test(firstLine.replace(FINAL_PUNCTUATION, ''));
 }
 
 function readStore(): UserRequestStore {

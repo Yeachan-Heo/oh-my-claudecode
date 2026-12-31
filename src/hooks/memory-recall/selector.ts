@@ -1,6 +1,6 @@
 /**
- * Model selector of the async recall worker (OMC_MEMORY_SELECTOR=model). The model reads the question and the title and
- * summary of each approved item, and answers with the identifiers of the items that answer it. The identifiers must all
+ * Model selector of the async recall worker (OMC_MEMORY_SELECTOR=model). The model reads the question and the title (when
+ * the item has one) and summary of each approved item, and answers with the identifiers of the items that answer it. The identifiers must all
  * be in the list: one unknown identifier rejects the whole answer. The model call itself is made by the caller (the worker
  * runs the claude child), so this module stays free of process handling.
  */
@@ -28,7 +28,11 @@ function collapse(text: string): string {
 
 /** The prompt for the model: the question and the notes it may pick from, with their identifiers. */
 export function selectorPrompt(question: string, pool: Candidate[]): string {
-  const notes = pool.map(item => `- id: ${item.id}; title: ${collapse(item.title)}; summary: ${cpSlice(collapse(item.text), SUMMARY_CHARS)}`);
+  const notes = pool.map(item => {
+    const title = collapse(item.title);
+    const fields = [`id: ${item.id}`, ...(title ? [`title: ${title}`] : []), `summary: ${cpSlice(collapse(item.text), SUMMARY_CHARS)}`];
+    return `- ${fields.join('; ')}`;
+  });
   return [
     'Choose the notes below that answer the question. Use only the listed ids. Reply with the JSON object {"ids": [...]}, '
       + 'an empty list when no note answers the question.',

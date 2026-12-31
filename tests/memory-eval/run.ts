@@ -214,6 +214,7 @@ const LOCAL_GATE_ENV: NodeJS.ProcessEnv = { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_
 async function injectsMemory(roots: ReadonlyMap<string, string>, prompt: OrdinaryPrompt): Promise<boolean> {
   for (const [project, root] of roots) {
     const result = await runRecall({
+      cwd: root,
       root,
       utilityRoot: root,
       sessionId: `${prompt.id}-${project}`,

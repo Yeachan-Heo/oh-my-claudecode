@@ -39,6 +39,11 @@ import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
+/** A memory location refused under OMC_MEMORY=1 is reported as an error with its reason. */
+function isRefusal(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('Memory location refused: ');
+}
+
 // ============================================================================
 // project_memory_read - Read project memory
 // ============================================================================
@@ -102,6 +107,7 @@ export const projectMemoryReadTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error reading project memory: ${error instanceof Error ? error.message : String(error)}`
@@ -173,6 +179,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error writing project memory: ${error instanceof Error ? error.message : String(error)}`
@@ -272,6 +279,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
       });
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error adding directive: ${error instanceof Error ? error.message : String(error)}`
@@ -325,6 +333,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
       });
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error removing directive: ${error instanceof Error ? error.message : String(error)}`

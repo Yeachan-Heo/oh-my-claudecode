@@ -36,8 +36,8 @@ import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import type { WikiPage } from './types.js';
 
-/** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 7;
+/** Bump when the table layout or the search tokens change; a stored index with another version is rebuilt. */
+export const MEMORY_INDEX_SCHEMA_VERSION = 8;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -302,18 +302,24 @@ export function memoryIndexPath(root: string): string {
   return join(memoryOmcRoot(root), 'state', 'index', 'memory.db');
 }
 
+/** A Latin, Greek or Cyrillic letter with the combining marks after it: foldText removes the marks, the diacritics. */
+const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{M}+/gu;
+
 /**
- * Fold text for indexing and matching: lowercase, diacritics removed, `ł` mapped to `l`.
- * Combining marks are dropped.
+ * Fold text for indexing and matching: lowercase, `ł` mapped to `l`, and the diacritics of Latin, Greek and Cyrillic
+ * letters removed (NFD first). Marks of other scripts (Devanagari vowel signs, Thai tone marks, Tamil vowel signs) are part
+ * of their word and stay.
  */
 export function foldText(text: string): string {
-  return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
+  return text.toLowerCase().normalize('NFD').replace(DIACRITICS, '$1').replace(/ł/g, 'l');
 }
 
 /** A CJK ideograph, kana or Hangul syllable: the ranges query.ts tokenize splits into bigrams. */
 const CJK_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
-/** A run of CJK characters, or a run of letters and digits that holds no CJK character. */
-const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{N}])+/gu;
+/** A run of CJK characters, or a run of letters, marks and digits that holds no CJK character. */
+const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{M}\p{N}])+/gu;
+/** A word of a run with no CJK character: a letter or digit, then letters, marks and digits. */
+const WORD_TOKEN = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 
 /**
  * Search tokens of raw text with the UTF-16 index where each starts. A letter and digit run is folded. A CJK run
@@ -331,7 +337,7 @@ function tokenSpans(text: string): Array<{ token: string; start: number }> {
         if (i + 1 < run.length) spans.push({ token: run.slice(i, i + 2), start: start + i });
       }
     } else {
-      for (const token of foldText(run).match(/[\p{L}\p{N}]+/gu) ?? []) spans.push({ token, start });
+      for (const token of foldText(run).match(WORD_TOKEN) ?? []) spans.push({ token, start });
     }
   }
   return spans;

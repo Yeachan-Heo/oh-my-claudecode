@@ -174,6 +174,14 @@ describe('memory entries', () => {
     expect(entry?.content).toContain(input.body);
   });
 
+  it('lists a new entry in the index and records it in the log', () => {
+    const dir = project('indexed');
+    const ref = createEntry(dir, { title: 'Indexed', body: 'Listed at once.' });
+
+    expect(readFileSync(join(wikiDirOf(dir), 'index.md'), 'utf-8')).toContain(`[Indexed](${ref.id})`);
+    expect(readFileSync(join(wikiDirOf(dir), 'log.md'), 'utf-8')).toContain(`**Pages:** ${ref.id}`);
+  });
+
   it('refuses to create an entry over an existing page', () => {
     const dir = project('dup');
     createEntry(dir, { title: 'Same', body: 'one' });

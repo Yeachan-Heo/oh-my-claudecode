@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
-import { mkdirSync, realpathSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
@@ -472,6 +472,47 @@ describe('bridge roots for a hook cwd in a subdirectory', () => {
       if (savedUtility === undefined) delete process.env.OMC_MEMORY_UTILITY;
       else process.env.OMC_MEMORY_UTILITY = savedUtility;
     }
+  });
+});
+
+describe('bridge under OMC_MEMORY=1', () => {
+  let savedMemory: string | undefined;
+  let savedUtility: string | undefined;
+
+  beforeEach(() => {
+    savedMemory = process.env.OMC_MEMORY;
+    savedUtility = process.env.OMC_MEMORY_UTILITY;
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_UTILITY = '1';
+  });
+
+  afterEach(() => {
+    if (savedMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = savedMemory;
+    if (savedUtility === undefined) delete process.env.OMC_MEMORY_UTILITY;
+    else process.env.OMC_MEMORY_UTILITY = savedUtility;
+  });
+
+  it('writes the observations of a linked worktree to the shared repository root', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
+    const linked = path.join(home, 'linked');
+    execFileSync('git', ['worktree', 'add', '-q', '--detach', linked], { cwd: root });
+    clearWorktreeCache();
+    await saveProjectMemory(root, projectMemory());
+
+    await recordPostToolEvent({ cwd: linked, ...bashEvent(TEST_COMMAND, true) });
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 1, injected: injected('wiki:deploy', 1) });
+    await recordPostToolEvent({ cwd: linked, ...bashEvent(TEST_COMMAND, false) });
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+  });
+
+  it('refuses the home directory: no observation, no state and no throw', async () => {
+    await expect(recordPostToolEvent({ cwd: home, ...bashEvent(TEST_COMMAND, true) })).resolves.toBeUndefined();
+    expect(() => recordOwnerCorrectionEvent({ cwd: home, sessionId: SESSION, prompt: 'deploy jest nieaktualne' })).not.toThrow();
+
+    expect(existsSync(getOmcRoot(home))).toBe(false);
   });
 });
 

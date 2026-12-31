@@ -85,8 +85,9 @@ function rerankAnswer(): Response {
   return new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.9 }] }));
 }
 
+// The working directory of the session is the process directory that runningIn sets: the tests that move it decide the switch by it.
 async function recall(env: NodeJS.ProcessEnv, prompt: string = PAST_PROMPT): Promise<string | null> {
-  const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env, now: Date.now() });
+  const result = await runRecall({ cwd: process.cwd(), root, utilityRoot: root, sessionId: SESSION, prompt, env, now: Date.now() });
   return result.context;
 }
 

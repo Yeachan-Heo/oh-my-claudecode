@@ -26,7 +26,7 @@ The token is never written to a log.
 ## What never leaves
 
 - Every published title, body, tag and source has the stored secrets, `<private>` blocks and secret shapes masked first.
-- Nothing is queued for an off-record session (`OMC_OFF_RECORD=1`), the current one or one that a page names as its source. Queueing and
+- Nothing is queued for an off-record session (`OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` while `OMC_OFF_RECORD` is unset), the current one or one that a page names as its source. Queueing and
   `omc memory publish obsidian` also hold an item back when the secret store cannot be read, when its title holds a secret, and, with
   `OMC_PUBLIC_BOUNDARY=1`, when the public boundary rules refuse it or cannot be read.
 - A drain refuses an item in one of two ways:

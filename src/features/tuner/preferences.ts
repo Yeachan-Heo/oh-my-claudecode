@@ -7,7 +7,9 @@
 
 import { createHash } from 'node:crypto';
 import { activeDirectives, directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import type { DirectiveProvisional, UserDirective } from '../../hooks/project-memory/types.js';
 import { askTunerModel, describeRefusal } from './model.js';
 import { isTunerOn, tunerProjectRoot } from './state.js';
@@ -83,6 +85,18 @@ function provisionalIdOf(directive: UserDirective, text: string, now: number): s
 }
 
 /**
+ * The root of the project memory the tuner reads and writes: the root the memory tools address. Under OMC_MEMORY=1 that is the root of the
+ * session's memory location, so a linked worktree uses the memory of its main worktree; without the switch it is tunerProjectRoot. The tuner
+ * state and the transcripts stay under tunerProjectRoot.
+ */
+function memoryRootOfTuner(directory: string): string {
+  if (!memorySwitch('memory', process.env)) return tunerProjectRoot(directory);
+  const session = resolveSessionMemoryRoot(directory);
+  if (!session.ok) throw new Error(`Memory location refused: ${session.reason}`);
+  return session.root;
+}
+
+/**
  * Proposes corrections for the active directives that have a later correcting message. One call per batch of MAX_STATEMENTS
  * messages: the batches of a directive follow each other within the run, within the daily limit.
  */
@@ -93,7 +107,8 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
     report.lines.push(describeRefusal('off'));
     return report;
   }
-  const memory = await loadProjectMemory(projectRoot);
+  const memoryRoot = memoryRootOfTuner(directory);
+  const memory = await loadProjectMemory(memoryRoot);
   if (!memory) return report;
 
   const files = projectTranscriptFiles(projectRoot);
@@ -135,7 +150,7 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
       if (!judged || judged.unreadable) {
         // The batch stays unchecked and the next run asks again. After UNREADABLE_LIMIT unreadable answers in a row it is passed over.
         let passedOver = false;
-        await updateDirective(projectRoot, key, (target) => {
+        await updateDirective(memoryRoot, key, (target) => {
           target.unreadableRuns = (target.unreadableRuns ?? 0) + 1;
           passedOver = target.unreadableRuns >= UNREADABLE_LIMIT;
           if (passedOver) {
@@ -149,7 +164,7 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
         continue;
       }
       // The check time and the proposal are saved in one write, so a run that stops in between loses neither.
-      await updateDirective(projectRoot, key, (target) => {
+      await updateDirective(memoryRoot, key, (target) => {
         target.checkedAt = batchEnd;
         delete target.unreadableRuns;
         if (judged.provisional && !target.provisional) target.provisional = judged.provisional;
@@ -195,13 +210,13 @@ function judgeAnswer(
 }
 
 // Changes the directive with the id `key` under the project memory lock. Does nothing when the directive is gone.
-async function updateDirective(projectRoot: string, key: string, change: (directive: UserDirective) => void): Promise<void> {
-  await withProjectMemoryLock(projectRoot, async () => {
-    const memory = await loadProjectMemory(projectRoot);
+async function updateDirective(memoryRoot: string, key: string, change: (directive: UserDirective) => void): Promise<void> {
+  await withProjectMemoryLock(memoryRoot, async () => {
+    const memory = await loadProjectMemory(memoryRoot);
     const target = memory?.userDirectives.find((directive) => directiveId(directive) === key);
     if (!memory || !target) return;
     change(target);
-    await saveProjectMemory(projectRoot, memory);
+    await saveProjectMemory(memoryRoot, memory);
   });
 }
 
@@ -215,8 +230,7 @@ export interface ReviewPage {
  * The corrections that wait for review, a page of REVIEW_PAGE from `cursor`.
  */
 export async function reviewCorrections({ directory, cursor = 0 }: { directory: string; cursor?: number }): Promise<ReviewPage> {
-  const projectRoot = tunerProjectRoot(directory);
-  const memory = await loadProjectMemory(projectRoot);
+  const memory = await loadProjectMemory(memoryRootOfTuner(directory));
   const pending = activeDirectives(memory?.userDirectives ?? [], Date.now()).flatMap((directive) => (
     directive.provisional ? [{ directive, provisional: directive.provisional }] : []
   ));
@@ -231,14 +245,14 @@ export async function reviewCorrections({ directory, cursor = 0 }: { directory: 
 
 // Changes the directive that holds the proposal `id`. The directive keeps its id when its text changes.
 async function changeProvisional(directory: string, id: string, change: (directive: UserDirective) => void): Promise<void> {
-  const projectRoot = tunerProjectRoot(directory);
-  await withProjectMemoryLock(projectRoot, async () => {
-    const memory = await loadProjectMemory(projectRoot);
+  const memoryRoot = memoryRootOfTuner(directory);
+  await withProjectMemoryLock(memoryRoot, async () => {
+    const memory = await loadProjectMemory(memoryRoot);
     const target = memory?.userDirectives.find((directive) => directive.provisional?.id === id);
     if (!memory || !target) throw new Error(`no correction with id ${id}`);
     target.id = directiveId(target);
     change(target);
-    await saveProjectMemory(projectRoot, memory);
+    await saveProjectMemory(memoryRoot, memory);
   });
 }
 

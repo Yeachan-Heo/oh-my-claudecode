@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
@@ -10,12 +11,14 @@ import {
   notepadWritePriorityTool,
   notepadWriteWorkingTool,
 } from '../tools/notepad-tools.js';
+import { projectMemoryReadTool } from '../tools/memory-tools.js';
 import {
   initNotepad,
   readNotepad,
   getPriorityContext,
   getWorkingMemory,
   addWorkingMemoryEntry,
+  addPriorityNote,
   setPriorityContext,
   addManualEntry,
   pruneOldEntries,
@@ -39,7 +42,7 @@ describe('Notepad Module', () => {
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousStateDir = process.env.OMC_STATE_DIR;
-    testDir = mkdtempSync(join(tmpdir(), 'notepad-test-'));
+    testDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'notepad-test-')));
     process.env.HOME = testDir;
     process.env.USERPROFILE = testDir;
     process.env.OMC_STATE_DIR = join(testDir, 'centralized-state');
@@ -81,10 +84,52 @@ describe('Notepad Module', () => {
       expect(readNotepad(folder)).toContain('Deploy note.');
     });
 
-    it('refuses a home directory: a write throws the reason, and the notepad reads as empty', () => {
-      expect(() => addWorkingMemoryEntry(testDir, 'Deploy note.')).toThrow('Memory location refused');
+    it('refuses a home directory: writes fail by their return value, getNotepadPath throws the reason, and the notepad reads as empty', () => {
+      expect(addWorkingMemoryEntry(testDir, 'Deploy note.')).toBe(false);
+      expect(addManualEntry(testDir, 'Deploy note.')).toBe(false);
+      expect(setPriorityContext(testDir, 'Deploy note.').success).toBe(false);
+      expect(addPriorityNote(testDir, 'Deploy note.')).toBe(false);
+      expect(() => getNotepadPath(testDir)).toThrow('Memory location refused');
       expect(readNotepad(testDir)).toBeNull();
       expect(getNotepadStats(testDir).exists).toBe(false);
+    });
+
+    it('makes the notepad tools use the notepad of a folder under a home repository, as the hooks do', async () => {
+      execFileSync('git', ['init', '-q', testDir]);
+      const folder = join(testDir, 'project');
+      mkdirSync(folder);
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(folder);
+      try {
+        const written = await notepadWriteWorkingTool.handler({ content: 'Repo note.', workingDirectory: folder });
+        expect(written.isError).toBeUndefined();
+
+        const notepadPath = getNotepadPath(folder);
+        expect(notepadPath).toBe(join(folder, '.omc', 'notepad.md'));
+        expect(readFileSync(notepadPath, 'utf-8')).toContain('Repo note.');
+
+        const read = await notepadReadTool.handler({ workingDirectory: folder });
+        expect(read.isError).toBeUndefined();
+        expect(read.content[0].text).toContain('Repo note.');
+      } finally {
+        cwd.mockRestore();
+      }
+    });
+
+    it('reports a refused memory location as an error with its reason, in the notepad and project memory tools', async () => {
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(testDir);
+      try {
+        const results = [
+          await notepadWriteWorkingTool.handler({ content: 'Deploy note.' }),
+          await notepadReadTool.handler({}),
+          await projectMemoryReadTool.handler({}),
+        ];
+        for (const result of results) {
+          expect(result.isError).toBe(true);
+          expect(result.content[0].text).toContain('Memory location refused');
+        }
+      } finally {
+        cwd.mockRestore();
+      }
     });
 
     it('without OMC_MEMORY the notepad stays where getOmcRoot puts it', () => {

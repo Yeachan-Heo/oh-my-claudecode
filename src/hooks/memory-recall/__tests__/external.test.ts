@@ -62,7 +62,7 @@ describe('external memory in runRecall', () => {
   it('injects five items from one search, escaped, inside the envelope', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const env = { ...ON, ...externalConfig(service.origin) };
-    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-1', prompt: PAST_PROMPT, env, now: Date.now() });
+    const result = await runRecall({ cwd: root, root, utilityRoot: root, sessionId: 'session-external-1', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(service.requests).toHaveLength(1);
     expect(service.requests[0].url).toBe('/memories/search');
     const items = externalItems(result.context);
@@ -74,7 +74,7 @@ describe('external memory in runRecall', () => {
   it('does not search for a prompt that does not ask about the past under the default gate', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const env = { ...ON, ...externalConfig(service.origin) };
-    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-2', prompt: 'napisz funkcję sortującą', env, now: Date.now() });
+    const result = await runRecall({ cwd: root, root, utilityRoot: root, sessionId: 'session-external-2', prompt: 'napisz funkcję sortującą', env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
   });
@@ -82,7 +82,7 @@ describe('external memory in runRecall', () => {
   it('refuses a configuration inside the searched project, wherever the process runs', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const env = { ...ON, ...writeProviderFiles(root, service.origin) };
-    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-inside', prompt: PAST_PROMPT, env, now: Date.now() });
+    const result = await runRecall({ cwd: root, root, utilityRoot: root, sessionId: 'session-external-inside', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
   });
@@ -99,7 +99,7 @@ describe('external memory in runRecall', () => {
     await fsp.writeFile(inside, config);
     await fsp.writeFile(outside, config);
     const env = { OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: inside };
-    expect(await externalRecallText(root, PAST_PROMPT, env)).toBeNull();
+    expect(await externalRecallText(root, root, PAST_PROMPT, env)).toBeNull();
     expect(await externalSessionStartText(root, env)).toBeNull();
     expect(service.requests).toHaveLength(0);
     expect(await externalSessionStartText(root, { ...env, OMC_MEMORY_EXTERNAL_CONFIG: outside })).toContain('earlier work');
@@ -183,12 +183,12 @@ describe('external memory in runRecall', () => {
       autoRecall: { repositoryRoot: root },
     }));
     const env = { OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
-    expect(await externalRecallText(root, PAST_PROMPT, env)).toContain('earlier work');
+    expect(await externalRecallText(root, root, PAST_PROMPT, env)).toContain('earlier work');
 
     await fsp.mkdir(path.join(root, '.claude'), { recursive: true });
     await fsp.writeFile(path.join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
     const requestsBefore = service.requests.length;
-    expect(await externalRecallText(root, PAST_PROMPT, env)).toBeNull();
+    expect(await externalRecallText(root, root, PAST_PROMPT, env)).toBeNull();
     expect(service.requests).toHaveLength(requestsBefore);
   });
 
@@ -196,7 +196,7 @@ describe('external memory in runRecall', () => {
     await fsp.mkdir(path.join(root, '.claude'), { recursive: true });
     await fsp.writeFile(path.join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"results":[]}'));
-    expect(await externalRecallText(root, PAST_PROMPT, externalConfig('https://memory.invalid'))).toBeNull();
+    expect(await externalRecallText(root, root, PAST_PROMPT, externalConfig('https://memory.invalid'))).toBeNull();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -204,7 +204,7 @@ describe('external memory in runRecall', () => {
     await fsp.mkdir(path.join(root, '.claude'), { recursive: true });
     await fsp.writeFile(path.join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
-    expect(await externalRecallText(root, PAST_PROMPT, externalConfig(service.origin))).not.toBeNull();
+    expect(await externalRecallText(root, root, PAST_PROMPT, externalConfig(service.origin))).not.toBeNull();
     expect(service.requests).toHaveLength(1);
   });
 
@@ -212,7 +212,7 @@ describe('external memory in runRecall', () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const env = { ...ON, ...writeProviderFiles(root, service.origin) };
     const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
-    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-pasted', prompt, env, now: Date.now() });
+    const result = await runRecall({ cwd: root, root, utilityRoot: root, sessionId: 'session-external-pasted', prompt, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
   });
@@ -220,7 +220,7 @@ describe('external memory in runRecall', () => {
   it('does not search in shadow mode, which injects nothing', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const env = { OMC_MEMORY_RECALL: 'shadow', ...externalConfig(service.origin) };
-    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-3', prompt: PAST_PROMPT, env, now: Date.now() });
+    const result = await runRecall({ cwd: root, root, utilityRoot: root, sessionId: 'session-external-3', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
   });
@@ -230,7 +230,7 @@ describe('external memory in runRecall', () => {
     const other = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-other-'));
     try {
       const env = { ...ON, ...externalConfig(service.origin) };
-      const result = await runRecall({ root: other, utilityRoot: other, sessionId: 'session-external-4', prompt: PAST_PROMPT, env, now: Date.now() });
+      const result = await runRecall({ cwd: other, root: other, utilityRoot: other, sessionId: 'session-external-4', prompt: PAST_PROMPT, env, now: Date.now() });
       expect(result.context).toBeNull();
       expect(service.requests).toHaveLength(0);
     } finally {
@@ -241,7 +241,7 @@ describe('external memory in runRecall', () => {
   it('injects nothing from the external service when it fails', async () => {
     service = await startFakeService(() => ({ status: 500 }));
     const env = { ...ON, ...externalConfig(service.origin) };
-    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-5', prompt: PAST_PROMPT, env, now: Date.now() });
+    const result = await runRecall({ cwd: root, root, utilityRoot: root, sessionId: 'session-external-5', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(service.requests).toHaveLength(1);
     expect(result.context).toBeNull();
   });

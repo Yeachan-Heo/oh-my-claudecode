@@ -26,6 +26,9 @@ export function projectRootOf(directory: string): string | null;
 /** The .omc directory of the memory location of a directory (OMC_MEMORY=1), or null when that location is refused. */
 export function memoryOmcRoot(directory: string): Promise<string | null>;
 
+/** The project root of the memory of a directory (OMC_MEMORY=1), or null when that location is refused. */
+export function memoryProjectRootOf(directory: string): string | null;
+
 /** The session-scoped and legacy paths of a state file for a worktree directory. */
 export function resolveSessionStatePathsForHook(
   directory: string,

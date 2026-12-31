@@ -29,9 +29,22 @@ function entry(patch: Partial<MemoryRankCandidate> & Pick<MemoryRankCandidate, '
 
 describe('searchTokens', () => {
   it('splits text the same way as the memory index', () => {
-    for (const text of ['Rezerwacja terminu, v2.0', 'Łóżko 予約確認 预订规则 حجزت', 'Booking-rules_2026']) {
+    const texts = [
+      'Rezerwacja terminu, v2.0',
+      'Łóżko 予約確認 预订规则 حجزت',
+      'Booking-rules_2026',
+      'पर्यटन स्थल ที่ดี தமிழ்',
+    ];
+    for (const text of texts) {
       expect(searchTokens(text)).toEqual(tokensOf(text));
     }
+  });
+
+  it('keeps the marks of Devanagari, Thai and Tamil words, and drops the diacritics of Latin words', () => {
+    expect(searchTokens('पर्यटन स्थल')).toEqual(['पर्यटन', 'स्थल']);
+    expect(searchTokens('ที่ดี')).toEqual(['ที่ดี']);
+    expect(searchTokens('தமிழ்')).toEqual(['தமிழ்']);
+    expect(searchTokens('Łóżko')).toEqual(['lozko']);
   });
 });
 
@@ -45,8 +58,8 @@ describe('rankMemory matches inflections and typos', () => {
     ['English typo', 'bookking', 'Booking rules', [], ['bookking']],
     ['Turkish inflection', 'rezervasyonlar', 'Rezervasyon kuralları', [], ['rezervasyonlar']],
     ['Arabic inflection', 'حجز', 'حجزت الغرفة', [], ['حجز']],
-    ['Japanese', '予約', '予約確認', ['予', '予約', '約'], []],
-    ['Chinese', '预订', '预订规则', ['预', '预订', '订'], []],
+    ['Japanese', '予約確認', '予約確認', ['予', '予約', '約', '約確', '確', '確認', '認'], []],
+    ['Chinese', '预订规则', '预订规则', ['预', '预订', '订', '订规', '规', '规则', '则'], []],
   ];
 
   it.each(rows)('%s', (_label, text, title, words, fragments) => {
@@ -297,6 +310,63 @@ describe('rankMemory counts the words no entry has', () => {
   });
 });
 
+describe('rankMemory admits by title words', () => {
+  it('admits an entry by its title when half of the title words are exact', () => {
+    const hits = rankMemory(query('alfa zeta eta theta'), [entry({ id: 'e', title: 'Alfa beta' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('does not admit an entry by a title in which a quarter of the words are exact', () => {
+    expect(rankMemory(query('alfa zeta eta theta'), [entry({ id: 'e', title: 'Alfa beta gamma delta' })])).toEqual([]);
+  });
+
+  it('does not admit an entry by a title word matched only through a fragment', () => {
+    expect(rankMemory(query('rezerwacje xyzabc qwerty'), [entry({ id: 'e', title: 'Rezerwacja terminu' })])).toEqual([]);
+  });
+
+  it('finds a note without a title through its body, not as a title', () => {
+    const note = entry({ id: 'n', title: '', body: 'Deploy' });
+    expect(rankMemory(query('deploy na produkcji'), [note])).toEqual([]);
+    expect(rankMemory(query('deploy'), [note]).map(hit => hit.candidate.id)).toEqual(['n']);
+  });
+});
+
+describe('rankMemory returns nothing for an unrelated question', () => {
+  const questions = [
+    'what is the weather like today in Berlin',
+    'jaka jest dzisiaj pogoda w Krakowie',
+    '今日の天気はどうですか',
+    'आज मौसम कैसा है',
+  ];
+  const words = ['deploy', 'czwartek', 'produkcja', 'rezerwacja', 'termin', 'port', 'baza', 'klucz', 'serwer', 'notatka'];
+
+  function pool(size: number): MemoryRankCandidate[] {
+    return Array.from({ length: size }, (_, i) =>
+      entry({
+        id: `e${i}`,
+        title: `${words[i % words.length]} ${words[(i * 7) % words.length]}`,
+        body: `${words[(i * 3) % words.length]} ${words[(i * 11) % words.length]} czwartek produkcja`,
+      }),
+    );
+  }
+
+  it('returns nothing with 1, 5 or 200 entries', () => {
+    for (const size of [1, 5, 200]) {
+      for (const question of questions) {
+        expect(rankMemory(query(question), pool(size))).toEqual([]);
+      }
+    }
+  });
+
+  it('still finds the entry that a question names, with 1, 5 or 200 entries', () => {
+    const target = entry({ id: 'niemiec', title: 'Niemiec' });
+    for (const size of [1, 5, 200]) {
+      const hits = rankMemory(query('Kto rezerwuje termin dla gościa z Niemiec?'), [...pool(size), target]);
+      expect(hits.map(hit => hit.candidate.id)).toContain('niemiec');
+    }
+  });
+});
+
 describe('rankMemory speed', () => {
   it('ranks 5000 entries of about 2 KB within 10 seconds, with words no entry has', () => {
     // Five-letter words whose first letters cover the alphabet, so the fragment checks differ from word to word.
@@ -318,5 +388,19 @@ describe('rankMemory speed', () => {
     const elapsed = Date.now() - started;
     expect(hits.length).toBeGreaterThan(0);
     expect(elapsed).toBeLessThan(10_000);
+  });
+
+  it('ranks a 512-character question among 200 entries of about 2 KB within 4 seconds', () => {
+    const candidates = Array.from({ length: 200 }, (_, i) =>
+      entry({
+        id: `e${i}`,
+        title: `Temat ${i}`,
+        body: Array.from({ length: 250 }, (_, j) => `w${(i * 31 + j * 17) % 500}`).join(' '),
+      }),
+    );
+    const text = Array.from({ length: 128 }, (_, k) => `w${k * 5}`).join(' ').slice(0, 512);
+    const started = Date.now();
+    rankMemory(query(text), candidates);
+    expect(Date.now() - started).toBeLessThan(4000);
   });
 });

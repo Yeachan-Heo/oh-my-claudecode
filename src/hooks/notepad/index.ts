@@ -141,8 +141,11 @@ export function getNotepadPath(directory: string): string {
   return file.path;
 }
 
-/** The notepad path for a read: null when the memory location is refused, so the notepad reads as empty. */
-function readableNotepadPath(directory: string): string | null {
+/**
+ * The notepad path, or null when the memory location is refused: a read then finds no notepad, and a write fails by its
+ * return value. getNotepadPath is the throwing form for callers that report the reason.
+ */
+function notepadPathOrNull(directory: string): string | null {
   const file = notepadFile(directory);
   return "path" in file ? file.path : null;
 }
@@ -191,7 +194,7 @@ ${MANUAL_HEADER}
  * Read entire notepad content
  */
 export function readNotepad(directory: string): string | null {
-  const notepadPath = readableNotepadPath(directory);
+  const notepadPath = notepadPathOrNull(directory);
   if (notepadPath === null || !existsSync(notepadPath)) {
     return null;
   }
@@ -287,14 +290,15 @@ export function setPriorityContext(
   content: string,
   config: NotepadConfig = DEFAULT_CONFIG,
 ): PriorityContextResult {
+  const notepadPath = notepadPathOrNull(directory);
+  if (notepadPath === null) return { success: false };
+
   // Initialize if needed
-  if (!existsSync(getNotepadPath(directory))) {
+  if (!existsSync(notepadPath)) {
     if (!initNotepad(directory)) {
       return { success: false };
     }
   }
-
-  const notepadPath = getNotepadPath(directory);
 
   try {
     return withFileLockSync(lockPathFor(notepadPath), () => {
@@ -331,13 +335,15 @@ export function addPriorityNote(
   content: string,
   config: NotepadConfig = DEFAULT_CONFIG,
 ): boolean {
-  if (!existsSync(getNotepadPath(directory))) {
+  const notepadPath = notepadPathOrNull(directory);
+  if (notepadPath === null) return false;
+
+  if (!existsSync(notepadPath)) {
     if (!initNotepad(directory)) {
       return false;
     }
   }
 
-  const notepadPath = getNotepadPath(directory);
   const note = keepInsideNote(content.trim());
 
   try {
@@ -384,14 +390,15 @@ export function addManualEntry(directory: string, content: string): boolean {
 }
 
 function appendEntry(directory: string, header: string, content: string): boolean {
+  const notepadPath = notepadPathOrNull(directory);
+  if (notepadPath === null) return false;
+
   // Initialize if needed
-  if (!existsSync(getNotepadPath(directory))) {
+  if (!existsSync(notepadPath)) {
     if (!initNotepad(directory)) {
       return false;
     }
   }
-
-  const notepadPath = getNotepadPath(directory);
 
   try {
     return withFileLockSync(lockPathFor(notepadPath), () => {
@@ -422,7 +429,7 @@ export function pruneOldEntries(
   directory: string,
   daysOld: number = DEFAULT_CONFIG.workingMemoryDays,
 ): PruneResult {
-  const notepadPath = readableNotepadPath(directory);
+  const notepadPath = notepadPathOrNull(directory);
   if (notepadPath === null || !existsSync(notepadPath)) {
     return { pruned: 0, remaining: 0 };
   }
@@ -506,7 +513,7 @@ export function pruneOldEntries(
  * Get notepad stats
  */
 export function getNotepadStats(directory: string): NotepadStats {
-  const notepadPath = readableNotepadPath(directory);
+  const notepadPath = notepadPathOrNull(directory);
 
   if (notepadPath === null || !existsSync(notepadPath)) {
     return {
@@ -558,7 +565,7 @@ export function getNotepadStats(directory: string): NotepadStats {
  * Format context for injection into session
  */
 export function formatNotepadContext(directory: string): string | null {
-  const notepadPath = readableNotepadPath(directory);
+  const notepadPath = notepadPathOrNull(directory);
   if (notepadPath === null || !existsSync(notepadPath)) {
     return null;
   }

@@ -1,15 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join, parse } from 'path';
 import { resolveMemoryLocation } from '../memory-location.js';
+import { getProjectIdentifier } from '../worktree-paths.js';
 
 // The memory location of a directory: its project root and the .omc that holds its wiki. Two folders that are no
 // repository get two roots; a linked worktree gets the memory of its repository; a home directory or a filesystem root
 // is refused; the shared ~/.omc is never a project.
 function git(cwd: string, ...args: string[]): void {
   execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd });
+}
+
+// A superproject with one submodule `sub`, whose origin is a repository of its own.
+function makeSubmodule(base: string): { superproject: string; sub: string } {
+  const origin = join(base, 'origin');
+  mkdirSync(origin);
+  git(origin, 'init', '-q');
+  git(origin, 'commit', '-q', '--allow-empty', '-m', 'init');
+  const superproject = join(base, 'super');
+  mkdirSync(superproject);
+  git(superproject, 'init', '-q');
+  git(superproject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', origin, 'sub');
+  return { superproject, sub: join(superproject, 'sub') };
 }
 
 describe('resolveMemoryLocation', () => {
@@ -19,7 +33,7 @@ describe('resolveMemoryLocation', () => {
   const env = { ...process.env, OMC_STATE_DIR: '' };
 
   beforeEach(() => {
-    base = realpathSync(mkdtempSync(join(tmpdir(), 'memory-location-')));
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-location-')));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
   });
@@ -87,19 +101,63 @@ describe('resolveMemoryLocation', () => {
     expect(resolveMemoryLocation(worktree, env)).toEqual({ ok: true, projectRoot: bare, omcRoot: join(bare, '.omc'), sharedLegacy: null });
   });
 
-  it('keeps a submodule as its own project, not its superproject', () => {
-    const origin = join(base, 'origin');
-    mkdirSync(origin);
-    git(origin, 'init', '-q');
-    git(origin, 'commit', '-q', '--allow-empty', '-m', 'init');
-    const superproject = join(base, 'super');
-    mkdirSync(superproject);
-    git(superproject, 'init', '-q');
-    git(superproject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', origin, 'sub');
-    const sub = join(superproject, 'sub');
+  it('keeps a submodule as its own projectRoot and shares the .omc of its superproject, as getOmcRoot gives it', () => {
+    const { superproject, sub } = makeSubmodule(base);
     setHome(join(base, 'home'));
 
-    expect(resolveMemoryLocation(sub, env)).toEqual({ ok: true, projectRoot: sub, omcRoot: join(sub, '.omc'), sharedLegacy: null });
+    expect(resolveMemoryLocation(sub, env)).toEqual({
+      ok: true,
+      projectRoot: sub,
+      omcRoot: join(superproject, '.omc'),
+      sharedLegacy: null,
+    });
+  });
+
+  it('gives a linked worktree of a submodule the submodule checkout, and so the .omc of its superproject', () => {
+    const { superproject, sub } = makeSubmodule(base);
+    const subWorktree = join(base, 'sub-worktree');
+    git(sub, 'worktree', 'add', '-q', subWorktree, '-b', 'feature');
+    setHome(join(base, 'home'));
+
+    expect(resolveMemoryLocation(subWorktree, env)).toEqual({
+      ok: true,
+      projectRoot: sub,
+      omcRoot: join(superproject, '.omc'),
+      sharedLegacy: null,
+    });
+  });
+
+  it('centralizes a repository and a bare repository under OMC_STATE_DIR by their identifiers, never under non-git', () => {
+    const state = join(base, 'state');
+    const withState = { ...process.env, OMC_STATE_DIR: state };
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const bare = join(base, 'repo.git');
+    execFileSync('git', ['clone', '-q', '--bare', repo, bare]);
+    const folder = join(base, 'folder');
+    mkdirSync(folder);
+    setHome(join(base, 'home'));
+
+    expect(resolveMemoryLocation(repo, withState)).toEqual({
+      ok: true,
+      projectRoot: repo,
+      omcRoot: join(state, getProjectIdentifier(repo, withState)),
+      sharedLegacy: null,
+    });
+    expect(resolveMemoryLocation(bare, withState)).toEqual({
+      ok: true,
+      projectRoot: bare,
+      omcRoot: join(state, getProjectIdentifier(bare, withState)),
+      sharedLegacy: null,
+    });
+    expect(resolveMemoryLocation(folder, withState)).toEqual({
+      ok: true,
+      projectRoot: folder,
+      omcRoot: join(folder, '.omc'),
+      sharedLegacy: null,
+    });
   });
 
   it('refuses the home directory', () => {
@@ -155,6 +213,47 @@ describe('resolveMemoryLocation', () => {
       projectRoot: project,
       omcRoot: join(project, '.omc'),
       sharedLegacy: join(home, '.omc'),
+    });
+  });
+});
+
+// A workspace marker counts only outside the temp directory (isSensitiveStateLocation), so this fixture lives in the home
+// directory of the run instead.
+describe('resolveMemoryLocation in a workspace inside a repository', () => {
+  let root: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(homedir(), 'memory-location-workspace-')));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+  });
+
+  it('gives the workspace its own .omc, not the .omc of the repository that holds it', () => {
+    const home = join(root, 'home');
+    mkdirSync(home);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    const repo = join(root, 'repo');
+    const workspace = join(repo, 'ws');
+    mkdirSync(join(workspace, 'app'), { recursive: true });
+    git(repo, 'init', '-q');
+    writeFileSync(join(workspace, '.omc-workspace'), '{}\n');
+
+    expect(resolveMemoryLocation(join(workspace, 'app'), { ...process.env, OMC_STATE_DIR: '' })).toEqual({
+      ok: true,
+      projectRoot: workspace,
+      omcRoot: join(workspace, '.omc'),
+      sharedLegacy: null,
     });
   });
 });

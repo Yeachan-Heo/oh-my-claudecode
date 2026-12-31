@@ -1,7 +1,13 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { runRecall } from '../../src/hooks/memory-recall/recall.js';
+import { refreshIndex } from '../../src/hooks/wiki/memory-index.js';
+import { titleToSlug, writePage } from '../../src/hooks/wiki/storage.js';
+import { WIKI_SCHEMA_VERSION } from '../../src/hooks/wiki/types.js';
 import { type AnswerKind, type MemoryMetrics, QUERY_KINDS } from './metrics.js';
 import { EVAL_LANGUAGES, loadDataset, measureAll, type MemoryEvalBaseline } from './run.js';
 
@@ -66,6 +72,10 @@ describe('memory relevance measurement', () => {
         );
       }
 
+      // Ordinary prompts: the baseline must hold the same prompts, and no more of them may get memory.
+      expect(after.ordinary.total, `${language}: ordinary total`).toBe(before.ordinary.total);
+      expect(after.ordinary.count, `${language}: ordinary count`).toBeLessThanOrEqual(before.ordinary.count);
+
       // Questions that now miss their entry, plus questions that now get an answer although none exists, on eval.
       // A count is taken per kind, so a gain in one kind never hides a loss in another.
       const lost = ANSWER_KINDS.reduce(
@@ -79,6 +89,55 @@ describe('memory relevance measurement', () => {
       for (const key of Object.keys(before.all.violations) as (keyof MemoryMetrics['violations'])[]) {
         expect(after.all.violations[key], `${language}: ${key}`).toBeLessThanOrEqual(before.all.violations[key]);
       }
+    }
+  });
+});
+
+/** A positive control: a prompt that repeats the text of a wiki page gets context, so an empty measurement cannot pass. */
+describe('recall gate positive control', () => {
+  const TITLE = 'Deploy window';
+  const BODY = 'Production deploys run on Thursdays only, after the freeze review with the on-call engineer.';
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('gives context for a prompt with the text of a test page', async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'memory-control-home-')));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-control-')));
+    vi.stubEnv('OMC_HOME', home);
+    vi.stubEnv('OMC_MEMORY_INDEX', '1');
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      writePage(root, {
+        filename: titleToSlug(TITLE),
+        content: BODY,
+        frontmatter: {
+          title: TITLE,
+          tags: ['deploy'],
+          created: '2026-12-01T00:00:00.000Z',
+          updated: '2026-12-01T00:00:00.000Z',
+          sources: [],
+          links: [],
+          category: 'decision',
+          confidence: 'high',
+          schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+      });
+      await refreshIndex(root);
+      const result = await runRecall({
+        cwd: root,
+        root,
+        utilityRoot: root,
+        sessionId: 'positive-control',
+        prompt: BODY,
+        env: { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_RECALL_GATE: 'local' },
+        now: Date.now(),
+      });
+      expect(result.context).not.toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

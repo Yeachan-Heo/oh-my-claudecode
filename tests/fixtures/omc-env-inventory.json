@@ -1283,7 +1283,7 @@
     },
     {
       "name": "OMC_MEMORY",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_MEMORY_BACKUP",

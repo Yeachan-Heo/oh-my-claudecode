@@ -13,7 +13,9 @@
  * at that path still has the inode and creation time recorded for it. A moved checkout keeps its consent under the new path,
  * and a checkout that no longer exists is dropped from the entry. A path recorded by another entry leaves that entry when another
  * storage stands there now (git init, a new clone): the new storage starts without consent. A copy is refused: a storage still
- * alive at its recorded path, or a linked worktree whose git link names another checkout that still exists.
+ * alive at a path that does not lead to it, a linked worktree whose git link names another checkout that still exists, or a
+ * directory whose `.git` file names another repository's git directory. A repository moved with a link left at its old path
+ * is not a copy: the link leads to the storage, so the storage keeps its consent.
  *
  * Consent is set and read per directory through resolveProject and grantProjectConsent. Removal goes by identifier.
  * Other stores key their records by projectStorageKey, which comes from the anchor and never from the identifier.
@@ -162,7 +164,10 @@ function gitDirectories(root: string): { commonDir: string; gitDir: string } | n
       .split('\n')
       .map((line) => line.trim());
     if (!commonDir || !gitDir) return null;
-    return { commonDir: realpathSync.native(resolve(root, commonDir)), gitDir: resolve(root, gitDir) };
+    return {
+      commonDir: realpathSync.native(resolve(root, commonDir)),
+      gitDir: realpathSync.native(resolve(root, gitDir)),
+    };
   } catch {
     return null;
   }
@@ -183,8 +188,39 @@ function isWorktreeCopy(root: string, gitDir: string): boolean {
   return realpathSync.native(target) !== realpathSync.native(join(root, '.git'));
 }
 
+// True when `.git` of the checkout is a file that names another repository's `.git` directory: git then reads that directory as
+// the checkout's own, so the checkout would share that repository's storage and consent. Submodules and --separate-git-dir name
+// their git directory differently, so they are not this case.
+function borrowsGitDir(root: string, dirs: { commonDir: string; gitDir: string }): boolean {
+  return (
+    dirs.gitDir === dirs.commonDir &&
+    basename(dirs.gitDir) === '.git' &&
+    statSync(join(root, '.git'), { throwIfNoEntry: false })?.isFile() === true
+  );
+}
+
+/** True when the checkout of this directory borrows another repository's git directory, and so is refused. */
+export function borrowsForeignGitDir(directory: string): boolean {
+  return withoutGitRepositoryEnv(() => {
+    const top = getGitTopLevel(directory);
+    if (top === null) return false;
+    const root = realpathSync.native(top);
+    const dirs = gitDirectories(root);
+    return dirs !== null && borrowsGitDir(root, dirs);
+  });
+}
+
+// The real path of a path, or null when it cannot be read.
+function realPathOf(path: string): string | null {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return null;
+  }
+}
+
 // Identifies the project a directory belongs to. Refuses a directory that does not exist, whose identity cannot be read,
-// whose git metadata git cannot use, or that is a copy of a linked worktree.
+// whose git metadata git cannot use, that is a copy of a linked worktree, or that borrows another repository's git directory.
 function projectDirectory(directory: string): ProjectDirectory {
   let real: string;
   try {
@@ -206,6 +242,9 @@ function projectDirectory(directory: string): ProjectDirectory {
     if (dirs !== null && isWorktreeCopy(root, dirs.gitDir)) {
       throw new ProjectRegistryError(`linked worktree is a copy of a checkout that still exists; refused: ${root}`);
     }
+    if (dirs !== null && borrowsGitDir(root, dirs)) {
+      throw new ProjectRegistryError(`git file names another repository's git directory; nothing is registered: ${root}`);
+    }
     const storagePath = dirs?.commonDir ?? root;
     const identity = identityOf(root);
     const storage = identityOf(storagePath);
@@ -222,13 +261,13 @@ function projectDirectory(directory: string): ProjectDirectory {
   });
 }
 
-// The index of the entry whose storage is this directory's storage, or -1. A storage that is still alive at the path its entry
-// recorded was not moved but copied, so that copy is refused.
+// The index of the entry whose storage is this directory's storage, or -1. A storage that is still alive at a path that does not
+// lead to it was not moved but copied, so that copy is refused. A link left at the old path leads to the storage, so it is no copy.
 function ownerIndex(projects: readonly ProjectEntry[], directory: ProjectDirectory): number {
   const index = projects.findIndex((project) => sameIdentity(project.anchor, directory.anchor));
   if (index !== -1) {
     const { anchor } = projects[index];
-    if (anchor.path !== directory.anchor.path && stillAt(anchor.path, anchor)) {
+    if (stillAt(anchor.path, anchor) && realPathOf(anchor.path) !== directory.anchor.path) {
       throw new ProjectRegistryError(
         `the storage of this directory is still at ${anchor.path}; this copy is refused: ${directory.root}`,
       );
@@ -237,9 +276,10 @@ function ownerIndex(projects: readonly ProjectEntry[], directory: ProjectDirecto
   return index;
 }
 
-// A checkout still counts only while its directory has the identity recorded for it.
+// A checkout still counts only while its path is its own real path and the directory there has the identity recorded for it.
+// A path that is now a link to another directory does not count: the directory it leads to is the checkout.
 function isLive(checkout: ProjectPath): boolean {
-  return stillAt(checkout.path, checkout);
+  return realPathOf(checkout.path) === checkout.path && stillAt(checkout.path, checkout);
 }
 
 // The entry with this directory as a checkout. A project with no live checkout left has moved, so it takes the new name
@@ -372,7 +412,10 @@ export function revokeProjectConsent(directory: string): ProjectEntry {
   return setProjectConsent(directory, false);
 }
 
-/** Removes every entry with this project identifier, and their consent. Returns false when there is no such entry. */
+/**
+ * Removes every entry with this project identifier, and their consent. Returns false when there is no such entry. Approvals are
+ * not removed here: use removeProjectAndApprovals, which removes them too.
+ */
 export function removeProject(id: string): boolean {
   return mutateRegistry((registry) => {
     const before = registry.projects.length;

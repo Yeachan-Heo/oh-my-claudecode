@@ -34,6 +34,8 @@ import {
 import { FtsUnavailableError, type FtsDatabase } from '../../lib/fts-store.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
 /** Longest title or file name printed on one line. */
@@ -71,6 +73,19 @@ function removeIndexFiles(root: string): void {
 interface LoggerLike {
   log: (message?: unknown) => void;
   error: (message?: unknown) => void;
+}
+
+/**
+ * The memory root an `omc memory` command addresses for the working directory. Under OMC_MEMORY=1 it is the root the hooks and
+ * tools use (resolveSessionMemoryRoot); a refused location prints its reason and gives null, so the command reads and writes
+ * nothing. Without the switch it is `unswitched()`.
+ */
+export function commandMemoryRoot(unswitched: () => string, logger: LoggerLike = console): string | null {
+  if (!memorySwitch('memory', process.env)) return unswitched();
+  const session = resolveSessionMemoryRoot(process.cwd());
+  if (session.ok) return session.root;
+  logger.error(`Memory location refused: ${session.reason}`);
+  return null;
 }
 
 const KINDS: MemoryKind[] = ['wiki', 'note', 'directive', 'notepad'];

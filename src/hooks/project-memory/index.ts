@@ -6,6 +6,7 @@
 import path from "path";
 import { contextCollector } from "../../features/context-injector/collector.js";
 import { findProjectRoot } from "../rules-injector/finder.js";
+import { resolveHookMemoryRoot } from "./root.js";
 import {
   loadProjectMemory,
   saveProjectMemory,
@@ -55,7 +56,7 @@ export async function registerProjectMemoryContext(
   workingDirectory: string,
   deadline = Infinity,
 ): Promise<boolean> {
-  const projectRoot = findProjectRoot(workingDirectory);
+  const projectRoot = resolveHookMemoryRoot(workingDirectory);
   if (!projectRoot) {
     return false;
   }
@@ -84,7 +85,7 @@ export async function registerProjectMemoryContext(
     if (!memory || shouldRescan(memory)) {
       if (Date.now() >= deadline) return false;
       const existing = memory;
-      const detected = await detectProjectEnvironment(projectRoot);
+      const detected = await detectProjectEnvironment(scanRootOf(projectRoot));
       if (Date.now() >= deadline) return false;
       // Detection is slow, so a locked writer (addCustomNote,
       // learnFromToolOutput) may persist user data after the read above.
@@ -141,7 +142,7 @@ export async function rescanProjectEnvironment(
   projectRoot: string,
 ): Promise<void> {
   const existing = await loadProjectMemory(projectRoot);
-  const detected = await detectProjectEnvironment(projectRoot);
+  const detected = await detectProjectEnvironment(scanRootOf(projectRoot));
   // Same concurrency contract as registerProjectMemoryContext: detection runs
   // unlocked, but the merge-and-save must re-read the latest state under the
   // lock so concurrent locked writes survive.
@@ -151,6 +152,11 @@ export async function rescanProjectEnvironment(
     const memory = base ? applyRescanMerge(detected, base) : detected;
     await saveProjectMemory(projectRoot, memory);
   });
+}
+
+/** The directory the detector scans for a memory root: its nearest project marker, which may sit above the root. */
+function scanRootOf(memoryRoot: string): string {
+  return findProjectRoot(memoryRoot) ?? memoryRoot;
 }
 
 function getScopeKey(projectRoot: string, workingDirectory: string): string {

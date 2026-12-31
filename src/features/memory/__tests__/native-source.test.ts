@@ -1,5 +1,6 @@
 // Notes of the Claude Code auto memory directory (src/features/memory/native-source.ts). Every home, config and project
-// directory is temporary. No git or claude process runs.
+// directory is temporary. git runs only where a project holds a `.git` entry; no claude process runs.
+import { execFileSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -260,6 +261,18 @@ describe('readNativeMemoryEntries', () => {
     const { project, memory } = makeProject('other');
     writeFile(join(memory, 'other.md'), 'notes of the other project');
     process.env.CLAUDE_CODE_PROJECT_DIR_NAME = 'session';
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+  });
+
+  it('returns nothing when the .git file of the project names the git directory of another repository', () => {
+    const { project, memory } = makeProject('borrowing');
+    writeFile(join(memory, 'kept.md'), 'kept');
+    expect(ids(readNativeMemoryEntries(project))).toEqual(['kept.md']);
+
+    const lent = join(box, 'lent');
+    execFileSync('git', ['init', '-q', lent], { stdio: 'ignore' });
+    writeFileSync(join(project, '.git'), `gitdir: ${join(lent, '.git')}\n`);
 
     expect(readNativeMemoryEntries(project)).toEqual([]);
   });

@@ -52,7 +52,7 @@ export async function recallForPrompt(target: HookTarget & { prompt: string }): 
     const result = await within(
       runRecall({
         root,
-        utilityRoot: resolveMemoryUtilityRoot(root),
+        cwd: target.cwd, utilityRoot: resolveMemoryUtilityRoot(target.cwd),
         sessionId: target.sessionId,
         prompt: target.prompt,
         deadline,
@@ -76,7 +76,7 @@ export async function recallDeterministic(target: HookTarget & { prompt: string 
   const result = await within(
     runRecall({
       root,
-      utilityRoot: resolveMemoryUtilityRoot(root),
+      cwd: target.cwd, utilityRoot: resolveMemoryUtilityRoot(target.cwd),
       sessionId: target.sessionId,
       prompt: target.prompt,
       deterministic: true,
@@ -106,7 +106,7 @@ export function recallAsyncStart(input: HookTarget & { prompt: string; workerScr
   const root = hookMemoryRoot(input.cwd);
   if (root === null) return null;
   return startRecallWorker({
-    root, sessionId: input.sessionId, prompt: input.prompt,
+    cwd: input.cwd, root, sessionId: input.sessionId, prompt: input.prompt,
     workerScript: input.workerScript, env: input.env,
   });
 }
@@ -140,6 +140,7 @@ export async function recallAsyncRun(input: HookTarget & {
     const root = hookMemoryRoot(input.cwd);
     if (root === null) return;
     await runRecallWorker({
+      cwd: input.cwd,
       root,
       sessionId: input.sessionId,
       prompt: input.prompt,
