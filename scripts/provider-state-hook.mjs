@@ -8,18 +8,23 @@
  * Cursor: the event name is the second argument; no state table is defined for it yet, so nothing is written.
  *
  * Writes only when the worker environment names this worker (OMC_TEAM_WORKER, OMC_TEAM_STATE_ROOT, OMC_WORKER_LAUNCH_ATTEMPT_ID),
- * the worker runs this provider, and the event is not from a sub-agent or from another session of the same launch.
+ * the worker runs this provider, and the event is not from a sub-agent or from another session of the same launch that still
+ * holds the record (see takesOver).
  * Never writes the prompt or the reply text.
  * Silent: prints nothing, and always exits 0. It imports only Node modules, because it is copied next to the provider.
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
 
 const MAX_INPUT_BYTES = 1024 * 1024;
 const INPUT_TIMEOUT_MS = 2000;
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const ROLLOUT_FILE = /^rollout-.*\.jsonl$/;
+// The end of a turn is near the tail of its rollout, so only this many last bytes are read.
+const ROLLOUT_TAIL_BYTES = 256 * 1024;
+const TURN_END_TYPES = new Set(['task_complete', 'turn_complete', 'turn_aborted']);
 // On win32 a reader that holds the record file makes the rename fail for a moment; these retries wait out that moment.
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const RENAME_RETRIES = 5;
@@ -98,14 +103,57 @@ function readRecord(file) {
   }
 }
 
+/** The lines of the last ROLLOUT_TAIL_BYTES of a file; the first line is dropped when the read starts inside the file. Empty when the file cannot be read. */
+function readTailLines(file) {
+  try {
+    const fd = openSync(file, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      const start = Math.max(0, size - ROLLOUT_TAIL_BYTES);
+      const buffer = Buffer.alloc(size - start);
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, start);
+      const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
+      if (start > 0) lines.shift();
+      return lines;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+}
+
+/** True when the line is the rollout event that ends the turn with the given id. */
+function endsTurn(line, turnId) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  const payload = record?.payload;
+  return record?.type === 'event_msg' && typeof payload === 'object' && payload !== null && TURN_END_TYPES.has(payload.type) && payload.turn_id === turnId;
+}
+
+/** True when the rollout of the record's session shows the record's turn as ended, with an error or without one. */
+function turnEnded(current) {
+  const transcript = current.transcript_path;
+  const turnId = current.turn_id;
+  if (typeof transcript !== 'string' || typeof turnId !== 'string') return false;
+  if (!isAbsolute(transcript) || !ROLLOUT_FILE.test(basename(transcript))) return false;
+  return readTailLines(transcript).some((line) => endsTurn(line, turnId));
+}
+
 /**
- * A new Codex session takes the file over from another session of the same launch: a clear always, a startup, fork or
- * resume only when the current record is idle, so a turn that is still working keeps its state.
+ * Whether the event takes the record over from another session of the same launch. A clear always does. A startup, fork or
+ * resume does when the record is idle or its turn has ended. A prompt does only over an idle record, so a turn that is still
+ * working keeps its state.
  */
 function takesOver(event, input, current) {
+  if (event === 'UserPromptSubmit') return current?.state === 'idle';
   if (event !== 'SessionStart') return false;
   if (input.source === 'clear') return true;
-  return ['startup', 'fork', 'resume'].includes(input.source) && current?.state === 'idle';
+  return ['startup', 'fork', 'resume'].includes(input.source) && current !== null && (current.state === 'idle' || turnEnded(current));
 }
 
 /** Another session of the same launch owns the record: its events are left out. */
@@ -171,7 +219,7 @@ async function main() {
   // The worker directory must already exist; it is never created here, so a missing one ends the hook silently.
   const file = join(stateRoot, 'workers', workerName, 'provider-state.json');
   const current = readRecord(file);
-  if (!takesOver(event, input, current) && ownedByOtherSession(current, launchAttemptId, input.session_id)) return;
+  if (ownedByOtherSession(current, launchAttemptId, input.session_id) && !takesOver(event, input, current)) return;
 
   const record = {
     schema_version: 1,
