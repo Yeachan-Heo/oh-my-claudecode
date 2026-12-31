@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { machineIdNow, pidNamespaceNow } from '../../scripts/lib/session-recover.mjs';
+import { hostProcess, machineIdNow, pidNamespaceNow } from '../../scripts/lib/session-recover.mjs';
 import { resolveHostPid } from '../../scripts/lib/session-owner.mjs';
 import { hostBootNow, isTeamFromEarlierBoot } from './host-boot.js';
 import {
@@ -71,8 +71,20 @@ export function readLeaderReading(): LeaderReading {
   return leaderProcess ? { pid, process: leaderProcess } : { pid };
 }
 
+/**
+ * The leader process of a team started from a command. A valid OMC_SESSION_OWNER_PID names it; otherwise it is the claude host among the
+ * ancestors of this process. The parent process is not used: when the command runs in a tool's shell, that shell would be recorded as the
+ * leader. Undefined when there is no host, the chain cannot be read, or the host's start identity cannot be read. Never throws.
+ */
 export function currentLeaderProcess(): TeamLeaderProcess | undefined {
-  return readLeaderReading().process;
+  try {
+    // Same rule as resolveHostPid in session-owner.mjs.
+    const configured = Number(process.env.OMC_SESSION_OWNER_PID);
+    const pid = Number.isSafeInteger(configured) && configured > 1 ? configured : hostProcess(process.ppid)?.pid;
+    return pid === undefined ? undefined : leaderProcessOf(pid);
+  } catch {
+    return undefined;
+  }
 }
 
 export type TeamLeaderState = 'alive' | 'dead' | 'unknown';
@@ -109,7 +121,8 @@ const DEFAULT_READERS: TeamLeaderReaders = {
 /**
  * Whether the leader process of a team is alive, judged by the rules in order; the first one that applies decides.
  * A leader record that names another machine is unknown, whatever its pid says. A team from an earlier boot is dead, unless its leader
- * record belongs to this boot. Anything that cannot be compared is unknown, never dead.
+ * record belongs to this boot. A record without a boot id belongs to this boot when its start identity matches; when that identity cannot
+ * be read, the result is unknown unless the process is proven ended. Anything that cannot be compared is unknown, never dead.
  */
 export function describeTeamLeader(
   config: Pick<TeamConfig, 'host_boot' | 'leader_process'>,
@@ -121,14 +134,24 @@ export function describeTeamLeader(
     return { state: 'unknown', reason: 'foreign_host' };
   }
 
-  // Probed at most once: the start identity decides whether a record without a boot id belongs to this boot, and whether it is alive.
-  // Only the leader record is ever passed in.
-  let sameStart: boolean | undefined;
-  const hasRecordedStart = (current: TeamLeaderProcess): boolean =>
-    (sameStart ??= readers.startIdentity(current.pid) === current.start_identity);
-  const fromThisBoot = (current: TeamLeaderProcess): boolean =>
-    current.boot_id !== null ? current.boot_id === readers.bootId() : hasRecordedStart(current);
-  if (isTeamFromEarlierBoot(config, now) && !(leader && fromThisBoot(leader))) return { state: 'dead', reason: 'previous_boot' };
+  // Read at most once per call. Only the leader record is ever passed in, so the pid is always the leader's.
+  let startRead: { identity: string | null } | undefined;
+  const startNow = (pid: number): string | null => (startRead ??= { identity: readers.startIdentity(pid) }).identity;
+
+  if (isTeamFromEarlierBoot(config, now)) {
+    if (!leader) return { state: 'dead', reason: 'previous_boot' };
+    if (leader.boot_id !== null) {
+      if (leader.boot_id !== readers.bootId()) return { state: 'dead', reason: 'previous_boot' };
+    } else {
+      const start = startNow(leader.pid);
+      if (start === null) {
+        // The record cannot be placed in this boot, so the team is not dead unless its process is proven ended.
+        if (!readers.processEnded(leader)) return { state: 'unknown', reason: 'unreadable' };
+        return { state: 'dead', reason: 'previous_boot' };
+      }
+      if (start !== leader.start_identity) return { state: 'dead', reason: 'previous_boot' };
+    }
+  }
 
   if (!leader) return { state: 'unknown', reason: 'no_record' };
 
@@ -140,7 +163,7 @@ export function describeTeamLeader(
 
   if (readers.processEnded(leader)) return { state: 'dead', reason: 'process_ended' };
 
-  if (hasRecordedStart(leader)) return { state: 'alive', reason: 'same_process' };
+  if (startNow(leader.pid) === leader.start_identity) return { state: 'alive', reason: 'same_process' };
   return { state: 'unknown', reason: 'unreadable' };
 }
 
