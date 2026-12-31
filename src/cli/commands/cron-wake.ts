@@ -7,12 +7,12 @@
  * cron.ts decides when a run happens and where its result goes; this module starts the model and keeps the books.
  */
 
-import { spawn } from 'child_process';
 import { appendFileSync, existsSync, readFileSync } from 'fs';
 import { delimiter, dirname } from 'path';
 import { untrustedEnvelope } from '../../../scripts/lib/context-text-sanitize.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
 import { ISOLATED_ARGS } from '../../a2a/claude-run.js';
+import { runClaudeOnce, type ClaudeOnceResult } from '../../lib/claude-once.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 
 export const WAKE_TOOLS = ['Read', 'Grep', 'Glob'] as const;
@@ -287,40 +287,19 @@ function readReply(stdout: string, status: number | null, signal: NodeJS.Signals
  * One model call in `cwd`, with `input` on stdin. Never rejects: a start error, a timeout and a failed run all come back as a
  * failed reply, which the caller sends as an alert.
  */
-export function callWake(wake: CronWake, input: string, cwd: string): Promise<WakeReply> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timedOut = false;
-    let timer: NodeJS.Timeout | undefined;
-    let stdout = '';
-    const finish = (reply: WakeReply): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve(reply);
-    };
-    const env = wakeEnv(process.env, process.execPath);
-    let child: ReturnType<typeof spawn>;
-    try {
-      const invocation = wakeInvocation(wake, process.platform, env);
-      child = spawn(invocation.file, invocation.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    } catch (error) {
-      finish({ ok: false, reason: `cannot start claude (${errorCode(error)})` });
-      return;
-    }
-    timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, WAKE_TIMEOUT_MS);
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stdin?.on('error', () => {
-      // EPIPE when claude exits before it reads its input: the exit decides the outcome.
-    });
-    child.on('error', (error) => finish({ ok: false, reason: `cannot start claude (${errorCode(error)})` }));
-    child.on('close', (status, signal) => finish(readReply(stdout, status, signal, timedOut)));
-    child.stdin?.end(input);
-  });
+export async function callWake(wake: CronWake, input: string, cwd: string): Promise<WakeReply> {
+  const env = wakeEnv(process.env, process.execPath);
+  let invocation: { file: string; args: string[] };
+  try {
+    invocation = wakeInvocation(wake, process.platform, env);
+  } catch (error) {
+    return { ok: false, reason: `cannot start claude (${errorCode(error)})` };
+  }
+  let run: ClaudeOnceResult;
+  try {
+    run = await runClaudeOnce({ file: invocation.file, args: invocation.args, env, cwd, input, timeoutMs: WAKE_TIMEOUT_MS });
+  } catch (error) {
+    return { ok: false, reason: `cannot start claude (${errorCode(error)})` };
+  }
+  return readReply(run.stdout, run.code, run.signal, run.timedOut);
 }
