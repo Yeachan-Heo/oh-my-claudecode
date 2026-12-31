@@ -316,6 +316,25 @@ describe.sequential('direct mailbox notification orchestration', () => {
     expect(state.request.status).toBe('notified');
   });
 
+  it('keeps a not-submitted notification pending with its reason until a later attempt confirms it', async () => {
+    const state = harness();
+    state.dependencies.invokeEffect = vi.fn()
+      .mockResolvedValueOnce({ kind: 'not_submitted', transport: 'tmux_send_keys', reason: 'notification_not_submitted' })
+      .mockResolvedValueOnce({ kind: 'confirmed', transport: 'tmux_send_keys', reason: 'worker_pane_notified' });
+
+    const first = await runMailboxNotificationAttempt(state.input, state.dependencies);
+
+    expect(first).toMatchObject({ ok: false, reason: 'notification_not_submitted' });
+    expect(state.request.status).toBe('pending');
+    expect(state.request.last_reason).toBe('notification_not_submitted');
+
+    const second = await runMailboxNotificationAttempt(state.input, state.dependencies);
+
+    expect(second).toMatchObject({ ok: true, reason: 'worker_pane_notified' });
+    expect(state.dependencies.invokeEffect).toHaveBeenCalledTimes(2);
+    expect(state.request.status).toBe('notified');
+  });
+
   it('commits confirmed concurrent delivery exactly once and verifies both durable markers', async () => {
     const state = harness();
     const [first, second] = await Promise.all([
