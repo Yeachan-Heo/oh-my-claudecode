@@ -131,6 +131,7 @@ import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
+import { registerMemoryChangesCommand } from './commands/memory-changes.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
@@ -2153,6 +2154,7 @@ registerMemoryCorpusCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
 registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
+registerMemoryChangesCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd

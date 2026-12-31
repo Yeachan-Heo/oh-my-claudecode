@@ -89,6 +89,9 @@ export const bundles: readonly BundleEntry[] = [
           {
             feature: 'memory-palace',
           },
+          {
+            feature: 'memory-history',
+          },
         ],
       },
     ],

@@ -9,7 +9,7 @@ export const guide: GuideFile = {
       youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
     },
     'memory-copies': {
-      does: 'Your project notes no longer exist in one place only. You choose one or more of four ways: dated copies on this computer, sync with your other computers through git, copies in Obsidian, Notion or gbrain, or one HTML page to read in the browser.',
+      does: 'Your project notes no longer exist in one place only. You choose one or more of five ways: dated copies on this computer, a record of memory changes, sync with your other computers through git, copies in Obsidian, Notion or gbrain, or one HTML page to read in the browser.',
       when: 'You work on the same project on a laptop and a desktop, and each of them has different notes.',
       after: 'Nothing is switched on until you choose. Git sync and Notion send notes out of this computer, and gbrain or a synced Obsidian vault may too. Dated copies and the HTML page stay on it. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only when you type their command.',
       youNeed: 'For dated copies, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
@@ -129,6 +129,15 @@ export const guide: GuideFile = {
       after: 'Restoring replaces all current notes, not just one page; OMC saves the current state first. The copies are kept in the project\'s OMC folder, so they are lost if that folder is lost. By default seven stay. Wiki claims, evidence and skills in subfolders are left out. Copies are made only with the OMC plugin.',
       with: [
         { feature: 'memory-sync-git', why: 'Also keeps the notes outside this computer.' },
+      ],
+    },
+    'memory-history': {
+      does: 'Claude Code rewrites its own memory files as it works. OMC writes down each change it notices, so you can see what went missing and take back one change while keeping the later ones.',
+      when: 'Claude shortened its memory index overnight, and a rule you rely on is gone.',
+      example: 'omc memory changes lists the latest changes, and omc memory changes --undo <id> takes one back.',
+      after: 'Old text stays on this computer for up to 90 days, also text you deleted on purpose; omc memory changes --clear removes it. A change OMC cannot tie to a session is marked writer unknown. Where the project settings choose the memory folder, nothing is recorded. Needs the OMC plugin.',
+      with: [
+        { feature: 'memory-backup', why: 'Covers the notes that OMC keeps itself.' },
       ],
     },
     'memory-sync-git': {

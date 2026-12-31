@@ -1,7 +1,7 @@
 import type { GroupFile } from '../types.js';
 
 /**
- * Memory and knowledge: recall, capture, guard, index, backup, publish, the wiki and the knowledge modes. Names that the
+ * Memory and knowledge: recall, capture, guard, index, backup, history, publish, the wiki and the knowledge modes. Names that the
  * scan puts here but that belong to another group are placed by the feature they belong to.
  */
 const memory: GroupFile = {
@@ -28,6 +28,18 @@ const memory: GroupFile = {
       surface: 'session',
       needs: [],
       docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'memory-history',
+      group: 'memory',
+      title: 'Undo changes in Claude\'s memory',
+      summary: 'Keep a record of what was added to or removed from the memory Claude Code saves for a project.',
+      switch: { kind: 'env', env: 'OMC_MEMORY_HISTORY', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [{ kind: 'writes-files', when: 'on', text: 'Changed lines of memory files stay in the OMC state directory for up to 90 days.' }],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/HOOKS.md',
     },
     {
       id: 'memory-capture',

@@ -2556,6 +2556,22 @@ function clearSessionAdvisories(configDir, sessionId) {
   }
 }
 
+// Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs). The switch is read here, before any module loads, so with the
+// switch off no file is loaded. The rule is the one of memoryHistoryOn in that module. Best-effort: a failure never changes the hook's
+// output or exit code, and the detached child of a hook writes nothing.
+async function recordMemoryHistoryAtStart(directory, sessionId) {
+  if (process.env.OMC_MEMORY_HISTORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const { nativeMemoryDir } = await import(pathToFileURL(join(__dirname, 'lib', 'native-memory-dir.mjs')).href);
+    const memoryDir = nativeMemoryDir(process.env.CLAUDE_PROJECT_DIR || directory);
+    if (!memoryDir) return;
+    const { recordMemoryChanges } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-history.mjs')).href);
+    recordMemoryChanges({ memoryDir, sessionId, event: 'start' });
+  } catch {
+    // best-effort: session start goes on
+  }
+}
+
 async function main() {
   // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
@@ -2682,6 +2698,7 @@ async function main() {
           observationSessionStart(await resolveOmcStateRoot(rawDirectory), data.source, noWorkspaceSessionId);
         } catch { /* best-effort: session start goes on */ }
       }
+      await recordMemoryHistoryAtStart(rawDirectory, noWorkspaceSessionId);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
       const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired].filter(Boolean).join('\n'));
@@ -2762,6 +2779,7 @@ async function main() {
       // Recovery records are advisory: never break session start on a write error.
     }
     observationSessionStart(omcRoot, data.source, sessionId);
+    await recordMemoryHistoryAtStart(directory, sessionId);
     // Only a main session starts it: after /clear or compaction, or in a subagent or worker, nothing starts. An off-record session sends
     // nothing out, and the rebuild sends transcripts to a model.
     if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) startAutoMemoryInBackground(directory, sessionId, omcRoot);
