@@ -128,6 +128,26 @@ describe('reportOf', () => {
     expect(report.rows.map((row) => row.project)).toEqual(['other']);
   });
 
+  it('keeps a row per agent for one day and project, and one row for the project alone', () => {
+    const events = [eventOf({ input: 100 }), eventOf({ agent: 'codex', input: 200 })];
+
+    const byDayProjectAgent = reportOf(collectionOf(events), optionsOf({}));
+    expect(byDayProjectAgent.rows.map((row) => `${row.day}|${row.project}|${row.agent}|${row.total}`)).toEqual([
+      '2026-12-30|app|codex|200',
+      '2026-12-30|app|claude|100',
+    ]);
+
+    const byProject = reportOf(collectionOf(events), optionsOf({ by: ['project'] }));
+    expect(byProject.rows).toHaveLength(1);
+    expect(byProject.rows[0].total).toBe(300);
+  });
+
+  it('has the keys of the JSON report in this order', () => {
+    const report = reportOf(collectionOf([eventOf({ input: 1 })]), optionsOf({}));
+
+    expect(Object.keys(report)).toEqual(['since', 'by', 'rows', 'total', 'unpricedModels', 'undated', 'notRead']);
+  });
+
   it('carries the undated rows and the compressed sessions it did not read', () => {
     const report = reportOf(
       collectionOf([], { undated: { rows: 2, tokens: 300 }, notRead: 1 }),
@@ -205,6 +225,25 @@ describe('reportPricesOf', () => {
 
     expect(prices['gpt-x']).toEqual({ input: 2, output: 10, cacheRead: 0.5 });
     expect(prices['claude-sonnet-4-6']).toBeDefined();
+  });
+
+  it('prices the models of the file in a report, and the bundled Claude price stays', () => {
+    tmp = mkdtempSync(join(tmpdir(), 'omc-usage-prices-'));
+    const file = join(tmp, 'prices.json');
+    writeFileSync(file, JSON.stringify({ 'gpt-x': { input: 2, output: 10, cacheRead: 0.5 } }));
+
+    const report = reportOf(
+      collectionOf([
+        eventOf({ model: 'gpt-x', agent: 'codex', input: 1000, output: 150, cacheRead: 1200 }),
+        eventOf({ model: 'claude-sonnet-4-6', input: 1000 }),
+      ]),
+      optionsOf({ by: ['model'], prices: reportPricesOf(file) }),
+    );
+
+    const costOfModel = (model: string) => report.rows.find((row) => row.model === model)?.costUsd;
+    expect(costOfModel('gpt-x')).toBeCloseTo(0.0041, 10);
+    expect(costOfModel('claude-sonnet-4-6')).toBeCloseTo(0.003, 10);
+    expect(report.unpricedModels).toEqual([]);
   });
 
   it('throws on a malformed pricing file', () => {

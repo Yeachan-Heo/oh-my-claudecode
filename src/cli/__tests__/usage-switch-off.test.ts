@@ -3,6 +3,9 @@
  * and must not fall through to the default action, which would launch Claude with the usage words as its arguments.
  */
 
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 process.env.OMC_CLI_SKIP_PARSE = '1';
@@ -50,6 +53,59 @@ describe('omc usage with the switch off', () => {
     expect(exit).toHaveBeenCalledWith(1);
     expect(errors.join('\n')).toContain("unknown command 'usage'");
     expect(launchCommandMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('omc usage arguments', () => {
+  let tmp: string | undefined;
+  afterEach(() => {
+    if (tmp !== undefined) rmSync(tmp, { recursive: true, force: true });
+    tmp = undefined;
+  });
+
+  async function runUsage(by: string, since = '7d'): Promise<{ code: number; errors: string[]; printed: boolean }> {
+    const { usageReportCommand } = await import('../commands/usage-report.js');
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => {
+      errors.push(parts.join(' '));
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const code = await usageReportCommand({ since, by });
+    return { code, errors, printed: log.mock.calls.length > 0 };
+  }
+
+  it('exits 2 for a --since that is neither a duration nor a date', async () => {
+    await expect(runUsage('day,project,agent', 'banana')).resolves.toEqual({
+      code: 2,
+      errors: ['omc usage: Invalid --since: banana'],
+      printed: false,
+    });
+  });
+
+  it('exits 2 for a --by name that is not a field', async () => {
+    await expect(runUsage('day,bogus')).resolves.toEqual({
+      code: 2,
+      errors: ['omc usage: Unknown field: bogus'],
+      printed: false,
+    });
+  });
+
+  it('exits 2 for a malformed OMC_PRICING_FILE', async () => {
+    tmp = mkdtempSync(join(tmpdir(), 'omc-usage-cli-'));
+    const file = join(tmp, 'prices.json');
+    writeFileSync(file, '[]');
+    const saved = process.env.OMC_PRICING_FILE;
+    process.env.OMC_PRICING_FILE = file;
+    try {
+      await expect(runUsage('day,project,agent')).resolves.toEqual({
+        code: 2,
+        errors: ['omc usage: pricing file must be a JSON object keyed by model'],
+        printed: false,
+      });
+    } finally {
+      if (saved === undefined) delete process.env.OMC_PRICING_FILE;
+      else process.env.OMC_PRICING_FILE = saved;
+    }
   });
 });
 
