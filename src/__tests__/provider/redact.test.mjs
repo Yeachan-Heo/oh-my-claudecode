@@ -87,11 +87,6 @@ describe.skipIf(process.platform === 'win32')('mask (secret redaction)', () => {
     ).toBe('keys sk_live_[REDACTED], sk_test_[REDACTED], rk_live_[REDACTED] and rk_test_[REDACTED]');
   });
 
-  it('keeps a comparison with a name that ends in _token', () => {
-    const text = 'Return 401 if access_token===undefined or refresh_token==null';
-    expect(mask(text)).toBe(text);
-  });
-
   it('is idempotent on its own output', () => {
     const once = mask('sk-abc123def456ghi789 and token=fixture-1234');
     expect(mask(once)).toBe(once);

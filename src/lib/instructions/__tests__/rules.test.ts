@@ -69,6 +69,23 @@ describe('collectRules', () => {
     expect(collectRules(memory, NOW).map((rule) => rule.text)).toEqual([sentence]);
   });
 
+  const textsOf = (texts: string[]): string[] =>
+    collectRules(memoryFixture('/project', texts.map((text, i) => directiveFixture(text, `dir-0000000${i}`))), NOW).map((rule) => rule.text);
+
+  it('masks a GitHub token to its end, also past an underscore and the dots of a JWT', () => {
+    const jwt = ['eyJ' + 'a'.repeat(20), 'b'.repeat(30), 'c'.repeat(30)].join('.');
+    const tokens = ['ghs_abc_defghijklmnopq', `ghs_123456_${jwt}`, 'ghp_abc-defghijklmnopq', 'github_pat_abc-defghijklmnopq'];
+    const masked = ['ghs_', 'ghs_', 'ghp_', 'github_pat_'].map((prefix) => `Never print ${prefix}**** here`);
+    expect(textsOf(tokens.map((token) => `Never print ${token} here`))).toEqual(masked);
+  });
+
+  it('masks a token parameter of a URL that starts with an equals sign, and a key that a token is compared with', () => {
+    expect(textsOf(['Call https://service.example/?token==demo1234&x=1', `Fail if access_token===${GOOGLE_API_KEY.value}`])).toEqual([
+      'Call https://service.example/?token=[REDACTED]&x=1',
+      'Fail if access_token===AIza[REDACTED]',
+    ]);
+  });
+
   it('masks a known key shape also with OMC_REDACT_KEY_SHAPES=1', () => {
     vi.stubEnv('OMC_REDACT_KEY_SHAPES', '1');
     const memory = memoryFixture('/project', [], [noteFixture(`Use ${GOOGLE_API_KEY.value} only`)]);

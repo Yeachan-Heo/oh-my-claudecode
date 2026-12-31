@@ -17,6 +17,12 @@ export interface InstructionRule {
   text: string;
 }
 
+// The GitHub rules of redactTokens stop at the first `_` or `-` of a token: the part of it that they leave after their mask.
+const UNMASKED_TAIL = /\b(gh[pos]_|github_pat_)\*{4}[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]{10,})*/g;
+
+// A comparison in a coding rule (`access_token===undefined`), which the provider mask reads as `token=<value>`. In a URL `?token==x` is a value.
+const TOKEN_COMPARISON = /((?<![\w?&;])\w*token={2,3}(?!=))/i;
+
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 function sha1(text: string): string {
@@ -31,7 +37,11 @@ function sha1(text: string): string {
  */
 function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
-  return maskCredentialShapesExceptBearer(redactTokens(text, { tokenShapedAuthorization: true }));
+  return redactTokens(text, { tokenShapedAuthorization: true })
+    .replace(UNMASKED_TAIL, '$1****')
+    .split(TOKEN_COMPARISON)
+    .map((part, i) => (i % 2 === 1 ? part : maskCredentialShapesExceptBearer(part)))
+    .join('');
 }
 
 /**
