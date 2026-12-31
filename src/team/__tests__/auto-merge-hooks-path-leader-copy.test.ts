@@ -265,6 +265,45 @@ describe('auto-merge absolute leader hooks path', () => {
     }
   });
 
+  it('runs the merged rejecting hook when Git lacks cat-file -Z and core.hooksPath is relative', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'no-cat-file-z.log');
+    const hookPath = '.hooks/pre-merge-commit';
+    mkdirSync(join(repoRoot, '.hooks'), { recursive: true });
+    writeFileSync(join(repoRoot, hookPath), `#!/bin/sh\necho "leader:$0" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
+    git(repoRoot, 'add', '--', hookPath);
+    git(repoRoot, 'commit', '-m', 'leader accepting hook');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    await fixture.commitFile(worker.name, hookPath, `#!/bin/sh\necho "rejecting:$0" >> ${JSON.stringify(log)}\nexit 1\n`);
+    git(repoRoot, 'config', 'core.hooksPath', '.hooks');
+    const base = fixture.getBranchSha(leaderBranch);
+    const sha = fixture.getBranchSha(worker.branch);
+    const bin = join(repoRoot, '..', 'no-cat-file-z-bin');
+    mkdirSync(bin);
+    const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), [
+      '#!/bin/sh',
+      'case " $* " in',
+      '  *" cat-file "*) case " $* " in *" -Z "*) echo "usage: git cat-file" >&2; exit 129 ;; esac ;;',
+      'esac',
+      `exec ${JSON.stringify(real)} "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+    try {
+      const handle = await start();
+      await handle.registerWorker(worker.name, base);
+      await handle.pollOnce();
+      expect(ancestryStatus(sha)).toBe(1);
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(readFileSync(log, 'utf8')).toContain('rejecting:');
+      expect(readFileSync(log, 'utf8')).not.toContain('leader:');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('runs no hook when the merge deletes the tracked hook', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

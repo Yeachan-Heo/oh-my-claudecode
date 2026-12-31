@@ -538,18 +538,47 @@ function unresolvedCheckoutPath(cwd: string, path: string): string | undefined {
   return name.split('/').filter(part => part && part !== '.').join('/') || undefined;
 }
 
-/** True when the path exists in a checkout of `tree`, following the symlinks of that tree and not those on disk. */
-function treeResolvesPath(cwd: string, tree: string | undefined, path: string | undefined, symlinksEnabled = true): boolean {
-  if (!tree || !path) return false;
+/**
+ * Asks Git for one `tree:path` object record, using NUL-delimited input when Git supports `cat-file -Z`. Git before
+ * 2.43 rejects -Z as a usage error; without it a newline-delimited request is used and only the first output line is
+ * trusted. A query that cannot be delimited that way is undecidable (undefined), so callers fail closed.
+ */
+function catFileBatchCheck(cwd: string, tree: string, queryPath: string, symlinksEnabled: boolean): string | undefined {
+  const query = `${tree}:${queryPath}`;
+  const follow = symlinksEnabled ? ['--follow-symlinks'] : [];
+  const normalize = (line: string): string => (line.startsWith(`${tree}:`) ? line.slice(tree.length + 1) : line);
   try {
-    const follow = symlinksEnabled ? ['--follow-symlinks'] : [];
-    const object = execFileSync('git', ['cat-file', '--batch-check', '-Z', ...follow], {
+    const output = execFileSync('git', ['cat-file', '--batch-check', '-Z', ...follow], {
       cwd,
-      input: `${tree}:${path}\0`,
+      input: `${query}\0`,
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
     });
+    return output.split('\0').filter((part) => part !== '').map(normalize).join('\0');
+  } catch (err) {
+    const failure = err as { status?: unknown; stderr?: unknown };
+    const stderr = String(failure.stderr ?? '');
+    if (failure.status !== 129 && !/unknown (?:switch|option)|usage:/i.test(stderr)) throw err;
+  }
+  if (/[\r\n]/.test(query)) return undefined;
+  const output = execFileSync('git', ['cat-file', '--batch-check', ...follow], {
+    cwd,
+    input: `${query}\n`,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  return normalize(output.split('\n')[0] ?? '');
+}
+
+/** True when the path exists in a checkout of `tree`, following the symlinks of that tree and not those on disk. */
+function treeResolvesPath(cwd: string, tree: string | undefined, path: string | undefined, symlinksEnabled = true): boolean {
+  if (!tree || !path) return false;
+  try {
+    const object = catFileBatchCheck(cwd, tree, path, symlinksEnabled);
+    // A newline path cannot be delimited without -Z: keep treating it as tracked so it is not moved to the leader.
+    if (object === undefined) return true;
     return object.split('\0').some((part) => /^[0-9a-f]+ (?:blob|tree) \d+$/.test(part));
   } catch {
     return false; // Git refuses a path that leaves the repository.
@@ -757,26 +786,15 @@ function mergedResultTree(cwd: string, incomingTree: string): string | undefined
 }
 
 /** What a checkout of `tree` has at `path`, following tracked links when the checkout honors them. */
-function treePathContentKey(cwd: string, tree: string, path: string, symlinksEnabled: boolean): string {
-  const follow = symlinksEnabled ? ['--follow-symlinks'] : [];
-  const output = execFileSync('git', ['cat-file', '--batch-check', '-Z', ...follow], {
-    cwd,
-    input: `${tree}:${path === '.' ? '' : path}\0`,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-  });
-  return output
-    .split('\0')
-    .filter((part) => part !== '')
-    .map(line => line.startsWith(`${tree}:`) ? line.slice(tree.length + 1) : line)
-    .join('\0');
+function treePathContentKey(cwd: string, tree: string, path: string, symlinksEnabled: boolean): string | undefined {
+  return catFileBatchCheck(cwd, tree, path === '.' ? '' : path, symlinksEnabled);
 }
 
 /** The tracked links below `path` in `tree`. A hook can be a link to a versioned file outside the hooks folder. */
 function trackedLinksBelow(cwd: string, tree: string, path: string): string[] {
   // The path can contain `..` and links, which a pathspec would not follow, so the directory is looked up first.
-  const directory = /^([0-9a-f]+) tree \d+$/.exec(treePathContentKey(cwd, tree, path, true))?.[1];
+  const key = treePathContentKey(cwd, tree, path, true);
+  const directory = key === undefined ? undefined : /^([0-9a-f]+) tree \d+$/.exec(key)?.[1];
   if (directory === undefined) return [];
   return gitOutputRaw(cwd, 'ls-tree', '-r', '-z', '--full-tree', directory).split('\0')
     .filter(entry => entry.startsWith('120000 '))
@@ -793,7 +811,11 @@ function versionedHooksFolderChanged(
   if (!incomingTree) return false;
   const differs = (left: string, right: string): boolean => {
     const paths = symlinksEnabled ? [relativePath, ...trackedLinksBelow(cwd, left, relativePath)] : [relativePath];
-    return paths.some(path => treePathContentKey(cwd, left, path, symlinksEnabled) !== treePathContentKey(cwd, right, path, symlinksEnabled));
+    return paths.some((path) => {
+      const leftKey = treePathContentKey(cwd, left, path, symlinksEnabled);
+      const rightKey = treePathContentKey(cwd, right, path, symlinksEnabled);
+      return leftKey === undefined || rightKey === undefined || leftKey !== rightKey;
+    });
   };
   const mergedTree = mergedResultTree(cwd, incomingTree);
   if (mergedTree !== undefined) return differs('HEAD', mergedTree);
