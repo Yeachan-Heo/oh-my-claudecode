@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi, type MockInstance } from 'vitest';
 import { existsSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
@@ -99,8 +99,8 @@ describe('omc team --auto-merge hand-off', () => {
   let wd: string;
   let previousCwd: string;
   let previousEnv: Map<string, string | undefined>;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
 
   beforeEach(async () => {
     wd = await mkdtemp(join(tmpdir(), 'omc-team-auto-merge-'));
@@ -988,8 +988,8 @@ describe('omc team takeover output and the replaced leader', () => {
   let wd: string;
   let previousCwd: string;
   let previousEnv: Map<string, string | undefined>;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
 
   beforeEach(async () => {
     wd = await mkdtemp(join(tmpdir(), 'omc-team-takeover-output-'));
@@ -1189,8 +1189,8 @@ describe('omc team read', () => {
   const LAUNCH_ATTEMPT_ID = '0123456789abcdef';
   let wd: string;
   let previousCwd: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
   let logs: string[];
   let errors: string[];
 
@@ -1325,8 +1325,8 @@ describe('omc team retry', () => {
   let previousUserProfile: string | undefined;
   let previousOmcWorker: string | undefined;
   let previousOmxWorker: string | undefined;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
   let logs: string[];
   let errors: string[];
 

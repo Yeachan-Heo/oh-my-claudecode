@@ -262,6 +262,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CHECK_QUEUE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHECK_QUEUE_SLOTS",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHECK_REUSE",
       "class": "public"
     },
@@ -916,6 +924,10 @@
     {
       "name": "OMC_HOMEASSISTANT",
       "class": "public"
+    },
+    {
+      "name": "OMC_HOOK_BACKGROUND_CHILD",
+      "class": "internal"
     },
     {
       "name": "OMC_HOOK_BRIDGE",

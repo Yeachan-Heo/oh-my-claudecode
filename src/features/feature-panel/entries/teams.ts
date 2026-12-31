@@ -1850,6 +1850,10 @@ const internal: GroupFile['internal'] = [
     reason: 'Set by the team launch for each worker to its worktree; the advisor and the provider settings read it.',
   },
   {
+    name: 'OMC_WORKER_LAUNCH_ATTEMPT_ID',
+    reason: 'Set by the team launch for each worker to its launch attempt id, which the claims and the status of the worker carry as proof. The user does not set it.',
+  },
+  {
     name: 'OMC_PARALLEL_EXECUTION',
     reason: retiredReason('OMC_PARALLEL_EXECUTION'),
   },

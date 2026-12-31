@@ -1167,15 +1167,19 @@ function checkQueuePreCheck(targetPath, env = process.env, platform = process.pl
   return enabled ? null : 0;
 }
 
+// The home directory as userHomeDir in scripts/lib/global-state-root.mjs reads it: USERPROFILE, then HOME, on Windows; HOME elsewhere.
+function userHomeDir(env) {
+  const { homedir } = require('os');
+  if (process.platform === 'win32') return env.USERPROFILE || env.HOME || homedir();
+  return env.HOME || homedir();
+}
+
 // The check-queue directory: getGlobalOmcStateRoot() in scripts/lib/global-state-root.mjs, computed here so run.cjs loads no ESM module.
-function checkQueueDir(env = process.env, platform = process.platform) {
+function checkQueueDir(env = process.env) {
   const { homedir } = require('os');
   const explicitRoot = String(env.OMC_HOME ?? '').trim();
   if (explicitRoot) return join(explicitRoot, 'state', 'check-queue');
-  if (platform === 'win32' || platform === 'darwin') {
-    const home = (platform === 'win32' ? env.USERPROFILE : undefined) || env.HOME || homedir();
-    return join(home, '.omc', 'state', 'check-queue');
-  }
+  if (process.platform === 'win32' || process.platform === 'darwin') return join(userHomeDir(env), '.omc', 'state', 'check-queue');
   return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc', 'check-queue');
 }
 

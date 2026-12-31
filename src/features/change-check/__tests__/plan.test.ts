@@ -970,7 +970,7 @@ describe('planChecks coverage', () => {
     expect(planChecks(root).notes.join('\n')).not.toContain('is uncertain');
   });
 
-  it.each([
+  it.each<{ label: string; rootFiles: Record<string, string> }>([
     { label: 'go.mod', rootFiles: { 'go.mod': 'module example\n' } },
     { label: 'Cargo.toml', rootFiles: { 'Cargo.toml': '[package]\nname = "root"\nversion = "0.1.0"\n' } },
   ])('runs a workspace package test script when the root test command is $label', ({ rootFiles }) => {

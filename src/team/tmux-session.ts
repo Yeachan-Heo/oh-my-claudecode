@@ -4502,7 +4502,7 @@ async function submitTypedText(
     if (enter.outcome === "unknown") return { kind: "uncertain", cause: "threw" };
     if (enter.outcome === "not_executed") return { kind: "held" };
     if (before.kind === "unknown") return { kind: "submitted" };
-    let last = before;
+    let last: PaneInputField = before;
     let sawWaiting = false;
     for (let waited = 0; waited < INPUT_SUBMIT_WAIT_MS; waited += INPUT_SUBMIT_POLL_MS) {
       await sleep(INPUT_SUBMIT_POLL_MS);
