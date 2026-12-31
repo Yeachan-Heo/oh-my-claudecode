@@ -539,8 +539,9 @@ export function queueChatNow(
 
 /**
  * Stores the messages of failed chat sends that may be repeated. A result with a retry hint on a chat platform is queued
- * with its unsent parts, and gets `queued` when the queue took it. Any other result, and one the queue did not take, keeps
- * its failure as it was. The worker is started by the caller.
+ * with its unsent parts, and gets `queued` when the queue took it. When the chat already holds an entry refused with its
+ * key, nothing is sent to it until a new key is set, so the result also gets `refusedKey`. Any other result, and one the
+ * queue did not take, keeps its failure as it was. The worker is started by the caller.
  */
 export function queueFailedChats(
   config: NotificationConfig,
@@ -555,7 +556,9 @@ export function queueFailedChats(
       parts: result.retry.unsent,
       failed: result.retry,
     });
-    if (input !== undefined && enqueueChat(input)) result.queued = true;
+    if (input === undefined || !enqueueChat(input)) continue;
+    result.queued = true;
+    if (refusedNow(groupEntries(input.platform, input.target))) result.retry = { ...result.retry, refusedKey: true };
   }
 }
 

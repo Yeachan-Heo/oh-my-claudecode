@@ -258,8 +258,9 @@ const CHAT_QUEUE_PLATFORMS: ReadonlySet<string> = new Set(["telegram", "discord"
 
 /**
  * Whether a result was accepted for delivery and its message is repeated by the chat queue without a new call: a chat
- * message the queue took, whose key was not refused. A webhook or relay message is queued too, but its queue waits for the
- * next notification or `omc relay flush`; a refused key waits for a new key. Neither counts.
+ * message the queue took, whose key was not refused and whose chat holds no entry refused with its key. A webhook or relay
+ * message is queued too, but its queue waits for the next notification or `omc relay flush`; a refused key, or a chat held
+ * by one, waits for a new key. Neither counts.
  */
 export function willRetryByItself(result: NotificationResult): boolean {
   return result.queued === true && CHAT_QUEUE_PLATFORMS.has(result.platform) && result.retry?.refusedKey !== true;

@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { enqueueChat, runChatOutbox, type ChatEntry } from "../chat-outbox.js";
-import { notify } from "../index.js";
+import { notify, willRetryByItself } from "../index.js";
 import { outboxRoot } from "../outbox.js";
 import type { DispatchResult } from "../types.js";
 
@@ -103,6 +103,7 @@ vi.mock("../reply-listener.js", async (importOriginal) => {
 });
 
 const ECONNREFUSED = { error: "connect ECONNREFUSED 149.154.167.220:443" } as const;
+const UNAUTHORIZED = { status: 401, body: '{"ok":false,"error_code":401,"description":"Unauthorized"}' } as const;
 const REFUSED_FOR_GOOD = { status: 400, body: '{"ok":false,"description":"Bad Request: chat not found"}' } as const;
 
 let home: string;
@@ -120,11 +121,11 @@ function isolateEnv(): () => void {
 }
 
 /** The notifications config: one Telegram chat, which the switches OMC_TELEGRAM=1 turn on. */
-function writeConfig(): void {
+function writeConfig(botToken = "123456:TESTTOKEN"): void {
   const raw = {
     notifications: {
       enabled: true,
-      telegram: { enabled: true, botToken: "123456:TESTTOKEN", chatId: "chat-1" },
+      telegram: { enabled: true, botToken, chatId: "chat-1" },
     },
   };
   writeFileSync(join(home, "claude", ".omc-config.json"), JSON.stringify(raw));
@@ -216,7 +217,7 @@ describe("notify() with the chat queue", () => {
     expect(spawned.calls).toEqual([]);
   });
 
-  // Fails today: session-end sends to Telegram at once, so there is one request and no entry.
+  // Session-end goes to the queue at once: no request and one entry. The worker starts before the direct sends and again after them.
   it("queues a session-end message for Telegram at once: no request, one entry, accepted for delivery", async () => {
     const result = await sessionEnd();
 
@@ -224,7 +225,7 @@ describe("notify() with the chat queue", () => {
     expect(queueFiles()).toHaveLength(1);
     expect(result.anySuccess).toBe(true);
     expect(result.results).toEqual([{ platform: "telegram", success: false, queued: true }]);
-    expect(spawned.calls).toEqual([true]);
+    expect(spawned.calls).toEqual([true, true]);
   });
 
   // A guard: this passes on today's code too. A session-end message the queue refuses must still be sent directly.
@@ -308,5 +309,40 @@ describe("notify() with the chat queue", () => {
     expect(parts).toHaveLength(1);
     expect(parts[0]).toContain("bbb");
     expect(parts[0]).not.toContain("aaa");
+  });
+
+  // Fails today: the 401 entry holds the chat, so the network failure is queued but nothing sends it until a new key.
+  // Today's result has no refusedKey, so willRetryByItself counts it as repeated by the queue.
+  it("does not count a network failure as repeated by the queue while the chat waits for a new key", async () => {
+    telegram.answer = () => UNAUTHORIZED;
+    await question();
+    expect(queueFiles()).toHaveLength(1);
+    expect(queuedEntry().refusedKey).toEqual(expect.any(String));
+
+    telegram.answer = () => ECONNREFUSED;
+    const result = await question();
+
+    expect(result.results[0]).toMatchObject({
+      platform: "telegram",
+      success: false,
+      queued: true,
+      retry: { delivered: "no", refusedKey: true },
+    });
+    expect(willRetryByItself(result.results[0])).toBe(false);
+    expect(queueFiles()).toHaveLength(2);
+  });
+
+  // A guard: this passes on today's code too. With a new key the chat is no longer held, so the queue repeats the failure.
+  it("counts a network failure as repeated by the queue once the chat has a new key", async () => {
+    telegram.answer = () => UNAUTHORIZED;
+    await question();
+    writeConfig("123456:NEWTOKEN");
+    telegram.answer = () => ECONNREFUSED;
+
+    const result = await question();
+
+    expect(result.results[0]).toMatchObject({ platform: "telegram", success: false, queued: true });
+    expect(result.results[0].retry?.refusedKey).toBeUndefined();
+    expect(willRetryByItself(result.results[0])).toBe(true);
   });
 });
