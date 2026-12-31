@@ -162,8 +162,11 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_PSM_PR_CONSENT` | _(unset)_ | Set to `1` so `psm.sh` reviews a pull request from outside the repository's collaborators, or one the precheck flags, read-only unless the user approves its exact commit and author. See [Review consent](#review-consent-psm-approve). |
 | `OMC_SKILL_SCAN` | _(unset)_ | Set to `1` so a skill import runs [`omc skills scan`](#omc-skills-scan) on the downloaded file before the import decision. |
 | `OMC_REVIEW_SUGGEST_UNITS` | _(unset)_ | Set to `1` so [`omc review plan`](#omc-review-plan) reports whether a change is large enough to split into review units. |
+| `OMC_WORK_REFS` | _(unset)_ | Set to `1` to get a message when another live session on this computer has the same issue or pull request number in a repository of the same name, and at least one of the two works on it. Nothing is blocked. Plugin only. See [Work refs](./HOOKS.md#work-refs). |
 | `OMC_PROCESS_REGISTRY` | _(unset)_ | Set to `1` to record the child processes OMC starts (council seats, language servers) for [`omc doctor processes`](#diagnose-installation-issues). Records written earlier are still listed. A record written in another PID namespace, or before the namespace field, is listed as `unknown` and is removed by a later registration once it is older than 30 days (by its `createdAt`, or the file's mtime when that is not a date); no process is ended. |
+| `OMC_DAEMON_HANDOFF` | _(unset)_ | Set to `1` so that an [`omc wait`](#rate-limit-auto-resume-omc-wait) daemon in the background moves to the installed OMC version after an update: it checks that the new code loads, starts a successor with the same settings and the same list of waiting panes, and exits. If the successor does not start, the old daemon keeps running. A daemon started with `--foreground` does not move; it writes to its log that it must be restarted. `omc event-watch` and `omc pr-watch` do not move either: at session start (plugin only), at most once every 24 hours, a message says how to restart them. After setting the variable, restart a running `omc wait` once. Unset, `0` or any other value: a running daemon keeps its old code until you stop it and start it again. |
 | `OMC_MEDIA_VIDEO_SPEECH`, `OMC_MEDIA_ASK_REMOTE`, `OMC_MEDIA_REMOTE` | _(unset)_ | Video speech, and the hold on a remote speech-to-text endpoint, of the prompt media hook. All three are described in [Media Frames](./TOOLS.md#media-frames). |
+| `OMC_MEMORY_HISTORY` | `0` | Set to `1` to record the changes Claude Code makes to its memory files, for [`omc memory changes`](#omc-memory-changes-omc_memory_history1). Off by default: nothing is recorded, and the list shows only what was recorded before. |
 | `OMC_PROFILES_DIR`         | `$XDG_CONFIG_HOME/claude-omc/profiles` | Root directory of the `omc profile` config directories (see [Profiles](#profiles-omc-profile)) |
 | `OMC_BRIDGE_SCRIPT`        | _(auto-detected)_    | Path to the Python bridge script                                                                                                                                                                                                                                            |
 | `OMC_MODEL_COST`           | `0` (off)            | Set to `1` to enable `omc model-cost`, the cost per model from CodexBar cost reports                                                                                                                                                                                         |
@@ -261,6 +264,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_NEXTCLOUD_TALK_SECRET` | _(unset)_ | Secret that signs the inbound and outbound Talk messages. |
 | `OMC_NOSTR_HOME_CHANNEL` | _(unset)_ | Nostr public key (x-only, hex) that receives the notifications. |
 | `OMC_NOSTR_RELAYS` | _(unset)_ | Comma-separated `ws://` or `wss://` relay URLs. |
+| `OMC_NOTIFY_OUTBOX` | `0` | Set to `1` to keep chat (Telegram, Discord, Slack), webhook and relay messages that could not be sent and send them again later. Entries are files in the `notify-outbox` folder of the OMC state folder. Without it nothing is queued. See [Outbox](NOTIFICATIONS.md#outbox). |
 | `OMC_NOTIFY_TMUX_TAIL_LINES` | `15` | Lines of the tmux pane tail included in notifications. Positive integer; this variable beats `tmuxTailLines` in the config. |
 | `OMC_OBSERVER_SLACK_CHANNELS` | _(unset)_ | Comma-separated Slack channel IDs read by `scripts/observe-live-probe.mjs`. |
 | `OMC_OBS_REMOTE` | `0` | Set to `1` to queue captured observations for the relay. |
@@ -316,9 +320,13 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS` | `15000` | Time to wait for the decision after a launch acknowledgement, in milliseconds. |
 | `OMC_TEAM_START_SUBMIT_TIMEOUT_MS` | `8000` | Time to wait for the start prompt to be submitted, in milliseconds. |
 | `OMC_TEAM_TRACK_RECORD` | `0` | Set to `1` to add each finished team task's outcome to the track-record file. |
+| `OMC_TEAM_HISTORY` | `0` | Set to `1` to keep a record of each team that closes, for `omc team list` and `omc team show`. |
 | `OMC_TEAM_SCALING_ENABLED` | _(unset)_ | Set to `1` (also `true`, `yes`, `on` or `enabled`) to enable dynamic team scaling. Off otherwise. |
 | `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
+| `OMC_TEAM_PREFLIGHT` | `0` | Set to `1` to turn on the check that runs before a team starts. With it on, a start that would fail is refused before any pane opens, such as Claude workers under the root account, or a worker that does not get a variable named in the `requires` section of `.claude/omc.jsonc`. With it off, team start does not check that section. With it on, the start also lists each worker's model and effort (the values passed to its CLI, not what the provider finally used), and the start JSON and `--dry-run` JSON carry them as `workers` and `configured_agents[].model`, `effort`, `effort_source`; with it off those fields are absent. |
+| `OMC_TEAM_PREFLIGHT_SKIP` | _(unset)_ | Comma-separated codes of start checks to skip, read only while `OMC_TEAM_PREFLIGHT=1`: `claude_root_bypass`, `env_missing`, `env_not_passed`, `bin_missing`, `requires_invalid`, `project_config_unreadable`. |
 | `OMC_KEEP_TEAMS_AFTER_RESTART` | `0` | Set to `1` to keep a team when the cleanup of its session would run during a computer shutdown or after the restart. Any other value, or unset, lets that cleanup shut the team down. On macOS and Windows only the check after the restart works. |
+| `OMC_TEAM_WORKER_REPORTS` | `0` | Set to `1` to have a Claude team worker whose turn ends with a provider error (such as a rate limit or a login problem) write the error code and its class to `provider-failure.json` in the worker's directory under the team state root, and message the leader once: the same error in the same launch attempt sends no second message within 10 minutes. Only `1` turns it on. The file never holds the error details or the reply text, nothing is resumed, and the file is removed when a later turn ends normally. |
 | `OMC_TELEGRAM_NOTIFIER_BOT_TOKEN` | _(unset)_ | Telegram bot token for notifications (`OMC_TELEGRAM_BOT_TOKEN` is read too). |
 | `OMC_TELEGRAM_NOTIFIER_CHAT_ID` | _(unset)_ | Telegram chat ID for notifications. |
 | `OMC_TELEGRAM_NOTIFIER_UID` | _(unset)_ | Last fallback for the Telegram chat ID, read after the other chat ID variables. |
@@ -372,6 +380,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_DELIVERY_CHECK_COMMAND` | _(unset)_ | Absolute path to your own delivery check script, outside the repository (on POSIX: mode 0700 or stricter for group and others, owned by you; on Windows: a `.mjs`, `.cjs` or `.js` file that Node runs, owner and mode not checked). When set, the `delivery-check-hook.mjs` PreToolUse handler runs it before `git push` (stage `push`) and `gh pr merge` (stage `merge`) in Bash and in PowerShell calls; `omc delivery check --stage review\|merge\|push` runs it from the CLI. It gets one JSON request on stdin and prints `{"verdict":"accepted\|pending\|repair\|refused","reason":"..."}`; only `accepted` lets the call through. Script-only switch: not in the OMC_* inventory. |
 | `OMC_DELIVERY_CHECK_TIMEOUT_S` | `300` | Seconds the delivery check may run before it is refused; capped at 480, shared by the checks of one command. |
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` disables it (immediate exit), except for a team worker under `OMC_TEAM_PR_FLOW=1`, whose PR flow check runs whatever this says (see [Team worktree mode](TEAM-WORKTREE-MODE.md)). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected. |
+| `OMC_GIT_NO_PROMPTS`       | _(unset)_            | `1` makes git and ssh fail at once instead of waiting for a password or passphrase. The prompt defaults are `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, an empty `GIT_ASKPASS` and `SSH_ASKPASS`, and `SSH_ASKPASS_REQUIRE=force`. The session shell (through `CLAUDE_ENV_FILE`, written by the SessionStart hook) and team workers get them, except for a name the process already has; `GIT_ASKPASS` is also left out when `SSH_ASKPASS` or `core.askPass` is set, and `SSH_ASKPASS_REQUIRE` when `SSH_ASKPASS` is set. Team workers in a container (docker, podman) get the same five with fixed values; host askpass programs are not passed to them, and a name listed in `OMC_TEAM_CONTAINER_ENV` takes precedence. Exceptions: your own askpass program (`GIT_ASKPASS`, `SSH_ASKPASS` or `git config core.askPass`) stays and may still open a window; GPG signing through pinentry is not covered; OpenSSH older than 8.4 may still ask in the terminal. Off by default; only the value `1` turns it on, and any other value, including `0`, leaves it off. |
+| `OMC_SHARED_CHECKOUT_GUARD` | _(unset)_ | `1` refuses once a branch change (`git switch`, `git checkout <branch>` or `-b`, `gh pr checkout`) or a `git worktree remove` in a checkout that another live session or team worker works in. The refusal names those sessions, and the same command run again passes. If the sessions cannot be listed within 3 s, the command passes. Off by default. Plugin only. See [Git Guardrails](HOOKS.md#git-guardrails-git-guardrailsmjs). |
 | `OMC_READ_DEDUP`           | _(unset)_            | `1` refuses a Read of a file whose content the agent still holds, unchanged since its last Read; the identical repeat goes through. See [Read dedup](HOOKS.md#read-dedup-scriptslibread-dedupmjs-omc_read_dedup1). |
 | `OMC_FORMATTER`            | _(unset)_            | `1` runs the configured formatters on the file that an Edit, Write or MultiEdit changed, and adds a note to the model context when the formatter changed it. Off by default. The probes and runs of one edit share a 2 s budget, inside the 3 s hook timeout. See [Formatter](HOOKS.md#formatter-scriptspost-tool-formattermjs-scriptslibformattermjs). |
 | `OMC_PRESERVE_DIRTY`       | _(unset)_            | `1` copies a dirty worktree into `<git common dir>/omc-preserve/` before a destructive git command (`reset --hard`, `clean`, `checkout .`, `restore .`, `branch -D` keeps the branch tips) and before `omc teleport remove --force` and team worktree cleanup. It also records the work tree before the tool calls that run a program, whatever the command says (see [Automatic checkpoints](#automatic-checkpoints-omc_auto_checkpoint-on-in-a-git-repository-by-default)). The copy keeps tracked changes as a stash commit under `refs/omc/preserve/`, plus the untracked and ignored files. `require` also refuses the destructive step when the copy is incomplete. Snapshots older than 14 days are pruned. Unset, nothing is copied or refused, and the work tree is recorded only in an unattended run (autopilot, ralph, team, ultragoal, graph) and in team workers. `0` turns that off too. |
@@ -399,6 +409,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_MEMORY_MODE` | _(unset)_ | Memory mode of the observer and of the autonomous memory, for example `code--pl` (`code`, `knowledge`, the `--chill` variant, and a language code as a suffix). Unset keeps the observer as it is. A project file `.omc/memory-mode.json` (`{"mode": "..."}`) wins over it. `omc memory mode` shows the active mode and `omc memory mode list` lists the modes; a broken choice is logged to `memory/modes.log` under the OMC state root. |
 | `OMC_ONBOARDING` | _(unset)_ | Set to `1` to show the first-run onboarding checklist at the start of a top-level session (startup only; not in team workers, subagents or headless runs). The checklist is `onboarding.md` in `<config>/.omc`, where `<config>` is the Claude config folder; it is removed and `onboarding.done` is written there once every item is marked. |
 | `OMC_TEAM_STRICT_MANIFEST_READ` | _(unset)_ | Set to `1` to make team config reads reject a corrupt or unreadable `manifest.json` even when `config.json` is revisioned. Unset: a revisioned config is returned and the manifest is ignored. |
+| `OMC_TEAM_TASK_FAILURE_LIMIT` | `3` | Failure limit of a team task, read at team start: a whole number from `0` to `100`, where `0` turns it off; unset or any other value uses `3`. Today OMC only records each failure of a task and the limit in the team files; refusing further attempts comes separately. |
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_TEAM_PHASE_GUARD` | _(unset, off)_ | Set to `1` to check the team phase of each team state write (`state_write`): a move into `team-verify` is refused while a task is still open (in progress, or pending with an owner), or, with no task list, while `tasks_completed` is below `tasks_total`; each move into `team-fix` adds a fix loop, and the run moves to `failed` once the count passes `max_fix_loops` (default 3). Unset changes nothing. |
 | `OMC_TEAM_PHASE_STRICT_FAILURES` | _(unset)_ | Set to `1` to use the strict failure rules in `inferPhase` (`src/team/phase-controller.ts`), applied once no task is pending, blocked or in progress: a `permanentlyFailed` task never has retries left, and the team is `failed` once nothing is pending or in progress and no explicitly failed task has retries left, even when some tasks completed. A task whose metadata has no `maxRetries` has no retries left. Unset keeps the default rules. |
@@ -1089,6 +1100,7 @@ omc session search provider-routing --project all --json
 - Use `--project all` to search across all local Claude project transcripts
 - Supports `--limit`, `--session`, `--since`, `--context`, `--case-sensitive`, and `--json`
 - MCP/tool surface: `session_search` returns structured JSON for agents and automations
+- A hit from a stored Claude transcript also prints the command that resumes that session. A hit from the archive prints `omc session open <id>`, which unpacks it and prints the resume command.
 
 ### `omc session friction report`
 
@@ -1317,6 +1329,24 @@ omc memory restore <snapshot>
 - With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals or fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
 - `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over, for example after the project was moved. With `OMC_STATE_DIR` the snapshots live under `$OMC_STATE_DIR/<project identifier>/backups/memory/`, and the identifier changes with the project, so after a move copy the snapshot into `backups/memory/` of the new state folder first, then restore it with `--other-project`. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.
 
+### `omc memory changes` (`OMC_MEMORY_HISTORY=1`)
+
+```bash
+omc memory changes [--limit <n>] [--json] [--project <dir>]
+omc memory changes --show <id> [--json] [--project <dir>]
+omc memory changes --undo <id> [--project <dir>]
+omc memory changes --clear [--project <dir>]
+```
+
+- Claude Code rewrites its memory files as it works. With `OMC_MEMORY_HISTORY=1` OMC keeps a copy of those files and records each change it notices, with the lines it added and removed, in the global OMC state. The switch is off by default; with it off the list shows only what was recorded before.
+- The list shows the newest changes first, at most five lines per file. `--show <id>` prints every line of one change.
+- `--json` applies to the list and to `--show`; it prints the change rows as JSON.
+- `--project <dir>` names the project whose memory the command reads; the current directory is the default for every form.
+- `--undo <id>` takes one change back and keeps the later ones; it needs the switch on. When a later change touches the same lines, nothing is written and the command names the change. For MEMORY.md, a removed block with no added lines that a later change cuts through is not refused: its lines go to the end of the file, in order, even when the same lines are already there. A memory file that is a link, or a name outside the memory folder, is never written or deleted.
+- `--clear` deletes all recorded changes of this project at once, also with the switch off. Other projects keep theirs.
+- Where the project settings or the switch of Claude Code keep the memory elsewhere (`autoMemoryDirectory`, `autoMemoryEnabled`), nothing is recorded for the project.
+- Recorded text, also text you deleted on purpose, stays on this computer. Changes older than 90 days are never listed or undone; with `OMC_MEMORY_HISTORY=1` the next Claude Code event in this project removes them from disk, at most once a day. `--clear` removes all recorded changes of the project at once, the ones younger than 90 days too.
+
 ### `omc session stuck`
 
 ```bash
@@ -1487,7 +1517,9 @@ The UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent
 - Untracked files that look like secrets stay out of automatic checkpoints and of the pre-rollback point: the pointer expansion's list (`scripts/lib/jev-pointer-secret-path.mjs`: `.env` files, key stores such as `*.pem`, key files) plus `*.key`, `credentials`, `credentials.json`, `secrets.yaml`, `secrets.yml`, `secrets.json`, `secrets.env`, `secrets.toml`, `.htpasswd`, `*.tfstate` and `*.tfvars`. Source and documentation files named like these (`credentials.ts`, `secrets.py`, `credentials-rotation.md`) stay in. `omc checkpoint diff` leaves these out too. Manual `omc checkpoint create` keeps them.
 - A repository whose clean or process filter (`filter.<name>.clean` or `.process`) is set in its local or worktree config, or in a file pulled in by `include.path`, gets no automatic checkpoint, and the user is told once per session, whichever call of the session reaches it (a write or a work point before a program). A global filter, for example git lfs installed with `git lfs install`, is the user's own program: it still runs in snapshots and automatic checkpoints are taken. A repository whose root is the home directory, the filesystem root, or a directory that holds the home directory gets no automatic checkpoint (compared by real path); manual `omc checkpoint` create, list and rollback, and sandbox forks, work there as in any other repository.
 - `git push --mirror` also pushes `refs/omc` (checkpoints can hold untracked files); `git push --all` does not.
-- Between turns the snapshot keeps the repository's git index in `.git/omc-checkpoint-index`, so git re-reads only the files whose stat data changed.
+- Between turns the snapshot keeps the repository's git index in `.git/omc-checkpoint-index`, so git re-reads only the files whose stat data changed. A work point that leaves large files out keeps its own index, `.git/omc-checkpoint-index-work`, so those files stay in the index of the turn points.
+- `OMC_CHECKPOINT_WARMUP=1` turns on a background index (off by default; the panel entry is "Finish restore points in background"). When a turn's snapshot runs past 8 seconds, OMC starts a separate detached process that keeps indexing the project files for up to 5 minutes, so that a later turn's snapshot hashes only what changed. The turn that started it still has no checkpoint, and its notice says that OMC now indexes the files in the background. The process makes no commit and no ref. It counts its attempts in `.git/omc-checkpoint-index.warmup.json` (`.git/omc-checkpoint-index-work.warmup.json` for work points): at most two in 24 hours without a successful point, and a snapshot that succeeds clears the count. A lock directory older than 6 minutes counts as left by a killed process. Without the variable no process starts.
+- Each git call of `omc checkpoint create` may take up to 5 minutes, where it took 60 seconds before, so that a manual point can finish where a turn's snapshot could not. The limit is the same as the time budget of the background index.
 - `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. The `work` points have their own limit of 200. Other labels are never pruned automatically.
 - `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.
 - Outside a git repository (only with `OMC_AUTO_CHECKPOINT=1`), automatic checkpoints go to a shadow git directory under the OMC state root (`<OMC_HOME>/state/checkpoints/<project>.git`); the directory itself gets no `.git`. A `git gc` of that directory, started by the automatic prune, that fails at its time limit or by a signal removes its `gc.pid` lock (once the process that wrote it has ended) and the `tmp_pack_*` files it left; if the hook process itself is killed during that gc, nothing removes them. A user's repository is never touched by this.
@@ -1650,6 +1682,71 @@ OMC_SANDBOX=1 omc sandbox merge <branch-id|worktree-path>
 - `merge <source>` applies the change of a sandbox branch (`<source>` is its id) or of a linked worktree of this repository (a path; after `--` for a path that starts with `-`) to the main working tree. The main working tree is the top of the working tree the command runs in when that is the main worktree (a submodule included); from a linked worktree it is the first entry of `git worktree list`, taken only when git confirms that entry as a working tree (otherwise `merge_target_unknown`, nothing written). It is never taken as the source. The change is measured from the base: the snapshot a branch was forked from, or for any other worktree the merge base with the main HEAD. Committed and uncommitted changes count, with new, deleted, renamed, binary, mode-changed and spaced paths. The change is read as bytes from plumbing, with no textconv and no diff prefix setting, and applied with `git apply --3way` without whitespace fixing. `.omc/state/`, `.omc/sandboxes/`, `.claude/worktrees/`, and a symlinked `.omc` or `.claude`, are never merged: a tracked one keeps its state from the base, so the merge does not delete it. A submodule pointer change is refused with `merge_unsupported_change`. Every refusal happens before the main tree is written: a merge, rebase, cherry-pick or revert in progress, or unmerged paths in either tree (`merge_in_progress`); unsaved, untracked or ignored files in the main tree at a path the change touches (`merge_dirty_overlap`); a file the source tracks that its `.gitignore` covers and the base lacks, listed by name (`merge_ignored_change`); a file changed on both sides that git does not merge as text (binary, or merge attribute `unset` or `binary`, such as `-merge`), listed (`merge_conflict_binary`); a second merge while one runs (`merge_in_progress`; the lock is in the git directory and a lock left by a killed merge is released after about 30 seconds). Before the first write the command prints the files, the snapshot id and the undo commands, and keeps them in `omc-merge-undo.txt` in the git directory. Run the undo commands in order to return the main tree to its state before the merge: they restore the touched paths from the snapshot, remove the files and directories the merge created, and remove a `.git/index.lock` left by a killed git process. A failed write (`merge_apply_failed`) prints the same undo commands. A text conflict leaves markers in the main tree, unstaged, lists the paths, exits 1, and keeps the source worktree. Merged files are left unstaged, and the main index is otherwise untouched. A linked worktree inside the main tree is left out of snapshots.
 - Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
 - `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
+
+### `omc worktree report`
+
+Read-only report of the extra git worktrees ("copies") of your repositories. Each copy gets a verdict, `removable` or `keep`, the first reason that applies, its size, the time it was last used, and the commands that would remove it. The report removes nothing, runs no `git fetch`, and changes no branch, worktree or file; you run the printed commands yourself. It does not check pull request state or which session owns a copy.
+
+```bash
+omc worktree report
+omc worktree report --repo ~/src/app --repo ~/src/lib --json
+omc worktree report --scan ~/src --idle-days 14
+```
+
+Options (default in brackets):
+
+- `--repo <path>`: check only this repository. Repeatable. A path that is not a directory exits 2.
+- `--scan <dir>`: also look for repositories up to 4 levels below `<dir>`. It skips `node_modules` and directories whose names start with `.`, and does not follow symbolic links. It has no effect when `--repo` is given.
+- `--base <ref>` [the first that exists of `refs/remotes/origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`]: the branch a copy must be merged into. The `origin/HEAD` candidate is shown by the branch it points to, such as `origin/main`. A ref that does not resolve gives `no_base` to every copy that reaches that rule. A value starting with `-` exits 2.
+- `--idle-days <n>` [`7`]: a merged copy used within the last `n` days is kept (`recent`). `0` turns this rule off. A value that is not a whole number exits 2.
+- `--json`: print the report as JSON instead of text: `schemaVersion` (`1`), `entries`, `skipped`, and `processCheck` (`done` or `unavailable`). Text output shows the detail of each copy, not its reason code.
+
+**Where the repositories come from.** With `--repo`, only those are checked. Otherwise the report starts from the repository that contains the current directory; when the current directory is not inside a repository, from its direct subdirectories that contain `.git`. It always adds the repositories under `~/Workspace/omc-worktrees/` (up to 3 levels down), and the `--scan` results. From each starting point it runs `git worktree list --porcelain`. The first entry is the main working copy, which is never judged. A repository reached from several starting points is reported once. A starting point that is bare or not a repository is listed under `Skipped` and does not stop the report.
+
+**Verdicts.** The first matching rule decides:
+
+| Reason | Verdict | Meaning |
+| --- | --- | --- |
+| `locked` | keep | git reports the copy as locked; the lock reason is shown |
+| `missing` | removable | the directory is gone and its HEAD is reachable from a branch, tag or remote-tracking ref; see the note below |
+| `only_copy_commits` | keep | the copy's commits are on no branch, tag or remote, so only the copy holds them |
+| `current` | keep | the directory the report runs from is inside the copy |
+| `in_use` | keep | a process you can inspect has its working directory in the copy |
+| `team_active` | keep | the copy is under `<omc>/team/<team>/worktrees/` (the OMC state root of the main repository) and its team's state still exists |
+| `contains_worktree` | keep | another known copy, or a team worktree with a `.git` entry, lies inside it |
+| `unreadable` | keep | a git read of the copy failed or took more than 15 s |
+| `operation_in_progress` | keep | a rebase, merge, cherry-pick, revert or bisect is in progress |
+| `dirty` | keep | uncommitted or untracked changes, or a change to a file marked skip-worktree or assume-unchanged (`git status` does not show it); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
+| `submodules` | keep | a submodule is checked out in the copy |
+| `no_base` | keep | no base branch was found; pass `--base` |
+| `not_merged` | keep | not merged into the base, but its commits are on a branch, tag or remote ref |
+| `recent` | keep | merged, but used within `--idle-days` |
+| `local_files` | keep | ignored files or `.omc` content that the main repository does not have (see below) |
+| `merged` | removable | merged into the base |
+
+A copy counts as merged when its HEAD is an ancestor of the base; or it has no merge commit since the base and each of its commits has an equal patch on the base; or its whole change equals one commit on the base that touches the same files. Patches are compared with whitespace, so a commit that differs from the base only in indentation is not merged. The base side is the last 300 base commits after the fork point. A check that fails or times out counts as not merged.
+
+**`local_files`.** Ignored files of the copy that are missing from the main repository or differ from it in bytes, and ignored `.omc/` content that cannot be rebuilt from the repository, such as plans, notes, specifications, and the state of a team or ralph plan. Build and cache names (`node_modules`, `dist`, `build`, `target`, `coverage`, `__pycache__`, `*.log`, `*.pyc` and similar), symbolic links, and tracked `.omc` files do not count. The detail lists up to 5 paths and then `and more`. File contents are never shown.
+
+**Size.** The sum of the file sizes under each existing copy, measured without following symbolic links. Removable copies are measured first. All copies share one 10-second budget; a copy that is not measured shows `size unknown`, and a missing copy shows `-`.
+
+**Missing directories.** For a missing copy the printed command is `git -C <repo> worktree remove <path>`. It removes the entry of that one copy only. Do not use `git worktree prune` for it: prune drops the entries of every missing copy at once.
+
+**Processes.** On Linux the report reads the working directory of each process you can inspect; on macOS it asks `lsof`, with a 5-second limit. On other systems, or when some process could not be listed (on Linux, a process of your own user whose working directory cannot be read; on macOS, lsof printed nothing), `processCheck` is `unavailable` and the report warns that running processes could not be checked. A copy used by a process that was listed is still kept. Close agents that work in a copy before you remove it.
+
+```text
+Repository /srv/app (compared with origin/main as of the last fetch)
+  REMOVABLE  /srv/app-old  1.2 GB  merged into origin/main, last used 21 days ago
+  KEEP       /srv/app-fix  0.9 GB  3 uncommitted or untracked files
+  KEEP       /srv/app-x    1.1 GB  not merged; commits stay on branch feat/x if you remove this copy
+1 copy can be removed (1.2 GB), 2 stay. Nothing was deleted.
+To remove:
+  git -C '/srv/app' worktree remove '/srv/app-old'
+```
+
+Text output has one block per repository that has copies, then skipped repositories, then the summary. Without copies it prints `No extra worktrees found.`. The base is the local ref as it was at your last fetch; the report does not fetch.
+
+**Exit codes.** `0`: report printed, also when repositories were skipped or no copies exist. `2`: usage error: a bad option value, an unknown option, a `--repo` path that is not a directory, or a `--scan` directory that is not one when `--repo` is not given.
 
 ### `omc ci-evidence`
 
@@ -1852,10 +1949,12 @@ OMC_CRON=1 omc cron remove disk
 
 - A job runs a `.sh` or `.py` script from `.omc/cron-scripts/` on the host schedule (crontab on Unix, a scheduled task on Windows, where only `*/N * * * *` and `M H * * *` are accepted). No model takes part unless the job has `--prompt-file`.
 - The script's stdout goes to the notification platforms named with `--platform` (telegram, discord, slack, webhook), or is kept in `.omc/cron/<name>.last.txt` with `--deliver local`. Empty output and a final `{"wakeAgent": false}` line are silent. `add` refuses `deliver notify` without a platform. A failed run (non-zero exit, time limit) is sent as an alert and never wakes a model.
-- A job with `--prompt-file <file.md|file.txt>` (inside `.omc/cron-scripts/`) wakes a read-only model when the script prints output: `claude -p` gets the prompt file as its prompt and the output inside an untrusted-content envelope. Required with it: `--until <iso>`, `--max-usd <n>` (one call) and `--max-total-usd <n>` (all calls of the job). Optional: `--tools` (any subset of `Read,Grep,Glob`, default all three) and `--max-turns` (default 5). Bash, Edit and Write are never granted; `run` checks the tools again, so a `jobs.json` edited by hand cannot grant them.
+- A job with `--prompt-file <file.md|file.txt>` (inside `.omc/cron-scripts/`) wakes a read-only model when the script prints output: `claude -p` gets the prompt file as its prompt and the output inside an untrusted-content envelope. Required with it: `--until <iso>`, `--max-usd <n>` (one call) and `--max-total-usd <n>` (all calls of the job). Optional: `--tools` (any subset of `Read,Grep,Glob`, default all three) and `--max-turns` (default 5). `--model <name>` sets the model of each call (e.g. `haiku`; default: the default model of `claude`); the name must start with a letter or digit and hold at most 100 of `A-Z a-z 0-9 . _ : / @ [ ] -`, and it is not checked against a list, so an unknown name makes the call fail as `failed`. `--allow-silence` lets a model answer of exactly `NOTHING_TO_REPORT` (optionally quoted, bold or with a period) send nothing; without it every answer is sent. The model is told to answer that way only when the flag is set, and a reply that holds the marker inside longer text is sent as text. Do not use `--allow-silence` for a job that watches security (intrusions, leaked keys, failed logins): a silent answer there is not reported to anyone. Bash, Edit and Write are never granted; `run` checks the tools again, so a `jobs.json` edited by hand cannot grant them.
 - The cost of each call is booked in `.omc/cron/<name>.runs.jsonl`. A call reserves `--max-usd` before it starts and keeps the cost claude reports; a call that was killed keeps its reservation. A call that would exceed `--max-total-usd` is not made, and one notice is sent instead. A model call times out after 600 s. Each job runs one at a time: a run that finds the lock held does nothing. After `--until` the job runs nothing, not even its script.
 - A wake job needs `claude` on PATH or `OMC_PROVIDER_CLAUDE_BIN` when it is added; the path found then is stored in the job. The run uses the login of `claude` (`CLAUDE_CODE_OAUTH_TOKEN`, when set in the scheduler's environment, is passed on).
 - The crontab line carries a project id, so the same job name can exist in two projects. Removing a job removes only its own line.
+- Each run is recorded in `.omc/cron/<name>.history.jsonl`: a `started` row, then a `finished` row with one status. `sent` is delivered, `saved` is written by `--deliver local`, `quiet` is no output, `wakeAgent: false`, or a model answer of `NOTHING_TO_REPORT` in a job with `--allow-silence`, `failed` is a failed script, a failed model call or a refusal before the run (`detail` gives the first line), `undelivered` is a notification no platform confirmed, `budget` is a call not made because the total budget would be exceeded, and `skipped` is a run that found the previous one still going. A run with no `finished` row is `running` for its time limit plus 11 minutes, then `interrupted`. The file keeps its last 400 rows. A history write that fails is reported on stderr and does not change the exit code.
+- `omc cron list` shows each job's last run, and a `WARNING` for the scheduled times of the last 7 days before now that had no run, also after the job's `--until`. A time is reported only 120 s after it passed, and no time at or after `--until` is reported. On Windows a `*/N` job has no fixed start time, so its times are every N minutes from its last run (or from when it was added). Missed runs are reported, not repeated. Jobs added before run history keep running the old program path; remove and add them again to record their runs. `omc cron list --json` prints the same data with `lastRun` and `missed` fields.
 - `OMC_PLANS=1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders.
 
 ### `omc board` (opt-in)
@@ -2466,6 +2565,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 
 `omc event-watch` watches git repositories, tmux panes, GitHub, the GitHub status page and websocket subscriptions and sends one notification per change. It is off unless `OMC_EVENT_WATCH=1`; it needs `notifications.enabled` and a platform switch, and its events never take a chat reply or a tmux pane. See [EVENT-WATCH.md](EVENT-WATCH.md) for the events, their ids and the configuration. Event sources: a websocket frame takes the `id` its adapter returns; a pull request reopened after it was closed takes the time it was reopened; a workflow run takes the start of its attempt (`startedAt` from `gh`, `run_started_at` from the webhook); deploy drift reads the registered plugin from `installed_plugins.json`; tmux keyword lines are every new line of the pane sample.
 
+`omc event-rules` saves rules for GitHub events (`add`, `test`, `enable`, `list`, `disable`, `remove`). `test` previews the recent events a rule would match. `add`, `test` and `enable` need `OMC_EVENT_WATCH=1`. In this version an enabled rule starts nothing. See [EVENT-WATCH.md](EVENT-WATCH.md#rules-that-start-an-agent) for the filters, the targets and the limits.
+
 ## Slash Commands
 
 Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The plugin ships command files alongside the skill entrypoints listed above; the commands below list both surfaces. Compatibility keyword modes like `deep-analyze` and `tdd` are prompt-triggered behaviors, not standalone slash commands. OMC's manual compaction helper is plugin-scoped as `/oh-my-claudecode:compact`; bare `/compact` remains Claude Code's native command and is not shadowed by OMC. The helper preserves the user's note and instructs them to run bare `/compact`; OMC does not invoke native compaction itself because Claude Code's built-in `/compact` is not a prompt skill.
@@ -3060,10 +3161,22 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 omc hud                              # Render the current HUD statusline
 OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
+omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
+omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team
 omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)
 OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: that DISPLAY is set; the X server is not probed)
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
+```
+
+### Team History
+
+A closed-team record is written only when `OMC_TEAM_HISTORY=1` is set while the team closes. The same variable must also be set during a scale-down, or the workers it removes are missing from the record. Without it at close, a closed team leaves no record: `omc team list` shows no closed section for the project, and `omc team show <name>` reports that no open or closed team has that name. A record keeps the team name, the workers and their branches, the tasks (up to 200 per team: a title, which is the start of the task text up to 200 characters, the status, the branch and commit, and the outcome), the close reason (`closed_by`) and the close time. Task descriptions and messages are not stored. The title and the outcome are masked like imported text, so a secret in either is replaced by `***`. The 50 newest records of a project are kept.
+
+```bash
+OMC_TEAM_HISTORY=1 omc team shutdown fix-login   # the shutdown writes the record
+omc team list --all                               # open teams, then every closed team of this project
+omc team show fix-login --json                    # one team as JSON
 ```
 
 ### Grade Sessions

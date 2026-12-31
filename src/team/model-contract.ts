@@ -5,19 +5,26 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as 
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
+import { isAllowedLoopbackProxyUrl } from '../utils/ssrf-guard.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
-import type { WorkerLaunchDescriptor } from './types.js';
+import {
+  WORKER_LAUNCH_ENV_NAME_PATTERN,
+  WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH,
+  type WorkerLaunchDescriptor,
+} from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
+import { NO_PROMPT_PAIRS, noPromptDefaults } from '../../scripts/lib/non-interactive-env.mjs';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
   buildContainerRemoveArgv,
   buildContainerRunArgv,
   containerNameFor,
+  containerNoPromptEnv,
   containerRuntimeOfBinary,
   containerRuntimeOfDescriptor,
   readContainerTeamConfig,
@@ -339,6 +346,8 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
       const args = sandbox && profile?.mode !== 'profile'
         ? ['--sandbox', sandbox, '--ask-for-approval', 'never']
         : profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
+      // The update screen takes the first Enter as "Update now", which installs and exits.
+      args.push('-c', 'check_for_update_on_startup=false');
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
@@ -722,6 +731,36 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
   return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, extraFlags, permission, sandbox);
 }
 
+/** The contract's argument list for a model and an effort, with no extra flags and no permission profile. Null when the contract throws. */
+function contractArgs(agentType: CliAgentType, model?: string, effort?: string): string[] | null {
+  try {
+    return getContract(agentType).buildLaunchArgs(model, effort, []);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The model and effort a launch passes to the agent's CLI, read from the contract's own arguments. A value the contract does not
+ * pass, or a contract that refuses it, gives null. The launch reports such a refusal itself.
+ */
+export function launchSelection(
+  agentType: CliAgentType,
+  model?: string,
+  effort?: string,
+): { model: string | null; effort: string | null } {
+  const bare = contractArgs(agentType);
+  const withModel = contractArgs(agentType, model);
+  const withEffort = contractArgs(agentType, undefined, effort);
+  // The model is the last argument of its list: the contract may normalize the name it was given.
+  const modelArgs = bare && withModel && withModel.length > bare.length ? withModel : null;
+  const effortPassed = bare !== null && withEffort !== null && withEffort.length > bare.length;
+  return {
+    model: modelArgs ? (modelArgs[modelArgs.length - 1] ?? null) : null,
+    effort: effortPassed ? (effort ?? null) : null,
+  };
+}
+
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   validateTeamName(config.teamName);
   const contract = getContract(agentType);
@@ -923,6 +962,7 @@ function buildContainerWorkerLaunchDescriptor(
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
+    env: containerNoPromptEnv(env, containerConfig.envNames),
     ...(containerConfig.network ? { network: containerConfig.network } : {}),
     uid,
     gid,
@@ -996,6 +1036,9 @@ export function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunch
     .map((part) => `'${part.replace(/'/g, `'\"'\"'`)}'`)
     .join(' ');
 }
+
+// The git and ssh prompt settings the leader may hold (CLAUDE_ENV_FILE, see scripts/lib/non-interactive-env.mjs). Copied to the worker only with OMC_GIT_NO_PROMPTS=1.
+const NO_PROMPT_ENV_NAMES = NO_PROMPT_PAIRS.map(([name]) => name);
 
 const WORKER_MODEL_ENV_ALLOWLIST = [
   'OMC_STATE_DIR',
@@ -1097,6 +1140,23 @@ export function getWorkerEnv(
   if (env.OMC_AUTO_CHECKPOINT === '0') {
     workerEnv.OMC_AUTO_CHECKPOINT = '0';
   }
+  // With OMC_GIT_NO_PROMPTS=1 the worker's git and ssh do not wait for a person. The leader's own values are copied, even empty ones, and
+  // noPromptDefaults adds the rest. Without the flag the worker gets none of these names, as before.
+  if (env.OMC_GIT_NO_PROMPTS === '1') {
+    for (const key of NO_PROMPT_ENV_NAMES) {
+      const value = env[key];
+      if (typeof value === 'string') {
+        workerEnv[key] = value;
+      }
+    }
+    for (const [key, value] of noPromptDefaults(env)) {
+      workerEnv[key] = value;
+    }
+  }
+  // Team worker reports are off unless the leader sets the switch to exactly 1; any other value leaves the worker without it.
+  if (env.OMC_TEAM_WORKER_REPORTS === '1') {
+    workerEnv.OMC_TEAM_WORKER_REPORTS = '1';
+  }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
     const value = env[key];
@@ -1121,7 +1181,7 @@ export function getWorkerEnv(
       }
     }
     // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
-    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+    if (joinsAccountSession(agentType, env)) {
       for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
         const value = env[key];
         if (typeof value === 'string' && value.length > 0) {
@@ -1144,6 +1204,103 @@ export function getWorkerEnv(
   }
 
   return workerEnv;
+}
+
+/** The passthrough list, the work point switches and the team worker reports switch: a recorded setting reaches a recovered worker as it reached the started one. */
+const LAUNCH_SWITCH_ENV_ALLOWLIST = [
+  'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
+  'OMC_PRESERVE_DIRTY',
+  'OMC_AUTO_CHECKPOINT',
+  'OMC_TEAM_WORKER_REPORTS',
+] as const;
+
+/** Variables that a launch never records, even when a list above would carry them. */
+const UNRECORDED_LAUNCH_ENV_KEYS: ReadonlySet<string> = new Set([
+  'OMC_PROXY_TRANSPARENT',
+]);
+
+/** Every variable name a worker launch reads from the environment, and so every name a record test must clear. */
+export const LAUNCH_ENV_NAMES: readonly string[] = [
+  ...WORKER_MODEL_ENV_ALLOWLIST,
+  ...CLAUDE_WORKER_ENV_ALLOWLIST,
+  ...TRANSPARENT_PROXY_ENV_ALLOWLIST,
+  ...ACCOUNT_SESSION_ENV_ALLOWLIST,
+  ...LAUNCH_SWITCH_ENV_ALLOWLIST,
+  ...UNRECORDED_LAUNCH_ENV_KEYS,
+  'OMC_TEAM_PR_FLOW',
+  'OMC_CLAUDE_CONFIG_DIR',
+];
+
+function hasValue(value: string | undefined): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** Whether a worker takes the lead's account session (ACCOUNT_SESSION_ENV_ALLOWLIST): a Claude worker, and a lead that is the account pool. */
+function joinsAccountSession(agentType: CliAgentType, env: NodeJS.ProcessEnv): boolean {
+  return agentType === 'claude' && env.OMC_ACCOUNT_POOL === 'anthropic';
+}
+
+/** Names listed in OMC_TEAM_WORKER_ENV_PASSTHROUGH that can be environment variable names. */
+function passthroughNames(env: NodeJS.ProcessEnv): string[] {
+  return (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '')
+    .split(',')
+    .map((key) => key.trim())
+    .filter((key) => WORKER_LAUNCH_ENV_NAME_PATTERN.test(key));
+}
+
+/** True when the URL carries no username or password. A value that does not parse as a URL is treated as carrying them. */
+function urlHasNoCredentials(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The launch environment a worker record may keep, as two parts. `stored` holds the values that are safe on disk. `namesOnly` holds the
+ * names of variables whose values stay out of the record: passthrough values, the account gateway header, a base URL with credentials,
+ * and a value over the record limit. A base URL on the loopback port of OMC_ALLOW_LOOPBACK_PROXY_PORT (the transparent proxy or the account
+ * pool's gateway session) is in neither part: that address is not a route the worker can use after a restart, and the session gives it its
+ * token again. The variable lists are the ones getWorkerEnv reads.
+ */
+export function recordableLaunchEnv(
+  agentType: CliAgentType,
+  env: NodeJS.ProcessEnv,
+): { stored: Record<string, string>; namesOnly: string[] } {
+  const passthrough = passthroughNames(env);
+  const namesOnly = new Set<string>(passthrough.filter((key) => hasValue(env[key])));
+  const stored: Record<string, string> = {};
+  const keys: readonly string[] = agentType === 'claude'
+    ? [...WORKER_MODEL_ENV_ALLOWLIST, ...CLAUDE_WORKER_ENV_ALLOWLIST, ...LAUNCH_SWITCH_ENV_ALLOWLIST]
+    : [...WORKER_MODEL_ENV_ALLOWLIST, ...LAUNCH_SWITCH_ENV_ALLOWLIST];
+  for (const key of keys) {
+    const value = env[key];
+    if (!hasValue(value) || UNRECORDED_LAUNCH_ENV_KEYS.has(key) || passthrough.includes(key)) continue;
+    // The reports switch reaches the worker only at 1 (getWorkerEnv), so only 1 is kept on the record.
+    if (key === 'OMC_TEAM_WORKER_REPORTS' && value !== '1') continue;
+    if (key === 'ANTHROPIC_BASE_URL') {
+      if (isAllowedLoopbackProxyUrl(value, loopbackProxyPortOf(env))) continue;
+      if (!urlHasNoCredentials(value)) {
+        namesOnly.add(key);
+        continue;
+      }
+    }
+    if (value.length > WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH) {
+      namesOnly.add(key);
+      continue;
+    }
+    stored[key] = value;
+  }
+  // The gateway header is a credential; it is recorded by name only, and only where getWorkerEnv would pass it to the worker.
+  if (joinsAccountSession(agentType, env) && hasValue(env.ANTHROPIC_CUSTOM_HEADERS)) namesOnly.add('ANTHROPIC_CUSTOM_HEADERS');
+  return { stored, namesOnly: [...namesOnly] };
+}
+
+function loopbackProxyPortOf(env: NodeJS.ProcessEnv): number | undefined {
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT;
+  return raw && /^\d+$/.test(raw) ? Number(raw) : undefined;
 }
 
 export function parseCliOutput(agentType: CliAgentType, rawOutput: string): string {

@@ -12,6 +12,7 @@ The switch is off by default. With it off, no recovery file is written and no pe
   time, permission mode (when the host sends it), model, plugin root, config directory, and the claude host process (its
   pid and start time), the machine id, the host name and the pid namespace (Linux, when readable).
 - `<global state root>/recover/projects.jsonl`: one row per project state root (no duplicates).
+- Nothing for a team worker: when `OMC_TEAM_WORKER` is set, SessionStart writes no record, and an existing record of the same session id keeps its files but loses its host fields, so a live worker is not listed. The team's leader is the session that is resumed.
 - `<omc state root>/state/sessions/<session id>/pending-ask.json` while an `AskUserQuestion` waits for an answer. It is
   removed by the answer (PostToolUse with the same tool use id), by an interrupt (Interrupt hook), or shown once on resume.
 
@@ -19,17 +20,17 @@ The global state root is `OMC_STATE_DIR` when set, otherwise `~/.omc`.
 
 ## What counts as interrupted
 
-A session is listed only when all three hold:
+A session is listed only when both hold:
 
-1. Its run ledger has a start edge with no end edge. The ledger records the watched modes only: `ralph`, `autopilot`,
-   `team` and `ultragoal`, when they are started through the OMC state tools. A session without one of these modes is
-   not listed.
-2. Its mode state for that run is still `active: true`. A mode switched off by a direct write leaves no end edge, so
-   this is read from the state file.
-3. Its recover record names the claude host process, and that process is gone, or its pid now belongs to another program
+1. It has an open mode or an open turn. An open mode: its run ledger has a start edge with no end edge (the ledger records
+   the watched modes only: `ralph`, `autopilot`, `team` and `ultragoal`, when they are started through the OMC state tools),
+   and its mode state for that run is still `active: true` (a mode switched off by a direct write leaves no end edge, so
+   this is read from the state file). An open turn: its turn was started by the UserPromptSubmit hook and no Stop hook
+   ended it (`turn.json`). A session with neither is not listed.
+2. Its recover record names the claude host process, and that process is gone, or its pid now belongs to another program
    (a start time more than five seconds off). A claude host still at the recorded pid always counts as alive. A record without a machine id or host name, a record from another machine (another machine id or host name), or one from another pid namespace is not proof either: the session is not listed. After a restart (same machine id, other boot time) the pid namespace is not compared, and the host start time decides.
 
-A session without proof for the third point is not listed. A running session is not listed, however it was started, but see the exception below
+A session without proof for the second point is not listed. A running session is not listed, however it was started, but see the exception below
 (`claude`, `claude -r`, `claude --continue` or `claude --resume`). The host process is the first ancestor of the
 SessionStart hook whose command is one of the host forms listed below. When none is found, the record is still written, without a host pid,
 and the session is never listed. The one exception is a session resumed by hand without the OMC hooks (for example with `DISABLE_OMC=1`, or with the plugin not loaded): its hooks do not run, so its record keeps the host pid of an earlier start, and it is listed while it runs. The check reads the process table with `ps` (Linux and macOS), run with
@@ -45,19 +46,28 @@ The host process is recognized by its command line: `claude`; `node` or `bun` ru
 omc recover list [--json]
 omc recover resume <session-id...> [--max 10] [--prompt <text>] [--allow-bypass] [--dry-run]
 omc recover auto
+omc recover dismiss <session-id...>
+omc recover dismiss --all
 ```
 
 - `list` shows each interrupted session with its kind and reason. Reason `boot-changed`: the machine restarted after the
   session was last started. Reason `host-exited`: its host process ended in the same boot, for example after a crash or
-  a closed terminal.
+  a closed terminal. A session whose resume failed is shown at the end of its row as `failed: <reason>`. A dismissed session is not shown.
 - `resume` starts `claude --resume <id>` in a detached tmux session named `omc-recover-<first 8 letters or digits of the
   id>`, in the saved directory. It needs `tmux` and `claude` on PATH. The tmux session gets `OMC_RECOVER=1`, so the resumed session records its host again. The plugin root is passed with `--plugin-dir` when
   it is outside the plugin folder of the saved config directory. The saved config directory is set for the resumed session as `CLAUDE_CONFIG_DIR`; with none saved, that variable is removed from its environment. It is taken from `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then the part of the transcript path before its last `/projects/`. A directory derived this way (from `OMC_CLAUDE_CONFIG_DIR` or the transcript) that is `~/.claude` is not saved, so the resume uses the default. The
   bypass-permissions mode is not restored unless `--allow-bypass` is given. Without a recorded bypassPermissions mode, `--allow-bypass` changes nothing. When no permission mode was recorded, the
-  session resumes in the default mode and the output says so.
+  session resumes in the default mode and the output says so. Before tmux starts, `resume` reserves the interruption in
+  `offers.json` (see below); a reservation held by another live process refuses the resume with exit 2.
 - `auto` resumes the sessions with reason `boot-changed`, at most 10 per run; the rest are reported as
   `skipped, over --max 10`. The limit is fixed for `auto`. Sessions with reason `host-exited` are left to `resume`. It
-  needs `OMC_RECOVER=1`. Install it as a user service that runs at login:
+  needs `OMC_RECOVER=1`. It leaves out, with a row on the output, a session whose last activity (the later of the transcript
+  mtime and the `turn.json` mtime) is more than 24 h before the boot (`too old`), or more than 30 minutes older than the newest
+  last activity of its start (`stopped before the restart`). The sessions of one start are those whose recorded boot time differs
+  from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. The newest activity of each start is saved in
+  `<global state root>/recover/age-cutoffs.json` when `auto` runs, so a later `auto` run still applies its cutoff after the newest
+  session of that start has resumed and no longer appears in the scan. A session that leads an active team (its `team-state.json`
+  is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 
 ```
 [Unit]
@@ -79,7 +89,36 @@ main process, which has already exited. Without these two lines systemd stops th
 process in its cgroup, including the tmux server that `resume` started. `omc`, `tmux` and `claude` must be on the PATH of
 the user manager. A user unit may not inherit the shell PATH, so use absolute paths or set `Environment=PATH=...`.
 
+- `dismiss <session-id...>` marks interrupted sessions as dismissed; `dismiss --all` marks every interrupted session. Each
+  prints `<session-id>: dismissed`. A dismissed session leaves `list` and `auto`, and `resume <session-id>` still resumes it.
+  An id that is not an interrupted session exits 2. A session whose interruption another live process holds for a resume is not
+  dismissed: it prints `<session-id>: another process is resuming it; not dismissed`, its reservation stays as it is, and the
+  command exits 2 (with `--all` too). The other sessions are dismissed as usual.
+
 `OMC_RECOVER_BOOT_TIME` (seconds since the epoch) replaces the current boot time. It exists for tests.
+
+## Offers
+
+`<global state root>/recover/offers.json` holds what the operator dismissed and what `resume` reserved or failed. It is changed
+under a file lock. Each entry is one session: `session_id`, `interruption`, `state` (`dismissed`, `reserved` or `failed`), `at`,
+`owner_pid`, `owner_start`, `reason`, and `launching` (`true` from right before tmux starts until the resume is recorded). The `interruption` is the sha256 of the session record's host pid, host start, boot time and
+`hostUnreadable` (`true` or `false`; a record without the field counts as `false`), so a later interruption, which writes a new
+record, is a new offer and is listed again. A record whose unreadable host was cleared after the scan has a new `interruption`, so
+`resume` does not start it a second time.
+
+- A reservation is taken before tmux starts. While the process that took it is alive and the reservation is under ten minutes
+  old, the same interruption cannot be resumed by another process. A reservation whose owner died before tmux started is
+  free at once. A started resume keeps its reservation until the record changes or ten minutes pass, and so does one whose
+  owner died while tmux started the session (`launching`), since the session can be running.
+- `dismiss` does not overwrite a reservation that holds: the entry stays `reserved`, and the session is reported as held. A
+  reservation whose owner was gone before tmux started, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
+- A failed tmux start is recorded as `failed` with its reason. `auto` does not try such an interruption again.
+- The interruption is the one the scan judged: when the session record changes after the scan (a new host, or a cleared
+  one), `resume` reserves nothing, starts nothing and exits 2, and `dismiss` dismisses only the interruption the scan showed,
+  so the changed one is still listed.
+- Entries older than 30 days are dropped when the file is written.
+- A file that does not match this format, including an `at` that is not a readable date, is unreadable: `dismiss`, `resume` and
+  `auto` refuse it and leave it as it is. A field this version does not know is kept on the next write.
 
 ## Kinds
 
@@ -103,9 +142,12 @@ transcript time against the boot time, so this limit stands. The JSON output lis
 ## Exit codes
 
 - `0`: done.
-- `1`: `tmux` or `claude` is not on PATH, or `auto` runs without `OMC_RECOVER=1`.
+- `1`: `tmux` or `claude` is not on PATH, `auto` runs without `OMC_RECOVER=1`, or `offers.json` is unreadable (`resume`, `auto`
+  and `dismiss` refuse; `list` still works and shows every interrupted session). A failed tmux start is also `1`.
 - `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
-  or its saved directory no longer exists.
+  its saved directory no longer exists, another live process holds its reservation, or its session record changed after the
+  scan (nothing is reserved or started). `dismiss` exits 2 for an id that is not an interrupted session, and also when it
+  leaves a session held by another live process (`--all` included).
 - `3`: the session was resumed three times within five minutes. An `operator_required` row is written to
   `<global state root>/recover/resumes.jsonl`; a person decides what to do next.
 

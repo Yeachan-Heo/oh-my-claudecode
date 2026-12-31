@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ProviderStateRecord } from '../../../team/provider-state.js';
 import type { TeamSnapshotV2 } from '../../../team/runtime-v2.js';
-import type { TeamTask } from '../../../team/types.js';
+import type { TeamConfig, TeamTask, WorkerInfo } from '../../../team/types.js';
 
 const runtimeV2Mocks = vi.hoisted(() => ({
   isRuntimeV2Enabled: vi.fn(() => true),
@@ -8,7 +9,7 @@ const runtimeV2Mocks = vi.hoisted(() => ({
 }));
 
 const monitorMocks = vi.hoisted(() => ({
-  readTeamConfig: vi.fn(async () => ({
+  readTeamConfig: vi.fn(async (): Promise<Partial<TeamConfig> | null> => ({
     instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   })),
 }));
@@ -45,6 +46,22 @@ function worker(overrides: Partial<SnapshotWorker> & Pick<SnapshotWorker, 'name'
     assignedTasks: [],
     turnsWithoutProgress: 0,
     unchangedSince: minutesAgo(1),
+    ...overrides,
+  };
+}
+
+function workerInfo(name: string): WorkerInfo {
+  return { name, index: 1, role: 'executor', assigned_tasks: [] };
+}
+
+function providerState(overrides: Partial<ProviderStateRecord>): ProviderStateRecord {
+  return {
+    schema_version: 1,
+    provider: 'codex',
+    source: 'hook',
+    launch_attempt_id: 'attempt-1',
+    state: 'working',
+    updated_at: minutesAgo(2),
     ...overrides,
   };
 }
@@ -173,5 +190,80 @@ describe('teamCommand status attention lines', () => {
     await teamCommand(['status', 'fix-the-bug']);
 
     expect((logSpy.mock.calls.flat() as string[]).filter((line) => line.startsWith('attention '))).toEqual([]);
+  });
+
+  it('prints a provider_state line right after its worker line, with the reason', async () => {
+    const updatedAt = minutesAgo(2);
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: updatedAt }),
+          assignedTasks: ['1'],
+        }),
+        worker({ name: 'worker-2', assignedTasks: ['2'] }),
+      ],
+      [
+        task('1', 'in_progress', { owner: 'worker-1' }),
+        task('2', 'in_progress', { owner: 'worker-2' }),
+      ],
+    ));
+    monitorMocks.readTeamConfig.mockResolvedValueOnce({
+      instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      workers: [workerInfo('worker-1'), workerInfo('worker-2')],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    const lines = logSpy.mock.calls.flat() as string[];
+    const workerIndex = lines.findIndex((line) => line.startsWith('worker=worker-1 '));
+    expect(lines[workerIndex + 1]).toBe(
+      `provider_state worker=worker-1 state=waiting source=hook reason=permission updated_at=${updatedAt}`,
+    );
+    expect(lines[workerIndex + 2]).toMatch(/^worker=worker-2 /);
+    expect(lines.filter((line) => line.startsWith('provider_state '))).toHaveLength(1);
+  });
+
+  it('prints reason=n/a when the provider state gives no reason', async () => {
+    const updatedAt = minutesAgo(2);
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({
+        name: 'worker-1',
+        providerState: providerState({ state: 'working', updated_at: updatedAt }),
+        assignedTasks: ['1'],
+      })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    monitorMocks.readTeamConfig.mockResolvedValueOnce({
+      instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      workers: [workerInfo('worker-1')],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    const lines = logSpy.mock.calls.flat() as string[];
+    expect(lines.filter((line) => line.startsWith('provider_state '))).toEqual([
+      `provider_state worker=worker-1 state=working source=hook reason=n/a updated_at=${updatedAt}`,
+    ]);
+  });
+
+  it('prints no provider_state line for a worker without provider state', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'] })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    monitorMocks.readTeamConfig.mockResolvedValueOnce({
+      instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      workers: [workerInfo('worker-1')],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    const lines = logSpy.mock.calls.flat() as string[];
+    expect(lines.some((line) => line.startsWith('worker=worker-1 '))).toBe(true);
+    expect(lines.filter((line) => line.startsWith('provider_state '))).toEqual([]);
   });
 });

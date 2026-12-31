@@ -257,6 +257,24 @@ const file: GroupFile = {
       docs: 'docs/FEATURES.md#session-pull-request-binding-omc-pr-omc_session_pr',
     },
     {
+      id: 'work-refs',
+      group: 'git',
+      title: 'Warn when two sessions share an issue',
+      summary: 'Tell you when another open session on this computer works on the same issue or pull request.',
+      switch: { kind: 'env', env: 'OMC_WORK_REFS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Saves the issue and pull request numbers of each session, with its folder and process id, in work-refs/ under the global OMC state folder.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/HOOKS.md#work-refs',
+    },
+    {
       id: 'publish',
       group: 'git',
       title: 'Publish a session as a web page',

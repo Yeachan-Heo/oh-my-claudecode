@@ -14,8 +14,11 @@ import {
   executeTeamApiOperation,
   type TeamApiOperation,
 } from '../../team/api-interop.js';
+import { teamApiNextStep } from '../../team/api-next-step.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
 import type { CliAgentType } from '../../team/model-contract.js';
+import type { PreflightFinding, PreflightWorker } from '../../team/start-preflight.js';
+import type { TeamWaitResult } from '../../team/team-wait.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
@@ -26,9 +29,14 @@ import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { canonicalTeamOmcRoot, teamOmcRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
+import { terminalText } from '../../lib/terminal-text.js';
+import { safeRealpath } from '../../lib/safe-realpath.js';
+import type { LocalTeam } from '../../team/local-teams.js';
+import type { TeamClosedBy, TeamHistoryRecord } from '../../team/team-history.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
-const RESERVED_TEAM_SUBCOMMANDS = new Set(['list', 'ls', 'resume', 'logs', 'attach']);
+const RESERVED_TEAM_SUBCOMMANDS = new Set(['resume', 'logs', 'attach']);
+const CLOSED_LIST_LIMIT = 10;
 const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
 const DEFAULT_TEAM_CLI_AGENT_TYPE: CliAgentType = 'claude';
@@ -53,7 +61,10 @@ const TEAM_HELP = `
 Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
+       omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
        omc team shutdown <team-name> [--force]
+       omc team list|ls [--all] [--json]
+       omc team show <team-name|instance-id> [--json]
        omc team api <operation> [--input <json>] [--json]
        omc team api --help
 
@@ -68,6 +79,8 @@ Examples:
   omc team 1:openhands:executor "apply the implementation"
   omc team 2:codex "review auth flow" --new-window
   omc team status fix-failing-tests
+  omc team list
+  omc team show fix-failing-tests
   omc team shutdown fix-failing-tests
   omc team api send-message --input '{"team_name":"my-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"ACK"}' --json
 
@@ -97,6 +110,12 @@ Runtime safety:
   Unverified worker/provider cleanup preserves worktrees and team state. Errors report the outcome and reason/detail; preserved outcomes name affected workers.
   Some failures also write details to stderr.
   Retained paths need later operator or janitor cleanup.
+
+Teams on this computer:
+  list [--all]              Open teams of every project, then the closed teams of this project (10 newest; --all shows all).
+  show <team-name|id>       The status command of an open team, or the record of a closed team.
+  Closed-team records are written only when OMC_TEAM_HISTORY=1 is set when the team closes. Without it
+  nothing is recorded at close, and the closed section of list stays empty.
 
 Roles (optional): architect, executor, planner, analyst, critic, debugger, verifier,
   code-reviewer, security-reviewer, test-engineer, designer, writer, scientist
@@ -914,6 +933,34 @@ function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string
   return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
 }
 
+// Each hint answers a trust or first-run question that omc team does not answer for the user.
+function startupFailureHints(failures: Array<{ reason: string }>): string[] {
+  const hints: string[] = [];
+  if (failures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
+    hints.push(
+      'Claude Code has first-run screens that omc team does not answer for you. '
+      + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
+      + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+      + 'exit Claude Code, then run omc team again.',
+    );
+  }
+  if (failures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
+    hints.push(
+      'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+      + 'Run `claude` once in the repository\'s main folder (a worktree uses the trust of the main checkout; `git worktree list` shows it first), '
+      + 'choose "Yes, I trust this folder", exit Claude Code, then run omc team again.',
+    );
+  }
+  if (failures.some(failure => /codex_workspace_untrusted$/.test(failure.reason))) {
+    hints.push(
+      'Codex asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+      + 'Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`), '
+      + 'choose to trust it, exit Codex, then run omc team again.',
+    );
+  }
+  return hints;
+}
+
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, handOffAutoMergeService } = await import('../../team/runtime-v2.js');
   if (!isRuntimeV2Enabled()) {
@@ -952,7 +999,20 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   // computes. A directory with another state root never releases it.
   const stateRoot = getOmcRoot(replanStateAnchor(cwd));
   const launchStateRoot = canonicalTeamOmcRoot(cwd);
-  const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
+  const { config, plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
+
+  // Before the spend admission, so a refused start reserves nothing. Problems stop the start; the result goes to stderr,
+  // which keeps stdout clean for --json.
+  const { preflightEnabled, preflightInput, preflightWorkers, runTeamStartPreflight, assertNoPreflightProblems, formatPreflight } = await import('../../team/start-preflight.js');
+  let preflightFindings: PreflightFinding[] = [];
+  let preflightWorkerList: PreflightWorker[] = [];
+  if (preflightEnabled(process.env)) {
+    const input = preflightInput(plan);
+    preflightFindings = (await runTeamStartPreflight(input)).findings;
+    preflightWorkerList = preflightWorkers(config, plan);
+    assertNoPreflightProblems(input, preflightFindings, process.env, preflightWorkerList);
+    console.error(formatPreflight(input.workers.length, preflightFindings, process.env, preflightWorkerList));
+  }
   const spend = await admitTeamStartOf(stateRoot, {
     agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
     teamName: launchTeamName,
@@ -1004,9 +1064,13 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
+  const hints = startupFailureHints(startupFailures);
   const ok = startupFailures.length === 0 && autoMergeError === undefined;
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
+  // The team is new, so the leader is told to wait for it, not to poll it.
+  const { teamWaitGuidance } = await import('../../team/leader-nudge-guidance.js');
+  const waitGuidance = teamWaitGuidance(runtime.teamName, false);
 
   const apiKeyHint = workerApiKeyHint(process.env, parsed.agentTypes.slice(0, runtime.config.worker_count));
   if (parsed.json) {
@@ -1020,6 +1084,9 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       tasks: snapshot ? snapshot.tasks : null,
       ok,
       startupFailures,
+      ...(hints.length > 0 ? { hints } : {}),
+      ...(ok ? { next: waitGuidance } : {}),
+      ...(preflightEnabled(process.env) ? { preflight: { findings: preflightFindings }, workers: preflightWorkerList } : {}),
       ...(parsed.autoMerge
         ? {
           autoMerge: autoMergeError !== undefined
@@ -1045,21 +1112,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}${providerError}`);
     }
     printProviderErrorHints(startupFailures.map(failure => failure.providerError));
-    if (startupFailures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
-      console.error(
-        'Claude Code has first-run screens that omc team does not answer for you. '
-        + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
-        + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
-        + 'exit Claude Code, then run omc team again.',
-      );
-    }
-    if (startupFailures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
-      console.error(
-        'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
-        + 'Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", '
-        + 'exit Claude Code, then run omc team again.',
-      );
-    }
+    for (const hint of hints) console.error(hint);
     return;
   }
 
@@ -1071,6 +1124,8 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   if (snapshot) {
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
   }
+  console.log('leader_next_action=wait-for-team');
+  console.log(`leader_guidance=${waitGuidance}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,12 +1139,19 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     const { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
     const { deriveWorkerAttention, formatWorkerAttention } = await import('../../team/worker-attention.js');
+    const { isTeamWaitRunning } = await import('../../team/team-wait.js');
     const snapshot = await monitorTeamV2(teamName, cwd);
     if (!snapshot) {
       console.log(`No team state found for ${teamName}`);
       return;
     }
-    const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snapshot));
+    const now = Date.now();
+    const attention = deriveWorkerAttention(snapshot, { now, stallGraceMs: 0 });
+    const leaderGuidance = deriveTeamLeaderGuidance({
+      ...buildTeamLeaderGuidanceInput(snapshot),
+      attention: attention.length,
+      wait: { teamName, running: await isTeamWaitRunning(teamName, cwd) },
+    });
     const latestLeaderNudge = (await readTeamEventsByType(teamName, 'team_leader_nudge', cwd)).at(-1);
     const { readTeamConfig } = await import('../../team/monitor.js');
     const config = await readTeamConfig(teamName, cwd);
@@ -1100,10 +1162,13 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     if (autoMerge) console.log(autoMerge);
     for (const worker of config?.workers ?? []) {
       console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}`);
+      const providerState = snapshot.workers.find((entry) => entry.name === worker.name)?.providerState;
+      if (providerState) {
+        console.log(`provider_state worker=${worker.name} state=${providerState.state} source=${providerState.source} reason=${providerState.reason ?? 'n/a'} updated_at=${providerState.updated_at}`);
+      }
     }
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} blocked=${snapshot.tasks.blocked} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
-    const now = Date.now();
-    for (const entry of deriveWorkerAttention(snapshot, { now, stallGraceMs: 0 })) {
+    for (const entry of attention) {
       console.log(formatWorkerAttention(entry, now));
     }
     console.log(`leader_next_action=${leaderGuidance.nextAction}`);
@@ -1125,6 +1190,99 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   }
   console.log(`team=${snapshot.teamName} phase=${snapshot.phase}`);
   console.log(`tasks: pending=${snapshot.taskCounts.pending} in_progress=${snapshot.taskCounts.inProgress} completed=${snapshot.taskCounts.completed} failed=${snapshot.taskCounts.failed}`);
+}
+
+// ---------------------------------------------------------------------------
+// Team wait
+// ---------------------------------------------------------------------------
+
+const TEAM_WAIT_USAGE = 'Usage: omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]';
+
+interface TeamWaitArgs {
+  team: string;
+  timeoutMs?: number;
+  silenceMs?: number;
+  json: boolean;
+}
+
+function parseTeamWaitMinutes(value: string | undefined, positive: boolean): number {
+  const minutes = value !== undefined && /^\d+(\.\d+)?$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isFinite(minutes) || (positive && minutes <= 0)) throw new Error(TEAM_WAIT_USAGE);
+  return minutes;
+}
+
+function parseTeamWaitArgs(args: string[]): TeamWaitArgs {
+  let team: string | undefined;
+  let timeoutMs: number | undefined;
+  let silenceMs: number | undefined;
+  let json = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--json') json = true;
+    else if (arg === '--timeout') timeoutMs = parseTeamWaitMinutes(args[++index], true) * 60_000;
+    else if (arg === '--silence') silenceMs = parseTeamWaitMinutes(args[++index], false) * 60_000;
+    else if (team === undefined && !arg.startsWith('--')) team = arg;
+    else throw new Error(TEAM_WAIT_USAGE);
+  }
+  if (team === undefined) throw new Error(TEAM_WAIT_USAGE);
+  return { team, timeoutMs, silenceMs, json };
+}
+
+async function handleTeamWait(args: string[], cwd: string): Promise<void> {
+  let parsed: TeamWaitArgs;
+  try {
+    parsed = parseTeamWaitArgs(args);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
+  let result: TeamWaitResult;
+  try {
+    const { waitForTeam } = await import('../../team/team-wait.js');
+    result = await waitForTeam(parsed.team, cwd, { timeoutMs: parsed.timeoutMs, silenceMs: parsed.silenceMs });
+  } catch (error: unknown) {
+    // An unexpected error is reported like any other failure; no stack trace reaches the user.
+    result = { ok: false, error: { code: 'wait_failed', message: error instanceof Error ? error.message : String(error) } };
+  }
+  const { formatWorkerAttention } = await import('../../team/worker-attention.js');
+  if (!result.ok) {
+    if (parsed.json) console.log(JSON.stringify({ schema_version: '1.0', ok: false, error: result.error }));
+    else console.error(result.error.message);
+    process.exitCode = 1;
+    return;
+  }
+  if (parsed.json) {
+    const workers = result.workers.map((entry) => ({
+      worker: entry.worker,
+      kind: entry.kind,
+      reason: entry.reason,
+      since: entry.since,
+      task_ids: entry.task_ids,
+      new: entry.new,
+    }));
+    console.log(JSON.stringify({
+      schema_version: '1.0',
+      ok: true,
+      team: result.team,
+      instance_id: result.instance_id,
+      reason: result.reason,
+      at: result.at,
+      waited_ms: result.waited_ms,
+      tasks: result.tasks,
+      workers,
+      next: result.next,
+    }));
+    return;
+  }
+  console.log(`team=${result.team} reason=${result.reason} waited=${Math.floor(result.waited_ms / 60_000)}m`);
+  const now = Date.parse(result.at);
+  for (const entry of result.workers) console.log(formatWorkerAttention(entry, now));
+  if (result.tasks) {
+    const counts = result.tasks;
+    console.log(`tasks: total=${counts.total} pending=${counts.pending} blocked=${counts.blocked} in_progress=${counts.in_progress} completed=${counts.completed} failed=${counts.failed}`);
+  }
+  console.log(`next: ${result.next}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,6 +1323,7 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     instanceId,
     force,
     timeoutMs: force ? 0 : 30_000,
+    closedBy: 'command',
   });
   if (shutdown.outcome !== 'cleaned') {
     const detail = shutdown.outcome === 'preserved'
@@ -1173,6 +1332,153 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}`);
   }
   console.log(`Team shutdown complete: ${teamName}`);
+}
+
+// ---------------------------------------------------------------------------
+// Team list and show
+// ---------------------------------------------------------------------------
+
+const CLOSED_BY_TEXT: Record<TeamClosedBy, string> = {
+  command: 'by omc team shutdown',
+  'leader-session-ended': 'the leader session ended',
+  api: 'by the team API',
+  mcp: 'by the MCP team server',
+  'runtime-exit': 'the runtime exited',
+  unknown: 'reason not recorded',
+};
+
+/** Prints through terminalText: names and records come from disk and may hold terminal controls. */
+function printSafe(line: string): void {
+  console.log(terminalText(line));
+}
+
+/** JSON keeps its structure; every string value is made safe like the text output. */
+function safeJson(value: unknown): unknown {
+  if (typeof value === 'string') return terminalText(value);
+  if (Array.isArray(value)) return value.map(safeJson);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeJson(item)]));
+  }
+  return value;
+}
+
+function localTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function describeTasks(record: TeamHistoryRecord): string {
+  const counts = new Map<string, number>();
+  for (const task of record.tasks) counts.set(task.status, (counts.get(task.status) ?? 0) + 1);
+  const parts = [...counts].map(([status, count]) => `${count} ${status}`).join(', ');
+  const total = record.tasks.length + record.tasks_omitted;
+  return `${total} tasks${parts ? `: ${parts}` : ''}`;
+}
+
+function openLine(team: LocalTeam): string {
+  return `  ${team.team_name}  ${team.config.worker_count} workers  since ${localTime(team.created_at)}  ${team.cwd}`;
+}
+
+function closedLine(record: TeamHistoryRecord): string {
+  const reason = CLOSED_BY_TEXT[record.closed_by] ?? CLOSED_BY_TEXT.unknown;
+  return `  ${record.team_name}  ${describeTasks(record)}  closed ${localTime(record.closed_at)} (${reason}${record.forced ? ', forced' : ''})`;
+}
+
+async function handleTeamList(args: string[], cwd: string): Promise<void> {
+  const unknown = args.filter((arg) => arg !== '--all' && arg !== '--json');
+  if (unknown.length > 0) throw new Error(`Unknown option for omc team list: ${unknown.join(' ')}\nUsage: omc team list [--all] [--json]`);
+  const { readLocalTeams } = await import('../../team/local-teams.js');
+  const { listTeamHistory } = await import('../../team/team-history.js');
+  const read = await readLocalTeams({ cwd });
+  // A record of a team that is still open (its shutdown could not finish) is listed only as open.
+  const openIds = new Set(read.teams.map((team) => team.instance_id));
+  const closedAll = listTeamHistory(cwd).filter((record) => !openIds.has(record.instance_id));
+  const closed = args.includes('--all') ? closedAll : closedAll.slice(0, CLOSED_LIST_LIMIT);
+  if (args.includes('--json')) {
+    console.log(JSON.stringify(safeJson({
+      open: read.teams.map((team) => ({
+        instance_id: team.instance_id,
+        team_name: team.team_name,
+        cwd: team.cwd,
+        created_at: team.created_at,
+        worker_count: team.config.worker_count,
+      })),
+      unreadable: read.unreadable,
+      closed,
+      closed_total: closedAll.length,
+    }), null, 2));
+    return;
+  }
+  printSafe('open');
+  if (read.teams.length === 0) printSafe('  none');
+  for (const team of read.teams) printSafe(openLine(team));
+  if (read.unreadable.length > 0) {
+    printSafe('unreadable');
+    for (const entry of read.unreadable) printSafe(`  ${entry.team_name}  ${entry.cwd}  ${entry.reason}`);
+  }
+  if (closedAll.length > 0) {
+    printSafe(closed.length === closedAll.length
+      ? `closed (${closedAll.length})`
+      : `closed (${closed.length} of ${closedAll.length}, --all shows the rest)`);
+    for (const record of closed) printSafe(closedLine(record));
+  }
+}
+
+async function handleTeamShow(args: string[], cwd: string): Promise<void> {
+  const positional = args.filter((arg) => !arg.startsWith('--'));
+  const nameOrId = positional[0];
+  const unknown = args.filter((arg) => arg.startsWith('--') && arg !== '--json');
+  if (!nameOrId || positional.length > 1 || unknown.length > 0) throw new Error('Usage: omc team show <team-name|instance-id> [--json]');
+  const json = args.includes('--json');
+  const { readLocalTeams } = await import('../../team/local-teams.js');
+  const { readTeamHistory } = await import('../../team/team-history.js');
+  const matchingOpen = (await readLocalTeams({ cwd })).teams
+    .filter((team) => team.team_name === nameOrId || team.instance_id === nameOrId);
+  const sameProject = (team: LocalTeam): boolean => safeRealpath(team.cwd) === safeRealpath(cwd);
+  const printOpen = (team: LocalTeam, here: boolean): void => {
+    if (json) {
+      console.log(JSON.stringify(safeJson({ state: 'open', team_name: team.team_name, instance_id: team.instance_id, cwd: team.cwd }), null, 2));
+      return;
+    }
+    const where = here ? '' : ` (run it in ${team.cwd})`;
+    printSafe(`The team is still open: omc team status ${team.team_name}${where}`);
+  };
+  // Order: an open team of this project, the closed record of this project, an open team of another project.
+  const openHere = matchingOpen.find(sameProject);
+  if (openHere) {
+    printOpen(openHere, true);
+    return;
+  }
+  // readTeamHistory returns every match, newest first.
+  const matches = readTeamHistory(cwd, nameOrId);
+  if (matches.length === 0) {
+    const openElsewhere = matchingOpen[0];
+    if (openElsewhere) {
+      printOpen(openElsewhere, false);
+      return;
+    }
+    throw new Error(`No open or closed team named ${nameOrId} in this project.`);
+  }
+  const [newest, ...older] = matches;
+  const olderIds = older.map((record) => record.instance_id);
+  if (json) {
+    console.log(JSON.stringify(safeJson({ state: 'closed', record: newest, older_instance_ids: olderIds }), null, 2));
+    return;
+  }
+  printSafe(`team=${newest.team_name} instance_id=${newest.instance_id} closed=${localTime(newest.closed_at)} closed_by=${newest.closed_by} forced=${String(newest.forced)}`);
+  printSafe(`cwd=${newest.cwd} created=${localTime(newest.created_at)}`);
+  printSafe(`workers: total=${newest.workers.length}`);
+  for (const worker of newest.workers) {
+    printSafe(`  worker=${worker.name} role=${worker.role} provider=${worker.provider ?? 'n/a'} branch=${worker.branch ?? 'n/a'} retired_at=${worker.retired_at ? localTime(worker.retired_at) : 'n/a'}`);
+  }
+  printSafe(`tasks: ${describeTasks(newest)}`);
+  for (const task of newest.tasks) {
+    printSafe(`  task=${task.id} status=${task.status} title=${JSON.stringify(task.title)} worker=${task.worker ?? 'n/a'} branch=${task.branch ?? 'n/a'} commit=${task.commit ?? 'n/a'} completed_at=${task.completed_at ? localTime(task.completed_at) : 'n/a'} outcome=${task.outcome ?? 'n/a'}`);
+  }
+  if (newest.tasks_omitted > 0) printSafe(`  ${newest.tasks_omitted} more tasks are not in the record`);
+  if (older.length > 0) printSafe(`${older.length} older teams with this name: ${olderIds.join(', ')}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1214,15 +1520,22 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
     parsedApi = await parseTeamApiArgs(args);
   } catch (error) {
     if (wantsJson) {
+      const parseFailure = {
+        ok: false as const,
+        operation: 'unknown' as const,
+        error: {
+          code: 'invalid_input',
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+      const parseNext = teamApiNextStep('unknown', parseFailure);
       console.log(JSON.stringify({
         ...jsonBase,
         ok: false,
         command: 'omc team api',
         operation: 'unknown',
-        error: {
-          code: 'invalid_input',
-          message: error instanceof Error ? error.message : String(error),
-        },
+        error: parseFailure.error,
+        ...(parseNext ? { next: parseNext } : {}),
       }));
       process.exitCode = 1;
       return;
@@ -1231,11 +1544,13 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
   }
 
   const envelope = await executeTeamApiOperation(parsedApi.operation, parsedApi.input, cwd);
+  const next = teamApiNextStep(parsedApi.operation, envelope);
   if (parsedApi.json) {
     console.log(JSON.stringify({
       ...jsonBase,
       command: `omc team api ${parsedApi.operation}`,
       ...envelope,
+      ...(next ? { next } : {}),
     }));
     if (!envelope.ok) process.exitCode = 1;
     return;
@@ -1243,9 +1558,11 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
   if (envelope.ok) {
     console.log(`ok operation=${envelope.operation}`);
     console.log(JSON.stringify(envelope.data, null, 2));
+    if (next) console.error(`next: ${next}`);
     return;
   }
   console.error(`error operation=${envelope.operation} code=${envelope.error.code}: ${envelope.error.message}`);
+  if (next) console.error(`next: ${next}`);
   process.exitCode = 1;
 }
 
@@ -1258,6 +1575,7 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
  * Routes:
  *   omc team [N:agent-type] "task"          -> Start team
  *   omc team status <team-name>             -> Monitor
+ *   omc team wait <team-name> [options]     -> Block until the team needs attention
  *   omc team shutdown <team-name> [--force] -> Shutdown
  *   omc team api <operation> [--input] ...  -> Worker CLI API
  */
@@ -1282,6 +1600,18 @@ export async function teamCommand(args: string[]): Promise<void> {
     return;
   }
 
+  // omc team list|ls [--all] [--json] / omc team show <team-name|instance-id> [--json]
+  if (subcommand === 'list' || subcommand === 'ls' || subcommand === 'show') {
+    try {
+      if (subcommand === 'show') await handleTeamShow(args.slice(1), cwd);
+      else await handleTeamList(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (RESERVED_TEAM_SUBCOMMANDS.has(subcommand)) {
     console.error(`Unsupported team command "${subcommand}".`);
     console.log(TEAM_HELP.trim());
@@ -1294,6 +1624,12 @@ export async function teamCommand(args: string[]): Promise<void> {
     const name = args[1];
     if (!name) throw new Error('Usage: omc team status <team-name>');
     await handleTeamStatus(name, cwd);
+    return;
+  }
+
+  // omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
+  if (subcommand === 'wait') {
+    await handleTeamWait(args.slice(1), cwd);
     return;
   }
 

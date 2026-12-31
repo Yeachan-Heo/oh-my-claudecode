@@ -452,6 +452,24 @@ const features: FeatureEntry[] = [
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
+    id: 'team-history',
+    group: 'teams',
+    title: 'Keep a record of closed teams',
+    summary: 'Keep a record of each closed omc team, so that omc team list and show can still explain it.',
+    switch: { kind: 'env', env: 'OMC_TEAM_HISTORY', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each closed team adds one record to the .omc/state/team-history folder of the project. Task descriptions and messages are not stored.',
+      },
+    ],
+    surface: 'cli',
+    needs: [],
+    docs: 'docs/REFERENCE.md#team-history',
+  },
+  {
     id: 'team-custom-providers',
     group: 'teams',
     title: 'Use other AI programs in teams',
@@ -1451,6 +1469,33 @@ const settings: SettingEntry[] = [
     effects: [],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_PREFLIGHT',
+    feature: 'team-runtime',
+    title: 'Check a team before its workers start',
+    summary: 'Refuse a team start that would fail, such as Claude workers under the root account, before any pane opens.',
+    switch: { kind: 'env', env: 'OMC_TEAM_PREFLIGHT', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A team start that the check finds failing is refused before any worker opens.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'off',
+        text: 'With the check off, a Claude worker under root is not refused early; it fails after its pane opens.',
+      },
+    ],
+  },
+  {
+    kind: 'value',
+    name: 'OMC_TEAM_PREFLIGHT_SKIP',
+    feature: 'team-runtime',
+    readByOmc: true,
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS',
     feature: 'team-runtime',
@@ -1539,6 +1584,27 @@ const settings: SettingEntry[] = [
     ],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_TASK_FAILURE_LIMIT',
+    feature: 'team-runtime',
+    title: 'Record failures of team tasks',
+    summary: 'OMC counts each failed team task and writes the limit to the team files. It does not refuse retries yet.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_TEAM_TASK_FAILURE_LIMIT',
+      off: '0',
+      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 0 to 100 in your shell before omc team starts. 0 turns it off; unset or any other value uses 3.',
+    },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each failed task adds its failure to its task file, and the limit is written to config.json and manifest.json at team start.',
+      },
+    ],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_TASK_LEASE_MS',
     feature: 'team-runtime',
@@ -1582,6 +1648,27 @@ const settings: SettingEntry[] = [
         when: 'on',
         mode: 'guarded',
         text: 'Writers too are refused what the profile and host rules do not allow, instead of being asked; the read guard covers only Claude.',
+      },
+    ],
+  },
+  {
+    kind: 'option',
+    name: 'OMC_TEAM_WORKER_REPORTS',
+    feature: 'team-runtime',
+    title: 'Report provider errors of workers',
+    summary: 'When a usage limit or login problem stops a Claude worker, tell the leader and show it in omc team status.',
+    switch: { kind: 'env', env: 'OMC_TEAM_WORKER_REPORTS', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'The error code is written to provider-failure.json in the state folder of the worker, without the error details or the reply, and removed when a later turn ends normally.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'The team leader gets one message about the error; the same error is not reported again for 10 minutes.',
       },
     ],
   },

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
+import type { ProviderStateRecord } from '../provider-state.js';
 import type { TeamTask } from '../types.js';
 import {
   deriveWorkerAttention,
@@ -233,6 +234,22 @@ describe('deriveWorkerAttention', () => {
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
   });
 
+  it('a worker stopped on purpose with an open in_progress task gives no entry, though its provider is dead', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-10', liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true, assignedTasks: ['11'] })],
+      [task('11', 'in_progress', { owner: 'worker-10' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('a worker stopped on purpose gives no silent entry either', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-10', unchangedSince: minutesAgo(40), stoppedOnPurpose: true, assignedTasks: ['11'] })],
+      [task('11', 'in_progress', { owner: 'worker-10' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
   it('a screen unchanged for 29 minutes gives no entry; 30 minutes gives silent', () => {
     const snapshotAt = (minutes: number) =>
       snapshotOf(
@@ -453,6 +470,42 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('not_reporting row: an observed screen change newer than the last status write is the time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-21',
+          stallReason: 'no_work_start_evidence',
+          stallDetail: 'no turn progress',
+          unchangedSince: minutesAgo(5),
+          unchangedObserved: true,
+          status: { state: 'idle', updated_at: minutesAgo(60) },
+          assignedTasks: ['22'],
+        }),
+      ],
+      [task('22', 'pending', { owner: 'worker-21' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.since)).toEqual([minutesAgo(5)]);
+  });
+
+  it('not_reporting row: an observed screen change older than the last status write keeps the status time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-22',
+          stallReason: 'no_work_start_evidence',
+          stallDetail: 'no turn progress',
+          unchangedSince: minutesAgo(30),
+          unchangedObserved: true,
+          status: { state: 'working', updated_at: minutesAgo(10) },
+          assignedTasks: ['23'],
+        }),
+      ],
+      [task('23', 'pending', { owner: 'worker-22' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.since)).toEqual([minutesAgo(10)]);
+  });
+
   // Passes on the previous code too: it pins that no report falls back to the screen time.
   it('not_reporting row: with no report at all, the time is when the screen last changed', () => {
     const snapshot = snapshotOf(
@@ -624,11 +677,136 @@ describe('deriveWorkerAttention', () => {
   });
 });
 
+function providerState(overrides: Partial<ProviderStateRecord>): ProviderStateRecord {
+  return {
+    schema_version: 1,
+    provider: 'codex',
+    source: 'hook',
+    launch_attempt_id: 'attempt-1',
+    state: 'working',
+    updated_at: minutesAgo(2),
+    ...overrides,
+  };
+}
+
+describe('deriveWorkerAttention: provider state', () => {
+  it('waiting row: a waiting worker gets an entry even without an open task', () => {
+    const withReason = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: minutesAgo(3) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(withReason, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'waiting',
+        reason: 'codex is waiting for an answer (permission)',
+        since: minutesAgo(3),
+        task_ids: [],
+        key: `waiting:worker-1:${minutesAgo(3)}`,
+      },
+    ]);
+
+    const withoutReason = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', updated_at: minutesAgo(3) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(withoutReason, { now: NOW }).map((entry) => entry.reason)).toEqual([
+      'codex is waiting for an answer',
+    ]);
+  });
+
+  it('provider_error row: a failed turn with an open task gets the turn text', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded', updated_at: minutesAgo(4) }) })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'provider_error',
+        reason: 'the last codex turn failed (usage_limit_exceeded)',
+        since: minutesAgo(4),
+        task_ids: ['2'],
+        key: `provider_error:worker-2:${minutesAgo(4)}`,
+      },
+    ]);
+  });
+
+  it('provider_error row: a failed turn without an open task gives no entry', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded' }) })],
+      [task('2', 'completed', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('one entry when the recorded provider error and a failed state both exist: the recorded error wins', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-2',
+          assignedTasks: ['2'],
+          providerFailure: { error: 'usage_limit_exceeded', at: minutesAgo(4), launch_attempt_id: 'attempt-1' },
+          providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded', updated_at: minutesAgo(4) }),
+        }),
+      ],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'provider_error',
+        reason: 'the provider returned usage_limit_exceeded',
+        since: minutesAgo(4),
+        task_ids: ['2'],
+        key: 'provider_error:worker-2:usage_limit_exceeded',
+      },
+    ]);
+  });
+
+  it('waiting is checked before blocked: a blocked worker that is also waiting gets the waiting entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          status: { state: 'blocked', reason: 'needs an answer', updated_at: minutesAgo(10) },
+          assignedTasks: ['1'],
+          providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: minutesAgo(3) }),
+        }),
+      ],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
+  });
+
+  it('a working provider state with a still screen is silent, not not_reporting', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-4', unchangedSince: minutesAgo(31), providerState: providerState({ state: 'working' }), assignedTasks: ['5'] })],
+      [task('5', 'in_progress', { owner: 'worker-4' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-4',
+        kind: 'silent',
+        reason: 'no change on screen for 31m',
+        since: minutesAgo(31),
+        task_ids: ['5'],
+        key: 'silent:worker-4',
+      },
+    ]);
+  });
+});
+
 describe('isWorkerDead', () => {
   it('needs provider death, or pane death without a provider that is still alive', () => {
     expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'alive' }))).toBe(false);
     expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'unknown' }))).toBe(true);
     expect(isWorkerDead(worker({ name: 'w', liveness: 'alive', providerLiveness: 'dead' }))).toBe(true);
+  });
+
+  it('a worker stopped on purpose is not dead, whatever its provider reports', () => {
+    expect(isWorkerDead(worker({ name: 'w', providerLiveness: 'dead', stoppedOnPurpose: true }))).toBe(false);
+    expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'unknown', stoppedOnPurpose: true }))).toBe(false);
   });
 });
 

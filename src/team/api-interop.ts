@@ -68,11 +68,12 @@ import {
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
 import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
+import { readWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
 import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { isValidTeamInstanceId } from './types.js';
-import type { RecoverDeadWorkerV2Result, TeamConfig, TeamTaskDelegationPlan } from './types.js';
+import type { RecoverDeadWorkerV2Result, TeamConfig, TeamTaskDelegationPlan, WorkerInfo } from './types.js';
 
 const TEAM_UPDATE_TASK_MUTABLE_FIELDS = new Set(['subject', 'description', 'blocked_by', 'requires_code_change', 'delegation']);
 const TEAM_UPDATE_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'workingDirectory', ...TEAM_UPDATE_TASK_MUTABLE_FIELDS]);
@@ -381,6 +382,7 @@ async function executeTeamCleanupViaRuntime(
   const shutdown = await shutdownTeamV2(teamName, cwd, {
     ...options,
     instanceId,
+    closedBy: 'api',
   });
   if (shutdown.outcome !== 'cleaned') throw new Error(`team_shutdown_${shutdown.outcome}:${shutdown.reason}`);
 }
@@ -560,6 +562,42 @@ const WORKTREE_TRIGGER_STATE_ROOT = '$OMC_TEAM_STATE_ROOT';
 function resolveInstructionStateRoot(_worktreePath: string | null | undefined, cwd?: string, teamName?: string): string {
   if (process.platform === 'win32' && cwd && teamName) return teamStateRoot(cwd, teamName);
   return WORKTREE_TRIGGER_STATE_ROOT;
+}
+
+/** The launch marker is ` [launch:<12 characters>]`; a trigger that would reach this length with it stays as it is. */
+const LAUNCH_MARKER_TRIGGER_LIMIT = 200;
+
+/**
+ * Adds the launch marker to the trigger of a Codex worker whose conversation is not recorded for its current launch attempt.
+ * The marker lands in the rollout, which is how the conversation is found later. Other providers and the leader keep the
+ * trigger as it is.
+ */
+export function withLaunchMarker(trigger: string, worker: WorkerInfo, conversation: WorkerConversation | null): string {
+  const attemptId = worker.launch_attempt_id;
+  if (worker.worker_cli !== 'codex' || !attemptId) return trigger;
+  if (conversation?.launch_attempt_id === attemptId) return trigger;
+  const marked = `${trigger} [launch:${attemptId.slice(0, 12)}]`;
+  return marked.length >= LAUNCH_MARKER_TRIGGER_LIMIT ? trigger : marked;
+}
+
+/**
+ * The mailbox trigger for a worker, with the launch marker where withLaunchMarker asks for it. The conversation is read only
+ * for a Codex worker with a launch attempt. A failed read counts as no recorded conversation, so the message is still sent.
+ */
+async function mailboxTriggerForWorker(
+  teamName: string,
+  worker: WorkerInfo | undefined,
+  trigger: string,
+  cwd: string,
+): Promise<string> {
+  if (!worker || worker.worker_cli !== 'codex' || !worker.launch_attempt_id) return trigger;
+  let conversation: WorkerConversation | null;
+  try {
+    conversation = await readWorkerConversation(teamName, worker.name, cwd);
+  } catch {
+    conversation = null;
+  }
+  return withLaunchMarker(trigger, worker, conversation);
 }
 
 function hasExactText(value: unknown): value is string {
@@ -852,6 +890,14 @@ export async function executeTeamApiOperation(
 
         let message: Awaited<ReturnType<typeof sendDirectMessage>> | null = null;
         const target = await findWorkerDispatchTarget(teamName, toWorker, cwd);
+        const triggerMessage = toWorker === 'leader-fixed'
+          ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
+          : await mailboxTriggerForWorker(
+            teamName,
+            config.workers.find((worker) => worker.name === toWorker),
+            generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+            cwd,
+          );
         const notificationOutcome = await queueDirectMailboxMessage({
           teamName,
           fromWorker,
@@ -859,9 +905,7 @@ export async function executeTeamApiOperation(
           toWorkerIndex: target.workerIndex,
           toPaneId: target.paneId,
           body,
-          triggerMessage: toWorker === 'leader-fixed'
-            ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
-            : generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+          triggerMessage,
           cwd,
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
@@ -903,6 +947,16 @@ export async function executeTeamApiOperation(
             paneId: worker.pane_id,
             instructionStateRoot: resolveInstructionStateRoot(worker.worktree_path, cwd, teamName),
           }));
+        // Triggers are built before the broadcast is queued: the launch marker needs the conversation read, and triggerFor is synchronous.
+        const triggers = new Map<string, string>();
+        for (const recipient of recipients) {
+          triggers.set(recipient.workerName, await mailboxTriggerForWorker(
+            teamName,
+            config.workers.find((worker) => worker.name === recipient.workerName),
+            generateMailboxTriggerMessage(teamName, recipient.workerName, 1, recipient.instructionStateRoot),
+            cwd,
+          ));
+        }
 
         const notificationOutcomes = await queueBroadcastMailboxMessage({
           teamName,
@@ -910,12 +964,11 @@ export async function executeTeamApiOperation(
           recipients,
           body,
           cwd,
-          triggerFor: (workerName) => generateMailboxTriggerMessage(
-            teamName,
-            workerName,
-            1,
-            recipients.find((recipient) => recipient.workerName === workerName)?.instructionStateRoot,
-          ),
+          triggerFor: (workerName) => {
+            const trigger = triggers.get(workerName);
+            if (trigger === undefined) throw new Error(`No mailbox trigger was built for broadcast recipient ${workerName}`);
+            return trigger;
+          },
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
             toWorker: context.request.to_worker,

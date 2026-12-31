@@ -647,4 +647,20 @@ describe("notification outbox", () => {
     expect(script).toContain("drainOutbox");
     expect(script).not.toContain("cli.cjs");
   });
+
+  it("runs the chat worker with relay flush --chat-worker from the CLI bundles and imports chat-outbox elsewhere", () => {
+    const bundle = join(home, "bridge", "cli.cjs");
+    expect(flushChildArgs(pathToFileURL(bundle).href, true)).toEqual([bundle, "relay", "flush", "--chat-worker"]);
+
+    const mcpBundle = join(home, "bridge", "mcp-server.cjs");
+    expect(flushChildArgs(pathToFileURL(mcpBundle).href, true)).toEqual([bundle, "relay", "flush", "--chat-worker"]);
+
+    const dist = join(home, "dist", "notifications", "outbox.js");
+    const [flag, script] = flushChildArgs(pathToFileURL(dist).href, true);
+    expect(flag).toBe("-e");
+    expect(script).toContain(JSON.stringify(new URL("chat-outbox.js", pathToFileURL(dist)).href));
+    expect(script).toContain("runChatOutbox");
+    expect(script).not.toContain("drainOutbox");
+    expect(script).not.toContain("cli.cjs");
+  });
 });

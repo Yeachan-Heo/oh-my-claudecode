@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
 const runtimeV2Mocks = vi.hoisted(() => ({
   isRuntimeV2Enabled: vi.fn(() => true),
@@ -28,8 +31,25 @@ vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
   };
 });
 
+const localTeamsMocks = vi.hoisted(() => ({
+  readLocalTeams: vi.fn(async () => ({ teams: [], unreadable: [] })),
+}));
+
+vi.mock('../../../team/local-teams.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/local-teams.js')>();
+  return {
+    ...actual,
+    readLocalTeams: localTeamsMocks.readLocalTeams,
+  };
+});
+
 vi.mock('../../../agents/utils.js', () => ({
   loadAgentPrompt: agentUtilsMocks.loadAgentPrompt,
+  // Reached from getWorkerEnv -> isReadRoleGuarded -> readOnlyAgentRoles, even under the bypass switch. No role is reported
+  // read-only: that matches the real result for `executor`, the role the start-preflight test uses. `architect` is read-only in
+  // the real agents, but it only starts here under bypass, where read-only has no effect on the assertions.
+  listAgentNames: () => [],
+  parseDisallowedTools: () => undefined,
 }));
 
 vi.mock('../../../team/monitor.js', async (importOriginal) => {
@@ -39,6 +59,12 @@ vi.mock('../../../team/monitor.js', async (importOriginal) => {
     readTeamConfig: monitorMocks.readTeamConfig,
   };
 });
+
+// The start resolves each worker's CLI on this host. A fake path keeps the start independent of which programs the machine has.
+vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../team/cli-detection.js')>(),
+  resolvePreflightBinaryPath: (agentType: string) => ({ path: `/fake/bin/${agentType}` }),
+}));
 
 describe('teamCommand role-only shorthand', () => {
   const originalCwd = process.cwd();
@@ -99,7 +125,48 @@ describe('teamCommand role-only shorthand', () => {
     expect(logSpy.mock.calls.flat().join('\n')).not.toContain('Usage: omc team');
   });
 
-  it.each(['list', 'ls', 'resume', 'logs', 'attach'])(
+  it('lists teams with `list` instead of rejecting it, without starting a team', async () => {
+    const { teamCommand } = await import('../team.js');
+    process.exitCode = 0;
+
+    await teamCommand(['list']);
+
+    expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+    expect(localTeamsMocks.readLocalTeams).toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('Unsupported team command'));
+    expect(process.exitCode).not.toBe(1);
+  });
+
+  it.each([['ls'], ['ls', '--json'], ['ls', '--all']])(
+    'lists teams with `%s` as an alias of list, without starting a team',
+    async (...tokens: string[]) => {
+      const { teamCommand } = await import('../team.js');
+      process.exitCode = 0;
+
+      await teamCommand(tokens);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(localTeamsMocks.readLocalTeams).toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('Unsupported team command'));
+      expect(process.exitCode).not.toBe(1);
+    },
+  );
+
+  it.each([['-a'], ['--bogus']])(
+    'rejects `ls %s` as an unknown list option without starting a team',
+    async (option: string) => {
+      const { teamCommand } = await import('../team.js');
+      process.exitCode = 0;
+
+      await teamCommand(['ls', option]);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Unknown option'));
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
+  it.each(['resume', 'logs', 'attach'])(
     'rejects `%s` instead of starting a team',
     async (subcommand) => {
       const { teamCommand } = await import('../team.js');
@@ -308,9 +375,63 @@ describe('teamCommand role-only shorthand', () => {
     const stderr = errorSpy.mock.calls.flat().join('\n');
     expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:claude_directory_consent_required');
     expect(stderr).toContain('git worktree list');
+    expect(stderr).toContain("Run `claude` once in the repository's main folder");
     expect(stderr).toContain('choose "Yes, I trust this folder"');
     expect(stderr).toContain('then run omc team again');
     expect(process.exitCode).toBe(1);
+  });
+
+  it('tells the user which folder to trust and how to rerun after the Codex workspace trust prompt', async () => {
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:codex:executor', 'reply with exactly: PONG']);
+
+    const stderr = errorSpy.mock.calls.flat().join('\n');
+    expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:codex_workspace_untrusted');
+    expect(stderr).toContain('Run `codex` once in the project folder');
+    expect(stderr).toContain('git worktree list');
+    expect(stderr).toContain('then run omc team again');
+    expect(stderr).not.toContain('Claude Code');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('adds hints to the --json result only when a startup failure has one', async () => {
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:codex:executor', 'reply with exactly: PONG', '--json']);
+
+    const withHint = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
+    expect(withHint.hints).toEqual([expect.stringContaining('Run `codex` once in the project folder')]);
+    expect(process.exitCode).toBe(1);
+
+    logSpy.mockClear();
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_startup_evidence_missing' }],
+    });
+
+    await teamCommand(['1:codex:executor', 'reply with exactly: PONG', '--json']);
+
+    const withoutHint = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
+    expect(withoutHint).not.toHaveProperty('hints');
+    expect(withoutHint.startupFailures).toEqual([{ worker: 'worker-1', reason: 'worker_startup_evidence_missing' }]);
   });
 
   it('prints a claim error line beside a pane-busy startup failure', async () => {
@@ -356,6 +477,44 @@ describe('teamCommand role-only shorthand', () => {
     expect(payload.startupFailures).toEqual([
       { worker: 'worker-1', reason: 'worker_startup_evidence_missing' },
     ]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('gives the leader one next step after a successful start with --json', async () => {
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+    const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { ok: boolean; next?: string };
+    expect(payload.ok).toBe(true);
+    expect(payload.next).toContain('team wait fix-the-bug');
+  });
+
+  it('prints the wait step as leader_next_action and leader_guidance after a successful start', async () => {
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:claude:executor', 'reply with exactly: PONG']);
+
+    const lines = logSpy.mock.calls.flat() as string[];
+    expect(lines).toContain('leader_next_action=wait-for-team');
+    expect(lines.find((line) => line.startsWith('leader_guidance='))).toContain('team wait fix-the-bug');
+  });
+
+  it('gives no next step after a failed start with --json', async () => {
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_startup_evidence_missing' }],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+    const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as Record<string, unknown>;
+    expect(payload.ok).toBe(false);
+    expect(payload).not.toHaveProperty('next');
     expect(process.exitCode).toBe(1);
   });
 
@@ -413,6 +572,78 @@ describe('teamCommand role-only shorthand', () => {
     expect(errorSpy).toHaveBeenCalledWith('leader_worktree_dirty: commit or stash changes before launch');
     expect(logSpy.mock.calls.flat().join('\n')).not.toContain('Usage: omc team');
     expect(process.exitCode).toBe(1);
+  });
+
+  it('refuses the start before any worker when the requires section names a variable no worker gets', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-requires-start-'));
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ requires: { env: ['OMC_TEST_REQUIRED_KEY'] } }));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('OMC_TEST_REQUIRED_KEY', '');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(cwd, 'claude-config'));
+    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:claude:executor', 'reply with exactly: PONG']);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(errorSpy.mock.calls.flat().join('\n')).toContain('OMC_TEST_REQUIRED_KEY is not set.');
+      expect(process.exitCode).toBe(1);
+    } finally {
+      getuid.mockRestore();
+      cwdSpy.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('lists the workers in the JSON start result when OMC_TEAM_PREFLIGHT=1', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-workers-json-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(cwd, 'claude-config'));
+    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+      const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { ok: boolean; workers?: Array<Record<string, unknown>> };
+      expect(payload.ok).toBe(true);
+      expect(payload.workers).toEqual([expect.objectContaining({ name: 'worker-1', agent_type: 'claude', role: 'executor' })]);
+      expect(process.exitCode).toBe(0);
+    } finally {
+      getuid.mockRestore();
+      cwdSpy.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves the workers and preflight keys out of the JSON start result without OMC_TEAM_PREFLIGHT=1', async () => {
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+      const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as Record<string, unknown>;
+      expect(payload.ok).toBe(true);
+      expect(payload).not.toHaveProperty('workers');
+      expect(payload).not.toHaveProperty('preflight');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   describe('grok provider error hints', () => {

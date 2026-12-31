@@ -1,11 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'fs';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { canonicalizeTeamConfigWorkers } from '../worker-canonicalization.js';
 import { awaitWorkerLaunchAcknowledgement, prepareWorkerLaunchAttempt } from '../worker-launch-ack.js';
 import { createTeamInstanceBinding, disposeTeamInstance, reserveTeamInstance } from '../team-instance.js';
-import { teamStateRoot } from '../state-paths.js';
+import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from '../leader-nudge-guidance.js';
+import { deriveWorkerAttention } from '../worker-attention.js';
 import {
   FINAL_DISPOSAL_AUTHORIZATION,
   REPLACEMENT_INSTANCE_ID,
@@ -14,11 +17,28 @@ import {
   fixtureProcessStartIdentity,
 } from './helpers/runtime-v2-monitor-fixture.js';
 
+// Replaces the provider liveness read when set; the real read is used otherwise.
+const providerLiveness = vi.hoisted(() => ({
+  override: null as null | (() => Promise<'alive' | 'dead' | 'unknown'>),
+}));
+
+vi.mock('../worker-provider-liveness.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../worker-provider-liveness.js')>();
+  return {
+    ...actual,
+    getWorkerProviderLiveness: (...args: Parameters<typeof actual.getWorkerProviderLiveness>) =>
+      providerLiveness.override ? providerLiveness.override() : actual.getWorkerProviderLiveness(...args),
+  };
+});
+
 describe('monitorTeamV2 pane-based stall inference', () => {
   let cwd: string;
   const fixture = createMonitorFixture(() => cwd);
   const { mocks, isolateFixtureRoot, writeConfigAndTask } = fixture;
 
+  beforeEach(() => {
+    providerLiveness.override = null;
+  });
   beforeEach(fixture.beforeEach);
   afterEach(fixture.afterEach);
 
@@ -93,6 +113,158 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     expect(snapshot?.workers[0]?.paneState).toBe('busy');
   });
 
+  const providerFailureRecord = (overrides: Record<string, unknown> = {}) => ({
+    schema_version: 1,
+    error: 'rate_limit',
+    error_class: 'transient',
+    launch_attempt_id: null,
+    at: '2026-12-31T10:00:00.000Z',
+    ...overrides,
+  });
+
+  const writeProviderFailure = async (content: string): Promise<void> => {
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await writeFile(join(workerDir, 'provider-failure.json'), content, 'utf-8');
+  };
+
+  const setWorkerLaunchAttempt = async (attemptId: string): Promise<void> => {
+    const configPath = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf-8'));
+    config.workers[0].launch_attempt_id = attemptId;
+    await writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+  };
+
+  it('reports the provider error recorded for an idle worker', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-error-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerFailure).toEqual({
+      error: 'rate_limit',
+      at: '2026-12-31T10:00:00.000Z',
+      launch_attempt_id: null,
+    });
+  });
+
+  it('omits the provider error while the pane shows the worker busy', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-busy-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('pending');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
+      {
+        stdout: args[0] === 'capture-pane'
+          ? 'Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n· Thinking…\n❯ \n'
+          : '',
+        stderr: '',
+      }
+    ));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.paneState).toBe('busy');
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it.each([
+    ['the same launch attempt', 'attempt-a', 'attempt-a', { error: 'rate_limit', at: '2026-12-31T10:00:00.000Z', launch_attempt_id: 'attempt-a' }],
+    ['another launch attempt', 'attempt-b', 'attempt-a', undefined],
+  ])('reads a provider error only for %s', async (_label, workerAttempt, recordedAttempt, expected) => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-attempt-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await setWorkerLaunchAttempt(workerAttempt);
+    await writeProviderFailure(JSON.stringify(providerFailureRecord({ launch_attempt_id: recordedAttempt })));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerFailure).toEqual(expected);
+  });
+
+  it.each([
+    ['invalid JSON', '{"schema_version":1,'],
+    ['an unknown schema version', JSON.stringify(providerFailureRecord({ schema_version: 2 }))],
+    ['an error code outside the contract', JSON.stringify(providerFailureRecord({ error: 'Rate Limit' }))],
+    ['an unparseable timestamp', JSON.stringify(providerFailureRecord({ at: 'soon' }))],
+  ])('ignores a provider-failure file with %s and still returns the snapshot', async (_label, content) => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-malformed-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(content);
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.name).toBe('worker-1');
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it('derives a provider_error attention entry for a worker with an open task', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-attention-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+    const attention = snapshot
+      ? deriveWorkerAttention(snapshot, { now: Date.parse('2026-12-31T10:05:00.000Z') })
+      : null;
+
+    expect(attention).toEqual([{
+      worker: 'worker-1',
+      kind: 'provider_error',
+      reason: 'the provider returned rate_limit',
+      since: '2026-12-31T10:00:00.000Z',
+      task_ids: ['1'],
+      key: 'provider_error:worker-1:rate_limit',
+    }]);
+  });
+
+  it('keeps the dead kind over a recorded provider error', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+    mocks.getWorkerLiveness.mockResolvedValue('dead');
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+    const attention = snapshot
+      ? deriveWorkerAttention(snapshot, { now: Date.parse('2026-12-31T10:05:00.000Z') })
+      : null;
+
+    expect(attention?.map((entry) => entry.kind)).toEqual(['dead']);
+  });
+
+  it('derives no provider_error entry once the worker has no open task', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-closed-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeFile(join(teamStateRoot(cwd, 'demo-team'), 'tasks', '1.json'), JSON.stringify({
+      id: '1',
+      subject: 'Demo task',
+      description: 'Finished before the error',
+      status: 'completed',
+      owner: 'worker-1',
+      created_at: new Date().toISOString(),
+    }), 'utf-8');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+    const attention = snapshot
+      ? deriveWorkerAttention(snapshot, { now: Date.parse('2026-12-31T10:05:00.000Z') })
+      : null;
+
+    expect(attention).toEqual([]);
+  });
   it('flags an idle worker whose earlier output mentions loading', async () => {
     const snapshot = await monitorWithPane(
       'omc-runtime-v2-monitor-loading-',
@@ -317,6 +489,71 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     expect(snapshot?.nonReportingWorkers).not.toContain('worker-1');
   });
 
+  /** Patches the single worker's config row and the team config of the fixture written by writeConfigAndTask. */
+  async function patchTeamConfig(patch: (config: Record<string, unknown> & { workers: Array<Record<string, unknown>> }) => void): Promise<void> {
+    const path = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+    const config = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown> & { workers: Array<Record<string, unknown>> };
+    patch(config);
+    await writeFile(path, JSON.stringify(config, null, 2), 'utf-8');
+  }
+
+  it('does not report a dead provider of a sleeping team as a dead worker to reassign', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-sleep-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const now = new Date().toISOString();
+    await patchTeamConfig(config => {
+      config.sleep = {
+        phase: 'asleep', reason: 'user', owner: { pid: 4242, process_started_at: 'start-a' }, requested_at: now, updated_at: now,
+      };
+    });
+    providerLiveness.override = async () => 'dead';
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerLiveness).toBe('dead');
+    expect(snapshot?.workers[0]?.stoppedOnPurpose).toBe(true);
+    expect(snapshot?.deadWorkers).not.toContain('worker-1');
+    expect(snapshot?.recommendations).not.toContain('Reassign task-1 from dead worker-1');
+  });
+
+  it('does not report a dead provider of a parked worker without a pane as a dead worker to reassign', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-parked-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await patchTeamConfig(config => {
+      const worker = config.workers[0]!;
+      delete worker.pane_id;
+      worker.parked = {
+        pane_id: '%5', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null,
+      };
+    });
+    providerLiveness.override = async () => 'dead';
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.stoppedOnPurpose).toBe(true);
+    expect(snapshot?.deadWorkers).not.toContain('worker-1');
+    expect(snapshot?.recommendations).not.toContain('Reassign task-1 from dead worker-1');
+  });
+
+  it('still reports a dead provider outside any sleep or parked record for reassignment', async () => {
+    // Control for the two tests above: without sleep or parked the dead provider is reported as before.
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-plain-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    providerLiveness.override = async () => 'dead';
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]).not.toHaveProperty('stoppedOnPurpose');
+    expect(snapshot?.deadWorkers).toContain('worker-1');
+    expect(snapshot?.recommendations).toContain('Reassign task-1 from dead worker-1');
+  });
+
   it('aborts a stale expected-instance cycle before mutating the replacement', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-stale-instance-'));
     isolateFixtureRoot(cwd);
@@ -373,6 +610,274 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       .rejects.toMatchObject({ code: 'ENOENT' });
     await expect(readFile(join(teamRoot, 'events.jsonl'), 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  describe('provider state file', () => {
+    const PROVIDER_ATTEMPT_ID = 'attempt-provider-state';
+
+    function providerRecord(state: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        schema_version: 1,
+        provider: 'codex',
+        source: 'hook',
+        launch_attempt_id: PROVIDER_ATTEMPT_ID,
+        state,
+        updated_at: new Date().toISOString(),
+        ...extra,
+      };
+    }
+
+    // The Codex rollout of the launch attempt, in the home of the worker: HOME, which the test sets to the cwd. Each
+    // payload becomes an event_msg record after the first user message, which carries the launch marker.
+    async function writeCodexRollout(payloads: Array<Record<string, unknown>>): Promise<void> {
+      const startedPath = absPath(cwd, TeamPaths.workerLaunchStarted('demo-team', 'worker-1', PROVIDER_ATTEMPT_ID));
+      await mkdir(dirname(startedPath), { recursive: true });
+      await writeFile(startedPath, JSON.stringify({
+        attempt_id: PROVIDER_ATTEMPT_ID,
+        written_at: new Date(Date.now() - 60_000).toISOString(),
+      }), 'utf8');
+      const dir = join(cwd, '.codex', 'sessions', '2026', '12', '31');
+      await mkdir(dir, { recursive: true });
+      const now = new Date().toISOString();
+      const records = [
+        { type: 'session_meta', payload: { id: 'codex-provider', cwd, timestamp: now } },
+        {
+          type: 'event_msg',
+          timestamp: now,
+          payload: { type: 'user_message', message: `[launch:${PROVIDER_ATTEMPT_ID.slice(0, 12)}] Demo task` },
+        },
+        ...payloads.map((payload) => ({ type: 'event_msg', timestamp: now, payload })),
+      ];
+      await writeFile(
+        join(dir, 'rollout-2026-12-31T04-00-00-provider.jsonl'),
+        records.map((record) => JSON.stringify(record)).join('\n') + '\n',
+        'utf8',
+      );
+    }
+
+    // One Codex worker with a launch attempt and, when given, its provider state file.
+    async function monitorCodexWorker(
+      prefix: string,
+      capture: string,
+      options: {
+        state?: Record<string, unknown>;
+        taskStatus?: 'pending' | 'in_progress';
+        assignedTasks?: string[];
+        withoutPane?: boolean;
+        /** The worker's launch env: a known home, even when empty. Without it the worker has no known Codex home. */
+        launchEnv?: Record<string, string>;
+        /** Event payloads of a rollout the worker's conversation lives in; the monitor records it in the background. */
+        rollout?: Array<Record<string, unknown>>;
+      } = {},
+    ) {
+      cwd = await mkdtemp(join(tmpdir(), prefix));
+      isolateFixtureRoot(cwd);
+      await writeConfigAndTask(options.taskStatus ?? 'in_progress', TEAM_INSTANCE_ID, true, 'codex');
+      const configPath = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+      const config = JSON.parse(await readFile(configPath, 'utf8')) as { workers: Array<Record<string, unknown>> };
+      const worker: Record<string, unknown> = { ...config.workers[0], launch_attempt_id: PROVIDER_ATTEMPT_ID };
+      if (options.assignedTasks) worker.assigned_tasks = options.assignedTasks;
+      if (options.withoutPane) delete worker.pane_id;
+      if (options.launchEnv) worker.launch_env = options.launchEnv;
+      config.workers[0] = worker;
+      await writeFile(configPath, JSON.stringify(config), 'utf8');
+      if (options.state) {
+        await writeFile(absPath(cwd, TeamPaths.providerState('demo-team', 'worker-1')), JSON.stringify(options.state), 'utf8');
+      }
+      mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
+        { stdout: args[0] === 'capture-pane' ? capture : '', stderr: '' }
+      ));
+      if (options.rollout) await writeCodexRollout(options.rollout);
+      const { monitorTeamV2 } = await import('../runtime-v2.js');
+      if (!options.rollout) return monitorTeamV2('demo-team', cwd);
+      // The lookup of the rollout runs in the background: the first cycle starts it, a later cycle reads its record.
+      await monitorTeamV2('demo-team', cwd);
+      const recordPath = absPath(cwd, `${TeamPaths.workerDir('demo-team', 'worker-1')}/provider-session.json`);
+      await vi.waitFor(() => expect(existsSync(recordPath)).toBe(true));
+      return monitorTeamV2('demo-team', cwd);
+    }
+
+    it('does not flag a working Codex worker whose pane shows the prompt', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-working-', '› \n', {
+        state: providerRecord('working'),
+      });
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'working', source: 'hook' });
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('reports a choice dialog the hook did not report as waiting', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-choice-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { state: providerRecord('working') },
+      );
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'waiting', reason: 'choice_dialog' });
+      expect(snapshot?.recommendations).toContain(
+        'Investigate worker-1: codex is waiting for an answer (choice_dialog); open its pane',
+      );
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('keeps a worker waiting on a permission question out of the silent list', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-permission-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { state: providerRecord('waiting', { reason: 'permission' }) },
+      );
+      if (!snapshot) throw new Error('monitorTeamV2 returned no snapshot');
+
+      expect(snapshot.nonReportingWorkers).toEqual([]);
+      expect(snapshot.recommendations).toContain(
+        'Investigate worker-1: codex is waiting for an answer (permission); open its pane',
+      );
+      const guidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snapshot));
+      expect(guidance.nextAction).not.toBe('launch-new-team');
+    });
+
+    it('names a waiting worker without a reason, even when it has no task', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-no-task-wait-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { state: providerRecord('waiting'), taskStatus: 'pending', assignedTasks: [] },
+      );
+
+      expect(snapshot?.recommendations).toContain('Investigate worker-1: codex is waiting for an answer; open its pane');
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('returns a waiting worker to working when its pane is busy without a dialog', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-resumed-',
+        '• Running tests (esc to interrupt)\n› \n',
+        { state: providerRecord('waiting', { reason: 'permission' }) },
+      );
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'working' });
+      expect(snapshot?.workers[0]?.providerState).not.toHaveProperty('reason');
+      expect(snapshot?.recommendations).toEqual([]);
+    });
+
+    it.each([
+      ['a background terminal', '› \n  1 background terminal running\n'],
+      ['an interrupt hint', '• Running tests (esc to interrupt)\n› \n'],
+    ])('does not flag an idle record while the pane shows %s', async (_label, capture) => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-busy-idle-', capture, {
+        state: providerRecord('idle'),
+      });
+
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('flags an idle record whose pane shows neither a prompt nor work', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-idle-quiet-', 'loose output\n', {
+        state: providerRecord('idle'),
+      });
+
+      expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+    });
+
+    it('reports a failed turn with its reason and does not flag the silent worker', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-failed-', '› \n', {
+        state: providerRecord('failed', { reason: 'usage_limit_exceeded' }),
+      });
+
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+      expect(snapshot?.recommendations).toContain(
+        'Investigate worker-1: the last codex turn failed (usage_limit_exceeded)',
+      );
+    });
+
+    it('does not name a failed turn for a worker with no task', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-failed-no-task-', '› \n', {
+        state: providerRecord('failed', { reason: 'usage_limit_exceeded' }),
+        taskStatus: 'pending',
+        assignedTasks: [],
+      });
+
+      expect(snapshot?.recommendations.some((line) => line.includes('turn failed'))).toBe(false);
+    });
+
+    it('treats a working record older than the stale window as unknown', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-stale-', '› \n', {
+        state: providerRecord('working', { updated_at: new Date(Date.now() - 11 * 60_000).toISOString() }),
+      });
+
+      expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
+      expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+    });
+
+    it('ignores a state file written for another launch attempt', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-other-attempt-', '› \n', {
+        state: providerRecord('working', { launch_attempt_id: 'attempt-earlier' }),
+      });
+
+      expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
+      expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+    });
+
+    it('reports a failed turn that only the rollout records, with no hook', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-rollout-failed-', '› \n', {
+        launchEnv: {},
+        rollout: [
+          { type: 'task_started', turn_id: 'turn-1' },
+          { type: 'task_complete', turn_id: 'turn-1', error: { codex_error_info: 'usage_limit_exceeded' } },
+        ],
+      });
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({
+        state: 'failed',
+        reason: 'usage_limit_exceeded',
+        source: 'rollout',
+      });
+      expect(snapshot?.recommendations).toContain(
+        'Investigate worker-1: the last codex turn failed (usage_limit_exceeded)',
+      );
+    });
+
+    it('reports a choice dialog over a turn the rollout shows as running, with no hook', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-rollout-choice-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { launchEnv: {}, rollout: [{ type: 'task_started', turn_id: 'turn-2' }] },
+      );
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({
+        state: 'waiting',
+        reason: 'choice_dialog',
+        source: 'rollout',
+      });
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('finds the rollout in the home the worker launched with, not the leader home', async () => {
+      const savedCodexHome = process.env.CODEX_HOME;
+      const leaderHome = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-leader-codex-'));
+      process.env.CODEX_HOME = leaderHome;
+      try {
+        const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-launch-home-', '› \n', {
+          launchEnv: {},
+          rollout: [{ type: 'task_started', turn_id: 'turn-3' }],
+        });
+
+        expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'working', source: 'rollout' });
+      } finally {
+        if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = savedCodexHome;
+        await rm(leaderHome, { recursive: true, force: true });
+      }
+    });
+
+    it('gives a worker without a pane no provider state', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-no-pane-', '› \n', {
+        state: providerRecord('working'),
+        withoutPane: true,
+      });
+
+      expect(snapshot?.workers[0]).toMatchObject({ alive: false });
+      expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
+    });
   });
 
   describe('phase inference with OMC_TEAM_PHASE_STRICT_FAILURES', () => {

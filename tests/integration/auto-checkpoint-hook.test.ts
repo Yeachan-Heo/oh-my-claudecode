@@ -55,6 +55,7 @@ const SWITCHES = [
   'OMC_AUTO_COMMIT',
   'OMC_AUTO_COMMIT_DIRTY',
   'OMC_PRESERVE_DIRTY',
+  'OMC_CHECKPOINT_WARMUP',
   // The hooks look for a run in this project too, and the session that runs the tests can have one.
   'CLAUDE_PROJECT_DIR',
 ];

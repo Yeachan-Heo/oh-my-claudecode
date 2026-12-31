@@ -1008,14 +1008,16 @@ import(targetUrl).then(
 `;
 
 /**
- * git-guardrails.mjs is a no-op when explicitly disabled; skip starting its
- * worker entirely. A team worker under the PR flow (OMC_TEAM_PR_FLOW=1 with
- * OMC_TEAM_WORKER set) has its own enforcement, which git-guardrails.mjs applies
- * whatever OMC_GIT_GUARDRAILS says, so the worker starts then. Returns 0 to exit,
- * or null to run the worker.
+ * git-guardrails.mjs is a no-op when explicitly disabled (OMC_GIT_GUARDRAILS=0); skip
+ * starting its worker entirely. Two cases still start it: a team worker under the PR flow
+ * (OMC_TEAM_PR_FLOW=1 with OMC_TEAM_WORKER set), whose enforcement applies whatever
+ * OMC_GIT_GUARDRAILS says, and the shared checkout guard (OMC_SHARED_CHECKOUT_GUARD=1),
+ * which is independent of OMC_GIT_GUARDRAILS and refuses branch changes on its own.
+ * Returns 0 to exit, or null to run the worker.
  */
 function gitGuardrailsPreCheck() {
   if (process.env.OMC_TEAM_PR_FLOW === '1' && process.env.OMC_TEAM_WORKER) return null;
+  if (process.env.OMC_SHARED_CHECKOUT_GUARD === '1') return null;
   if (process.env.OMC_GIT_GUARDRAILS === '0') return 0;
   return null;
 }
@@ -1120,11 +1122,14 @@ function channelStreamPreCheck(targetPath, env = process.env) {
   return env.OMC_CHANNEL_STREAM ? null : 0;
 }
 
-// stop-failure-record.mjs does nothing unless OMC_JEV_STOP_FAILURE is 1 (the same test the script makes). Returns 0 to exit
-// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only run.cjs itself starts.
+// stop-failure-record.mjs runs when OMC_JEV_STOP_FAILURE is 1 (the same test the script makes), or when a team worker reports its
+// provider error: OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1 (scripts/lib/team-worker-reports.mjs). Returns 0 to
+// exit without starting it, or null to run it. It is registered for StopFailure, so with both off only run.cjs itself starts.
 function stopFailureRecordPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'stop-failure-record.mjs') return null;
-  return String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1' ? null : 0;
+  if (String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1') return null;
+  if (String(env.OMC_TEAM_WORKER ?? '') !== '' && env.OMC_TEAM_WORKER_REPORTS === '1') return null;
+  return 0;
 }
 
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before

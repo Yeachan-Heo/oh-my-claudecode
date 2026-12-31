@@ -16,7 +16,7 @@ import { childEnv } from '../../utils/windows-search.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, chmodSync, statSync, appendFileSync, renameSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { spawn } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import {
@@ -49,6 +49,15 @@ import {
 } from './types.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import {
+  loadsInChild,
+  nextDaemonCode,
+  RUNNING_VERSION,
+  rejectDaemonCode,
+  SERVICE_RESTART_EXIT,
+  serviceUpdate,
+  watchSuccessor,
+} from '../../lib/daemon-code.js';
 import {
   createInitialState,
   getUsageProfileHash,
@@ -112,6 +121,12 @@ const DAEMON_ENV_ALLOWLIST = [
 ] as const;
 
 /**
+ * Variables the code handoff needs: the state location the successor reads, and the switch itself. They reach the
+ * daemon only while OMC_DAEMON_HANDOFF=1.
+ */
+const HANDOFF_ENV_ALLOWLIST = ['OMC_HOME', 'XDG_STATE_HOME', 'OMC_DAEMON_HANDOFF'] as const;
+
+/**
  * Create a minimal environment for daemon child processes.
  * Only includes allowlisted variables to prevent credential leakage.
  */
@@ -120,6 +135,13 @@ export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
+    }
+  }
+  if (handoffEnabled()) {
+    for (const key of HANDOFF_ENV_ALLOWLIST) {
+      if (process.env[key] !== undefined) {
+        env[key] = process.env[key];
+      }
     }
   }
   return env;
@@ -205,6 +227,9 @@ export function readDaemonState(config?: DaemonConfig): DaemonState | null {
     }
     if (state.rateLimitStatus?.weeklyResetsAt) {
       state.rateLimitStatus.weeklyResetsAt = new Date(state.rateLimitStatus.weeklyResetsAt);
+    }
+    if (state.rateLimitStatus?.monthlyResetsAt) {
+      state.rateLimitStatus.monthlyResetsAt = new Date(state.rateLimitStatus.monthlyResetsAt);
     }
     if (state.rateLimitStatus?.nextResetAt) {
       state.rateLimitStatus.nextResetAt = new Date(state.rateLimitStatus.nextResetAt);
@@ -340,8 +365,10 @@ function log(message: string, config: Required<DaemonConfig>): void {
  * Register daemon cleanup handlers for the daemon process.
  * Ensures PID file and state are cleaned up on exit signals.
  */
-function registerDaemonCleanup(config: Required<DaemonConfig>): void {
+function registerDaemonCleanup(config: Required<DaemonConfig>, lifecycle: CodeLifecycle): void {
   const cleanup = () => {
+    // A successor owns the PID and state files now; leave them as it wrote them.
+    if (lifecycle.handedOff) return;
     try {
       removePidFile(config);
     } catch {
@@ -378,10 +405,188 @@ async function panelQuotaPass(config: Required<DaemonConfig>): Promise<void> {
   }
 }
 
+/** Facts about this process's code handoff, shared by the poll loop and its exit cleanup. */
+interface CodeLifecycle {
+  /** A successor polls the panels now; this process must not touch the PID or state files on exit. */
+  handedOff: boolean;
+  /** Version of newer installed code already reported in the log. */
+  announcedVersion: string | null;
+}
+
+/** Whether background daemons may move to newer installed code; the same switch as in lib/daemon-code. */
+function handoffEnabled(): boolean {
+  return process.env.OMC_DAEMON_HANDOFF === '1';
+}
+
+function daemonModulePath(root: string): string {
+  return join(root, 'dist', 'features', 'rate-limit-wait', 'daemon.js');
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
- * Main daemon polling loop
+ * Write the daemon config to a new temp file beside the state file and return its path. Throws
+ * 'Failed to write daemon config file' when the write fails, or when the config cannot be serialized.
  */
-async function pollLoop(config: Required<DaemonConfig>): Promise<void> {
+function writeDaemonConfigFile(cfg: Required<DaemonConfig>): string {
+  // Write config to a temp file to avoid config injection via template string.
+  // This prevents malicious config values from being interpreted as code.
+  const configId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  const configPath = join(dirname(cfg.stateFilePath), `.daemon-config-${configId}.json`);
+  try {
+    writeSecureFile(configPath, JSON.stringify(cfg));
+  } catch {
+    throw new Error('Failed to write daemon config file');
+  }
+  return configPath;
+}
+
+/**
+ * Start a detached daemon that runs `modulePath` with the config file at `configPath`. Returns null when the process has
+ * no PID. Throws when the spawn fails. The config file is removed unless the child started: a started child removes it
+ * when it reads it.
+ */
+function spawnDaemonProcess(modulePath: string, configPath: string, env: NodeJS.ProcessEnv): ChildProcess | null {
+  const moduleUrl = pathToFileURL(modulePath).href;
+  const daemonScript = `
+    import(${JSON.stringify(moduleUrl)}).then(async ({ pollLoopWithConfigFile }) => {
+      await pollLoopWithConfigFile(process.env.OMC_DAEMON_CONFIG_FILE);
+    }).catch((err) => { console.error(err); process.exit(1); });
+  `;
+
+  try {
+    // Use node to run the daemon in background; the caller passes the minimal env.
+    const daemonEnv = {
+      ...childEnv(env),
+      OMC_DAEMON_CONFIG_FILE: configPath,
+    };
+    const child = spawn(process.execPath, ['-e', daemonScript], {
+      detached: true,
+      stdio: 'ignore',
+      cwd: process.cwd(),
+      env: daemonEnv,
+    });
+    // A failed spawn is reported through the missing pid below; without a listener
+    // the 'error' event would be thrown into the caller.
+    child.on('error', () => {});
+    child.unref();
+    if (child.pid) return child;
+  } catch (error) {
+    try { unlinkSync(configPath); } catch { /* ignore cleanup errors */ }
+    throw error;
+  }
+  try { unlinkSync(configPath); } catch { /* ignore cleanup errors */ }
+  return null;
+}
+
+/** Service run: stop with SERVICE_RESTART_EXIT when the service would start newer code that loads. */
+async function takeServiceCode(state: DaemonState, config: Required<DaemonConfig>): Promise<boolean> {
+  const update = await serviceUpdate();
+  if (update === null) return false;
+  if (!(await loadsInChild(daemonModulePath(update.root)))) {
+    rejectDaemonCode(update.version);
+    return false;
+  }
+  log(`OMC ${update.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`, config);
+  writeDaemonState(state, config);
+  process.exit(SERVICE_RESTART_EXIT);
+  return true;
+}
+
+/**
+ * Hand the panels to newer installed code. The state is saved first, so the successor reads every blocked pane. The
+ * successor starts and this process only waits in watchSuccessor, without polling. 'up' and 'stopped' end this process.
+ * 'failed' takes this process's PID and state back and polling goes on. Returns true when this process must stop.
+ *
+ * While both processes are alive, the successor may run its first poll during the wait; this process does no panel work
+ * in that window. The PID is recorded on the state as it is on disk, so this process does not overwrite the successor's
+ * changes. The in-memory state is written back only after the successor has exited, so no blocked pane is lost.
+ */
+async function handOff(
+  state: DaemonState,
+  config: Required<DaemonConfig>,
+  next: { version: string; root: string },
+  lifecycle: CodeLifecycle,
+): Promise<boolean> {
+  const modulePath = daemonModulePath(next.root);
+  if (!(await loadsInChild(modulePath))) {
+    log(`OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`, config);
+    rejectDaemonCode(next.version);
+    return false;
+  }
+  writeDaemonState(state, config);
+  lifecycle.handedOff = true;
+  let child: ChildProcess | null = null;
+  try {
+    child = spawnDaemonProcess(modulePath, writeDaemonConfigFile(config), createMinimalDaemonEnv());
+  } catch (error) {
+    log(`Could not start OMC ${next.version}: ${errorText(error)}`, config);
+  }
+  const pid = child?.pid ?? null;
+  let outcome: 'up' | 'stopped' | 'failed' = 'failed';
+  if (child !== null && pid !== null) {
+    try {
+      writePidFile(pid, config);
+      const onDisk = readDaemonState(config) ?? state;
+      onDisk.pid = pid;
+      writeDaemonState(onDisk, config);
+    } catch (error) {
+      log(`Could not record successor PID ${pid}: ${errorText(error)}`, config);
+    }
+    outcome = await watchSuccessor(child);
+  }
+  if (outcome === 'failed') {
+    lifecycle.handedOff = false;
+    state.pid = process.pid;
+    try {
+      writePidFile(process.pid, config);
+      writeDaemonState(state, config);
+    } catch (error) {
+      log(`Could not restore PID ${process.pid}: ${errorText(error)}`, config);
+    }
+    log(`OMC ${next.version} did not start; staying on ${RUNNING_VERSION}`, config);
+    rejectDaemonCode(next.version);
+    return false;
+  }
+  if (outcome === 'up') {
+    log(`Moved from OMC ${RUNNING_VERSION} to ${next.version} (PID ${process.pid} -> ${pid})`, config);
+  }
+  process.exit(0);
+  return true;
+}
+
+/**
+ * Act on newer installed code before a poll. Returns true when this process must stop polling. A failing check is logged
+ * and polling goes on, so a broken update check never stops the panels.
+ */
+async function takeNewerCode(
+  state: DaemonState,
+  config: Required<DaemonConfig>,
+  detached: boolean,
+  lifecycle: CodeLifecycle,
+): Promise<boolean> {
+  try {
+    if (process.env.OMC_SERVICE === '1') return await takeServiceCode(state, config);
+    const next = nextDaemonCode();
+    if (next === null) return false;
+    if (detached) return await handOff(state, config, next, lifecycle);
+    if (lifecycle.announcedVersion !== next.version) {
+      lifecycle.announcedVersion = next.version;
+      log(`OMC ${next.version} is installed. Restart this process to use it.`, config);
+    }
+    return false;
+  } catch (error) {
+    log(`Code update check failed: ${errorText(error)}`, config);
+    return false;
+  }
+}
+
+/**
+ * Main daemon polling loop. `detached` is true for the background process, which may hand off to newer code.
+ */
+async function pollLoop(config: Required<DaemonConfig>, detached = false): Promise<void> {
   const state = readDaemonState(config) || createInitialState();
   state.isRunning = true;
   state.pid = process.pid;
@@ -390,12 +595,25 @@ async function pollLoop(config: Required<DaemonConfig>): Promise<void> {
     ? state.lastConfirmedLimited
     : !!state.rateLimitStatus?.isLimited;
 
+  const lifecycle: CodeLifecycle = { handedOff: false, announcedVersion: null };
+  if (handoffEnabled()) {
+    state.version = RUNNING_VERSION;
+    writeDaemonState(state, config);
+  } else {
+    // A version an earlier run with the switch on recorded is dropped; the next state write saves that.
+    delete state.version;
+  }
+
   // Register cleanup handlers so PID/state files are cleaned up on exit
-  registerDaemonCleanup(config);
+  registerDaemonCleanup(config, lifecycle);
 
   log('Starting poll loop', config);
 
   while (state.isRunning) {
+    // Newer code is acted on before any panel work, so a process that hands off never polls again.
+    // Every path needs OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
+    if (handoffEnabled() && (await takeNewerCode(state, config, detached, lifecycle))) return;
+
     try {
       const previousProfileHash = state.usageProfileHash;
       const usageProfileHash = getUsageProfileHash();
@@ -617,73 +835,44 @@ export function startDaemon(config?: DaemonConfig): DaemonResponse {
   // Fork a new process for the daemon using dynamic import() for ESM compatibility.
   // The project uses "type": "module", so require() would fail with ERR_REQUIRE_ESM.
   const modulePath = resolveDaemonModulePath(__filename, ['features', 'rate-limit-wait', 'daemon.js']);
-  const moduleUrl = pathToFileURL(modulePath).href;
-  // Write config to a temp file to avoid config injection via template string.
-  // This prevents malicious config values from being interpreted as code.
-  const configId = Date.now().toString(36) + Math.random().toString(36).slice(2);
-  const configPath = join(dirname(cfg.stateFilePath), `.daemon-config-${configId}.json`);
+  let configPath: string;
   try {
-    writeSecureFile(configPath, JSON.stringify(cfg));
+    configPath = writeDaemonConfigFile(cfg);
   } catch {
     return { success: false, message: 'Failed to write daemon config file' };
   }
-
-  const daemonScript = `
-    import(${JSON.stringify(moduleUrl)}).then(async ({ pollLoopWithConfigFile }) => {
-      await pollLoopWithConfigFile(process.env.OMC_DAEMON_CONFIG_FILE);
-    }).catch((err) => { console.error(err); process.exit(1); });
-  `;
-
   try {
-    // Use node to run the daemon in background
-    // Note: Using minimal env to prevent leaking sensitive credentials
-    const daemonEnv = {
-      ...childEnv(createMinimalDaemonEnv()),
-      OMC_DAEMON_CONFIG_FILE: configPath,
-    };
-    const child = spawn(process.execPath, ['-e', daemonScript], {
-      detached: true,
-      stdio: 'ignore',
-      cwd: process.cwd(),
-      env: daemonEnv,
-    });
-    // A failed spawn is reported through the missing pid below; without a listener
-    // the 'error' event would be thrown into the caller.
-    child.on('error', () => {});
-
-    child.unref();
-
-    const pid = child.pid;
-    if (pid) {
-      writePidFile(pid, cfg);
-
-      // Detached children intentionally omit direct OAuth tokens from their environment.
-      const state = scopeStateToCurrentUsageProfile(
-        readDaemonState(cfg) || createInitialState(),
-        getUsageProfileHash(false),
-        dirname(cfg.stateFilePath),
-      );
-      state.isRunning = true;
-      state.pid = pid;
-      state.startedAt = new Date();
-      writeDaemonState(state, cfg);
-
-      return {
-        success: true,
-        message: `Daemon started with PID ${pid}`,
-        state,
-      };
+    const pid = spawnDaemonProcess(modulePath, configPath, createMinimalDaemonEnv())?.pid;
+    if (pid === undefined) {
+      return { success: false, message: 'Failed to start daemon process' };
     }
+    writePidFile(pid, cfg);
 
-    try { unlinkSync(configPath); } catch { /* ignore cleanup errors */ }
-    return { success: false, message: 'Failed to start daemon process' };
+    // Detached children intentionally omit direct OAuth tokens from their environment.
+    const state = scopeStateToCurrentUsageProfile(
+      readDaemonState(cfg) || createInitialState(),
+      getUsageProfileHash(false),
+      dirname(cfg.stateFilePath),
+    );
+    state.isRunning = true;
+    state.pid = pid;
+    state.startedAt = new Date();
+    if (handoffEnabled()) state.version = RUNNING_VERSION;
+    else delete state.version;
+    writeDaemonState(state, cfg);
+
+    return {
+      success: true,
+      message: `Daemon started with PID ${pid}`,
+      state,
+    };
   } catch (error) {
-    // Clean up config file on failure
+    // A start that fails after the spawn leaves the config file behind otherwise.
     try { unlinkSync(configPath); } catch { /* ignore cleanup errors */ }
     return {
       success: false,
       message: 'Failed to start daemon',
-      error: error instanceof Error ? error.message : String(error),
+      error: errorText(error),
     };
   }
 }
@@ -913,5 +1102,5 @@ export async function pollLoopWithConfigFile(configPath: string): Promise<void> 
   // Clean up the temp config file now that we've read it
   try { unlinkSync(configPath); } catch { /* ignore cleanup errors */ }
 
-  await pollLoop(config);
+  await pollLoop(config, true);
 }

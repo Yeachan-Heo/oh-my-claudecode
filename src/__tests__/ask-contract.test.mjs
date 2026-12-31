@@ -12,6 +12,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
+import { setTimeout } from 'node:timers';
 import { fileURLToPath, URL } from 'node:url';
 import { stateWriteTool } from '../tools/state-tools.ts';
 
@@ -226,12 +227,15 @@ describe('AskUserQuestion contract (OMC_ASK_CONTRACT)', () => {
   it('does not notify the user about a refused question', async () => {
     const r = askHook([Q('   ')]);
     expect(r.decision).toBe('deny');
+    // A refused question starts no notify child; the wait only guards a child that would be started late.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
     expect(existsSync(notifiedLog)).toBe(false);
   });
 
-  it('notifies the user about an allowed question', () => {
+  it('notifies the user about an allowed question', async () => {
     expect(askHook(VALID).decision).not.toBe('deny');
-    expect(existsSync(notifiedLog)).toBe(true);
+    // The detached notify child writes the log after the hook has exited: wait for it, the cleanup runs after this.
+    await expect.poll(() => existsSync(notifiedLog), { timeout: 10_000, interval: 25 }).toBe(true);
   });
 
   it('applies no content check when the switch is off', () => {

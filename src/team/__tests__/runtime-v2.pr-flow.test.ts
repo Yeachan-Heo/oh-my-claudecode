@@ -350,6 +350,28 @@ describe('runtime-v2 PR flow wiring', () => {
     expect(manifest.track_record_enabled).toBe(expected);
   });
 
+  // The task failure limit is decided at start and stored in both config.json and manifest.json, like the track-record switch.
+  it('stores the task failure limit from OMC_TEAM_TASK_FAILURE_LIMIT in config.json and manifest.json', async () => {
+    vi.stubEnv('OMC_TEAM_TASK_FAILURE_LIMIT', '5');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const teamName = 'task-failure-limit-5';
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const stateDir = join(cwd, '.omc', 'state', 'team', teamName);
+    const config = JSON.parse(await readFile(join(stateDir, 'config.json'), 'utf8')) as { task_failure_limit?: number };
+    const manifest = JSON.parse(await readFile(join(stateDir, 'manifest.json'), 'utf8')) as { task_failure_limit?: number };
+    expect(config.task_failure_limit).toBe(5);
+    expect(manifest.task_failure_limit).toBe(5);
+  });
+
   // Without config.json the team config is rebuilt from the manifest alone: both readers must keep the switch.
   it('reads the track-record switch from the manifest when config.json is gone', async () => {
     vi.stubEnv('OMC_TEAM_TRACK_RECORD', '1');

@@ -1,8 +1,10 @@
 import chalk from 'chalk';
+import { basename } from 'path';
 import { terminalText } from '../../lib/terminal-text.js';
 import {
   resolveCurrentSearchRoots,
   searchSessionHistory,
+  type SessionHistoryMatch,
   type SessionHistorySearchReport,
 } from '../../features/session-history-search/index.js';
 import { listPullRequestBindings, requireSessionPrSwitch } from '../../features/session-pr/store.js';
@@ -32,6 +34,18 @@ function formatTimestamp(timestamp?: string): string {
   return Number.isNaN(parsed.getTime()) ? timestamp : parsed.toISOString();
 }
 
+const SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The line with the command that returns to the session of a hit, or null when no command can. */
+function returnLine(result: SessionHistoryMatch): string | null {
+  const archived = result.sourceType === 'session-archive';
+  if (!archived && result.sourceType !== 'project-transcript') return null;
+  const fileId = basename(result.sourcePath).replace(/\.jsonl(?:\.gz)?$/, '');
+  const id = [fileId, result.sessionId].find((value) => SESSION_UUID.test(value));
+  if (id === undefined) return null;
+  return archived ? `   Open: omc session open ${id}` : `   Resume: claude --resume ${id}`;
+}
+
 export function formatSessionSearchReport(report: SessionHistorySearchReport): string {
   if (report.totalMatches === 0) {
     return [
@@ -54,6 +68,8 @@ export function formatSessionSearchReport(report: SessionHistorySearchReport): s
     }
     lines.push(`   ${terminalText(result.excerpt)}`);
     lines.push(`   ${chalk.gray(`${terminalText(result.sourcePath)}:${result.line}`)}`);
+    const command = returnLine(result);
+    if (command !== null) lines.push(command);
     lines.push('');
   });
 

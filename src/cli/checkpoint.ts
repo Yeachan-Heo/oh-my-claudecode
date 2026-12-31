@@ -77,7 +77,8 @@ export function checkpointCommand(): Command {
     .option('--label <text>', 'Human-readable label', 'manual')
     .action((options: { label: string }) => {
       try {
-        const id = createCheckpoint(process.cwd(), options.label);
+        // Same time limit as the background warm-up of a timed-out automatic snapshot, which this command is suggested for.
+        const id = createCheckpoint(process.cwd(), options.label, { gitTimeoutMs: 5 * 60_000 });
         console.log(
           `Checkpoint ${chalk.bold(id)} created${options.label ? ` (${options.label})` : ''}.`,
         );

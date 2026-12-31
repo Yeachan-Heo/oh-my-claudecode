@@ -18,6 +18,7 @@ import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './
 import { clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
@@ -2263,6 +2264,23 @@ function batchCollectMessage(directory) {
   return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
 }
 
+// The notes about background daemons that still run code from before the update. Shown at most once per 24 h: the time of the
+// last showing is kept in the global state. A write error throws to the caller, which adds no note.
+const DAEMON_RESTART_NOTICE_MS = 24 * 60 * 60 * 1000;
+function daemonRestartNotes(notes, now = Date.now()) {
+  if (notes.length === 0) return [];
+  const file = getGlobalOmcStatePath('daemon-restart-notice.json');
+  try {
+    const shownAt = Date.parse(JSON.parse(readFileSync(file, 'utf-8')).shownAt);
+    if (Number.isFinite(shownAt) && now - shownAt >= 0 && now - shownAt < DAEMON_RESTART_NOTICE_MS) return [];
+  } catch {
+    // No notice shown yet, or the record is unreadable: show the notes.
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ shownAt: new Date(now).toISOString() }));
+  return notes;
+}
+
 // Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
 // the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
 // final context. Without the media group nothing is forked and the result is null.
@@ -2556,6 +2574,22 @@ function clearSessionAdvisories(configDir, sessionId) {
   }
 }
 
+// Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs). The switch is read here, before any module loads, so with the
+// switch off no file is loaded. The rule is the one of memoryHistoryOn in that module. Best-effort: a failure never changes the hook's
+// output or exit code, and the detached child of a hook writes nothing.
+async function recordMemoryHistoryAtStart(directory, sessionId) {
+  if (process.env.OMC_MEMORY_HISTORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const { nativeMemoryDir } = await import(pathToFileURL(join(__dirname, 'lib', 'native-memory-dir.mjs')).href);
+    const memoryDir = nativeMemoryDir(process.env.CLAUDE_PROJECT_DIR || directory);
+    if (!memoryDir) return;
+    const { recordMemoryChanges } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-history.mjs')).href);
+    recordMemoryChanges({ memoryDir, sessionId, event: 'start' });
+  } catch {
+    // best-effort: session start goes on
+  }
+}
+
 async function main() {
   // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
@@ -2593,6 +2627,16 @@ async function main() {
       clearSessionAdvisories(configDir, deltaSessionId);
     }
     const directory = validateCwd(rawDirectory);
+    // A team worker records the conversation it runs in, so a recovery can reopen it (scripts/lib/worker-conversation.mjs). Outside a team
+    // nothing is loaded or written, and a failure here never stops the start.
+    if (process.env.OMC_TEAM_WORKER) {
+      try {
+        const { recordWorkerConversation } = await import(pathToFileURL(join(__dirname, 'lib', 'worker-conversation.mjs')).href);
+        recordWorkerConversation({ data, env: process.env, hostPid: resolveHostPid(process.env) });
+      } catch {
+        // never breaks the start
+      }
+    }
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
     // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either. The hand-over has its own limit:
     // past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.
@@ -2682,6 +2726,7 @@ async function main() {
           observationSessionStart(await resolveOmcStateRoot(rawDirectory), data.source, noWorkspaceSessionId);
         } catch { /* best-effort: session start goes on */ }
       }
+      await recordMemoryHistoryAtStart(rawDirectory, noWorkspaceSessionId);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
       const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired].filter(Boolean).join('\n'));
@@ -2762,6 +2807,7 @@ async function main() {
       // Recovery records are advisory: never break session start on a write error.
     }
     observationSessionStart(omcRoot, data.source, sessionId);
+    await recordMemoryHistoryAtStart(directory, sessionId);
     // Only a main session starts it: after /clear or compaction, or in a subagent or worker, nothing starts. An off-record session sends
     // nothing out, and the rebuild sends transcripts to a model.
     if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) startAutoMemoryInBackground(directory, sessionId, omcRoot);
@@ -3368,6 +3414,24 @@ ${framed}
           projectPath: directory,
           timestamp: new Date().toISOString(),
         });
+
+        // Background daemons (off unless OMC_DAEMON_HANDOFF=1): this plugin's code is announced for the daemons to move to, and
+        // the notes about daemons still on older code are shown. Without the switch the module is not imported and nothing is written.
+        if (process.env.OMC_DAEMON_HANDOFF === '1') {
+          const daemonCode = await import(pathToFileURL(join(pluginRoot, 'dist', 'lib', 'daemon-code.js')).href).catch(() => null);
+          if (daemonCode !== null) {
+            try {
+              if (daemonCode.codeSource(pluginRoot).startsWith('plugin:')) daemonCode.announceDaemonCode(pluginRoot);
+            } catch {
+              // The announcement is advisory: never break session start on it.
+            }
+            try {
+              userMessages.push(...daemonRestartNotes(daemonCode.unversionedDaemons()));
+            } catch {
+              // The notes are advisory: never break session start on them.
+            }
+          }
+        }
 
         // Start reply listener daemon if notification reply config is available
         try {

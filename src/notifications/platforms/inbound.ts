@@ -87,7 +87,7 @@ export function readAllowFile(path: string): string[] {
 }
 
 /** IRC nicks are case-insensitive, so the sender compare ignores case on that platform only. */
-function senderKey(platform: string, senderId: string): string {
+export function senderKey(platform: string, senderId: string): string {
   return platform === "irc" ? senderId.toLowerCase() : senderId;
 }
 

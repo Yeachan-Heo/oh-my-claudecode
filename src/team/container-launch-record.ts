@@ -1,10 +1,11 @@
 /**
  * Host-private record of the launches built for container workers. config.json sits in the team state root,
- * which every worker container can write, so a persisted descriptor is run again only when it is the one the
- * host recorded here, outside every mount.
+ * which every worker container can write, so a persisted descriptor is run again only when the host recorded it here,
+ * outside every mount. A record holds one digest per line: the launch recorded last, and optionally the launch it
+ * replaces, which stays accepted until the next record.
  */
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { containerRuntimeOfBinary, resolveExecutionBackend } from './container-launch.js';
@@ -23,20 +24,42 @@ function launchDigest(descriptor: WorkerLaunchDescriptor): string {
   return sha256Hex(JSON.stringify([descriptor.binary, ...descriptor.args]));
 }
 
+/**
+ * Replaces the record of one worker with the launch, and with `alsoAccept` when given. The record is written under a
+ * temporary name in the same directory and renamed over the record, so an interrupted write leaves the previous record whole.
+ */
 export function recordContainerLaunch(
   cwd: string,
   teamName: string,
   workerName: string,
   descriptor: WorkerLaunchDescriptor,
+  alsoAccept?: WorkerLaunchDescriptor,
 ): void {
   const dir = containerLaunchRecordDir(cwd, teamName);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, sha256Hex(workerName)), launchDigest(descriptor), { mode: 0o600 });
+  const record = join(dir, sha256Hex(workerName));
+  const first = launchDigest(descriptor);
+  const second = alsoAccept === undefined ? undefined : launchDigest(alsoAccept);
+  const digests = second === undefined || second === first ? [first] : [first, second];
+  const temp = `${record}.${process.pid}.tmp`;
+  try {
+    const fd = openSync(temp, 'w', 0o600);
+    try {
+      writeFileSync(fd, digests.join('\n'));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, record);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 /**
  * Throws unless a persisted descriptor may be run again. A team with container launches, a container backend
- * in this process, or a descriptor that names a container runtime requires the recorded launch of this worker:
+ * in this process, or a descriptor that names a container runtime requires a launch recorded for this worker:
  * the file could otherwise name any host program, or `run` options that hand the host to the container.
  */
 export function assertHostRecordedLaunch(
@@ -52,7 +75,7 @@ export function assertHostRecordedLaunch(
     || existsSync(dir);
   if (!required) return;
   const record = join(dir, sha256Hex(workerName));
-  if (!existsSync(record) || readFileSync(record, 'utf8') !== launchDigest(descriptor)) {
+  if (!existsSync(record) || !readFileSync(record, 'utf8').split('\n').includes(launchDigest(descriptor))) {
     throw new Error(`team_container_launch_unrecorded: ${teamName}/${workerName}`);
   }
 }

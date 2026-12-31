@@ -1,10 +1,11 @@
 import type { TeamSnapshotV2 } from './runtime-v2.js';
+import type { ProviderStateRecord } from './provider-state.js';
 
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 type SnapshotTasks = TeamSnapshotV2['tasks'];
 type SnapshotTask = SnapshotTasks['items'][number];
 
-export type WorkerAttentionKind = 'dead' | 'provider_error' | 'blocked' | 'not_reporting' | 'silent';
+export type WorkerAttentionKind = 'dead' | 'waiting' | 'provider_error' | 'blocked' | 'not_reporting' | 'silent';
 
 export interface WorkerAttention {
   worker: string;
@@ -22,7 +23,9 @@ const MINUTE_MS = 60_000;
 const REASON_MAX_LENGTH = 300;
 const OPEN_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
 
+/** A worker stopped on purpose by a sleep or a parked record is not dead, whatever its provider reports. */
 export function isWorkerDead(worker: SnapshotWorker): boolean {
+  if (worker.stoppedOnPurpose) return false;
   return worker.providerLiveness === 'dead' || (worker.liveness === 'dead' && worker.providerLiveness !== 'alive');
 }
 
@@ -61,17 +64,25 @@ function lastStatusMs(worker: SnapshotWorker, now: number): number | null {
   return Number.isNaN(time) ? null : Math.min(time, now);
 }
 
+/** The provider's reason in parentheses, or nothing when the state gives none. */
+function reasonSuffix(state: ProviderStateRecord): string {
+  return state.reason ? ` (${state.reason})` : '';
+}
+
 function attentionFor(
   worker: SnapshotWorker,
   tasks: SnapshotTasks,
   timing: { now: number; silenceMs: number; stallGraceMs: number },
 ): WorkerAttention | null {
+  // A stopped worker is neither dead, blocked, silent nor not reporting: it is stopped on purpose.
+  if (worker.stoppedOnPurpose) return null;
   const { now, silenceMs, stallGraceMs } = timing;
   const open = openTasks(worker, tasks).map((task) => task.id);
   const workable = workableTaskIds(worker, tasks);
   // NaN when the screen has no valid unchangedSince; every comparison below is then false.
   const unchangedSince = textOrNull(worker.unchangedSince);
   const idleMs = unchangedSince === null ? Number.NaN : now - Date.parse(unchangedSince);
+  const providerState = worker.providerState;
 
   if (isWorkerDead(worker) && open.length > 0) {
     return {
@@ -81,6 +92,43 @@ function attentionFor(
       since: unchangedSince,
       task_ids: open,
       key: `dead:${worker.name}:${open.join(',')}`,
+    };
+  }
+
+  // Reported with or without an open task: the provider is stuck on a question the leader must answer.
+  if (providerState?.state === 'waiting') {
+    return {
+      worker: worker.name,
+      kind: 'waiting',
+      reason: `${providerState.provider} is waiting for an answer${reasonSuffix(providerState)}`,
+      since: providerState.updated_at,
+      task_ids: open,
+      key: `waiting:${worker.name}:${providerState.updated_at}`,
+    };
+  }
+
+  // The recorded error wins over a failed provider state: it names the error and keeps the entry it had before.
+  if (worker.providerFailure && open.length > 0) {
+    const { error, at } = worker.providerFailure;
+    return {
+      worker: worker.name,
+      kind: 'provider_error',
+      reason: `the provider returned ${error}`,
+      since: at,
+      task_ids: open,
+      key: `provider_error:${worker.name}:${error}`,
+    };
+  }
+
+  // Without a recorded error, a failed turn is reported with the same provider_error kind.
+  if (providerState?.state === 'failed' && open.length > 0) {
+    return {
+      worker: worker.name,
+      kind: 'provider_error',
+      reason: `the last ${providerState.provider} turn failed${reasonSuffix(providerState)}`,
+      since: providerState.updated_at,
+      task_ids: open,
+      key: `provider_error:${worker.name}:${providerState.updated_at}`,
     };
   }
 
@@ -102,14 +150,18 @@ function attentionFor(
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       // Stale reports use the screen clock: a heartbeat-only refresh does not move
       // unchangedSince (the runtime-v2 digest leaves out last_turn_at), so report times
-      // are not used here. Other reasons keep the time of the last status write.
+      // are not used here. Other reasons keep the time of the last status write, unless
+      // the screen change was observed between two reads and is newer than that write.
       const lastReport =
         worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker, now);
       return {
         worker: worker.name,
         kind: 'not_reporting',
         reason: textOrNull(worker.stallDetail) ?? worker.stallReason,
-        since: lastReport === null ? unchangedSince : new Date(lastReport).toISOString(),
+        since:
+          lastReport === null || (worker.unchangedObserved === true && Date.parse(unchangedSince) > lastReport)
+            ? unchangedSince
+            : new Date(lastReport).toISOString(),
         task_ids: taskIds,
         key: `not_reporting:${worker.name}:${worker.stallReason}`,
       };
@@ -130,7 +182,7 @@ function attentionFor(
   return null;
 }
 
-/** At most one entry per worker, chosen in the order dead, blocked, not_reporting, silent. */
+/** At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, not_reporting, silent. */
 export function deriveWorkerAttention(
   snapshot: Pick<TeamSnapshotV2, 'workers' | 'tasks'>,
   options: { now?: number; silenceMs?: number; stallGraceMs?: number } = {},

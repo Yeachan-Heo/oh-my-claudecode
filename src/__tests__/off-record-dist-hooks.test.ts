@@ -125,23 +125,29 @@ async function waitForCalls(count: number, ms: number): Promise<void> {
 }
 
 describe('off-record sessions and the hooks that load the dist notification module', () => {
-  it('PreToolUse AskUserQuestion sends no notification for an off-record session', () => {
+  it('PreToolUse AskUserQuestion sends no notification for an off-record session', async () => {
     switchOff();
     const run = runAskUserQuestion(true);
     expect(run.status).toBe(0);
+    // A child started late would write its call after the hook exits: allow for that before asserting none.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
     expect(notifyCalls()).toEqual([]);
   }, 60_000);
 
-  it('control: PreToolUse AskUserQuestion notifies when the session is not off-record', () => {
+  it('control: PreToolUse AskUserQuestion notifies when the session is not off-record', async () => {
     const run = runAskUserQuestion(true);
     expect(run.status).toBe(0);
+    // The detached child that sends the notice writes its call after the hook has exited: wait for that write.
+    await waitForCalls(1, 10_000);
     expect(notifyCalls().map((call) => call.event)).toEqual(['ask-user-question']);
   }, 60_000);
 
-  it('control: the marker is ignored when the off-record switch is unset', () => {
+  it('control: the marker is ignored when the off-record switch is unset', async () => {
     switchOff();
     const run = runAskUserQuestion(false);
     expect(run.status).toBe(0);
+    // The detached child that sends the notice writes its call after the hook has exited: wait for that write.
+    await waitForCalls(1, 10_000);
     expect(notifyCalls().map((call) => call.event)).toEqual(['ask-user-question']);
   }, 60_000);
 

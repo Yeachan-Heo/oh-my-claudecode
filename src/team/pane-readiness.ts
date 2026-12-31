@@ -218,11 +218,13 @@ function claudeTrustQuestionStartsAt(lines: readonly string[], index: number): b
 // bypass warning and the renderer offer after it (recorded on 2.1.328). Only
 // the Claude startup wait reads them; every other pane reader sees what it saw
 // before them. 'claude_startup_dialog_unidentified' is a dialog whose choices
-// are off screen or not drawn yet.
+// are off screen or not drawn yet. 'claude_resume_choice' is the "Resume this
+// conversation?" offer for a long saved conversation.
 export type ClaudeStartupDialogKind =
   | 'claude_onboarding'
   | 'claude_bypass_permissions'
   | 'claude_fullscreen_renderer'
+  | 'claude_resume_choice'
   | 'claude_startup_dialog_unidentified';
 export type ClaudeDialogKind = 'claude_directory' | 'claude_bypass_permissions' | 'claude_fullscreen_renderer';
 
@@ -275,6 +277,7 @@ const CLAUDE_CHOICES: readonly string[] = [
 ];
 
 const squeeze = (text: string) => text.replace(/\s+/g, '');
+const squeezeFramed = (text: string) => squeeze(text.replace(/[│┃║▌▐▏▕╎┆┊]/gu, ''));
 
 // A line the ready detector reads as an input prompt can instead be a dialog
 // choice focused with ❯ (a theme choice also with ✔), wrapped over the next
@@ -345,10 +348,66 @@ function claudeTrustDialogDrawing(lines: readonly string[]): boolean {
   return after.length === 0 && /^(?:❯\s*)?No,\s*exit$/i.test(below[prompt - 1] ?? '') && startsYes(drawn);
 }
 
-// Read only by the Claude startup wait, before it reads the trust dialogs.
-export function detectClaudeStartupDialog(captured: string): ClaudeStartupDialogKind | null {
+// The question Claude Code asks before it resumes a long saved conversation. "Resume from summary" is the
+// other option of that offer, so either text opens it.
+const CLAUDE_RESUME_QUESTION = /Resumethisconversation\?|Resumefromsummary/;
+// The options of the offer, squeezed, with their numbers removed: "Resume", "Start a new conversation", "Don't ask again".
+const CLAUDE_RESUME_OPTION = /^(?:Resume|Startanewconversation|Don['’]taskagain)/;
+// A numbered option line, squeezed and with its focus marker: "2.Startanewconversation", "❯1.Resume".
+const CLAUDE_RESUME_NUMBERED_OPTION = /^[❯›]?\d+[.)]/u;
+
+function claudeResumeQuestionStartsAt(lines: readonly string[], index: number): boolean {
+  return CLAUDE_RESUME_QUESTION.test(squeezeFramed(lines.slice(index, index + 3).join('')));
+}
+
+// An option line's text: its focus marker, number and frame border left out, white space removed.
+function claudeResumeOption(line: string): string {
+  return squeezeFramed(line.replace(PANE_PATTERNS.claude.idlePromptLine, '')).replace(/^\d+[.)]/, '');
+}
+
+// The index of the focused line of the resume offer, or -1. The offer's question must be on screen above the last
+// input prompt, and that prompt must be its focused option: a known option or a numbered choice. Any other line there
+// is an input field, so a conversation that quotes the question above its input is not the offer.
+function claudeResumeChoiceIndex(lines: readonly string[]): number {
+  const question = lines.findIndex((_, index) => claudeResumeQuestionStartsAt(lines, index));
+  const prompt = lines.findLastIndex((line) => PANE_PATTERNS.claude.idlePromptLine.test(line));
+  if (question < 0 || prompt < question) return -1;
+  const focused = lines[prompt]!;
+  return CLAUDE_RESUME_OPTION.test(claudeResumeOption(focused)) || FOCUSED_CHOICE_LINE.test(focused) ? prompt : -1;
+}
+
+// "Resume" is the whole focused label only when the next line that has text is another numbered option, a known option
+// label, or the footer, or when there is no such line. A label that wraps puts its rest on that line: "❯ 1. Resume"
+// over "from summary" is "Resume from summary".
+function claudeResumeLabelIsWhole(lines: readonly string[], index: number): boolean {
+  const next = lines.slice(index + 1).find((line) => squeezeFramed(line) !== '');
+  if (next === undefined) return true;
+  return (
+    CLAUDE_RESUME_NUMBERED_OPTION.test(squeezeFramed(next)) ||
+    CLAUDE_RESUME_OPTION.test(claudeResumeOption(next)) ||
+    CHOICE_FOOTER_LINE.test(next)
+  );
+}
+
+// Which option of the resume offer is focused: 'resume' only for "Resume" itself, 'other' for any other option,
+// null while the offer is not on screen.
+export function claudeResumeChoiceFocus(captured: string): 'resume' | 'other' | null {
+  const lines = paneLines(captured);
+  const index = claudeResumeChoiceIndex(lines);
+  if (index < 0) return null;
+  return claudeResumeOption(lines[index]!) === 'Resume' && claudeResumeLabelIsWhole(lines, index) ? 'resume' : 'other';
+}
+
+// Read only by the Claude startup wait, before it reads the trust dialogs. The resume offer is read only with
+// `resumeChoice`, which the caller sets when it resumes a conversation: elsewhere a focused "Resume" is not an offer.
+export function detectClaudeStartupDialog(
+  captured: string,
+  options: { resumeChoice?: boolean } = {},
+): ClaudeStartupDialogKind | null {
+  const lines = paneLines(captured);
+  if (options.resumeChoice === true && claudeResumeChoiceIndex(lines) >= 0) return 'claude_resume_choice';
   return claudeStartupDialogIn(claudeDialogTail(captured), captured)
-    ?? (claudeTrustDialogDrawing(paneLines(captured)) ? 'claude_startup_dialog_unidentified' : null);
+    ?? (claudeTrustDialogDrawing(lines) ? 'claude_startup_dialog_unidentified' : null);
 }
 
 function detectTrustPrompt(
@@ -658,6 +717,10 @@ export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType,
   return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine, typedText);
 }
 
+/** Whether a choice dialog is open on this pane capture, with no typed input to exclude. */
+export function paneHasChoiceDialog(captured: string, provider?: CliAgentType): boolean {
+  return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine);
+}
 // A numbered line with its focus marker and frame border left out, white space removed: "1. Yes", "2) No".
 const NUMBERED_CHOICE_TEXT = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[❯›]\s*)?(\d+[.)]\s.*?)\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u;
 
