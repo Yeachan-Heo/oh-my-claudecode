@@ -481,7 +481,6 @@ With `OMC_NOTIFY_OUTBOX=1`, a notice that cannot be sent now is kept and sent ag
 
 - Feishu, ntfy, IRC, Mattermost, Matrix and the other adapters. Their failures are reported as before.
 - Other chat answers that a repeat cannot fix, such as HTTP 400, 403 or 404.
-- `omc notify send`, which does not use the queue.
 
 **When a queued chat message is sent again**
 
@@ -501,6 +500,17 @@ There is no timer and no backoff. A drain (a detached process) sends every queue
 - A delivery older than seven days is moved to `expired/` without a request.
 - Every attempt carries the same `X-Request-ID`, so a receiver can drop a repeat.
 - `omc relay flush` also sends the chat queue once.
+
+**What the commands report**
+
+With `OMC_NOTIFY_OUTBOX=1`, `omc notify send` queues a failed send by the rules above: a chat send goes to the chat queue, and a webhook or relay send is queued by its own adapter. A queued platform is not an error:
+
+- Text output prints `<platform>: queued for retry` on stdout, and the command exits 0 when every platform either sent or was queued. A platform that failed and was not queued makes it exit 1. `--quiet` prints no text line.
+- `--json` gives that platform `"success": false` with `"queued": true`, and the exit code follows the same rule.
+
+`omc cron` counts a queued platform as delivered: the job exits 0 and does not report it as not delivered. A platform that neither sent nor queued makes the job exit 1 with `not delivered to <platforms>`.
+
+`omc escalate` says `Queued for retry on <platforms>.` when the queue took the message and no platform sent it directly. If one platform sent it directly, the line says `Sent to <platforms>.` and names only the platforms that sent.
 
 **Off the record and stored data**
 
