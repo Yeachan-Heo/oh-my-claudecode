@@ -13,6 +13,7 @@ const ONE_MINUTE_MS = 60_000;
 const RATE_LIMIT = 'omc wait still runs the code from before this update. Restart it once: omc wait --stop, then omc wait --start';
 const EVENT_WATCH = 'omc event-watch still runs the code from before this update. Restart it once: omc event-watch stop, then omc event-watch start with the same options';
 const PR_WATCH = 'omc pr-watch daemon still runs the code from before this update. Restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start';
+const OTHER_VERSION = '0.0.0-other';
 
 let home = '';
 let savedEnv: NodeJS.ProcessEnv = {};
@@ -492,10 +493,38 @@ describe('unversionedDaemons', () => {
     expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH]);
   });
 
-  it('leaves out event-watch and pr-watch records that carry a version', () => {
-    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: '5.33.0' }));
-    writeFile(stateFile('pr-watch', 'daemon.pid'), JSON.stringify({ pid: process.pid, startToken: 'token', version: '5.33.0' }));
+  it('leaves out event-watch and pr-watch records that name the installed version', () => {
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: mod.RUNNING_VERSION }));
+    writeFile(stateFile('pr-watch', 'daemon.pid'), JSON.stringify({ pid: process.pid, startToken: 'token', version: mod.RUNNING_VERSION }));
     expect(mod.unversionedDaemons()).toEqual([]);
+  });
+
+  it('names event-watch and pr-watch records that name another version than the installed one', () => {
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: OTHER_VERSION }));
+    writeFile(stateFile('pr-watch', 'daemon.pid'), JSON.stringify({ pid: process.pid, startToken: 'token', version: OTHER_VERSION }));
+    expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH, PR_WATCH]);
+  });
+
+  it('leaves out an omc wait record that names another version, because omc wait moves itself', () => {
+    writeFile(stateFile('rate-limit-daemon.json'), JSON.stringify({ pid: process.pid, version: OTHER_VERSION }));
+    expect(mod.unversionedDaemons()).toEqual([]);
+  });
+
+  it('compares with the version announced in daemon-code.json rather than with this package', () => {
+    const npm = packageRoot(join(home, 'npm'), '999.0.0');
+    expect(mod.announceDaemonCode(npm)).toBe('written');
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: mod.RUNNING_VERSION }));
+    expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH]);
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: '999.0.0' }));
+    expect(mod.unversionedDaemons()).toEqual([]);
+  });
+
+  it('compares with this package when daemon-code.json is unreadable', () => {
+    writeFile(stateFile('daemon-code.json'), '{not json');
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: mod.RUNNING_VERSION }));
+    expect(mod.unversionedDaemons()).toEqual([]);
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: OTHER_VERSION }));
+    expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH]);
   });
 
   it('leaves out a recorded process that is no longer alive', () => {

@@ -319,24 +319,45 @@ function jsonRecord(file: string): Record<string, unknown> | null {
   }
 }
 
-/** A live process recorded without a version field: it still runs the code from before the update. */
-function isUnversionedLive(record: Record<string, unknown> | null): boolean {
-  if (record === null || record.version !== undefined) return false;
+/** Whether the record names a process that is alive now. */
+function isLiveRecord(record: Record<string, unknown> | null): boolean {
+  if (record === null) return false;
   const pid = record.pid;
   return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && isProcessAlive(pid);
 }
 
-/** One sentence per background daemon that runs code from before this update; empty unless OMC_DAEMON_HANDOFF=1. */
+/**
+ * A live omc wait recorded without a version field: it still runs the code from before the update. omc wait moves itself
+ * to newer code, so a version it names is never reported.
+ */
+function isUnversionedLive(record: Record<string, unknown> | null): boolean {
+  return record !== null && record.version === undefined && isLiveRecord(record);
+}
+
+/**
+ * A live event-watch or pr-watch process that does not run the installed version: its record has no version field, or
+ * names another one. Neither daemon moves itself to newer code.
+ */
+function isStaleLive(record: Record<string, unknown> | null, installed: string): boolean {
+  return record !== null && record.version !== installed && isLiveRecord(record);
+}
+
+/**
+ * One sentence per background daemon that runs code other than the installed version; empty unless OMC_DAEMON_HANDOFF=1.
+ * The installed version is the one announced in daemon-code.json, or RUNNING_VERSION when that record is missing or
+ * unreadable. Callers announce the installed code before they call this.
+ */
 export function unversionedDaemons(): string[] {
   if (!handoffOn(process.env)) return [];
+  const installed = readDaemonCode()?.version ?? RUNNING_VERSION;
   const notes: string[] = [];
   if (isUnversionedLive(jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')))) {
     notes.push('omc wait still runs the code from before this update. Restart it once: omc wait --stop, then omc wait --start');
   }
-  if (isUnversionedLive(jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json')))) {
+  if (isStaleLive(jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json')), installed)) {
     notes.push('omc event-watch still runs the code from before this update. Restart it once: omc event-watch stop, then omc event-watch start with the same options');
   }
-  if (isUnversionedLive(jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')))) {
+  if (isStaleLive(jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')), installed)) {
     notes.push('omc pr-watch daemon still runs the code from before this update. Restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start');
   }
   return notes;

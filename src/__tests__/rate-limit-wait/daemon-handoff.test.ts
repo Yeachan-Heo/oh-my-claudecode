@@ -119,6 +119,12 @@ describe('daemon handoff to newer installed code', () => {
     delete process.env.OMC_SERVICE;
     delete process.env.OMC_SERVICE_NAME;
     delete process.env.OMC_SERVICE_LAUNCHER;
+    // Credentials from the host would change the usage profile the daemon scopes its state to.
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.MINIMAX_API_KEY;
+    delete process.env.KIMI_API_KEY;
     mockSpawn.mockReset();
     mockCheckRateLimitStatus.mockReset();
     mockCheckRateLimitStatus.mockResolvedValue(null);
@@ -227,9 +233,10 @@ describe('daemon handoff to newer installed code', () => {
     );
   }, TEST_MS);
 
-  it('without OMC_DAEMON_HANDOFF=1 starts no successor and records no version', async () => {
+  it('without OMC_DAEMON_HANDOFF=1 starts no successor and drops a version an earlier run recorded', async () => {
     delete process.env.OMC_DAEMON_HANDOFF;
     announceNewer();
+    writeFileSync(stateFile, JSON.stringify({ ...readJson(stateFile), version: '0.0.0-old' }));
 
     void daemon.pollLoop(config, true);
     await vi.waitFor(() => expect(readJson(stateFile).lastPollAt).not.toBeNull(), { timeout: WAIT_MS });
@@ -245,5 +252,4 @@ describe('daemon handoff to newer installed code', () => {
     expect(readJson(stateFile).version).toBe(running);
     expect(mockSpawn).not.toHaveBeenCalled();
   }, TEST_MS);
-});
 });

@@ -92,9 +92,7 @@ const DAEMON_ENV_ALLOWLIST = [
   // Core system paths
   'PATH', 'HOME', 'USERPROFILE',
   // OMC state/profile context (non-secret paths)
-  'OMC_STATE_DIR', 'OMC_HOME', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR',
-  // Code handoff switch: without it a daemon in the background never moves to newer installed code
-  'OMC_DAEMON_HANDOFF',
+  'OMC_STATE_DIR', 'CLAUDE_CONFIG_DIR',
   // Provider worker-panel quota wait (switch, codes, limits, paths; the API key is read from a key file, never passed in env)
   'OMC_PANEL_QUOTA_WAIT', 'OMC_PANEL_QUOTA_WAIT_CODES', 'OMC_PANEL_QUOTA_END_CODES', 'OMC_PANEL_QUOTA_WAIT_MAX',
   'OMC_PANEL_QUOTA_WAIT_MARGIN_S', 'OMC_PANEL_SESSION_PREFIX', 'OMC_PANEL_WRAPPER_OWNS_RE', 'OMC_PANEL_QUOTA_STATE',
@@ -123,12 +121,19 @@ const DAEMON_ENV_ALLOWLIST = [
 ] as const;
 
 /**
+ * Variables the code handoff needs: the state location the successor reads, and the switch itself. They reach the
+ * daemon only while OMC_DAEMON_HANDOFF=1.
+ */
+const HANDOFF_ENV_ALLOWLIST = ['OMC_HOME', 'XDG_STATE_HOME', 'OMC_DAEMON_HANDOFF'] as const;
+
+/**
  * Create a minimal environment for daemon child processes.
  * Only includes allowlisted variables to prevent credential leakage.
  */
 export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const key of DAEMON_ENV_ALLOWLIST) {
+  const keys: readonly string[] = handoffEnabled() ? [...DAEMON_ENV_ALLOWLIST, ...HANDOFF_ENV_ALLOWLIST] : DAEMON_ENV_ALLOWLIST;
+  for (const key of keys) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
     }
@@ -413,11 +418,10 @@ function errorText(error: unknown): string {
 }
 
 /**
- * Write the config file and start a detached daemon that runs `modulePath`. Returns null when the process has no PID.
- * Throws when the config file cannot be written or the spawn fails; the config file is removed in the last two cases.
+ * Write the daemon config to a new temp file beside the state file and return its path. Throws
+ * 'Failed to write daemon config file' when the write fails, or when the config cannot be serialized.
  */
-function spawnDaemonProcess(modulePath: string, cfg: Required<DaemonConfig>, env: NodeJS.ProcessEnv): ChildProcess | null {
-  const moduleUrl = pathToFileURL(modulePath).href;
+function writeDaemonConfigFile(cfg: Required<DaemonConfig>): string {
   // Write config to a temp file to avoid config injection via template string.
   // This prevents malicious config values from being interpreted as code.
   const configId = Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -427,7 +431,16 @@ function spawnDaemonProcess(modulePath: string, cfg: Required<DaemonConfig>, env
   } catch {
     throw new Error('Failed to write daemon config file');
   }
+  return configPath;
+}
 
+/**
+ * Start a detached daemon that runs `modulePath` with the config file at `configPath`. Returns null when the process has
+ * no PID. Throws when the spawn fails. The config file is removed unless the child started: a started child removes it
+ * when it reads it.
+ */
+function spawnDaemonProcess(modulePath: string, configPath: string, env: NodeJS.ProcessEnv): ChildProcess | null {
+  const moduleUrl = pathToFileURL(modulePath).href;
   const daemonScript = `
     import(${JSON.stringify(moduleUrl)}).then(async ({ pollLoopWithConfigFile }) => {
       await pollLoopWithConfigFile(process.env.OMC_DAEMON_CONFIG_FILE);
@@ -498,7 +511,7 @@ async function handOff(
   lifecycle.handedOff = true;
   let child: ChildProcess | null = null;
   try {
-    child = spawnDaemonProcess(modulePath, config, createMinimalDaemonEnv());
+    child = spawnDaemonProcess(modulePath, writeDaemonConfigFile(config), createMinimalDaemonEnv());
   } catch (error) {
     log(`Could not start OMC ${next.version}: ${errorText(error)}`, config);
   }
@@ -577,6 +590,9 @@ async function pollLoop(config: Required<DaemonConfig>, detached = false): Promi
   if (handoffEnabled()) {
     state.version = RUNNING_VERSION;
     writeDaemonState(state, config);
+  } else {
+    // A version an earlier run with the switch on recorded is dropped; the next state write saves that.
+    delete state.version;
   }
 
   // Register cleanup handlers so PID/state files are cleaned up on exit
@@ -810,8 +826,14 @@ export function startDaemon(config?: DaemonConfig): DaemonResponse {
   // Fork a new process for the daemon using dynamic import() for ESM compatibility.
   // The project uses "type": "module", so require() would fail with ERR_REQUIRE_ESM.
   const modulePath = resolveDaemonModulePath(__filename, ['features', 'rate-limit-wait', 'daemon.js']);
+  let configPath: string;
   try {
-    const pid = spawnDaemonProcess(modulePath, cfg, createMinimalDaemonEnv())?.pid;
+    configPath = writeDaemonConfigFile(cfg);
+  } catch {
+    return { success: false, message: 'Failed to write daemon config file' };
+  }
+  try {
+    const pid = spawnDaemonProcess(modulePath, configPath, createMinimalDaemonEnv())?.pid;
     if (pid === undefined) {
       return { success: false, message: 'Failed to start daemon process' };
     }
@@ -827,6 +849,7 @@ export function startDaemon(config?: DaemonConfig): DaemonResponse {
     state.pid = pid;
     state.startedAt = new Date();
     if (handoffEnabled()) state.version = RUNNING_VERSION;
+    else delete state.version;
     writeDaemonState(state, cfg);
 
     return {
@@ -835,6 +858,8 @@ export function startDaemon(config?: DaemonConfig): DaemonResponse {
       state,
     };
   } catch (error) {
+    // A start that fails after the spawn leaves the config file behind otherwise.
+    try { unlinkSync(configPath); } catch { /* ignore cleanup errors */ }
     return {
       success: false,
       message: 'Failed to start daemon',
