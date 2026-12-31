@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { runMemoryModelCall } from '../../../scripts/lib/memory-model-call.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { memoryOmcRootOf } from './collect.js';
 import { importText, importedVersions, isImported, normalizedDigest, storeImported, type ImportItem } from './imported.js';
 
 /** Sections per model call. */
@@ -186,7 +186,7 @@ function answerOf(stdout: string): string {
  * and reports why; `retry` continues the same job without calling the packs already done.
  */
 export async function importCodexMemory(options: CodexImportOptions): Promise<CodexImportReport> {
-  const omcRoot = getOmcRoot(options.projectRoot);
+  const omcRoot = memoryOmcRootOf(options.projectRoot);
   const all = codexSections(options.dir);
   const chosen = options.sections === undefined ? all : all.filter((section) => options.sections?.includes(section.number));
   if (chosen.length === 0) throw new Error('no sections to import');

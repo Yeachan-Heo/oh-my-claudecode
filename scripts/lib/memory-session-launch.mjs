@@ -10,9 +10,9 @@ const SNAPSHOT_FILE = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.nd
 const HOUR_MS = 3_600_000;
 const DEFAULT_INTERVAL_HOURS = 24;
 
-/** The time of the newest regular snapshot under `omcRoot`, in epoch milliseconds, or null when there is none. */
-export function newestSnapshotTime(omcRoot) {
-  const dir = join(omcRoot, 'backups', 'memory');
+/** The time of the newest regular snapshot under `memoryOmc` (the .omc of the memory), in epoch milliseconds, or null when there is none. */
+export function newestSnapshotTime(memoryOmc) {
+  const dir = join(memoryOmc, 'backups', 'memory');
   if (!existsSync(dir)) return null;
   let newest = null;
   for (const file of readdirSync(dir)) {
@@ -50,11 +50,13 @@ function launchCli(args, { env, spawn }) {
 
 /**
  * Starts a snapshot of the project memory set when OMC_MEMORY_BACKUP=1 and the newest snapshot is at least one interval old (or
- * there is none). Returns true when a child was started.
+ * there is none). `memoryOmc` is the .omc of the memory location; null when that location is refused, and then no snapshot is started.
+ * Returns true when a child was started.
  */
-export function startMemoryBackupInBackground({ projectRoot, omcRoot, env = process.env, now = Date.now(), spawn = spawnChild }) {
+export function startMemoryBackupInBackground({ projectRoot, memoryOmc, env = process.env, now = Date.now(), spawn = spawnChild }) {
   if (env.OMC_MEMORY_BACKUP !== '1' || env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
-  const newest = newestSnapshotTime(omcRoot);
+  if (memoryOmc === null) return false;
+  const newest = newestSnapshotTime(memoryOmc);
   if (newest !== null && now - newest < intervalHours(env) * HOUR_MS) return false;
   // --if-due: the child checks the interval again under the snapshot lock, so sessions that start together take one snapshot.
   return launchCli(['memory', 'backup', 'run', '--if-due', '--project', projectRoot], { env, spawn });

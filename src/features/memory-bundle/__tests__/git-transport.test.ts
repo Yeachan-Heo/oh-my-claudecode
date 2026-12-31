@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -310,5 +310,70 @@ describe('omc memory git transport', () => {
     expect(report.messages.join('\n')).toMatch(/cannot read the remote/);
     expect(indexAndBranches(local)).toBe(before);
     expect(memorySyncStatus(local).head).toBeNull();
+  });
+
+  describe('linked worktree under OMC_MEMORY=1', () => {
+    let base: string;
+
+    beforeEach(() => {
+      base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-git-linked-')));
+      mkdirSync(join(base, 'home'));
+      vi.stubEnv('OMC_MEMORY', '1');
+      vi.stubEnv('OMC_STATE_DIR', '');
+      vi.stubEnv('HOME', join(base, 'home'));
+      vi.stubEnv('USERPROFILE', join(base, 'home'));
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    /** A repository with one commit, at `dir`. */
+    function repoAt(dir: string): string {
+      execFileSync('git', ['init', '-q', dir]);
+      writeText(join(dir, 'README.md'), 'readme\n');
+      git(dir, 'add', 'README.md');
+      git(dir, 'commit', '-q', '-m', 'init');
+      return dir;
+    }
+
+    it('shares the sync state and the approvals of the main worktree, and another repository gets none of them', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const other = repoAt(join(base, 'other'));
+      const bare = join(base, 'remote.git');
+      execFileSync('git', ['init', '--bare', '--quiet', bare], { stdio: 'ignore' });
+      await writeProjectMemory(main, [note('from main')]);
+
+      expect((await syncMemoryGit(options(main, bare, { yes: true }))).code).toBe(0);
+      const idMain = idOf(main);
+
+      // The linked worktree is a device of its own, so the device of the main worktree is new to it until yes.
+      const held = await syncMemoryGit(options(linked, bare));
+      expect(held.code).toBe(3);
+      expect(held.held).toEqual([`${idMain}: new device`]);
+      expect((await syncMemoryGit(options(linked, bare, { yes: true }))).code).toBe(0);
+      const idLinked = idOf(linked);
+
+      expect(memorySyncStatus(linked).repo).toBe(join(getOmcRoot(main), 'state', 'memory-sync', 'git'));
+      expect(existsSync(join(getOmcRoot(linked), 'state', 'memory-sync'))).toBe(false);
+      expect(memorySyncStatus(main).approvedDevices).toEqual([idMain]);
+
+      // The main worktree now holds the linked device, which the approval of the main device does not cover.
+      expect((await syncMemoryGit(options(main, bare))).held).toEqual([`${idLinked}: new device`]);
+
+      // Another repository has its own memory location: it holds both devices.
+      const foreign = await syncMemoryGit(options(other, bare));
+      expect(foreign.code).toBe(3);
+      expect(foreign.held).toEqual(expect.arrayContaining([`${idMain}: new device`, `${idLinked}: new device`]));
+      expect(memorySyncStatus(other).repo).not.toBe(memorySyncStatus(main).repo);
+
+      // The sync state outlives the linked worktree.
+      git(main, 'worktree', 'remove', '--force', linked);
+      expect(memorySyncStatus(main).approvedDevices).toEqual([idMain]);
+      expect(memorySyncStatus(main).head).not.toBeNull();
+    });
   });
 });

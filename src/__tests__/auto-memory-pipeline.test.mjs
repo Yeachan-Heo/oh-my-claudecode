@@ -614,3 +614,57 @@ describe('auto memory daily run and consent', () => {
     expect(calls(box).length).toBeGreaterThan(0);
   }, 120000);
 });
+
+describe('auto memory under OMC_MEMORY=1: the store follows the memory location', () => {
+  const memory = { OMC_MEMORY: '1' };
+  // The store of a project under omcRoot: <omcRoot>/auto-memory/<basename>-<sha256(realpath) first 16 hex characters>.
+  const storeIn = (omcRoot, project) => {
+    const hash = createHash('sha256').update(realpathSync(project)).digest('hex').slice(0, 16);
+    return join(omcRoot, 'auto-memory', `${basename(project)}-${hash}`);
+  };
+  const git = (cwd, args) => {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  };
+
+  it('keeps the store in <folder>/.omc for a folder that is no repository, not in the home state root', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const built = rebuild(box, box.project, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(existsSync(join(storeIn(join(box.project, '.omc'), box.project), 'raw', 'old.md'))).toBe(true);
+    expect(existsSync(storeOf(box, box.project))).toBe(false);
+    expect(run(box, ['view', '--project', box.project], memory).stdout).toContain('Summary line.');
+  }, 120000);
+
+  it('shares the store of a repository with its linked worktree: a rebuild in the worktree is viewed from the main checkout', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    writeSession(box, worktree, 'old', { idleMs: 20 * HOUR });
+    const built = rebuild(box, worktree, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(run(box, ['view', '--project', repo], memory).stdout).toContain('Summary line.');
+    expect(run(box, ['view', '--project', worktree], memory).stdout).toContain('Summary line.');
+  }, 120000);
+
+  it('refuses a home directory: nothing is read, written or started, and the command says why', () => {
+    const box = sandbox();
+    mkdirSync(box.home, { recursive: true });
+    writeSession(box, box.home, 'old', { idleMs: 20 * HOUR });
+    const rebuilt = rebuild(box, box.home, [], memory);
+    expect(rebuilt.status).toBe(2);
+    expect(rebuilt.stderr).toContain('did not run');
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(box.home, '.omc'))).toBe(false);
+    const viewed = run(box, ['view', '--project', box.home], memory);
+    expect(viewed.status).toBe(2);
+    expect(viewed.stderr).toContain('did not run');
+  });
+});

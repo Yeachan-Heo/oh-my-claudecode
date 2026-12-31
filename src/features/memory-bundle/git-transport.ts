@@ -6,8 +6,8 @@
  * tree of the remote is checked before anything is unpacked, and a skill or a directive of a device is imported only after the user approves
  * it (`approved.json`). A device that is new, or a skill or directive that is new or changed, is held until then.
  *
- * The sync repository lives in `<omc root>/state/memory-sync/git`, apart from the project's own repository. Git runs with the inherited
- * `GIT_*` variables dropped, so the project's index and branches are never read or written by it.
+ * The sync repository lives in `<memory .omc>/state/memory-sync/git` (memoryOmcRootOf), apart from the project's own repository. Git runs with
+ * the inherited `GIT_*` variables dropped, so the project's index and branches are never read or written by it.
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -16,6 +16,7 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLock } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { type BundleElement, CONCEPT_DIRS, elementsOf, readBundleDir, versionOf, writeBundleDir } from './bundle.js';
+import { memoryOmcRootOf } from './collect.js';
 import { deviceIdOf, syncMemory } from './sync.js';
 
 export interface MemoryGitSyncOptions {
@@ -133,8 +134,9 @@ function emptyReport(): MemoryGitSyncReport {
   return { code: 0, messages: [], held: [], approved: [], rejected: [], files: [], pushed: false };
 }
 
+/** The sync state of the memory location: a linked worktree shares the state of its main worktree. The device id stays per worktree. */
 function memoryDirOf(projectRoot: string): string {
-  return join(getOmcRoot(projectRoot), 'state', 'memory-sync');
+  return join(memoryOmcRootOf(projectRoot), 'state', 'memory-sync');
 }
 
 function lstatOrNull(path: string) {
@@ -609,8 +611,8 @@ async function runLocked(options: MemoryGitSyncOptions, memoryDir: string): Prom
  * or tree, 3 approval needed (`yes` is missing for a held device or the first push, or a consent flag is missing for the address).
  */
 export async function syncMemoryGit(options: MemoryGitSyncOptions): Promise<MemoryGitSyncReport> {
-  const memoryDir = memoryDirOf(options.projectRoot);
   try {
+    const memoryDir = memoryDirOf(options.projectRoot);
     mkdirSync(memoryDir, { recursive: true });
     return await withFileLock(join(memoryDir, 'git.lock'), () => runLocked(options, memoryDir), { timeoutMs: LOCK_TIMEOUT_MS });
   } catch (error) {

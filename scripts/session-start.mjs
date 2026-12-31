@@ -2889,7 +2889,8 @@ async function main() {
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
-    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    // The snapshots live beside the memory (memoryOmc), where the CLI writes them; a refused memory location starts none.
+    startMemoryBackupInBackground({ projectRoot: directory, memoryOmc });
     startWatchRootsInBackground({ directory });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.

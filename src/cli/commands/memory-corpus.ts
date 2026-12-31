@@ -4,6 +4,7 @@
  */
 import type { Command } from 'commander';
 import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import {
   buildCorpus,
   listCorpora,
@@ -48,7 +49,8 @@ function filtersOf(options: FilterOptions): CorpusFilters {
   };
 }
 
-// Runs one corpus action in the project store. Prints the error and sets the exit code instead of throwing.
+// Runs one corpus action in the project store. Prints the error and sets the exit code instead of throwing. Under OMC_MEMORY=1 a
+// directory whose memory location is refused gets no corpus, as the memory tools refuse it.
 async function run(options: CorpusCommandOptions, action: (omcRoot: string) => Promise<void> | void): Promise<void> {
   if (!observationsOn(process.env)) {
     console.error('observation corpora are off: set OMC_OBSERVATIONS=1');
@@ -61,8 +63,15 @@ async function run(options: CorpusCommandOptions, action: (omcRoot: string) => P
     process.exitCode = 1;
     return;
   }
+  const directory = options.project ?? process.cwd();
+  const memory = resolveSessionMemoryRoot(directory);
+  if (!memory.ok) {
+    console.error(`Memory location refused: ${memory.reason}`);
+    process.exitCode = 1;
+    return;
+  }
   try {
-    await action(getOmcRoot(resolveToWorktreeRoot(options.project ?? process.cwd())));
+    await action(getOmcRoot(resolveToWorktreeRoot(directory)));
   } catch (error) {
     console.error((error as Error).message);
     process.exitCode = 1;

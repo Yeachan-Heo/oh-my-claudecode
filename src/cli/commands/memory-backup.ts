@@ -80,6 +80,9 @@ export async function memoryRestoreCommand(name: string, scope: MemoryBackupScop
   try {
     const result = await restoreMemoryBackup({ projectRoot: projectOf(scope), name, env: scope.env, now: scope.now, otherProject: scope.otherProject === true });
     console.log(`restored ${result.restored} files from ${name}, removed ${result.removed}`);
+    if (result.scope === 'shared') {
+      console.log(`taken in another checkout: only the shared memory (project memory, notepad, wiki) was restored; ${result.skipped} files of that checkout (events database, skills) were left as they are`);
+    }
     console.log(`pre-restore snapshot: ${result.preRestore}`);
     return 0;
   } catch (error) {

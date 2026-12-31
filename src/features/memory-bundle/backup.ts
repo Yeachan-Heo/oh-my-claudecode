@@ -5,7 +5,7 @@
  * Every entry point takes a directory inside the project and works on the root of its working tree.
  */
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -32,6 +32,8 @@ const CHUNK_WRITES = 60;
 const EVENTS_DB = 'observations/events.db';
 const EVENTS_DB_WAL = `${EVENTS_DB}-wal`;
 const RAW_COPY_ATTEMPTS = 5;
+/** Bytes read from the start of a snapshot to find its header line; a header is a few hundred bytes. */
+const HEADER_READ_BYTES = 64 * 1024;
 
 export interface MemoryBackupSettings {
   /** Snapshots kept of each kind (regular and pre-restore). */
@@ -105,6 +107,24 @@ export function listSnapshotFiles(omcRoot: string): SnapshotFile[] {
     found.push({ name, path: join(dir, file), time, preRestore: name.startsWith('pre-restore-') });
   }
   return found.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+}
+
+/**
+ * The checkout a snapshot was taken in, read from its header line; undefined when the header has none or cannot be read.
+ */
+function checkoutOfSnapshot(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const buffer = Buffer.alloc(HEADER_READ_BYTES);
+    const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+    const header = JSON.parse(buffer.subarray(0, bytes).toString('utf8').split('\n', 1)[0]) as { checkout?: unknown };
+    return typeof header.checkout === 'string' ? header.checkout : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 /**
@@ -197,11 +217,23 @@ function markdownNames(dir: string): string[] {
   return readdirSync(dir).filter((name) => name.endsWith('.md') && statSync(join(dir, name)).isFile()).sort();
 }
 
-/** Keeps the newest `retain` snapshots of each kind; removes the rest. */
+/**
+ * Keeps the newest `retain` snapshots of each kind, and the newest of every checkout: a checkout that takes snapshots often must not remove
+ * the only snapshot another checkout has. Removes the rest.
+ */
 function pruneSnapshots(omcRoot: string, retain: number): void {
   const snapshots = listSnapshotFiles(omcRoot);
   for (const preRestore of [false, true]) {
-    snapshots.filter((snapshot) => snapshot.preRestore === preRestore).slice(retain).forEach((snapshot) => unlinkSync(snapshot.path));
+    const ofKind = snapshots.filter((snapshot) => snapshot.preRestore === preRestore); // newest first
+    const keep = new Set(ofKind.slice(0, retain));
+    const newestOfCheckout = new Set<string | undefined>();
+    for (const snapshot of ofKind) {
+      const checkout = checkoutOfSnapshot(snapshot.path);
+      if (newestOfCheckout.has(checkout)) continue;
+      newestOfCheckout.add(checkout);
+      keep.add(snapshot);
+    }
+    for (const snapshot of ofKind) if (!keep.has(snapshot)) unlinkSync(snapshot.path);
   }
 }
 
@@ -239,6 +271,7 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
     createdAt: now.toISOString(),
     omcVersion: getRuntimePackageVersion(),
     projectId: getProjectIdentifier(projectRoot, env),
+    checkout: projectRoot,
   }, files);
   // Written under a temporary name and renamed, so a snapshot that is listed is always whole.
   const temp = `${path}.tmp-${randomUUID()}`;
@@ -333,16 +366,23 @@ function targetOf(projectRoot: string, stateRoot: string, path: string): string 
   return null;
 }
 
-/** The files of the memory set on disk now, as restore targets. */
-function currentTargets(projectRoot: string, stateRoot: string): string[] {
-  const names = [
-    getMemoryPath(projectMemoryRootOf(projectRoot)),
-    getNotepadPath(projectRoot),
+/**
+ * The memory shared by every checkout of a project: project memory, notepad and wiki pages. The events database and the skills belong to
+ * one checkout.
+ */
+function isSharedPath(path: string): boolean {
+  return path === 'project-memory.json' || path === 'notepad.md' || /^wiki\/[^/]+\.md$/.test(path);
+}
+
+/** The files of the memory set on disk now, as restore targets; `sharedOnly` leaves out the events database and the skills. */
+function currentTargets(projectRoot: string, stateRoot: string, sharedOnly: boolean): string[] {
+  const wiki = markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name));
+  const shared = [getMemoryPath(projectMemoryRootOf(projectRoot)), getNotepadPath(projectRoot), ...wiki];
+  const own = [
     eventsDbPath(stateRoot),
-    ...markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name)),
     ...markdownNames(skillsDirOf(projectRoot)).map((name) => join(skillsDirOf(projectRoot), name)),
   ];
-  return names.filter((file) => existsSync(file));
+  return [...shared, ...(sharedOnly ? [] : own)].filter((file) => existsSync(file));
 }
 
 function batches(writes: AtomicBatchWrite[]): AtomicBatchWrite[][] {
@@ -367,11 +407,19 @@ export interface RestoreResult {
   restored: number;
   removed: number;
   preRestore: string;
+  /**
+   * `all` restores the whole memory set. `shared` means the snapshot was taken in another checkout, so only the memory shared by all checkouts
+   * (project memory, notepad, wiki pages) was restored; the events database and the skills of this checkout were left as they are.
+   */
+  scope: 'all' | 'shared';
+  /** Snapshot files not restored: the events database and skills of the other checkout when `scope` is `shared`. */
+  skipped: number;
 }
 
 /**
  * Restores the memory set from a snapshot: first a pre-restore snapshot of the current state, then the files the snapshot holds are
- * written and the memory files it does not hold are removed. The snapshot is verified before anything is written.
+ * written and the memory files it does not hold are removed. A snapshot taken in another checkout restores only the shared memory (see
+ * `RestoreResult.scope`). The snapshot is verified before anything is written.
  */
 export async function restoreMemoryBackup(options: {
   projectRoot: string;
@@ -403,13 +451,17 @@ export async function restoreMemoryBackup(options: {
     if (target === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
     targets.set(file.path, target);
   }
+  // A snapshot from another checkout carries that checkout's events database and skills: only the shared memory is restored from it.
+  // A snapshot without a checkout (written before the field existed) is restored whole, as before.
+  const foreign = parsed.header.checkout !== undefined && parsed.header.checkout !== projectRoot;
+  const restorable = foreign ? parsed.files.filter((file) => isSharedPath(file.path)) : parsed.files;
 
   // Checked before the pre-restore snapshot, which is itself a write: one blacklisted text refuses the whole restore.
   // log.md and index.md repeat page titles and a sweep does not clean them, so they are not checked: a snapshot taken after a sweep would
   // be refused for a text already removed. Observations in events.db are not checked when they are captured either, so events.db is not.
   if (memoryGuardEnabled()) {
     const generated = new Set([join(getWikiDir(projectRoot), 'log.md'), join(getWikiDir(projectRoot), 'index.md')]);
-    for (const file of parsed.files) {
+    for (const file of restorable) {
       const target = targets.get(file.path);
       if (file.path === 'observations/events.db' || (target !== undefined && generated.has(target))) continue;
       const text = file.data.toString('utf8');
@@ -424,9 +476,9 @@ export async function restoreMemoryBackup(options: {
 
   return withProjectMemoryLock(memoryRoot, async () => {
     const preRestore = runMemoryBackup({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' });
-    const keep = new Set(targets.values());
+    const keep = new Set(restorable.map((file) => targets.get(file.path) as string));
     let removed = 0;
-    for (const current of currentTargets(projectRoot, stateRoot)) {
+    for (const current of currentTargets(projectRoot, stateRoot, foreign)) {
       if (keep.has(current)) continue;
       unlinkSync(current);
       for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });
@@ -435,7 +487,7 @@ export async function restoreMemoryBackup(options: {
 
     const writes: AtomicBatchWrite[] = [];
     // The database goes before its log: restoring it removes the log of the database it replaces.
-    const ordered = [...parsed.files].sort((a, b) => Number(a.path === EVENTS_DB_WAL) - Number(b.path === EVENTS_DB_WAL));
+    const ordered = [...restorable].sort((a, b) => Number(a.path === EVENTS_DB_WAL) - Number(b.path === EVENTS_DB_WAL));
     for (const file of ordered) {
       const target = targets.get(file.path) as string;
       mkdirSync(dirname(target), { recursive: true });
@@ -454,6 +506,7 @@ export async function restoreMemoryBackup(options: {
       writes.push({ path: target, content: file.data.toString('utf8'), mode: file.mode });
     }
     for (const chunk of batches(writes)) atomicWriteBatchSync(chunk);
-    return { restored: parsed.files.length, removed, preRestore: preRestore.name };
+    const scope: RestoreResult['scope'] = foreign ? 'shared' : 'all';
+    return { restored: restorable.length, removed, preRestore: preRestore.name, scope, skipped: parsed.files.length - restorable.length };
   });
 }

@@ -51,7 +51,8 @@ export function projectMemoryRootOf(cwd) {
 
 // The project of the autonomous memory: its store, its day mark, its lease and its consent. A git checkout, its linked worktrees and its
 // subdirectories are one project, named by the primary checkout (the parent of the common git directory). The files are read without
-// spawning git. Outside git the project is projectMemoryRootOf(cwd).
+// spawning git. Outside git the project is projectMemoryRootOf(cwd). Under OMC_MEMORY=1 scripts/auto-memory.mjs places the store by the
+// memory location of the directory instead (memoryProjectRootOf in lib/state-root.mjs); the consent stays keyed by this project.
 export function autoMemoryProjectOf(cwd) {
   const start = resolve(cwd);
   for (let current = start; ;) {
