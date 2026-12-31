@@ -336,9 +336,11 @@ export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
   return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
 }
 
-/** On by default. OMC_KEEP_TEAMS_AFTER_RESTART=0 restores the shutdown of the teams a restart left behind. */
+/**
+ * Off unless OMC_KEEP_TEAMS_AFTER_RESTART is exactly 1. Then a team a restart left behind is kept. Any other value, or no value, shuts it down as before.
+ */
 export function keepTeamsAfterRestart(): boolean {
-  return process.env.OMC_KEEP_TEAMS_AFTER_RESTART !== '0';
+  return process.env.OMC_KEEP_TEAMS_AFTER_RESTART === '1';
 }
 
 /** The cleanup actions a resumed session's worker runs again, with the payload of the new end. */

@@ -132,7 +132,7 @@ beforeEach(() => {
   process.env.HOME = tmpDir;
   process.env.USERPROFILE = tmpDir;
   delete process.env.OMC_RECOVER;
-  delete process.env.OMC_KEEP_TEAMS_AFTER_RESTART;
+  process.env.OMC_KEEP_TEAMS_AFTER_RESTART = '1';
   delete process.env[BOOT_ENV];
   teamMocks.teamReadConfig.mockResolvedValue(null);
   teamMocks.teamReadManifest.mockResolvedValue(null);
@@ -244,7 +244,7 @@ describe('team cleanup after a restart', () => {
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
   });
 
-  it('restores the shutdown of both points with OMC_KEEP_TEAMS_AFTER_RESTART=0, and passes the switch to team-cleanup', async () => {
+  it('restores the shutdown of both points with OMC_KEEP_TEAMS_AFTER_RESTART=0', async () => {
     const sessionId = 'restart-switch-off';
     process.env.OMC_KEEP_TEAMS_AFTER_RESTART = '0';
     restart.systemState = 'stopping';
@@ -256,7 +256,64 @@ describe('team cleanup after a restart', () => {
     await runWorker(sessionId);
 
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes OMC_KEEP_TEAMS_AFTER_RESTART=1 to team-cleanup and to no other action', () => {
     expect(runnerEnvironment({ actionName: 'team-cleanup' } as Parameters<typeof runnerEnvironment>[0]))
-      .toMatchObject({ OMC_KEEP_TEAMS_AFTER_RESTART: '0' });
+      .toMatchObject({ OMC_KEEP_TEAMS_AFTER_RESTART: '1' });
+    expect(runnerEnvironment({ actionName: 'python-cleanup' } as Parameters<typeof runnerEnvironment>[0]))
+      .not.toHaveProperty('OMC_KEEP_TEAMS_AFTER_RESTART');
+  });
+});
+
+describe('team cleanup without OMC_KEEP_TEAMS_AFTER_RESTART, as on dev', () => {
+  beforeEach(() => {
+    delete process.env.OMC_KEEP_TEAMS_AFTER_RESTART;
+  });
+
+  it('shuts the team down while the system is stopping, in the same boot', async () => {
+    const sessionId = 'unset-stopping';
+    restart.systemState = 'stopping';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
+  it('shuts the team down after a restart', async () => {
+    const sessionId = 'unset-after-restart';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
+  it.each(['0', 'true', '2', ''])('shuts the team down after a restart when the value is %j, not 1', async (value) => {
+    const sessionId = `unset-value-${value || 'empty'}`;
+    process.env.OMC_KEEP_TEAMS_AFTER_RESTART = value;
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes no switch to team-cleanup', () => {
+    expect(runnerEnvironment({ actionName: 'team-cleanup' } as Parameters<typeof runnerEnvironment>[0]))
+      .not.toHaveProperty('OMC_KEEP_TEAMS_AFTER_RESTART');
   });
 });
