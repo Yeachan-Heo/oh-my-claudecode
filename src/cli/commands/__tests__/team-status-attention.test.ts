@@ -132,6 +132,37 @@ describe('teamCommand status attention lines', () => {
     expect(firstAttentionIndex).toBeLessThan(nextActionIndex);
   });
 
+  it('prints attention for an unowned pending task listed in assignedTasks, not for unassigned ones', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          alive: false,
+          liveness: 'dead',
+          providerLiveness: 'dead',
+          unchangedSince: minutesAgo(5),
+          assignedTasks: ['1'],
+        }),
+        worker({
+          name: 'worker-2',
+          alive: false,
+          liveness: 'dead',
+          providerLiveness: 'dead',
+          unchangedSince: minutesAgo(5),
+          assignedTasks: [],
+        }),
+      ],
+      [task('1', 'pending')],
+    ));
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    const attention = (logSpy.mock.calls.flat() as string[]).filter((line) => line.startsWith('attention '));
+    expect(attention).toHaveLength(1);
+    expect(attention[0]).toMatch(/^attention worker=worker-1 kind=dead tasks=1 /);
+  });
+
   it('prints no attention line when every worker is working', async () => {
     runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
       [worker({ name: 'worker-1', assignedTasks: ['1'] })],

@@ -519,6 +519,21 @@ describe('formatWorkerAttention', () => {
     expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
   });
 
+  it('strips a reason with many unterminated OSC openers in linear time', () => {
+    const entry: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: `${'\x1b]'.repeat(20_000)}needs API decision`,
+      since: null,
+      task_ids: [],
+      key: 'k',
+    };
+    const started = Date.now();
+    const line = formatWorkerAttention(entry, NOW);
+    expect(line).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="needs API decision"');
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
   it('strips terminal escape sequences and newlines from the since time', () => {
     const escaped: WorkerAttention = {
       worker: 'w',

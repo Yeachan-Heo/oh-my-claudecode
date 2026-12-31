@@ -465,10 +465,19 @@ export function classifyPane(signals: PaneSignals): PaneState {
 
 const DURATION = /\b\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h)\b/gi;
 
+// A prompt row can be edited only while it holds no text after its marker (padding
+// aside). A submitted prompt echoed into the scrollback keeps its text and is output,
+// not the input box.
+function isEditableInputRow(line: string, promptLine: RegExp): boolean {
+  const match = promptLine.exec(line);
+  return match !== null && line.slice(match[0].length).trim() === '';
+}
+
 /** Pane text for change detection: no input box, status line, timers or spinner glyphs. */
 export function paneActivityText(captured: string, provider?: CliAgentType): string {
   const lines = paneLines(captured);
-  const prompt = lines.findLastIndex((line) => patternsFor(provider).idlePromptLine.test(line));
+  const promptLine = patternsFor(provider).idlePromptLine;
+  const prompt = lines.findLastIndex((line) => isEditableInputRow(line, promptLine));
   const body = prompt >= 0 ? lines.slice(0, prompt) : lines;
   return body.join('\n').replace(DURATION, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
