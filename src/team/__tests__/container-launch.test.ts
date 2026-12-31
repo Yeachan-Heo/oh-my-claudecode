@@ -482,6 +482,53 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
     });
   });
 
+  describe('git and ssh prompt pairs in the container', () => {
+    const PAIRS = ['GIT_TERMINAL_PROMPT=0', 'GCM_INTERACTIVE=never', 'GIT_ASKPASS=', 'SSH_ASKPASS=', 'SSH_ASKPASS_REQUIRE=force'];
+    const PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+
+    // The host's own flag and prompt variables are removed, so only the values given here reach the launch.
+    function launchEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+      const env: NodeJS.ProcessEnv = { ...process.env, ...CONTAINER_ENV };
+      for (const name of ['OMC_GIT_NO_PROMPTS', ...PROMPT_NAMES]) delete env[name];
+      return { ...env, ...extra };
+    }
+
+    it('gives the container the five pairs as literal -e values when OMC_GIT_NO_PROMPTS is 1', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({ OMC_GIT_NO_PROMPTS: '1' })).args;
+      expect(args.filter((arg) => PAIRS.includes(arg))).toEqual(PAIRS);
+      for (const pair of PAIRS) expect(args[args.indexOf(pair) - 1]).toBe('-e');
+    });
+
+    it('gives the same argv without the flag and with the flag set to 0, and no pair in either', () => {
+      const without = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv()).args;
+      const zero = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({ OMC_GIT_NO_PROMPTS: '0' })).args;
+      expect(zero).toEqual(without);
+      expect(without.filter((arg) => PAIRS.includes(arg))).toEqual([]);
+    });
+
+    it('does not pass the leader askpass paths into the container', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({
+        OMC_GIT_NO_PROMPTS: '1',
+        SSH_ASKPASS: '/home/leader/ssh-askpass.sh',
+        GIT_ASKPASS: '/home/leader/git-askpass.sh',
+      })).args;
+      expect(args.some((arg) => arg.includes('/home/leader'))).toBe(false);
+      expect(args).toContain('SSH_ASKPASS=');
+      expect(args).toContain('GIT_ASKPASS=');
+    });
+
+    it('writes a name listed in OMC_TEAM_CONTAINER_ENV once, as the forwarded name', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({
+        OMC_GIT_NO_PROMPTS: '1',
+        OMC_TEAM_CONTAINER_ENV: 'ANTHROPIC_API_KEY,GIT_ASKPASS',
+        GIT_ASKPASS: '/home/leader/git-askpass.sh',
+      })).args;
+      expect(args.filter((arg) => arg === 'GIT_ASKPASS' || arg.startsWith('GIT_ASKPASS='))).toEqual(['GIT_ASKPASS']);
+      expect(args[args.indexOf('GIT_ASKPASS') - 1]).toBe('-e');
+      expect(args.filter((arg) => PAIRS.includes(arg))).toEqual(PAIRS.filter((pair) => !pair.startsWith('GIT_ASKPASS=')));
+    });
+  });
+
   describe('cleanup', () => {
     it('removes each worker container by name on scale-down and shutdown', () => {
       const env = { ...process.env, ...CONTAINER_ENV };

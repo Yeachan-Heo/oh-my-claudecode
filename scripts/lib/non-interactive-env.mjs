@@ -21,20 +21,23 @@ function gitConfigSet(name, env) {
   return probe.status === 0 && probe.stdout.trim() !== '';
 }
 
+// The credential and passphrase pairs. Their values are fixed, not taken from the host: a container worker receives the same pairs
+// (src/team/container-launch.ts), so the list is written here only.
+export const NO_PROMPT_PAIRS = Object.freeze([
+  ['GIT_TERMINAL_PROMPT', '0'],
+  ['GCM_INTERACTIVE', 'never'],
+  ['GIT_ASKPASS', ''],
+  ['SSH_ASKPASS', ''],
+  ['SSH_ASKPASS_REQUIRE', 'force'],
+]);
+
 // Credential and passphrase defaults, only when OMC_GIT_NO_PROMPTS is exactly '1'; otherwise the list is empty. A name the process already
 // has is left out, even with an empty value. GIT_ASKPASS is left out when the user sets SSH_ASKPASS or core.askPass: git reads GIT_ASKPASS
 // first, so an empty value would switch off the program the user chose. SSH_ASKPASS_REQUIRE=force makes ssh use SSH_ASKPASS and not /dev/tty
 // (OpenSSH readpass.c); an empty SSH_ASKPASS makes it fail at once instead of waiting for a person.
 export function noPromptDefaults(env) {
   if (env.OMC_GIT_NO_PROMPTS !== '1') return [];
-  const pairs = [
-    ['GIT_TERMINAL_PROMPT', '0'],
-    ['GCM_INTERACTIVE', 'never'],
-    ['GIT_ASKPASS', ''],
-    ['SSH_ASKPASS', ''],
-    ['SSH_ASKPASS_REQUIRE', 'force'],
-  ];
-  return pairs.filter(([name]) => {
+  return NO_PROMPT_PAIRS.filter(([name]) => {
     if (env[name] !== undefined) return false;
     if (name === 'GIT_ASKPASS') return env.SSH_ASKPASS === undefined && !gitConfigSet('core.askPass', env);
     if (name === 'SSH_ASKPASS_REQUIRE') return env.SSH_ASKPASS === undefined;

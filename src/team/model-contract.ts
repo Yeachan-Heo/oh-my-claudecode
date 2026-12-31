@@ -12,13 +12,14 @@ import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
-import { noPromptDefaults } from '../../scripts/lib/non-interactive-env.mjs';
+import { NO_PROMPT_PAIRS, noPromptDefaults } from '../../scripts/lib/non-interactive-env.mjs';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
   buildContainerRemoveArgv,
   buildContainerRunArgv,
   containerNameFor,
+  containerNoPromptEnv,
   containerRuntimeOfBinary,
   containerRuntimeOfDescriptor,
   readContainerTeamConfig,
@@ -924,6 +925,7 @@ function buildContainerWorkerLaunchDescriptor(
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
+    env: containerNoPromptEnv(env, containerConfig.envNames),
     ...(containerConfig.network ? { network: containerConfig.network } : {}),
     uid,
     gid,
@@ -999,7 +1001,7 @@ export function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunch
 }
 
 // The git and ssh prompt settings the leader may hold (CLAUDE_ENV_FILE, see scripts/lib/non-interactive-env.mjs). Copied to the worker only with OMC_GIT_NO_PROMPTS=1.
-const NO_PROMPT_ENV_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+const NO_PROMPT_ENV_NAMES = NO_PROMPT_PAIRS.map(([name]) => name);
 
 const WORKER_MODEL_ENV_ALLOWLIST = [
   'OMC_STATE_DIR',

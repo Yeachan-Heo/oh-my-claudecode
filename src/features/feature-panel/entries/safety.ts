@@ -842,15 +842,15 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_GIT_NO_PROMPTS',
       feature: 'git-guardrails',
-      title: 'Git and ssh do not wait for input',
-      summary: 'Git and ssh fail at once when they would ask for a password, instead of waiting for you.',
+      title: 'Git and ssh fail instead of asking',
+      summary: 'Git and ssh fail at once instead of asking for a password. Your own askpass program may still open.',
       switch: { kind: 'env', env: 'OMC_GIT_NO_PROMPTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'In the session shell and in team workers, a git or ssh command that would ask for a password fails at once.',
+          text: 'In the session shell and in team workers, git and ssh fail at once instead of asking for a password, except through your own askpass program. GPG signing is not covered, and OpenSSH older than 8.4 may still ask in the terminal.',
         },
       ],
     },

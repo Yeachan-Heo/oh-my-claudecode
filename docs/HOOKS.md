@@ -922,7 +922,7 @@ A PreToolUse hook (matcher: `Bash|Monitor` and `PowerShell`, and the `sandbox_ru
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_GIT_NO_PROMPTS` | (unset, off) | `1` makes git and ssh fail at once instead of waiting for a password or passphrase. The SessionStart hook writes the prompt defaults into `CLAUDE_ENV_FILE` for the session shell, and team workers get them too, except for a name the process already has (`scripts/lib/non-interactive-env.mjs`). Only the value `1` turns it on; any other value leaves it off. OpenSSH older than 8.4 may still ask in the terminal. |
+| `OMC_GIT_NO_PROMPTS` | (unset, off) | `1` makes git and ssh fail at once instead of waiting for a password or passphrase. The SessionStart hook writes the prompt defaults (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, an empty `GIT_ASKPASS` and `SSH_ASKPASS`, and `SSH_ASKPASS_REQUIRE=force`) into `CLAUDE_ENV_FILE` for the session shell, and team workers get them too, except for a name the process already has; `GIT_ASKPASS` is also left out when `SSH_ASKPASS` or `core.askPass` is set, and `SSH_ASKPASS_REQUIRE` when `SSH_ASKPASS` is set (`scripts/lib/non-interactive-env.mjs`). Team workers in a container (docker, podman) get the same five with fixed values; host askpass programs are not passed to them, and a name listed in `OMC_TEAM_CONTAINER_ENV` takes precedence. Exceptions: your own askpass program (`GIT_ASKPASS`, `SSH_ASKPASS` or `git config core.askPass`) stays and may still open a window; GPG signing through pinentry is not covered; OpenSSH older than 8.4 may still ask in the terminal. Only the value `1` turns it on; any other value leaves it off. |
 
 #### Shell Checks (`scripts/lib/shell-checks.mjs`)
 
