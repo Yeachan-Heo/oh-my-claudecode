@@ -337,7 +337,8 @@ describe('teamCommand api operations', () => {
       expect(process.exitCode).toBe(1);
     } finally {
       console.error = originalError;
-      process.env.OMC_TEAM_WORKER = previousWorker;
+      if (previousWorker === undefined) delete process.env.OMC_TEAM_WORKER;
+      else process.env.OMC_TEAM_WORKER = previousWorker;
       process.exitCode = 0;
     }
   });
@@ -451,7 +452,8 @@ describe('teamCommand api operations', () => {
       process.env.OMC_TEAM_WORKER = 'demo-team/worker-1';
       await expect(assertTeamSpawnAllowed(wd, process.env)).resolves.toBeUndefined();
     } finally {
-      process.env.OMC_TEAM_WORKER = previousWorker;
+      if (previousWorker === undefined) delete process.env.OMC_TEAM_WORKER;
+      else process.env.OMC_TEAM_WORKER = previousWorker;
     }
   });
 });
@@ -1100,6 +1102,8 @@ describe('omc team retry', () => {
   let previousCwd: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
+  let previousOmcWorker: string | undefined;
+  let previousOmxWorker: string | undefined;
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
   let logs: string[];
@@ -1123,6 +1127,10 @@ describe('omc team retry', () => {
     previousCwd = process.cwd();
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
+    previousOmcWorker = process.env.OMC_TEAM_WORKER;
+    previousOmxWorker = process.env.OMX_TEAM_WORKER;
+    delete process.env.OMC_TEAM_WORKER;
+    delete process.env.OMX_TEAM_WORKER;
     process.env.HOME = wd;
     process.env.USERPROFILE = wd;
     process.chdir(wd);
@@ -1143,6 +1151,10 @@ describe('omc team retry', () => {
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
+    if (previousOmcWorker === undefined) delete process.env.OMC_TEAM_WORKER;
+    else process.env.OMC_TEAM_WORKER = previousOmcWorker;
+    if (previousOmxWorker === undefined) delete process.env.OMX_TEAM_WORKER;
+    else process.env.OMX_TEAM_WORKER = previousOmxWorker;
     process.exitCode = undefined;
     await rm(wd, { recursive: true, force: true }).catch(() => {});
   });
