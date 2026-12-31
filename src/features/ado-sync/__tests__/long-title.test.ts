@@ -3,12 +3,13 @@
  * whole text in System.Description, and the pull that follows finds the linked work item by its id, so it creates no second task and
  * leaves the local text whole. The service is a fake on the loopback interface; nothing reaches a real endpoint.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as L from '../../../../scripts/lib/jev-task-list.mjs';
 import { tasksCommand } from '../../../cli/commands/tasks.js';
+import { contentKey } from '../links.js';
 import { type FakeAdo, type FakeRequest, type FakeResponse, startFakeAdo } from './fake-ado.js';
 
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
@@ -83,7 +84,18 @@ function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
       const value = ids.flatMap((id) => {
         const item = remote.get(id);
         if (item === undefined) return [];
-        return [{ id, rev: 1, fields: { 'System.Title': item.title, 'System.State': item.state, 'System.ChangedDate': '2026-12-31T10:00:00Z' } }];
+        return [
+          {
+            id,
+            rev: 1,
+            fields: {
+              'System.Title': item.title,
+              'System.Description': item.description,
+              'System.State': item.state,
+              'System.ChangedDate': '2026-12-31T10:00:00Z',
+            },
+          },
+        ];
       });
       return { status: 200, json: { count: value.length, value } };
     }
@@ -173,19 +185,56 @@ describe('a task longer than the title of a work item', () => {
     expect(remote.size).toBe(1);
   });
 
-  it('a pull of a work item whose title cuts two tasks of the list links neither and adds none', async () => {
+  it('a pull of a work item whose title cuts two tasks of the list links the one its description is, and no other', async () => {
     const sid = session();
     saveList(sid, [{ content: LONG, status: 'pending' }, { content: `${LONG}x`, status: 'pending' }]);
-    remote.set(100, { id: 100, title: LONG.slice(0, 255), description: LONG, state: 'New' });
+    remote.set(100, { id: 100, title: LONG.slice(0, 255), description: `${LONG}x`, state: 'New' });
 
     const pulled = await pull(sid);
 
     expect(pulled.code).toBe(0);
-    expect(pulled.stdout).toContain('matches 2 tasks');
     expect(pulled.stdout).toContain('0 added');
+    expect(pulled.stdout).not.toContain('matches');
     expect(mainList(sid)).toEqual([{ content: LONG, status: 'pending' }, { content: `${LONG}x`, status: 'pending' }]);
-    expect(existsSync(linksFile(sid))).toBe(true);
-    expect(JSON.parse(readFileSync(linksFile(sid), 'utf8')).links).toEqual({});
+    const links = JSON.parse(readFileSync(linksFile(sid), 'utf8')).links;
+    expect(Object.keys(links)).toEqual([contentKey(`${LONG}x`)]);
+    expect(links[contentKey(`${LONG}x`)].id).toBe(100);
+  });
+
+  it('a work item with the cut title of a long task and another description takes neither its link nor its status', async () => {
+    const sid = session();
+    saveList(sid, [{ content: LONG, status: 'pending' }]);
+    remote.set(100, { id: 100, title: LONG.slice(0, 255), description: 'another task', state: 'Closed' });
+
+    const pulled = await pull(sid);
+
+    expect(pulled.code).toBe(0);
+    expect(pulled.stdout).toContain('1 added');
+    expect(mainList(sid)).toEqual([
+      { content: LONG, status: 'pending' },
+      { content: LONG.slice(0, 255), status: 'completed' },
+    ]);
+    const links = JSON.parse(readFileSync(linksFile(sid), 'utf8')).links;
+    expect(Object.keys(links)).toEqual([contentKey(LONG.slice(0, 255))]);
+    expect(links[contentKey(LONG.slice(0, 255))].id).toBe(100);
+  });
+
+  it('a pull links the task of a long text whose description the service keeps as HTML: markup and entities are read back', async () => {
+    const text = `${'a'.repeat(250)} & <b>\n${'c'.repeat(20)}`;
+    const first = session();
+    saveList(first, [{ content: text, status: 'pending' }]);
+    expect((await push(first)).code).toBe(0);
+    const second = session();
+    saveList(second, [{ content: text, status: 'pending' }]);
+
+    const pulled = await pull(second);
+
+    expect(pulled.code).toBe(0);
+    expect(pulled.stdout).toContain('0 added');
+    expect(mainList(second)).toEqual([{ content: text, status: 'pending' }]);
+    const links = JSON.parse(readFileSync(linksFile(second), 'utf8')).links;
+    expect(Object.keys(links)).toEqual([contentKey(text)]);
+    expect(links[contentKey(text)].id).toBe(100);
   });
 
   it('cuts the title before a surrogate pair, so no lone half of it is sent', async () => {

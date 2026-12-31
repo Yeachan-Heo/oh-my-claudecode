@@ -3,10 +3,10 @@
  * that process loads the drain from the source module under tsx and publishes the queued page to an Obsidian vault. The working directory
  * of the process is the project, so tsx is named by its absolute loader, not by a bare `--import tsx`.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { drainLogFile, drainPidFile, startPublishDrain } from '../drainer.js';
@@ -79,14 +79,36 @@ async function waitForDrain(timeoutMs: number): Promise<void> {
   }
 }
 
+/** The queued page is in the vault, and the drain log has no failure. */
+function expectPublished(): void {
+  const sourceId = readFileSync(join(root, 'omc', 'state', 'memory-publish-source-id'), 'utf8').trim();
+  expect(existsSync(join(vault, 'OMC', sourceId, projectSegment(project), 'auth.md'))).toBe(true);
+  expect(logText()).not.toMatch(/drain failed|could not start/);
+}
+
 describe('startPublishDrain', () => {
   it('starts a real drain process that publishes the queued page with the environment it was given', async () => {
     expect(existsSync(TSX_LOADER)).toBe(true);
     queuePage();
     startPublishDrain(project, env);
     await waitForDrain(90_000);
-    const sourceId = readFileSync(join(root, 'omc', 'state', 'memory-publish-source-id'), 'utf8').trim();
-    expect(existsSync(join(vault, 'OMC', sourceId, projectSegment(project), 'auth.md'))).toBe(true);
-    expect(logText()).not.toMatch(/drain failed|could not start/);
+    expectPublished();
+  }, 120_000);
+
+  it('takes over a pending lock older than 60 s whose pid now belongs to a live process', async () => {
+    expect(existsSync(TSX_LOADER)).toBe(true);
+    // A live process that is not the drain: the pid the stale pending lock names has been reused.
+    const foreign = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      if (foreign.pid === undefined) throw new Error('the foreign process did not start');
+      mkdirSync(dirname(drainPidFile(project)), { recursive: true });
+      writeFileSync(drainPidFile(project), `${JSON.stringify({ pid: foreign.pid, identity: null, pending: true, since: Date.now() - 61_000 })}\n`);
+      queuePage();
+      startPublishDrain(project, env);
+      await waitForDrain(90_000);
+      expectPublished();
+    } finally {
+      foreign.kill();
+    }
   }, 120_000);
 });

@@ -160,19 +160,23 @@ export async function runTwitchInbound(options: TwitchInboundOptions): Promise<v
       });
       armIdle(idle.pingMs);
       session.socket.on("error", (error) => log(`WARN: Twitch connection failed: ${String(error)}`));
+      const destroy = (): void => session.socket.destroy();
       session.socket.on("close", () => {
         clearTimeout(idleTimer);
+        signal.removeEventListener("abort", destroy);
         resolve();
       });
-      signal.addEventListener("abort", () => session.socket.destroy(), { once: true });
+      signal.addEventListener("abort", destroy, { once: true });
     });
     if (rejected || signal.aborted) return;
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, RETRY_MS);
-      signal.addEventListener("abort", () => {
+      const wake = (): void => {
         clearTimeout(timer);
+        signal.removeEventListener("abort", wake);
         resolve();
-      }, { once: true });
+      };
+      const timer = setTimeout(wake, RETRY_MS);
+      signal.addEventListener("abort", wake, { once: true });
     });
   }
 }

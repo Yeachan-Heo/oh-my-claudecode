@@ -42,32 +42,54 @@ export function publishRunModulePath(from: string): string {
 
 /**
  * The drain lock: the pid of the drain process and its start identity. The identity is null when it could not be read. A `pending` lock is written
- * by the process that started the drain, for the drain process it names; that process takes it over when it starts.
+ * by the process that started the drain, for the drain process it names; that process takes it over when it starts. `since` is when the lock was written.
  */
 interface DrainLock {
   pid: number;
   identity: string | null;
   pending: boolean;
+  since: number;
 }
 
 function readDrainLock(project: string): DrainLock | null {
   try {
-    const payload = JSON.parse(readFileSync(drainPidFile(project), 'utf8')) as { pid?: unknown; identity?: unknown; pending?: unknown };
-    return { pid: Number(payload.pid), identity: typeof payload.identity === 'string' ? payload.identity : null, pending: payload.pending === true };
+    const payload = JSON.parse(readFileSync(drainPidFile(project), 'utf8')) as { pid?: unknown; identity?: unknown; pending?: unknown; since?: unknown };
+    return {
+      pid: Number(payload.pid),
+      identity: typeof payload.identity === 'string' ? payload.identity : null,
+      pending: payload.pending === true,
+      since: typeof payload.since === 'number' ? payload.since : Number.NaN,
+    };
   } catch {
     return null;
   }
 }
 
+/** A pid and identity read as a match, trusted without reading the identity again until `at` plus IDENTITY_TRUST_MS. */
+let trustedIdentity: { pid: number; identity: string; at: number } | null = null;
+
+/** How long a confirmed pid and identity pair is trusted, so repeated writes in one process check only that the pid is alive. */
+const IDENTITY_TRUST_MS = 5_000;
+/** A pending lock whose drain has not taken it over within this time is free, whatever process its pid names now. */
+const PENDING_LOCK_MAX_AGE_MS = 60_000;
+
 /**
  * Whether the lock belongs to a live drain. A live pid whose start identity differs belongs to another process. When the identity cannot
- * be read, the pid is trusted: the lock holds the role rather than letting a second drain run.
+ * be read, the pid is trusted: the lock holds the role rather than letting a second drain run. A pending lock without an identity holds the role
+ * only for PENDING_LOCK_MAX_AGE_MS after it was written.
  */
 function lockHeld(lock: DrainLock): boolean {
   if (!Number.isSafeInteger(lock.pid) || lock.pid <= 0 || !isProcessAlive(lock.pid)) return false;
-  if (lock.identity === null) return true;
+  if (lock.identity === null) return !(lock.pending && Date.now() - lock.since > PENDING_LOCK_MAX_AGE_MS);
+  const now = Date.now();
+  if (trustedIdentity !== null && trustedIdentity.pid === lock.pid && trustedIdentity.identity === lock.identity && now - trustedIdentity.at < IDENTITY_TRUST_MS) {
+    return true;
+  }
   const current = getProcessStartIdentitySync(lock.pid);
-  return current === null || current === lock.identity;
+  if (current === null) return true;
+  if (current !== lock.identity) return false;
+  trustedIdentity = { pid: lock.pid, identity: lock.identity, at: now };
+  return true;
 }
 
 /** Whether a live drain holds the role of a project. */
@@ -109,7 +131,7 @@ function takeDrainRole(project: string, owner: DrainLock): boolean {
 
 /** Takes the drain role of a project for this process. Returns false when a live drain holds it. */
 export function claimDrain(project: string): boolean {
-  return takeDrainRole(project, { pid: process.pid, identity: getProcessStartIdentitySync(process.pid), pending: false });
+  return takeDrainRole(project, { pid: process.pid, identity: getProcessStartIdentitySync(process.pid), pending: false, since: Date.now() });
 }
 
 /** Gives the drain role back, unless the lock has passed to another process since. */
@@ -145,7 +167,7 @@ export function startPublishDrain(project: string, env: NodeJS.ProcessEnv = proc
         console.error(`[memory-publish] could not start the drain: ${error.message}`);
       });
       // A spawn that failed has no pid and holds no role. When another live drain took the role first, this drain exits at its claim.
-      if (child.pid !== undefined) takeDrainRole(project, { pid: child.pid, identity: null, pending: true });
+      if (child.pid !== undefined) takeDrainRole(project, { pid: child.pid, identity: null, pending: true, since: Date.now() });
       child.unref();
     } finally {
       closeSync(log);

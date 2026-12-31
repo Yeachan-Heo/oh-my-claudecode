@@ -45,6 +45,10 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
     providerRunningInPane: vi.fn(() => true),
     capturePaneContent: mocks.capturePaneContent,
     sendToPane: mocks.sendToPane,
+    // Routed replies send through the outcome primitive, which reports through sendToPane: the sends stay counted there.
+    sendToPaneOutcome: vi.fn((paneId: string, text: string, pressEnter = true) =>
+      mocks.sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
+    ),
     isTmuxAvailable: () => true,
   };
 });

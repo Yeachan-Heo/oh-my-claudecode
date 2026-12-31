@@ -237,11 +237,11 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
   });
 
   it('a silent service and a large timeoutMs do not hold the hook after the output is written', async () => {
-    // The answer comes after the 8 s timeoutMs, so only the budget of the start can end the request.
+    // The answer comes after the 5 s timeoutMs (the schema maximum), so only the budget of the start can end the request.
     const server = await startServer(() => ({ status: 200, body: JSON.stringify({ context: 'X' }), delayMs: 20_000 }));
     const cwd = tempDir('cmem-silent-');
     const env = {
-      OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url, 8000),
+      OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url, 5000),
       OMC_TEST_CMEM_TOKEN: 'cmem-token',
       OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
     };
@@ -255,8 +255,9 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
     expect(result.status).toBe(0);
     expect(result.stdoutAt, `hook stderr: ${result.stderr.slice(-1500)}`).toBeGreaterThan(0);
     expect(server.requests.filter(request => request.url.startsWith('/api/hooks/context'))).toHaveLength(1);
-    // Without the budget on the request, the hook stays alive for the rest of the 8 s timeoutMs after its output.
-    expect(result.closedAt - result.stdoutAt).toBeLessThan(2000);
+    // Without the budget on the request, the hook stays alive until the 5 s timeoutMs from its start: about 2 s after the 3 s start budget
+    // writes its output. With the budget, the gap is only the process exit; 1 s leaves room for a slow CI machine and still separates the two.
+    expect(result.closedAt - result.stdoutAt).toBeLessThan(1000);
   });
 });
 

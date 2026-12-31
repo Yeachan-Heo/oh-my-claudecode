@@ -100,7 +100,7 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
   const { settings, onMessage, signal, log, senderAllowed, refused } = options;
   const ownPublicKey = schnorrPublicKey(settings.secretKey).toString("hex");
   const seen = new Set<string>();
-  // Per relay, the time (Unix seconds) of the last data it sent. A reconnect resumes from there.
+  // Per relay, the time (Unix seconds) a reconnect resumes from: the last data it sent once its connection reached the EOSE.
   const lastDataAt = new Map<string, number>();
   // A frame that is not JSON, or not a direct message to this key, is dropped without an error.
   const parseInbound = (frame: string): ReturnType<typeof nostrInbound> => {
@@ -122,16 +122,18 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
           idleTimeoutMs: NOSTR_IDLE_TIMEOUT_MS,
           onOpen: (client) => {
             const now = Math.floor(Date.now() / 1000);
-            const since = Math.min(now, lastDataAt.get(relay) ?? now) - RESUME_OVERLAP_S;
+            const resumeAt = Math.min(now, lastDataAt.get(relay) ?? now);
+            // Kept until this connection's EOSE moves it, so a drop during the replay resumes from the same point.
+            lastDataAt.set(relay, resumeAt);
+            const since = resumeAt - RESUME_OVERLAP_S;
             client.send(JSON.stringify(["REQ", SUBSCRIPTION_ID, { kinds: [DIRECT_MESSAGE_KIND], "#p": [ownPublicKey], since }]));
           },
           onMessage: (frame) => {
-            lastDataAt.set(relay, Math.floor(Date.now() / 1000));
             const inbound = parseInbound(frame);
-            if (!inbound) {
-              if (endOfStoredEvents(frame)) live = true;
-              return;
-            }
+            if (!inbound && endOfStoredEvents(frame)) live = true;
+            // Only data after this connection's EOSE moves lastDataAt: the history replayed before it is sent again on resume.
+            if (live) lastDataAt.set(relay, Math.floor(Date.now() / 1000));
+            if (!inbound) return;
             const { event, message } = inbound;
             if (seen.has(event.id)) return;
             seen.add(event.id);

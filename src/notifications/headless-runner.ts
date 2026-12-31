@@ -178,9 +178,10 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
             windowsVerbatimArguments: true,
           }
         : { command: options.claudeCommand, args: [...args, "--", options.prompt], windowsVerbatimArguments: false };
-      // Windows: execFile's timeout and signal would end only cmd.exe, and claude runs under it. There a limit and an abort end
-      // the whole tree, once, through killProcessTree; the callback below runs after the tree has exited.
+      // Windows: execFile's timeout, signal and maxBuffer would end only cmd.exe, and claude runs under it. There a limit, an output
+      // over the buffer and an abort end the whole tree, once, through killProcessTree; the callback below runs after the tree has exited.
       let timedOut = false;
+      let overflowed = false;
       let treeEnded = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const child = execFile(
@@ -189,7 +190,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
         {
           cwd,
           ...(windows ? {} : { timeout: CLAUDE_TIMEOUT_MS, signal: options.signal }),
-          maxBuffer: CLAUDE_MAX_BUFFER,
+          maxBuffer: windows ? Number.POSITIVE_INFINITY : CLAUDE_MAX_BUFFER,
           windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           // Without this an `@path` in the prompt would be attached as a file, whatever the tools allow.
           env: { ...process.env, ...options.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
@@ -218,7 +219,9 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           }
           const detail = timedOut
             ? `claude run timed out after ${CLAUDE_TIMEOUT_MS} ms`
-            : `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
+            : overflowed
+              ? `claude run printed more than ${CLAUDE_MAX_BUFFER} bytes`
+              : `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
           if (resumed !== undefined) {
             delete sessions[options.routeKey];
             try {
@@ -231,7 +234,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           resolveRun({
             ok: false,
             aborted: false,
-            exitCode: !timedOut && typeof error.code === "number" ? error.code : null,
+            exitCode: !timedOut && !overflowed && typeof error.code === "number" ? error.code : null,
             error: detail,
           });
         },
@@ -252,6 +255,17 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           endTree();
         }, CLAUDE_TIMEOUT_MS);
         options.signal?.addEventListener("abort", endTree, { once: true });
+        // The output is counted per stream, as execFile's maxBuffer counts it: over the limit the tree ends, once.
+        for (const stream of [child.stdout, child.stderr]) {
+          let bytes = 0;
+          stream?.on("data", (chunk: string | Buffer) => {
+            bytes += Buffer.byteLength(chunk);
+            if (bytes > CLAUDE_MAX_BUFFER) {
+              overflowed = true;
+              endTree();
+            }
+          });
+        }
         // A run that exits before it reads its stdin gives EPIPE here; its exit status reaches the callback above.
         child.stdin?.on("error", () => undefined);
         child.stdin?.end(options.prompt);

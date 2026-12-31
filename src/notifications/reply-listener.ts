@@ -1296,8 +1296,10 @@ export async function deliverRoutedMessages(
       if (outcome === "delivered") {
         state.messagesInjected++;
         if (route.platform === "feishu" && route.appId !== undefined) {
+          // Only this batch's messages: a mention injection also carries context from earlier batches, which this batch does not own.
           // Not awaited: the reaction request must not hold up the other routes of this poll tick
-          void markLarkProcessing(config, route.appId, route.chat, injection.messages);
+          const current = injection.messages.filter((message) => batch.messages.includes(message));
+          void markLarkProcessing(config, route.appId, route.chat, current);
         }
         if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
         await settleRouted(injection.messages, "delivered");
@@ -4097,10 +4099,12 @@ function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyLis
 async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: string, chat: string, messages: InboundMessage[]): Promise<void> {
   if (!larkProviderEnabled(process.env)) return;
   const route = larkRouteName(appId, chat);
-  try {
-    for (const message of messages) markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
-  } catch (error) {
-    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  for (const message of messages) {
+    try {
+      markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
+    } catch (error) {
+      log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    }
   }
   if (!config.feishuAppId || !config.feishuAppSecret) return;
   const domain = config.feishuDomain ?? "feishu";

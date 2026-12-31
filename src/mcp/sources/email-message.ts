@@ -65,7 +65,12 @@ function utf8Of(bytes: string): string {
 
 /** Removes the spaces and tabs at both ends of a header text. Other characters, such as a non-breaking space, stay. */
 function trimSpaces(text: string): string {
-  return text.replace(/^[ \t]+|[ \t\r]+$/g, '');
+  // Indexes, not a regex: an end-anchored pattern is retried from every position of a long run of spaces, which costs quadratic time.
+  let start = 0;
+  let end = text.length;
+  while (start < end && (text[start] === ' ' || text[start] === '\t')) start++;
+  while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t' || text[end - 1] === '\r')) end--;
+  return text.slice(start, end);
 }
 
 export function headerValue(headers: readonly EmailHeader[], name: string): string | undefined {

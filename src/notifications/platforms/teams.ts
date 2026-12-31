@@ -252,9 +252,9 @@ export interface TeamsRouteOptions {
 /**
  * The webhook route. The token is verified before the activity is parsed, and its serviceurl claim must name the
  * activity's service URL. The sender gate runs before the message is kept. The conversation reference is stored
- * before the message is handed on; a refused sender's reference is stored only for the home conversation, so a pairing
- * code has somewhere to go. The files of the message are only named here; they are fetched by the adapter's
- * beforePrompt hook, after the 200 answer.
+ * before the message is handed on; a refused sender's reference is stored only for the home conversation, and only while
+ * that conversation has none, so a pairing code has somewhere to go. The files of the message are only named here; they
+ * are fetched by the adapter's beforePrompt hook, after the 200 answer.
  */
 export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
   const { appId, tenantId, keys, store, now, requireMention = true, allowed, homeChannel, refused, log } = options;
@@ -279,8 +279,10 @@ export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
       if (inbound === null) return [];
       if (!allowed(inbound.message.senderId)) {
         log?.("teams message from a sender outside the allow list ignored");
-        if (homeChannel !== undefined && inbound.message.chat === homeChannel) {
-          store.remember(inbound.message.chat, inbound.reference);
+        // Only while the home conversation has no reference, and without the thread suffix: a refused sender must not
+        // replace the reference an allowed sender set.
+        if (homeChannel !== undefined && inbound.message.chat === homeChannel && store.get(homeChannel) === undefined) {
+          store.remember(inbound.message.chat, { ...inbound.reference, conversationId: inbound.message.chat });
         }
         refused?.(inbound.message.senderId);
         return [];
