@@ -408,7 +408,7 @@ describe('omc event-rules test', () => {
     const before = snapshot(state);
     logs.length = 0;
     const runs = Array.from({ length: 25 }, (_, i) => ciRun(
-      String(i).padStart(40, '1'),
+      String(i).padStart(40, 'a'),
       i === 0 ? 'alice' : 'bob',
       new Date(Date.parse('2026-12-28T10:00:00Z') - i * 60_000).toISOString(),
     ));
@@ -423,11 +423,11 @@ describe('omc event-rules test', () => {
     expect(await add('ci-alice', addOptions({ session: 'sess-1', on: 'ci-passed', author: 'alice' }))).toBe(0);
     logs.length = 0;
     const runs = Array.from({ length: 25 }, (_, i) => ciRun(
-      String(i).padStart(40, '1'),
+      String(i).padStart(40, 'a'),
       i === 0 ? 'alice' : 'bob',
       new Date(Date.parse('2026-12-28T10:00:00Z') - i * 60_000).toISOString(),
     ));
-    const gh = fakeGh({ runs, rollup: { [String(0).padStart(40, '1')]: 'PENDING' } });
+    const gh = fakeGh({ runs, rollup: { [String(0).padStart(40, 'a')]: 'PENDING' } });
     expect(await runEventRules({ action: 'test', name: 'ci-alice' }, deps({ gh }))).toBe(0);
     expect(logs.at(-1)).toBe('No recent event matches. Check the filter before you turn the rule on.');
     expect(logs.some((line) => line.startsWith('would run'))).toBe(false);
