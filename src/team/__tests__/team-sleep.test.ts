@@ -27,6 +27,8 @@ const state = vi.hoisted(() => ({
   events: [] as string[],
   /** The next final write (asleep or partial) is interrupted before it is saved. */
   interruptFinalWrite: false,
+  /** Workers whose launch is retired by the real retirement, which reads the launch files of the test. */
+  realRetire: new Set<string>(),
   /** Workers whose container removal fails. */
   containerFails: new Set<string>(),
   /** Conversation each worker resolves to, keyed by worker name. */
@@ -76,15 +78,19 @@ vi.mock('../runtime-v2.js', async (importOriginal) => ({
     : null,
 }));
 
-vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../worker-launch-ack.js')>()),
-  retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: { worker_name: string }, _reason: string, cleanup: () => Promise<boolean>) => {
-    state.events.push(`retire:${attempt.worker_name}`);
-    const cleaned = await cleanup();
-    return cleaned && (state.cleanupReturns.get(attempt.worker_name) ?? true);
-  }),
-  observeWorkerLaunchProvider: vi.fn(async (attempt: { worker_name: string }) => state.provider.get(attempt.worker_name) ?? 'unknown'),
-}));
+vi.mock('../worker-launch-ack.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../worker-launch-ack.js')>();
+  return {
+    ...actual,
+    retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: Parameters<typeof actual.retireAndCleanupCurrentWorkerLaunchAttempt>[0], reason: string, cleanup: () => Promise<boolean>) => {
+      state.events.push(`retire:${attempt.worker_name}`);
+      if (state.realRetire.has(attempt.worker_name)) return actual.retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason, cleanup);
+      const cleaned = await cleanup();
+      return cleaned && (state.cleanupReturns.get(attempt.worker_name) ?? true);
+    }),
+    observeWorkerLaunchProvider: vi.fn(async (attempt: { worker_name: string }) => state.provider.get(attempt.worker_name) ?? 'unknown'),
+  };
+});
 
 vi.mock('../worker-conversation.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../worker-conversation.js')>()),
@@ -115,6 +121,8 @@ const teamName = 'sleep-team';
 const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const OTHER_INSTANCE = '22222222-2222-4222-8222-222222222222';
 const DEAD_PID = 999_999;
+/** The pid of a provider that exited and was reaped; no process of this number is probed by these cases. */
+const EXITED_PID = 4242;
 const parkedAt = '2026-12-31T06:00:00.000Z';
 const LAUNCH_NONCE = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
 /** The launch attempt a worker of these tests was launched under; its identity is written with the config. */
@@ -194,6 +202,45 @@ function dropLaunchIdentity(workerName: string): void {
   rmSync(absPath(cwd, TeamPaths.workerLaunchExpected(teamName, workerName, attemptIdOf(workerName))));
 }
 
+/** A launch whose provider has exited and was reaped: the current pointer, the accepted decision and the provider's terminal record. */
+function writeExitedLaunch(workerName: string, paneId: string): void {
+  const attemptId = attemptIdOf(workerName);
+  const identity = {
+    schema_version: 1,
+    attempt_id: attemptId,
+    nonce: LAUNCH_NONCE,
+    instance_id: INSTANCE,
+    team_name: teamName,
+    worker_name: workerName,
+    pane_id: paneId,
+    provider: 'claude',
+    created_at: parkedAt,
+  };
+  const started = absPath(cwd, TeamPaths.workerLaunchStarted(teamName, workerName, attemptId));
+  const records: Array<[string, unknown]> = [
+    [absPath(cwd, TeamPaths.workerLaunchCurrent(teamName, workerName)), identity],
+    [absPath(cwd, TeamPaths.workerLaunchDecision(teamName, workerName, attemptId)), { ...identity, kind: 'worker_launch_decision', decision: 'accepted', written_at: parkedAt }],
+    [started, { ...identity, kind: 'worker_launch_provider_started', pid: EXITED_PID, process_start_identity: `linux:${EXITED_PID}`, process_group_id: EXITED_PID, written_at: parkedAt }],
+    [`${started}.terminal`, {
+      ...identity,
+      kind: 'worker_launch_provider_terminal',
+      outcome: 'exit',
+      cleanup_verified: true,
+      child_reaped: true,
+      pid: EXITED_PID,
+      process_start_identity: `linux:${EXITED_PID}`,
+      process_group_id: EXITED_PID,
+      exit_code: 0,
+      signal: null,
+      written_at: parkedAt,
+    }],
+  ];
+  for (const [path, value] of records) {
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, JSON.stringify(value));
+  }
+}
+
 function writeConfig(config: TeamConfig): void {
   mkdirSync(join(configPath(), '..'), { recursive: true });
   writeFileSync(configPath(), JSON.stringify(config));
@@ -226,6 +273,7 @@ beforeEach(() => {
   state.events = [];
   state.interruptFinalWrite = false;
   state.containerFails.clear();
+  state.realRetire.clear();
   state.conversations.clear();
   state.tasks = [];
   state.killed = [];
@@ -367,7 +415,8 @@ describe('sleepTeam', () => {
 
   it('parks a worker whose provider has already exited: its launch identity alone proves the stop', async () => {
     writeConfig(baseConfig());
-    // An exited provider leaves no current launch record behind; the launch the worker recorded is still there.
+    // No current launch pointer is written here: the stop reads the launch the worker recorded in expected.json, and the retirement
+    // is stubbed. The real retirement of an exited provider has its own case below.
     expect(existsSync(absPath(cwd, TeamPaths.workerLaunchCurrent(teamName, 'worker-1')))).toBe(false);
 
     const result = await sleep();
@@ -375,6 +424,53 @@ describe('sleepTeam', () => {
     expect(result.outcome).toBe('asleep');
     expect(retireMock().mock.calls.map(([attempt]) => attempt.worker_name).sort()).toEqual(['worker-1', 'worker-2']);
     expect(readConfigFile().workers.map((w) => w.parked?.pane_id)).toEqual(['%1', '%2']);
+  });
+
+  it('retires the launch of a worker whose provider exited for real: its pointer goes and its cleanup is recorded', async () => {
+    writeConfig(baseConfig());
+    writeExitedLaunch('worker-1', '%1');
+    state.realRetire.add('worker-1');
+    const decision = absPath(cwd, TeamPaths.workerLaunchDecision(teamName, 'worker-1', attemptIdOf('worker-1')));
+
+    const result = await sleep();
+
+    expect(result.outcome).toBe('asleep');
+    expect(readConfigFile().workers[0]!.parked).toMatchObject({ pane_id: '%1', reason: 'sleep' });
+    expect(existsSync(absPath(cwd, TeamPaths.workerLaunchCurrent(teamName, 'worker-1')))).toBe(false);
+    expect(existsSync(`${decision}.retired`)).toBe(true);
+    expect(existsSync(`${decision}.retired.cleanup-complete`)).toBe(true);
+    expect(killed()).toEqual(['%1', '%2']);
+  });
+
+  it('stops a worker that was never launched: no pane and no launch attempt, so the team sleeps', async () => {
+    const neverLaunched = worker('worker-2', undefined);
+    delete neverLaunched.launch_attempt_id;
+    writeConfig(baseConfig({ workers: [worker('worker-1', '%1'), neverLaunched] }));
+
+    const result = await sleep();
+
+    expect(result).toEqual({
+      outcome: 'asleep',
+      workers: [
+        { name: 'worker-1', stopped: true, resumable: false },
+        { name: 'worker-2', stopped: true, resumable: false },
+      ],
+    });
+    const config = readConfigFile();
+    expect(config.sleep?.phase).toBe('asleep');
+    expect(config.workers[1]).not.toHaveProperty('parked');
+    expect(killed()).toEqual(['%1']);
+    expect(retireMock().mock.calls.map(([attempt]) => attempt.worker_name)).toEqual(['worker-1']);
+  });
+
+  it('keeps a worker that has a launch attempt but no pane out of the stopped count: partial', async () => {
+    writeConfig(baseConfig({ workers: [worker('worker-1', '%1'), worker('worker-2', undefined)] }));
+
+    const result = await sleep();
+
+    expect(result.outcome).toBe('partial');
+    expect(result.workers[1]).toEqual({ name: 'worker-2', stopped: false, resumable: false });
+    expect(readConfigFile().sleep?.phase).toBe('partial');
   });
 
   it('a second sleep parks a worker whose container removal failed the first time', async () => {
@@ -515,6 +611,74 @@ describe('sleepTeam', () => {
         },
       }],
     ])('refuses while %s is in progress, and changes nothing', async (_label, extra) => {
+      const config = baseConfig(extra);
+      writeConfig(config);
+
+      await expect(sleep()).resolves.toEqual({ outcome: 'refused', reason: 'team_mutation_busy', workers: [] });
+      expect(readConfigFile()).toEqual(config);
+      expect(killed()).toEqual([]);
+    });
+
+    it('goes ahead over a scale-down a dead owner left draining: no worker has moved yet', async () => {
+      writeConfig(baseConfig({
+        active_scale_down: {
+          operation_id: 'scale-down-1',
+          phase: 'draining',
+          pid: DEAD_PID,
+          process_started_at: 'linux:1',
+          workers: [],
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }));
+
+      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
+      expect(killed()).toEqual(['%1', '%2']);
+    });
+
+    it('goes ahead over a scale-up a dead owner left reserved: no effect has started', async () => {
+      writeConfig(baseConfig({
+        active_scale_up: {
+          operation_id: 'scale-up-1',
+          phase: 'reserved',
+          pid: DEAD_PID,
+          process_started_at: 'linux:1',
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }));
+
+      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
+      expect(killed()).toEqual(['%1', '%2']);
+    });
+
+    it.each<[string, Partial<TeamConfig>]>([
+      ['a scale-down in its effects', {
+        active_scale_down: {
+          operation_id: 'scale-down-1',
+          phase: 'effects',
+          pid: DEAD_PID,
+          process_started_at: 'linux:1',
+          workers: [],
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }],
+      ['a scale-up in its effects', {
+        active_scale_up: {
+          operation_id: 'scale-up-1',
+          phase: 'effects',
+          pid: DEAD_PID,
+          process_started_at: 'linux:1',
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }],
+    ])('still refuses over %s of a dead owner, and changes nothing', async (_label, extra) => {
       const config = baseConfig(extra);
       writeConfig(config);
 

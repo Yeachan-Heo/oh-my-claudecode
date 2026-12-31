@@ -113,10 +113,24 @@ describe.skipIf(process.platform === 'win32')('wakeTeam on real launch records',
     const attempt = await prepareWorkerLaunchAttempt({
       cwd, teamName, workerName: 'worker-1', instanceId: INSTANCE, paneId: '%5', provider: 'claude', runtimeCliPath: RUNTIME_CLI,
     });
-    const bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(attempt, [process.execPath, '-e', 'process.exit(0)'], cwd));
-    await expect(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 5_000, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
-    await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 5_000, pollIntervalMs: 5 })).resolves.toBe(true);
-    await expect(bootstrap).resolves.toMatchObject({ outcome: 'ran' });
+    // The provider lives until the test creates the stop file after the start is confirmed, so it cannot exit inside the start window.
+    const stopPath = join(cwd, `${teamName}-provider-stop`);
+    const providerScript = [
+      "const fs=require('node:fs')",
+      `const stopPath=${JSON.stringify(stopPath)}`,
+      'const deadline=Date.now()+30000',
+      'const timer=setInterval(()=>{if(fs.existsSync(stopPath)){clearInterval(timer);process.exit(0)}if(Date.now()>deadline){clearInterval(timer);process.exit(2)}},10)',
+    ].join(';');
+    const bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(attempt, [process.execPath, '-e', providerScript], cwd));
+    try {
+      await expect(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 5_000, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+      await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 5_000, pollIntervalMs: 5 })).resolves.toBe(true);
+      writeFileSync(stopPath, 'stop');
+      await expect(bootstrap).resolves.toMatchObject({ outcome: 'ran', exitCode: 0 });
+    } finally {
+      writeFileSync(stopPath, 'stop');
+      await bootstrap.catch(() => undefined);
+    }
     await expect(retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'test_retired_before_wake', async () => true)).resolves.toBe(true);
 
     // The record keeps the attempt and its pane; the parked pane is an older one that no longer belongs to the worker.

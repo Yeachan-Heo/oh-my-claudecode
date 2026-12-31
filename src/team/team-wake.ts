@@ -291,13 +291,44 @@ function writeReport(run: WakeRun): void {
   atomicWriteJson(wakeReportPath(run.cwd, run.teamName), run.report);
 }
 
-/** The latest checkpoint saved for a helper's task, as its payload text and the time it was saved; null when there is none. */
-async function checkpointSaved(run: WakeRun, task: TeamTask | undefined): Promise<{ text: string; at: string } | null> {
+const SAVED_TEXT_KEYS = ['summary', 'note'] as const;
+
+function isRuntimeEnvelope(value: unknown): value is { previous_payload: unknown } {
+  return typeof value === 'object' && value !== null && (value as { source?: unknown }).source === 'omc-runtime';
+}
+
+/** The payload a helper saved: a runtime envelope is opened to its previous payload, as often as it is nested. */
+function helperPayload(payload: unknown): unknown {
+  let value = payload;
+  while (isRuntimeEnvelope(value)) value = value.previous_payload;
+  return value;
+}
+
+/** The text of a helper's payload: a string as it is, an object by its summary or note, any other value as JSON; null when there is none. */
+function savedText(payload: unknown): string | null {
+  if (payload === null || payload === undefined) return null;
+  if (typeof payload === 'string') return payload.length > 0 ? payload : null;
+  if (typeof payload === 'object' && !Array.isArray(payload)) {
+    const record = payload as Record<string, unknown>;
+    const text = SAVED_TEXT_KEYS.map((key) => record[key]).find((value): value is string => typeof value === 'string' && value.length > 0);
+    if (text !== undefined) return text;
+  }
+  const json = JSON.stringify(payload);
+  return json === undefined ? null : json;
+}
+
+/**
+ * The text of the latest checkpoint saved for a helper's task, with the time it was saved; null when the helper saved no text. A
+ * runtime envelope does not keep the save time of the payload it carries, so the time is null for such text.
+ */
+async function checkpointSaved(run: WakeRun, task: TeamTask | undefined): Promise<{ text: string; at: string | null } | null> {
   if (!task || task.version === undefined) return null;
   const selected = await selectTaskRecoveryCheckpoint(run.teamName, { ...task, version: task.version }, run.cwd);
   if (!selected.ok) return null;
-  const text = JSON.stringify(selected.checkpoint.resume_payload);
-  return text === undefined ? null : { text, at: selected.checkpoint.updated_at };
+  const { resume_payload: payload, updated_at: updatedAt } = selected.checkpoint;
+  const text = savedText(helperPayload(payload));
+  if (text === null) return null;
+  return { text, at: isRuntimeEnvelope(payload) ? null : updatedAt };
 }
 
 async function workerDetails(run: WakeRun, name: string): Promise<Pick<WakeReportWorker, 'task_id' | 'task_subject' | 'last_saved' | 'last_saved_at'>> {
@@ -317,21 +348,14 @@ async function workerDetails(run: WakeRun, name: string): Promise<Pick<WakeRepor
 
 /** Records one helper's outcome and writes the report atomically before the next helper starts. */
 async function settle(run: WakeRun, name: string, outcome: WakeWorkerOutcome, reason: string | null): Promise<void> {
-  const details = await workerDetails(run, name);
   const index = run.report.workers.findIndex((worker) => worker.name === name);
-  const previous: WakeReportWorker = run.report.workers[index] ?? {
-    name,
-    outcome,
-    reason,
-    task_id: null,
-    task_subject: null,
-    last_saved: null,
-    last_saved_at: null,
-    missing_env: [],
-  };
-  const next: WakeReportWorker = { ...previous, outcome, reason, ...details };
+  const next: WakeReportWorker = index < 0
+    ? { name, outcome, reason, task_id: null, task_subject: null, last_saved: null, last_saved_at: null, missing_env: [] }
+    : { ...run.report.workers[index]!, outcome, reason };
+  // The outcome is recorded before the details are read, so a helper that came back is counted even when its details cannot be read.
   if (index < 0) run.report.workers.push(next);
   else run.report.workers[index] = next;
+  Object.assign(next, await workerDetails(run, name));
   writeReport(run);
 }
 
@@ -414,20 +438,26 @@ async function blockingRecovery(run: WakeRun, name: string): Promise<string | nu
   return findPendingRecovery(run.cwd, run.teamName, name, run.instanceId) ? name : null;
 }
 
+/** The result of the request of this helper that is still waiting for its owner, joined now; null when there is no such request. */
+async function joinPendingRecovery(run: WakeRun, name: string): Promise<RecoverDeadWorkerV2Result | null> {
+  const pending = findPendingRecovery(run.cwd, run.teamName, name, run.instanceId);
+  return pending ? recover(run, name, pending.requestId, pending.resumeConversation) : null;
+}
+
 /**
- * Returns the parked helpers one at a time. A recovery still in flight for a dead owner is joined first; then each helper gets its
- * own pending recovery if one exists, and otherwise one attempt with the conversation, plus one fresh retry when the resume did not
+ * Returns the parked helpers one at a time. A recovery still in flight for a dead owner is joined first, and its result is the first
+ * attempt of its helper. Every other helper starts with the request still waiting for its owner, if one exists, and otherwise with a
+ * resumed attempt; that first attempt counts as the one attempt, and at most one fresh attempt follows a failed resume that did not
  * start. A busy recovery, or a request still waiting for its owner after a failed return, ends the loop; the helpers after it are not
  * attempted.
  */
 async function returnWorkers(run: WakeRun, claimed: TeamConfig): Promise<void> {
   const deadRecovery = claimed.active_recovery && ownerDead(claimed) ? claimed.active_recovery.worker_name : null;
+  let firstAttempt: { name: string; result: RecoverDeadWorkerV2Result } | null = null;
   if (deadRecovery !== null) {
-    const pending = findPendingRecovery(run.cwd, run.teamName, deadRecovery, run.instanceId);
-    if (pending) {
-      const result = await recover(run, deadRecovery, pending.requestId, pending.resumeConversation);
-      if (isBack(result)) await settleBack(run, deadRecovery, result);
-    }
+    const joined = await joinPendingRecovery(run, deadRecovery);
+    if (joined && isBack(joined)) await settleBack(run, deadRecovery, joined);
+    else if (joined) firstAttempt = { name: deadRecovery, result: joined };
   }
 
   let blockedBy: string | null = null;
@@ -450,36 +480,24 @@ async function returnWorkers(run: WakeRun, claimed: TeamConfig): Promise<void> {
       continue;
     }
 
-    const pending = findPendingRecovery(run.cwd, run.teamName, name, run.instanceId);
-    if (pending) {
-      const joined = await recover(run, name, pending.requestId, pending.resumeConversation);
-      if (isBack(joined)) {
-        await settleBack(run, name, joined);
-        continue;
-      }
-      const holder = await blockingRecovery(run, name);
-      if (holder !== null) {
-        await settleFailure(run, name, joined);
-        blockedBy = holder;
-        continue;
-      }
-    }
-
-    let result = await recover(run, name, randomUUID(), true);
+    const first = firstAttempt?.name === name ? firstAttempt.result : await joinPendingRecovery(run, name);
+    let result = first ?? (await recover(run, name, randomUUID(), true));
     if (isBack(result)) {
       await settleBack(run, name, result);
       continue;
     }
-    if (isSecondAttemptDue(result, await currentConfig(run))) {
+    let holder = await blockingRecovery(run, name);
+    if (holder === null && isSecondAttemptDue(result, await currentConfig(run))) {
       const second = await recover(run, name, randomUUID(), undefined);
       if (isBack(second)) {
         await settle(run, name, 'fresh', 'conversation_resume_failed');
         continue;
       }
       result = second;
+      holder = await blockingRecovery(run, name);
     }
     await settleFailure(run, name, result);
-    blockedBy = await blockingRecovery(run, name);
+    blockedBy = holder;
   }
 }
 
@@ -493,17 +511,21 @@ async function finishWake(run: WakeRun): Promise<void> {
 }
 
 /**
- * Puts back the sleep a wake that failed before it finished had, when the wake still owns it. A helper that came back already runs
- * again, so the team is then left partial rather than asleep. Returns whether a helper is back.
+ * Puts back the sleep a wake that failed before it finished had, when the wake still owns it. A helper parked at the takeover that came
+ * back already runs again, so the team is then left partial rather than asleep; a team that had no sleep gets none back. Returns whether
+ * such a helper is back.
  */
 async function restoreSleep(run: WakeRun, previous: TeamSleepState | undefined): Promise<boolean> {
   let back = false;
   await withTeamInstanceLifecycleLock(run.cwd, run.teamName, () =>
     commitRevisioned(run.teamName, run.cwd, (config): Planned<null> => {
-      back = run.report.workers.some((worker) => worker.outcome === 'resumed' || worker.outcome === 'fresh')
-        || config.workers.some((worker) => !worker.parked && !!worker.pane_id);
+      back = run.report.workers.some((worker) => {
+        if (worker.outcome === 'resumed' || worker.outcome === 'fresh') return true;
+        const now = config.workers.find((candidate) => candidate.name === worker.name);
+        return now !== undefined && !now.parked && !!now.pane_id;
+      });
       if (!config.sleep || !sameOwner(config.sleep.owner, run.owner)) return { unchanged: null };
-      if (!back) return { config: withSleep(config, previous), info: null };
+      if (!back || previous === undefined) return { config: withSleep(config, previous), info: null };
       return { config: withSleep(config, { ...config.sleep, phase: 'partial', updated_at: new Date().toISOString() }), info: null };
     }));
   return back;

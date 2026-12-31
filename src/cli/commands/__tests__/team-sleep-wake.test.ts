@@ -102,7 +102,7 @@ vi.mock('../../../team/team-wait.js', async (importOriginal) => {
 
 const INSTANCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 /** Environment the wake and the pane rules read; each test starts without any of them. */
-const PANE_ENV = ['TMUX', 'TMUX_PANE', 'CMUX_SURFACE_ID', 'CLAUDE_JOB_DIR'];
+const PANE_ENV = ['TMUX', 'TMUX_PANE', 'CMUX_SURFACE_ID', 'CMUX_WORKSPACE_ID', 'CLAUDE_JOB_DIR'];
 
 let tmp = '';
 let logs: string[] = [];
@@ -135,7 +135,7 @@ function exitingWakeRun(code: number, output = ''): () => FakeChild {
 }
 
 function config(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { name: 'api', instance_id: INSTANCE_ID, workers: [], ...overrides };
+  return { name: 'api', instance_id: INSTANCE_ID, tmux_session: 'omc-api:0', workers: [], ...overrides };
 }
 
 function wakingConfig(): Record<string, unknown> {
@@ -484,6 +484,168 @@ describe('omc team wake', () => {
 
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(errors).toEqual(['Usage: omc team wake <team-name> [--wait <seconds>] [--report] [--json]']);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('prints a failed report with a helper back as partly done, exit 4', async () => {
+    mocks.readTeamConfig.mockResolvedValue(wakingConfig());
+    mocks.readWakeReport.mockImplementation(finishedNow([
+      worker('worker-1', 'resumed'),
+      worker('worker-2', 'not_returned', { reason: 'tmux_state_unknown' }),
+    ], { error: 'boom' }));
+
+    await teamCommand(['wake', 'api']);
+
+    expect(logs).toContain('Error: boom');
+    expect(process.exitCode).toBe(4);
+  });
+
+  it('does not print a report an earlier wake left while this wait is still on', async () => {
+    mocks.readTeamConfig.mockResolvedValue(wakingConfig());
+    mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed'), worker('worker-2', 'resumed')], {
+      started_at: '2000-01-01T00:00:00.000Z',
+      finished_at: '2000-01-01T00:01:00.000Z',
+    }));
+
+    await teamCommand(['wake', 'api', '--wait', '0', '--json']);
+
+    expect(JSON.parse(logs.join('\n'))).toMatchObject({
+      code: 4,
+      report: null,
+      message: 'Still waking. Run: omc team wake api --report --wait 100',
+    });
+    expect(process.exitCode).toBe(4);
+  });
+
+  it('does not print an earlier report for a wake-run that finds the team already awake', async () => {
+    mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed')], {
+      started_at: '2000-01-01T00:00:00.000Z',
+      finished_at: '2000-01-01T00:01:00.000Z',
+    }));
+
+    await teamCommand(['wake', 'api', '--json']);
+
+    expect(JSON.parse(logs.join('\n'))).toMatchObject({ code: 0, report: null, message: 'Team "api" is already awake.' });
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('a wake-run that dies midway ends the wake with exit 4 and the stop message, not a refusal', async () => {
+    mocks.spawn.mockImplementation(() => {
+      // The wake-run writes its running report, then dies before it finishes.
+      mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed'), worker('worker-2', 'not_attempted')], {
+        started_at: new Date().toISOString(),
+        finished_at: null,
+      }));
+      const child = fakeChild();
+      setTimeout(() => child.emit('exit', 1), 0);
+      return child;
+    });
+
+    await teamCommand(['wake', 'api']);
+
+    expect(logs.at(-1)).toBe('The wake stopped before it finished. Run omc team wake api to continue.');
+    expect(logs.some((line) => line.includes('could not be woken'))).toBe(false);
+    expect(process.exitCode).toBe(4);
+  });
+
+  it('a wait on a running wake ends at once with exit 4 when that wake\'s owner dies', async () => {
+    mocks.readTeamConfig.mockResolvedValue(wakingConfig());
+    mocks.isProcessIdentityDead.mockReturnValueOnce(false).mockReturnValue(true);
+    mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed'), worker('worker-2', 'not_attempted')], { finished_at: null }));
+
+    await teamCommand(['wake', 'api']);
+
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(logs.at(-1)).toBe('The wake stopped before it finished. Run omc team wake api to continue.');
+    expect(process.exitCode).toBe(4);
+  });
+
+  it('a second wake whose wake-run answers "already in progress" takes the report of the first wake', async () => {
+    mocks.spawn.mockImplementation(exitingWakeRun(4));
+    mocks.readWakeReport
+      .mockReturnValueOnce(wakeReport([worker('worker-1', 'resumed')], {
+        started_at: '2000-01-01T00:00:00.000Z',
+        finished_at: null,
+      }))
+      .mockImplementation(finishedNow([
+        worker('worker-1', 'resumed'),
+        worker('worker-2', 'not_returned', { reason: 'worker_startup_not_ready' }),
+      ]));
+
+    await teamCommand(['wake', 'api']);
+
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    expect(logs[0]).toBe('Team "api": 1 of 2 workers are back.');
+    expect(logs.at(-1)).toBe('Retry the missing workers with: omc team wake api');
+    expect(logs.some((line) => line.includes('could not be woken'))).toBe(false);
+    expect(process.exitCode).toBe(4);
+  });
+
+  it('--report on a last report that never finished says the wake stopped, exit 4', async () => {
+    mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed'), worker('worker-2', 'not_attempted')], { finished_at: null }));
+
+    await teamCommand(['wake', 'api', '--report']);
+
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(logs.at(-1)).toBe('The wake stopped before it finished. Run omc team wake api to continue.');
+    expect(process.exitCode).toBe(4);
+  });
+
+  it('keeps the cmux surface and workspace for the wake-run of a cmux team that is not borrowed', async () => {
+    mocks.readTeamConfig.mockResolvedValue(config({ tmux_session: 'cmux:ws-1' }));
+    process.env.CMUX_SURFACE_ID = 'surface-1';
+    process.env.CMUX_WORKSPACE_ID = 'ws-1';
+
+    await teamCommand(['wake', 'api']);
+
+    const spawnArgs = mocks.spawn.mock.calls[0]?.[1] as string[];
+    expect(spawnArgs).not.toContain('--host-pane');
+    const options = mocks.spawn.mock.calls[0]?.[2] as { env: NodeJS.ProcessEnv };
+    expect(options.env.CMUX_SURFACE_ID).toBe('surface-1');
+    expect(options.env.CMUX_WORKSPACE_ID).toBe('ws-1');
+  });
+
+  it('drops the cmux surface of a cmux team whose pane is borrowed', async () => {
+    mocks.readTeamConfig.mockResolvedValue(config({ tmux_session: 'cmux:ws-1' }));
+    process.env.CMUX_SURFACE_ID = 'surface-1';
+    process.env.CLAUDE_JOB_DIR = '/var/tmp/job';
+
+    await teamCommand(['wake', 'api']);
+
+    const options = mocks.spawn.mock.calls[0]?.[2] as { env: NodeJS.ProcessEnv };
+    expect(options.env.CMUX_SURFACE_ID).toBeUndefined();
+  });
+
+  it('drops the cmux surface of a tmux team, as before', async () => {
+    process.env.CMUX_SURFACE_ID = 'surface-1';
+
+    await teamCommand(['wake', 'api']);
+
+    const options = mocks.spawn.mock.calls[0]?.[2] as { env: NodeJS.ProcessEnv };
+    expect(options.env.CMUX_SURFACE_ID).toBeUndefined();
+  });
+
+  it('prints an unexpected wake failure as a JSON error object with --json, exit 1', async () => {
+    mocks.readTeamConfig.mockRejectedValue(new Error('boom'));
+
+    await teamCommand(['wake', 'api', '--json']);
+
+    expect(JSON.parse(logs.join('\n'))).toEqual({
+      schema_version: '1.0',
+      ok: false,
+      error: { code: 'wake_failed', message: 'boom' },
+    });
+    expect(errors).toEqual([]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('prints an unexpected wake failure as a plain message without --json, exit 1', async () => {
+    mocks.readTeamConfig.mockRejectedValue(new Error('boom'));
+
+    await teamCommand(['wake', 'api']);
+
+    expect(errors).toEqual(['boom']);
+    expect(logs).toEqual([]);
     expect(process.exitCode).toBe(1);
   });
 });

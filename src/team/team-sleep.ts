@@ -68,13 +68,16 @@ async function commitRevisioned<T>(
 
 /**
  * A recovery whose owner is alive, a scale-down, or a scale-up that is not committed: each one changes the workers, so the sleep
- * waits for it. A recovery whose owner is dead blocks nothing.
+ * waits for it. A recovery whose owner is dead blocks nothing. A scale-down still draining or a scale-up still reserved under a dead
+ * owner has started no effect, so it blocks nothing either: the next scale operation replaces it.
  */
 function teamChangeInProgress(config: TeamConfig): boolean {
   const ownerDead = config.runtime_owner_epoch !== undefined && isProcessIdentityDead(config.runtime_owner_epoch);
+  const scaleDown = config.active_scale_down;
+  const scaleUp = config.active_scale_up;
   return (config.active_recovery !== undefined && !ownerDead)
-    || config.active_scale_down !== undefined
-    || scaleUpFenceBlocks(config);
+    || (scaleDown !== undefined && !(scaleDown.phase === 'draining' && isProcessIdentityDead(scaleDown)))
+    || (scaleUpFenceBlocks(config) && !(scaleUp?.phase === 'reserved' && isProcessIdentityDead(scaleUp)));
 }
 
 function currentOwner(): TeamSleepState['owner'] {
@@ -204,6 +207,8 @@ async function stopWorker(config: TeamConfig, instanceId: TeamInstanceId, worker
   const conversation = worker.parked?.conversation
     ?? conversationRecord(await resolveWorkerConversation(config, worker, cwd).catch(() => null));
   const resumable = conversation !== null;
+  // A worker that was never launched has neither a pane nor a launch attempt: nothing runs for it, so it is stopped already.
+  if (!worker.pane_id && !worker.launch_attempt_id) return { name: worker.name, stopped: true, resumable, park: null };
   if (!worker.pane_id) return { name: worker.name, stopped: false, resumable, park: null };
   const park = await stopWorkerPane(config, instanceId, worker, worker.pane_id, cwd, conversation).catch(() => null);
   return { name: worker.name, stopped: park !== null, resumable, park };

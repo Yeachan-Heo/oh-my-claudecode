@@ -648,18 +648,19 @@ describe('team wait: sleep', () => {
     expect(result).toMatchObject({ ok: true, reason: 'team_asleep', waited_ms: 2 * TEAM_WAIT_POLL_MS });
   });
 
-  it.each(['stopping', 'waking'] as const)(
+  it.each<['stopping' | 'waking', RegExp]>([
+    ['stopping', /^The sleep of the team stopped before it finished\. Run .*team sleep demo again, or .*team wake demo to bring the team back\.$/],
+    ['waking', /^The wake of the team stopped before it finished\. Run .*team wake demo to finish it\.$/],
+  ])(
     'ends a %s team whose owner is dead at once with sleep_interrupted, not with worker_dead',
-    async (phase) => {
+    async (phase, next) => {
       const cfg = config(['worker-1', 'worker-2'], { sleep: sleeping(phase, 999_999) });
       const partly = monitored(snapshotOf([worker('worker-1'), dead('worker-2')], items), cfg);
 
       const result = await runWait(cwd, { snapshot: () => partly, config: () => cfg });
 
       expect(result).toMatchObject({ ok: true, reason: 'sleep_interrupted', waited_ms: 0, workers: [] });
-      expect(result.ok && result.next).toMatch(
-        /^The sleep of the team stopped before it finished\. Run .*team sleep demo again, or .*team wake demo to bring the team back\.$/,
-      );
+      expect(result.ok && result.next).toMatch(next);
     },
   );
 

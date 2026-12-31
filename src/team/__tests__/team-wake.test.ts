@@ -15,8 +15,11 @@ const state = vi.hoisted(() => ({
   checkpoint: undefined as { resume_payload: unknown; updated_at: string } | undefined,
   /** The helper whose checkpoint step throws before its recovery is asked. */
   failCheckpointsFor: undefined as string | undefined,
-  /** A recovery request still waiting for its owner. With afterAttempt it appears only once its helper has been asked. */
-  pending: null as null | { workerName: string; requestId: string; resumeConversation: boolean; afterAttempt: boolean },
+  /**
+   * A recovery request still waiting for its owner. With afterAttempt it appears only once its helper has been asked; with
+   * endsOnAttempt it is answered by the first ask of its helper and is gone afterwards.
+   */
+  pending: null as null | { workerName: string; requestId: string; resumeConversation: boolean; afterAttempt: boolean; endsOnAttempt?: boolean },
 }));
 
 vi.mock('../runtime-checkpoint.js', async (importOriginal) => ({
@@ -32,7 +35,9 @@ vi.mock('../runtime-owner-client.js', async (importOriginal) => ({
   findPendingRecovery: vi.fn((_cwd: string, _teamName: string, workerName: string) => {
     const pending = state.pending;
     if (!pending || pending.workerName !== workerName) return null;
-    if (pending.afterAttempt && !calls.some((call) => call.workerName === workerName)) return null;
+    const asked = calls.some((call) => call.workerName === workerName);
+    if (pending.afterAttempt && !asked) return null;
+    if (pending.endsOnAttempt && asked) return null;
     return { requestId: pending.requestId, resumeConversation: pending.resumeConversation };
   }),
 }));
@@ -447,8 +452,96 @@ describe('wakeTeam', () => {
     const result = await wakeTeam(teamName, cwd);
     const entry = result.report?.workers[0];
 
-    expect(entry?.last_saved).toHaveLength(300);
-    expect(entry?.last_saved?.startsWith('{"note":"xxx')).toBe(true);
+    expect(entry?.last_saved).toBe('x'.repeat(300));
     expect(entry?.last_saved_at).toBe('2026-12-31T05:00:00.000Z');
+  });
+
+  it.each([
+    ['the helper text inside the runtime envelope', { summary: 'Did the retry' }, 'Did the retry'],
+    ['a JSON value when the helper payload has no text field', { cursor: 4 }, '{"cursor":4}'],
+  ])('reads the last-saved %s through the runtime envelope, with no time', async (_label, helperPayload, expected) => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    state.tasks = [{ id: '3', subject: 'Add retry', owner: 'worker-1', status: 'in_progress', version: 2 }];
+    state.checkpoint = {
+      resume_payload: { source: 'omc-runtime', reason: 'worker_stopped', note: 'runtime note', last_status: {}, previous_payload: helperPayload },
+      updated_at: '2026-12-31T05:00:00.000Z',
+    };
+
+    const result = await wakeTeam(teamName, cwd);
+    const entry = result.report?.workers[0];
+
+    expect(entry).toMatchObject({ last_saved: expected, last_saved_at: null });
+  });
+
+  it('reports no last-saved text or time when the runtime envelope carries no helper payload', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    state.tasks = [{ id: '3', subject: 'Add retry', owner: 'worker-1', status: 'in_progress', version: 2 }];
+    state.checkpoint = {
+      resume_payload: { source: 'omc-runtime', reason: 'worker_stopped', note: 'runtime note', last_status: {}, previous_payload: null },
+      updated_at: '2026-12-31T05:00:00.000Z',
+    };
+
+    const result = await wakeTeam(teamName, cwd);
+    const entry = result.report?.workers[0];
+
+    expect(entry).toMatchObject({ last_saved: null, last_saved_at: null });
+  });
+
+  it('a team with no sleep, one running helper and one parked helper stays without sleep after a failure', async () => {
+    const config = baseConfig([
+      worker('worker-1', 1, { pane_id: '%5' }),
+      worker('worker-2', 2, { parked: parked() }),
+    ]);
+    delete config.sleep;
+    writeConfig(config);
+    state.failCheckpointsFor = 'worker-2';
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(readConfigFile().sleep).toBeUndefined();
+    expect(result).toMatchObject({ code: 2, reason: 'wake_failed' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('a joined request that fails gets at most one fresh attempt after it, two starts in all', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
+    state.pending = { workerName: 'worker-1', requestId: 'waiting-request', resumeConversation: true, afterAttempt: false, endsOnAttempt: true };
+    answer = async (input) => (input.workerName === 'worker-1'
+      ? failed(input, 'worker_startup_not_ready', { conversation: input.resumeConversation ? 'resumed' : 'fresh' })
+      : back(input));
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(calls.map((call) => [call.workerName, call.requestId, call.resumeConversation])).toEqual([
+      ['worker-1', 'waiting-request', true],
+      ['worker-1', expect.any(String), undefined],
+      ['worker-2', expect.any(String), true],
+    ]);
+    expect(result.code).toBe(4);
+    expect(result.report?.workers.map((entry) => [entry.name, entry.outcome, entry.reason])).toEqual([
+      ['worker-1', 'not_returned', 'worker_startup_not_ready'],
+      ['worker-2', 'resumed', null],
+    ]);
+  });
+
+  it('a recovery a dead owner left in flight is the first attempt of its helper, and no new start follows its failure', async () => {
+    writeConfig(baseConfig(
+      [worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })],
+      {
+        runtime_owner_epoch: { epoch: 1, nonce: 'n', pid: DEAD_PID, process_started_at: 'linux:1', created_at: NOW },
+        active_recovery: {
+          request_id: 'dead-request', recovery_id: 'rec-dead', worker_name: 'worker-1', owner_epoch: 1, owner_nonce: 'n',
+          phase: 'active', state_revision: 2, created_at: NOW, updated_at: NOW,
+        },
+      },
+    ));
+    state.pending = { workerName: 'worker-1', requestId: 'dead-request', resumeConversation: true, afterAttempt: false };
+    answer = async (input) => failed(input, 'worker_startup_not_ready', { conversation: 'resumed' });
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(calls.map((call) => [call.workerName, call.requestId])).toEqual([['worker-1', 'dead-request']]);
+    expect(result.code).toBe(4);
+    expect(result.report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'not_returned', reason: 'worker_startup_not_ready' });
   });
 });

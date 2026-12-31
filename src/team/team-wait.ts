@@ -24,7 +24,7 @@ import {
   type WorkerAttentionKind,
 } from './worker-attention.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
-import type { TeamConfig } from './types.js';
+import type { TeamConfig, TeamSleepState } from './types.js';
 
 /** Pause between monitor rounds while nothing needs attention. */
 export const TEAM_WAIT_POLL_MS = 5_000;
@@ -300,7 +300,7 @@ function openTaskIds(tasks: SnapshotTasks): string[] {
 }
 
 /** The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install. */
-function nextStep(reason: TeamWaitReason, team: string): string {
+function nextStep(reason: TeamWaitReason, team: string, sleepPhase?: TeamSleepState['phase']): string {
   const waitAgain = (): string => `${formatOmcCliInvocation(`team wait ${team}`)} again in the background`;
   switch (reason) {
     case 'superseded':
@@ -310,6 +310,9 @@ function nextStep(reason: TeamWaitReason, team: string): string {
     case 'team_asleep':
       return `The team is asleep. Run ${formatOmcCliInvocation(`team wake ${team}`)}.`;
     case 'sleep_interrupted':
+      if (sleepPhase === 'waking') {
+        return `The wake of the team stopped before it finished. Run ${formatOmcCliInvocation(`team wake ${team}`)} to finish it.`;
+      }
       return `The sleep of the team stopped before it finished. Run ${formatOmcCliInvocation(`team sleep ${team}`)} again, or ${formatOmcCliInvocation(`team wake ${team}`)} to bring the team back.`;
     case 'all_tasks_finished':
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
@@ -364,7 +367,13 @@ export async function waitForTeam(
   const waiter = ownWaiter(token);
   const startedAt = now();
 
-  const done = (reason: TeamWaitReason, at: number, tasks: TeamWaitTasks | null, workers: TeamWaitWorker[]): TeamWaitResult => ({
+  const done = (
+    reason: TeamWaitReason,
+    at: number,
+    tasks: TeamWaitTasks | null,
+    workers: TeamWaitWorker[],
+    sleepPhase?: TeamSleepState['phase'],
+  ): TeamWaitResult => ({
     ok: true,
     team,
     instance_id: instanceId,
@@ -373,7 +382,7 @@ export async function waitForTeam(
     waited_ms: at - startedAt,
     tasks,
     workers,
-    next: nextStep(reason, team),
+    next: nextStep(reason, team, sleepPhase),
   });
 
   // Writes only when the content changes from the last write of this wait. Returns true when
@@ -495,7 +504,7 @@ export async function waitForTeam(
         if (isNew(key)) reported[key] = new Date(at).toISOString();
       }
       await release();
-      return done(reason, at, tasks, workers);
+      return done(reason, at, tasks, workers, cfg.sleep?.phase);
     };
 
     if (cfg.sleep?.phase === 'asleep' || cfg.sleep?.phase === 'partial') return finish('team_asleep');
