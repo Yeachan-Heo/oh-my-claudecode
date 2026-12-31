@@ -11,6 +11,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
 - [v5.31.0: `project_memory_add_note` Removed](#v5310-project_memory_add_note-removed)
 - [v5.31.0: Removed CLI Commands](#v5310-removed-cli-commands)
+- [After v5.31.0: `omc ask` Refuses Its Flags After the Prompt](#after-v5310-omc-ask-refuses-its-flags-after-the-prompt)
 - [v5.31.0: Deprecated APIs](#v5310-deprecated-apis)
 - [v5.31.0: babysit Skill Deprecated](#v5310-babysit-skill-deprecated)
 - [v5.31.0: Deprecated Names](#v5310-deprecated-names)
@@ -74,6 +75,19 @@ These commands are removed. Typing one prints a single line with its replacement
 | Removed | Replacement |
 | --- | --- |
 | `omc config-star-reminder on` or `off` | none: the star request is removed. The `starReminder` key in `.omc-config.json` is ignored and can be deleted. |
+
+---
+
+## After v5.31.0: `omc ask` Refuses Its Flags After the Prompt
+
+`omc ask` exits with code 1 and starts no provider when `--read-only`, `--allow-write`, `--prompt-stdin` or `--agent-prompt` stands as a separate argument after `-p`, `--print` or `--prompt`. Up to v5.31.0 such a flag was sent to the provider as prompt text and had no effect, so a call that looked read-only could write.
+
+| Before | After |
+| --- | --- |
+| `omc ask codex -p "explain this" --read-only` | `omc ask codex --read-only -p "explain this"` |
+| `omc ask codex -p "explain this" --agent-prompt critic` | `omc ask codex --agent-prompt critic -p "explain this"` |
+| `omc ask codex -p what does --read-only do` | `omc ask codex -p "what does --read-only do"` |
+| `omc ask codex -p --read-only` (the flag is the whole prompt) | `omc ask codex --prompt=--read-only` |
 
 ---
 
