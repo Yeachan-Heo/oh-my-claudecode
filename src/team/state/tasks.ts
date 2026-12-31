@@ -507,7 +507,8 @@ type RenewTaskClaimDeps = ClaimTaskDeps;
  * still complete, release, or checkpoint it after the original 15-minute
  * window. Fencing is preserved: an expired lease is never renewed (dead-worker
  * recovery owns it), the claim token and owner must match, and a task with a
- * recovery reservation or adoption is never renewed.
+ * recovery reservation is never renewed. An adopted claim is renewed like any
+ * other: adoption issues a new token, so the old attempt cannot renew it.
  */
 export async function renewTaskClaim(
   taskId: string,
@@ -532,7 +533,6 @@ export async function renewTaskClaim(
     if (v.status === 'completed' || v.status === 'failed') return { ok: false as const, error: 'already_terminal' as const };
     if (v.status !== 'in_progress') return { ok: false as const, error: 'invalid_transition' as const };
     if (v.recovery_reservation) return { ok: false as const, error: 'claim_conflict' as const };
-    if (v.recovery_adoption) return { ok: false as const, error: 'claim_conflict' as const };
 
     if (!v.owner || !hasValidLease(v.claim) || v.claim.owner !== v.owner || v.claim.owner !== workerName || v.claim.token !== claimToken) {
       return { ok: false as const, error: 'claim_conflict' as const };

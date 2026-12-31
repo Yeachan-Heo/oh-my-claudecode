@@ -923,6 +923,7 @@ function dispatchSessionStartNotificationInBackground(pluginRoot, payload) {
         OMC_HOOK_BACKGROUND_CHILD: '1',
       },
     });
+    child.on('error', () => {});
     child.unref();
   } catch {
     // Notification dispatch is best-effort and must never affect hook output.
@@ -942,6 +943,7 @@ function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
       windowsHide: true,
       env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
     });
+    child.on('error', () => {});
     child.unref();
   } catch {
     // Reconciliation is best-effort and must not delay SessionStart.

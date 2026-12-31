@@ -1496,6 +1496,16 @@ const group: GroupFile = {
     },
     {
       kind: 'option',
+      name: 'OMC_REPLY_TEXT_FILE',
+      feature: 'reply-enabled',
+      title: 'Long chat replies in full',
+      summary: 'Off by default. Save a long or multi-line chat reply to a file and give the agent its path.',
+      switch: { kind: 'env', env: 'OMC_REPLY_TEXT_FILE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [{ kind: 'writes-files', when: 'on', text: 'Long replies are saved in the project inbox; files older than 7 days go when the next one is saved.' }],
+    },
+    {
+      kind: 'option',
       name: 'OMC_REPLY_ROUTES',
       feature: 'reply-enabled',
       title: 'Chat routes',

@@ -294,6 +294,8 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     ['config', 'cannot be read', (path: string): void => { mkdirSync(path, { recursive: true }); }],
     ['config', 'does not parse', (path: string): void => writeFileSync(path, '{')],
     ['config', 'holds no object', (path: string): void => writeFileSync(path, 'null')],
+    ['config', 'holds an array', (path: string): void => writeFileSync(path, '[]')],
+    ['manifest', 'holds an array', (path: string): void => writeFileSync(path, '[]')],
     ['manifest', 'cannot be read', (path: string): void => { mkdirSync(path, { recursive: true }); }],
     ['manifest', 'does not parse', (path: string): void => writeFileSync(path, '{')],
   ])('keeps a legacy rebase notice when the %s %s, although every other known worktree is idle', async (file, _name, damage) => {
@@ -334,6 +336,19 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     const configPath = absPath(cwd, TeamPaths.config(teamName));
     mkdirSync(dirname(configPath), { recursive: true });
     writeFileSync(configPath, JSON.stringify({ state_revision: 3, workers: [{ name: workerName }] }));
+    writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    const active = createWorkerWorktree(true);
+    createWorkerWorktree(false, elsewhere());
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+
+    rmSync(join(active, 'rebase-merge'), { recursive: true });
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
+  it('ignores the manifest worktree when a config with a state revision has no workers array', async () => {
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({ state_revision: 3 }));
     writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
     const active = createWorkerWorktree(true);
     createWorkerWorktree(false, elsewhere());
@@ -503,5 +518,38 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
 
     const inbox = readFileSync(inboxPath(), 'utf-8');
     expect(inbox.split('### Rebase conflict: ')).toHaveLength(2);
+  });
+
+  it('does not duplicate a notice that opens a section of the replacement content', async () => {
+    await appendToInbox(teamName, workerName, conflictNotice, cwd);
+
+    await writeWorkerInbox(teamName, workerName, `# Follow-up\n\n---\n${conflictNotice}\n\nAdded after the notice`, cwd);
+
+    const inbox = readFileSync(inboxPath(), 'utf-8');
+    expect(inbox.split('### Rebase conflict: ')).toHaveLength(2);
+  });
+
+  it('does not duplicate a carried audit that the replacement content already carries', async () => {
+    await composeInitialInbox(teamName, workerName, '# Old assignment', cwd);
+    await appendToInbox(teamName, workerName, REBASE_RESOLVED_NOTICE, cwd);
+    await appendToInbox(teamName, workerName, auditNotice, cwd);
+    const next = `# Follow-up\n\n---\n${auditNotice}\n\n${CARRIED_AUDIT_MARK}`;
+
+    await writeWorkerInbox(teamName, workerName, next, cwd);
+
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(next);
+  });
+
+  it('keeps an audit that stands before a later rebase-resolved notice', async () => {
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+    await appendToInbox(teamName, workerName, conflictNotice, cwd);
+    await appendToInbox(teamName, workerName, REBASE_RESOLVED_NOTICE, cwd);
+    await appendToInbox(teamName, workerName, auditNotice, cwd);
+    await appendToInbox(teamName, workerName, restartNotice, cwd);
+    await appendToInbox(teamName, workerName, REBASE_RESOLVED_NOTICE, cwd);
+
+    await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
+
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}\n\n${CARRIED_AUDIT_MARK}`);
   });
 });
