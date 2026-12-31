@@ -211,7 +211,7 @@ state_write(mode="team", session_id="<current_session_id>", active=true, current
 | `agent_types`    | string  | Comma-separated agent types used in team-exec                                           |
 | `task`           | string  | Original task description                                                               |
 | `fix_loop_count` | number  | Current fix iteration count                                                             |
-| `max_fix_loops`  | number  | Maximum fix iterations before failing, with `OMC_TEAM_PHASE_GUARD=1` (default: 3)                                      |
+| `max_fix_loops`  | number  | Maximum fix iterations before failing (default: 3)                                      |
 | `linked_ralph`   | boolean | Whether team is linked to a ralph persistence loop                                      |
 | `stage_history`  | string  | Comma-separated list of stage transitions with timestamps                               |
 
@@ -347,7 +347,7 @@ state_write(mode="team", session_id="<current_session_id>", current_phase="team-
 })
 ```
 
-With `OMC_TEAM_PHASE_GUARD=1`, OMC counts the loops. Past the limit, show the user the failures and wait.
+With `OMC_TEAM_PHASE_GUARD=1`, OMC counts the loops. Past the limit, show the failures and wait for the decision of the user or the lead. With linked Ralph, step 6 of the Execution Flow in [reference.md](reference.md) applies instead: Ralph retries the full pipeline, within `max_iterations`.
 
 This enables:
 
