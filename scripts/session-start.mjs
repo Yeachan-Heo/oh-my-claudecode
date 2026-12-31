@@ -946,6 +946,30 @@ function dispatchSessionStartNotificationInBackground(pluginRoot, payload) {
   }
 }
 
+// Detached one-time replacement of a reply listener from before the update (see replaceUnversionedListener in reply-listener.ts).
+// The hook does not wait for it. A replacement that fails before the old listener is stopped leaves it running, to be tried again at the next start;
+// once it is stopped, a successor that does not start is tried once more, and the next start then takes over the cursors left on disk.
+// The child exits only after replaceUnversionedListener returns, which waits for the successor's start identity to be recorded.
+function replaceUnversionedListenerInBackground(pluginRoot) {
+  const moduleUrl = pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'reply-listener.js')).href;
+  const childSource = `import(${JSON.stringify(moduleUrl)})\n`
+    + `  .then(({ replaceUnversionedListener }) => replaceUnversionedListener())\n`
+    + `  .then(() => process.exit(0), () => process.exit(1));`;
+
+  try {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The replacement is best-effort: the listener keeps running its old code until the next start.
+  }
+}
+
 function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
   const workerModuleUrl = pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'worker.js')).href;
   const childSource = `import(${JSON.stringify(workerModuleUrl)})\n`
@@ -3500,6 +3524,11 @@ ${framed}
             try {
               const started = startReplyListener(replyConfig);
               if (started?.success === false) startFailure = [started.message, started.error].filter(Boolean).join(': ');
+              // With OMC_DAEMON_HANDOFF=1, a listener that runs as the code from before the update (its state records no version) is
+              // replaced once. The replacement runs detached, and the hook does not wait for it.
+              if (process.env.OMC_DAEMON_HANDOFF === '1' && started?.state?.isRunning && !started.state.version) {
+                replaceUnversionedListenerInBackground(pluginRoot);
+              }
             } catch (err) {
               startFailure = err instanceof Error ? err.message : String(err);
             }
