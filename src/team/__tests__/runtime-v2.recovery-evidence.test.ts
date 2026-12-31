@@ -23,6 +23,7 @@ const environmentIsolation = await vi.hoisted(async () => {
 });
 
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { DEFAULT_TEAM_GOVERNANCE } from '../governance.js';
 import { findPendingOwnedTask, hasCurrentWorkerStartupEvidence, isExactRecoverySidecar } from '../runtime-v2.js';
 import { teamClaimTask, teamCreateTask, teamReopenFailedTask, teamTransitionTaskStatus, teamUpdateTask, teamWriteTaskApproval } from '../team-ops.js';
 import type { RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
@@ -38,6 +39,19 @@ function restoreEnv(name: string, value: string | undefined): void {
     process.env[name] = value;
   }
 }
+
+// Each test gets its own centralized state dir: every non-git cwd maps to the same `$OMC_STATE_DIR/non-git`,
+// so a shared dir would leak task files from one test into the next.
+let stateDir: string;
+
+beforeEach(async () => {
+  stateDir = await mkdtemp(join(tmpdir(), 'omc-recovery-evidence-state-'));
+  process.env.OMC_STATE_DIR = stateDir;
+});
+
+afterEach(async () => {
+  await rm(stateDir, { recursive: true, force: true });
+});
 
 afterAll(() => {
   restoreEnv('HOME', environmentIsolation.previous.home);
@@ -188,7 +202,7 @@ describe('owned pending tasks a claim would refuse', () => {
   });
 
   it('does not offer a code-change task until the team requires no plan or the plan is approved', async () => {
-    await patchTeamConfig(cwd, { governance: { plan_approval_required: true } });
+    await patchTeamConfig(cwd, { governance: { ...DEFAULT_TEAM_GOVERNANCE, plan_approval_required: true } });
     const created = await teamCreateTask(teamName, {
       subject: 'Change code',
       description: 'needs an approved plan first',
