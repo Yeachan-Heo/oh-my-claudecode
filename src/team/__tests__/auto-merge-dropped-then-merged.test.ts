@@ -355,6 +355,28 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
   });
 
+  it.each([
+    ['holds a worker that changed the spaces of', '    ', false],
+    ['releases a worker that has its own empty line instead of', '', true],
+  ])('%s a dropped line of only spaces, next to its own edit', async (_name, own, released) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'x.yml', body('text: |', '  second'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.yml', body('text: |', '  ', '  second'));
+    commit(config.repoRoot, 'x.yml', body('text: |', '  second'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.yml', body('text: |', own, '  second edited'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    const merged = released ? body('text: |', own, '  second edited') : body('text: |', '  second');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.yml`)).toBe(merged.trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual(released ? [] : [{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
+  });
+
   it('holds a worker that kept a blank line the leader added with another line, next to its own edit', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;

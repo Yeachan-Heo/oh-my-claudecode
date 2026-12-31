@@ -482,6 +482,18 @@ function editsWordless(mine: Place, theirs: Place): boolean {
   return [own, dropped].every((text) => text.includes('\0')) || [own, dropped].every((text) => text !== '' && wordsOf(text).size === 0);
 }
 
+/**
+ * Whether `theirs` adds only blank lines, and `mine` has one with other spaces: they are content in a YAML block, for example. A
+ * line without any space does not count on either side, because the worker's own blank lines look the same.
+ */
+function editsSpaces(mine: Place, theirs: Place): boolean {
+  const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!);
+  const [own, dropped] = [added(mine), added(theirs)];
+  const spaces = (line: string): boolean => /^\s+$/.test(line);
+  return dropped.every((line) => line.trim() === '') && dropped.some(spaces)
+    && own.some((line) => spaces(line) && !dropped.includes(line));
+}
+
 /** Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. */
 function editsHunksOf(
   repoRoot: string, leaderSha: string, tip: string, path: string, hunks: Place[], mine = hunksOf(repoRoot, leaderSha, tip, path),
@@ -491,7 +503,8 @@ function editsHunksOf(
   const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
-  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known) || editsWordless(own, theirs));
+  return pairs.some(([own, theirs]) => theirs.start < theirs.end
+    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
