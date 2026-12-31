@@ -1,11 +1,13 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { noticeShown, recordNotice } from '../../scripts/lib/project-requirements.mjs';
+// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
 import { isWorkflowRuntimeSupported } from '../../scripts/lib/workflow-profile-runtime.mjs';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 
 // The requires section of a project (`requires.env: ['A_KEY']`) reaches the session from the keyword detector (ralph, autopilot,
 // /team) and from the post-tool verifier (a Skill call). Each case runs the real script over stdin, in a git project of its own.
@@ -100,6 +102,18 @@ function autopilotPrompt(project: Project, text: string, sessionId: string): Hoo
   const transcriptPath = join(projects, `${sessionId}.jsonl`);
   writeFileSync(transcriptPath, '');
   return runHook(KEYWORD_DETECTOR, project, { hook_event_name: 'UserPromptSubmit', session_id: sessionId, prompt: text, transcript_path: transcriptPath });
+}
+
+// The state file of a session's named run, under the root the hook resolves for the project's OMC_STATE_DIR.
+function autopilotStatePath(project: Project, sessionId: string): string {
+  const previousStateDir = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = project.stateDir;
+  try {
+    return join(getOmcRoot(project.cwd), 'state', 'sessions', sessionId, 'autopilot-state.json');
+  } finally {
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+  }
 }
 
 // A directory whose only entry is an executable named `name`, as the PATH lookup of requires.bin finds it. On Windows the name
@@ -206,6 +220,22 @@ describe('requires notice for an autopilot run', () => {
     expect(output.systemMessage).toContain('variable A_KEY');
     expect(skillCall(project, 'autopilot', 'sess-a').systemMessage).toBeUndefined();
     expect(skillCall(project, 'autopilot', 'sess-d').systemMessage).toContain('variable A_KEY');
+  });
+
+  it.skipIf(!isWorkflowRuntimeSupported())('names the missing variable when a paused named run resumes, and resumes the stored task', () => {
+    const project = makeProject(AUTOPILOT_CONFIG);
+    autopilotPrompt(project, NAMED_AUTOPILOT_PROMPT, 'sess-a');
+    const statePath = autopilotStatePath(project, 'sess-a');
+    const paused = JSON.parse(readFileSync(statePath, 'utf8'));
+    paused.active = false;
+    writeFileSync(statePath, JSON.stringify(paused, null, 2));
+    const output = keywordPrompt(project, '/autopilot --workflow release-flow ignored replacement task', 'sess-a');
+    expect(output.systemMessage).toContain('variable A_KEY');
+    // Only the resumed run carries the stored task; a new start would carry the replacement task instead.
+    expect(output.hookSpecificOutput?.additionalContext).toContain('## PIPELINE STAGE: RALPLAN');
+    expect(output.hookSpecificOutput?.additionalContext).toContain('ship the release');
+    expect(output.hookSpecificOutput?.additionalContext).not.toContain('ignored replacement task');
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toMatchObject({ active: true, prompt: 'ship the release', workflowRunId: paused.workflowRunId });
   });
 });
 
