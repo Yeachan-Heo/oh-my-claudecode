@@ -305,6 +305,8 @@ describe('remerge', () => {
     ['holds another value of a property', '  "timeout": 100,', '  "timeout": 250,', true],
     ['holds another value of a property with a sign', '  "timeout": 100,', '  "timeout": -250,', true],
     ['holds another value of a setting with a sign', 'timeout: 100', 'timeout: -250', true],
+    ['holds another value of a setting with a signed exponent', 'epsilon: 1e5', 'epsilon: 1e-5', true],
+    ['holds another value of a setting with a leading point', 'ratio: 5', 'ratio: .25', true],
     ['holds another value of a property in one line', '{ "timeout": 100, "unit": "ms" }', '{ "timeout": 250, "unit": "ms" }', true],
     ['holds another text in a choice', "mode = fast ? 'a' : 'b';", "mode = fast ? 'c' : 'b';", true],
     ['holds another switch', 'timeout: true', 'timeout: false', true],
