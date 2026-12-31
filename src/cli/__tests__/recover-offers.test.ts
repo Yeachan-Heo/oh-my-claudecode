@@ -376,6 +376,68 @@ describe('omc recover offers', () => {
     expect(startedSessions(f)).toEqual(['omc-recover-far', 'omc-recover-late']);
   });
 
+  it('auto saves distinct boot estimates within tolerance so a second run still skips every start the newest covered', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'a', { bootTime: 1000 }, boot - 3600 - 60 * 60);
+    sessionRow(f, 'b', { bootTime: 1001 }, boot - 3600);
+    sessionRow(f, 'c', { bootTime: 1121 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const first = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, first.out)).toBe(0);
+    expect(first.lines.filter((line) => line.includes('skipped'))).toEqual([
+      expect.stringContaining('a: skipped, stopped before the restart'),
+      expect.stringContaining('c: skipped, stopped before the restart'),
+    ]);
+    expect(startedSessions(f)).toEqual(['omc-recover-b']);
+
+    // The resumed session starts a host in this boot and leaves the scan.
+    sessionRow(f, 'b', { hostPid: 4343, hostStart: 'HOST-B', bootTime: boot }, boot - 1800);
+    const alive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-B', args: 'claude --resume b' } : null);
+    const second = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: alive }, second.out)).toBe(0);
+    expect(second.lines.filter((line) => line.includes('skipped'))).toEqual([
+      expect.stringContaining('a: skipped, stopped before the restart'),
+      expect.stringContaining('c: skipped, stopped before the restart'),
+    ]);
+    expect(startedSessions(f)).toEqual(['omc-recover-b']);
+  });
+
+  it('auto does not save an age cutoff for a candidate whose record changed after the scan', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'abc', {}, boot - 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    let updated = false;
+    const lookup: ProcessLookup = (pid) => {
+      if (pid === 4242 && !updated) {
+        updated = true;
+        // Another window resumed abc: its record now names this boot and its live activity.
+        sessionRow(f, 'abc', { bootTime: boot, hostPid: 4343, hostStart: 'HOST-NEW' }, boot - 60);
+        return null;
+      }
+      if (pid === 4343) return { ppid: 1, start: 'HOST-NEW', args: 'claude --resume abc' };
+      return null;
+    };
+    const first = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: lookup }, first.out)).toBe(2);
+    expect(updated).toBe(true);
+    const path = join(f.globalRoot, 'recover', 'age-cutoffs.json');
+    const saved = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf-8')) as { cutoffs: Array<{ boot_time: number | null }> }).cutoffs : [];
+    expect(saved.filter((entry) => entry.boot_time === boot)).toEqual([]);
+
+    // abc ended normally; after a restart the only interrupted session of that previous boot must still resume.
+    const ledger = join(f.omcRoot, 'state', 'runs', 'ledger.jsonl');
+    writeFileSync(ledger, `${readFileSync(ledger, 'utf-8')}${JSON.stringify({ ts: '2026-12-16T09:00:00Z', run: 'ralph', sessionId: 'abc', event: 'end' })}\n`);
+    sessionRow(f, 'victim', { bootTime: boot }, boot - 3600 - 59 * 60);
+    const afterRestart = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot + 2 * 60 * 60, processInfo: GONE }, afterRestart.out)).toBe(0);
+    expect(afterRestart.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+  });
+
   it('a failed tmux start is recorded as failed with its reason, and auto does not try it again', async () => {
     const f = fixture();
     sessionRow(f, 'abc');
