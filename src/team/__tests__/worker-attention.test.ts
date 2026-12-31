@@ -764,6 +764,33 @@ describe('deriveWorkerAttention: provider state', () => {
     ]);
   });
 
+  it.each([
+    ['a reset time', { resetsAt: '2026-12-30T22:00:00.000Z' }, 'the provider returned rate_limit; resets at 2026-12-30T22:00:00.000Z'],
+    ['an unknown reset time', { resetsAt: null }, 'the provider returned rate_limit; reset time unknown'],
+    ['no reset field', {}, 'the provider returned rate_limit'],
+  ])('provider_error row names %s in the reason, with the same key', (_label, extra, reason) => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-2',
+          assignedTasks: ['2'],
+          providerFailure: { error: 'rate_limit', at: minutesAgo(4), launch_attempt_id: null, ...extra },
+        }),
+      ],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'provider_error',
+        reason,
+        since: minutesAgo(4),
+        task_ids: ['2'],
+        key: 'provider_error:worker-2:rate_limit',
+      },
+    ]);
+  });
+
   it('waiting is checked before blocked: a blocked worker that is also waiting gets the waiting entry', () => {
     const snapshot = snapshotOf(
       [

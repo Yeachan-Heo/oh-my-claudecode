@@ -7,6 +7,11 @@ export interface WorkerProviderError {
   error: string;
   at: string;
   launch_attempt_id: string | null;
+  /**
+   * Absent for an error from the Claude Stop hook. For a Codex limit: the reset time,
+   * or null when the limit has no known reset time.
+   */
+  resetsAt?: string | null;
 }
 
 const PROVIDER_ERROR_CODE = /^[a-z_]{1,64}$/;
