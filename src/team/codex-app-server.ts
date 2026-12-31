@@ -3,12 +3,12 @@
  * `withCodexAppServer` sends `initialize` and then the `initialized` notification, and hands the client to the caller.
  */
 
-import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessByStdio } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
-import { isLiteralSafeBatchPath } from '../team/cli-detection.js';
-import { resolveCliBinaryPath } from '../team/model-contract.js';
-import { getRuntimePackageVersion } from './version.js';
+import { getRuntimePackageVersion } from '../lib/version.js';
+import { isLiteralSafeBatchPath } from './cli-detection.js';
+import { resolveCliBinaryPath } from './model-contract.js';
 
 const STOP_GRACE_MS = 1_000;
 
@@ -133,8 +133,8 @@ function stop(child: AppServer): Promise<void> {
  */
 function leave(child: AppServer, graceMs: number): void {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-  const onExit = (): void => terminate(child, 'SIGTERM');
-  const grace = setTimeout(onExit, graceMs);
+  const onExit = (): void => terminateAtExit(child);
+  const grace = setTimeout(() => terminate(child, 'SIGTERM'), graceMs);
   grace.unref();
   process.once('exit', onExit);
   child.once('exit', () => {
@@ -169,6 +169,34 @@ function terminate(child: AppServer, signal: NodeJS.Signals): void {
     killer.unref();
   } catch {
     fallback();
+  }
+}
+
+/**
+ * Signals the app-server from the omc exit hook. Node runs no callbacks once the exit handlers return, so an async taskkill
+ * would die with omc. On Windows taskkill therefore runs with spawnSync and a 2 s limit, as codegraph-tools does; a failure
+ * falls back to child.kill().
+ */
+function terminateAtExit(child: AppServer): void {
+  if (process.platform === 'win32' && child.pid !== undefined) {
+    let failed = false;
+    try {
+      const result = spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 2_000,
+      });
+      // spawnSync reports a missing taskkill, timeout or nonzero exit in the result instead of throwing.
+      failed = Boolean(result.error) || result.status !== 0;
+    } catch {
+      failed = true;
+    }
+    if (!failed) return;
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // already exited
   }
 }
 

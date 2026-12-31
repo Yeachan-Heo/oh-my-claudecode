@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type AppServerClient, TimeoutError, withCodexAppServer } from '../lib/codex-app-server.js';
+import { type AppServerClient, TimeoutError, withCodexAppServer } from '../team/codex-app-server.js';
 
 // Fake `codex app-server`: one JSON object per line on stdin and stdout. It logs each received message and its pid to
 // STUB_LOG, and appends each signal it receives to STUB_SIGNALS before it exits.
@@ -102,7 +102,9 @@ describe.skipIf(isWindows)('codex app-server client', () => {
     expect(added).toHaveLength(1);
     expect(readSignals()).toBe('');
 
-    // Calling the hook as omc exits sends SIGTERM to the app-server that is still running.
+    // Calling the hook as omc exits sends SIGTERM to the app-server that is still running. The fake registers its SIGTERM
+    // handler after it logs its pid, so wait for `initialize`, which it logs only after that handler is registered.
+    await vi.waitFor(() => expect(readFileSync(log, 'utf8')).toContain('received initialize'), { timeout: 5000 });
     added[0]!();
 
     await vi.waitFor(() => expect(readSignals()).toBe('SIGTERM\n'), { timeout: 5000 });

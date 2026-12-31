@@ -1,7 +1,7 @@
 /**
  * Lists the models that the local `codex app-server` advertises, and whether the codex account is signed in.
  *
- * The client talks to the app-server through `codex-app-server.ts`. This module asks it for `account/read` and then for
+ * The client (`team/codex-app-server.ts`) talks to the app-server. This module asks it for `account/read` and then for
  * `model/list` (paged by `nextCursor`).
  * Protocol shape ported from openclaw (MIT): extensions/codex/src/app-server/models.ts and
  * docs/plugins/codex-harness-reference/model-discovery.md.
@@ -12,8 +12,8 @@
 
 import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../config/models.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
+import { type AppServerClient, RpcError, TimeoutError, withCodexAppServer } from '../team/codex-app-server.js';
 import { resolveDefaultWorkerModel } from '../team/model-contract.js';
-import { type AppServerClient, RpcError, TimeoutError, withCodexAppServer } from './codex-app-server.js';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const AUTH_ERROR = /auth|login|log in|sign in|unauthori[sz]ed/i;
