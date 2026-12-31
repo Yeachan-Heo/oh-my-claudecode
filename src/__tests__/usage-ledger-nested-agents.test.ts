@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+// @ts-expect-error spend-admission.mjs is a plain .mjs module without a declaration file
 import { subagentLaunchStop } from '../../scripts/lib/spend-admission.mjs';
 import { readUsageRows, scanSessionUsage, sessionKey } from '../../scripts/lib/usage-ledger.mjs';
 
