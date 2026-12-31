@@ -191,10 +191,48 @@ export function deriveWorkerAttention(
   return entries;
 }
 
+/** The end of an OSC string after `start`, or -1 when no terminator follows. */
+function oscSequenceEnd(text: string, start: number): number {
+  for (let i = start; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0x07 || code === 0x9c) return i + 1;
+    if (code === 0x1b && text.charCodeAt(i + 1) === 0x5c) return i + 2;
+  }
+  return -1;
+}
+
+// One pass over the text: a lazy regex rescans the rest for every unterminated
+// opener, so repeated "\x1b]" took quadratic time. An unterminated opener is
+// dropped alone, leaving the rest to the generic escape and control cleanup.
+function stripOscSequences(text: string): string {
+  let out = '';
+  let i = 0;
+  let terminatorAhead = true;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    const escapedOsc = code === 0x1b && text.charCodeAt(i + 1) === 0x5d;
+    if (!escapedOsc && code !== 0x9d) {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+    const contentStart = i + (escapedOsc ? 2 : 1);
+    if (terminatorAhead) {
+      const end = oscSequenceEnd(text, contentStart);
+      if (end >= 0) {
+        i = end;
+        continue;
+      }
+      terminatorAhead = false;
+    }
+    i = contentStart;
+  }
+  return out;
+}
+
 /** Remove terminal escape sequences and control bytes from worker-provided text. */
 function stripTerminalControls(text: string): string {
-  return text
-    .replace(/(?:\x1b\]|\u009d)[\s\S]*?(?:\x07|\x1b\\|\u009c)/g, '')
+  return stripOscSequences(text)
     .replace(/(?:\x1b\[|\u009b)[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\x1b[ -/]*[0-~]/g, '')
     .replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, '');
