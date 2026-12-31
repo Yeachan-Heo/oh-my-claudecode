@@ -8,6 +8,8 @@ const HEREDOC = `<<'${MARKER}'`;
  */
 export function renderTeamApiText({ prefix, operation, input, field, text, jsonOutput = false }) {
   if (text.split('\n').includes(MARKER)) throw new Error(`text must not contain a line equal to ${MARKER}`);
+  // A NUL byte ends the script the shell reads, so the here-document would close early: no text with NUL is rendered.
+  if (text.includes('\0')) throw new Error('text must not contain a NUL byte');
   // The JSON sits inside single quotes, so its apostrophes become the equivalent JSON escape.
   const json = JSON.stringify(input).replace(/'/g, '\\u0027');
   const flag = jsonOutput ? ' --json' : '';
@@ -29,6 +31,8 @@ const JSON_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api
  * A command counts as a text form only when re-rendering its parts gives back the same text.
  */
 export function teamApiCommandHead(command) {
+  // Bash drops NUL bytes when it reads the script, so a command with NUL is never a text form: it comes back unchanged.
+  if (command.includes('\0')) return command;
   const lines = command.split('\n');
   if (lines.length < 2 || lines.at(-1) !== MARKER) return command;
   const first = lines[0];
