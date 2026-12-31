@@ -8,7 +8,7 @@
 import { readStdin } from './lib/stdin.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { memorySwitch } from './lib/memory-switch.cjs';
-import { memoryProjectRootOf } from './lib/state-root.mjs';
+import { memoryProjectRootOf } from './lib/memory-root.mjs';
 
 // Debug logging helper - gated behind OMC_DEBUG env var
 const debugLog = (...args) => {

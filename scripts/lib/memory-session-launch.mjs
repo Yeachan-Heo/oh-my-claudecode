@@ -6,7 +6,7 @@ import { closeSync, existsSync, openSync, readdirSync, readSync } from 'node:fs'
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { memorySwitch } from './memory-switch.cjs';
-import { checkoutIdentityOf } from './state-root.mjs';
+import { checkoutIdentityOf } from './memory-root.mjs';
 
 const SNAPSHOT_FILE = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.ndjson$/;
 const HOUR_MS = 3_600_000;

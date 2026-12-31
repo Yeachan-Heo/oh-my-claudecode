@@ -1,8 +1,24 @@
-import { describe, it, expect } from 'vitest';
+import { afterAll, beforeAll, describe, it, expect } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { readEmbedConfig } from '../embed-client.js';
+import { memoryEgress } from '../external-policy.js';
+
+let root: string;
+let egress: ReturnType<typeof memoryEgress>;
+
+beforeAll(() => {
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'embed-client-')));
+  egress = memoryEgress(root, root);
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
 
 describe('readEmbedConfig credentials in the URL', () => {
-  const read = (url: string) => () => readEmbedConfig({ OMC_EMBED_URL: url, OMC_EMBED_MODEL: 'text-embedding-3-small' });
+  const read = (url: string) => () => readEmbedConfig({ OMC_EMBED_URL: url, OMC_EMBED_MODEL: 'text-embedding-3-small' }, egress);
 
   it('refuses an https URL with a username and password, without echoing the URL', () => {
     expect(read('https://user:s3cret@api.example.com/v1')).toThrow(/username or password/);
@@ -36,13 +52,13 @@ describe('readEmbedConfig key', () => {
   const env = (key: string) => ({ OMC_EMBED_URL: 'https://api.example.com/v1', OMC_EMBED_MODEL: 'model-one', OMC_EMBED_KEY_ENV: 'EMBED_KEY', EMBED_KEY: key });
 
   it('trims white space around the key', () => {
-    expect(readEmbedConfig(env('  sk-abc \n'))?.apiKey).toBe('sk-abc');
+    expect(readEmbedConfig(env('  sk-abc \n'), egress)?.apiKey).toBe('sk-abc');
   });
 
   it('refuses a key with a character outside printable ASCII, without echoing the key', () => {
     let message = '';
     try {
-      readEmbedConfig(env('sk-abc\ncomment'));
+      readEmbedConfig(env('sk-abc\ncomment'), egress);
     } catch (error) {
       message = String((error as Error).message);
     }

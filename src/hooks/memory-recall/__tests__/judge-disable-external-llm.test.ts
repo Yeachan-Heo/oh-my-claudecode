@@ -7,14 +7,17 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { realpathSync } from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { writePage } from '../../wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { runRecall } from '../recall.js';
+import { askJudge, judgeConfigFrom } from '../judge.js';
 import { refreshMemoryIndex } from '../bridge.js';
 import { searchMemoryWiki } from '../../wiki/memory-index.js';
+import { memoryEgress } from '../../../lib/external-policy.js';
 import { startFakeService, writeProviderFiles, type FakeService } from '../../../lib/memory-provider/__tests__/fake-memory-service.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
@@ -37,6 +40,7 @@ let home: string;
 // The provider configuration lives beside the working directory, not in it: a file inside the project of the working directory is refused.
 let admin: string;
 let savedHome: string | undefined;
+let savedUserProfile: string | undefined;
 let savedIndex: string | undefined;
 let savedEnv: Record<string, string | undefined> = {};
 let service: FakeService | null = null;
@@ -102,12 +106,14 @@ async function recall(env: NodeJS.ProcessEnv, prompt: string = PAST_PROMPT, cwd:
 
 beforeEach(async () => {
   // Projects that write OMC state live under the home directory, not under the system temp directory.
-  root = await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-root-'));
-  home = await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-home-'));
-  admin = await fsp.mkdtemp(path.join(os.tmpdir(), 'recall-disable-admin-'));
+  root = realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-root-')));
+  home = realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-home-')));
+  admin = realpathSync.native(await fsp.mkdtemp(path.join(os.tmpdir(), 'recall-disable-admin-')));
   savedHome = process.env.HOME;
+  savedUserProfile = process.env.USERPROFILE;
   savedIndex = process.env.OMC_MEMORY_INDEX;
   process.env.HOME = home;
+  process.env.USERPROFILE = home;
   process.env.OMC_MEMORY_INDEX = '1';
   savedEnv = Object.fromEntries(CLEARED_ENV.map(key => [key, process.env[key]]));
   for (const key of CLEARED_ENV) delete process.env[key];
@@ -121,6 +127,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedUserProfile;
   if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
   else process.env.OMC_MEMORY_INDEX = savedIndex;
   for (const key of CLEARED_ENV) {
@@ -343,7 +351,7 @@ describe('disableExternalLLM and the vectors of the index', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => embeddingAnswer(init));
 
     await refreshMemoryIndex(root, app);
-    await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], policyDirs: [app, root] });
+    await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], egress: memoryEgress(app, root) });
 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
@@ -357,7 +365,7 @@ describe('disableExternalLLM and the vectors of the index', () => {
     process.env.OMC_EMBED_MODEL = 'text-embedding-3-small';
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => embeddingAnswer(init));
 
-    await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], policyDirs: [app, root] });
+    await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], egress: memoryEgress(app, root) });
 
     const urls = fetchSpy.mock.calls.map(call => String(call[0]));
     expect(urls.length).toBeGreaterThan(0);
@@ -378,9 +386,34 @@ describe('disableExternalLLM and the vectors of the index', () => {
 
     await fsp.rm(path.join(app, '.claude', 'omc.jsonc'));
     clearSecurityConfigCache();
-    await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], policyDirs: [app, root] });
+    await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], egress: memoryEgress(app, root) });
 
     const urls = fetchSpy.mock.calls.map(call => String(call[0]));
     expect(urls.some(url => url.startsWith(REMOTE_EMBED))).toBe(true);
+  });
+});
+
+describe('disableExternalLLM and the egress of a judge built before the switch', () => {
+  it('builds no remote judge under the switch, and still builds a literal loopback one', async () => {
+    await setSwitch(true);
+    clearSecurityConfigCache();
+    const egress = memoryEgress(root, root);
+
+    expect(judgeConfigFrom({ OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE }, egress)).toBeNull();
+    expect(judgeConfigFrom({ OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, egress)).not.toBeNull();
+  });
+
+  it('reads the switch at each send: a judge built before the switch sends no request once it is set', async () => {
+    const config = judgeConfigFrom({ OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE }, memoryEgress(root, root));
+    expect(config).not.toBeNull();
+    if (config === null) return;
+    await setSwitch(true);
+    clearSecurityConfigCache();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+
+    const answer = await askJudge(config, 'system', 'user', 3000);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(answer).toEqual({ ok: false, reason: 'error' });
   });
 });

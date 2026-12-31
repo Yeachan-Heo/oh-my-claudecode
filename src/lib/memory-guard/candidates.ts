@@ -9,7 +9,7 @@ import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { CANDIDATE_LIMIT, type WriteCandidate, type WriteInput } from './verdict.js';
 import { candidateOf, memoryItemsOf, wikiBody, wikiIdOf } from './items.js';
-import { policyDirsOf } from '../external-policy.js';
+import { memoryEgress } from '../external-policy.js';
 
 /** Active wiki pages of the project, read from disk. */
 export function wikiCandidates(root: string): WriteCandidate[] {
@@ -27,7 +27,7 @@ export function wikiCandidates(root: string): WriteCandidate[] {
 
 /**
  * The wiki pages the memory index (OMC_MEMORY_INDEX=1) ranks best for the write. `cwd` is the working directory of the write:
- * its security switch applies to the remote embedding of the query (see policyDirsOf).
+ * its egress (see memoryEgress) decides the remote embedding of the query.
  * Null when the index is not usable, so the caller reads the pages from disk instead.
  */
 async function indexedWikiCandidates(root: string, input: WriteInput, cwd: string): Promise<WriteCandidate[] | null> {
@@ -36,7 +36,7 @@ async function indexedWikiCandidates(root: string, input: WriteInput, cwd: strin
     kinds: ['wiki'],
     scopes: ['project'],
     limit: CANDIDATE_LIMIT * 4,
-    policyDirs: policyDirsOf(cwd, root),
+    egress: memoryEgress(cwd, root),
   });
   if (!search) return null;
   return search.matches.map(({ doc }) => ({

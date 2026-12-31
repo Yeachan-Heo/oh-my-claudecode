@@ -11,6 +11,7 @@
  * with its 1000 and 4000 limits): qwen-code (Apache-2.0), docs/design/external-context-mem0-auto-recall.md.
  */
 
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import type { Dialect, ProviderConfig } from './config.js';
 
 export const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -101,7 +102,11 @@ function isSuccess(status: number): boolean {
   return status >= 200 && status <= 299;
 }
 
-export function createMemoryProvider(config: ProviderConfig, env: NodeJS.ProcessEnv = process.env): MemoryProvider {
+/**
+ * The provider of one configuration. Every request goes through `egress`: under disableExternalLLM only a literal loopback address
+ * is reached, and a refused request is a failed one.
+ */
+export function createMemoryProvider(config: ProviderConfig, env: NodeJS.ProcessEnv, egress: MemoryEgress): MemoryProvider {
   const token = (env[config.tokenEnv] ?? '').trim();
   const { search, record } = config.dialect;
   const scope = config.scopeUserId;
@@ -111,7 +116,7 @@ export function createMemoryProvider(config: ProviderConfig, env: NodeJS.Process
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetch(url, {
+      const response = await egress.fetch(url, {
         method,
         headers: {
           accept: 'application/json',
@@ -121,7 +126,7 @@ export function createMemoryProvider(config: ProviderConfig, env: NodeJS.Process
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'error',
         signal: controller.signal,
-      });
+      }, 'allow');
       const text = await readCapped(response);
       if (text === null) return { ok: false };
       return { ok: true, status: response.status, body: text };

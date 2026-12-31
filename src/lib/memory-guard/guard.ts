@@ -36,7 +36,7 @@ export interface GuardDecision {
 /**
  * Judge a write against the stored memory. `memory` is the project memory to compare with (undefined loads
  * it from memoryRoot, the root of the notes and directives); `exclude` is the id of an item that is being written and must not be compared with itself.
- * `cwd` is the working directory of the write, process.cwd() when omitted: its security switch applies to the remote embedding of the candidates (see policyDirsOf).
+ * `cwd` is the working directory of the write, process.cwd() when omitted: its security switch applies to the remote embedding of the candidates (see memoryEgress).
  * Throws when the policy cannot be applied: newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1.
  */
 export async function judgeMemoryWrite(

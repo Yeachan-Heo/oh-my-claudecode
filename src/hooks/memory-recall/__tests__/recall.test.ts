@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
-import { existsSync } from 'fs';
+import { existsSync, realpathSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
@@ -23,6 +23,7 @@ import { readShadowTail, shadowPath } from '../log.js';
 import { emptyState, readState, writeState, type RecallState } from '../state.js';
 import { loadApprovedCandidates } from '../candidates.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
+import { memoryEgress } from '../../../lib/external-policy.js';
 import { recallForPrompt } from '../bridge.js';
 import { recordFeedback, recordOwnerCorrection } from '../../memory-utility/record.js';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
@@ -34,6 +35,7 @@ const ON = { OMC_MEMORY_RECALL: 'on' };
 let root: string;
 let home: string;
 let savedHome: string | undefined;
+let savedUserProfile: string | undefined;
 let savedConfig: string | undefined;
 let savedOmcEnv: Record<string, string | undefined> = {};
 
@@ -67,18 +69,22 @@ const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
 
 beforeEach(async () => {
   // Projects that write OMC state live under the home directory, not under the system temp directory.
-  root = await fsp.mkdtemp(path.join(os.homedir(), 'recall-root-'));
-  home = await fsp.mkdtemp(path.join(os.homedir(), 'recall-home-'));
+  root = realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'recall-root-')));
+  home = realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'recall-home-')));
   savedHome = process.env.HOME;
+  savedUserProfile = process.env.USERPROFILE;
   savedConfig = process.env.CLAUDE_CONFIG_DIR;
   savedOmcEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS, OMC_DISABLE_TOOLS: process.env.OMC_DISABLE_TOOLS };
   process.env.HOME = home;
+  process.env.USERPROFILE = home;
   process.env.CLAUDE_CONFIG_DIR = path.join(home, '.claude');
 });
 
 afterEach(async () => {
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedUserProfile;
   if (savedConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = savedConfig;
   for (const [name, value] of Object.entries(savedOmcEnv)) {
@@ -999,7 +1005,7 @@ describe('approval, past questions and secrets', () => {
     });
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(stream, { status: 200 }));
     const answer = await askJudge(
-      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select' },
+      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select', egress: memoryEgress(root, root) },
       'system', 'user', 5000,
     );
     expect(answer).toEqual({ ok: false, reason: 'error' });
@@ -1022,7 +1028,7 @@ describe('approval, past questions and secrets', () => {
       },
     });
     fetchSpy.mockResolvedValueOnce(new Response(rerankStream, { status: 200 }));
-    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'query', ['doc'], 5000);
+    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6, egress: memoryEgress(root, root) }, 'query', ['doc'], 5000);
     fetchSpy.mockRestore();
     expect(scores).toEqual({ ok: false, reason: 'error' });
     expect(pulled).toBeLessThan(40);
@@ -1037,7 +1043,7 @@ describe('approval, past questions and secrets', () => {
     }), { status: 503 });
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(failingJudge);
     const answer = await askJudge(
-      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select' },
+      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select', egress: memoryEgress(root, root) },
       'system', 'user', 100,
     );
     expect(answer).toEqual({ ok: false, reason: 'error' });
@@ -1049,7 +1055,7 @@ describe('approval, past questions and secrets', () => {
       cancel() { rerankCancelled = true; },
     }), { status: 503 });
     fetchSpy.mockResolvedValueOnce(failingRerank);
-    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'query', ['doc'], 100);
+    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6, egress: memoryEgress(root, root) }, 'query', ['doc'], 100);
     fetchSpy.mockRestore();
     expect(scores).toEqual({ ok: false, reason: 'error' });
     expect(rerankCancelled).toBe(true);
@@ -1098,8 +1104,8 @@ describe('judge and reranker addresses and requests', () => {
       'http://[fe80::1]:8000/v1',
     ]) {
       expect(endpointAllowed(url), url).toBe(false);
-      expect(judgeConfigFrom({ OMC_MEMORY_JUDGE_URL: url }), url).toBeNull();
-      expect(rerankConfigFrom({ OMC_MEMORY_RERANK_URL: url }), url).toBeNull();
+      expect(judgeConfigFrom({ OMC_MEMORY_JUDGE_URL: url }, memoryEgress(root, root)), url).toBeNull();
+      expect(rerankConfigFrom({ OMC_MEMORY_RERANK_URL: url }, memoryEgress(root, root)), url).toBeNull();
     }
     for (const url of [
       'http://127.0.0.1:8000/v1',
@@ -1123,12 +1129,12 @@ describe('judge and reranker addresses and requests', () => {
         results: [{ index: 0, relevance_score: 0.9 }],
       }));
     });
-    const judge = { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai' as const, mode: 'select' as const };
+    const judge = { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai' as const, mode: 'select' as const, egress: memoryEgress(root, root) };
     try {
       await selectRelevant(judge, 'deploy', [text], 3000);
       await summarizeHits({ ...judge, mode: 'summarize' }, 'deploy', [text], 3000);
       await hintFor(judge, 'deploy', text, 3000);
-      await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'deploy', [text], 3000);
+      await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6, egress: memoryEgress(root, root) }, 'deploy', [text], 3000);
       expect(bodies).toHaveLength(4);
       for (const body of bodies) {
         expect(body).not.toContain(secret);
@@ -1573,7 +1579,10 @@ describe('external switch by repository and working directory', () => {
     const worktree = path.join(root, 'worktree');
     await fsp.mkdir(main);
     execFileSync('git', ['init', '-q'], { cwd: main });
-    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'init'], { cwd: main });
+    execFileSync('git', ['commit', '--allow-empty', '-qm', 'init'], {
+      cwd: main,
+      env: { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+    });
     execFileSync('git', ['worktree', 'add', '-q', worktree], { cwd: main });
     clearWorktreeCache();
     return { main, worktree };

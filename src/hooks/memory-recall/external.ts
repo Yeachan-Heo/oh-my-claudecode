@@ -10,11 +10,10 @@ import {
 } from '../../lib/memory-provider/config.js';
 import { claudeMemContext, claudeMemEnvelope } from '../../lib/memory-provider/claude-mem.js';
 import { createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope } from '../../lib/memory-provider/provider.js';
-import { externalForbidden, policyDirsOf } from '../../lib/external-policy.js';
-import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
+import { memoryEgress } from '../../lib/external-policy.js';
 import { resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
-import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 
 const SEARCH_LIMIT = 5;
 
@@ -34,17 +33,21 @@ export type AutoRecallService =
  * loopback one. Only configuration files are read, so nothing is sent.
  */
 export function autoRecallServiceOf(cwd: string, root: string, env: NodeJS.ProcessEnv): AutoRecallService | null {
+  return serviceOf(cwd, root, env, memoryEgress(cwd, root, { env }));
+}
+
+/** autoRecallServiceOf with the egress of the prompt already built, so one prompt reads the switch facts once. */
+function serviceOf(cwd: string, root: string, env: NodeJS.ProcessEnv, egress: MemoryEgress): AutoRecallService | null {
   const scope = repositoryScopeOf(cwd, root, env);
-  const forbidden = externalForbidden(cwd, root);
   const claudeMem = loadClaudeMemConfig(env, root);
   if (claudeMem !== null) {
     // claude-mem is refused under a forbidden directory even at a loopback address; only a generic provider has that exception.
-    return !forbidden && isInsideRepository(claudeMem.repositoryRoot, scope) ? { kind: 'claude-mem', config: claudeMem } : null;
+    return !egress.disabled() && isInsideRepository(claudeMem.repositoryRoot, scope) ? { kind: 'claude-mem', config: claudeMem } : null;
   }
   const config = loadProviderConfig(env, root);
   if (config === null || config.autoRecall === null || !isInsideRepository(config.autoRecall.repositoryRoot, scope)) return null;
   // The query is the prompt: under disableExternalLLM only a loopback provider is searched.
-  if (forbidden && !isLoopbackJevEndpoint(config.baseUrl)) return null;
+  if (egress.refuses(config.baseUrl, 'allow')) return null;
   return { kind: 'provider', config, timeoutMs: config.autoRecall.timeoutMs };
 }
 
@@ -59,23 +62,24 @@ export async function externalRecallText(
   env: NodeJS.ProcessEnv,
   mask: (text: string) => string = text => text,
 ): Promise<string | null> {
-  const service = autoRecallServiceOf(cwd, root, env);
+  const egress = memoryEgress(cwd, root, { env });
+  const service = serviceOf(cwd, root, env, egress);
   if (service === null) return null;
   if (service.kind === 'claude-mem') {
-    const context = await claudeMemContext(service.config, env, { scope: 'agent', query });
+    const context = await claudeMemContext(service.config, env, { scope: 'agent', query }, egress);
     return context === null ? null : claudeMemEnvelope(mask(context));
   }
   // A refused search is a failed one: the caller gets null, as for any other failure.
-  const result = await createMemoryProvider(service.config, env).search(query, SEARCH_LIMIT, service.timeoutMs);
+  const result = await createMemoryProvider(service.config, env, egress).search(query, SEARCH_LIMIT, service.timeoutMs);
   if (!result.ok) return null;
   return externalEnvelope(EXTERNAL_NOTICE, result.value.map(memory => ({ id: mask(memory.id), content: mask(memory.content) })));
 }
 
 /**
  * The claude-mem context of a session start, as the envelope text; null when the service is off, out of scope, or empty.
- * The switch counts from the policy directories (see policyDirsOf), the configured repository root and the project root of
- * that repository root. With budgetMs the request ends at the budget too: its timeout is the smaller of the configured timeout
- * and budgetMs.
+ * The switch counts from the memory egress of cwd and the session root, and from the configured repository root and the project
+ * root of that repository root. With budgetMs the request ends at the budget too: its timeout is the smaller of the configured
+ * timeout and budgetMs.
  */
 export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessEnv, budgetMs?: number): Promise<string | null> {
   const session = resolveSessionMemoryRoot(cwd);
@@ -83,9 +87,12 @@ export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessE
   const config = loadClaudeMemConfig(env, cwd);
   if (config === null || !isInsideRepository(config.repositoryRoot, cwd)) return null;
   // A configured root below the project does not hide the switch of the project root: projectRootOf walks up to its .git entry.
-  const switchDirs = [...policyDirsOf(cwd, session.root), config.repositoryRoot, projectRootOf(config.repositoryRoot)];
-  if (switchDirs.some(dir => isExternalLLMDisabled(dir))) return null;
+  const egress = memoryEgress(cwd, session.root, {
+    env,
+    extraDirs: [config.repositoryRoot, projectRootOf(config.repositoryRoot)],
+  });
+  if (egress.disabled()) return null;
   const requestConfig = budgetMs === undefined ? config : { ...config, timeoutMs: Math.min(config.timeoutMs, budgetMs) };
-  const context = await claudeMemContext(requestConfig, env, { scope: 'session-start' });
+  const context = await claudeMemContext(requestConfig, env, { scope: 'session-start' }, egress);
   return context === null ? null : claudeMemEnvelope(context);
 }

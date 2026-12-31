@@ -23,17 +23,17 @@ export function projectIdentifierOf(directory: string, env?: Record<string, stri
 /** The project root that holds the .omc of a directory (workspace root, or git top), or null outside both. */
 export function projectRootOf(directory: string): string | null;
 
-/** The .omc directory of the memory location of a directory (OMC_MEMORY=1), or null when that location is refused. */
-export function memoryOmcRoot(directory: string): Promise<string | null>;
+/** Whether a workspace root is a safe place for the state: not home, a filesystem root, a temp or system directory, nor under a sensitive name. */
+export function isSafeWorkspaceRoot(workspaceRoot: string): boolean;
 
-/** The project root of the memory of a directory (OMC_MEMORY=1), or null when that location is refused. */
-export function memoryProjectRootOf(directory: string): string | null;
+/** The git top level of a directory as getGitTopLevel reports it, or null outside a repository and when git cannot say. */
+export function gitTopOf(directory: string): string | null;
 
-/** The checkout a directory works in (checkoutIdentity of memory-location.ts), or null when git cannot say about a directory in a repository. */
-export function checkoutIdentityOf(directory: string): string | null;
+/** The session anchor of a directory: the git top level under OMC_STATE_DIR, else the worktree root (the outermost superproject of a submodule). */
+export function sessionAnchorOf(directory: string): string;
 
-/** The directories whose security switch applies (policyDirsOf of external-policy.ts), without repeats. */
-export function policyDirsOf(cwd: string, root: string): string[];
+/** The URL of the built worktree-paths module, or an empty string when there is none. */
+export function builtWorktreePathsUrl(): string;
 
 /** The session-scoped and legacy paths of a state file for a worktree directory. */
 export function resolveSessionStatePathsForHook(

@@ -34,7 +34,7 @@ import {
 } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME, OUTPUT_RETENTION_DAYS } from '../../scripts/lib/tool-output-compress.mjs';
 import { MemoryLocationRefused, resolveWikiRoot } from './wiki-root.js';
-import { policyDirsOf } from '../lib/external-policy.js';
+import { memoryEgress } from '../lib/external-policy.js';
 
 export const RECALL_SCOPES = ['notepad', 'project-memory', 'wiki', 'shared-memory', 'outputs', 'sessions'] as const;
 export type RecallScope = (typeof RECALL_SCOPES)[number];
@@ -182,7 +182,7 @@ async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: R
     kinds,
     limit: ctx.limit,
     mode: 'any',
-    policyDirs: policyDirsOf(ctx.workingDirectory || process.cwd(), root),
+    egress: memoryEgress(ctx.workingDirectory || process.cwd(), root),
   });
   if (!search) return null;
   return search.matches.map((match) => ({

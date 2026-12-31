@@ -52,6 +52,15 @@ vi.mock('../../../../scripts/lib/observation-store.mjs', async (original) => {
   };
 });
 
+const gitCommon = vi.hoisted(() => ({ down: false }));
+vi.mock('../../../../scripts/lib/memory-project.mjs', async (original) => {
+  const actual = await original<typeof import('../../../../scripts/lib/memory-project.mjs')>();
+  return {
+    ...actual,
+    gitCommonDirOf: (directory: string) => (gitCommon.down ? null : actual.gitCommonDirOf(directory)),
+  };
+});
+
 /** The parts of the better-sqlite3 handle this test uses beyond the store's own type. */
 interface SqliteHandle {
   pragma(text: string): unknown;
@@ -399,6 +408,7 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
   });
 
   afterEach(() => {
+    gitCommon.down = false;
     vi.unstubAllEnvs();
     rmSync(base, { recursive: true, force: true });
   });
@@ -543,6 +553,17 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
 
     const names = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).map((file) => file.replace(/\.ndjson$/, ''));
     expect(names.sort()).toEqual([linkedSnaps[2].name, mainSnap.name].sort());
+  });
+
+  it('keeps the retained snapshots of a live linked worktree when git cannot say where the checkouts are', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    vi.stubEnv('OMC_MEMORY_BACKUP_RETAIN', '5');
+    const linkedSnaps = Array.from({ length: 5 }, (_, i) => runMemoryBackup({ projectRoot: linked, now: new Date(T0 + i * HOUR) }));
+    gitCommon.down = true;
+    const newest = runMemoryBackup({ projectRoot: linked, now: new Date(T0 + 5 * HOUR) });
+
+    const names = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).map((file) => file.replace(/\.ndjson$/, ''));
+    expect(names.sort()).toEqual([...linkedSnaps.slice(1), newest].map((snap) => snap.name).sort());
   });
 
   it('restores the events database and skills of a snapshot from a removed linked worktree with wholeSet', async () => {

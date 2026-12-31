@@ -17,7 +17,7 @@ import { externalSessionStartText } from './external.js';
 import { captureRemoteEvent, refusedKeyNameNotice, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
 import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { refreshIndex } from '../wiki/memory-index.js';
-import { policyDirsOf } from '../../lib/external-policy.js';
+import { memoryEgress } from '../../lib/external-policy.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -178,7 +178,7 @@ export function anchoredMemoryRoot(cwd: string): string | null {
 export async function refreshMemoryIndex(root: string | null, cwd?: string): Promise<void> {
   if (root === null) return;
   try {
-    await refreshIndex(root, cwd === undefined ? [] : policyDirsOf(cwd, root));
+    await refreshIndex(root, memoryEgress(cwd ?? root, root));
   } catch {
     // Fail-open: a failed rebuild leaves the previous index in use.
   }

@@ -67,24 +67,29 @@ const STANDALONE_HOOK_LIB_FILES = [
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'completion-claim.mjs',
-  'conflict-scan.mjs',
   'config-dir.mjs',
+  'conflict-scan.mjs',
   'context-text-sanitize.mjs',
   'discipline.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
+  'effect-accept.mjs',
+  'effect-guard.mjs',
   'end-gates.mjs',
+  'external-llm.mjs',
   'failure-series-state.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
   'global-state-root.mjs',
+  'jev-endpoint.mjs',
   'jev-failure-series.mjs',
   'jev-failure-signature.mjs',
   'jev-mask.mjs',
   'kernel-path.mjs',
-  'effect-accept.mjs',
-  'edit-apply.mjs',
-  'edit-file-targets.mjs',
-  'effect-guard.mjs',
+  'memory-egress.mjs',
+  'memory-project.mjs',
+  'memory-root.mjs',
   'memory-switch.cjs',
   'model-routing-override-message.mjs',
   'off-record-gate.mjs',
@@ -221,6 +226,24 @@ describe('install() standalone hook reconciliation', () => {
   it('lists the same helper files as the installer constant, so a later edit of either one fails here', async () => {
     const installer = await loadInstaller();
     expect([...STANDALONE_HOOK_LIB_FILES].sort()).toEqual([...installer.STANDALONE_HOOK_LIB_FILES].sort());
+  });
+
+  it('keeps the installer helper list in alphabetical order', async () => {
+    const installer = await loadInstaller();
+    expect([...installer.STANDALONE_HOOK_LIB_FILES]).toEqual([...installer.STANDALONE_HOOK_LIB_FILES].sort());
+  });
+
+  it('loads the memory root from the installed hooks/lib, so every helper it imports is installed', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    expect(result.success).toBe(true);
+    const rootUrl = pathToFileURL(join(testClaudeDir, 'hooks', 'lib', 'memory-root.mjs')).href;
+    const loaded = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', `const root = await import(${JSON.stringify(rootUrl)}); if (typeof root.memoryOmcRoot !== 'function') process.exit(3);`],
+      { encoding: 'utf8', timeout: 15_000 },
+    );
+    expect(loaded.status, loaded.stderr).toBe(0);
   });
 
   it('loads session-guard.mjs from the installed hooks/lib, so every helper it imports is installed', async () => {

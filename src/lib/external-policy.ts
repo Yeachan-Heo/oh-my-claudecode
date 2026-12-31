@@ -4,33 +4,44 @@
  * and the remote event spool.
  */
 
+import { createMemoryEgress, type MemoryEgress } from '../../scripts/lib/memory-egress.mjs';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
-import { isExternalLLMDisabled } from './security-config.js';
 import { resolveMemoryLocation } from './memory-location.js';
 import { probeGitTopLevel, resolveSessionStateAnchor } from './worktree-paths.js';
 
-/**
- * The directories whose security switch applies, each once: the working directory; the top of its git checkout, probed fresh
- * because a security decision must not reuse a cached answer (a linked worktree may carry its own project file, and a session in
- * a subdirectory of it does not hide that file; a submodule's own file applies from its subdirectories too); the session state
- * anchor; the memory root (the one passed in); and, with OMC_MEMORY=1, the project root of the memory location of cwd, when that
- * location is not refused. Callers add nothing.
- */
-export function policyDirsOf(cwd: string, root: string): string[] {
-  const probe = probeGitTopLevel(cwd);
-  const dirs: Array<string | null> = [cwd, probe.status === 'ok' ? probe.root : null, resolveSessionStateAnchor(cwd), root];
-  if (memorySwitch('memory')) {
-    const location = resolveMemoryLocation(cwd);
-    if (location.ok) dirs.push(location.projectRoot);
-  }
-  return [...new Set(dirs.filter((dir): dir is string => dir !== null))];
+/** The optional facts of memoryEgress: the environment the switch and the memory location are read from, and the fetch it wraps. */
+export interface MemoryEgressOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchImpl?: typeof fetch;
+  readonly extraDirs?: readonly string[];
 }
 
 /**
- * Whether security.disableExternalLLM applies: it is set for one of the policy directories. Then no remote judge, reranker,
- * external service, vector or event gets anything. Judges, rerankers and vectors still accept a literal loopback address; the
- * claude-mem bridge and the remote event spool refuse every address.
+ * The egress of the memory of `cwd` in the project of memory root `root`: every send to an external service goes through it. It
+ * collects the directories the switch applies to: `cwd`; the top of its git checkout, probed on each call because a security decision
+ * must not reuse a cached answer; the session state anchor; `root`; and, under OMC_MEMORY=1, the project root of the memory location
+ * when that location is known. It reads the switch from the files on each send. Under OMC_MEMORY=1 a memory location that cannot be
+ * found for a transient reason (a git failure, not a missing repository) forbids every send.
  */
-export function externalForbidden(cwd: string, root: string): boolean {
-  return policyDirsOf(cwd, root).some(dir => isExternalLLMDisabled(dir));
+export function memoryEgress(cwd: string, root: string, options: MemoryEgressOptions = {}): MemoryEgress {
+  const env = options.env ?? process.env;
+  const probe = probeGitTopLevel(cwd);
+  let memoryRoot: string | null = null;
+  let locationUnknown = false;
+  if (memorySwitch('memory', env)) {
+    const location = resolveMemoryLocation(cwd, env);
+    if (location.ok) memoryRoot = location.projectRoot;
+    else locationUnknown = location.transient;
+  }
+  return createMemoryEgress({
+    cwd,
+    gitTop: probe.status === 'ok' ? probe.root : null,
+    anchor: resolveSessionStateAnchor(cwd, env),
+    root,
+    memoryRoot,
+    locationUnknown,
+    extraDirs: options.extraDirs,
+    env,
+    fetchImpl: options.fetchImpl,
+  });
 }

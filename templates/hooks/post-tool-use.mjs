@@ -22,7 +22,8 @@ const __dirname = dirname(__filename);
 // Dynamic imports for shared modules (use pathToFileURL for Windows compatibility, #524)
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
-const { resolveSessionStatePathsForHook, resolveOmcStateRoot, memoryOmcRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { memoryOmcRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-root.mjs')).href);
 const { memorySwitch } = createRequire(import.meta.url)('./lib/memory-switch.cjs');
 const { clearFailureSeriesOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-failure-series.mjs')).href);
 

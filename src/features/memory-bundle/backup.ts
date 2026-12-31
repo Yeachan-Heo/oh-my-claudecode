@@ -5,7 +5,6 @@
  * Every entry point takes a directory inside the project and works on the root of its working tree. A snapshot records the checkout it was
  * taken in by identity (checkoutIdentity), never by path, so a moved or cloned project keeps its checkout.
  */
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +19,7 @@ import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { checkoutIdentity, resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getOmcRoot, getProjectIdentifier, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { gitCommonDirOf } from '../../../scripts/lib/memory-project.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
@@ -114,25 +114,6 @@ export function listSnapshotFiles(omcRoot: string): SnapshotFile[] {
 }
 
 /**
- * The common git directory of the repository a directory belongs to: the one all its checkouts share, where a linked worktree keeps its
- * metadata. Null outside git, or when git cannot say.
- */
-function commonDirOf(directory: string): string | null {
-  try {
-    const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      cwd: directory,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: 5000,
-    }).trim();
-    return common === '' ? null : common;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * The checkout a directory works in, by identity (checkoutIdentity). Refused when git cannot say where the checkout is: a snapshot filed under
  * another checkout would be restored into the wrong one, so nothing is written, restored or removed then.
  */
@@ -174,11 +155,12 @@ function checkoutOfSnapshot(path: string, legacy: string): string {
 /**
  * Whether a checkout still exists. `.` always does, and so does a checkout of another repository of the workspace (its identity has a prefix):
  * only the checkouts of the repository that holds the memory can be removed. A linked worktree of that repository exists while git keeps its
- * metadata under the common directory.
+ * metadata under the common directory. When git cannot say where that directory is, every checkout is taken to exist: nothing is removed
+ * on the strength of a failed git call.
  */
 function checkoutExists(checkout: string, commonDir: string | null): boolean {
-  if (checkout === '.' || checkout.includes(':')) return true;
-  return commonDir !== null && /^worktrees\/[^/]+$/.test(checkout) && existsSync(join(commonDir, checkout));
+  if (checkout === '.' || checkout.includes(':') || commonDir === null) return true;
+  return /^worktrees\/[^/]+$/.test(checkout) && existsSync(join(commonDir, checkout));
 }
 
 /** The newest regular snapshot taken in `checkout`, or null. */
@@ -339,7 +321,7 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   const temp = `${path}.tmp-${randomUUID()}`;
   writeFileSync(temp, encoded.text, { flag: 'wx', mode: 0o600 });
   renameSync(temp, path);
-  pruneSnapshots(omcRoot, retain, legacyCheckoutOf(checkout, env), commonDirOf(projectMemoryRootOf(projectRoot)));
+  pruneSnapshots(omcRoot, retain, legacyCheckoutOf(checkout, env), gitCommonDirOf(projectMemoryRootOf(projectRoot)));
   return { name, path, records: encoded.records, files: files.length };
 }
 

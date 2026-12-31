@@ -26,6 +26,7 @@ import {
   readEmbedConfig,
   type EmbedConfig,
 } from '../../lib/embed-client.js';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { getNotepadPath } from '../notepad/index.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
@@ -162,10 +163,10 @@ export interface MemoryWikiOptions {
    */
   readOnly?: boolean;
   /**
-   * The directories whose security switch applies to the search (see policyDirsOf in lib/external-policy). Under a forbidden one
-   * no remote embedding endpoint is called; a literal loopback endpoint still is. The project root is always checked.
+   * The egress of the search (memoryEgress in lib/external-policy). Without it no vector is requested. Under a forbidden egress
+   * no remote embedding endpoint is called; a literal loopback endpoint still is.
    */
-  policyDirs?: readonly string[];
+  egress?: MemoryEgress;
   /** The clock of the search, in epoch milliseconds: freshness and directive expiry are read at this time. Default: now. */
   now?: number;
   limit: number;
@@ -195,8 +196,8 @@ export interface MemoryVectorState {
   configuredModel: string | null;
 }
 
-export function memoryVectorState(root: string, policyDirs: readonly string[] = []): MemoryVectorState {
-  const config = configuredEmbedding(root, policyDirs);
+export function memoryVectorState(root: string, egress?: MemoryEgress): MemoryVectorState {
+  const config = configuredEmbedding(egress);
   const dbPath = memoryIndexPath(root);
   if (!config) return { state: 'off', model: null, configuredModel: null };
   if (!existsSync(dbPath)) return { state: 'empty', model: null, configuredModel: config.model };
@@ -769,14 +770,14 @@ function decodeVector(blob: Buffer): Float32Array {
 }
 
 /**
- * The embedding configuration, or null when vectors are off: in an off-record session, and for a bad configuration (one warning).
- * Every embedding request goes through here, so the off-record gate covers the index build and both query paths.
- * `root` is the project whose security configuration applies, and `policyDirs` are the other directories of the prompt's switch.
+ * The embedding configuration, or null when vectors are off: without an egress (no vector is requested), in an off-record
+ * session, and for a bad configuration (one warning). Every embedding request goes through here, so the off-record gate covers
+ * the index build and both query paths.
  */
-function configuredEmbedding(root: string, policyDirs: readonly string[]): EmbedConfig | null {
-  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
+function configuredEmbedding(egress: MemoryEgress | undefined): EmbedConfig | null {
+  if (!egress || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
   try {
-    return readEmbedConfig(process.env, root, policyDirs);
+    return readEmbedConfig(process.env, egress);
   } catch (error) {
     warnOnce('embed-config', `[omc] vector search is off: ${error instanceof Error ? error.message : String(error)}`);
     return null;
@@ -791,8 +792,8 @@ function configuredEmbedding(root: string, policyDirs: readonly string[]): Embed
  * differs from the stored one (latched in the meta table by the first request that shows it). This rule follows
  * openclaw docs/concepts/memory-builtin.md (MIT).
  */
-async function fillVectors(db: FtsDatabase['db'], root: string, policyDirs: readonly string[], signal?: AbortSignal): Promise<void> {
-  const config = configuredEmbedding(root, policyDirs);
+async function fillVectors(db: FtsDatabase['db'], egress: MemoryEgress | undefined, signal?: AbortSignal): Promise<void> {
+  const config = configuredEmbedding(egress);
   if (!config || signal?.aborted) return;
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) return;
@@ -948,7 +949,7 @@ async function buildIndex(
   fingerprint: string,
   force: boolean,
   localOnly: boolean,
-  policyDirs: readonly string[],
+  egress: MemoryEgress | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
   const dbPath = memoryIndexPath(root);
@@ -976,7 +977,7 @@ async function buildIndex(
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
       db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
-      if (!localOnly) await fillVectors(db, root, policyDirs, signal);
+      if (!localOnly) await fillVectors(db, egress, signal);
       setMeta(db, 'fingerprint', fingerprint);
       db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
     } finally {
@@ -998,22 +999,23 @@ async function buildIndex(
 /**
  * Open the index for a root, rebuilding it first when the sources changed or
  * `force` is set, and fill any vectors still missing. Throws FtsUnavailableError
- * when better-sqlite3 or FTS5 is missing. With `localOnly` no vector is requested, neither filled nor, in a build, stored. `policyDirs` are the directories of the prompt's switch (see readEmbedConfig).
+ * when better-sqlite3 or FTS5 is missing. With `localOnly` no vector is requested, neither filled nor, in a build, stored. Without
+ * `egress` no vector is requested either; with it, the egress decides whether the remote endpoint may be called (see readEmbedConfig).
  */
 export async function openMemoryIndex(
   root: string,
-  options: { force?: boolean; signal?: AbortSignal; localOnly?: boolean; policyDirs?: readonly string[] } = {},
+  options: { force?: boolean; signal?: AbortSignal; localOnly?: boolean; egress?: MemoryEgress } = {},
 ): Promise<FtsDatabase> {
   const dbPath = memoryIndexPath(root);
   const fingerprint = fingerprintOf(root);
-  const policyDirs = options.policyDirs ?? [];
+  const egress = options.egress;
   if (!options.force) {
     const state = readState(dbPath);
     if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
       const store = openIndexDatabase(dbPath);
       if (!options.localOnly) {
         try {
-          await fillVectors(store.db, root, policyDirs, options.signal);
+          await fillVectors(store.db, egress, options.signal);
         } catch (error) {
           store.close();
           throw error;
@@ -1022,17 +1024,17 @@ export async function openMemoryIndex(
       return store;
     }
   }
-  await buildIndex(root, fingerprint, options.force === true, options.localOnly === true, policyDirs, options.signal);
+  await buildIndex(root, fingerprint, options.force === true, options.localOnly === true, egress, options.signal);
   return openIndexDatabase(dbPath);
 }
 
 /**
  * Build or refresh the index of a project root and fill its missing vectors. The refresh child of scripts/lib/memory-refresh.mjs
- * calls it through the bridge; a failure throws, and the bridge keeps the index in place. `policyDirs` are the directories of the
- * prompt's switch: no remote vector request is made under a forbidden one.
+ * calls it through the bridge; a failure throws, and the bridge keeps the index in place. `egress` is the egress of the refresh:
+ * no vector request is made without one, and none to a remote endpoint under a forbidden one.
  */
-export async function refreshIndex(root: string, policyDirs: readonly string[] = []): Promise<void> {
-  (await openMemoryIndex(root, { policyDirs })).close();
+export async function refreshIndex(root: string, egress?: MemoryEgress): Promise<void> {
+  (await openMemoryIndex(root, { egress })).close();
 }
 
 /**
@@ -1226,13 +1228,12 @@ interface QueryVector {
  */
 async function embedQuery(
   db: FtsDatabase['db'],
-  root: string,
+  egress: MemoryEgress | undefined,
   queryText: string,
-  policyDirs: readonly string[],
   signal?: AbortSignal,
   readOnly = false,
 ): Promise<QueryVector> {
-  const config = configuredEmbedding(root, policyDirs);
+  const config = configuredEmbedding(egress);
   if (!config) return { vector: null, paused: false, model: null };
   if (signal?.aborted) return { vector: null, paused: false, model: config.model };
   const storedModel = metaValue(db, 'embed_model');
@@ -1329,12 +1330,11 @@ export async function searchMemoryWiki(
   if (options.signal?.aborted) return null;
   // Under OMC_MEMORY=1 a directory with no memory location (a home directory, a filesystem root) has no memory to search.
   if (memorySwitch('memory', process.env) && !resolveMemoryLocation(root, process.env).ok) return emptySearch();
-  const policyDirs = options.policyDirs ?? [];
   let opened: FtsDatabase | null;
   try {
     opened = options.readOnly
       ? existingIndex(root)
-      : await openMemoryIndex(root, { signal: options.signal, localOnly: options.localOnly, policyDirs });
+      : await openMemoryIndex(root, { signal: options.signal, localOnly: options.localOnly, egress: options.egress });
   } catch (error) {
     // Any failure to open or build the index falls back to keyword search; the reason is logged once.
     const missing = error instanceof FtsUnavailableError;
@@ -1350,7 +1350,7 @@ export async function searchMemoryWiki(
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
     const query: QueryVector = options.localOnly
       ? { vector: null, paused: false, model: null }
-      : await embedQuery(store.db, root, queryText, policyDirs, options.signal, options.readOnly === true);
+      : await embedQuery(store.db, options.egress, queryText, options.signal, options.readOnly === true);
     if (options.signal?.aborted) return null;
 
     const now = options.now ?? Date.now();

@@ -24,6 +24,7 @@ import { readPage, resolvePageFilename, serializePage, writePage } from '../stor
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import { collectMemoryDocs, foldText, memoryIndexPath, memoryVectorState, refreshIndex, searchMemoryWiki, tokensOf } from '../memory-index.js';
 import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+import { memoryEgress } from '../../../lib/external-policy.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 const ENV_KEYS = [
@@ -794,13 +795,13 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     await addPages();
     const before = attempts;
 
-    const local = await searchMemoryWiki(root, 'canary', { limit: 5, localOnly: true });
+    const local = await searchMemoryWiki(root, 'canary', { limit: 5, localOnly: true, egress: memoryEgress(root, root) });
 
     // 'canary' shares no word with a page: only a vector would find it, and none is asked for.
     expect(local?.matches).toEqual([]);
     expect(attempts).toBe(before);
 
-    const vector = await searchMemoryWiki(root, 'canary', { limit: 5 });
+    const vector = await searchMemoryWiki(root, 'canary', { limit: 5, egress: memoryEgress(root, root) });
 
     expect(vector?.matches[0]?.doc.title).toBe('Release plan');
     expect(attempts).toBeGreaterThan(before);
@@ -923,7 +924,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(first.content[0].text).toContain('vector_paused: true');
     expect(second.content[0].text).toContain('vector_paused: true');
     expect(requests).toBe(sent);
-    expect(memoryVectorState(root).state).toBe('paused');
+    expect(memoryVectorState(root, memoryEgress(root, root)).state).toBe('paused');
   });
 
   it('uses keyword search only, with a warning, when OMC_EMBED_URL is not https or loopback', async () => {
@@ -953,7 +954,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
     expect(vector.content[0].text).toContain('No wiki pages match "canary".');
     expect(vector.content[0].text).not.toContain('vector_paused');
-    expect(memoryVectorState(root).state).toBe('off');
+    expect(memoryVectorState(root, memoryEgress(root, root)).state).toBe('off');
 
     // Control: once the session is on record again, the same endpoint is called and the vector finds the page.
     setOffRecord({ sessionId: session, offRecord: false });

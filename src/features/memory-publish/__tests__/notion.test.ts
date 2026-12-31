@@ -1,11 +1,16 @@
 /**
  * The Notion sink against a fake Notion API served by node:http: the schema check and property creation, the dedupe by Export Key,
  * retries and stops by status, the 100-block batches with an archive when a batch fails, the length caps, the database id from a URL,
- * and the token kept out of the log and the result.
+ * the token kept out of the log and the result, and the security switch: every send goes through the egress of the entry, and under the
+ * switch the entry is held, loopback included.
  */
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMemoryEgress, type MemoryEgress } from '../../../../scripts/lib/memory-egress.mjs';
 import { createNotionSink, NOTION_BLOCK_BATCH, NOTION_MAX_PROPERTY_CHARS, normalizeNotionDatabaseId } from '../notion.js';
 import { projectSegment, type PublishEntry } from '../queue.js';
 
@@ -20,6 +25,25 @@ let server: Server;
 let origin: string;
 let requests: Recorded[];
 let responder: Responder;
+// The directory of the egress: its switch file is written here, and the remote fetch is a stub that passes to the local fake API.
+let work: string;
+let fetchSpy: ReturnType<typeof makeFetch>;
+let egress: MemoryEgress;
+
+const SWITCH = '{ "security": { "disableExternalLLM": true } }';
+
+function makeFetch() {
+  return vi.fn((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+}
+
+function setSwitch(): void {
+  mkdirSync(join(work, '.claude'), { recursive: true });
+  writeFileSync(join(work, '.claude', 'omc.jsonc'), SWITCH);
+}
+
+function clearSwitch(): void {
+  rmSync(join(work, '.claude', 'omc.jsonc'), { force: true });
+}
 
 const FULL_SCHEMA = {
   Name: { type: 'title' },
@@ -55,7 +79,7 @@ function entry(overrides: Partial<PublishEntry> = {}): PublishEntry {
   };
 }
 
-function sinkFor(options: { autoCreate?: boolean; sleep?: (ms: number) => Promise<void> } = {}) {
+function sinkFor(options: { autoCreate?: boolean; sleep?: (ms: number) => Promise<void>; egressFor?: (entry: PublishEntry) => MemoryEgress } = {}) {
   return createNotionSink({
     token: TOKEN,
     databaseId: DATABASE,
@@ -64,6 +88,7 @@ function sinkFor(options: { autoCreate?: boolean; sleep?: (ms: number) => Promis
     baseUrl: `${origin}/v1`,
     minIntervalMs: 0,
     sleep: options.sleep ?? (async () => {}),
+    egressFor: options.egressFor ?? (() => egress),
   });
 }
 
@@ -75,6 +100,19 @@ function writes(): Recorded[] {
 beforeEach(async () => {
   requests = [];
   responder = defaultResponder;
+  work = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-notion-egress-')));
+  fetchSpy = makeFetch();
+  // The user configuration is kept out of the test, so no config of this machine applies.
+  egress = createMemoryEgress({
+    cwd: work,
+    gitTop: null,
+    anchor: work,
+    root: work,
+    memoryRoot: null,
+    locationUnknown: false,
+    env: { XDG_CONFIG_HOME: join(work, 'config'), APPDATA: join(work, 'config') },
+    fetchImpl: fetchSpy,
+  });
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = '';
     req.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8'); });
@@ -98,6 +136,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   await new Promise<void>(resolve => server.close(() => resolve()));
+  rmSync(work, { recursive: true, force: true });
 });
 
 describe('notion sink', () => {
@@ -284,6 +323,77 @@ describe('notion sink', () => {
     expect(result).toMatchObject({ kind: 'stop', reason: expect.any(String) });
     expect(JSON.stringify(result)).not.toContain(TOKEN);
     expect(vi.mocked(console.error).mock.calls.flat().join(' ')).not.toContain(TOKEN);
+  });
+
+  it('asks egressFor for the egress of each entry it sends', async () => {
+    const egressFor = vi.fn((_entry: PublishEntry) => egress);
+    const sink = sinkFor({ egressFor });
+    expect(await sink.publish(entry({ cwd: '/work/one' }))).toEqual({ kind: 'done' });
+    expect(await sink.publish(entry({ key: 'billing.md', cwd: '/work/two' }))).toEqual({ kind: 'done' });
+    expect(egressFor.mock.calls.map(([sent]) => sent.cwd)).toEqual(['/work/one', '/work/two']);
+  });
+
+  it('sends every request with redirect set to error', async () => {
+    expect(await sinkFor().publish(entry())).toEqual({ kind: 'done' });
+    expect(fetchSpy.mock.calls.length).toBeGreaterThan(0);
+    for (const [, init] of fetchSpy.mock.calls) expect(init).toMatchObject({ redirect: 'error' });
+  });
+
+  it('holds the entry under the switch, loopback included, and sends no request', async () => {
+    expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:/);
+    setSwitch();
+    expect(await sinkFor().publish(entry())).toMatchObject({ kind: 'hold', reason: expect.any(String) });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requests).toEqual([]);
+  });
+
+  it('sends the next entry once the switch is lifted after the first was held', async () => {
+    const sink = sinkFor();
+    setSwitch();
+    expect(await sink.publish(entry())).toMatchObject({ kind: 'hold' });
+    clearSwitch();
+    expect(await sink.publish(entry({ key: 'billing.md' }))).toEqual({ kind: 'done' });
+    expect(fetchSpy).toHaveBeenCalled();
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(1);
+  });
+
+  it('holds the entry when the switch goes on between two block batches, and keeps the page for the next attempt', async () => {
+    let created = false;
+    let archived = false;
+    responder = request => {
+      if (request.method === 'POST' && request.path === '/v1/pages' && !created) {
+        // Notion creates the page; the switch goes on before the second batch is sent.
+        created = true;
+        setSwitch();
+        return { status: 200, body: { id: 'page-1' } };
+      }
+      if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) {
+        return { status: 200, body: { results: created && !archived ? [{ id: 'page-1' }] : [] } };
+      }
+      if (request.method === 'PATCH' && request.path === '/v1/pages/page-1') {
+        archived = true;
+        return { status: 200, body: {} };
+      }
+      return defaultResponder(request);
+    };
+    const state: { notionPage?: string } = {};
+    const progress = (patch: { notionPage?: string }) => Object.assign(state, patch);
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+    const sink = sinkFor();
+
+    // The archive is refused by the switch too, so the page stays marked and nothing is sent after the create call.
+    expect(await sink.publish(entry({ body }), progress)).toMatchObject({ kind: 'hold' });
+    expect(writes().map(request => `${request.method} ${request.path}`)).toEqual(['POST /v1/pages']);
+    expect(state).toEqual({ notionPage: 'page-1' });
+
+    // The next attempt, with the switch lifted, archives the marked page and asks for a retry.
+    clearSwitch();
+    expect(await sink.publish(entry({ body, notionPage: state.notionPage }), progress)).toMatchObject({ kind: 'retry' });
+    expect(writes().find(request => request.path === '/v1/pages/page-1')?.body).toEqual({ archived: true });
+    expect(state.notionPage).toBeUndefined();
+
+    expect(await sink.publish(entry({ body, notionPage: state.notionPage }), progress)).toEqual({ kind: 'done' });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(2);
   });
 });
 

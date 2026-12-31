@@ -18,9 +18,10 @@ import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
 import { offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
-import { externalForbidden } from '../external-policy.js';
+import { memoryEgress } from '../external-policy.js';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync, type FileLockHandle } from '../file-lock.js';
 import { memoryStateRoot, resolveMemoryLocation } from '../memory-location.js';
@@ -299,16 +300,33 @@ function sameDirectory(a: string, b: string): boolean {
  * Whether the directory an entry was queued in refuses it now, by its own security switch, read at the send. A checkout that is
  * gone keeps no switch; the switch of the working directory of the send is checked by the flush itself.
  */
-function originRefused(origin: string | undefined, cache: Map<string, boolean>): boolean {
+function originRefused(origin: string | undefined, env: NodeJS.ProcessEnv, cache: Map<string, boolean>): boolean {
   if (origin === undefined) return false;
   const known = cache.get(origin);
   if (known !== undefined) return known;
-  const refused = existsSync(origin) && externalForbidden(origin, origin);
+  const refused = existsSync(origin) && memoryEgress(origin, origin, { env }).disabled();
   cache.set(origin, refused);
   return refused;
 }
 
-/** The leading lines before the first entry that its checkout refuses: the send stops there, so the order of the spool holds. */
+/**
+ * Stable partition of the spool after its held head: the entries whose checkout allows the send come first, the entries it refuses
+ * after them, and each group keeps its order. An entry that is refused waits at the end, so it never stops the entries of the others.
+ * Caller holds the spool lock.
+ */
+function partitionSpool(queue: string, start: number, refused: (origin: string | undefined) => boolean): void {
+  const lines = readSpool(queue);
+  const tail = lines.slice(start);
+  const blocked = tail.map(line => refused(originOf(line)));
+  const sorted = [...tail.filter((_, i) => !blocked[i]), ...tail.filter((_, i) => blocked[i])];
+  if (sorted.every((line, i) => line === tail[i])) return;
+  writeSpool(queue, [...lines.slice(0, start), ...sorted]);
+}
+
+/**
+ * The leading lines of the spool that the send may take: the batch stops at the first entry that its checkout refuses. After
+ * partitionSpool that is the end of the allowed group.
+ */
 function prefixAllowed(lines: string[], refused: (origin: string | undefined) => boolean): string[] {
   const end = lines.findIndex(line => refused(originOf(line)));
   return end === -1 ? lines : lines.slice(0, end);
@@ -474,14 +492,15 @@ function writeRemoteState(queue: string, state: RemoteState): void {
 
 type Answer = { status: 202 | 400 | 413 | 422 } | { status: 429; retryAfterS: number } | { status: 'failed' };
 
-// One request, bounded by the request timeout and by what is left of the capture budget.
-async function post(config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<Answer> {
+// One request, bounded by the request timeout and by what is left of the capture budget. The request goes through the egress, which
+// refuses it under disableExternalLLM at every address, a literal loopback one included.
+async function post(config: RemoteIngestConfig, lines: string[], egress: MemoryEgress, deadline: number): Promise<Answer> {
   const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now());
   if (timeoutMs <= 0) return { status: 'failed' };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(`${config.origin}/api/hooks/ingest`, {
+    const response = await egress.fetch(`${config.origin}/api/hooks/ingest`, {
       method: 'POST',
       headers: {
         accept: 'application/json',
@@ -492,7 +511,7 @@ async function post(config: RemoteIngestConfig, lines: string[], fetchImpl: type
       body: `{"v":1,"batch":[${lines.map(wireLineOf).join(',')}]}`,
       redirect: 'error',
       signal: controller.signal,
-    });
+    }, 'refuse');
     await response.text().catch(() => '');
     const status = response.status;
     if (status === 202 || status === 400 || status === 413 || status === 422) return { status };
@@ -525,8 +544,8 @@ interface Probe {
 
 // A batch the service refuses as too large, or with 400 or 422, is split in halves, down to one envelope. The resolved part
 // is always a prefix, because the left half is resolved before the right one is sent.
-async function probe(config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number, run: Run): Promise<Probe> {
-  const answer = await post(config, lines, fetchImpl, deadline);
+async function probe(config: RemoteIngestConfig, lines: string[], egress: MemoryEgress, deadline: number, run: Run): Promise<Probe> {
+  const answer = await post(config, lines, egress, deadline);
   if (answer.status === 202) {
     run.refusals = 0;
     return { verdicts: lines.map((): Verdict => 202), stop: null };
@@ -538,9 +557,9 @@ async function probe(config: RemoteIngestConfig, lines: string[], fetchImpl: typ
     return { verdicts: [answer.status], stop: run.refusals >= REFUSALS_BEFORE_PAUSE ? { kind: 'refusals' } : null };
   }
   const middle = Math.ceil(lines.length / 2);
-  const left = await probe(config, lines.slice(0, middle), fetchImpl, deadline, run);
+  const left = await probe(config, lines.slice(0, middle), egress, deadline, run);
   if (left.stop) return left;
-  const right = await probe(config, lines.slice(middle), fetchImpl, deadline, run);
+  const right = await probe(config, lines.slice(middle), egress, deadline, run);
   return { verdicts: [...left.verdicts, ...right.verdicts], stop: right.stop };
 }
 
@@ -579,20 +598,19 @@ function settle(queue: string, state: RemoteState, pending: string[], start: num
  * leaves the spool, and so does a refused one (settle). Three refusals in a row with no envelope accepted between them stop the
  * send: they stay at the head of the spool, the next calls start after them, and nothing is sent before the pause ends. A wait
  * from a 429 answer is kept in the state file the same way. Nothing is sent with disableExternalLLM, or while the secret store
- * cannot be read; off-record sessions and the masking are applied to the spool before the send (gateSpool). `cwd` decides the
- * switch together with `root` (see externalForbidden), and an entry whose checkout refuses it now stops the send there. Caller holds
- * the spool lock.
+ * cannot be read; off-record sessions and the masking are applied to the spool before the send (gateSpool). `egress` is the egress of
+ * the send: its switch stops the whole send. An entry whose checkout refuses the send now waits behind the entries that are allowed
+ * (partitionSpool), so it stops nothing else. Caller holds the spool lock.
  */
 export async function flushRemoteSpool(
   root: string,
   config: RemoteIngestConfig,
   now: number,
-  fetchImpl: typeof fetch,
+  egress: MemoryEgress,
   deadline: number,
   env: NodeJS.ProcessEnv = process.env,
-  cwd: string = root,
 ): Promise<void> {
-  if (externalForbidden(cwd, root)) return;
+  if (egress.disabled()) return;
   const secrets = loadSecretLiterals();
   if (secrets.notice !== '' || secrets.withheld !== '') return;
   const queue = remoteDirOf(root, env);
@@ -604,7 +622,9 @@ export async function flushRemoteSpool(
   state.held = heldHead(readSpool(queue), state.held);
   const run: Run = { refusals: state.refusals };
   const originRefusals = new Map<string, boolean>();
+  const refusedOrigin = (origin: string | undefined): boolean => originRefused(origin, env, originRefusals);
   if (state.retryAfter <= now) {
+    partitionSpool(queue, state.held.length, refusedOrigin);
     let lastBatchMs = 0;
     // A request cut off by the deadline may still be received by the service and answered to no one, and the spool would then
     // send it again. So a batch starts only when the budget left holds at least the time the last batch took.
@@ -612,10 +632,10 @@ export async function flushRemoteSpool(
       const pending = readSpool(queue);
       const start = state.held.length;
       if (pending.length <= start) break;
-      const batch = prefixAllowed(pending.slice(start, start + BATCH_ENVELOPES), origin => originRefused(origin, originRefusals));
+      const batch = prefixAllowed(pending.slice(start, start + BATCH_ENVELOPES), refusedOrigin);
       if (batch.length === 0) break;
       const started = Date.now();
-      const result = await probe(config, batch, fetchImpl, deadline, run);
+      const result = await probe(config, batch, egress, deadline, run);
       lastBatchMs = Date.now() - started;
       const paused = result.stop?.kind === 'refusals';
       settle(queue, state, pending, start, batch, result.verdicts, paused);
@@ -647,8 +667,8 @@ function acquireSpoolLock(queue: string, deadline: number): FileLockHandle | nul
 
 /**
  * One captured tool call: queued in the inbox, then sent as far as the capture budget allows by the holder of the spool lock.
- * Off-record sessions, disableExternalLLM (see externalForbidden, with `cwd` defaulting to `root`), a call whose secrets cannot be
- * masked and an envelope over ENVELOPE_BYTES write no envelope. Never throws.
+ * Off-record sessions, disableExternalLLM (the memory egress of `cwd` and `root`), a call whose secrets cannot be masked and an
+ * envelope over ENVELOPE_BYTES write no envelope. Never throws.
  */
 export async function captureRemoteEvent(input: {
   payload: unknown;
@@ -668,8 +688,9 @@ export async function captureRemoteEvent(input: {
     // spool of the repository and names the same project.
     const root = getWorktreeRoot(input.root) ?? input.root;
     const cwd = input.cwd ?? input.root;
-    // The security policy that keeps data on this machine queues nothing.
-    if (externalForbidden(cwd, root)) return;
+    // The security policy that keeps data on this machine queues nothing. The same egress sends the spool below.
+    const egress = memoryEgress(cwd, root, { env: input.env ?? process.env, fetchImpl: input.fetchImpl });
+    if (egress.disabled()) return;
     // The queue of the project. The memory location is refused (remoteDirOf throws) when the project has none; nothing is queued then.
     const queue = remoteDirOf(root, input.env ?? process.env);
     // As the other captures: nothing while the stored secrets cannot be read or the output of the call is withheld.
@@ -699,7 +720,7 @@ export async function captureRemoteEvent(input: {
     // No lock in time: another hook holds it and merges this envelope into the spool, or the next call does.
     if (lock === null) return;
     try {
-      await flushRemoteSpool(root, config, now, input.fetchImpl ?? fetch, deadline, input.env ?? process.env, cwd);
+      await flushRemoteSpool(root, config, now, egress, deadline, input.env ?? process.env);
     } finally {
       releaseFileLockSync(lock);
     }

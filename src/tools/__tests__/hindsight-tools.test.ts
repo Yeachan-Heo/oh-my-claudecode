@@ -2,14 +2,17 @@
  * The hindsight tools (OMC_ENABLE_TOOLS=hindsight) and their client, against a local HTTP server that stands in for the
  * Hindsight API. No network and no real key: the key used here is a made-up value.
  */
+import { execFileSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hindsightTools } from '../hindsight-tools.js';
 import { loadHindsightConfig } from '../../lib/hindsight-client.js';
+import { memoryEgress } from '../../lib/external-policy.js';
+import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 
@@ -47,11 +50,16 @@ function textOf(result: { content: Array<{ type: 'text'; text: string }> }): str
 }
 
 function projectDir(name: string): string {
-  const parent = mkdtempSync(join(tmpdir(), 'omc-hindsight-'));
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-hindsight-')));
   tempDirs.push(parent);
   const dir = join(parent, name);
   mkdirSync(dir);
   return dir;
+}
+
+/** The settings of the project at `dir`, read with the egress of that directory. */
+function configAt(dir: string) {
+  return loadHindsightConfig(dir, memoryEgress(dir, dir));
 }
 
 beforeAll(async () => {
@@ -313,14 +321,138 @@ describe('errors', () => {
 
 describe('bank', () => {
   it('uses OMC_HINDSIGHT_BANK when it is set', () => {
-    expect(loadHindsightConfig(projectDir('alpha')).bank).toBe('test-bank');
+    expect(configAt(projectDir('alpha')).bank).toBe('test-bank');
   });
 
   it('defaults to the project identifier, so same-named directories get different banks', () => {
     delete process.env.OMC_HINDSIGHT_BANK;
-    const bankA = loadHindsightConfig(projectDir('proj')).bank;
-    const bankB = loadHindsightConfig(projectDir('proj')).bank;
+    const bankA = configAt(projectDir('proj')).bank;
+    const bankB = configAt(projectDir('proj')).bank;
     expect(bankA).not.toBe(bankB);
     expect(bankA).toMatch(/^[A-Za-z0-9_-]+$/);
+  });
+});
+
+describe('external switch (security.disableExternalLLM)', () => {
+  const PUBLIC_URL = 'https://memory.example.com';
+  let home: string;
+  let project: string;
+  let originalCwd: string;
+  let savedEnv: Record<string, string | undefined>;
+
+  // The switch is read from the project's .claude/omc.jsonc at each request.
+  const switchPath = () => join(project, '.claude', 'omc.jsonc');
+  function setSwitch(on: boolean): void {
+    if (on) {
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(switchPath(), '{"security":{"disableExternalLLM":true}}\n');
+    } else {
+      rmSync(switchPath(), { force: true });
+    }
+  }
+  // Stands in for the public host, so no test opens a real connection.
+  function stubFetch() {
+    return vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ results: [] }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    );
+  }
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-hindsight-home-')));
+    tempDirs.push(home);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    delete process.env.XDG_CONFIG_HOME;
+    project = projectDir('switch');
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    process.chdir(project);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('still reaches a literal loopback server under the switch, with all three tools', async () => {
+    setSwitch(true);
+    respond = (_req, res) => json(res, 200, { results: [], text: 'answer' });
+
+    const retained = await tool('hindsight_retain').handler({ content: 'x' });
+    const recalled = await tool('hindsight_recall').handler({ query: 'q' });
+    const reflected = await tool('hindsight_reflect').handler({ query: 'q' });
+
+    expect(retained.isError).toBeFalsy();
+    expect(recalled.isError).toBeFalsy();
+    expect(reflected.isError).toBeFalsy();
+    expect(requests.map((request) => request.path)).toEqual([
+      '/v1/default/banks/test-bank/memories',
+      '/v1/default/banks/test-bank/memories/recall',
+      '/v1/default/banks/test-bank/reflect',
+    ]);
+  });
+
+  it.each<[string, unknown]>([
+    ['hindsight_recall', { query: 'q' }],
+    ['hindsight_retain', { content: 'x' }],
+    ['hindsight_reflect', { query: 'q' }],
+  ])('%s refuses a public host under the switch, before any fetch', async (name, args) => {
+    process.env.OMC_HINDSIGHT_URL = PUBLIC_URL;
+    setSwitch(true);
+    const fetchSpy = stubFetch();
+
+    const result = await tool(name).handler(args);
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses plain http to localhost under the switch: only the literal 127.0.0.1 and [::1] are loopback', async () => {
+    process.env.OMC_HINDSIGHT_URL = `http://localhost:${port}`;
+    setSwitch(true);
+    const fetchSpy = stubFetch();
+
+    const result = await tool('hindsight_recall').handler({ query: 'q' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(0);
+  });
+
+  it('sends a request to a public host when the switch is off', async () => {
+    process.env.OMC_HINDSIGHT_URL = PUBLIC_URL;
+    const fetchSpy = stubFetch();
+
+    const result = await tool('hindsight_recall').handler({ query: 'q' });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toBe(`${PUBLIC_URL}/v1/default/banks/test-bank/memories/recall`);
+  });
+
+  it('sends the next request once the switch is removed during the test', async () => {
+    process.env.OMC_HINDSIGHT_URL = PUBLIC_URL;
+    setSwitch(true);
+    const fetchSpy = stubFetch();
+
+    const refused = await tool('hindsight_recall').handler({ query: 'q' });
+    expect(refused.isError).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    setSwitch(false);
+    const sent = await tool('hindsight_recall').handler({ query: 'q' });
+
+    expect(sent.isError).toBeFalsy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

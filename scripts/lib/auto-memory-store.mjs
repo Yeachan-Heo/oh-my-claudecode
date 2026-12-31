@@ -11,7 +11,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
 import { memorySwitch } from './memory-switch.cjs';
-import { memoryOmcRoot, memoryProjectRootOf, resolveOmcStateRoot } from './state-root.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+import { memoryOmcRoot, memoryProjectRootOf } from './memory-root.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;

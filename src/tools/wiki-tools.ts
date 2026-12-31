@@ -23,7 +23,7 @@ import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
-import { policyDirsOf } from '../lib/external-policy.js';
+import { memoryEgress } from '../lib/external-policy.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -388,7 +388,7 @@ export const wikiQueryTool: ToolDefinition<{
           category: args.category as WikiCategory | undefined,
           limit: args.limit ?? 20,
           mode: args.mode,
-          policyDirs: policyDirsOf(args.workingDirectory || process.cwd(), root),
+          egress: memoryEgress(args.workingDirectory || process.cwd(), root),
         })
         : null;
       const indexed = search?.matches ?? null;

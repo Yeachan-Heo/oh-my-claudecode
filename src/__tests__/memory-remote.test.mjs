@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { memoryEgress } from '../lib/external-policy.ts';
 import { flushRemoteSpool, loadRemoteIngestConfig, refusedKeyNameNotice } from '../lib/memory-provider/remote-ingest.ts';
 import { advisoryMarkClaimed, claimAdvisoryMark } from '../../scripts/lib/advisory-marks.mjs';
 
@@ -21,7 +22,7 @@ let bridge;
 
 // A git repository of its own: the state root of a project is its .omc, so each test directory has a state root of its own.
 function tempDir(prefix) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   tempDirs.push(dir);
   return dir;
@@ -36,7 +37,7 @@ function mainWithCommit(prefix) {
 
 // A linked worktree of a repository from mainWithCommit, in a directory of its own, named by its real path.
 function linkedWorktreeOf(main) {
-  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'remote-wt-')));
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), 'remote-wt-')));
   tempDirs.push(parent);
   const dir = join(parent, 'checkout');
   execFileSync('git', ['worktree', 'add', '-q', '--detach', dir], { cwd: main, stdio: 'ignore' });
@@ -968,7 +969,8 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
       sent.push(url);
       return new Response('{"accepted":1}', { status: 202 });
     };
-    await flushRemoteSpool(cwd, config, Date.now(), fetchImpl, Date.now() + 2000, env);
+    const egress = memoryEgress(cwd, cwd, { env, fetchImpl });
+    await flushRemoteSpool(cwd, config, Date.now(), egress, Date.now() + 2000, env);
     expect(sent).toEqual([]);
     expect(readFileSync(spool, 'utf-8')).toBe(before);
   });
@@ -986,7 +988,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const capture = (id) => bridge.captureRemoteEvent({
       payload: bashPayload(checkout, 'ingest-wt', id, `echo ${id}`), root: checkout, cwd: checkout, env, fetchImpl,
     });
-    // The security policy is read from the process environment (policyDirsOf), so the switch is set there as well.
+    // OMC_MEMORY is set in the process environment too, as withOmcMemory does, so every reader sees the same switch.
     const saved = process.env.OMC_MEMORY;
     process.env.OMC_MEMORY = '1';
     try {
@@ -1058,7 +1060,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     });
   });
 
-  it('a switch set in a linked worktree stops the entry of that worktree when the send runs from the main worktree', async () => {
+  it('a switch set in a linked worktree holds that worktree\'s entry, and the entries of the main worktree still go out', async () => {
     const main = mainWithCommit('remote-wt-switch-');
     const checkout = linkedWorktreeOf(main);
     const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
@@ -1078,15 +1080,94 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
       // The switch is written in the worktree after its entry was queued.
       disableExternalLLMFor(checkout);
       await bridge.captureRemoteEvent({ payload: bashPayload(main, 'ingest-sw', 'tu-sw-main', 'echo main'), root: main, cwd: main, env, fetchImpl: accept });
-      expect(sent).toEqual([]);
+      // The entry of the main worktree goes out; the entry of the checkout waits in the queue, with its origin.
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-sw-main']);
       const queued = spoolLines(main);
-      expect(queued.map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-sw-held', 'tu-sw-main']);
+      expect(queued.map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-sw-held']);
       expect(JSON.parse(queued[0]).origin).toBe(checkout);
 
       rmSync(join(checkout, '.claude'), { recursive: true, force: true });
       await bridge.captureRemoteEvent({ payload: bashPayload(main, 'ingest-sw', 'tu-sw-later', 'echo later'), root: main, cwd: main, env, fetchImpl: accept });
-      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-sw-held', 'tu-sw-main', 'tu-sw-later']);
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-sw-main', 'tu-sw-held', 'tu-sw-later']);
       expect(spoolLines(main)).toEqual([]);
     });
+  });
+
+  it('a switch set in a linked worktree holds its entries behind the main worktree entries, and keeps the order of both groups', async () => {
+    const main = mainWithCommit('remote-wt-order-');
+    const checkout = linkedWorktreeOf(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const queue = (cwd, id) => bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-order', id, `echo ${id}`),
+      root: cwd,
+      cwd,
+      env,
+      fetchImpl: async () => { throw new Error('connection refused'); },
+    });
+    await withOmcMemory(async () => {
+      // Queued while the service is down: checkout, main, checkout, main.
+      await queue(checkout, 'tu-b1');
+      await queue(main, 'tu-a');
+      await queue(checkout, 'tu-b2');
+      await queue(main, 'tu-c');
+      disableExternalLLMFor(checkout);
+      const sent = [];
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(main, 'ingest-order', 'tu-d', 'echo tu-d'),
+        root: main,
+        cwd: main,
+        env,
+        fetchImpl: async (_url, init) => {
+          sent.push(...JSON.parse(init.body).batch);
+          return new Response('{"accepted":3}', { status: 202 });
+        },
+      });
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-a', 'tu-c', 'tu-d']);
+      const held = spoolLines(main);
+      expect(held.map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-b1', 'tu-b2']);
+      expect(held.every(line => JSON.parse(line).origin === checkout)).toBe(true);
+    });
+  });
+
+  it('a session whose switch is in its root A sends nothing and queues nothing, though its working directory is in B', async () => {
+    const a = mainWithCommit('remote-session-a-');
+    const b = mainWithCommit('remote-session-b-');
+    disableExternalLLMFor(a);
+    const env = ingestEnv('https://ingest.example.com');
+    const sent = [];
+    const accept = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    const capture = (id) => bridge.captureRemoteEvent({
+      payload: bashPayload(b, 'ingest-session', id, `echo ${id}`), root: a, cwd: b, env, fetchImpl: accept,
+    });
+    await capture('tu-off');
+    expect(sent).toEqual([]);
+    expect(existsSync(bridge.remoteSpoolPath(a))).toBe(false);
+    expect(existsSync(bridge.remoteSpoolPath(b))).toBe(false);
+
+    rmSync(join(a, '.claude'), { recursive: true, force: true });
+    await capture('tu-on');
+    expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-on']);
+    expect(spoolLines(a)).toEqual([]);
+  });
+
+  it('a remote ingest server at a loopback address gets nothing under the switch, and the entry queued before it stays', async () => {
+    const cwd = tempDir('remote-loopback-off-');
+    const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
+    const env = ingestEnv(server.url);
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-loop', 'tu-held', 'echo held'),
+      root: cwd,
+      env,
+      fetchImpl: async () => { throw new Error('connection refused'); },
+    });
+    expect(spoolLines(cwd)).toHaveLength(1);
+
+    disableExternalLLMFor(cwd);
+    await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-loop', 'tu-off', 'echo off'), root: cwd, env });
+    expect(server.requests).toHaveLength(0);
+    expect(spoolLines(cwd)).toHaveLength(1);
   });
 });

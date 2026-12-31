@@ -18,13 +18,11 @@ import { z } from 'zod';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
 import { redactSecrets } from '../hooks/memory-recall/gate.js';
-import { policyDirsOf } from '../lib/external-policy.js';
-import { loadProviderConfig, projectRootOf } from '../lib/memory-provider/config.js';
+import { memoryEgress } from '../lib/external-policy.js';
+import { loadProviderConfig, projectRootOf, type ProviderConfig } from '../lib/memory-provider/config.js';
 import {
   createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope, type MemoryProvider,
 } from '../lib/memory-provider/provider.js';
-import { getSecurityConfig } from '../lib/security-config.js';
-import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
 import type { ToolAnnotations, ToolMeta } from './types.js';
 
 export interface ExternalMemoryTool {
@@ -50,16 +48,15 @@ function text(value: string, isError = false) {
 }
 
 /**
- * Whether security.disableExternalLLM refuses this service now. The switch is read from the user config and from the project
- * files of the policy directories (policyDirsOf, for the working directory and its project root) and of CLAUDE_PROJECT_DIR, each
- * time (not from the process cache), so a switch written or removed after the server started is seen by the next call. A literal
- * loopback address is never refused.
+ * The provider of the configuration, built on the memory egress of the working directory as it is now, or null when the egress refuses
+ * the service: security.disableExternalLLM applies, and the service is not at a literal loopback address. The egress is built on each
+ * call, so a switch written or removed after the server started is seen by the next call.
  */
-function refusedNow(baseUrl: string, env: NodeJS.ProcessEnv): boolean {
-  if (isLoopbackJevEndpoint(baseUrl)) return false;
+function providerNow(config: ProviderConfig, env: NodeJS.ProcessEnv): MemoryProvider | null {
   const cwd = process.cwd();
-  const dirs: Array<string | undefined> = [...policyDirsOf(cwd, projectRootOf(cwd)), env.CLAUDE_PROJECT_DIR?.trim()];
-  return dirs.some(dir => dir !== undefined && dir !== '' && getSecurityConfig(dir).disableExternalLLM);
+  const egress = memoryEgress(cwd, projectRootOf(cwd), { env });
+  if (egress.refuses(config.baseUrl, 'allow')) return null;
+  return createMemoryProvider(config, env, egress);
 }
 
 /** One safe path segment: ASCII letters, digits, `.`, `_`, `:`, `-`, and not the whole value `.` or `..`. */
@@ -75,7 +72,7 @@ const searchSchema = {
   query: z.string().min(1).max(512).describe('What to look for in the external memory service'),
 };
 
-function searchTool(provider: MemoryProvider, refused: () => boolean): ExternalMemoryTool {
+function searchTool(open: () => MemoryProvider | null): ExternalMemoryTool {
   const args = z.object(searchSchema).strict();
   return {
     name: 'external_memory_search',
@@ -83,7 +80,8 @@ function searchTool(provider: MemoryProvider, refused: () => boolean): ExternalM
     annotations: { readOnlyHint: true, openWorldHint: true },
     schema: searchSchema,
     handler: async (input: unknown) => {
-      if (refused()) return text(REFUSED, true);
+      const provider = open();
+      if (provider === null) return text(REFUSED, true);
       const parsed = args.safeParse(input);
       if (!parsed.success) return text('Invalid arguments: query is required and at most 512 characters.', true);
       if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
@@ -104,7 +102,7 @@ function searchTool(provider: MemoryProvider, refused: () => boolean): ExternalM
 const memoryIdSchema = z.string().min(1).max(256).describe('The record id, as the service reports it');
 const INVALID_ID = 'Invalid arguments: memoryId is 1 to 256 characters of letters, digits, ., _, : or -, and not . or ..';
 
-function getTool(provider: MemoryProvider, scope: string, timeoutMs: number, refused: () => boolean): ExternalMemoryTool {
+function getTool(open: () => MemoryProvider | null, scope: string, timeoutMs: number): ExternalMemoryTool {
   const schema = { memoryId: memoryIdSchema };
   const args = z.object(schema).strict();
   return {
@@ -113,7 +111,8 @@ function getTool(provider: MemoryProvider, scope: string, timeoutMs: number, ref
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
     schema,
     handler: async (input: unknown) => {
-      if (refused()) return text(REFUSED, true);
+      const provider = open();
+      if (provider === null) return text(REFUSED, true);
       const parsed = args.safeParse(input);
       if (!parsed.success || !isMemoryId(parsed.data.memoryId)) return text(INVALID_ID, true);
       const { memoryId } = parsed.data;
@@ -167,7 +166,7 @@ export async function forgetRecord(
   return after.value.id === memoryId && after.value.userId === scope ? 'not_deleted' : 'unknown';
 }
 
-function forgetTool(provider: MemoryProvider, scope: string, timeoutMs: number, refused: () => boolean): ExternalMemoryTool {
+function forgetTool(open: () => MemoryProvider | null, scope: string, timeoutMs: number): ExternalMemoryTool {
   const args = z.object(forgetSchema).strict();
   return {
     name: 'external_memory_forget',
@@ -176,7 +175,8 @@ function forgetTool(provider: MemoryProvider, scope: string, timeoutMs: number, 
     _meta: { 'anthropic/requiresUserInteraction': true },
     schema: forgetSchema,
     handler: async (input: unknown) => {
-      if (refused()) return text(REFUSED, true);
+      const provider = open();
+      if (provider === null) return text(REFUSED, true);
       const parsed = args.safeParse(input);
       if (!parsed.success || !isMemoryId(parsed.data.memoryId)) return text(INVALID_ID, true);
       const { memoryId, expectedContent } = parsed.data;
@@ -192,15 +192,14 @@ function forgetTool(provider: MemoryProvider, scope: string, timeoutMs: number, 
 /** The external memory tools that the configuration enables; none when the configuration is off or invalid. */
 export function externalMemoryToolsFor(env: NodeJS.ProcessEnv = process.env): ExternalMemoryTool[] {
   const config = loadProviderConfig(env);
-  if (config === null || refusedNow(config.baseUrl, env)) return [];
-  const provider = createMemoryProvider(config, env);
-  const refused = () => refusedNow(config.baseUrl, env);
+  if (config === null || providerNow(config, env) === null) return [];
+  const open = () => providerNow(config, env);
   const tools: ExternalMemoryTool[] = [];
-  if (config.autoRecall === null) tools.push(searchTool(provider, refused));
+  if (config.autoRecall === null) tools.push(searchTool(open));
   if (config.delete?.enabled) {
     tools.push(
-      getTool(provider, config.scopeUserId, config.delete.timeoutMs, refused),
-      forgetTool(provider, config.scopeUserId, config.delete.timeoutMs, refused),
+      getTool(open, config.scopeUserId, config.delete.timeoutMs),
+      forgetTool(open, config.scopeUserId, config.delete.timeoutMs),
     );
   }
   return tools;

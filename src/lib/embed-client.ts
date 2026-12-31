@@ -8,8 +8,7 @@
  * only goes into the Authorization header; it never appears in an error.
  */
 
-import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
-import { isExternalLLMDisabled } from './security-config.js';
+import { MemoryEgressRefused, type MemoryEgress } from '../../scripts/lib/memory-egress.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]']);
 const EMBED_TIMEOUT_MS = 30_000;
@@ -43,24 +42,21 @@ export interface EmbedConfig {
   readonly baseUrl: string;
   readonly model: string;
   readonly apiKey: string | undefined;
+  /** The egress of the memory the vectors belong to: every request goes through it. */
+  readonly egress: MemoryEgress;
 }
 
 /**
- * The embedding configuration, or null when OMC_EMBED_URL is not set, or when security.disableExternalLLM is set (by the
- * process, by the project file of projectDir, or by the project file of one of policyDirs) and the endpoint is not a loopback
- * address (memory then searches by words). Throws when the URL, the model or the key variable is unusable.
+ * The embedding configuration, or null when OMC_EMBED_URL is not set, or when the egress refuses the endpoint (a remote endpoint
+ * under security.disableExternalLLM; a literal loopback address is still allowed), so memory searches by words. Throws when the
+ * URL, the model or the key variable is unusable.
  */
-export function readEmbedConfig(
-  env: NodeJS.ProcessEnv = process.env,
-  projectDir?: string,
-  policyDirs: readonly string[] = [],
-): EmbedConfig | null {
+export function readEmbedConfig(env: NodeJS.ProcessEnv, egress: MemoryEgress): EmbedConfig | null {
   const rawUrl = env.OMC_EMBED_URL?.trim();
   if (!rawUrl) return null;
   const url = parseEndpoint(rawUrl);
   // A remote endpoint is an external LLM provider, so it is not configured under disableExternalLLM.
-  const forbidden = isExternalLLMDisabled(projectDir) || policyDirs.some(dir => isExternalLLMDisabled(dir));
-  if (forbidden && !isLoopbackJevEndpoint(url.href)) return null;
+  if (egress.refuses(url.href, 'allow')) return null;
   const model = env.OMC_EMBED_MODEL?.trim();
   if (!model) throw new Error('OMC_EMBED_MODEL is required when OMC_EMBED_URL is set');
   const keyVariable = env.OMC_EMBED_KEY_ENV?.trim();
@@ -71,7 +67,7 @@ export function readEmbedConfig(
     // The message names the variable but not the key: a key with a control or non-ASCII character cannot be sent in a header.
     if (/[^\x21-\x7e]/.test(apiKey)) throw new Error('the key in the variable named by OMC_EMBED_KEY_ENV has characters outside printable ASCII');
   }
-  return { baseUrl: url.href.replace(/\/+$/, ''), model, apiKey };
+  return { baseUrl: url.href.replace(/\/+$/, ''), model, apiKey, egress };
 }
 
 function parseEndpoint(raw: string): URL {
@@ -103,7 +99,8 @@ export async function embedTexts(config: EmbedConfig, inputs: string[], signal?:
   try {
     return await requestEmbeddings(config, inputs.map(text => text.slice(0, EMBED_INPUT_CHARS)), signal);
   } catch (error) {
-    if (!isRejectedInput(error) && !signal?.aborted) pauseEmbedEndpoint(config);
+    // A refusal of the egress is a decision about this memory, not a failure of the endpoint, so it pauses nothing.
+    if (!isRejectedInput(error) && !(error instanceof MemoryEgressRefused) && !signal?.aborted) pauseEmbedEndpoint(config);
     throw error;
   }
 }
@@ -124,13 +121,13 @@ async function requestEmbeddings(config: EmbedConfig, inputs: string[], signal?:
     else signal.addEventListener('abort', abort, { once: true });
   }
   try {
-    const response = await fetch(`${config.baseUrl}/embeddings`, {
+    const response = await config.egress.fetch(`${config.baseUrl}/embeddings`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model: config.model, input: inputs }),
       redirect: 'error',
       signal: controller.signal,
-    });
+    }, 'allow');
     if (!response.ok) {
       try {
         await response.body?.cancel();

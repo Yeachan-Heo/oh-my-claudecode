@@ -10,7 +10,7 @@ import { loadPublicBoundaryRules, scanLines } from '../../../scripts/lib/public-
 import { maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
 import { loadEntries, secretsDir } from '../../../scripts/lib/secret-store.mjs';
-import { externalForbidden } from '../../lib/external-policy.js';
+import { memoryEgress } from '../../lib/external-policy.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type { PublishEntry, PublishSinkName } from './queue.js';
 
@@ -20,11 +20,11 @@ export function publishOffRecord(sources: readonly string[] = [], env: NodeJS.Pr
 }
 
 /**
- * The security policy that keeps data on this machine (`disableExternalLLM`) leaves only the local Obsidian vault. The switch is read
- * for the directory `cwd` the item was written from and for the project root (see externalForbidden).
+ * The security policy that keeps data on this machine (`disableExternalLLM`) leaves only the local Obsidian vault. The policy is the
+ * memory egress of the directory `cwd` the item was written from, in the project `project` (see memoryEgress).
  */
 export function allowedSinks(project: string, sinks: PublishSinkName[], cwd: string): PublishSinkName[] {
-  return externalForbidden(cwd, project) ? sinks.filter(sink => sink === 'obsidian') : sinks;
+  return memoryEgress(cwd, project).disabled() ? sinks.filter(sink => sink === 'obsidian') : sinks;
 }
 
 type OutwardText = Pick<PublishEntry, 'title' | 'body' | 'tags' | 'sources'>;

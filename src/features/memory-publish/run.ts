@@ -5,14 +5,16 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
+import { memoryEgress } from '../../lib/external-policy.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { drainPublishQueue, type DrainReport, type PublishResult, type PublishSink } from './drain.js';
+import { drainPublishQueue, type DrainReport, type PublishSink } from './drain.js';
 import { claimDrain, releaseDrain } from './drainer.js';
 import { gbrainSinkFromEnv } from './gbrain.js';
-import { allowedSinks, publishOffRecord } from './guard.js';
+import { publishOffRecord } from './guard.js';
 import { notionSinkFromEnv } from './notion.js';
 import { createObsidianSink } from './obsidian.js';
-import { enabledSinks, listPublishQueue, publishEnabled } from './queue.js';
+import { enabledSinks, listPublishQueue, publishEnabled, type PublishEntry } from './queue.js';
 
 /**
  * The random id of this computer, kept in the global OMC state root: it keeps the pages of two computers apart in one vault or database.
@@ -40,14 +42,14 @@ export function loadOrCreatePublishSourceId(path: string): string {
   }
 }
 
-/** The sinks whose switch is on, built from the environment. */
-export function buildPublishSinks(env: NodeJS.ProcessEnv, sourceId: string): PublishSink[] {
+/** The sinks whose switch is on, built from the environment. `egressFor` gives the egress each entry is sent through. */
+export function buildPublishSinks(env: NodeJS.ProcessEnv, sourceId: string, egressFor: (entry: PublishEntry) => MemoryEgress): PublishSink[] {
   const sinks: PublishSink[] = [];
   if (enabledSinks(env).includes('obsidian')) {
     sinks.push(createObsidianSink({ vault: (env.OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT ?? '').trim(), source: sourceId }));
   }
-  if (enabledSinks(env).includes('gbrain')) sinks.push(gbrainSinkFromEnv(env, sourceId));
-  if (enabledSinks(env).includes('notion')) sinks.push(notionSinkFromEnv(env, sourceId));
+  if (enabledSinks(env).includes('gbrain')) sinks.push(gbrainSinkFromEnv(env, sourceId, egressFor));
+  if (enabledSinks(env).includes('notion')) sinks.push(notionSinkFromEnv(env, sourceId, egressFor));
   return sinks;
 }
 
@@ -57,29 +59,18 @@ function publishingOn(project: string, env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
- * A sink under the security switch. The switch of the directory the drain runs from holds every entry. The switch of the directory an entry
- * was queued from holds that entry. A held entry stays queued and the sink goes on with the others (see drainPublishQueue). An entry
- * queued before its directory was kept counts from the project root.
+ * The egress an entry is sent through. The security switch of `cwd`, the directory the drain runs from, holds every entry; the switch of the
+ * directory an entry was queued from holds that entry. An entry queued before its directory was kept counts from the project root. A sink
+ * asks the egress before each call and holds the entry when it is switched (see drainPublishQueue).
  */
-function switchedSink(sink: PublishSink, project: string, cwd: string): PublishSink {
-  return {
-    name: sink.name,
-    async publish(entry, progress): Promise<PublishResult> {
-      if (allowedSinks(project, [sink.name], cwd).length === 0) {
-        return { kind: 'hold', reason: `security.disableExternalLLM is set for ${cwd}` };
-      }
-      const from = entry.cwd ?? project;
-      if (allowedSinks(project, [sink.name], from).length === 0) {
-        return { kind: 'hold', reason: `security.disableExternalLLM is set for ${from}` };
-      }
-      return sink.publish(entry, progress);
-    },
-  };
+function egressOf(project: string, cwd: string): (entry: PublishEntry) => MemoryEgress {
+  const command = memoryEgress(cwd, project);
+  return entry => (command.disabled() ? command : memoryEgress(entry.cwd ?? project, project));
 }
 
-/** The built sinks, each under the security switch of `cwd` and of the directories its entries were queued from. */
+/** The built sinks, each sending every entry through the egress of `cwd` and of the directory the entry was queued from. */
 function projectSinks(project: string, env: NodeJS.ProcessEnv, sourceId: string, cwd: string): PublishSink[] {
-  return buildPublishSinks(env, sourceId).map(sink => switchedSink(sink, project, cwd));
+  return buildPublishSinks(env, sourceId, egressOf(project, cwd));
 }
 
 /**

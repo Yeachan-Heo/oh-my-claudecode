@@ -22,7 +22,8 @@ import {
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
 import { autoRecallServiceOf, externalRecallText } from './external.js';
-import { externalForbidden, policyDirsOf } from '../../lib/external-policy.js';
+import { memoryEgress } from '../../lib/external-policy.js';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
@@ -214,8 +215,8 @@ function rankedBy<T extends { id: string }>(
 
 /**
  * Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. The local
- * gate searches the index without vectors or writes, and shows no title of a page the team or an import wrote. `policyDirs`
- * are the directories of the prompt's switch, which the search applies to its vectors.
+ * gate searches the index without vectors or writes, and shows no title of a page the team or an import wrote. `egress` is the
+ * memory egress of the prompt, which the search applies to its vectors.
  */
 async function freeHits(
   root: string,
@@ -223,7 +224,7 @@ async function freeHits(
   now: number,
   literals: readonly string[],
   local: boolean,
-  policyDirs: readonly string[],
+  egress: MemoryEgress,
   signal?: AbortSignal,
 ): Promise<FreeHit[]> {
   if (!memoryIndexEnabled()) return [];
@@ -236,7 +237,7 @@ async function freeHits(
       signal,
       mask: redactSecrets,
       localOnly: local,
-      policyDirs,
+      egress,
       ...(local ? { readOnly: true, now } : {}),
     });
   } catch {
@@ -371,11 +372,10 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
   // The local gate sends nothing beyond this machine: no judge, reranker, vectors or external service.
-  // A forbidden policy directory admits only a literal loopback judge, reranker, search or embedding endpoint.
-  const forbidden = externalForbidden(input.cwd, input.root);
-  const policyDirs = policyDirsOf(input.cwd, input.root);
-  const judge = deterministic || local ? null : judgeConfigFrom(env, forbidden);
-  const rerank = deterministic || local ? null : rerankConfigFrom(env, forbidden);
+  // Every request below goes through the egress: under disableExternalLLM it admits only a literal loopback address.
+  const egress = memoryEgress(input.cwd, input.root);
+  const judge = deterministic || local ? null : judgeConfigFrom(env, egress);
+  const rerank = deterministic || local ? null : rerankConfigFrom(env, egress);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = !local && hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
@@ -389,7 +389,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     : null;
   if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const found = (await freeHits(input.root, query, now, secrets.literals, local, policyDirs, input.signal))
+    const found = (await freeHits(input.root, query, now, secrets.literals, local, egress, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
     // The local gate keeps the hits memory-rank.ts scores, best first; the other gates keep the search order.
     const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), query, input.root, now).map(hit => hit.item) : found;
