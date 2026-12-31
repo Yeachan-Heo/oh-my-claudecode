@@ -196,12 +196,15 @@ function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: Event
 
 /**
  * A full watcher replaces a rules-only one: the rules-only process is stopped first and must exit within 10 s.
- * Refused while one of its rule sessions runs. Returns the reason, or undefined when the way is clear.
+ * Refused while one of its rule sessions runs; sessions of an earlier watcher do not count. Returns the reason, or
+ * undefined when the way is clear.
  */
 async function stopRulesOnlyWatcher(): Promise<string | undefined> {
   const running = runningDaemon();
   if (running?.rules !== 'only') return undefined;
-  if (ruleSessionRunning()) return 'A rule session is running. Try again when it ends: omc event-rules runs';
+  if (ruleSessionRunning(Date.parse(running.startedAt))) {
+    return 'A rule session is running. Try again when it ends: omc event-rules runs';
+  }
   stopBackground();
   const deadline = Date.now() + RULES_ONLY_STOP_MS;
   while (isProcessAlive(running.pid)) {
@@ -261,14 +264,15 @@ export async function runEventWatch(
     return 1;
   }
 
-  if (action === 'start' && options.foreground !== true) {
-    if (options.rulesOnly !== true) {
-      const stopProblem = await stopRulesOnlyWatcher();
-      if (stopProblem !== undefined) {
-        console.error(stopProblem);
-        return 1;
-      }
+  // Every way that starts a full watcher, detached or in the foreground, replaces a rules-only one first.
+  if (options.rulesOnly !== true) {
+    const stopProblem = await stopRulesOnlyWatcher();
+    if (stopProblem !== undefined) {
+      console.error(stopProblem);
+      return 1;
     }
+  }
+  if (action === 'start' && options.foreground !== true) {
     const started = startBackground(
       [process.argv[1] ?? '', 'event-watch', '--foreground', ...optionArgs(options)],
       deps.spawn,

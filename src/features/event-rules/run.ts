@@ -6,15 +6,16 @@
 
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { cleanHostText, untrustedEnvelope } from '../../../scripts/lib/context-text-sanitize.mjs';
+import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
 import { ISOLATED_ARGS } from '../../a2a/claude-run.js';
 import { wakeEnv } from '../../cli/commands/cron-wake.js';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { appendBoundedJsonl, readJsonlRows } from '../../lib/bounded-jsonl.js';
 import { type ClaudeOnce, type ClaudeOnceResult, runClaudeOnce } from '../../lib/claude-once.js';
-import { isProcessAlive, killProcessTree } from '../../platform/process-utils.js';
+import { getProcessStartIdentitySync, isProcessAlive, killProcessTreeSync } from '../../platform/process-utils.js';
 import { type GhRunner, runGh } from '../pr-watch/gh.js';
 import { eventWatchStateDir } from '../event-watch/paths.js';
 import { claimEventId, recordEventDelivered, releaseEventId } from '../event-watch/register.js';
@@ -22,9 +23,13 @@ import { createEventsState, type EventsState, readRepoEvents } from './github-ev
 import { mismatch } from './match.js';
 import { eventRulesFile, listRules } from './rules.js';
 import { ruleNotice } from './notice.js';
-import type { EventRule, RepoEvent, RuleEvent } from './types.js';
+import type { EventRule, RepoEvent, RuleEvent, RuleRow, RuleStatus } from './types.js';
 
 type NewTarget = Extract<EventRule['target'], { kind: 'new' }>;
+
+interface SettingsLib {
+  starterCommand(program: string, args: string[], options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }): { file: string; args: string[] };
+}
 
 const DAY_MS = 24 * 60 * 60_000;
 /** A read after the last good one starts this long before it, so an event that was not yet visible is still caught. */
@@ -42,19 +47,11 @@ const CI_KINDS: ReadonlySet<RuleEvent> = new Set<RuleEvent>(['ci-passed', 'ci-fa
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 const READ_TOOLS = ['Read', 'Grep', 'Glob', 'Bash'];
 const GH_READS = ['Bash(gh pr view:*)', 'Bash(gh pr diff:*)', 'Bash(gh issue view:*)', 'Bash(gh run view:*)'];
-const GIT_WRITES = ['Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git add:*)', 'Bash(git commit:*)'];
-
-/** A row of rule-runs.jsonl. */
-export type RuleRow =
-  | { type: 'started'; at: string; run: string; rule: string; key: string; title: string; sessionId: string; cwd: string; worktree: string | null }
-  | { type: 'done'; at: string; run: string; ok: boolean; costUsd?: number; reason: string | null }
-  | { type: 'truncated'; at: string; repo: string; kind: RuleEvent }
-  | { type: 'failed'; at: string; rule: string; key: string; reason: string };
-
-/** rule-status.json: the repositories whose last read failed, with the reason and its time. */
-export interface RuleStatus {
-  readonly repos: Record<string, { readonly error: string; readonly at: string }>;
-}
+/**
+ * Add, and a commit with a message. A prefix rule does not bind the arguments after the prefix: a later `-F <file>`, `--template`
+ * or `-e` still matches `git commit -m:*`. The list narrows the commands; it does not confine them.
+ */
+const GIT_WRITES = ['Bash(git add:*)', 'Bash(git commit -m:*)'];
 
 export function ruleRunsFile(dir: string = eventWatchStateDir()): string {
   return join(dir, 'rule-runs.jsonl');
@@ -127,6 +124,20 @@ interface Outcome {
   readonly reason: string | null;
 }
 
+/** A process group of a session: its leader's pid and start identity, taken right after the spawn. */
+interface Member {
+  readonly pid: number;
+  readonly start: string;
+}
+
+/** A run that an earlier watcher opened and did not close. `member` is its process group, when the start row had one. */
+interface Orphan {
+  readonly run: string;
+  readonly rule: string;
+  readonly at: number;
+  readonly member: Member | null;
+}
+
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -151,6 +162,10 @@ function claimKeyOf(item: Queued): string {
   return `rule:${item.active.rule.id}:${item.event.key}`;
 }
 
+function branchOf(rule: string, short: string): string {
+  return `omc-event/${rule}-${short}`;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -160,14 +175,40 @@ async function waitUntil(done: () => boolean, ms: number): Promise<void> {
   while (!done() && Date.now() < until) await sleep(25);
 }
 
-/** Whether the process group of `pid` still has a member (POSIX). A group that is gone is not signalled: its pid may be reused. */
+/** Whether the process group `pid` still has a member (POSIX). A group id stays in use while its group has members. */
 function groupAlive(pid: number): boolean {
-  if (process.platform === 'win32') return isProcessAlive(pid);
   try {
     process.kill(-pid, 0);
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Whether `member` is still the process group it was when it started. While the leader lives its start identity must match,
+ * so a reused pid is never taken for the run. Once the leader is gone its group id is in use only while the group has members,
+ * and those are the run's own. Windows has no groups: only the leader's identity counts there.
+ */
+function ownsGroup(member: Member): boolean {
+  const start = getProcessStartIdentitySync(member.pid);
+  if (process.platform === 'win32') return start === member.start;
+  if (start !== null) return start === member.start;
+  if (isProcessAlive(member.pid)) return false;
+  return groupAlive(member.pid);
+}
+
+/** Signals the process group of a run, when it is still the run's. Windows ends the tree of the leader. */
+function signalOwnGroup(member: Member, signal: NodeJS.Signals): void {
+  if (!ownsGroup(member)) return;
+  if (process.platform === 'win32') {
+    killProcessTreeSync(member.pid, signal);
+    return;
+  }
+  try {
+    process.kill(-member.pid, signal);
+  } catch {
+    // The group ended between the check and the signal.
   }
 }
 
@@ -183,6 +224,27 @@ function git(cwd: string, args: string[]): Promise<string> {
       },
     );
   });
+}
+
+/**
+ * An edit session turns git hooks off with GIT_CONFIG_COUNT, which git reads from 2.31. An older git would run the hooks of the
+ * event commit inside the session, so the session is refused.
+ */
+async function requireGitHooksOff(cwd: string): Promise<void> {
+  const printed = (await git(cwd, ['--version'])).trim();
+  const match = /^git version (\d+)\.(\d+)/.exec(printed);
+  if (match === null) throw new Error(`cannot read the git version (${printed})`);
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major < 2 || (major === 2 && minor < 31)) {
+    throw new Error(`git ${printed.replace('git version ', '')} is older than 2.31: an edit session cannot turn git hooks off`);
+  }
+}
+
+/** Removes the copy of a run that did not start, and the branch it made. */
+async function discardCopy(cwd: string, path: string, branch: string): Promise<void> {
+  await git(cwd, ['worktree', 'remove', '--force', path]);
+  await git(cwd, ['branch', '-D', branch]);
 }
 
 /** The environment of a session: the cleaned environment of a model call. An edit session also gets no git hooks. */
@@ -252,9 +314,32 @@ function sessionInput(prompt: string, event: RepoEvent, access: 'read' | 'edit')
   return `${prompt}\n\n${edit}${untrustedEnvelope(body, 'channel-message')}\n`;
 }
 
-/** What a finished session means: ok with its text, or a failure with the reason. */
+interface Reply {
+  readonly result?: unknown;
+  readonly is_error?: unknown;
+  readonly total_cost_usd?: unknown;
+}
+
+/** The JSON object claude printed, or undefined when it printed none. */
+function replyOf(stdout: string): Reply | undefined {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Reply) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function costOf(reply: Reply | undefined): number | undefined {
+  const cost = reply?.total_cost_usd;
+  return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+}
+
+/** What a finished session means: ok with its text, or a failure with the reason. The cost is kept when claude exits with an error. */
 function outcomeOf(result: ClaudeOnceResult): Outcome & { readonly raw: string } {
-  const failed = (reason: string, costUsd?: number): Outcome & { readonly raw: string } => ({
+  const reply = replyOf(result.stdout);
+  const costUsd = costOf(reply);
+  const failed = (reason: string): Outcome & { readonly raw: string } => ({
     ok: false,
     text: '',
     raw: result.stdout || result.stderr,
@@ -263,25 +348,46 @@ function outcomeOf(result: ClaudeOnceResult): Outcome & { readonly raw: string }
   });
   if (result.timedOut) return failed(`timed out after ${SESSION_LIMIT_MS / 60_000} min`);
   if (result.code !== 0) return failed(result.code !== null ? `exit ${result.code}` : `signal ${result.signal}`);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(result.stdout);
-  } catch {
-    return failed('printed no JSON');
-  }
-  if (typeof parsed !== 'object' || parsed === null) return failed('printed no JSON');
-  const reply = parsed as { result?: unknown; is_error?: unknown; total_cost_usd?: unknown };
-  const costUsd =
-    typeof reply.total_cost_usd === 'number' && Number.isFinite(reply.total_cost_usd) && reply.total_cost_usd >= 0
-      ? reply.total_cost_usd
-      : undefined;
-  if (reply.is_error === true) return failed('reported an error', costUsd);
-  if (typeof reply.result !== 'string' || reply.result.trim() === '') return failed('returned no text', costUsd);
+  if (reply === undefined) return failed('printed no JSON');
+  if (reply.is_error === true) return failed('reported an error');
+  if (typeof reply.result !== 'string' || reply.result.trim() === '') return failed('returned no text');
   return { ok: true, text: reply.result.trim(), raw: reply.result, costUsd, reason: null };
 }
 
 function failedOutcome(reason: string): Outcome & { readonly raw: string } {
   return { ok: false, text: '', raw: '', reason };
+}
+
+/** The runs of the rows that have no `done` row: copies and sessions that an earlier watcher did not close. */
+function unfinishedRuns(rows: RuleRow[]): Orphan[] {
+  const open = new Map<string, Orphan>();
+  for (const row of rows) {
+    if (row.type === 'copying') {
+      open.set(row.run, { run: row.run, rule: row.rule, at: Date.parse(row.at), member: null });
+    } else if (row.type === 'started') {
+      const member = typeof row.pid === 'number' && typeof row.start === 'string' ? { pid: row.pid, start: row.start } : null;
+      open.set(row.run, { run: row.run, rule: row.rule, at: Date.parse(row.at), member });
+    } else if (row.type === 'done') {
+      open.delete(row.run);
+    }
+  }
+  return [...open.values()];
+}
+
+/** Rows the cap keeps whatever their age: truncated reads, and the starts of `day`, which count the runs of that day. */
+function retainedRow(row: RuleRow, day: string): boolean {
+  return row.type === 'truncated' || (row.type === 'started' && localDay(Date.parse(row.at)) === day);
+}
+
+/** The repositories whose last read failed, as the status file holds them. A missing or unreadable file has none. */
+function loadRepoErrors(file: string): Map<string, RuleStatus['repos'][string]> {
+  if (!existsSync(file)) return new Map();
+  try {
+    const status = JSON.parse(readFileSync(file, 'utf8')) as Partial<RuleStatus>;
+    return new Map(Object.entries(status.repos ?? {}));
+  } catch {
+    return new Map();
+  }
 }
 
 /** The engine: state lives in the closure, so each runner owns its queue, sessions and day counts. */
@@ -298,19 +404,20 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const worktreesDir = join(stateDir, 'worktrees');
 
   const repoStates = new Map<string, { events: EventsState; lastOkMs?: number }>();
-  const repoErrors = new Map<string, { error: string; at: string }>();
+  const repoErrors = loadRepoErrors(statusFile);
   const queue: Queued[] = [];
   const startTries = new Map<string, number>();
   const running = new Map<string, Session>();
-  const groups = new Set<number>();
+  const groups = new Map<number, Member>();
+  const orphans: Orphan[] = unfinishedRuns(readRows());
   const announced = new Set<string>();
-  const dayCounts = { day: '', counts: new Map<string, number>() };
   let closed = false;
   let closing = false;
   let inTick: Promise<void> | undefined;
 
   function appendRow(row: RuleRow): void {
-    appendBoundedJsonl(runsFile, row, { keep: RUNS_KEEP, retain: (value) => (value as { type?: unknown }).type === 'truncated' });
+    const day = localDay(clock());
+    appendBoundedJsonl(runsFile, row, { keep: RUNS_KEEP, retain: (value) => retainedRow(value as RuleRow, day) });
   }
 
   function safeAppend(row: RuleRow): void {
@@ -325,24 +432,22 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     return readJsonlRows(runsFile) as RuleRow[];
   }
 
-  /** Runs started today per rule name. Counted from the file when the day changes, then kept in memory. */
+  /** Runs started today per rule name, counted from the file on every drain, so a restarted watcher keeps the day's count. */
   function todayCounts(now: number): Map<string, number> {
     const day = localDay(now);
-    if (dayCounts.day !== day) {
-      dayCounts.day = day;
-      dayCounts.counts = new Map();
-      for (const row of readRows()) {
-        if (row.type === 'started' && localDay(Date.parse(row.at)) === day) {
-          dayCounts.counts.set(row.rule, (dayCounts.counts.get(row.rule) ?? 0) + 1);
-        }
-      }
+    const counts = new Map<string, number>();
+    for (const row of readRows()) {
+      if (row.type === 'started' && localDay(Date.parse(row.at)) === day) counts.set(row.rule, (counts.get(row.rule) ?? 0) + 1);
     }
-    return dayCounts.counts;
+    return counts;
   }
 
-  function bumpCount(ruleName: string, now: number): void {
-    const counts = todayCounts(now);
-    counts.set(ruleName, (counts.get(ruleName) ?? 0) + 1);
+  function recordDelivered(key: string, now: number): void {
+    try {
+      recordEventDelivered(key, stateDir, now);
+    } catch (error) {
+      log(`[event-rules] cannot record the delivery of ${key}: ${messageOf(error)}`);
+    }
   }
 
   function writeStatus(): void {
@@ -361,6 +466,17 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   function clearRepoError(repo: string): void {
     if (!repoErrors.delete(repo)) return;
     writeStatus();
+  }
+
+  /** Drops the errors of the repositories that no enabled rule reads now. */
+  function forgetRepoErrorsExcept(repos: ReadonlySet<string>): void {
+    let changed = false;
+    for (const repo of [...repoErrors.keys()]) {
+      if (repos.has(repo)) continue;
+      repoErrors.delete(repo);
+      changed = true;
+    }
+    if (changed) writeStatus();
   }
 
   function removeItem(item: Queued): void {
@@ -453,19 +569,37 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     await git(target.cwd, ['-c', `core.hooksPath=${NULL_DEVICE}`, 'fetch', '--no-tags', remote, sha]);
     mkdirSync(worktreesDir, { recursive: true });
     const path = join(worktreesDir, `${rule}-${short}`);
-    await git(target.cwd, ['-c', `core.hooksPath=${NULL_DEVICE}`, 'worktree', 'add', '-b', `omc-event/${rule}-${short}`, path, sha]);
+    await git(target.cwd, ['-c', `core.hooksPath=${NULL_DEVICE}`, 'worktree', 'add', '-b', branchOf(rule, short), path, sha]);
     return path;
   }
 
-  /** Starts the session and resolves once the process has spawned. A rejection means the session did not start. */
-  async function launch(item: Queued): Promise<Launched> {
+  /**
+   * Makes the copy of an edit session and starts claude in it. Resolves to null when the runner was closed during the copy:
+   * nothing starts, and the copy is removed. Rejects when claude does not start, and the copy is removed too.
+   */
+  async function launch(item: Queued, run: string, short: string): Promise<Launched | null> {
     const { active, event } = item;
     const { rule, target } = active;
-    const run = randomUUID();
-    const short = run.slice(0, 8);
     const sessionId = randomUUID();
-    const worktree = target.access === 'edit' ? await createWorktree(target, event, rule.name, short) : null;
+    let worktree: string | null = null;
+    if (target.access === 'edit') {
+      await requireGitHooksOff(target.cwd);
+      if (closed) return null;
+      worktree = await createWorktree(target, event, rule.name, short);
+    }
+    const copy = worktree;
+    const discard = async (): Promise<void> => {
+      if (copy === null) return;
+      await discardCopy(target.cwd, copy, branchOf(rule.name, short)).catch((error: unknown) =>
+        log(`[event-rules] ${rule.name}: cannot remove the copy of run ${short}: ${messageOf(error)}`),
+      );
+    };
+    if (closed) {
+      await discard();
+      return null;
+    }
     const cwd = worktree ?? target.cwd;
+    const env = sessionEnv(target.access);
     const spawn: { pid?: number } = {};
     let onSpawned: () => void = () => undefined;
     let onFailed: (error: unknown) => void = () => undefined;
@@ -473,34 +607,41 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       onSpawned = resolve;
       onFailed = reject;
     });
-    const finished = runClaude({
-      file: target.claude,
-      args: claudeArgs(target, sessionId),
-      env: sessionEnv(target.access),
-      cwd,
-      input: sessionInput(rule.prompt, event, target.access),
-      timeoutMs: SESSION_LIMIT_MS,
-      ownGroup: true,
-      onSpawn: (child) => {
-        spawn.pid = child.pid;
-        child.once('spawn', () => onSpawned());
-        child.once('error', (error) => onFailed(error));
-      },
-    });
-    finished.then(
-      () => onFailed(new Error('claude exited before it started')),
-      (error: unknown) => onFailed(error),
-    );
     try {
+      const invocation = (providerLib('settings.cjs') as SettingsLib).starterCommand(target.claude, claudeArgs(target, sessionId), {
+        platform: process.platform,
+        env,
+      });
+      const finished = runClaude({
+        file: invocation.file,
+        args: invocation.args,
+        env,
+        cwd,
+        input: sessionInput(rule.prompt, event, target.access),
+        timeoutMs: SESSION_LIMIT_MS,
+        ownGroup: true,
+        onSpawn: (child) => {
+          spawn.pid = child.pid;
+          child.once('spawn', () => onSpawned());
+          child.once('error', (error) => onFailed(error));
+        },
+      });
+      finished.then(
+        () => onFailed(new Error('claude exited before it started')),
+        (error: unknown) => onFailed(error),
+      );
       await spawned;
+      return { run, short, sessionId, cwd, worktree, pid: spawn.pid, finished };
     } catch (error) {
+      await discard();
       throw new Error(`cannot start claude (${codeOrMessage(error)})`);
     }
-    return { run, short, sessionId, cwd, worktree, pid: spawn.pid, finished };
   }
 
-  function startFailed(item: Queued, key: string, reason: string): void {
+  /** A start that failed: its run is closed with a `done` row, the claim is released, and after START_TRIES the event is failed. */
+  function startFailed(item: Queued, key: string, run: string, reason: string): void {
     releaseEventId(key, stateDir, clock());
+    safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason });
     const tries = (startTries.get(key) ?? 0) + 1;
     log(`[event-rules] ${item.active.rule.name}: cannot start for ${subjectOf(item.event)}: ${reason} (try ${tries} of ${START_TRIES})`);
     if (tries < START_TRIES) {
@@ -509,7 +650,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     }
     startTries.delete(key);
     removeItem(item);
-    recordEventDelivered(key, stateDir, clock());
+    recordDelivered(key, clock());
     const at = new Date(clock()).toISOString();
     safeAppend({ type: 'failed', at, rule: item.active.rule.name, key: item.event.key, reason });
     void notify(`Rule ${item.active.rule.name} failed for ${subjectOf(item.event)}: ${reason}. Details: omc event-rules runs`).catch(
@@ -521,6 +662,8 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     if (session.finished) return;
     session.finished = true;
     running.delete(session.run);
+    // The group of a finished leader stays only while it has members; Windows has no group to outlive its leader.
+    if (session.pid !== undefined && (process.platform === 'win32' || !groupAlive(session.pid))) groups.delete(session.pid);
     const reason = closing && !outcome.ok ? 'stopped' : outcome.reason;
     const at = new Date(clock()).toISOString();
     const short = session.run.slice(0, 8);
@@ -548,24 +691,42 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     );
   }
 
-  async function startRun(item: Queued, key: string): Promise<void> {
-    let launched: Launched;
+  /** Starts one session for a queued event. Returns true when claude has spawned. */
+  async function startRun(item: Queued, key: string): Promise<boolean> {
+    const run = randomUUID();
+    const short = run.slice(0, 8);
+    // The marker comes before the copy: a stop during the copy and the daemon see the run as open.
+    safeAppend({ type: 'copying', at: new Date(clock()).toISOString(), run, rule: item.active.rule.name, key: item.event.key });
+    let launched: Launched | null;
     try {
-      launched = await launch(item);
+      launched = await launch(item, run, short);
     } catch (error) {
-      startFailed(item, key, messageOf(error));
-      return;
+      startFailed(item, key, run, messageOf(error));
+      return false;
+    }
+    if (launched === null) {
+      releaseEventId(key, stateDir, clock());
+      removeItem(item);
+      safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason: 'stopped' });
+      return false;
     }
     const { active, event } = item;
-    const { run, short, sessionId, cwd, worktree, pid, finished } = launched;
+    const { sessionId, cwd, worktree, pid, finished } = launched;
     const now = clock();
+    const start = pid === undefined ? null : getProcessStartIdentitySync(pid);
     const session: Session = { run, rule: active.rule.name, subject: subjectOf(event), pid, finished: false };
     running.set(run, session);
-    if (pid !== undefined) groups.add(pid);
-    recordEventDelivered(key, stateDir, now);
-    startTries.delete(key);
+    if (pid !== undefined && start !== null) groups.set(pid, { pid, start });
+    if (pid !== undefined && start === null) {
+      log(`[event-rules] ${active.rule.name}: cannot read the start of pid ${pid}; run ${short} cannot be stopped by its pid`);
+    }
+    void finished.then(
+      (result) => complete(session, outcomeOf(result)),
+      (error: unknown) => complete(session, failedOutcome(`cannot run claude (${codeOrMessage(error)})`)),
+    );
     removeItem(item);
-    bumpCount(active.rule.name, now);
+    startTries.delete(key);
+    recordDelivered(key, now);
     safeAppend({
       type: 'started',
       at: new Date(now).toISOString(),
@@ -576,34 +737,69 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       sessionId,
       cwd,
       worktree,
+      pid: pid ?? null,
+      start,
     });
     log(`[event-rules] ${active.rule.name}: started run ${short} for ${session.subject}`);
-    void finished.then(
-      (result) => complete(session, outcomeOf(result)),
-      (error: unknown) => complete(session, failedOutcome(`cannot run claude (${codeOrMessage(error)})`)),
-    );
+    return true;
+  }
+
+  /** Runs of an earlier watcher: a live one within the time limit still counts against MAX_SESSIONS; the others are closed. */
+  function settleOrphans(now: number): void {
+    for (const orphan of [...orphans]) {
+      const { member } = orphan;
+      if (member !== null && ownsGroup(member)) {
+        if (now - orphan.at < SESSION_LIMIT_MS) continue;
+        signalOwnGroup(member, 'SIGKILL');
+        finishOrphan(orphan, `timed out after ${SESSION_LIMIT_MS / 60_000} min`, now);
+      } else {
+        finishOrphan(orphan, 'stopped', now);
+      }
+    }
+  }
+
+  function finishOrphan(orphan: Orphan, reason: string, now: number): void {
+    orphans.splice(orphans.indexOf(orphan), 1);
+    log(`[event-rules] ${orphan.rule}: run ${orphan.run.slice(0, 8)} of an earlier watcher ended: ${reason}`);
+    safeAppend({ type: 'done', at: new Date(now).toISOString(), run: orphan.run, ok: false, reason });
+  }
+
+  /** Forgets the groups of finished sessions that have no member left. The groups of running sessions are kept. */
+  function pruneGroups(): void {
+    const busy = new Set([...running.values()].map((session) => session.pid));
+    for (const member of [...groups.values()]) {
+      if (busy.has(member.pid) || ownsGroup(member)) continue;
+      groups.delete(member.pid);
+    }
   }
 
   async function drain(): Promise<void> {
     queue.sort((a, b) => Date.parse(a.event.at) - Date.parse(b.event.at) || a.event.key.localeCompare(b.event.key));
+    const counts = todayCounts(clock());
     for (const item of [...queue]) {
-      if (closed || running.size >= MAX_SESSIONS) return;
+      if (closed || running.size + orphans.length >= MAX_SESSIONS) return;
       const now = clock();
       if (Date.parse(item.event.at) < now - DAY_MS) {
         removeItem(item);
         continue;
       }
-      if ((todayCounts(now).get(item.active.rule.name) ?? 0) >= item.active.rule.maxRunsPerDay) continue;
+      const { name, maxRunsPerDay } = item.active.rule;
+      if ((counts.get(name) ?? 0) >= maxRunsPerDay) continue;
       const key = claimKeyOf(item);
-      if (claimEventId(key, stateDir, now) !== 'claimed') {
+      const claim = claimEventId(key, stateDir, now);
+      if (claim === 'delivered') {
         removeItem(item);
         continue;
       }
-      await startRun(item, key);
+      // Busy: another writer holds the claim. The event stays queued until that claim is released or expires.
+      if (claim === 'busy') continue;
+      if (await startRun(item, key)) counts.set(name, (counts.get(name) ?? 0) + 1);
     }
   }
 
   async function runTick(): Promise<void> {
+    settleOrphans(clock());
+    pruneGroups();
     let rules: EventRule[];
     try {
       rules = listRules(file).rules;
@@ -622,6 +818,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       list.push(entry);
       byRepo.set(entry.rule.repo, list);
     }
+    forgetRepoErrorsExcept(new Set(byRepo.keys()));
     for (const [repo, list] of byRepo) {
       if (closed) return;
       await readRepo(repo, list);
@@ -646,13 +843,9 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     closed = true;
     closing = true;
     if (inTick) await inTick;
-    for (const session of running.values()) {
-      if (session.pid !== undefined) await killProcessTree(session.pid, 'SIGTERM');
-    }
+    for (const member of groups.values()) signalOwnGroup(member, 'SIGTERM');
     if (groups.size > 0) await sleep(STOP_GRACE_MS);
-    for (const pid of groups) {
-      if (groupAlive(pid)) await killProcessTree(pid, 'SIGKILL');
-    }
+    for (const member of groups.values()) signalOwnGroup(member, 'SIGKILL');
     await waitUntil(() => running.size === 0, STOP_WAIT_MS);
     for (const session of [...running.values()]) complete(session, failedOutcome('stopped'));
   }

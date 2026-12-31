@@ -365,11 +365,14 @@ export function unversionedDaemons(): string[] {
   if (isUnversionedLive(jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')))) {
     notes.push('omc wait still runs the code from before this update. Restart it once: omc wait --stop, then omc wait --start');
   }
+  const eventWatchRecord = jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json'));
   const eventWatch = staleNote(
-    jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json')),
+    eventWatchRecord,
     installed,
     'omc event-watch',
-    'omc event-watch stop, then omc event-watch start with the same options',
+    eventWatchRecord?.rules === 'only'
+      ? 'omc event-watch stop, then omc event-rules enable <name>'
+      : 'omc event-watch stop, then omc event-watch start with the same options',
   );
   if (eventWatch !== null) notes.push(eventWatch);
   const prWatch = staleNote(

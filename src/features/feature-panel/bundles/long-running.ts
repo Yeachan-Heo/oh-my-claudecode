@@ -305,7 +305,7 @@ export const bundles: readonly BundleEntry[] = [
     core: [
       {
         feature: 'event-watch',
-        onBecause: 'It sends nothing until you run omc event-watch start, and then only to the chat you connected.',
+        onBecause: 'It sends nothing until you start a watcher or enable a rule, and then only to the chat you connected.',
       },
     ],
     choices: [],

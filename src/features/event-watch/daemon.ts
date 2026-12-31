@@ -2,11 +2,13 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { appendBoundedJsonl } from '../../lib/bounded-jsonl.js';
 import { RUNNING_VERSION } from '../../lib/daemon-code.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
+import { getProcessStartIdentitySync, killProcessTreeSync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { ruleRunsFile } from '../event-rules/run.js';
+import type { RuleRow } from '../event-rules/types.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
 import { FatalWatchError } from './types.js';
@@ -28,13 +30,6 @@ export interface DaemonRecord {
   /** 'only': the process runs the event rules alone (`--rules-only`); 'with-watch': it also runs the watchers. */
   rules?: 'only' | 'with-watch';
 }
-
-/** One row of rule-runs.jsonl. `started` and `done` pair up by `run`; `truncated` marks events a read could not hold. */
-export type RuleRunRow =
-  | { type: 'started'; at: string; run: string; rule: string; title: string; sessionId: string; cwd: string; worktree: string | null }
-  | { type: 'done'; at: string; run: string; ok: boolean; costUsd?: number; reason: string | null }
-  | { type: 'failed'; at: string; run?: string; rule: string; key: string; reason: string }
-  | { type: 'truncated'; at: string; repo: string; kind: string };
 
 /** Starts a detached child from argv and returns its pid. */
 export type SpawnFn = (argv: string[]) => number;
@@ -157,13 +152,13 @@ export function startBackground(
 }
 
 /** The rows of rule-runs.jsonl in file order. A line that does not parse is skipped. */
-export function readRuleRuns(file: string = ruleRunsFile()): RuleRunRow[] {
+export function readRuleRuns(file: string = ruleRunsFile()): RuleRow[] {
   if (!existsSync(file)) return [];
-  const rows: RuleRunRow[] = [];
+  const rows: RuleRow[] = [];
   for (const line of readFileSync(file, 'utf8').split('\n')) {
     if (line.trim() === '') continue;
     try {
-      rows.push(JSON.parse(line) as RuleRunRow);
+      rows.push(JSON.parse(line) as RuleRow);
     } catch {
       // A torn or foreign line is not a run.
     }
@@ -171,23 +166,69 @@ export function readRuleRuns(file: string = ruleRunsFile()): RuleRunRow[] {
   return rows;
 }
 
-/** True while a rule session has started and has no `done` row, and has not yet passed RULE_SESSION_LIMIT_MS. */
-export function ruleSessionRunning(nowMs: number = Date.now()): boolean {
-  const started = new Map<string, number>();
+/** The `copying` and `started` rows at or after `sinceMs` that have no `done` row, in file order. */
+function openRuleRuns(sinceMs: number): Extract<RuleRow, { type: 'copying' | 'started' }>[] {
+  const open = new Map<string, Extract<RuleRow, { type: 'copying' | 'started' }>>();
   for (const row of readRuleRuns()) {
-    if (row.type === 'started') started.set(row.run, Date.parse(row.at));
-    else if (row.type === 'done') started.delete(row.run);
+    if (row.type === 'copying' || row.type === 'started') {
+      if (Date.parse(row.at) >= sinceMs) open.set(row.run, row);
+    } else if (row.type === 'done') {
+      open.delete(row.run);
+    }
   }
-  return [...started.values()].some((startedMs) => nowMs - startedMs < RULE_SESSION_LIMIT_MS);
+  return [...open.values()];
 }
 
-/** SIGTERM to the live daemon and removal of its record. */
+/**
+ * True while a rule session that started at or after `sinceMs` has no `done` row and has not yet passed
+ * RULE_SESSION_LIMIT_MS. A session counts from its `copying` row, so a copy in progress blocks as a running session does.
+ * Rows of an earlier watcher are not counted: a watcher that crashed leaves its rows open.
+ */
+export function ruleSessionRunning(sinceMs: number, nowMs: number = Date.now()): boolean {
+  return openRuleRuns(sinceMs).some((row) => nowMs - Date.parse(row.at) < RULE_SESSION_LIMIT_MS);
+}
+
+/** The cap of rule-runs.jsonl as run.ts writes it: 400 rows, with the truncated reads and the starts of today always kept. */
+const RULE_RUNS_KEEP = 400;
+
+/** The local day of a time, the key run.ts counts the day's starts by. */
+function localDay(ms: number): string {
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
+
+/** Writes a `done` row with reason `stopped` for each rule session of the watcher that has none. */
+function stopOpenRuleRuns(sinceMs: number): void {
+  const now = Date.now();
+  const day = localDay(now);
+  const at = new Date(now).toISOString();
+  const retain = (value: unknown): boolean => {
+    const row = value as RuleRow;
+    return row.type === 'truncated' || (row.type === 'started' && localDay(Date.parse(row.at)) === day);
+  };
+  for (const row of openRuleRuns(sinceMs)) {
+    appendBoundedJsonl(
+      ruleRunsFile(),
+      { type: 'done', at, run: row.run, ok: false, reason: 'stopped' },
+      { keep: RULE_RUNS_KEEP, retain },
+    );
+  }
+}
+
+/**
+ * SIGTERM to the live daemon and removal of its record. On Windows SIGTERM ends the process at once, without its
+ * close(), so its process tree is killed here and its open rule sessions get their `done` rows.
+ */
 export function stopBackground(): 'stopped' | 'not-running' {
   const record = readDaemonRecord();
   if (record === null) return 'not-running';
   const alive = isDaemonAlive(record);
-  if (alive) process.kill(record.pid, 'SIGTERM');
+  if (alive) {
+    if (process.platform === 'win32') killProcessTreeSync(record.pid, 'SIGKILL');
+    else process.kill(record.pid, 'SIGTERM');
+  }
   rmSync(eventWatchDaemonFile(), { force: true });
+  if (alive && process.platform === 'win32') stopOpenRuleRuns(Date.parse(record.startedAt));
   return alive ? 'stopped' : 'not-running';
 }
 
@@ -203,33 +244,43 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
   }
   writeDaemonRecord({ ...recordFor(process.pid), rules: options.rulesOnly === true ? 'only' : 'with-watch' });
   const watcher = createWatcher(options, deps);
+  // The signal handlers are set before the first tick and stay until close() ends: a stop during the first tick waits
+  // for that tick, and a second signal during close() does not end the process.
+  let stopping = false;
+  let failure: unknown = null;
+  let resolveStop: () => void = () => undefined;
+  const stop = new Promise<void>((resolve) => {
+    resolveStop = (): void => resolve();
+  });
+  const requestStop = (): void => {
+    stopping = true;
+    resolveStop();
+  };
+  const tick = (): Promise<void> =>
+    watcher.tick().catch((error: unknown) => {
+      failure = error;
+      requestStop();
+    });
+  process.on('SIGINT', requestStop);
+  process.on('SIGTERM', requestStop);
   try {
-    await watcher.tick();
-    let failure: unknown = null;
-    await new Promise<void>((resolve) => {
-      let busy = false;
-      const finish = (): void => {
-        clearInterval(timer);
-        process.off('SIGINT', finish);
-        process.off('SIGTERM', finish);
-        resolve();
-      };
-      const timer = setInterval(() => {
-        if (busy) return;
-        busy = true;
-        watcher
-          .tick()
-          .catch((error: unknown) => {
-            failure = error;
-            finish();
-          })
-          .finally(() => {
+    await Promise.race([tick(), stop]);
+    if (!stopping) {
+      await new Promise<void>((resolve) => {
+        let busy = false;
+        const timer = setInterval(() => {
+          if (busy) return;
+          busy = true;
+          void tick().finally(() => {
             busy = false;
           });
-      }, FOREGROUND_POLL_MS);
-      process.once('SIGINT', finish);
-      process.once('SIGTERM', finish);
-    });
+        }, FOREGROUND_POLL_MS);
+        void stop.then(() => {
+          clearInterval(timer);
+          resolve();
+        });
+      });
+    }
     if (failure !== null) throw failure;
     return 0;
   } catch (error) {
@@ -240,6 +291,8 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
     throw error;
   } finally {
     await watcher.close();
+    process.off('SIGINT', requestStop);
+    process.off('SIGTERM', requestStop);
     if (readDaemonRecord()?.pid === process.pid) rmSync(eventWatchDaemonFile(), { force: true });
   }
 }

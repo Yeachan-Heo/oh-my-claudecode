@@ -6,10 +6,11 @@ import {
   RULE_SESSION_LIMIT_MS,
   eventWatchLogFile,
   readRuleRuns,
+  ruleSessionRunning,
   runningDaemon,
-  type RuleRunRow,
   type SpawnFn,
   startBackground,
+  stopBackground,
 } from '../../features/event-watch/daemon.js';
 import { createEventsState, readRepoEvents } from '../../features/event-rules/github-events.js';
 import { mismatch } from '../../features/event-rules/match.js';
@@ -23,7 +24,7 @@ import {
   removeRule,
   type NewRule,
 } from '../../features/event-rules/rules.js';
-import type { EventRule, RepoEvent, RuleEvent } from '../../features/event-rules/types.js';
+import type { EventRule, RepoEvent, RuleEvent, RuleRow } from '../../features/event-rules/types.js';
 import { githubRepoOf } from '../../features/memory-bundle/git-transport.js';
 import { type GhRunner, runGh } from '../../features/pr-watch/gh.js';
 import { terminalText } from '../../lib/terminal-text.js';
@@ -80,9 +81,9 @@ export type EventRulesRequest =
 
 /** One entry of `runs`: a run with its outcome, a run that failed to start, or a read that hit its page limit. */
 type RunEntry =
-  | { kind: 'run'; started: Extract<RuleRunRow, { type: 'started' }>; done?: Extract<RuleRunRow, { type: 'done' }> }
-  | { kind: 'failed'; row: Extract<RuleRunRow, { type: 'failed' }> }
-  | { kind: 'truncated'; row: Extract<RuleRunRow, { type: 'truncated' }> };
+  | { kind: 'run'; started: Extract<RuleRow, { type: 'started' }>; done?: Extract<RuleRow, { type: 'done' }> }
+  | { kind: 'failed'; row: Extract<RuleRow, { type: 'failed' }> }
+  | { kind: 'truncated'; row: Extract<RuleRow, { type: 'truncated' }> };
 
 /** `runs` shows at most this many entries, the newest last. */
 const RUNS_SHOWN = 20;
@@ -201,11 +202,13 @@ export async function runEventRules(request: EventRulesRequest, deps: EventRules
       case 'disable': {
         const rule = disableRule(request.name, file);
         console.log(`rule ${rule.name} is off`);
+        stopIdleRulesWatcher(file);
         return 0;
       }
       case 'remove':
         removeRule(request.name, file);
         console.log(`rule ${request.name} removed`);
+        stopIdleRulesWatcher(file);
         return 0;
     }
   } catch (error) {
@@ -311,6 +314,7 @@ function sessionTargetOf(options: AddOptions, env: NodeJS.ProcessEnv): NewRule['
 function newTargetOf(options: AddOptions, deps: EventRulesDeps): NewRule['target'] {
   if (options.maxUsd === undefined) throw new Error('--max-usd is required with --new');
   const access = accessOf(options.access);
+  if (access === 'edit') requireGitForEdit();
   const cwd = resolve(options.cwd ?? process.cwd());
   const claude = (deps.claude ?? resolveWakeClaude)();
   if (claude === null) throw new Error(CLAUDE_MISSING);
@@ -325,6 +329,27 @@ function newTargetOf(options: AddOptions, deps: EventRulesDeps): NewRule['target
   if (options.model !== undefined) target.model = options.model;
   if (access === 'edit') target.remote = remoteOf(cwd, options.repo);
   return target;
+}
+
+/**
+ * An edit session turns git hooks off with GIT_CONFIG_COUNT, which git reads from 2.31; an older git would run the hooks of the
+ * event commit. This is the refusal run.ts gives each run, given here so that `add` fails at once.
+ */
+function requireGitForEdit(): void {
+  const result = spawnSync('git', ['--version'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: LOCAL_GIT_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  const printed = (result.stdout ?? '').trim();
+  const match = /^git version (\d+)\.(\d+)/.exec(printed);
+  if (result.status !== 0 || match === null) throw new Error(`cannot read the git version (${result.error?.message ?? printed})`);
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major < 2 || (major === 2 && minor < 31)) {
+    throw new Error(`git ${printed.replace('git version ', '')} is older than 2.31: an edit session cannot turn git hooks off`);
+  }
 }
 
 function accessOf(value: string | undefined): 'read' | 'edit' {
@@ -356,14 +381,16 @@ function gitLines(cwd: string, args: string[]): string[] {
   return result.stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '');
 }
 
-/** What the agent may do with an edit copy. The last sentence is dropped when a command pushes or comments. */
+/**
+ * What the agent may do with an edit copy. An allowed command runs its program with the account's rights, so when commands are
+ * allowed the notice says what a script they start can do.
+ */
 function editNotice(commands: string[]): string {
   if (commands.length === 0) {
     return 'The agent can read, edit, move and delete files in its own worktree, commit there, and read pull requests, issues and runs with gh.';
   }
-  const base = `The agent can read, edit, move and delete files in its own worktree, commit there, read pull requests, issues and runs with gh, and run: ${commands.join(', ')}.`;
-  const pushesOrComments = commands.some((command) => command.startsWith('git push') || command.startsWith('gh '));
-  return pushesOrComments ? base : `${base} It is not allowed to push or comment.`;
+  return `The agent can read, edit, move and delete files in its own worktree, commit there, read pull requests, issues and runs with gh, and run: ${commands.join(', ')}. `
+    + 'An allowed command can start a script that does anything your account can, including git push and gh pr comment.';
 }
 
 /** Reads the recent events of the rule's repository, one page per kind, and says which the rule would start. Writes nothing. */
@@ -494,6 +521,21 @@ async function enableCommand(name: string, file: string, deps: EventRulesDeps): 
   return 0;
 }
 
+/**
+ * Once no rule is on, a rules-only watcher has nothing to run: it is stopped, or, while one of its rule sessions runs,
+ * the command that stops it is printed. A watcher that also runs the watchers is left alone.
+ */
+function stopIdleRulesWatcher(file: string): void {
+  const watcher = runningDaemon();
+  if (watcher?.rules !== 'only' || listRules(file).rules.some((rule) => rule.enabled)) return;
+  if (ruleSessionRunning(Date.parse(watcher.startedAt))) {
+    console.log(`the rules-only watcher (pid ${watcher.pid}) stays while its rule session runs; then run: OMC_EVENT_WATCH=1 omc event-watch stop`);
+    return;
+  }
+  stopBackground();
+  console.log(`the rules-only watcher (pid ${watcher.pid}) is stopped: no rule is on`);
+}
+
 /** Whether GitHub reports pull request `number` of `repo` as merged. A failed read throws. */
 async function prMerged(repo: string, number: number, deps: EventRulesDeps): Promise<boolean> {
   const result = await (deps.gh ?? runGh)(['api', `repos/${repo}/pulls/${number}`]);
@@ -515,8 +557,8 @@ function runsCommand(name: string | undefined, file: string): number {
 }
 
 /** The entries of the rows in file order, for every rule or only for `rule`. A truncated read belongs to its repository. */
-function runEntries(rows: RuleRunRow[], rule: EventRule | undefined): RunEntry[] {
-  const doneOf = new Map<string, Extract<RuleRunRow, { type: 'done' }>>();
+function runEntries(rows: RuleRow[], rule: EventRule | undefined): RunEntry[] {
+  const doneOf = new Map<string, Extract<RuleRow, { type: 'done' }>>();
   for (const row of rows) {
     if (row.type === 'done') doneOf.set(row.run, row);
   }
@@ -548,13 +590,15 @@ function printEntry(entry: RunEntry): void {
   console.log(`  ${outcomeText(started.at, done)}`);
   const reply = replyOf(started.run);
   if (reply !== undefined) {
-    for (const line of reply.trimEnd().split('\n')) console.log(`  ${terminalText(line)}`);
+    for (const line of reply.trimEnd().split(/\r?\n/)) console.log(`  ${terminalText(line.replace(/\t/g, '    '))}`);
   }
-  console.log(`  cd ${terminalText(started.worktree ?? started.cwd)} && claude --resume ${terminalText(started.sessionId)}`);
+  for (const line of resumeLinesOf(started.worktree ?? started.cwd, started.sessionId)) {
+    console.log(`  ${terminalText(line)}`);
+  }
 }
 
 /** The outcome of a run. Without a `done` row it is still running, or lost with its watcher after the session limit. */
-function outcomeText(startedAt: string, done: Extract<RuleRunRow, { type: 'done' }> | undefined): string {
+function outcomeText(startedAt: string, done: Extract<RuleRow, { type: 'done' }> | undefined): string {
   if (done === undefined) {
     return Date.now() - Date.parse(startedAt) < RULE_SESSION_LIMIT_MS ? 'running' : 'unknown (the watcher stopped)';
   }
@@ -567,6 +611,13 @@ function outcomeText(startedAt: string, done: Extract<RuleRunRow, { type: 'done'
 function replyOf(run: string): string | undefined {
   const file = ruleRunOutputFile(run);
   return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+}
+
+/** The commands that resume a run's session in its directory. POSIX shells quote the path with single quotes; Windows gets two lines. */
+function resumeLinesOf(dir: string, sessionId: string): string[] {
+  const resume = `claude --resume ${sessionId}`;
+  if (process.platform === 'win32') return [`cd "${dir}"`, resume];
+  return [`cd '${dir.replace(/'/g, "'\\''")}' && ${resume}`];
 }
 
 function filterText(filter: EventRule['filter']): string {

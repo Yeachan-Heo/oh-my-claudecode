@@ -1,5 +1,33 @@
 export type RuleEvent = 'pr-merged' | 'ci-passed' | 'ci-failed' | 'issue-opened';
 
+/**
+ * A row of rule-runs.jsonl. `copying` is written before the copy of an edit session (and before the spawn of a read one);
+ * `started` after claude has spawned, with its pid and start identity; `done` closes the run that `copying` or `started` opened.
+ */
+export type RuleRow =
+  | { type: 'copying'; at: string; run: string; rule: string; key: string }
+  | {
+      type: 'started';
+      at: string;
+      run: string;
+      rule: string;
+      key: string;
+      title: string;
+      sessionId: string;
+      cwd: string;
+      worktree: string | null;
+      pid: number | null;
+      start: string | null;
+    }
+  | { type: 'done'; at: string; run: string; ok: boolean; costUsd?: number; reason: string | null }
+  | { type: 'truncated'; at: string; repo: string; kind: RuleEvent }
+  | { type: 'failed'; at: string; rule: string; key: string; reason: string };
+
+/** rule-status.json: the repositories whose last read failed, with the reason and its time. */
+export interface RuleStatus {
+  readonly repos: Record<string, { readonly error: string; readonly at: string }>;
+}
+
 export interface EventRule {
   id: string;
   name: string;

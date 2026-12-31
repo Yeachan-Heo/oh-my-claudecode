@@ -106,9 +106,12 @@ A rule runs only when it is on and a watcher runs it:
 - A watcher started before rules existed runs none. `enable` still turns the rule on,
   then exits with code 1 and asks you to restart the watcher: `omc event-watch stop`,
   then start it again.
-- `omc event-watch start` replaces a rules-only watcher. It stops it, waits up to 10
-  seconds for it to exit, and starts the full watcher. It refuses while a rule session
-  runs; try again once `omc event-rules runs` shows that session as finished.
+- `omc event-watch start`, `omc event-watch start --foreground` and `omc event-watch` with
+  no action replace a rules-only watcher. They stop it, wait up to 10 seconds for it to
+  exit, and then run the full watcher. They refuse while a rule session runs or its copy
+  is being made; try again once `omc event-rules runs` shows that session as finished.
+- When `disable` or `remove` leaves no rule on, a rules-only watcher is stopped. While one
+  of its sessions runs, it stays, and the command that stops it is printed.
 
 `add`, `test` and `enable` need `OMC_EVENT_WATCH=1` (exactly `1`). `list`, `runs`,
 `disable` and `remove` work without it.
@@ -176,14 +179,17 @@ Exactly one of `--session` or `--new` is required.
 - `--access read|edit` (`--new` only; default `read`). With `edit`, the directory must
   have a git remote whose address is `--repo`; `origin` wins when several match, and
   `add` fails without one. `edit` on `issue-opened` also needs `--author`, since anyone
-  can open an issue.
+  can open an issue. `edit` needs git 2.31 or newer: an edit session turns git hooks off
+  with a setting that git reads from 2.31, and an older git would run the hooks of the
+  event's commit. `add` fails with the version it found.
 - `--allow-command <cmd>` (`--access edit` only; repeatable), for example
   `--allow-command 'npm ci' --allow-command 'npm test'`. At most 10 commands, each at
   most 120 characters, made only of letters, digits, spaces and `_ . : / = % @ -`,
   and starting with a letter. Quotes, `;`, `|`, `&`, `$`, `,` and parentheses are
   refused. With `edit`, `add` prints a notice of what the agent may do, with the
-  commands listed. When commands are allowed, the notice also says the agent is not
-  allowed to push or comment, unless one of them starts with `git push` or `gh `.
+  commands listed. When commands are allowed, the notice also says that a script an
+  allowed command starts can do anything your account can, including `git push` and
+  `gh pr comment`.
 
 ### Limits
 
@@ -205,23 +211,44 @@ and URL.
 | | `read` | `edit` |
 | --- | --- | --- |
 | Directory | the `--cwd` directory | a new git worktree at the event's commit |
-| Tools | Read, Grep, Glob, and Bash only for `gh pr view`, `gh pr diff`, `gh issue view` and `gh run view` | file edits, and Bash only for `git status`, `git diff`, `git log`, `git add`, `git commit`, the four `gh` reads and each `--allow-command` |
+| Tools | Read, Grep, Glob and Bash (see the list below) | All built-in tools (see the list below) |
 | Turns | 30 | 50 |
-| Permission mode | `dontAsk`: anything not allowed is refused | `acceptEdits`: edits outside the worktree are refused |
+| Permission mode | `dontAsk`: anything that would prompt is refused | `acceptEdits`: edits and filesystem commands outside the worktree are refused |
 
+- Without a prompt, a session runs:
+  - `read`: Read, Grep and Glob anywhere, since they are pre-approved by name. Bash only
+    for `gh pr view`, `gh pr diff`, `gh issue view` and `gh run view`, and the read-only
+    commands that Claude Code runs without asking (`ls`, `cat`, `echo`, `grep`, `find`,
+    `wc`, `diff`, `stat`, `du`, read-only `git`, and the like) on paths in `--cwd`. Any
+    other command is refused.
+  - `edit`: reads, file edits and the read-only commands above in the worktree. In
+    `acceptEdits` mode also `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and `sed` on paths
+    in the worktree; `rm` on a critical path still asks and is refused. Bash is pre-approved
+    for `git add`, `git commit -m` (a prefix rule: it does not limit the arguments after
+    `-m`), the four `gh` reads and each `--allow-command`. Other built-in tools are not
+    pre-approved.
 - `read` runs in the `--cwd` directory, but its Read, Grep and Glob tools are not
   limited to it: they can open any file your user account can read.
 - `edit` works on a copy. The event's commit is checked out in a new worktree at
   `<state>/event-watch/worktrees/<rule>-<run8>` on branch `omc-event/<rule>-<run8>`.
   An issue has no commit, so its copy is the remote's `HEAD`. The worktree stays after
-  the run, because its result is in it. The prompt asks the session to read `CLAUDE.md`
+  the run, because its result is in it. A copy of a run that did not start is removed,
+  with its branch. The prompt asks the session to read `CLAUDE.md`
   and `AGENTS.md` in the working directory first, if they exist.
-- The session of an edit rule does not load project settings, project MCP servers or git hooks, because they come from the commit that triggered the rule.
-- Pushing and commenting on GitHub are not allowed unless `--allow-command` lists them.
+- Both kinds of session run with no MCP servers, no user or project settings and no slash
+  commands. An edit session also runs with git hooks off, because the hooks of the event's
+  commit must not run.
+- Pushing and commenting on GitHub are not pre-approved, and `--allow-command` does not
+  make a command a sandbox. An allowed command runs whatever its program does: `npm test`
+  runs the `test` script of the worktree's `package.json`, which the session can edit, and
+  that script can run anything your user account can, including `git push` and
+  `gh pr comment`. The worktree is the event's commit, so its scripts can come from a pull
+  request author. Allow a command only when you trust what it runs.
 
 ### Limits of a run
 
-- At most 2 sessions run at once. Due events wait in memory until a slot is free.
+- At most 2 sessions run at once, counting the live runs an earlier watcher left open.
+  Due events wait in memory until a slot is free.
 - `--max-runs-per-day` counts the runs started today (local day) for each rule. Events
   over the limit wait, and are dropped when they are 24 hours old.
 - `--max-usd` is passed to claude as its budget for the run (`--max-budget-usd`).
@@ -233,15 +260,29 @@ and URL.
 - When the session cannot start, the watcher tries again, up to three tries in all. Then
   it records `failed to start` and sends a notice.
 - A failed or timed out run sends a notice when a notification platform is set:
-  `Rule <name> failed for #12: <reason>. Details: omc event-rules runs`.
+  `Rule <name> failed for #12: <reason>. Details: omc event-rules runs`. A run stopped
+  with the watcher sends none.
 - When GitHub cannot be read (gh missing, not logged in, or an API error), the watcher
   keeps running. The reason goes to `event-watch/rule-status.json`, and `list` shows it.
+- A watcher started with `--gh` is different: when gh is later logged out or removed, its
+  poll fails fatally, the watcher exits with code 1, and its rule sessions are stopped.
+  Their runs end as `stopped` and send no notice.
 - When one read cannot hold all events, the watcher records `truncated` at most once per
   24 hours for each repository and event kind. `runs` shows it as `More events than one
   read can hold; older ones were skipped.`
+- While a watcher starts a run, no other watcher takes the same event, however long the
+  copy takes. If the watcher's process ends first, the event is free again, at the
+  earliest 2 minutes after the start began.
 - `disable` does not stop a session that is running.
-- Stopping the watcher (`omc event-watch stop`) ends its sessions: SIGTERM first, then
-  SIGKILL after 5 seconds. Their runs end as failed with the reason `stopped`.
+- Stopping the watcher (`omc event-watch stop`) ends its sessions. On Linux and macOS:
+  SIGTERM first, then SIGKILL after 5 seconds. On Windows, the watcher's process tree,
+  sessions included, is ended at once. Their runs end as failed with the reason `stopped`.
+- A watcher that stops without closing its runs (a crash, a power loss, SIGKILL) leaves
+  them open. The next watcher closes them. A run whose session is still alive counts
+  against the 2 sessions until it is 60 minutes old; then the session is killed and the
+  run fails with `timed out after 60 min`. A run whose session is gone fails with
+  `stopped`, and so does a run that was still copying; its copy and branch stay on disk.
+  Stopping the next watcher does not end a session it took over.
 
 ### Runs
 
@@ -254,10 +295,13 @@ cd <directory> && claude --resume <session-id>
 ```
 
 The outcome is `running`, `ok` or `failed` with the reason, followed by the cost in
-dollars when claude reports one. A run with no end row 61 minutes after its start shows `unknown (the watcher
-stopped)`. A run that could not start shows `failed to start` with the reason. The
-replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`, and
-`rule-runs.jsonl` keeps the newest 400 rows.
+dollars when claude reports one. A run with no end row 61 minutes after its start shows
+`unknown (the watcher stopped)`. A run is listed once its session has started, so a run
+whose copy is still being made is not shown. A run that could not start shows `failed to
+start` with the reason. The replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`. The
+`rule-runs.jsonl` file keeps the newest 400 rows, except that the starts of today and the
+`truncated` reads are always kept. It is trimmed once more than 800 of the other rows are
+in it, so on a busy day it can hold more than 400 lines.
 
 ### What `test` reads
 
@@ -361,10 +405,11 @@ WantedBy=default.target
 Then `systemctl --user enable --now omc-event-watch`.
 
 `enable` checks only whether a watcher is running. While the service runs, `enable`
-starts no second process. It cannot see whether the unit is installed: if the service
-is stopped when you enable a rule, `enable` starts a rules-only watcher, and the service
-then exits with `event-watch is already running`. Run `omc event-watch stop`, then
-`systemctl --user restart omc-event-watch`.
+starts no second process. It cannot see whether the unit is installed. If the service
+is stopped when you enable a rule, `enable` starts a rules-only watcher; starting the
+service then replaces it with the full watcher. If a rule session is running at that
+moment, the service refuses to replace the watcher and exits with code 1; its message
+says so.
 
 A user service starts in `$HOME`, which is not a repository. Pass `--git` with each
 repository to watch: without it the watcher uses the current directory, and `start`
