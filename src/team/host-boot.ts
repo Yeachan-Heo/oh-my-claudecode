@@ -51,6 +51,12 @@ export function hostBootNow(): HostBoot {
   };
 }
 
+/** Whether two known boot ids differ: proof of a restart that does not depend on the clock. */
+export function isBootIdChanged(config: Pick<TeamConfig, 'host_boot'>, now: HostBoot = hostBootNow()): boolean {
+  const recorded = config.host_boot?.boot_id ?? null;
+  return recorded !== null && now.boot_id !== null && recorded !== now.boot_id;
+}
+
 /**
  * True when the machine of the team's recorded host restarted since the team was written: the same machine id and host name,
  * and another boot. A host name is not compared when both machine ids are IOPlatformUUIDs (a renamed Mac is still the same Mac).

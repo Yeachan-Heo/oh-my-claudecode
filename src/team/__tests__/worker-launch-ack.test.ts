@@ -1292,7 +1292,10 @@ describe('worker launch acknowledgement', () => {
     expect(isProcessAlive(process.pid)).toBe(true);
   });
 
-  it.runIf(process.platform !== 'win32')('records no previous-boot end while a child remains in the recorded process group', async () => {
+  it.runIf(process.platform !== 'win32').each([
+    ['records an end once the child is gone', false],
+    ['records an end at once when the boot id changed', true],
+  ])('records no previous-boot end from the clock while a child remains in the recorded process group, and %s', async (_name, bootIdChanged) => {
     const launchAttempt = await attempt();
     const expected = await acceptFixtureAttempt(launchAttempt);
     const leader = spawn(process.execPath, ['-e',
@@ -1313,6 +1316,12 @@ describe('worker launch acknowledgement', () => {
       // A shifted boot time passes the written_at check, but the live child in the saved group proves cleanup is not verified.
       await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) + 3_600 })).resolves.toBe(false);
       await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+      if (bootIdChanged) {
+        // A new boot id proves the restart, so the group with the old number belongs to other processes.
+        await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) + 3_600, bootIdChanged })).resolves.toBe(true);
+        expect(() => process.kill(-groupId, 0)).not.toThrow();
+        return;
+      }
       process.kill(-groupId, 'SIGKILL');
       for (let attempt = 0; attempt < 100; attempt++) {
         try { process.kill(-groupId, 0); } catch (error) {
