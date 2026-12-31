@@ -147,6 +147,69 @@ describe('readPaneInputField', () => {
     expect(readPaneInputField('› look here\n  build · ~/work')).toEqual({ kind: 'unknown' });
   });
 
+  it('reads a Codex draft of exactly six rows below the marker row', () => {
+    // The row limit counts draft rows below the marker row; the blank separator and footer are not drafts.
+    const captured = [
+      '› one',
+      '  two',
+      '  three',
+      '  four',
+      '  five',
+      '  six',
+      '  seven',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured)).toEqual({
+      kind: 'text',
+      agent: 'codex',
+      shell: false,
+      text: 'one\n  two\n  three\n  four\n  five\n  six\n  seven',
+      styled: false,
+    });
+  });
+
+  it('reports a Codex draft of seven rows below the marker row as unknown', () => {
+    const captured = [
+      '› one',
+      '  two',
+      '  three',
+      '  four',
+      '  five',
+      '  six',
+      '  seven',
+      '  eight',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured)).toEqual({ kind: 'unknown' });
+  });
+
+  it('reports a Codex footer block with a generic top row touching the draft as unknown', () => {
+    // Without a blank row, the generic "build · ~/work" row may be the last draft row.
+    const captured = [
+      '› look here',
+      '  build · ~/work',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured)).toEqual({ kind: 'unknown' });
+  });
+
+  it('reads the same Codex screen as text when a blank row separates the draft from the footer block', () => {
+    const captured = [
+      '› look here',
+      ' ',
+      '  build · ~/work',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'look here', styled: false });
+  });
+
   it('cuts the reconnect footer that ends with the quit hint', () => {
     const field = readPaneInputField(frame('codex', '0.167.0', 'done-reconnecting.txt'));
     expect(field).toMatchObject({ kind: 'text', agent: 'codex', shell: false });
