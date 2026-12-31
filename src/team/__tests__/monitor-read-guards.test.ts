@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { readRevisionedTeamConfig, readTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
+import { teamReadConfig, teamReadManifest } from '../team-ops.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import type { TeamConfig } from '../types.js';
 
@@ -15,6 +16,11 @@ let previousStrictManifestRead: string | undefined;
 const teamName = 'read-guard-team';
 const configPath = () => absPath(cwd, TeamPaths.config(teamName));
 const manifestPath = () => absPath(cwd, TeamPaths.manifest(teamName));
+
+function legacyConfig(): TeamConfig {
+  const { state_revision: _stateRevision, ...legacy } = revisionedConfig(1);
+  return legacy as TeamConfig;
+}
 
 function revisionedConfig(stateRevision: number): TeamConfig {
   return {
@@ -189,6 +195,71 @@ describe('team config reads with corrupt or foreign manifest state', () => {
     writeAt(manifestPath(), JSON.stringify(manifestOnly({ worker_count: -1 })));
 
     await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+  });
+});
+
+describe('persisted config host_boot validation', () => {
+  const invalidHostBoots: Array<[string, unknown]> = [
+    ['host_boot missing machine_id', { hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+    ['host_boot empty machine_id', { machine_id: '', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+    ['host_boot non-string machine_id', { machine_id: 42, hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+    ['host_boot missing hostname', { machine_id: 'machine-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+    ['host_boot empty hostname', { machine_id: 'machine-a', hostname: '', boot_id: 'boot-1', boot_time: 1_000_000 }],
+    ['host_boot non-string hostname', { machine_id: 'machine-a', hostname: null, boot_id: 'boot-1', boot_time: 1_000_000 }],
+    ['host_boot missing boot_id', { machine_id: 'machine-a', hostname: 'host-a', boot_time: 1_000_000 }],
+    ['host_boot empty boot_id', { machine_id: 'machine-a', hostname: 'host-a', boot_id: '', boot_time: 1_000_000 }],
+    ['host_boot non-string boot_id', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 42, boot_time: 1_000_000 }],
+    ['host_boot missing boot_time', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1' }],
+    ['host_boot string boot_time', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: '1000000' }],
+    ['host_boot negative boot_time', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: -1 }],
+    ['host_boot zero boot_time', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 0 }],
+    ['host_boot fractional boot_time', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1.5 }],
+    ['host_boot null', null],
+    ['host_boot array', []],
+  ];
+
+  it.each(invalidHostBoots)('rejects a revisioned config with %s through both monitor readers', async (_label, hostBoot) => {
+    writeAt(configPath(), JSON.stringify({ ...revisionedConfig(1), host_boot: hostBoot }));
+
+    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+    await expect(readRevisionedTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+  });
+
+  it.each(invalidHostBoots)('rejects a legacy saved config with %s through both monitor readers', async (_label, hostBoot) => {
+    writeAt(configPath(), JSON.stringify({ ...legacyConfig(), host_boot: hostBoot }));
+
+    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+    await expect(readRevisionedTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+  });
+
+  it.each(invalidHostBoots)('rejects a manifest-only record with %s through every persisted reader', async (_label, hostBoot) => {
+    writeAt(manifestPath(), JSON.stringify(manifestOnly({ host_boot: hostBoot })));
+
+    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+    await expect(teamReadConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+  });
+
+  it.each(invalidHostBoots)('rejects a malformed manifest host_boot (%s) beside a revisioned config through every reader', async (_label, hostBoot) => {
+    writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
+    writeAt(manifestPath(), JSON.stringify(manifestOnly({ host_boot: hostBoot })));
+
+    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+    await expect(readRevisionedTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+    await expect(teamReadConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+    await expect(teamReadManifest(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+  });
+
+  it.each([
+    ['a valid boot id', { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 }],
+    ['a null boot id', { machine_id: 'ioplatform:UUID-1', hostname: 'mac-a', boot_id: null, boot_time: 1_000_000 }],
+    ['an absent host_boot', undefined],
+  ] as Array<[string, TeamConfig['host_boot']]>)('reads %s through every persisted reader unchanged', async (_label, hostBoot) => {
+    const config = hostBoot === undefined ? revisionedConfig(1) : { ...revisionedConfig(1), host_boot: hostBoot };
+    writeAt(configPath(), JSON.stringify(config));
+
+    expect((await readTeamConfig(teamName, cwd))?.host_boot).toEqual(hostBoot);
+    expect((await readRevisionedTeamConfig(teamName, cwd))?.config.host_boot).toEqual(hostBoot);
+    expect((await teamReadConfig(teamName, cwd))?.host_boot).toEqual(hostBoot);
   });
 });
 

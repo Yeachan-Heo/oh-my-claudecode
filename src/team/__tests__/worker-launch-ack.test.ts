@@ -1241,7 +1241,14 @@ describe('worker launch acknowledgement', () => {
     await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
       kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
       process_group_id: 999_998, written_at: new Date().toISOString() }), 'utf8');
-    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: string | number) => {
+      if (pid < 0 && signal === 0) {
+        const error = new Error('no such process group') as NodeJS.ErrnoException;
+        error.code = 'ESRCH';
+        throw error;
+      }
+      return true;
+    }) as typeof process.kill);
     try {
       await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(true);
       // The identity probe is signal 0; only a termination signal would be a signal sent to the pid.
@@ -1283,6 +1290,65 @@ describe('worker launch acknowledgement', () => {
     await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) + 3_600 })).resolves.toBe(false);
     await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it.runIf(process.platform !== 'win32')('records no previous-boot end while a child remains in the recorded process group', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const leader = spawn(process.execPath, ['-e',
+      `const { spawn } = require('node:child_process');\n`
+      + `const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\n`
+      + `console.log(child.pid); child.unref();`,
+    ], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const groupId = leader.pid!;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        leader.once('error', reject);
+        leader.once('exit', () => resolve());
+      });
+      expect(() => process.kill(-groupId, 0)).not.toThrow();
+      await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+        kind: 'worker_launch_provider_started', pid: groupId, process_start_identity: '1',
+        process_group_id: groupId, written_at: new Date().toISOString() }), 'utf8');
+      // A shifted boot time passes the written_at check, but the live child in the saved group proves cleanup is not verified.
+      await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) + 3_600 })).resolves.toBe(false);
+      await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+      process.kill(-groupId, 'SIGKILL');
+      for (let attempt = 0; attempt < 100; attempt++) {
+        try { process.kill(-groupId, 0); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ESRCH') break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) + 3_600 })).resolves.toBe(true);
+      await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8'))
+        .resolves.toContain('"reason":"previous_boot"');
+    } finally {
+      try { process.kill(-groupId, 'SIGKILL'); } catch { /* already absent */ }
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('records no previous-boot end when the recorded process group cannot be checked', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, written_at: new Date().toISOString() }), 'utf8');
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: string | number) => {
+      if (pid < 0 && signal === 0) {
+        const error = new Error('operation not permitted') as NodeJS.ErrnoException;
+        error.code = 'EPERM';
+        throw error;
+      }
+      return true;
+    }) as typeof process.kill);
+    try {
+      await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(false);
+    } finally {
+      killSpy.mockRestore();
+    }
+    await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it.runIf(process.platform !== 'win32')('records no previous-boot end without a start record or a process group', async () => {

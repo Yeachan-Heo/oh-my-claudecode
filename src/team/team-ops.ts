@@ -460,6 +460,7 @@ export async function teamReadManifest(teamName: string, cwd: string): Promise<T
   const manifestPath = absPath(cwd, TeamPaths.manifest(teamName));
   const manifest = await readJsonSafe<TeamManifestV2>(manifestPath);
   if (!manifest && existsSync(manifestPath)) throw new Error('invalid_persisted_state');
+  if (manifest && manifest.host_boot !== undefined && !isValidTeamHostBoot(manifest.host_boot)) throw new Error('invalid_persisted_state');
   return manifest ? normalizeTeamManifest(manifest) : null;
 }
 
