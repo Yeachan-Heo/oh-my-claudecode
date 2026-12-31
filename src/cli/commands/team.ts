@@ -36,6 +36,8 @@ import { terminalText } from '../../lib/terminal-text.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import type { LocalTeam } from '../../team/local-teams.js';
 import type { TeamClosedBy, TeamHistoryRecord } from '../../team/team-history.js';
+import type { TakeoverTeamResult } from '../../team/team-takeover.js';
+import { resolveHostBashSessionId } from '../../lib/session-id.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const RESERVED_TEAM_SUBCOMMANDS = new Set(['resume', 'logs', 'attach']);
@@ -68,6 +70,7 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
        omc team sleep <team-name> [--json]
        omc team wake <team-name> [--wait <seconds>] [--report] [--json]
+       omc team takeover <team-name> [--confirm <id>] [--json]
        omc team shutdown <team-name> [--force]
        omc team list|ls [--all] [--json]
        omc team show <team-name|instance-id> [--json]
@@ -98,6 +101,10 @@ Sleep: omc team sleep <team-name> stops every worker and keeps tasks, reports an
 Wake: omc team wake <team-name> returns each stopped worker to its conversation, one at a time, and waits up to 100 seconds for the report.
   The wake goes on when this command ends. --report only reads the last report; --wait <seconds> (0-100) sets the wait.
   Exit 0 all workers back, 2 refused, 4 some workers not back or still waking.
+
+Takeover: omc team takeover <team-name> makes this session the team's leader. Its worker panes move into this session's window, or, when the team is asleep, its server is gone or it started on an earlier boot, only the leader is recorded and the next step is omc team wake.
+  Exit 0 taken over, 2 refused, 3 the leader that is alive or unknown must be confirmed with --confirm <first 8 characters of its session id>, 4 some panes could not go back.
+  A session that was replaced cannot start, wake or shut down the team any more.
 
 Worktrees (opt-in): set team.ops.worktreeMode or OMC_TEAM_WORKTREE_MODE=detached|branch to launch workers from .omc/team/<team>/worktrees/<worker>. Status includes workspace/worktree metadata.
 
@@ -1419,6 +1426,7 @@ function sleepWorkerLine(worker: { name: string; stopped: boolean; resumable: bo
 /** `omc team sleep`: stops the workers of a team and keeps its tasks, reports and worktrees. Exit 0 asleep, 2 refused, 4 partly asleep. */
 async function handleTeamSleep(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamSleepArgs(args);
+  if (await refuseFormerLeader(parsed.team, cwd)) return;
   try {
     await sleepTeamCommand(parsed, cwd);
   } catch (error) {
@@ -1469,6 +1477,125 @@ async function sleepTeamCommand(parsed: { team: string; json: boolean }, cwd: st
   }
   if (result.outcome === 'refused') process.exitCode = 2;
   else if (result.outcome === 'partial') process.exitCode = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Team takeover
+// ---------------------------------------------------------------------------
+
+const TEAM_TAKEOVER_USAGE = 'Usage: omc team takeover <team-name> [--confirm <id>] [--json]';
+
+function parseTeamTakeoverArgs(args: string[]): { team: string; confirm: string | undefined; json: boolean } {
+  let team: string | undefined;
+  let confirm: string | undefined;
+  let json = false;
+  const rest = args[Symbol.iterator]();
+  for (let next = rest.next(); !next.done; next = rest.next()) {
+    const arg = next.value;
+    if (arg === '--json') json = true;
+    else if (arg === '--confirm') {
+      const value = rest.next();
+      if (value.done || value.value.startsWith('--') || confirm !== undefined) throw new Error(TEAM_TAKEOVER_USAGE);
+      confirm = value.value;
+    } else if (team === undefined && !arg.startsWith('--')) team = arg;
+    else throw new Error(TEAM_TAKEOVER_USAGE);
+  }
+  if (team === undefined) throw new Error(TEAM_TAKEOVER_USAGE);
+  return { team, confirm, json };
+}
+
+/** The lines that say why a takeover was refused. */
+function takeoverRefusalLines(team: string, result: TakeoverTeamResult): string[] {
+  switch (result.reason) {
+    case 'worker_context':
+      return ['Run this from the leader session, not from a worker session.'];
+    case 'no_session':
+      return ['This command needs the id of the calling Claude session, and the host did not provide one.'];
+    case 'no_tmux_pane':
+      return ['Run this from a claude session inside tmux, so the workers can move to its window.'];
+    case 'tmux_server_mismatch': {
+      const attach = result.attach_to;
+      return [`The team runs in another tmux server. Attach with: tmux -S ${attach?.socket_path ?? '<socket>'} attach -t ${attach?.session ?? '<session>'}, start claude there and run this command again.`];
+    }
+    case 'unsupported_multiplexer':
+      return ['The team runs in cmux or herdr; omc team takeover moves tmux panes only.'];
+    case 'team_mutation_busy':
+      return [`Team "${team}" is changing its workers now. Try again when that change ends.`];
+    default:
+      return [`Team "${team}" was not taken over: ${result.reason ?? 'unknown'}.`];
+  }
+}
+
+/** `omc team takeover`: makes this session the team's leader. Exit 0 taken over, 2 refused, 3 a confirmation is needed, 4 some panes did not go back. */
+async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
+  const parsed = parseTeamTakeoverArgs(args);
+  const workerIdentity = getTeamWorkerIdentityFromEnv();
+  const { takeoverTeam } = await import('../../team/team-takeover.js');
+  const result: TakeoverTeamResult = workerIdentity
+    ? { outcome: 'refused', reason: 'worker_context', moved_panes: [], messages: [], wake_next: false }
+    : await takeoverTeam(parsed.team, cwd, {
+      sessionId: resolveHostBashSessionId(),
+      paneId: ownTmuxPane() ?? null,
+      confirm: parsed.confirm,
+    });
+
+  if (parsed.json) {
+    console.log(JSON.stringify(safeJson({
+      schema_version: '1.0',
+      team: parsed.team,
+      outcome: result.outcome,
+      reason: result.reason ?? null,
+      previous_leader: result.previous_leader ?? null,
+      confirm_token: result.confirm_token ?? null,
+      moved_panes: result.moved_panes,
+      left_panes: result.left_panes ?? [],
+      messages: result.messages.map((message) => ({
+        message_id: message.message_id,
+        from_worker: message.from_worker,
+        created_at: message.created_at,
+        body: message.body,
+      })),
+      next: result.wake_next ? `omc team wake ${parsed.team}` : null,
+    })));
+  } else if (result.outcome === 'taken_over') {
+    printSafe(`Team "${parsed.team}" is led by this session now.`);
+    const previous = result.previous_leader;
+    if (previous?.session_id && previous.state !== 'none' && previous.state !== 'same') {
+      printSafe(`Previous leader: ${previous.session_id.slice(0, 8)} (${previous.state}).`);
+    }
+    if (result.moved_panes.length > 0) printSafe(`Moved ${result.moved_panes.length} worker pane(s) into this window: ${result.moved_panes.join(', ')}.`);
+    if (result.messages.length > 0) {
+      printSafe(`Undelivered leader messages (newest ${result.messages.length}; they are not marked read):`);
+      for (const message of result.messages) printSafe(`  ${message.from_worker}  ${message.created_at}  ${message.body}`);
+    }
+    if (result.wake_next) printSafe(`Next: omc team wake ${parsed.team}`);
+  } else if (result.outcome === 'confirm_required') {
+    const state = result.previous_leader?.state === 'alive' ? 'alive' : 'unknown';
+    const session = result.previous_leader?.session_id?.slice(0, 8) ?? 'unknown';
+    printSafe(`Team "${parsed.team}" is led by session ${session} (${state}). Two leaders would give conflicting orders.`);
+    printSafe('Ask the user which session should lead. If the user chooses this one, run:');
+    printSafe(`omc team takeover ${parsed.team} --confirm ${result.confirm_token ?? 'unknown'}`);
+  } else if (result.outcome === 'panes_moved_partially') {
+    printSafe(`Some worker panes are not in this window and could not go back: ${(result.left_panes ?? []).join(', ')}.`);
+    printSafe(`Run omc team takeover ${parsed.team} again to finish the takeover.`);
+  } else {
+    for (const line of takeoverRefusalLines(parsed.team, result)) console.error(line);
+  }
+  if (result.outcome === 'taken_over') process.exitCode = 0;
+  else if (result.outcome === 'confirm_required') process.exitCode = 3;
+  else if (result.outcome === 'panes_moved_partially') process.exitCode = 4;
+  else process.exitCode = 2;
+}
+
+/**
+ * A session that a takeover replaced may not sleep, wake or shut down the team. Prints the refusal and returns true when this session is one.
+ */
+async function refuseFormerLeader(team: string, cwd: string): Promise<boolean> {
+  const { isFormerLeaderSession, leaderMovedMessage } = await import('../../team/team-takeover.js');
+  if (!(await isFormerLeaderSession(team, cwd, resolveHostBashSessionId()))) return false;
+  console.error(leaderMovedMessage(team));
+  process.exitCode = 2;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1730,6 +1857,7 @@ function emitWake(parsed: TeamWakeArgs, output: WakeOutput): void {
  */
 async function handleTeamWake(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamWakeArgs(args);
+  if (await refuseFormerLeader(parsed.team, cwd)) return;
   try {
     await wakeTeamCommand(parsed, cwd);
   } catch (error) {
@@ -2185,6 +2313,17 @@ export async function teamCommand(args: string[]): Promise<void> {
     return;
   }
 
+  // omc team takeover <team-name> [--confirm <id>] [--json]
+  if (subcommand === 'takeover') {
+    try {
+      await handleTeamTakeover(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   // omc team shutdown <team-name> [--force]
   if (subcommand === 'shutdown') {
     const nameOrFlag = args.filter(a => !a.startsWith('--'));
@@ -2192,6 +2331,7 @@ export async function teamCommand(args: string[]): Promise<void> {
     if (!name) throw new Error('Usage: omc team shutdown <team-name> [--force]');
     const force = args.includes('--force');
     try {
+      if (await refuseFormerLeader(name, cwd)) return;
       await handleTeamShutdown(name, cwd, force);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));

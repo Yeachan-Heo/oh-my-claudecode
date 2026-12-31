@@ -1079,6 +1079,14 @@ delegating instance-bound shutdown.
 Tmux effects require the original socket and precise server process identity;
 reused pane IDs after a server restart do not grant ownership.
 
+`omc team takeover <team-name> [--confirm <id>] [--json]` makes the calling session the team's leader after its leader session is lost, for example after `/clear` or a crash. The caller's id comes from the host (`resolveHostBashSessionId()`), and its tmux pane is `TMUX_PANE`, unless the session runs in a borrowed pane (`CLAUDE_JOB_DIR` set), where the pane is none. The takeover runs under the team's lifecycle lock and is refused while a team change is in progress (`team_mutation_busy`), for a cmux or herdr team (`unsupported_multiplexer`), for a session that is not in a tmux pane when the team is awake on a live server (`no_tmux_pane`), and for a team on another tmux server than the caller's (`tmux_server_mismatch`, with the `tmux -S <socket> attach -t <session>` command to run). A refused takeover changes nothing in the config.
+
+When the team is awake on the caller's server, its worker panes are moved into the caller's window: the first beside the caller's pane, each next one below the previous one, the layout tiled after each. A pane already in that window is skipped, so an interrupted takeover can be repeated. If a move fails, the moved panes go back beside the team's old leader pane; if that pane is gone, the result is `panes_moved_partially` and the command is repeated. When the team is asleep, its server is dead, or it started on an earlier boot, no pane moves: only the leader session, the leader process and `former_leaders` change, and the next step is `omc team wake <team-name>`.
+
+A takeover of a team whose previous leader may still be alive (or whose leader process is unknown) needs `--confirm <first 8 characters of that session id>`, or `--confirm unknown` when no session id was recorded; without it the command exits 3 and names the leader. Exit codes: 0 taken over, 2 refused, 3 confirmation required, 4 some panes did not go back. The result lists the previous leader's state and up to 20 undelivered `leader-fixed` messages; they are not marked read.
+
+A session that a takeover replaced is cut off from writes to the team: `create-task`, `update-task`, `write-worker-inbox`, `recover-worker`, and `send-message` or `broadcast` with `from_worker: leader-fixed` return `leader_moved`, and `omc team sleep`, `wake` and `shutdown` refuse it. Reads stay open. A call without a session id works as before; that is the limit of this protection.
+
 Native team worker worktrees are an opt-in/config-gated runtime-v2 rollout. See [Native Team Worktree Mode](TEAM-WORKTREE-MODE.md) for the worktree path contract, canonical `OMC_TEAM_STATE_ROOT` behavior, status fields, and dirty-worktree cleanup policy.
 
 Topology behavior:
@@ -3163,6 +3171,7 @@ OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command 
 omc team status <team-name>          # Inspect a running team job
 omc team sleep <team-name> [--json]   # Stop every worker; tasks, reports and worktrees are kept and the conversations stay resumable (exit 0 asleep, 2 refused, 4 partly asleep)
 omc team wake <team-name> [--wait <seconds>] [--report] [--json]   # Return the stopped workers to their conversations, one at a time; waits up to 100 s for the report (exit 0 all back, 2 refused, 4 some not back or still waking); `--report` only reads the last saved wake report and starts no wake
+omc team takeover <team-name> [--confirm <id>] [--json]   # Make this session the leader after the leader session is lost; worker panes move into this window, or only the leader is recorded when the team sleeps (exit 0 taken over, 2 refused, 3 confirm the live leader, 4 some panes did not go back)
 omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]   # What a worker did, from its conversation or its panel; the last line gives the cursor for the next read
 omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
 omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team
