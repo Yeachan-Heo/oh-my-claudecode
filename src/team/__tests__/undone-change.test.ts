@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { movesLinesOf, remerge } from '../undone-change.js';
+import { editsPlaceOf, movesLinesOf, remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
@@ -191,6 +191,32 @@ describe('remerge', () => {
     const objects = git('count-objects', '-v');
     expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe('altered');
     expect(git('count-objects', '-v')).toBe(objects);
+  });
+
+  it.each([
+    ['restores', '1'.repeat(40), false],
+    ['keeps', '2'.repeat(40), true],
+  ])('judges a dropped submodule update the worker renamed and %s', (_name, pointer, expected) => {
+    const point = (sha: string): void => {
+      git('update-index', '--add', '--cacheinfo', `160000,${sha},module`);
+      git('commit', '-q', '-m', 'point');
+    };
+    point('1'.repeat(40));
+    base = git('rev-parse', 'HEAD');
+    point('2'.repeat(40));
+    const dropped = git('rev-parse', 'HEAD');
+    point('1'.repeat(40));
+    const restored = git('rev-parse', 'HEAD');
+    git('checkout', '-q', '-b', 'worker', restored);
+    git('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},module2`);
+    git('update-index', '--force-remove', 'module');
+    git('commit', '-q', '-m', 'rename');
+    if (pointer !== '1'.repeat(40)) {
+      git('update-index', '--add', '--cacheinfo', `160000,${pointer},module2`);
+      git('commit', '-q', '-m', 'keep');
+    }
+    const tip = git('rev-parse', 'HEAD');
+    expect(editsPlaceOf(repo, dropped, restored, base, tip)).toBe(expected);
   });
 
   describe('movesLinesOf', () => {

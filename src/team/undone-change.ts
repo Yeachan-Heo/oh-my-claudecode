@@ -11,6 +11,9 @@ interface Side { mode: string; sha: string }
 /** The mode Git gives for the side of a change that does not have the file. */
 const NO_FILE = '000000';
 
+/** A gitlink names a commit of another repository, not blob content in this one. */
+const GITLINK_MODE = '160000';
+
 /** What merging a change again does: nothing, alter something without a conflict, or only conflict. */
 export type RemergeResult = 'same' | 'altered' | 'conflict';
 
@@ -362,6 +365,13 @@ function blobHunksOf(repoRoot: string, from: string, to: string): Place[] {
   ).toString('utf-8'));
 }
 
+/** The same between two entries, comparing gitlinks by the commit ids they name since their objects live elsewhere. */
+function entryHunksOf(repoRoot: string, from: Side, to: Side): Place[] {
+  if (from.mode !== GITLINK_MODE && to.mode !== GITLINK_MODE) return blobHunksOf(repoRoot, from.sha, to.sha);
+  if (from.mode !== GITLINK_MODE || to.mode !== GITLINK_MODE || from.sha === to.sha) return [];
+  return [{ start: 1, end: 2, added: 1, text: `\n-Subproject commit ${from.sha}\n+Subproject commit ${to.sha}\n` }];
+}
+
 function parseHunks(diff: string): Place[] {
   return diff.split(/^(?=@@ -)/m).slice(1).map((hunk) => {
     const [header, line, removed = '1', added = '1'] = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(hunk)!;
@@ -456,7 +466,7 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     if (!target || target.to.mode === NO_FILE || (!own && hasPath(repoRoot, leaderSha, path))) return false;
     const undone = undoneIn(path);
     return undone.length > 0 && editsHunksOf(repoRoot, leaderSha, tip, path, undone, own
-      ? blobHunksOf(repoRoot, own.from.sha, target.to.sha) : hunksOf(repoRoot, leaderSha, tip, renamed!));
+      ? entryHunksOf(repoRoot, own.from, target.to) : hunksOf(repoRoot, leaderSha, tip, renamed!));
   });
 }
 

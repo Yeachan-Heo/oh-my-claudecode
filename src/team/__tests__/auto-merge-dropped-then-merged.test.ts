@@ -365,6 +365,30 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
+  it('releases a worker after the leader dropped a submodule update and its restoration, when the worker renamed it', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const point = (sha: string): void => {
+      git(config.repoRoot, 'update-index', '--add', '--cacheinfo', `160000,${sha},module`);
+      git(config.repoRoot, 'commit', '-m', 'Move the submodule');
+    };
+    point('1'.repeat(40));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    point('2'.repeat(40));
+    point('1'.repeat(40));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(cwd, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},module2`);
+    git(cwd, 'update-index', '--force-remove', 'module');
+    git(cwd, 'commit', '-m', 'Rename the submodule');
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it('releases a worker that deleted another copy of a line after the leader dropped its removal and restoration', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const duplicate = 'const duplicate = 1;';
