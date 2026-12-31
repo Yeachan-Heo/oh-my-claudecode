@@ -116,7 +116,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       const turn = runAcp(['run', 'stub', '--cwd', cwd, '--task', 'ping']);
-      await waitForLog(log, 'prompt ping');
+      await waitDuring(turn, log, 'prompt ping');
       const before = resolveSessionTarget(cwd);
       const output = await runAcp(['close', '--cwd', cwd]);
 
