@@ -422,6 +422,8 @@ const ESCAPE_CASES: [name: string, content: string, text: string | null][] = [
   ['27 does not end faint', '\x1b[2mhint\x1b[27m hello', null],
   ['27 ends inverse, so a cell before a hint stays', '\x1b[7mh\x1b[27mi\x1b[2m hint\x1b[0m', 'hi'],
   ['22 does not end inverse, so the cursor before a hint is dropped', 'hello \x1b[7m\x1b[22mt\x1b[2mry\x1b[0m', 'hello'],
+  ['an inverse cursor on the last typed character stays', 'hel\x1b[7ml\x1b[0m', 'hell'],
+  ['an inverse cursor on the last typed character stays before padding', 'hel\x1b[7ml\x1b[0m   ', 'hell'],
   ['an OSC title ended by BEL is skipped', 'he\x1b]0;title\x07llo', 'hello'],
   ['an OSC link ended by ESC \\ is skipped', '\x1b]8;;https://example.com\x1b\\hello\x1b]8;;\x1b\\', 'hello'],
   ['a charset designation takes one more character', '\x1b(Bhello\x1b)0', 'hello'],
@@ -430,6 +432,12 @@ const ESCAPE_CASES: [name: string, content: string, text: string | null][] = [
 ];
 
 describe('readPaneInputField other escapes', () => {
+  it.each(['', '   '])('does not take a draft with the cursor on its last character for the draft without it (padding "%s")', (padding) => {
+    const field = readPaneInputField(`${RULE}\n❯ hel\x1b[7ml\x1b[0m${padding}\n${RULE}`);
+    expect(inputFieldIsExactly(field, 'hel')).toBe(false);
+    expect(inputFieldIsExactly(field, 'hell')).toBe(true);
+  });
+
   it.each(ESCAPE_CASES)('%s', (_name, content, text) => {
     const field = readPaneInputField(`${RULE}\n❯ ${content}\n${RULE}`);
     expect(field).toEqual(text === null
