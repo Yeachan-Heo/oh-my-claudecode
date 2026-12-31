@@ -6,7 +6,7 @@
  * when it changes, deleted at end or after silence), the typing action, and the
  * text blocks of the assistant. Time is passed to tick(), so tests drive the clock.
  */
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { textOf } from '../features/session-history-search/slim.js';
 import { getGlobalOmcStateRoot } from '../utils/paths.js';
@@ -103,7 +103,10 @@ interface Pointer {
   turnStartedAt: string;
 }
 
-/** A turn's `.sent` file: its start time, the ids of the blocks sent, and `final` once its final text went out. */
+/**
+ * A turn's `.sent` file: its start time, the ids of the blocks sent, and `final` once the turn ended. It stays until the
+ * session's next start row, so a turn that goes on after its end (another hook blocked Stop) is not answered again.
+ */
 interface SentRecord {
   turnStartedAt: string;
   blockIds: string[];
@@ -150,11 +153,11 @@ interface Turn {
   queuedAt: number;
   /** Ids of the transcript entries read into the queue or sent in this turn. */
   blockIds: Set<string>;
-  /** Start time of the turn being read: the pointer's, then the start row's once a start row is applied. */
+  /** Start time of the turn: the start row's, or the `.sent` file's when the read holds no start row (see resumeSent). */
   turnStartedAt: string;
   /** Ids of the blocks sent in this turn, as the `.sent` file records them. */
   sentIds: string[];
-  /** The `.sent` file says the turn's final text went out, so the turn is not answered again. */
+  /** The turn ended and was answered (`.sent` says `final`), so it is not answered again. */
   final: boolean;
 }
 
@@ -177,8 +180,20 @@ function readSent(path: string): SentRecord | null {
   }
 }
 
+/** Writes the `.sent` file through a temporary file, so a restart never reads half of it. */
 function writeSent(path: string, sent: SentRecord): void {
-  writeFileSync(path, JSON.stringify(sent), { mode: 0o600 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(sent), { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+/** Deletes a file; a file that is already gone is not an error. */
+function unlinkIfExists(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // Already gone.
+  }
 }
 
 function readPointer(pointerPath: string): Pointer | null {
@@ -348,16 +363,15 @@ export class ChannelStream {
 
   private discover(now: number): void {
     if (!existsSync(this.pointerDir)) return;
-    for (const name of readdirSync(this.pointerDir)) {
+    const names = readdirSync(this.pointerDir);
+    this.sweepSent(names);
+    for (const name of names) {
       if (!name.endsWith('.json')) continue;
       const sessionId = name.slice(0, -'.json'.length);
       if (this.turns.has(sessionId)) continue;
       const pointerPath = join(this.pointerDir, name);
       const pointer = readPointer(pointerPath);
       if (!pointer) continue;
-      // The `.sent` file counts only for the turn the pointer names.
-      const sent = readSent(sentPathOf(pointerPath));
-      const current = sent && sent.turnStartedAt === pointer.turnStartedAt ? sent : null;
       this.turns.set(sessionId, {
         sessionId,
         pointerPath,
@@ -377,12 +391,46 @@ export class ChannelStream {
         nextTranscriptAt: now,
         queue: [],
         queuedAt: now,
-        blockIds: new Set(current?.blockIds),
+        blockIds: new Set(),
         turnStartedAt: pointer.turnStartedAt,
-        sentIds: [...(current?.blockIds ?? [])],
-        final: current?.final === true,
+        sentIds: [],
+        final: false,
       });
     }
+  }
+
+  /**
+   * Deletes the `.sent` files of sessions with no pointer, once they are LATE_REPLY_MS old: nothing reads them after that.
+   * A session with a turn in memory keeps its file.
+   */
+  private sweepSent(names: readonly string[]): void {
+    const pointed = new Set(names.filter((name) => name.endsWith('.json')).map((name) => name.slice(0, -'.json'.length)));
+    for (const name of names) {
+      if (!name.endsWith('.sent')) continue;
+      const sessionId = name.slice(0, -'.sent'.length);
+      if (pointed.has(sessionId) || this.turns.has(sessionId)) continue;
+      const path = join(this.pointerDir, name);
+      try {
+        if (Date.now() - statSync(path).mtimeMs >= LATE_REPLY_MS) unlinkSync(path);
+      } catch {
+        // Removed by someone else meanwhile.
+      }
+    }
+  }
+
+  /**
+   * Takes the `.sent` file of the turn the first read begins with. The turn is the one its start row names: the pointer's time is
+   * not used, since a tool row written after the turn ended gives the pointer a time of its own. A read with no start row takes
+   * the file as it is.
+   */
+  private resumeSent(turn: Turn, rows: readonly ProgressRow[]): void {
+    const sent = readSent(sentPathOf(turn.pointerPath));
+    const start = rows.find((row) => row.kind === 'start');
+    if (sent === null || (start !== undefined && sent.turnStartedAt !== (start.ts ?? ''))) return;
+    turn.turnStartedAt = sent.turnStartedAt;
+    turn.blockIds = new Set(sent.blockIds);
+    turn.sentIds = [...sent.blockIds];
+    turn.final = sent.final === true;
   }
 
   private async advance(turn: Turn, now: number): Promise<void> {
@@ -398,17 +446,19 @@ export class ChannelStream {
       return;
     }
     const rows = readNewRows(turn);
+    if (first) this.resumeSent(turn, rows);
     const finish = first ? rows.find((row) => row.kind === 'end' || row.kind === 'error') : undefined;
     if (finish) {
-      // The turn ended before the daemon first saw it (the daemon was down, or the turn was short). It is answered only when
-      // answersLateTurn says so; otherwise only its pointer is cleared, and nothing is sent.
+      // The turn ended before the daemon first saw it (the daemon was down, or the turn was short), or it was answered already.
+      // It is answered only when answersLateTurn says so; otherwise only its pointer is cleared, and nothing is sent.
       if (!this.answersLateTurn(turn, finish)) {
         this.turns.delete(turn.sessionId);
         this.removePointer(turn);
         return;
       }
     } else if (first && progressIdle(turn)) {
-      // No progress write for TYPING_SILENCE_MS: a turn left over from a dead session. Its pointer is cleared; nothing is sent.
+      // No progress write for TYPING_SILENCE_MS: a turn left over from a dead session, or a long tool. Its pointer is cleared and its
+      // `.sent` file stays, so when the turn goes on the blocks already sent are not sent again; nothing is sent now.
       this.turns.delete(turn.sessionId);
       this.removePointer(turn);
       return;
@@ -431,6 +481,8 @@ export class ChannelStream {
     // An error keeps the draft in the chat; a reply to it still reaches the pane.
     if (turn.ended !== 'error') await this.closeDrafts(turn);
     await this.finishBlocks(turn, now);
+    // The turn is final in its `.sent` file even without a final text; the file stays until the session's next start row.
+    if (!turn.final) this.recordSent(turn, [], true);
     this.turns.delete(turn.sessionId);
     this.removePointer(turn);
   }
@@ -685,14 +737,17 @@ export class ChannelStream {
   private recordSent(turn: Turn, ids: string[], final: boolean): void {
     turn.sentIds.push(...ids);
     const record: SentRecord = { turnStartedAt: turn.turnStartedAt, blockIds: turn.sentIds };
-    if (final) record.final = true;
+    if (final) {
+      record.final = true;
+      turn.final = true;
+    }
     writeSent(sentPathOf(turn.pointerPath), record);
   }
 
   /**
    * Whether a turn the daemon first sees finished is still answered with its text blocks and final text. That changes what a
-   * restart sends, so it is on only with the chat queue switch (OMC_NOTIFY_OUTBOX). A turn whose final text already went out
-   * is not answered again. An end row is answered up to LATE_REPLY_MS after it was written; an error row only when it came
+   * restart sends, so it is on only with the chat queue switch (OMC_NOTIFY_OUTBOX). A turn that already ended (`final` in its
+   * `.sent` file) is not answered again. An end row is answered up to LATE_REPLY_MS after it was written; an error row only when it came
    * after this stream started, since an earlier error is left to its alert.
    */
   private answersLateTurn(turn: Turn, finish: ProgressRow): boolean {
@@ -719,22 +774,21 @@ export class ChannelStream {
     }
   }
 
-  /** Removes the pointer only while it still names this turn; a newer turn may have written its own. */
+  /**
+   * Removes the pointer only while it still names this turn: the start time of its start row, or the time the pointer had when
+   * the turn was found. A newer turn writes its own time, so its pointer stays. The `.sent` file stays (see recordSent).
+   */
   private removePointer(turn: Turn): void {
     const current = readPointer(turn.pointerPath);
-    if (current?.turnStartedAt !== turn.turnStartedAt) return;
-    this.dropPointer(turn.pointerPath);
+    if (current === null) return;
+    if (current.turnStartedAt !== turn.turnStartedAt && current.turnStartedAt !== turn.pointer.turnStartedAt) return;
+    unlinkIfExists(turn.pointerPath);
   }
 
-  /** Deletes a pointer file and the turn's `.sent` file; a file that is already gone is not an error. */
+  /** Deletes a pointer file and the turn's `.sent` file, for a session that turned off-record. */
   private dropPointer(pointerPath: string): void {
-    for (const path of [pointerPath, sentPathOf(pointerPath)]) {
-      try {
-        unlinkSync(path);
-      } catch {
-        // Already gone.
-      }
-    }
+    unlinkIfExists(pointerPath);
+    unlinkIfExists(sentPathOf(pointerPath));
   }
 }
 

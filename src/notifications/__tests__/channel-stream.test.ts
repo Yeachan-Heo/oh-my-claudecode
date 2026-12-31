@@ -857,6 +857,93 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(existsSync(pointerPath('fin'))).toBe(false);
   });
 
+  it('does not answer a turn again when a tool row comes after its end, and sends its text once', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'tail', 0);
+    await feed(stream, 'Stop', 'tail', 1000, { last_assistant_message: 'done' });
+    expect(sentMessages()).toEqual(['done']);
+    expect(existsSync(pointerPath('tail'))).toBe(false);
+    expect(JSON.parse(readFileSync(sentPath('tail'), 'utf8')).final).toBe(true);
+
+    // Another hook blocked Stop, so the turn goes on: its tool row writes a pointer with the row's time.
+    await stream.tick(1500);
+    recordChannelStreamRow('PostToolUse', { session_id: 'tail', cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
+    await stream.tick(2000);
+    await stream.tick(2500);
+    expect(sentMessages()).toEqual(['done']);
+    expect(existsSync(pointerPath('tail'))).toBe(false);
+  });
+
+  it('records a turn final in its .sent file when the end row has no text, and sends nothing', async () => {
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'notext', 0);
+    await feed(stream, 'Stop', 'notext', 1000);
+    expect(count('sendMessage')).toBe(0);
+    expect(JSON.parse(readFileSync(sentPath('notext'), 'utf8'))).toEqual({ turnStartedAt: expect.any(String), blockIds: [], final: true });
+    expect(readdirSync(join(process.env.OMC_HOME as string, 'state', 'channel-stream')).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('after a restart in a long tool, does not send again the blocks the first stream sent', async () => {
+    const transcript = join(base, 'idle.jsonl');
+    const first = blocksStream();
+    await feed(first, 'UserPromptSubmit', 'idle1', 0, { transcript_path: transcript });
+    appendAssistant(transcript, 'idle-a', blockText);
+    await first.tick(1000);
+    appendAssistant(transcript, 'idle-b', blockTwo);
+    await first.tick(2000);
+    await first.tick(3000);
+    expect(sentMessages()).toEqual([blockText]);
+
+    // The tool runs past the progress silence limit, and the daemon restarts meanwhile: the pointer goes, the .sent file stays.
+    const progressPath = JSON.parse(readFileSync(pointerPath('idle1'), 'utf8')).progressPath as string;
+    const silent = new Date(Date.now() - TYPING_SILENCE_MS - 60_000);
+    utimesSync(progressPath, silent, silent);
+    const second = blocksStream();
+    await second.tick(3500);
+    expect(existsSync(pointerPath('idle1'))).toBe(false);
+    expect(existsSync(sentPath('idle1'))).toBe(true);
+
+    // The tool ends; its row writes a pointer with the row's time, not the turn's start time.
+    recordChannelStreamRow('PostToolUse', { session_id: 'idle1', cwd: proj, tool_name: 'Bash', tool_input: { command: 'make' } }, proj);
+    await second.tick(4000);
+    await second.tick(5000);
+    expect(sentMessages()).toEqual([blockText]);
+
+    await feed(second, 'Stop', 'idle1', 6000, { last_assistant_message: blockTwo });
+    expect(sentMessages()).toEqual([blockText, blockTwo]);
+  });
+
+  it('answers a new turn after its start row, though the turn before it was answered', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'again', 0);
+    await feed(stream, 'Stop', 'again', 1000, { last_assistant_message: 'first' });
+    await feed(stream, 'PostToolUse', 'again', 1500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    // A later millisecond, so the second turn's start time differs from the first's.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await feed(stream, 'UserPromptSubmit', 'again', 2000);
+    await feed(stream, 'Stop', 'again', 3000, { last_assistant_message: 'second' });
+    expect(sentMessages()).toEqual(['first', 'second']);
+    expect(existsSync(pointerPath('again'))).toBe(false);
+  });
+
+  it('deletes the .sent file of a session with no pointer once it is an hour old, and keeps a newer one', async () => {
+    const stream = blocksStream();
+    const dir = join(process.env.OMC_HOME as string, 'state', 'channel-stream');
+    mkdirSync(dir, { recursive: true });
+    const orphan = join(dir, 'gone.sent');
+    const fresh = join(dir, 'fresh.sent');
+    const record = JSON.stringify({ turnStartedAt: '2026-12-31T10:00:00.000Z', blockIds: [], final: true });
+    writeFileSync(orphan, record);
+    writeFileSync(fresh, record);
+    const hourAgo = new Date(Date.now() - 60 * 60 * 1000 - 60_000);
+    utimesSync(orphan, hourAgo, hourAgo);
+    await stream.tick(0);
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+  });
+
   it('sends nothing for a turn whose error row is older than the stream, and clears its pointer', async () => {
     process.env.OMC_NOTIFY_OUTBOX = '1';
     recordChannelStreamRow('UserPromptSubmit', { session_id: 'err0', cwd: proj }, proj);
