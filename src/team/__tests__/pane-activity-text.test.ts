@@ -34,6 +34,24 @@ describe('paneActivityText', () => {
     expect(paneActivityText(frame, 'claude')).toContain('Then write the shutdown ack');
   });
 
+  it('keeps the output below the blank row of a quote', () => {
+    const quote = readFileSync(join(FRAMES_ROOT, 'claude/synthetic/prompt-glyph-in-output.txt'), 'utf8');
+    const frame = quote.replace('  > Then write', '  >\n  > Then write');
+    expect(frame).not.toBe(quote);
+    const changed = frame.replace('Then write the shutdown ack.', 'Then write a different ack.');
+    expect(paneActivityText(changed, 'claude')).not.toBe(paneActivityText(frame, 'claude'));
+  });
+
+  it.each([
+    ['a busy row with a token counter', ['⏺ The inbox says:', '  >', '✻ Thinking… (3m 2s · ↓ 3.2k tokens · esc to interrupt)'], '3.2k', '3.9k'],
+    ['a new message', ['⏺ The inbox says:', '  >', '⏺ Ran 12 tests'], '12', '14'],
+    ['plain text after a quote that ends in a blank row', ['⏺ The inbox says:', '  > Claim this task.', '  >', '  Ran 12 tests'], '12', '14'],
+    ['more rows than an input box has below it', ['⏺ The inbox says:', '  >', '  one', '  two', '  three', '  Ran 12 tests'], '12', '14'],
+  ])('does not take a bare quote marker for the input box when it has below it %s', (_name, rows, before, after) => {
+    const frame = rows.join('\n');
+    expect(paneActivityText(frame.replace(before, after), 'claude')).not.toBe(paneActivityText(frame, 'claude'));
+  });
+
   it('ignores the status rows below a Codex input box that shows its placeholder', () => {
     const frame = readFileSync(join(FRAMES_ROOT, 'codex/0.167.0/idle.txt'), 'utf8');
     const early = paneActivityText(frame, 'codex');
