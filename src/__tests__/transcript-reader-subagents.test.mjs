@@ -1,3 +1,4 @@
+/* global process */
 // Subagent transcripts in the transcript reader: which files listTranscripts lists with includeSubagents, that links and folder
 // loops cannot hang the listing, and that the owner-prompt export still counts only the owner's own prompts.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
