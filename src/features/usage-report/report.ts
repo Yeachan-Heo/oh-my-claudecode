@@ -1,4 +1,4 @@
-import { costOf, loadPricing, pricesFor, type PriceTable, type UsageRow } from '../../../scripts/lib/usage-ledger.mjs';
+import { costOf, loadPricing, priceOf, pricesFor, type ModelPrice, type PriceTable, type UsageRow } from '../../../scripts/lib/usage-ledger.mjs';
 import type { UsageEvent } from './codex-usage.js';
 import { projectOf, type UsageCollection } from './collect.js';
 
@@ -8,6 +8,10 @@ export type ReportField = (typeof REPORT_FIELDS)[number];
 
 const UNKNOWN = '(unknown)';
 const NO_MODEL = '(no model)';
+
+/** The rates of a price that a row can need, named as the pricing file names them (cacheWrite5m falls back to cacheWrite). */
+const RATE_NAMES = ['input', 'output', 'cacheWrite', 'cacheRead'] as const;
+export type RateName = (typeof RATE_NAMES)[number];
 
 /** Token sums and cost of a group. costUsd is null when no row of the group has a price; unpricedTokens counts the rows left out of it. */
 export interface Amounts {
@@ -29,8 +33,8 @@ export interface UsageReport {
   by: ReportField[];
   rows: ReportRow[];
   total: Amounts;
-  /** The models of the rows without a price, with the tokens of those rows. */
-  unpricedModels: { model: string; tokens: number }[];
+  /** The models of the rows without a price: the tokens of those rows, and the rates the price lacks (null when the model has no price at all). */
+  unpricedModels: { model: string; tokens: number; rates: RateName[] | null }[];
   undated: UsageCollection['undated'];
   notRead: number;
 }
@@ -71,7 +75,7 @@ export function reportOf(collection: UsageCollection, options: ReportOptions): U
   const projects = new Map<string, string>();
   const groups = new Map<string, ReportRow>();
   const total = amountsOf();
-  const unpriced = new Map<string, number>();
+  const unpriced = new Map<string, { tokens: number; priced: boolean; rates: Set<RateName> }>();
 
   for (const event of collection.events) {
     const project = projectLabelOf(event, projects);
@@ -88,7 +92,13 @@ export function reportOf(collection: UsageCollection, options: ReportOptions): U
     const cost = costOf(usageRowOf(event), options.prices);
     addEvent(row, event, cost);
     addEvent(total, event, cost);
-    if (cost === null) unpriced.set(labels.model, (unpriced.get(labels.model) ?? 0) + tokensOf(event));
+    if (cost === null) {
+      const missing = missingRatesOf(event, options.prices);
+      const entry = unpriced.get(labels.model) ?? { tokens: 0, priced: missing !== null, rates: new Set<RateName>() };
+      entry.tokens += tokensOf(event);
+      for (const rate of missing ?? []) entry.rates.add(rate);
+      unpriced.set(labels.model, entry);
+    }
   }
 
   const rows = [...groups.values()].sort((a, b) => compareRows(a, b, options.by));
@@ -97,7 +107,11 @@ export function reportOf(collection: UsageCollection, options: ReportOptions): U
     by: options.by,
     rows,
     total,
-    unpricedModels: [...unpriced].map(([model, tokens]) => ({ model, tokens })),
+    unpricedModels: [...unpriced].map(([model, entry]) => ({
+      model,
+      tokens: entry.tokens,
+      rates: entry.priced ? RATE_NAMES.filter((rate) => entry.rates.has(rate)) : null,
+    })),
     undated: collection.undated,
     notRead: collection.notRead,
   };
@@ -110,8 +124,8 @@ export function renderReport(report: UsageReport): string {
   }
   const lines = tableOf(report);
   lines.push('', 'List prices, not a bill.');
-  for (const { model, tokens } of report.unpricedModels) {
-    lines.push(`No price for: ${model} (${tokens} tokens). Add it to OMC_PRICING_FILE.`);
+  for (const { model, tokens, rates } of report.unpricedModels) {
+    lines.push(unpricedLineOf(model, tokens, rates));
   }
   lines.push('Not counted: agents other than Claude Code and Codex, Claude calls that keep no session (such as omc cron wake calls), and work done on other computers.');
   lines.push(...notesOf(report));
@@ -141,6 +155,14 @@ function amountCells(amounts: Amounts): string[] {
 function costCell(amounts: Amounts): string {
   if (amounts.costUsd === null) return 'no price';
   return amounts.unpricedTokens > 0 ? `${usdText(amounts.costUsd)} + unpriced` : usdText(amounts.costUsd);
+}
+
+// The note of a model without a price: the rates its pricing file entry lacks, or that it has no entry, or that no row names a model.
+function unpricedLineOf(model: string, tokens: number, rates: RateName[] | null): string {
+  const head = `No price for: ${model} (${tokens} tokens).`;
+  if (model === NO_MODEL) return `${head} These rows name no model, so no pricing file can price them.`;
+  if (rates === null) return `${head} Add it to OMC_PRICING_FILE.`;
+  return `${head} OMC_PRICING_FILE needs these rates for ${model}: ${rates.join(', ')}.`;
 }
 
 function notesOf(report: UsageReport): string[] {
@@ -190,6 +212,26 @@ function localDay(ms: number): string {
   const date = new Date(ms);
   const twoDigits = (value: number): string => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`;
+}
+
+// The rates a row needs that its model lacks, in RATE_NAMES order: the same buckets and rate choice as costOf. Null when the model has no price.
+function missingRatesOf(event: UsageEvent, prices: PriceTable): RateName[] | null {
+  const price = priceOf(event.model, prices);
+  if (price === null) return null;
+  const prompt = event.input + event.cacheCreation + event.cacheRead;
+  const rates: ModelPrice = price.over && prompt > price.over.threshold ? price.over : price;
+  const write5m = Math.min(event.cacheCreation5m, event.cacheCreation);
+  const missing: RateName[] = [];
+  if (event.input > 0 && !isRate(rates.input)) missing.push('input');
+  if (event.output > 0 && !isRate(rates.output)) missing.push('output');
+  const writeMissing = event.cacheCreation - write5m > 0 && !isRate(rates.cacheWrite);
+  if (writeMissing || (write5m > 0 && !isRate(rates.cacheWrite5m ?? rates.cacheWrite))) missing.push('cacheWrite');
+  if (event.cacheRead > 0 && !isRate(rates.cacheRead)) missing.push('cacheRead');
+  return missing;
+}
+
+function isRate(rate: number | undefined): boolean {
+  return typeof rate === 'number' && rate >= 0;
 }
 
 function usageRowOf(event: UsageEvent): UsageRow {

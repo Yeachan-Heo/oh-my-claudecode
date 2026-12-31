@@ -170,6 +170,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_PROFILES_DIR`         | `$XDG_CONFIG_HOME/claude-omc/profiles` | Root directory of the `omc profile` config directories (see [Profiles](#profiles-omc-profile)) |
 | `OMC_BRIDGE_SCRIPT`        | _(auto-detected)_    | Path to the Python bridge script                                                                                                                                                                                                                                            |
 | `OMC_MODEL_COST`           | `0` (off)            | Set to `1` to enable `omc model-cost`, the cost per model from CodexBar cost reports                                                                                                                                                                                         |
+| `OMC_USAGE_REPORT`         | `0` (off)            | Set to `1` to enable `omc usage`, the token use and list-price cost by day, project, worktree, agent or model |
 | `OMC_PARALLEL_EXECUTION`   | `true`               | Retired: it changes no agent. The config loader copies it into `features.parallelExecution`, which only the deprecated `omc info` command prints. Use `permissions.maxBackgroundTasks` instead (plugin only; it limits background calls, not foreground agents). |
 | `OMC_CODEX_DEFAULT_MODEL`  | _(provider default)_ | Default model for Codex CLI workers                                                                                                                                                                                                                                         |
 | `OMC_SECRET_HINT`          | `0`                  | Set to `1` to print the secret scanner hint of deepinit (Step 6) and the doctor (Step 9); unset or `0` prints nothing. The hint is printed by `scripts/omc-doctor.mjs secret-scan-hint` only when the repository shows no trace of a scanner (`.pre-commit-config.yaml`, git hooks, `.secrets.baseline`, `.gitleaks.toml`, husky or lefthook). |
@@ -1249,6 +1250,26 @@ omc session export <id> --format md --out session.md
 - `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
 - `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
+
+### `omc usage`
+
+```bash
+omc usage [--since <duration|date>] [--by <fields>] [--project <path>] [--json]
+omc usage --since 30d --by project,model
+```
+
+- Off unless `OMC_USAGE_REPORT=1` is set where `omc` runs; without it the command is not registered.
+- Reads the Claude Code transcripts, subagent transcripts included, under the Claude config directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`); the Codex rollouts under `CODEX_HOME` (else `~/.codex`); and the config directories of your team accounts.
+- `--since` (default `7d`): a duration in `m`, `h`, `d` or `w` (`90m`, `24h`, `7d`, `2w`), or a date or time that `Date.parse` reads (`2026-12-01`). Other values exit 2.
+- `--by` (default `day,project,agent`): one or more of `day`, `project`, `worktree`, `agent` and `model`, comma-separated, each once, in the order given. Another name exits 2. `project` is the main repository of the working directory (for a git worktree, the repository it was made from); `worktree` is the working directory itself. A row with no working directory is `(unknown)`, and a row with no model is `(no model)`. When `day` is a field, rows sort by day, newest first; then by total tokens, most first.
+- `--project <path>`: counts only the project that this directory belongs to. The directory need not be the project root.
+- `--json`: prints the report as JSON instead of the table. It has `since`, `by`, `rows`, `total`, `unpricedModels`, `undated` and `notRead`; each row has its fields, `input`, `output`, `cacheCreation`, `cacheRead`, `total`, `costUsd` (`null` when no row of the group has a price) and `unpricedTokens`.
+- The table has the INPUT, OUTPUT, CACHE WRITE, CACHE READ, COST and TOTAL columns, and a Total row. `TOTAL` is the sum of the four token columns. COST reads `no price` when no row of the group has a price, and `$x + unpriced` when some rows have none. An amount below `$0.0001` reads `<$0.0001`. Each row is priced on its own.
+- `OMC_PRICING_FILE` is a JSON object that maps a model id to its prices per million tokens: `input`, `output`, `cacheWrite` and `cacheRead`, with `cacheWrite5m` optional (`cacheWrite` is its fallback). It adds to the bundled table: a model the file does not name keeps its bundled price, and a model it names takes the file's price. A file of Codex prices therefore keeps the Claude prices. An unreadable or malformed file exits 2.
+- Exit codes: 0 when the report prints, an empty window included (`No usage since <day>.`); 2 for a bad `--since`, `--by` or `OMC_PRICING_FILE`. Warnings about files that cannot be read go to stderr and keep the exit code at 0.
+- The costs are list prices, not a bill.
+- Not counted: agents other than Claude Code and Codex; Claude calls that keep no session, such as the wake-up calls of `omc cron`; and work done on other computers. Rows without a readable time are left out, and a note gives their count and tokens. Compressed Codex rollouts (`.zst`) are not read, and a note gives their count.
+- The report keeps a copy of the rows it read for each transcript under the global OMC state folder (`usage-report/v1`), together with the worktree registry, so a later run reads only the transcripts that changed.
 
 ### `omc memory inbox` and `omc memory recall-log`
 

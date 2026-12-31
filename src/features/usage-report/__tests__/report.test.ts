@@ -98,7 +98,25 @@ describe('reportOf', () => {
     expect(report.rows[0].costUsd).toBeNull();
     expect(report.rows[0].unpricedTokens).toBe(2620);
     expect(report.total.costUsd).toBeNull();
-    expect(report.unpricedModels).toEqual([{ model: 'gpt-x', tokens: 2620 }]);
+    expect(report.unpricedModels).toEqual([{ model: 'gpt-x', tokens: 2620, rates: null }]);
+  });
+
+  it('lists the rates a row needs that its model lacks, in the order of the pricing file', () => {
+    const report = reportOf(
+      collectionOf([eventOf({ input: 1, output: 1, cacheCreation: 1, cacheCreation5m: 1, cacheRead: 1 })]),
+      optionsOf({ by: ['model'], prices: { m1: { input: 1 } } }),
+    );
+
+    expect(report.unpricedModels).toEqual([{ model: 'm1', tokens: 4, rates: ['output', 'cacheWrite', 'cacheRead'] }]);
+  });
+
+  it('does not list a rate that a row does not use', () => {
+    const report = reportOf(
+      collectionOf([eventOf({ input: 1, cacheRead: 1 })]),
+      optionsOf({ by: ['model'], prices: { m1: { input: 1, cacheWrite: 3 } } }),
+    );
+
+    expect(report.unpricedModels).toEqual([{ model: 'm1', tokens: 2, rates: ['cacheRead'] }]);
   });
 
   it('keeps only the rows of the project when one is given', () => {
@@ -138,6 +156,20 @@ describe('renderReport', () => {
     expect(text).toContain('No price for: gpt-x (2620 tokens). Add it to OMC_PRICING_FILE.');
     expect(text).toContain('Not counted: agents other than Claude Code and Codex');
     expect(text).toContain('2 compressed Codex sessions were not read.');
+  });
+
+  it('says which rates the pricing file lacks for a model that has a price table entry', () => {
+    const text = renderReport(reportOf(collectionOf([eventOf({ input: 5, cacheRead: 3 })]), optionsOf({ by: ['model'] })));
+
+    expect(text).toContain('No price for: m1 (8 tokens). OMC_PRICING_FILE needs these rates for m1: cacheRead.');
+    expect(text).not.toContain('Add it to OMC_PRICING_FILE');
+  });
+
+  it('does not advise a pricing file for rows that name no model', () => {
+    const text = renderReport(reportOf(collectionOf([eventOf({ model: null, input: 5 })]), optionsOf({ by: ['model'] })));
+
+    expect(text).toContain('No price for: (no model) (5 tokens). These rows name no model, so no pricing file can price them.');
+    expect(text).not.toContain('Add it to OMC_PRICING_FILE');
   });
 
   it('shows a row without any price as no price', () => {

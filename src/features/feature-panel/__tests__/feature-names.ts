@@ -454,6 +454,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'BUDGET_ENFORCE',
     'COST_FORECAST',
     'MODEL_COST',
+    'USAGE_REPORT',
     'COMPACT_STATE',
     'PRECOMPACT_MODES',
     'COMPRESS_OUTPUT',

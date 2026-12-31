@@ -102,6 +102,14 @@ describe('usageReportCommand', () => {
     expect(report.rows.map((row) => row.project)).toEqual(['other']);
   });
 
+  it('reads a date without a time from midnight of this computer', async () => {
+    vi.mocked(collectUsage).mockResolvedValue(collectionOf([]));
+
+    expect(await usageReportCommand({ since: '2026-12-30', by: 'day' })).toBe(0);
+
+    expect(collectUsage).toHaveBeenCalledWith({ sinceMs: new Date(2026, 11, 30).getTime() });
+  });
+
   it('prints the date of an empty window and exits 0', async () => {
     vi.mocked(collectUsage).mockResolvedValue(collectionOf([]));
 

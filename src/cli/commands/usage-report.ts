@@ -19,11 +19,21 @@ function fail(message: string): number {
   return 2;
 }
 
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+// A date without a time is midnight of this computer, the day the report shows; parseSinceSpec reads it as midnight UTC.
+function localMidnightOf(date: string): number {
+  const [year, month, day] = date.split('-').map(Number);
+  return new Date(year, month - 1, day).getTime();
+}
+
 // Prints the token usage of the window, grouped by --by, with the cost at list prices (see renderReport), or the JSON report.
 // Warnings of the reading go to stderr. Returns the exit code: 0, or 2 for a bad --since, --by or OMC_PRICING_FILE.
 export async function usageReportCommand(options: UsageReportOptions): Promise<number> {
-  const sinceMs = parseSinceSpec(options.since);
-  if (sinceMs === undefined) return fail(`Invalid --since: ${options.since}`);
+  const text = options.since.trim();
+  const parsedMs = parseSinceSpec(text);
+  if (parsedMs === undefined) return fail(`Invalid --since: ${options.since}`);
+  const sinceMs = DATE_ONLY.test(text) ? localMidnightOf(text) : parsedMs;
 
   let by: ReportField[];
   let prices: PriceTable;
