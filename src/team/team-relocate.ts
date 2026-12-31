@@ -27,6 +27,7 @@ import {
   endWorkerLaunchOfEarlierBoot,
   loadPendingWorkerLaunchAttempt,
   loadWorkerLaunchAttempt,
+  observeWorkerLaunchProvider,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   type WorkerLaunchAttempt,
 } from './worker-launch-ack.js';
@@ -99,11 +100,6 @@ function errorText(error: unknown): string {
 
 function providerOf(worker: WorkerInfo) {
   return worker.launch_descriptor?.provider ?? worker.worker_cli;
-}
-
-/** The pane a helper's launch ran in: its current pane, or the pane it was parked from. */
-function launchPaneOf(worker: WorkerInfo): string | undefined {
-  return worker.pane_id ?? worker.parked?.pane_id;
 }
 
 async function leaderPaneAlive(config: TeamConfig, identity: TmuxServerIdentity): Promise<boolean> {
@@ -231,7 +227,8 @@ async function endEarlierLaunch(
   if (pending !== undefined && pending !== 'absent') {
     if (!(await endWorkerLaunchOfEarlierBoot(pending).catch(() => false))) return false;
   }
-  const pane = launchPaneOf(worker);
+  // A parked helper without a cleanup pending keeps the attempt of its earlier start, which was already retired: only its pending start is ended.
+  const pane = worker.pane_id ?? (worker.parked?.cleanup_pending === true ? worker.parked.pane_id : undefined);
   if (pane === undefined || worker.launch_attempt_id === undefined) return true;
   if (pending !== undefined && pending !== 'absent' && pending.attempt_id === worker.launch_attempt_id) return true;
   const attempt = await loadWorkerLaunchAttempt({
@@ -278,8 +275,9 @@ function parkWorker(
 
 /**
  * Parks the helpers of the scope that are running, after proving each one's launch is over: a team of an earlier boot must not have a live
- * helper, and otherwise each running helper must be proven dead. Nothing is written until every helper has been judged, and the manifest is
- * repaired only after that. Writes the parked records and the sleep phase in one config write.
+ * helper, and otherwise each running helper must be proven dead. A helper without a pane whose start is pending is closed the same way: its
+ * pending start ends on an earlier boot, and within this boot only once that start's process is proven dead. Nothing is written until every
+ * helper has been judged, and the manifest is repaired only after that. Writes the parked records and the sleep phase in one config write.
  */
 async function parkUnderLock(
   teamName: string,
@@ -298,13 +296,17 @@ async function parkUnderLock(
   const previous: TeamSleepState = before.sleep ?? { phase: 'asleep', reason: 'restart', owner, requested_at: now, updated_at: now };
   const earlier = isTeamFromEarlierBoot(before);
   const judged = (worker: WorkerInfo) => scope === 'all' || worker.parked?.cleanup_pending === true;
+  // A team of an earlier boot ends the pending start of every judged helper, with or without a pane: a restart can interrupt a helper before its pane is recorded.
   const closing = before.workers.filter((worker) =>
-    judged(worker) && ((earlier && worker.pane_id !== undefined) || worker.parked?.cleanup_pending === true));
+    judged(worker) && (earlier || worker.parked?.cleanup_pending === true));
+  // Within this boot, a helper without a pane may have a start left pending by a window that died; that start ends only once its process is proven dead.
+  const parkedStarts = before.workers.filter((worker) =>
+    judged(worker) && !earlier && worker.pane_id === undefined && worker.parked?.cleanup_pending !== true);
   const running = before.workers.filter((worker) => judged(worker) && worker.pane_id !== undefined);
 
   // Read-only judgement of every helper first, so a refusal writes nothing.
   const pending = new Map<string, WorkerLaunchAttempt | 'absent'>();
-  for (const worker of closing) {
+  for (const worker of [...closing, ...parkedStarts]) {
     const provider = providerOf(worker);
     if (!provider) continue;
     const found = await loadPendingWorkerLaunchAttempt({ cwd, teamName, workerName: worker.name, instanceId, provider });
@@ -322,7 +324,13 @@ async function parkUnderLock(
       return failure('worker_process_alive', `Workers ${alive.join(', ')} of team "${teamName}" still run after a restart, so the team is not moved.`);
     }
   } else {
-    const unproven = running.filter((worker) => verdicts.get(worker.name) !== 'dead').map((worker) => worker.name);
+    const unprovenStarts: string[] = [];
+    for (const worker of parkedStarts) {
+      const found = pending.get(worker.name);
+      if (found === undefined || found === 'absent') continue;
+      if (await observeWorkerLaunchProvider(found) !== 'dead') unprovenStarts.push(worker.name);
+    }
+    const unproven = [...running.filter((worker) => verdicts.get(worker.name) !== 'dead').map((worker) => worker.name), ...unprovenStarts];
     if (unproven.length > 0) {
       return failure('worker_process_not_proven_dead', `Workers ${unproven.join(', ')} of team "${teamName}" are not proven dead, so the team is not moved.`);
     }
@@ -331,6 +339,14 @@ async function parkUnderLock(
       const attempt = pane === undefined ? null : await launchAttemptOf(cwd, teamName, instanceId, worker, pane);
       const retired = attempt !== null
         && (await retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'restart', async () => true).catch(() => false));
+      if (!retired) {
+        return failure('worker_process_not_proven_dead', `Worker ${worker.name} of team "${teamName}" could not be closed, so the team is not moved.`);
+      }
+    }
+    for (const worker of parkedStarts) {
+      const found = pending.get(worker.name);
+      if (found === undefined || found === 'absent') continue;
+      const retired = await retireAndCleanupCurrentWorkerLaunchAttempt(found, 'restart', async () => true).catch(() => false);
       if (!retired) {
         return failure('worker_process_not_proven_dead', `Worker ${worker.name} of team "${teamName}" could not be closed, so the team is not moved.`);
       }

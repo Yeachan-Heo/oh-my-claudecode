@@ -1865,7 +1865,8 @@ function wakeReportLines(report: WakeReport): string[] {
   if (back < report.workers.length) lines.push(`Retry the missing workers with: omc team wake ${report.team}`);
   if (report.error !== null) lines.push(`Error: ${report.error}`);
   if (report.leader === 'waiting' || report.leader === 'unknown') lines.push('The leader may be waiting for an answer.');
-  if (report.attach !== null) lines.push(report.attach);
+  // The attach text has one command per line; printed as one line, the newline would be escaped and the command could not be copied.
+  if (report.attach !== null) lines.push(...report.attach.split('\n'));
   return lines;
 }
 

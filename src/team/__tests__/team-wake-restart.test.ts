@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => {
     liveness: new Map<string, string>(),
     /** Launch pointer of a helper by name: an attempt, 'absent' or 'invalid'. */
     pending: new Map<string, unknown>(),
+    /** Liveness of the process of a pending attempt, by attempt id; an attempt not listed here is dead. */
+    startProof: new Map<string, string>(),
     /** Whether the launch record of an attempt ends, by attempt id; an attempt not listed here ends. */
     endResult: new Map<string, boolean>(),
     tasks: [] as Array<{ id: string; subject: string; owner?: string; status: string; version?: number }>,
@@ -29,8 +31,17 @@ const mocks = vi.hoisted(() => {
     /** The helper whose checkpoint step throws before its recovery is asked. */
     failCheckpointsFor: undefined as string | undefined,
   };
+  /** Ends the pointer that names this attempt, as ending the attempt removes its current pointer. */
+  const endPending = (attemptId: string): void => {
+    for (const [name, pending] of state.pending) {
+      if (typeof pending === 'object' && pending !== null && (pending as { attempt_id?: string }).attempt_id === attemptId) {
+        state.pending.delete(name);
+      }
+    }
+  };
   return {
     state,
+    endPending,
     observeTmuxServerIdentity: vi.fn(async () => state.serverState),
     captureTmuxServerIdentity: vi.fn(),
     createTeamSession: vi.fn(),
@@ -40,9 +51,16 @@ const mocks = vi.hoisted(() => {
       state.liveness.get(worker.name) ?? 'dead'),
     loadPendingWorkerLaunchAttempt: vi.fn(async (input: { workerName: string }) => state.pending.get(input.workerName) ?? 'absent'),
     loadWorkerLaunchAttempt: vi.fn(async (input: { attemptId: string; paneId: string }) => ({ attempt_id: input.attemptId, pane_id: input.paneId })),
-    endWorkerLaunchOfEarlierBoot: vi.fn(async (attempt: { attempt_id: string }) => state.endResult.get(attempt.attempt_id) ?? true),
-    retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async () => true),
-    observeWorkerLaunchProvider: vi.fn(async () => 'dead'),
+    endWorkerLaunchOfEarlierBoot: vi.fn(async (attempt: { attempt_id: string }) => {
+      const ended = state.endResult.get(attempt.attempt_id) ?? true;
+      if (ended) endPending(attempt.attempt_id);
+      return ended;
+    }),
+    retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: { attempt_id: string }) => {
+      endPending(attempt.attempt_id);
+      return true;
+    }),
+    observeWorkerLaunchProvider: vi.fn(async (attempt: { attempt_id: string }) => state.startProof.get(attempt.attempt_id) ?? 'dead'),
   };
 });
 
@@ -237,6 +255,7 @@ beforeEach(() => {
   mocks.state.leaderAlive = false;
   mocks.state.liveness.clear();
   mocks.state.pending.clear();
+  mocks.state.startProof.clear();
   mocks.state.endResult.clear();
   mocks.state.tasks = [];
   mocks.state.pendingRecovery = null;
@@ -506,6 +525,90 @@ describe('wakeTeam after a restart', () => {
     expect(result).toMatchObject({ code: 2, reason: 'team_session_failed' });
     expect(readConfig().sleep).toMatchObject({ phase: 'asleep' });
     expect(readConfig().workers.every((entry) => entry.parked?.reason === 'restart' && entry.pane_id === undefined)).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('a parked helper whose new start was pending when the team was restarted', () => {
+  /** The launch pointer of a helper names an attempt that has no pane and no launch recorded in the config yet. */
+  function pendingStart(name: string, attemptId: string): void {
+    mocks.state.pending.set(name, { attempt_id: attemptId, worker_name: name });
+  }
+
+  it('ends that pending start on an earlier boot, and the helpers come back', async () => {
+    pendingStart('worker-2', 'pending-worker-2');
+    writeConfig(baseConfig([running(1), parkedWorker(2, '%2')]));
+
+    const result = await wakeTeam(TEAM, cwd);
+
+    expect(result.code).toBe(0);
+    expect(mocks.endWorkerLaunchOfEarlierBoot).toHaveBeenCalledWith(expect.objectContaining({ attempt_id: 'pending-worker-2' }));
+    expect(mocks.state.pending.has('worker-2')).toBe(false);
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('lets the owner bring back a helper whose interrupted recovery is still active, once its pending start is ended', async () => {
+    pendingStart('worker-2', 'pending-worker-2');
+    mocks.state.pendingRecovery = { workerName: 'worker-2', requestId: 'interrupted-request', resumeConversation: true };
+    // Stands in for the owner: it reads the liveness of the helper through its launch pointer, and a pointer that names another start
+    // leaves that liveness unknown, so the recovery is refused.
+    setRuntimeOwnerRecoveryClient({
+      requestRuntimeOwnerRecovery: async (input) => {
+        calls.push({ workerName: input.workerName, requestId: input.requestId, resumeConversation: input.resumeConversation });
+        if (mocks.state.pending.has(input.workerName)) {
+          return {
+            outcome: 'failed', committed: false, requestId: input.requestId, recoveryId: 'rec-1', teamName: input.teamName,
+            workerName: input.workerName, updatedAt: NOW, error: 'worker_liveness_unknown',
+          };
+        }
+        return markBack(input);
+      },
+    });
+    writeConfig(baseConfig([running(1), parkedWorker(2, '%2')], {
+      runtime_owner_epoch: { epoch: 1, nonce: 'n', pid: 999_999, process_started_at: 'linux:1', created_at: NOW },
+      active_recovery: {
+        request_id: 'interrupted-request', recovery_id: 'rec-1', worker_name: 'worker-2', original_pane_id: '%2',
+        owner_epoch: 1, owner_nonce: 'n', phase: 'active', state_revision: 1, created_at: NOW, updated_at: NOW,
+      },
+    }));
+
+    const result = await wakeTeam(TEAM, cwd);
+
+    expect(result.code).toBe(0);
+    expect(mocks.state.pending.has('worker-2')).toBe(false);
+    expect(calls[calls.length - 1]).toMatchObject({ workerName: 'worker-2', requestId: 'interrupted-request' });
+    expect(readConfig().active_recovery).toBeUndefined();
+  });
+
+  it('ends that pending start on the same boot once its process is proven dead, and the helpers come back', async () => {
+    pendingStart('worker-2', 'pending-worker-2');
+    mocks.state.startProof.set('pending-worker-2', 'dead');
+    writeConfig(baseConfig([running(1), parkedWorker(2, '%2')], { host_boot: hostBootNow() }));
+
+    const result = await wakeTeam(TEAM, cwd);
+
+    expect(result.code).toBe(0);
+    expect(mocks.retireAndCleanupCurrentWorkerLaunchAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ attempt_id: 'pending-worker-2' }), 'restart', expect.any(Function),
+    );
+    expect(mocks.state.pending.has('worker-2')).toBe(false);
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('refuses a team of the same boot whose pending start is not proven dead, names the helper, and writes nothing', async () => {
+    pendingStart('worker-2', 'pending-worker-2');
+    mocks.state.startProof.set('pending-worker-2', 'unknown');
+    writeConfig(baseConfig([running(1), parkedWorker(2, '%2')], { host_boot: hostBootNow() }));
+    const before = readText();
+
+    const result = await wakeTeam(TEAM, cwd);
+
+    expect(result).toMatchObject({ code: 2, reason: 'worker_process_not_proven_dead' });
+    expect(result.message).toContain('worker-2');
+    expect(readText()).toBe(before);
+    expect(mocks.state.pending.has('worker-2')).toBe(true);
+    expect(mocks.retireAndCleanupCurrentWorkerLaunchAttempt).not.toHaveBeenCalled();
+    expect(mocks.createTeamSession).not.toHaveBeenCalled();
     expect(calls).toHaveLength(0);
   });
 });
