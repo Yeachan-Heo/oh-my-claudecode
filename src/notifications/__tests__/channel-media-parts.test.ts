@@ -45,6 +45,7 @@ vi.mock("https", async () => {
 vi.mock("../session-registry.js", () => ({ registerMessage: vi.fn() }));
 
 import { sendTelegram, replyMessageIds } from "../dispatcher.js";
+import { chunkBlock } from "../progress-draft.js";
 import { registerDispatchReplies } from "../index.js";
 import { registerMessage } from "../session-registry.js";
 import { buildReplyInjectionSteps, composeInboundText, createMinimalDaemonEnv } from "../reply-listener.js";
@@ -55,6 +56,11 @@ const longText = Array.from({ length: 50 }, (_, index) => `${String(index).padSt
 
 /** Two copies of longText: about 10000 characters, which Telegram sends as three messages. */
 const threeParts = `${longText}\n${longText}`;
+
+/** Telegram's limit for one text message, as dispatcher.ts cuts a text. */
+const TELEGRAM_PART_LIMIT = 4096;
+const twoChunks = chunkBlock(longText, TELEGRAM_PART_LIMIT);
+const threeChunks = chunkBlock(threeParts, TELEGRAM_PART_LIMIT);
 
 const TELEGRAM = { enabled: true, botToken: "123456:ABC_def-GHI", chatId: "100" };
 
@@ -105,14 +111,15 @@ describe("every part of a split message is registered", () => {
     expect(result.retry?.unsent).toHaveLength(2);
   });
 
-  it("leaves the part with an unknown outcome out of retry.unsent on a 5xx", async () => {
+  it("names the part with an unknown outcome as uncertain, and only the parts after it as unsent, on a 5xx", async () => {
     telegram.statuses.push(200, 500);
 
     const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
 
     expect(telegram.bodies).toHaveLength(2);
     expect(result.success).toBe(false);
-    expect(result.retry).toEqual({ delivered: "unknown", unsent: [expect.any(String)] });
+    expect(threeChunks).toHaveLength(3);
+    expect(result.retry).toEqual({ delivered: "unknown", uncertain: threeChunks[1], unsent: [threeChunks[2]] });
   });
 
   it("advertises no unsent parts when the only part is ambiguous", async () => {
@@ -124,7 +131,7 @@ describe("every part of a split message is registered", () => {
     expect(result.retry).toEqual({ delivered: "unknown" });
   });
 
-  it("leaves the in-flight part out of retry.unsent when a part runs out of series time", async () => {
+  it("names the in-flight part as uncertain when a part runs out of series time", async () => {
     telegram.statuses.push(-1);
     vi.useFakeTimers();
     try {
@@ -134,7 +141,8 @@ describe("every part of a split message is registered", () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toBe("Chunk series timeout");
-      expect(result.retry).toEqual({ delivered: "unknown", unsent: [expect.any(String)] });
+      expect(twoChunks).toHaveLength(2);
+      expect(result.retry).toEqual({ delivered: "unknown", uncertain: twoChunks[0], unsent: [twoChunks[1]] });
     } finally {
       vi.useRealTimers();
     }

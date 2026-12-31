@@ -271,6 +271,34 @@ describe("chat outbox worker", () => {
     expect(report).toMatchObject({ sent: 1, dropped: 1 });
   });
 
+  it("keeps the second and third messages of an alert when the second one gets a 500", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    // Three lines of about 1900 characters: Discord takes 2000 per message, so the alert goes out as three messages.
+    const [first, second, third] = [1, 2, 3].map((n) => `part ${n} ${"x ".repeat(950)}`);
+    queue("chan-1", [[first, second, third].join("\n")]);
+    respond = (_call, n) => (n === 2 ? status(500) : ok());
+
+    const report = await run({ once: true });
+
+    expect(calls).toHaveLength(2);
+    expect(queueFiles()).toHaveLength(1);
+    expect(readEntry(chatDir, queueFiles()[0]).parts).toEqual([second, third]);
+    expect(report).toMatchObject({ dropped: 0, pending: 1 });
+  });
+
+  it("drops the reply part with an unknown outcome and keeps the parts after it", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queueReply("chan-1", ["part A", "part B", "part C"]);
+    respond = (call) => (call.body.includes("part B") ? status(500) : call.body.includes("part C") ? status(429) : ok());
+
+    const report = await run({ once: true });
+
+    expect(calls.filter((call) => call.body.includes("part B"))).toHaveLength(1);
+    expect(queueFiles().map((name) => readEntry(chatDir, name).parts)).toEqual([["part C"]]);
+    expect(report).toMatchObject({ sent: 1, dropped: 1 });
+  });
+
   it("holds a whole chat for the retry_after of a 429, so the second alert waits too", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     queue("chan-1", ["first"]);

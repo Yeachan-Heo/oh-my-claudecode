@@ -39,7 +39,7 @@ import { chatConfigFor, type ChatPlatformConfig } from "./chat-delivery.js";
 import { maskedQueueBody, outboxEnabled, outboxRoot, spawnOutboxFlush } from "./outbox.js";
 import { replyMessageIds, sendDiscord, sendDiscordBot, sendSlack, sendSlackBot, sendTelegram } from "./dispatcher.js";
 import { registerMessage, type SessionMapping } from "./session-registry.js";
-import { SendNetworkError, type RetryHint } from "./send-failure.js";
+import { partsToRepeat, SendNetworkError, type RetryHint } from "./send-failure.js";
 import type {
   DiscordBotNotificationConfig,
   DiscordNotificationConfig,
@@ -725,18 +725,18 @@ function settleFailure(
     return "stop";
   }
   if (retry.delivered === "no") {
-    entry.parts = retry.unsent ? [...retry.unsent, ...entry.parts.slice(1)] : entry.parts;
+    const repeat = partsToRepeat(retry);
+    entry.parts = repeat ? [...repeat, ...entry.parts.slice(1)] : entry.parts;
     entry.attempts += 1;
     delete entry.inFlight;
     setWait(entry, at, NO_TERMS_MS[Math.min(entry.attempts - 1, NO_TERMS_MS.length - 1)], retry.afterMs);
     rewriteEntry(file, entry);
     return "stop";
   }
-  // Unknown: the failed piece may already be in the chat. The unsent list starts with that piece.
-  const dropped = retry.unsent ? retry.unsent.slice(1) : [];
+  // Unknown: the uncertain piece may already be in the chat. Dropping it keeps the parts after it, the unsent ones.
   if (entry.purpose === "alert") entry.unknownTries += 1;
   if (entry.purpose === "reply" || entry.unknownTries >= MAX_UNKNOWN_TRIES) {
-    entry.parts = [...dropped, ...entry.parts.slice(1)];
+    entry.parts = [...(retry.unsent ?? []), ...entry.parts.slice(1)];
     entry.unknownTries = 0;
     delete entry.inFlight;
     ctx.report.dropped += 1;
@@ -749,7 +749,8 @@ function settleFailure(
     rewriteEntry(file, entry);
     return "again";
   }
-  entry.parts = retry.unsent ? [...retry.unsent, ...entry.parts.slice(1)] : entry.parts;
+  const resend = partsToRepeat(retry);
+  entry.parts = resend ? [...resend, ...entry.parts.slice(1)] : entry.parts;
   delete entry.inFlight;
   setWait(entry, at, UNKNOWN_TERMS_MS[entry.unknownTries - 1], retry.afterMs);
   rewriteEntry(file, entry);

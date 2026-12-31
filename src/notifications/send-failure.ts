@@ -10,10 +10,24 @@ export interface RetryHint {
   delivered: "no" | "unknown";
   /** Wait before a repeat, from the platform's own retry hint; at most one hour. */
   afterMs?: number;
-  /** Text parts that were not sent when a series stopped part way. */
+  /** The part of a split message whose outcome is unknown; set only when the message was split. `unsent` holds the parts after it. */
+  uncertain?: string;
+  /**
+   * Parts of a split message that did not go out when a series stopped part way: from the first part not sent when
+   * `delivered` is "no", and the parts after `uncertain` when it is "unknown".
+   */
   unsent?: string[];
   /** The platform refused the key or token, so a repeat with the same one cannot succeed. */
   refusedKey?: true;
+}
+
+/**
+ * The parts to send again after a failed series: `uncertain` first when there is one, then `unsent`.
+ * Undefined when neither is set.
+ */
+export function partsToRepeat(retry: RetryHint): string[] | undefined {
+  if (retry.uncertain === undefined) return retry.unsent;
+  return [retry.uncertain, ...(retry.unsent ?? [])];
 }
 
 /** A connection-level failure that carries whether the message may have reached the chat. */

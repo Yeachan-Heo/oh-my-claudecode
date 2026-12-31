@@ -721,7 +721,7 @@ function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise
  * Sends the parts of one text in order and stops at the first failure. The result lists the id of every part that went
  * out, also when a later part failed, so each one can be registered for reply correlation. The parts share one
  * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline. The parts carry no mention (the send adds
- * it), so the parts left in `retry.unsent` are the bare text.
+ * it), so the parts named in `retry.uncertain` and `retry.unsent` are the bare text.
  */
 async function sendChunks(
   platform: NotificationPlatform,
@@ -750,13 +750,15 @@ async function sendChunks(
       if (sent.messageId) messageIds.push(sent.messageId);
       continue;
     }
-    // A part that ran out of series time or failed with an unknown outcome may already be in the chat, so only the
-    // following parts are advertised as unsent; a part the platform refused outright is unsent too.
+    // A part that ran out of series time or failed with an unknown outcome may already be in the chat: it is the
+    // uncertain part, and only the parts after it are unsent. A part the platform refused outright is unsent too.
     const ambiguous = sent === undefined || sent.retry?.delivered === "unknown";
     const unsent = chunks.slice(index + (ambiguous ? 1 : 0));
-    const retry: RetryHint | undefined = sent
-      ? sent.retry && { ...sent.retry, ...(unsent.length > 0 ? { unsent } : {}) }
-      : { delivered: "unknown", ...(unsent.length > 0 ? { unsent } : {}) };
+    const fields: Pick<RetryHint, "uncertain" | "unsent"> = {
+      ...(ambiguous && chunks.length > 1 ? { uncertain: chunks[index] } : {}),
+      ...(unsent.length > 0 ? { unsent } : {}),
+    };
+    const retry: RetryHint | undefined = sent ? sent.retry && { ...sent.retry, ...fields } : { delivered: "unknown", ...fields };
     return withRetry(
       {
         platform,
