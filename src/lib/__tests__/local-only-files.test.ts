@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { localOnlyFiles, omcLocalEntries } from '../local-only-files.js';
 
-const GITIGNORE = ['.omc/', '*.log', 'local.env', 'scratch/', 'build-cache/', 'dist/', 'node_modules/', 'shared-libs', ''].join('\n');
+const GITIGNORE = ['.omc/', '*.log', 'local.env', 'scratch/', 'build-cache/', 'dist/', 'node_modules/', 'shared-libs', 'cert.p12', 'notes.txt', ''].join('\n');
 
 const tempDirs: string[] = [];
 
@@ -90,6 +90,30 @@ describe('localOnlyFiles', () => {
     expect(localOnlyFiles(copy, main)).toEqual([]);
   });
 
+  it('returns an ignored file inside a tracked build directory by its own name', () => {
+    const { main, copy } = makeCopy();
+    write(copy, 'build/entitlements.plist');
+    git(copy, ['add', '--', 'build/entitlements.plist']);
+    write(copy, 'build/cert.p12');
+
+    expect(localOnlyFiles(copy, main)).toEqual(['build/cert.p12']);
+  });
+
+  it('reports nothing for a directory the main repository lacks when it holds only build output', () => {
+    const { main, copy } = makeCopy();
+    write(copy, 'packages/a/dist/out.js');
+
+    expect(localOnlyFiles(copy, main)).toEqual([]);
+  });
+
+  it('returns an ignored directory the main repository lacks when it holds a file that is not cache output', () => {
+    const { main, copy } = makeCopy();
+    write(copy, 'packages/a/dist/out.js');
+    write(copy, 'packages/a/notes.txt');
+
+    expect(localOnlyFiles(copy, main)).toEqual(['packages']);
+  });
+
   it.skipIf(process.platform === 'win32')('skips an ignored symbolic link', () => {
     const { main, copy } = makeCopy();
     write(main, 'libs/x.txt');
@@ -103,6 +127,20 @@ describe('localOnlyFiles', () => {
     write(copy, '.omc/plans/x.md', 'plan\n');
 
     expect(localOnlyFiles(copy, main)).toEqual(['.omc/plans/x.md']);
+  });
+
+  it('returns an ignored .omc file under a skills directory named build', () => {
+    const { main, copy } = makeCopy();
+    write(copy, '.omc/skills/build/SKILL.md', 'skill\n');
+
+    expect(localOnlyFiles(copy, main)).toEqual(['.omc/skills/build/SKILL.md']);
+  });
+
+  it('returns an ignored .omc file under a team state directory named build', () => {
+    const { main, copy } = makeCopy();
+    write(copy, '.omc/state/team/build/config.json', '{}\n');
+
+    expect(localOnlyFiles(copy, main)).toEqual(['.omc/state/team/build/config.json']);
   });
 
   it('skips .omc state, session and log files that hold no work', () => {

@@ -1,4 +1,4 @@
-import { execFileSync, execSync, spawn } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
@@ -35,6 +35,12 @@ vi.mock('../../../lib/local-only-files.js', async (importOriginal) => {
   };
 });
 
+// Replaces the process list: verdicts and `processCheck` must not depend on the processes running on this machine.
+const processState = vi.hoisted(() => ({ cwds: [] as string[], complete: true }));
+vi.mock('../../../lib/process-cwd.js', () => ({
+  processCwds: () => ({ cwds: [...processState.cwds], complete: processState.complete }),
+}));
+
 const DAY_MS = 86_400_000;
 const GIT_ENV = {
   ...process.env,
@@ -50,6 +56,8 @@ let root: string;
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'worktree-report-test-')));
+  processState.cwds = [];
+  processState.complete = true;
 });
 
 afterEach(() => {
@@ -116,6 +124,11 @@ function entryAt(result: WorktreeReportResult, path: string): WorktreeReportEntr
   return entry;
 }
 
+/** Orders `[path, verdict, reason]` rows by path, so a test does not depend on the order git lists copies in. */
+function byPath(a: readonly string[], b: readonly string[]): number {
+  return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+}
+
 function listedWorktrees(repo: string): string[] {
   return git(repo, 'worktree', 'list', '--porcelain')
     .split('\n')
@@ -160,7 +173,7 @@ describe('worktree report verdicts', () => {
 
     const result = report(repo);
     const reasons = result.report.entries.map((entry) => [entry.path, entry.verdict, entry.reason]);
-    expect(reasons).toEqual([
+    const expected = [
       [merged, 'removable', 'merged'],
       [dirty, 'keep', 'dirty'],
       [locked, 'keep', 'locked'],
@@ -168,7 +181,8 @@ describe('worktree report verdicts', () => {
       [onlyCopy, 'keep', 'only_copy_commits'],
       [fresh, 'keep', 'recent'],
       [local, 'keep', 'local_files'],
-    ]);
+    ];
+    expect(reasons.sort(byPath)).toEqual(expected.sort(byPath));
     expect(entryAt(result, dirty).detail).toBe('1 uncommitted or untracked file');
     expect(entryAt(result, locked).detail).toBe('locked: kept by test');
     expect(entryAt(result, notMerged).detail).toContain('commits stay on branch feat/x');
@@ -214,6 +228,18 @@ describe('worktree report verdicts', () => {
     const result = report(repo);
     expect(entryAt(result, feature).reason).toBe('merged');
     expect(entryAt(result, feature).verdict).toBe('removable');
+  });
+
+  it('does not count a commit as merged when the base has the same change with other indentation', () => {
+    const repo = makeRepo('app');
+    const copy = detachedCopy(repo, 'indent');
+    commitIn(copy, 'indent.txt', '    value\n', 'four spaces');
+    commitIn(repo, 'indent.txt', '\tvalue\n', 'tab on main');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('only_copy_commits');
   });
 
   it('reports a fresh copy with no commits as recent, and with idleDays 0 as merged', () => {
@@ -267,6 +293,7 @@ describe('worktree report removal and nesting', () => {
     expect(entryAt(result, goneOwn).verdict).toBe('keep');
 
     for (const command of entryAt(result, gone).commands) execSync(command, { env: GIT_ENV, stdio: 'pipe' });
+    expect(listedWorktrees(repo)).not.toContain(gone);
     expect(listedWorktrees(repo)).toContain(goneOwn);
   });
 
@@ -356,19 +383,58 @@ describe('worktree report ignored .omc files', () => {
 });
 
 describe('worktree report safety', () => {
-  it.skipIf(process.platform !== 'linux')('keeps a copy in which a running process works', async () => {
+  it('keeps a copy in which a running process works', () => {
     const repo = makeRepo('app');
     const copy = detachedCopy(repo, 'busy');
     ageCopy(copy);
-    const child = spawn('sleep', ['30'], { cwd: copy, stdio: 'ignore' });
-    try {
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
-      const result = report(repo);
-      expect(entryAt(result, copy).reason).toBe('in_use');
-      expect(result.report.processCheck).toBe('done');
-    } finally {
-      child.kill();
-    }
+    processState.cwds = [copy];
+
+    const result = report(repo);
+    expect(entryAt(result, copy).reason).toBe('in_use');
+    expect(result.report.processCheck).toBe('done');
+  });
+
+  it('keeps a copy in which a process works when the process list is incomplete, and marks the check unavailable', () => {
+    const repo = makeRepo('app');
+    const busy = detachedCopy(repo, 'busy');
+    ageCopy(busy);
+    processState.cwds = [busy];
+    processState.complete = false;
+
+    const result = report(repo);
+    expect(entryAt(result, busy).reason).toBe('in_use');
+    expect(result.report.processCheck).toBe('unavailable');
+  });
+
+  it('keeps a copy with a change to a skip-worktree file, which git status does not show', () => {
+    const repo = makeRepo('app');
+    write(join(repo, 'sparse.txt'), 'sparse\n');
+    git(repo, 'add', 'sparse.txt');
+    git(repo, 'commit', '-q', '-m', 'sparse file');
+    const copy = detachedCopy(repo, 'skip-worktree');
+    git(copy, 'update-index', '--skip-worktree', 'README.md', 'sparse.txt');
+    write(join(copy, 'README.md'), 'changed\n');
+    rmSync(join(copy, 'sparse.txt'));
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('dirty');
+    expect(entry.detail).toContain('README.md');
+    expect(entry.detail).not.toContain('sparse.txt');
+  });
+
+  it('keeps a copy with a change to an assume-unchanged file, which git status does not show', () => {
+    const repo = makeRepo('app');
+    const copy = detachedCopy(repo, 'assume-unchanged');
+    git(copy, 'update-index', '--assume-unchanged', 'README.md');
+    write(join(copy, 'README.md'), 'changed\n');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('dirty');
+    expect(entry.detail).toContain('README.md');
   });
 
   it('leaves files, branches and worktrees unchanged', () => {

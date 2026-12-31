@@ -82,19 +82,24 @@ const PROCESS_WARNING = 'Running processes could not be checked. Close agents wo
 const OPERATION_FILES = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
 const BASE_CANDIDATES = ['refs/remotes/origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'];
 const ORIGIN_HEAD = 'refs/remotes/origin/HEAD';
+/** Newest base commits, after the fork point, that a copy's patches are compared with. */
+const BASE_COMMIT_LIMIT = 300;
+/** `git log -p` arguments for patch ids: no ext diff, no textconv, no rename pairing, so each file is one diff. */
+const LOG_PATCH_ARGS: readonly string[] = [
+  'log', '-p', '--no-merges', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames',
+];
 
-interface GitRun {
+interface GitRun<Stdout extends string | Buffer> {
   ok: boolean;
   status: number | null;
-  stdout: string;
+  stdout: Stdout;
   stderr: string;
   timedOut: boolean;
 }
 
-/** One git call: read-only flags, a 15 s limit, no console window on Windows. */
-function git(dir: string, args: readonly string[], input?: string, maxBuffer = 16 * 1024 * 1024): GitRun {
+/** One git call with its stdout as bytes: read-only flags, a 15 s limit, no console window on Windows. */
+function gitRun(dir: string, args: readonly string[], input?: string | Buffer, maxBuffer = 16 * 1024 * 1024): GitRun<Buffer> {
   const run = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, ...args], {
-    encoding: 'utf8',
     input,
     maxBuffer,
     timeout: GIT_TIMEOUT_MS,
@@ -103,10 +108,16 @@ function git(dir: string, args: readonly string[], input?: string, maxBuffer = 1
   return {
     ok: run.status === 0 && !run.error,
     status: run.status,
-    stdout: run.stdout ?? '',
-    stderr: run.stderr ?? '',
+    stdout: run.stdout ?? Buffer.alloc(0),
+    stderr: (run.stderr ?? Buffer.alloc(0)).toString('utf8'),
     timedOut: (run.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT',
   };
+}
+
+/** A git call whose stdout is decoded as UTF-8 text. */
+function git(dir: string, args: readonly string[], input?: string, maxBuffer?: number): GitRun<string> {
+  const run = gitRun(dir, args, input, maxBuffer);
+  return { ...run, stdout: run.stdout.toString('utf8') };
 }
 
 interface ListedWorktree {
@@ -309,7 +320,8 @@ interface Shared {
   cwd: string;
   now: number;
   idleDays: number;
-  processCwds: string[] | null;
+  /** Working directories of other processes that could be read; may be incomplete (see `processCheck`). */
+  processCwds: readonly string[];
   /** Paths of every extra copy known from `git worktree list`, across all checked repositories. */
   copyPaths: readonly string[];
 }
@@ -375,7 +387,7 @@ function decideCopy(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state:
   }
   if (!existsSync(copy.path)) return decideMissing(copy, repo);
   if (within(copy.path, shared.cwd)) return keep('current', 'the current directory is inside this copy');
-  if (shared.processCwds?.some((cwd) => within(copy.path, cwd))) {
+  if (shared.processCwds.some((cwd) => within(copy.path, cwd))) {
     return keep('in_use', 'a running process works in this copy');
   }
   const team = teamOwner(copy.path, repo.omcRoot);
@@ -438,6 +450,36 @@ function hasGitEntry(dir: string, depth: number): boolean {
   return listDirs(dir).some((name) => hasGitEntry(join(dir, name), depth - 1));
 }
 
+function existsOnDisk(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Paths whose changes `git status` does not show: skip-worktree (tag `S`, or `s` with assume-unchanged) and
+ * assume-unchanged (a lowercase tag). A skip-worktree path that is not on disk is a sparse-checkout gap, not a change.
+ * Null when git cannot list the index.
+ */
+function hiddenChanges(copy: string): string[] | null {
+  const run = git(copy, ['ls-files', '-v', '-z'], undefined, LOG_BUFFER_BYTES);
+  if (!run.ok) return null;
+  const hidden: string[] = [];
+  for (const record of run.stdout.split('\0')) {
+    // Each record is `<tag> <path>`; the path is not quoted with -z.
+    const tag = record.charAt(0);
+    const path = record.slice(2);
+    const skipWorktree = tag === 'S' || tag === 's';
+    if (!skipWorktree && !/^[a-z]$/.test(tag)) continue;
+    if (skipWorktree && !existsOnDisk(join(copy, path))) continue;
+    hidden.push(path);
+  }
+  return hidden;
+}
+
 /** Rules 7 to 15 for a copy whose directory exists. */
 function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState): Decision {
   const status = git(copy.path, ['status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal']);
@@ -459,6 +501,17 @@ function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, st
   });
   if (changes.length > 0) {
     return keep('dirty', `${changes.length} uncommitted or untracked ${changes.length === 1 ? 'file' : 'files'}`);
+  }
+
+  const hidden = hiddenChanges(copy.path);
+  if (hidden === null) return keep('unreadable', 'git ls-files failed; check this copy by hand');
+  if (hidden.length > 0) {
+    const shown = hidden.slice(0, LIST_LIMIT).join(', ');
+    const noun = hidden.length === 1 ? 'file' : 'files';
+    return keep(
+      'dirty',
+      `${hidden.length} ${noun} marked skip-worktree or assume-unchanged, which git status does not show: ${shown}${hidden.length > LIST_LIMIT ? ', and more' : ''}`,
+    );
   }
 
   const submodules = git(copy.path, ['submodule', 'status']);
@@ -507,47 +560,82 @@ function notMerged(copy: ListedWorktree, main: string): Decision {
   return keep('not_merged', detail);
 }
 
-/** A copy is merged when its HEAD is an ancestor of the base, or its commits are on the base as the same patches. */
+/**
+ * A copy is merged when its HEAD is an ancestor of the base, its commits are on the base as the same patches, or its
+ * whole change is one base commit. Patch ids count whitespace, so an indentation change is a different patch.
+ */
 function isMerged(main: string, head: string, base: string): boolean {
   if (git(main, ['merge-base', '--is-ancestor', head, base]).status === 0) return true;
-  return rebasedMerged(main, head, base) || squashMerged(main, head, base);
-}
-
-/** Every commit of the copy has a patch-equal commit on the base, and the copy has no merge commit. */
-function rebasedMerged(main: string, head: string, base: string): boolean {
-  const merges = git(main, ['rev-list', '--merges', `${base}..${head}`]);
-  const cherry = git(main, ['cherry', base, head]);
-  if (!merges.ok || merges.stdout.trim() !== '' || !cherry.ok) return false;
-  const lines = cherry.stdout.split('\n').filter((line) => line !== '');
-  return lines.length > 0 && lines.every((line) => line.startsWith('-'));
-}
-
-/** The copy's whole change is one commit on the base: its patch id matches a base commit that touches the same files. */
-function squashMerged(main: string, head: string, base: string): boolean {
   const mergeBase = git(main, ['merge-base', head, base]);
   if (!mergeBase.ok) return false;
   const root = mergeBase.stdout.trim();
-  const files = git(main, ['diff', '--name-only', '-z', root, head]);
-  const diff = git(main, ['diff', '--no-color', '--no-ext-diff', root, head]);
-  if (!files.ok || !diff.ok || diff.stdout.trim() === '') return false;
+  return rebasedMerged(main, head, base, root) || squashMerged(main, head, base, root);
+}
+
+/**
+ * Every commit of the copy has a patch-equal commit among the last 300 base commits after the fork point, and the copy
+ * has no merge commit. Both sides get their patch ids the same way, so no `git cherry` is needed.
+ */
+function rebasedMerged(main: string, head: string, base: string, root: string): boolean {
+  const range = `${base}..${head}`;
+  const merges = git(main, ['rev-list', '--merges', range]);
+  const commits = git(main, ['rev-list', range]);
+  if (!merges.ok || merges.stdout.trim() !== '' || !commits.ok) return false;
+  const copyCommits = commits.stdout.split('\n').filter((line) => line !== '');
+  if (copyCommits.length === 0) return false;
+  const copyLog = gitRun(main, LOG_PATCH_ARGS.concat(range), undefined, LOG_BUFFER_BYTES);
+  const baseLog = gitRun(
+    main,
+    LOG_PATCH_ARGS.concat(`--max-count=${BASE_COMMIT_LIMIT}`, `${root}..${base}`),
+    undefined,
+    LOG_BUFFER_BYTES,
+  );
+  if (!copyLog.ok || !baseLog.ok) return false;
+  const idByCommit = new Map(patchIds(main, copyLog.stdout).map((patch) => [patch.commit, patch.id]));
+  const baseIds = new Set(patchIds(main, baseLog.stdout).map((patch) => patch.id));
+  return copyCommits.every((commit) => {
+    const id = idByCommit.get(commit);
+    return id !== undefined && baseIds.has(id);
+  });
+}
+
+/** The copy's whole change is one commit on the base: its patch id matches a base commit that touches the same files. */
+function squashMerged(main: string, head: string, base: string, root: string): boolean {
+  const files = git(main, ['diff', '--name-only', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', root, head]);
+  const diff = gitRun(main, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', root, head]);
+  if (!files.ok || !diff.ok || diff.stdout.length === 0) return false;
   const paths = files.stdout.split('\0').filter((path) => path !== '');
   if (paths.length === 0) return false;
   const [own] = patchIds(main, diff.stdout);
   if (own === undefined) return false;
-  const log = git(
+  const log = gitRun(
     main,
-    ['log', '-p', '--no-color', '--no-ext-diff', '--no-merges', '--max-count=300', `${root}..${base}`, '--', ...paths],
+    LOG_PATCH_ARGS.concat(`--max-count=${BASE_COMMIT_LIMIT}`, `${root}..${base}`, '--', ...paths),
     undefined,
     LOG_BUFFER_BYTES,
   );
-  return log.ok && patchIds(main, log.stdout).includes(own);
+  return log.ok && patchIds(main, log.stdout).some((patch) => patch.id === own.id);
 }
 
-/** Stable patch ids of the patches in `text` (a diff or `git log -p` output), in input order. */
-function patchIds(main: string, text: string): string[] {
-  const run = git(main, ['patch-id', '--stable'], text, LOG_BUFFER_BYTES);
+interface PatchId {
+  id: string;
+  /** The commit the patch belongs to; all zeros for a diff with no commit. */
+  commit: string;
+}
+
+/**
+ * Patch ids of the patches in `bytes` (a diff or `git log -p` output), in input order. `--verbatim` keeps whitespace.
+ * The bytes go to patch-id as they are. An old git rejects the flag: no ids, so nothing counts as merged.
+ */
+function patchIds(main: string, bytes: Buffer): PatchId[] {
+  const run = gitRun(main, ['patch-id', '--verbatim'], bytes, LOG_BUFFER_BYTES);
   if (!run.ok) return [];
-  return run.stdout.split('\n').map((line) => line.split(' ')[0]).filter((id) => id !== '');
+  const patches: PatchId[] = [];
+  for (const line of run.stdout.toString('utf8').split('\n')) {
+    const [id, commit] = line.split(' ');
+    if (id !== undefined && id !== '' && commit !== undefined) patches.push({ id, commit });
+  }
+  return patches;
 }
 
 function toEntry(repo: RepoInfo, copy: ListedWorktree, decision: Decision, state: CopyState): WorktreeReportEntry {
@@ -622,7 +710,7 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
     cwd,
     now: Date.now(),
     idleDays: options.idleDays ?? DEFAULT_IDLE_DAYS,
-    processCwds: processes,
+    processCwds: processes.cwds,
     copyPaths: repos.flatMap((repo) => repo.copies.map((copy) => copy.path)),
   };
 
@@ -644,7 +732,7 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
       schemaVersion: 1,
       entries,
       skipped,
-      processCheck: processes === null ? 'unavailable' : 'done',
+      processCheck: processes.complete ? 'done' : 'unavailable',
     },
     repos: repos.map((repo) => ({ repo: repo.main, base: repo.base?.name ?? null })),
   };

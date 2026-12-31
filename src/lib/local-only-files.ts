@@ -8,12 +8,17 @@ const OMC_ENTRY_LIMIT = 6;
 const GIT_TIMEOUT_MS = 15_000;
 const GIT_MAX_BUFFER = 256 * 1024 * 1024;
 
-/** Build, cache and dependency names: a path containing one of them at any level is never local work. */
+/**
+ * Build, cache and dependency names. A directory with one of them is skipped unless tracked files lie under it;
+ * a file with one of them is skipped by its own name. See isCacheDir and isCacheFile.
+ */
 const SKIPPED_NAMES = new Set([
   'node_modules', 'dist', 'build', 'out', 'target', 'coverage', '.next', '.nuxt', '.turbo', '.cache',
   '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.gradle', '.tox', '.DS_Store',
 ]);
 const SKIPPED_SUFFIXES = ['.log', '.tsbuildinfo', '.pyc'];
+/** Skipped wherever it appears, tracked files or not. */
+const NODE_MODULES = 'node_modules';
 
 /** Directories under `state/` that hold work; their files are returned, the rest of `state/` is not. */
 const STATE_KEPT_DIRS = ['state/board/tasks', 'state/memory-sync/conflicts'];
@@ -132,21 +137,27 @@ function lstatOrNull(path: string): Stats | null {
 
 /**
  * Ignored entries of `copy` that are not in `mainRepo` under the same path or differ from it in bytes.
- * An ignored `.omc` entry goes through omcLocalEntries instead. Throws when git status fails.
+ * An ignored `.omc` entry goes through omcLocalEntries instead. Throws when git status or git ls-files fails.
  */
 export function localOnlyFiles(copy: string, mainRepo: string): string[] {
   const found: string[] = [];
   let omcHasIgnored = false;
-  for (const entry of ignoredEntries(copy)) {
+  const ignored = ignoredEntries(copy);
+  const tracked = trackedDirectories(copy);
+  for (const entry of ignored) {
     const rel = entry.endsWith('/') ? entry.slice(0, -1) : entry;
     if (rel === '.omc' || rel.startsWith('.omc/')) {
       omcHasIgnored = true;
       continue;
     }
-    collectIgnored(copy, mainRepo, rel, found);
+    collectIgnored(copy, mainRepo, rel, tracked, found);
   }
   if (omcHasIgnored && !lstatOrNull(join(copy, '.omc'))?.isSymbolicLink()) {
-    const skip = (rel: string, entry: Dirent): boolean => isSkippedPath(rel) || entry.isSymbolicLink();
+    // Inside .omc only node_modules is skipped as a directory; the name list applies to files alone.
+    const skip = (rel: string, entry: Dirent): boolean => {
+      if (entry.isSymbolicLink()) return true;
+      return entry.isDirectory() ? basename(rel) === NODE_MODULES : isCacheFile(entry.name);
+    };
     found.push(...omcLocalEntries(join(copy, '.omc'), trackedOmcPaths(copy), skip));
   }
   return found;
@@ -167,19 +178,25 @@ function ignoredEntries(copy: string): string[] {
   return ignored;
 }
 
-function collectIgnored(copy: string, mainRepo: string, rel: string, found: string[]): void {
-  if (isSkippedPath(rel)) return;
+function collectIgnored(copy: string, mainRepo: string, rel: string, tracked: ReadonlySet<string>, found: string[]): void {
+  if (rel.split('/').includes(NODE_MODULES)) return;
   const copyFull = join(copy, rel);
   const stat = lstatOrNull(copyFull);
-  // A path that cannot be read is kept: it may hold work this check cannot see.
+  // A path that cannot be read is kept unless its name marks cache output: it may hold work this check cannot see.
   if (stat === null) {
-    found.push(rel);
+    if (!isCacheFile(basename(rel))) found.push(rel);
     return;
   }
   if (stat.isSymbolicLink()) return;
   if (stat.isDirectory()) {
+    if (isCacheDir(rel, tracked)) return;
     const mainStat = lstatOrNull(join(mainRepo, rel));
-    if (mainStat === null || !mainStat.isDirectory()) {
+    if (mainStat === null) {
+      // Git may report a whole directory that the main repository lacks; it is local work only if a file in it is not cache output.
+      if (holdsLocalFile(copy, rel, tracked)) found.push(rel);
+      return;
+    }
+    if (!mainStat.isDirectory()) {
       found.push(rel);
       return;
     }
@@ -190,10 +207,27 @@ function collectIgnored(copy: string, mainRepo: string, rel: string, found: stri
       found.push(rel);
       return;
     }
-    for (const name of names.sort()) collectIgnored(copy, mainRepo, `${rel}/${name}`, found);
+    for (const name of names.sort()) collectIgnored(copy, mainRepo, `${rel}/${name}`, tracked, found);
     return;
   }
+  if (isCacheFile(basename(rel))) return;
   if (!stat.isFile() || differs(copyFull, join(mainRepo, rel))) found.push(rel);
+}
+
+/** True when the directory `rel` of the copy holds a file that is not cache output, or cannot be read. Symbolic links do not count. */
+function holdsLocalFile(copy: string, rel: string, tracked: ReadonlySet<string>): boolean {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(join(copy, rel), { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  return entries.some((entry) => {
+    if (entry.isSymbolicLink()) return false;
+    const childRel = `${rel}/${entry.name}`;
+    if (entry.isDirectory()) return !isCacheDir(childRel, tracked) && holdsLocalFile(copy, childRel, tracked);
+    return !isCacheFile(entry.name);
+  });
 }
 
 function differs(copyFile: string, mainFile: string): boolean {
@@ -206,8 +240,26 @@ function differs(copyFile: string, mainFile: string): boolean {
   }
 }
 
-function isSkippedPath(rel: string): boolean {
-  return rel.split('/').some((segment) => SKIPPED_NAMES.has(segment) || SKIPPED_SUFFIXES.some((suffix) => segment.endsWith(suffix)));
+/** A directory is cache output when its name is in SKIPPED_NAMES and no tracked file lies under it; node_modules always is. */
+function isCacheDir(rel: string, tracked: ReadonlySet<string>): boolean {
+  const name = basename(rel);
+  return name === NODE_MODULES || (SKIPPED_NAMES.has(name) && !tracked.has(rel));
+}
+
+/** A non-directory is cache output when its name is in SKIPPED_NAMES or it has a SKIPPED_SUFFIXES suffix. */
+function isCacheFile(name: string): boolean {
+  return SKIPPED_NAMES.has(name) || SKIPPED_SUFFIXES.some((suffix) => name.endsWith(suffix));
+}
+
+/** Every directory that holds a tracked path of the copy, with `/` separators. Throws when git ls-files fails. */
+function trackedDirectories(copy: string): Set<string> {
+  const dirs = new Set<string>();
+  for (const path of git(copy, ['ls-files', '-z']).split('\0')) {
+    for (let slash = path.indexOf('/'); slash !== -1; slash = path.indexOf('/', slash + 1)) {
+      dirs.add(path.slice(0, slash));
+    }
+  }
+  return dirs;
 }
 
 /** Tracked `.omc` paths of the copy. Without them every `.omc` file counts as local, which keeps the copy. */

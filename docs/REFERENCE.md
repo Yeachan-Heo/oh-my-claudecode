@@ -1690,7 +1690,7 @@ Options (default in brackets):
 | `contains_worktree` | keep | another known copy, or a team worktree with a `.git` entry, lies inside it |
 | `unreadable` | keep | a git read of the copy failed or took more than 15 s |
 | `operation_in_progress` | keep | a rebase, merge, cherry-pick, revert or bisect is in progress |
-| `dirty` | keep | uncommitted or untracked changes; ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
+| `dirty` | keep | uncommitted or untracked changes, or a change to a file marked skip-worktree or assume-unchanged (`git status` does not show it); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
 | `submodules` | keep | a submodule is checked out in the copy |
 | `no_base` | keep | no base branch was found; pass `--base` |
 | `not_merged` | keep | not merged into the base, but its commits are on a branch, tag or remote ref |
@@ -1698,15 +1698,15 @@ Options (default in brackets):
 | `local_files` | keep | ignored files or `.omc` content that the main repository does not have (see below) |
 | `merged` | removable | merged into the base |
 
-A copy counts as merged when its HEAD is an ancestor of the base; or it has no merge commit since the base and each of its commits has an equal patch on the base; or its whole change equals one commit on the base that touches the same files. A check that fails or times out counts as not merged.
+A copy counts as merged when its HEAD is an ancestor of the base; or it has no merge commit since the base and each of its commits has an equal patch on the base; or its whole change equals one commit on the base that touches the same files. Patches are compared with whitespace, so a commit that differs from the base only in indentation is not merged. The base side is the last 300 base commits after the fork point. A check that fails or times out counts as not merged.
 
 **`local_files`.** Ignored files of the copy that are missing from the main repository or differ from it in bytes, and ignored `.omc/` content that cannot be rebuilt from the repository, such as plans, notes, specifications, and the state of a team or ralph plan. Build and cache names (`node_modules`, `dist`, `build`, `target`, `coverage`, `__pycache__`, `*.log`, `*.pyc` and similar), symbolic links, and tracked `.omc` files do not count. The detail lists up to 5 paths and then `and more`. File contents are never shown.
 
 **Size.** The sum of the file sizes under each existing copy, measured without following symbolic links. Removable copies are measured first. All copies share one 10-second budget; a copy that is not measured shows `size unknown`, and a missing copy shows `-`.
 
-**Missing directories.** For a missing copy the printed command is `git -C <repo> worktree remove <path>`. Git refuses it when the directory is gone (`is not a working tree`), so the copy stays in `git worktree list` until `git worktree prune` runs. The report never prints `prune`, because it also drops the records of every other missing copy.
+**Missing directories.** For a missing copy the printed command is `git -C <repo> worktree remove <path>`. It removes the entry of that one copy only. Do not use `git worktree prune` for it: prune drops the entries of every missing copy at once.
 
-**Processes.** On Linux the report reads the working directory of each process you can inspect; on macOS it asks `lsof`, with a 5-second limit. On other systems, or when the check fails, `processCheck` is `unavailable` and the report warns that running processes could not be checked. Close agents that work in a copy before you remove it.
+**Processes.** On Linux the report reads the working directory of each process you can inspect; on macOS it asks `lsof`, with a 5-second limit. On other systems, or when some process could not be listed (on Linux, a process of your own user whose working directory cannot be read; on macOS, lsof printed nothing), `processCheck` is `unavailable` and the report warns that running processes could not be checked. A copy used by a process that was listed is still kept. Close agents that work in a copy before you remove it.
 
 ```text
 Repository /srv/app (compared with origin/main as of the last fetch)
