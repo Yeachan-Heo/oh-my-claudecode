@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { IntakeRunner } from '../intake.js';
-import { appendHistoryRow, type CronHistoryRow, missedFires, missedRuns, readHistoryRows } from '../cron-history.js';
+import { appendHistoryRow, type CronHistoryRow, missedRuns, readHistoryRows } from '../cron-history.js';
 
 // Dispatcher-level fake: the test never sends anything to a real channel.
 const dispatchNotifications = vi.fn(async (_config: unknown, event: string) => ({
@@ -97,7 +97,7 @@ afterEach(() => {
 
 describe('missed runs', () => {
   it('counts the scheduled runs since addedAt that had no run, and reports the last one', () => {
-    const gap = missedRuns([], { cron: '0 3 * * *', addedAt: new Date(2026, 11, 27, 12).toISOString() }, new Date(2026, 11, 30, 9));
+    const gap = missedRuns([], { cron: '0 3 * * *', addedAt: new Date(2026, 11, 27, 12).toISOString(), platform: 'linux' }, new Date(2026, 11, 30, 9));
 
     expect(gap?.count).toBe(3);
     expect(gap?.last).toBe(new Date(2026, 11, 30, 3).toISOString());
@@ -106,20 +106,93 @@ describe('missed runs', () => {
   it('reports nothing once a run started after the last scheduled time', () => {
     const rows: CronHistoryRow[] = [{ event: 'started', run: 'r1', at: new Date(2026, 11, 30, 3, 0, 1).toISOString() }];
 
-    expect(missedRuns(rows, { cron: '0 3 * * *', addedAt: new Date(2026, 11, 27, 12).toISOString() }, new Date(2026, 11, 30, 9))).toBeNull();
+    expect(missedRuns(rows, { cron: '0 3 * * *', addedAt: new Date(2026, 11, 27, 12).toISOString(), platform: 'linux' }, new Date(2026, 11, 30, 9))).toBeNull();
   });
 
-  it('searches at most 7 days back, so a 30-day gap of 5-minute runs counts 2016 runs', () => {
-    const until = new Date(2026, 11, 31, 0, 2);
-
-    const gap = missedFires('*/5 * * * *', new Date(2026, 10, 1), until);
+  it('counts at most 7 days back from now, so a 30-day gap of 5-minute runs counts 2016 runs', () => {
+    const gap = missedRuns([], { cron: '*/5 * * * *', addedAt: new Date(2026, 10, 1).toISOString(), platform: 'linux' }, new Date(2026, 11, 31, 0, 2));
 
     expect(gap?.count).toBe(2016);
-    expect(gap?.last).toEqual(new Date(2026, 11, 31, 0, 0));
+    expect(gap?.last).toBe(new Date(2026, 11, 31, 0, 0).toISOString());
   });
 
   it('is null for an expression that does not parse', () => {
-    expect(missedFires('61 * * * *', new Date(2026, 11, 1), new Date(2026, 11, 31))).toBeNull();
+    expect(missedRuns([], { cron: '61 * * * *', addedAt: new Date(2026, 11, 1).toISOString(), platform: 'linux' }, new Date(2026, 11, 31))).toBeNull();
+  });
+});
+
+describe('missed runs on Windows and with until', () => {
+  const added = new Date(2026, 11, 1).toISOString();
+  const at = (day: number, hour: number, minute: number, second = 0) => new Date(2026, 11, day, hour, minute, second);
+  const started = (run: string, when: Date): CronHistoryRow => ({ event: 'started', run, at: when.toISOString() });
+  const win32 = { cron: '*/5 * * * *', addedAt: added, platform: 'win32' as const };
+
+  it('reports no miss for a 5-minute Task Scheduler job whose runs start at 12:02, 12:07 and 12:12', () => {
+    const rows = [started('a', at(30, 12, 2)), started('b', at(30, 12, 7)), started('c', at(30, 12, 12))];
+
+    expect(missedRuns(rows, win32, at(30, 12, 18))).toBeNull();
+  });
+
+  it('reports no miss when the Task Scheduler runs are a few seconds late', () => {
+    const rows = [started('a', at(30, 12, 2, 4)), started('b', at(30, 12, 7, 9)), started('c', at(30, 12, 12, 3))];
+
+    expect(missedRuns(rows, win32, at(30, 12, 18))).toBeNull();
+  });
+
+  it('counts the 5-minute times from the last run across an hour without runs', () => {
+    const rows = [started('a', at(30, 12, 2)), started('b', at(30, 12, 7))];
+
+    const gap = missedRuns(rows, win32, at(30, 13, 2));
+
+    expect(gap?.count).toBe(10);
+    expect(gap?.first).toBe(at(30, 12, 12).toISOString());
+    expect(gap?.last).toBe(at(30, 12, 57).toISOString());
+  });
+
+  it('keeps the daily schedule of Windows at its clock times', () => {
+    const gap = missedRuns([], { cron: '0 3 * * *', addedAt: added, platform: 'win32' }, at(30, 9, 0));
+
+    expect(gap?.count).toBe(7);
+    expect(gap?.last).toBe(at(30, 3, 0).toISOString());
+  });
+
+  it('keeps the Linux 5-minute schedule on the clock: a run at 12:02 leaves 12:05 and 12:10 missed at 12:12', () => {
+    const timing = { cron: '*/5 * * * *', addedAt: added, platform: 'linux' as const };
+
+    const gap = missedRuns([started('a', at(30, 12, 2))], timing, at(30, 12, 12));
+
+    expect(gap?.count).toBe(2);
+    expect(gap?.first).toBe(at(30, 12, 5).toISOString());
+  });
+
+  it('reports nothing for a 5-minute job with until at midnight after a run at 23:55', () => {
+    const timing = { cron: '*/5 * * * *', addedAt: added, wakeUntil: at(31, 0, 0).toISOString(), platform: 'linux' as const };
+
+    expect(missedRuns([started('a', at(30, 23, 55))], timing, new Date(2027, 0, 1, 1))).toBeNull();
+  });
+
+  it('shows a real miss before until 3 days after it, and not 8 days after it', () => {
+    const miss = new Date(2026, 11, 18, 3);
+    const timing = {
+      cron: '0 3 * * *',
+      addedAt: new Date(2026, 11, 16).toISOString(),
+      wakeUntil: new Date(2026, 11, 18, 12).toISOString(),
+      platform: 'linux' as const,
+    };
+    const rows = [started('a', new Date(2026, 11, 17, 3, 0, 5))];
+
+    expect(missedRuns(rows, timing, new Date(miss.getTime() + 3 * DAY_MS))?.last).toBe(miss.toISOString());
+    expect(missedRuns(rows, timing, new Date(miss.getTime() + 8 * DAY_MS))).toBeNull();
+  });
+
+  it('leaves out a recorded missed row whose last time is older than 7 days, though it was written recently', () => {
+    const old = new Date(2026, 11, 20, 3).toISOString();
+    const rows: CronHistoryRow[] = [
+      { event: 'missed', at: new Date(2026, 11, 30, 3, 0, 5).toISOString(), count: 1, first: old, last: old },
+      started('a', at(31, 3, 0, 1)),
+    ];
+
+    expect(missedRuns(rows, { cron: '0 3 * * *', addedAt: added, platform: 'linux' }, at(31, 12))).toBeNull();
   });
 });
 

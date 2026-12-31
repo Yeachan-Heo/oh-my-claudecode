@@ -167,8 +167,8 @@ function historyFile(cwd: string, name: string): string {
   return join(cronDir(cwd), `${name}.history.jsonl`);
 }
 
-function jobTiming(job: CronJob): JobTiming {
-  return { cron: job.cron, addedAt: job.addedAt, wakeUntil: job.wake?.until };
+function jobTiming(job: CronJob, platform: NodeJS.Platform): JobTiming {
+  return { cron: job.cron, addedAt: job.addedAt, wakeUntil: job.wake?.until, platform };
 }
 
 function scriptsDir(cwd: string): string {
@@ -520,12 +520,12 @@ export interface CronJobReport extends CronJob {
   missed: MissedRuns | null;
 }
 
-/** Every registered job with the state of its run history, as `list` prints it. `now` is the clock the report reads. */
-export function cronJobReports(cwd: string, now: Date = new Date()): CronJobReport[] {
+/** Every registered job with the state of its run history, as `list` prints it. `now` is the clock the report reads; `platform` is the host the jobs are registered on. */
+export function cronJobReports(cwd: string, now: Date = new Date(), platform: NodeJS.Platform = process.platform): CronJobReport[] {
   const root = resolve(cwd);
   return readJobs(root).map((job) => {
     const rows = readHistoryRows(historyFile(root, job.name));
-    return { ...job, lastRun: lastRunOf(rows, job.timeoutSec, now), missed: missedRuns(rows, jobTiming(job), now) };
+    return { ...job, lastRun: lastRunOf(rows, job.timeoutSec, now), missed: missedRuns(rows, jobTiming(job, platform), now) };
   });
 }
 
@@ -607,7 +607,7 @@ export async function runCronJob(options: { cwd: string; name: string }): Promis
   const run = randomBytes(8).toString('hex');
   const now = new Date();
   keepHistory(job.name, () => {
-    const gap = unrecordedRuns(readHistoryRows(file), jobTiming(job), now);
+    const gap = unrecordedRuns(readHistoryRows(file), jobTiming(job, process.platform), now);
     if (gap) {
       appendHistoryRow(file, { event: 'missed', at: now.toISOString(), count: gap.count, first: gap.first.toISOString(), last: gap.last.toISOString() });
     }
