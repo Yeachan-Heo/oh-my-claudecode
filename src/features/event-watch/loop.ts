@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { createRuleRunner } from '../event-rules/run.js';
 import { emitWatchEvent, type EmitOutcome, type NotifyLike } from './emit.js';
 import type { SubscriptionConfig } from './config.js';
 import { observeGitRepos } from './git.js';
@@ -27,6 +28,16 @@ export interface WatchOptions {
   subscriptions?: readonly SubscriptionConfig[];
   /** Checkout compared with the cached plugin for deploy drift. */
   deployCheckout?: string;
+  /** Polls tmux panes. Defaults to true; the rules-only watcher turns it off. */
+  tmux?: boolean;
+  /** Set by `event-watch --rules-only`: the process runs only the event rules. */
+  rulesOnly?: boolean;
+}
+
+/** The event rules runner: each tick reads the rules file and starts the sessions that are due. */
+export interface RuleRunnerLike {
+  tick(): Promise<void>;
+  close(): Promise<void>;
 }
 
 export interface WatchDeps {
@@ -38,7 +49,12 @@ export interface WatchDeps {
   fetchFn?: typeof fetch;
   /** Diagnostic lines for failed collector runs. */
   log?: (line: string) => void;
+  /** Event rules runner; defaults to the real one. */
+  rules?: RuleRunnerLike;
 }
+
+/** How often the event rules file is read. */
+const RULES_POLL_MS = 60_000;
 
 export interface Watcher {
   /** Runs every collector whose interval has passed at `now`. A FatalWatchError is rethrown. */
@@ -70,18 +86,20 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
     });
   }
 
-  const tmuxState = createTmuxState();
-  const samplePanes = deps.panes ?? sampleTmuxPanes;
-  collectors.push({
-    name: 'tmux',
-    everyMs: options.intervalMs,
-    nextDueMs: 0,
-    run: async (nowMs) => {
-      const panes = samplePanes();
-      if (panes === null) return;
-      await observeTmuxPanes(tmuxState, panes, nowMs, { staleMs: options.staleMs, keywords: options.keywords }, emit);
-    },
-  });
+  if (options.tmux !== false) {
+    const tmuxState = createTmuxState();
+    const samplePanes = deps.panes ?? sampleTmuxPanes;
+    collectors.push({
+      name: 'tmux',
+      everyMs: options.intervalMs,
+      nextDueMs: 0,
+      run: async (nowMs) => {
+        const panes = samplePanes();
+        if (panes === null) return;
+        await observeTmuxPanes(tmuxState, panes, nowMs, { staleMs: options.staleMs, keywords: options.keywords }, emit);
+      },
+    });
+  }
 
   if (options.github !== undefined) {
     const repo = options.github;
@@ -118,6 +136,15 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
     const handle = startSubscription(subscription, { env: process.env, emit, log });
     closers.push(() => handle.close());
   }
+
+  const rules = deps.rules ?? createRuleRunner({ log });
+  collectors.push({
+    name: 'rules',
+    everyMs: RULES_POLL_MS,
+    nextDueMs: 0,
+    run: () => rules.tick(),
+  });
+  closers.push(() => rules.close());
 
   return {
     async tick(now: number = Date.now()): Promise<void> {

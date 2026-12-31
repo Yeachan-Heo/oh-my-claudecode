@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listRules } from '../../features/event-rules/rules.js';
+import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
 import type { GhResult, GhRunner } from '../../features/pr-watch/gh.js';
 import { type AddOptions, type EventRulesDeps, eventRulesCommand, runEventRules } from '../commands/event-rules.js';
 
@@ -16,6 +17,7 @@ let file: string;
 let logs: string[];
 let errors: string[];
 let ghCalls: string[][];
+let previousHome: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-event-rules-cli-'));
@@ -24,6 +26,9 @@ beforeEach(() => {
   logs = [];
   errors = [];
   ghCalls = [];
+  // enable and list read the watcher record and the rule runs under OMC_HOME: a test must not touch the user's state.
+  previousHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = join(root, 'omc-home');
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
     logs.push(args.join(' '));
   });
@@ -34,6 +39,8 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  if (previousHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = previousHome;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -77,6 +84,8 @@ function deps(extra: Partial<EventRulesDeps> = {}): EventRulesDeps {
     checkGh: () => undefined,
     claude: () => '/usr/bin/claude',
     gh: fakeGh(),
+    // enable starts a watcher: the stub detaches no process. The record it leaves is under OMC_HOME.
+    spawn: () => process.pid,
     ...extra,
   };
 }
@@ -292,10 +301,13 @@ describe('omc event-rules command', () => {
     expect(logs.some((line) => line.includes('The agent can'))).toBe(false);
   });
 
-  it('turns a rule on and says that nothing runs it yet', async () => {
+  it('turns a rule on and starts the watcher that runs it', async () => {
     expect(await add('pr-rule', addOptions({ session: 'sess-1' }))).toBe(0);
-    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
-    expect(logs.at(-1)).toBe('rule pr-rule is on. This version only stores and shows rules: none of them runs yet.');
+    const spawn = vi.fn((_argv: string[]) => process.pid);
+    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps({ spawn }))).toBe(0);
+    expect(logs.at(-1)).toBe('rule pr-rule is on; the background watcher runs it');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn.mock.calls[0][0]).toEqual(expect.arrayContaining(['event-watch', '--foreground', '--rules-only']));
     const [rule] = listRules(file).rules;
     expect(rule.enabled).toBe(true);
     expect(rule.enabledAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
@@ -306,16 +318,27 @@ describe('omc event-rules command', () => {
     expect(errors.at(-1)).toBe('no rule named nope');
   });
 
-  it('lists one line per rule, its state and the enabled-rule sentence', async () => {
+  it('lists one line per rule with its state, target and runs today', async () => {
     expect(await add('pr-rule', addOptions({ session: 'sess-1', pr: '12' }))).toBe(0);
     expect(await add('ci-rule', addOptions({ on: 'ci-passed', session: 'sess-1', author: 'alice', branch: 'main' }))).toBe(0);
     expect(await runEventRules({ action: 'enable', name: 'ci-rule' }, deps())).toBe(0);
     logs.length = 0;
     expect(await runEventRules({ action: 'list' }, deps({ env: {} }))).toBe(0);
     expect(logs).toEqual([
-      'pr-rule  off  acme/shop  pr-merged  pr #12  session sess-1',
-      'ci-rule  on  acme/shop  ci-passed  author alice, branch main  session sess-1',
-      'Enabled rules are saved but not run yet: this version only stores and shows them.',
+      'pr-rule  off  acme/shop  pr-merged  pr #12  session sess-1  runs today 0',
+      'ci-rule  on  acme/shop  ci-passed  author alice, branch main  session sess-1  runs today 0',
+    ]);
+  });
+
+  it('says how to start the watcher when an enabled rule has none running', async () => {
+    expect(await add('ci-rule', addOptions({ on: 'ci-passed', session: 'sess-1' }))).toBe(0);
+    expect(await runEventRules({ action: 'enable', name: 'ci-rule' }, deps())).toBe(0);
+    rmSync(eventWatchDaemonFile(), { force: true });
+    logs.length = 0;
+    expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
+    expect(logs).toEqual([
+      'ci-rule  on  acme/shop  ci-passed  any  session sess-1  runs today 0',
+      '  watcher: not running, start it with omc event-rules enable ci-rule',
     ]);
   });
 
@@ -352,8 +375,8 @@ describe('omc event-rules command', () => {
     expect(listRules(file)).toEqual({ rules: [], unreadable: [] });
   });
 
-  it('registers the six subcommands', () => {
-    expect(eventRulesCommand().commands.map((command) => command.name())).toEqual(['add', 'test', 'enable', 'list', 'disable', 'remove']);
+  it('registers the seven subcommands', () => {
+    expect(eventRulesCommand().commands.map((command) => command.name())).toEqual(['add', 'test', 'enable', 'runs', 'list', 'disable', 'remove']);
   });
 });
 

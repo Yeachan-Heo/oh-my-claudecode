@@ -1,9 +1,19 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Command } from 'commander';
+import {
+  RULE_SESSION_LIMIT_MS,
+  eventWatchLogFile,
+  readRuleRuns,
+  runningDaemon,
+  type RuleRunRow,
+  type SpawnFn,
+  startBackground,
+} from '../../features/event-watch/daemon.js';
 import { createEventsState, readRepoEvents } from '../../features/event-rules/github-events.js';
 import { mismatch } from '../../features/event-rules/match.js';
+import { ruleRunOutputFile, ruleStatusFile } from '../../features/event-rules/run.js';
 import {
   addRule,
   disableRule,
@@ -40,7 +50,7 @@ const RULE_FLAGS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^(commands? |at most \d+ commands)/, '--allow-command'],
 ];
 
-export type EventRulesAction = 'add' | 'test' | 'enable' | 'list' | 'disable' | 'remove';
+export type EventRulesAction = 'add' | 'test' | 'enable' | 'list' | 'disable' | 'remove' | 'runs';
 
 export interface AddOptions {
   repo: string;
@@ -65,7 +75,22 @@ export interface AddOptions {
 export type EventRulesRequest =
   | { action: 'add'; name: string; options: AddOptions }
   | { action: 'test' | 'enable' | 'disable' | 'remove'; name: string }
+  | { action: 'runs'; name?: string }
   | { action: 'list' };
+
+/** One entry of `runs`: a run with its outcome, a run that failed to start, or a read that hit its page limit. */
+type RunEntry =
+  | { kind: 'run'; started: Extract<RuleRunRow, { type: 'started' }>; done?: Extract<RuleRunRow, { type: 'done' }> }
+  | { kind: 'failed'; row: Extract<RuleRunRow, { type: 'failed' }> }
+  | { kind: 'truncated'; row: Extract<RuleRunRow, { type: 'truncated' }> };
+
+/** `runs` shows at most this many entries, the newest last. */
+const RUNS_SHOWN = 20;
+/** What `list` shows for an enabled rule whose repository has a last read error. */
+interface RepoStatus {
+  error: string;
+  at: string;
+}
 
 export interface EventRulesDeps {
   /** The rules file. Defaults to the rules file of the global OMC state. */
@@ -79,6 +104,8 @@ export interface EventRulesDeps {
   claude?: () => string | null;
   /** Time source for the event reads, in ms since the epoch. */
   now?: () => number;
+  /** Starts the background watcher. Defaults to a detached `omc event-watch --foreground`. */
+  spawn?: SpawnFn;
 }
 
 function collect(value: string, previous: string[]): string[] {
@@ -120,9 +147,15 @@ export function eventRulesCommand(): Command {
     });
   command
     .command('enable <name>')
-    .description('turn a rule on; this version only stores it')
+    .description('turn a rule on; the background watcher runs it')
     .action(async (name: string) => {
       process.exitCode = await runEventRules({ action: 'enable', name });
+    });
+  command
+    .command('runs [name]')
+    .description(`show the last ${RUNS_SHOWN} runs, or the runs of one rule`)
+    .action(async (name?: string) => {
+      process.exitCode = await runEventRules({ action: 'runs', name });
     });
   command
     .command('list')
@@ -159,11 +192,10 @@ export async function runEventRules(request: EventRulesRequest, deps: EventRules
         return addRuleCommand(request.name, request.options, file, deps);
       case 'test':
         return await testRuleCommand(request.name, file, deps);
-      case 'enable': {
-        const rule = enableRule(request.name, file);
-        console.log(`rule ${rule.name} is on. This version only stores and shows rules: none of them runs yet.`);
-        return 0;
-      }
+      case 'enable':
+        return await enableCommand(request.name, file, deps);
+      case 'runs':
+        return runsCommand(request.name, file);
       case 'list':
         return listCommand(file);
       case 'disable': {
@@ -387,19 +419,151 @@ function listCommand(file: string): number {
     console.log('No event rules yet. Add one with: omc event-rules add <name> --repo <owner/repo> --on <event> --prompt <text> --new --max-usd <n>');
     return 0;
   }
-  for (const rule of rules) console.log(listLine(rule));
+  const today = dayOf(new Date().toISOString());
+  const runsToday = new Map<string, number>();
+  for (const row of readRuleRuns()) {
+    if (row.type === 'started' && dayOf(row.at) === today) runsToday.set(row.rule, (runsToday.get(row.rule) ?? 0) + 1);
+  }
+  const repoErrors = readRepoStatus();
+  const watcher = runningDaemon();
+  for (const rule of rules) {
+    console.log(listLine(rule, runsToday.get(rule.name) ?? 0));
+    if (!rule.enabled) continue;
+    const error = repoErrors[rule.repo];
+    if (error !== undefined) console.log(`  last read error ${localStamp(error.at)}: ${terminalText(error.error)}`);
+    if (watcher === null) {
+      console.log(`  watcher: not running, start it with omc event-rules enable ${terminalText(rule.name)}`);
+    } else if (watcher.rules === undefined) {
+      console.log('  watcher: runs without rule support. Restart it: omc event-watch stop, then start it again.');
+    }
+  }
   for (const entry of unreadable) {
     console.log(`unreadable  ${terminalText(entry.name)}: ${terminalText(entry.reason)}`);
-  }
-  if (rules.some((rule) => rule.enabled)) {
-    console.log('Enabled rules are saved but not run yet: this version only stores and shows them.');
   }
   return 0;
 }
 
-function listLine(rule: EventRule): string {
-  const parts = [rule.name, rule.enabled ? 'on' : 'off', rule.repo, rule.on, filterText(rule.filter), targetText(rule.target)];
+function listLine(rule: EventRule, runsToday: number): string {
+  const parts = [rule.name, rule.enabled ? 'on' : 'off', rule.repo, rule.on, filterText(rule.filter), targetText(rule.target), `runs today ${runsToday}`];
   return parts.map((part) => terminalText(part)).join('  ');
+}
+
+/** The local day of an ISO time as YYYY-MM-DD, the prefix of localStamp. */
+function dayOf(iso: string): string {
+  return localStamp(iso).slice(0, 10);
+}
+
+/** The last read error of each repository, from rule-status.json. Empty when the file is missing or unreadable. */
+function readRepoStatus(): Record<string, RepoStatus> {
+  const file = ruleStatusFile();
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { repos?: Record<string, RepoStatus> };
+    return parsed.repos ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** Turns a rule on, then makes sure a background watcher runs event rules. Checks gh first and refuses a PR that is merged. */
+async function enableCommand(name: string, file: string, deps: EventRulesDeps): Promise<number> {
+  const rule = findRule(name, file);
+  const problem = (deps.checkGh ?? checkGh)();
+  if (problem !== undefined) throw new Error(problem.replace(GH_HINT, ''));
+  if (rule.filter.pr !== undefined && (await prMerged(rule.repo, rule.filter.pr, deps))) {
+    throw new Error(`PR #${rule.filter.pr} is already merged, so this rule would never run`);
+  }
+  const saved = enableRule(name, file);
+  if (runningDaemon() === null) {
+    startBackground(
+      [process.argv[1] ?? '', 'event-watch', '--foreground', '--rules-only', '--interval', '15', '--stale-min', '10'],
+      deps.spawn,
+      { rules: 'only' },
+    );
+  }
+  const watcher = runningDaemon();
+  if (watcher === null) throw new Error(`event-watch did not stay running; its log: ${eventWatchLogFile()}`);
+  if (watcher.rules === undefined) {
+    console.error('event-watch runs without rule support. Restart it: omc event-watch stop, then start it again.');
+    return 1;
+  }
+  console.log(`rule ${saved.name} is on; the background watcher runs it`);
+  return 0;
+}
+
+/** Whether GitHub reports pull request `number` of `repo` as merged. A failed read throws. */
+async function prMerged(repo: string, number: number, deps: EventRulesDeps): Promise<boolean> {
+  const result = await (deps.gh ?? runGh)(['api', `repos/${repo}/pulls/${number}`]);
+  if (result.code !== 0) throw new Error(`cannot read PR #${number} of ${repo}: ${terminalText(result.stderr.trim())}`);
+  const pull = JSON.parse(result.stdout) as { merged_at?: string | null };
+  return typeof pull.merged_at === 'string';
+}
+
+/** `runs`: the last runs, or the runs of one rule, each with its outcome, its reply and how to resume its session. */
+function runsCommand(name: string | undefined, file: string): number {
+  const rule = name === undefined ? undefined : findRule(name, file);
+  const entries = runEntries(readRuleRuns(), rule);
+  if (entries.length === 0) {
+    console.log(rule === undefined ? 'No rule runs yet.' : `No runs of ${rule.name} yet.`);
+    return 0;
+  }
+  for (const entry of entries.slice(-RUNS_SHOWN)) printEntry(entry);
+  return 0;
+}
+
+/** The entries of the rows in file order, for every rule or only for `rule`. A truncated read belongs to its repository. */
+function runEntries(rows: RuleRunRow[], rule: EventRule | undefined): RunEntry[] {
+  const doneOf = new Map<string, Extract<RuleRunRow, { type: 'done' }>>();
+  for (const row of rows) {
+    if (row.type === 'done') doneOf.set(row.run, row);
+  }
+  const entries: RunEntry[] = [];
+  for (const row of rows) {
+    if (row.type === 'started' && (rule === undefined || row.rule === rule.name)) {
+      entries.push({ kind: 'run', started: row, done: doneOf.get(row.run) });
+    } else if (row.type === 'failed' && (rule === undefined || row.rule === rule.name)) {
+      entries.push({ kind: 'failed', row });
+    } else if (row.type === 'truncated' && (rule === undefined || row.repo === rule.repo)) {
+      entries.push({ kind: 'truncated', row });
+    }
+  }
+  return entries;
+}
+
+function printEntry(entry: RunEntry): void {
+  if (entry.kind === 'truncated') {
+    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.repo)}  ${terminalText(entry.row.kind)}`);
+    console.log('  More events than one read can hold; older ones were skipped.');
+    return;
+  }
+  if (entry.kind === 'failed') {
+    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.rule)}  failed to start: ${terminalText(entry.row.reason)}`);
+    return;
+  }
+  const { started, done } = entry;
+  console.log(`${localStamp(started.at)}  ${terminalText(started.rule)}  ${terminalText(started.title)}`);
+  console.log(`  ${outcomeText(started.at, done)}`);
+  const reply = replyOf(started.run);
+  if (reply !== undefined) {
+    for (const line of reply.trimEnd().split('\n')) console.log(`  ${terminalText(line)}`);
+  }
+  console.log(`  cd ${terminalText(started.worktree ?? started.cwd)} && claude --resume ${terminalText(started.sessionId)}`);
+}
+
+/** The outcome of a run. Without a `done` row it is still running, or lost with its watcher after the session limit. */
+function outcomeText(startedAt: string, done: Extract<RuleRunRow, { type: 'done' }> | undefined): string {
+  if (done === undefined) {
+    return Date.now() - Date.parse(startedAt) < RULE_SESSION_LIMIT_MS ? 'running' : 'unknown (the watcher stopped)';
+  }
+  const cost = `$${done.costUsd.toFixed(2)}`;
+  if (done.ok) return `ok, ${cost}`;
+  return `failed${done.reason === null ? '' : `: ${terminalText(done.reason)}`}, ${cost}`;
+}
+
+/** The reply of a run, or undefined when it has none. */
+function replyOf(run: string): string | undefined {
+  const file = ruleRunOutputFile(run);
+  return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
 }
 
 function filterText(filter: EventRule['filter']): string {

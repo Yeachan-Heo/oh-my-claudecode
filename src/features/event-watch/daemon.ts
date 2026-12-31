@@ -3,14 +3,20 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { RUNNING_VERSION } from '../../lib/daemon-code.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
+import { ruleRunsFile } from '../event-rules/run.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
 import { FatalWatchError } from './types.js';
 import type { SubscriptionState } from './websocket.js';
 
 const FOREGROUND_POLL_MS = 1000;
+/** Waits for another `event-watch start` to finish writing its record. */
+const START_LOCK_TIMEOUT_MS = 5000;
+/** A rule session with no `done` row this long after its start is taken as lost with its watcher. */
+export const RULE_SESSION_LIMIT_MS = 61 * 60_000;
 
 export interface DaemonRecord {
   pid: number;
@@ -19,7 +25,16 @@ export interface DaemonRecord {
   processStartIdentity?: string;
   /** omc version the daemon runs; recorded only while OMC_DAEMON_HANDOFF=1. */
   version?: string;
+  /** 'only': the process runs the event rules alone (`--rules-only`); 'with-watch': it also runs the watchers. */
+  rules?: 'only' | 'with-watch';
 }
+
+/** One row of rule-runs.jsonl. `started` and `done` pair up by `run`; `truncated` marks events a read could not hold. */
+export type RuleRunRow =
+  | { type: 'started'; at: string; run: string; rule: string; title: string; sessionId: string; cwd: string; worktree: string | null }
+  | { type: 'done'; at: string; run: string; ok: boolean; costUsd: number; reason: string | null }
+  | { type: 'failed'; at: string; run?: string; rule: string; key: string; reason: string }
+  | { type: 'truncated'; at: string; repo: string; kind: string };
 
 /** Starts a detached child from argv and returns its pid. */
 export type SpawnFn = (argv: string[]) => number;
@@ -38,6 +53,7 @@ function readDaemonRecord(): DaemonRecord | null {
     const record: DaemonRecord = { pid: parsed.pid, startedAt: parsed.startedAt };
     if (typeof parsed.processStartIdentity === 'string') record.processStartIdentity = parsed.processStartIdentity;
     if (typeof parsed.version === 'string') record.version = parsed.version;
+    if (parsed.rules === 'only' || parsed.rules === 'with-watch') record.rules = parsed.rules;
     return record;
   } catch {
     return null;
@@ -117,13 +133,52 @@ const defaultSpawn: SpawnFn = (argv) => {
   }
 };
 
-/** Starts the watcher in the background unless a live daemon exists. */
-export function startBackground(argv: string[], spawnFn: SpawnFn = defaultSpawn): { status: 'started' | 'already-running'; pid: number } {
-  const running = runningDaemon();
-  if (running !== null) return { status: 'already-running', pid: running.pid };
-  const pid = spawnFn(argv);
-  writeDaemonRecord(recordFor(pid));
-  return { status: 'started', pid };
+/**
+ * Starts the watcher in the background unless a live daemon exists. `fields` are added to the record of the new
+ * process. The check and the spawn run under a lock, so two starts at once spawn one process.
+ */
+export function startBackground(
+  argv: string[],
+  spawnFn: SpawnFn = defaultSpawn,
+  fields: Pick<DaemonRecord, 'rules'> = {},
+): { status: 'started' | 'already-running'; pid: number } {
+  mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
+  return withFileLockSync(
+    lockPathFor(eventWatchDaemonFile()),
+    (): { status: 'started' | 'already-running'; pid: number } => {
+      const running = runningDaemon();
+      if (running !== null) return { status: 'already-running', pid: running.pid };
+      const pid = spawnFn(argv);
+      writeDaemonRecord({ ...recordFor(pid), ...fields });
+      return { status: 'started', pid };
+    },
+    { timeoutMs: START_LOCK_TIMEOUT_MS, retryDelayMs: 10 },
+  );
+}
+
+/** The rows of rule-runs.jsonl in file order. A line that does not parse is skipped. */
+export function readRuleRuns(file: string = ruleRunsFile()): RuleRunRow[] {
+  if (!existsSync(file)) return [];
+  const rows: RuleRunRow[] = [];
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (line.trim() === '') continue;
+    try {
+      rows.push(JSON.parse(line) as RuleRunRow);
+    } catch {
+      // A torn or foreign line is not a run.
+    }
+  }
+  return rows;
+}
+
+/** True while a rule session has started and has no `done` row, and has not yet passed RULE_SESSION_LIMIT_MS. */
+export function ruleSessionRunning(nowMs: number = Date.now()): boolean {
+  const started = new Map<string, number>();
+  for (const row of readRuleRuns()) {
+    if (row.type === 'started') started.set(row.run, Date.parse(row.at));
+    else if (row.type === 'done') started.delete(row.run);
+  }
+  return [...started.values()].some((startedMs) => nowMs - startedMs < RULE_SESSION_LIMIT_MS);
 }
 
 /** SIGTERM to the live daemon and removal of its record. */
@@ -146,7 +201,7 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
     console.error('event-watch is already running');
     return 1;
   }
-  writeDaemonRecord(recordFor(process.pid));
+  writeDaemonRecord({ ...recordFor(process.pid), rules: options.rulesOnly === true ? 'only' : 'with-watch' });
   const watcher = createWatcher(options, deps);
   try {
     await watcher.tick();

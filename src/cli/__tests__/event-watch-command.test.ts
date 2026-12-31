@@ -60,12 +60,15 @@ beforeEach(() => {
   execFileSync('git', ['init', '-q', repo]);
   previous = {
     OMC_HOME: process.env.OMC_HOME,
+    CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
     OMC_EVENT_WATCH: process.env.OMC_EVENT_WATCH,
     OMC_TELEGRAM: process.env.OMC_TELEGRAM,
     OMC_WEBHOOK: process.env.OMC_WEBHOOK,
     OMC_NOTIFY: process.env.OMC_NOTIFY,
   };
   process.env.OMC_HOME = join(root, 'omc-home');
+  // start reads the eventWatch section of .omc-config.json from the Claude config dir: keep the user's own file out.
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'claude-config');
   process.env.OMC_TELEGRAM = '1';
   notificationConfig = { enabled: true, telegram: { enabled: true, botToken: 'token', chatId: 'chat' } };
   delete process.env.OMC_EVENT_WATCH;

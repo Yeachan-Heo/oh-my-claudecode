@@ -89,15 +89,27 @@ when a comment lands between them; that gives two notifications, not none.
 
 ## Rules that start an agent
 
-`omc event-rules` saves rules that match GitHub events and previews the recent
-events each rule would match. Rules are stored in `rules.json` in the `event-watch/`
-folder of the global OMC state directory.
+`omc event-rules` saves rules that match GitHub events, starts a Claude session for
+each matching event, and previews the recent events each rule would match. Rules are
+stored in `rules.json` in the `event-watch/` folder of the global OMC state directory.
 
-This version only stores rules and shows previews. An enabled rule does not start
-anything yet: no session is opened, no copy is made and no command runs.
+A rule runs only when it is on and a watcher runs it:
 
-`add`, `test` and `enable` need `OMC_EVENT_WATCH=1` (exactly `1`). `list`, `disable`
-and `remove` work without it.
+- `enable` starts a detached watcher that runs only the rules, unless a watcher is
+  already running. `omc event-watch start` runs the rules too, next to the watchers
+  above.
+- The watcher reads the rules file every minute. It starts the sessions that are due
+  and never waits for one to end.
+- A rule with `--session` is stored and listed, but the watcher does not run it.
+- A watcher started before rules existed runs none. `enable` still turns the rule on,
+  then exits with code 1 and asks you to restart the watcher: `omc event-watch stop`,
+  then start it again.
+- `omc event-watch start` replaces a rules-only watcher. It stops it, waits up to 10
+  seconds for it to exit, and starts the full watcher. It refuses while a rule session
+  runs; try again once `omc event-rules runs` shows that session as finished.
+
+`add`, `test` and `enable` need `OMC_EVENT_WATCH=1` (exactly `1`). `list`, `runs`,
+`disable` and `remove` work without it.
 
 ```sh
 OMC_EVENT_WATCH=1 omc event-rules add fix-ci --repo acme/shop --on ci-failed \
@@ -105,19 +117,21 @@ OMC_EVENT_WATCH=1 omc event-rules add fix-ci --repo acme/shop --on ci-failed \
 OMC_EVENT_WATCH=1 omc event-rules test fix-ci
 OMC_EVENT_WATCH=1 omc event-rules enable fix-ci
 omc event-rules list
+omc event-rules runs fix-ci
 ```
 
 `add` saves the rule off. `test` lists the recent events the rule matches and saves
-nothing. `enable` turns the rule on and prints `rule fix-ci is on. This version only
-stores and shows rules: none of them runs yet.`
+nothing. `enable` turns the rule on and prints `rule fix-ci is on; the background
+watcher runs it`.
 
 | Command | Needs `OMC_EVENT_WATCH=1` | Does |
 | --- | --- | --- |
 | `add <name>` | yes | saves a rule, always off |
 | `test <name>` | yes | prints the recent events with `would run` or `skipped`; saves nothing |
-| `enable <name>` | yes | turns the rule on and stores `enabledAt` |
-| `list` | no | lists the saved rules; an unreadable entry is shown by name, with the reason |
-| `disable <name>` | no | turns the rule off and clears `enabledAt` |
+| `enable <name>` | yes | checks `gh`, turns the rule on, stores `enabledAt` and starts the watcher when none runs; refuses a `--pr` that is already merged |
+| `list` | no | lists the saved rules with their state, target and `runs today`; an enabled rule shows its repository's last read error, or that no watcher runs it |
+| `runs [name]` | no | lists the last 20 runs, or those of one rule |
+| `disable <name>` | no | turns the rule off and clears `enabledAt`; a session already running goes on |
 | `remove <name>` | no | deletes the rule, an unreadable one too |
 
 A rule name is lowercase letters, digits and dashes, starts with a letter and is at
@@ -178,7 +192,70 @@ Exactly one of `--session` or `--new` is required.
 - `--max-runs-per-day <n>`: 1 to 100, default 10.
 - `--max-usd <n>`: a positive number, required with `--new`.
 
-Nothing enforces these limits, or the notice, in this version, because no rule runs.
+`--max-runs-per-day` and `--max-usd` are enforced when a run starts; see Limits of a run.
+
+### Sessions
+
+Each run starts `claude -p` once with the rule's prompt. The event follows in an
+untrusted envelope: its kind, number, title (at most 200 characters), author, branch
+and URL.
+
+| | `read` | `edit` |
+| --- | --- | --- |
+| Directory | the `--cwd` directory | a new git worktree at the event's commit |
+| Tools | Read, Grep, Glob, and Bash only for `gh pr view`, `gh pr diff`, `gh issue view` and `gh run view` | file edits, and Bash only for `git status`, `git diff`, `git log`, `git add`, `git commit`, the four `gh` reads and each `--allow-command` |
+| Turns | 30 | 50 |
+| Permission mode | `dontAsk`: anything not allowed is refused | `acceptEdits`: edits outside the worktree are refused |
+
+- `read` runs in the `--cwd` directory, but its Read, Grep and Glob tools are not
+  limited to it: they can open any file your user account can read.
+- `edit` works on a copy. The event's commit is checked out in a new worktree at
+  `<state>/event-watch/worktrees/<rule>-<run8>` on branch `omc-event/<rule>-<run8>`.
+  An issue has no commit, so its copy is the remote's `HEAD`. The worktree stays after
+  the run, because its result is in it. The prompt asks the session to read `CLAUDE.md`
+  and `AGENTS.md` in the working directory first, if they exist.
+- The session of an edit rule does not load project settings, project MCP servers or git hooks, because they come from the commit that triggered the rule.
+- Pushing and commenting on GitHub are not allowed unless `--allow-command` lists them.
+
+### Limits of a run
+
+- At most 2 sessions run at once. Due events wait in memory until a slot is free.
+- `--max-runs-per-day` counts the runs started today (local day) for each rule. Events
+  over the limit wait, and are dropped when they are 24 hours old.
+- `--max-usd` is passed to claude as its budget for the run (`--max-budget-usd`).
+- A run still going after 60 minutes is stopped and fails with `timed out after 60 min`.
+- Only events from after `enabledAt`, and no older than 24 hours, start a run.
+- A CI result counts only when a second read at least 60 seconds later gives the same
+  result. A commit and branch runs once per result: a change from failed to passed runs
+  again.
+- When the session cannot start, the watcher tries again, up to three tries in all. Then
+  it records `failed to start` and sends a notice.
+- A failed or timed out run sends a notice when a notification platform is set:
+  `Rule <name> failed for #12: <reason>. Details: omc event-rules runs`.
+- When GitHub cannot be read (gh missing, not logged in, or an API error), the watcher
+  keeps running. The reason goes to `event-watch/rule-status.json`, and `list` shows it.
+- When one read cannot hold all events, the watcher records `truncated` at most once per
+  24 hours for each repository and event kind. `runs` shows it as `More events than one
+  read can hold; older ones were skipped.`
+- `disable` does not stop a session that is running.
+- Stopping the watcher (`omc event-watch stop`) ends its sessions: SIGTERM first, then
+  SIGKILL after 5 seconds. Their runs end as failed with the reason `stopped`.
+
+### Runs
+
+`omc event-rules runs` shows the last 20 entries, oldest first; `omc event-rules runs
+<name>` shows the runs of one rule. Each run shows its start time, rule and title, its
+outcome, the reply of the session, and a line that opens the session:
+
+```
+cd <directory> && claude --resume <session-id>
+```
+
+The outcome is `running`, `ok` or `failed` with the reason, followed by the cost in
+dollars. A run with no end row 61 minutes after its start shows `unknown (the watcher
+stopped)`. A run that could not start shows `failed to start` with the reason. The
+replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`, and
+`rule-runs.jsonl` keeps the newest 400 rows.
 
 ### What `test` reads
 
