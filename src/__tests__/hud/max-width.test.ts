@@ -66,6 +66,13 @@ describe('truncateLineToMaxWidth', () => {
       expect(result).toMatch(/\x1b\[0m\.\.\.$/);
     });
 
+    it('treats non-CSI ANSI escapes as zero width when truncating', () => {
+      const result = truncateLineToMaxWidth('\x1b(Babcdefghij', 7);
+      expect(result).toBe('\x1b(Babcd\x1b[0m...');
+      expect(stripAnsi(result)).toBe('abcd...');
+      expect(stringWidth(result)).toBe(7);
+    });
+
     it('does not append ANSI reset when no ANSI codes are present', () => {
       const result = truncateLineToMaxWidth('abcdefghijklmnop', 10);
       // Should NOT contain \x1b[0m - just plain text + ellipsis
