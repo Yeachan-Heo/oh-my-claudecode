@@ -1770,6 +1770,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PANE_RULES_UPDATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PARALLEL_EXECUTION",
       "class": "public"
     },

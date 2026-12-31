@@ -1045,6 +1045,12 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     assertNoPreflightProblems(input, preflightFindings, process.env, preflightWorkerList);
     console.error(formatPreflight(input.workers.length, preflightFindings, process.env, preflightWorkerList));
   }
+  // Published pane rules are fetched only with OMC_PANE_RULES_UPDATE=1 and only for a team with a non-Claude agent. The fetch
+  // ends within 3 seconds and never fails the start.
+  if ([...plan.startupAssignments.values()].some((assignment) => assignment.agentType !== 'claude')) {
+    const { refreshPaneRules } = await import('../../team/pane-rules-update.js');
+    await refreshPaneRules();
+  }
   const spend = await admitTeamStartOf(stateRoot, {
     agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
     teamName: launchTeamName,

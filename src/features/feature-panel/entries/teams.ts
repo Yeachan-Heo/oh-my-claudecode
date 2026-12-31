@@ -1468,6 +1468,22 @@ const settings: SettingEntry[] = [
     effects: [],
   },
   {
+    kind: 'option',
+    name: 'OMC_PANE_RULES_UPDATE',
+    feature: 'team-runtime',
+    title: 'Update pane rules from GitHub',
+    summary: 'Off by default. Set to 1: fetch newer screen rules from GitHub for teams with non-Claude workers.',
+    switch: { kind: 'env', env: 'OMC_PANE_RULES_UPDATE', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Saves the downloaded rules and the time of each attempt in the pane-rules folder of the OMC state folder.',
+      },
+    ],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS',
     feature: 'team-runtime',
