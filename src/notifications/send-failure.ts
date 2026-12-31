@@ -33,11 +33,12 @@ const NETWORK_NO = new Set([
   "ENOTFOUND",
   "EAI_AGAIN",
   "ECONNREFUSED",
-  "ENETUNREACH",
-  "EHOSTUNREACH",
-  "ENETDOWN",
   "UND_ERR_CONNECT_TIMEOUT",
 ]);
+// These OS codes can also surface after the connection is up, during a write or response read, when the service may have accepted the message.
+const CONNECT_PHASE_CODES = new Set(["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN"]);
+const PRE_CONNECT_SYSCALLS = new Set(["connect", "getaddrinfo"]);
+const ASCTIME_DATE = /^[A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
 
 /** Hint for an HTTP status. Statuses outside the table return `undefined`. */
 export function httpRetry(status: number, info: { retryAfter?: string | null; body?: string } = {}): RetryHint | undefined {
@@ -64,7 +65,10 @@ export function networkRetry(error: unknown): RetryHint {
     const fields = fieldsOf(source);
     const code = fields?.code;
     if (typeof code !== "string") continue;
-    if (NETWORK_NO.has(code) || (code === "ETIMEDOUT" && fields?.syscall === "connect")) return hint("no");
+    const syscall = typeof fields?.syscall === "string" ? fields.syscall : undefined;
+    if (code === "ETIMEDOUT" && syscall === "connect") return hint("no");
+    if (NETWORK_NO.has(code)) return syscall === undefined || PRE_CONNECT_SYSCALLS.has(syscall) ? hint("no") : hint("unknown");
+    if (CONNECT_PHASE_CODES.has(code) && syscall !== undefined && PRE_CONNECT_SYSCALLS.has(syscall)) return hint("no");
   }
   return hint("unknown");
 }
@@ -82,7 +86,8 @@ function afterMsFrom(body: string | undefined, retryAfter: string | null | undef
 function secondsToMs(value: unknown): number | undefined {
   if (typeof value === "string" && !DECIMAL_SECONDS.test(value)) {
     if (!/[A-Za-z]/.test(value)) return undefined;
-    const at = Date.parse(value);
+    // The asctime HTTP-date form has no timezone; HTTP dates are GMT, but Date.parse reads a bare date-time as local.
+    const at = Date.parse(ASCTIME_DATE.test(value) ? `${value} GMT` : value);
     if (Number.isNaN(at)) return undefined;
     return Math.min(Math.max(at - Date.now(), 0), MAX_AFTER_MS);
   }

@@ -105,6 +105,57 @@ describe("every part of a split message is registered", () => {
     expect(result.retry?.unsent).toHaveLength(2);
   });
 
+  it("leaves the part with an unknown outcome out of retry.unsent on a 5xx", async () => {
+    telegram.statuses.push(200, 500);
+
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    expect(telegram.bodies).toHaveLength(2);
+    expect(result.success).toBe(false);
+    expect(result.retry).toEqual({ delivered: "unknown", unsent: [expect.any(String)] });
+  });
+
+  it("advertises no unsent parts when the only part is ambiguous", async () => {
+    telegram.statuses.push(500);
+
+    const result = await sendTelegram(TELEGRAM as never, { message: "short" } as never);
+
+    expect(result.success).toBe(false);
+    expect(result.retry).toEqual({ delivered: "unknown" });
+  });
+
+  it("leaves the in-flight part out of retry.unsent when a part runs out of series time", async () => {
+    telegram.statuses.push(-1);
+    vi.useFakeTimers();
+    try {
+      const pending = sendTelegram(TELEGRAM as never, { message: longText } as never);
+      await vi.advanceTimersByTimeAsync(14_000);
+      const result = await pending;
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("Chunk series timeout");
+      expect(result.retry).toEqual({ delivered: "unknown", unsent: [expect.any(String)] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks a part skipped after the series deadline as not delivered", async () => {
+    const now = vi.spyOn(Date, "now");
+    now.mockImplementation(() => (telegram.bodies.length === 0 ? 0 : 1_000_000));
+    try {
+      const result = await sendTelegram(TELEGRAM as never, { message: longText } as never);
+
+      expect(telegram.bodies).toHaveLength(1);
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("Chunk series timeout");
+      expect(result.retry).toEqual({ delivered: "no", unsent: [expect.any(String)] });
+      expect(result.messageIds).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it("registers nothing for a failed result without sent parts", () => {
     expect(replyMessageIds({ platform: "telegram", success: false, error: "Not configured" })).toEqual([]);
     expect(replyMessageIds({ platform: "telegram", success: true, messageId: "7" })).toEqual(["7"]);
