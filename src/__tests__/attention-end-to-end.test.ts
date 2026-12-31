@@ -18,8 +18,7 @@ import { absPath, TeamPaths, teamStateRoot } from '../team/state-paths.js';
 import { reserveTeamInstance } from '../team/team-instance.js';
 import { askLaterTool } from '../tools/wish-tools.js';
 
-// No tmux pane exists in this test: the pane readers and the liveness readers answer as an unknown pane, and the
-// shutdown's tmux calls are inert.
+// The worker records no pane, so no pane reader or liveness reader runs; these stubs keep any tmux call inert.
 const tmux = vi.hoisted(() => ({
   readOwnedTeamPane: vi.fn(async () => null as string | null),
   getOwnedWorkerLiveness: vi.fn(async () => 'unknown' as const),
@@ -160,7 +159,7 @@ function row(overrides: Partial<OverviewRow> = {}): OverviewRow {
   };
 }
 
-/** The team config of the Codex team: one worker, whose pane is not read. */
+/** The team config of the Codex team: one worker that never recorded a pane, so the --force shutdown closes it with nothing to verify. */
 function writeTeamConfig(): void {
   const config = {
     name: TEAM,
@@ -176,7 +175,6 @@ function writeTeamConfig(): void {
         assigned_tasks: ['1'],
         worker_cli: 'codex',
         launch_attempt_id: ATTEMPT,
-        pane_id: '%1',
       },
     ],
     agent_type: 'codex',
