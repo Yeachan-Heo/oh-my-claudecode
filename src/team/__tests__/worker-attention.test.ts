@@ -475,13 +475,47 @@ describe('deriveWorkerAttention', () => {
         worker: 'worker-16',
         kind: 'not_reporting',
         reason: 'pane is idle while status/heartbeat are stale or missing',
-        since: minutesAgo(12),
+        since: minutesAgo(10),
         task_ids: ['18'],
         key: 'not_reporting:worker-16:stale_or_missing_worker_reports',
       },
     ]);
     expect(formatWorkerAttention(entries[0], NOW)).toBe(
-      `attention worker=worker-16 kind=not_reporting tasks=1 since=${minutesAgo(12)} for=12m reason="pane is idle while status/heartbeat are stale or missing"`,
+      `attention worker=worker-16 kind=not_reporting tasks=1 since=${minutesAgo(10)} for=10m reason="pane is idle while status/heartbeat are stale or missing"`,
+    );
+  });
+
+  // Fails on the previous code: lastReportMs took min(status, heartbeat) = 43 min ago, so the
+  // displayed clock was 43 min although the screen changed 3 min ago. The screen (unchangedSince)
+  // is the clock for this reason; a heartbeat-only refresh does not move it.
+  it('not_reporting row: stale reports use the screen clock, not the old status time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-18',
+          stallReason: 'stale_or_missing_worker_reports',
+          stallDetail: 'pane is idle while status/heartbeat are stale or missing',
+          unchangedSince: minutesAgo(3),
+          status: { state: 'working', updated_at: minutesAgo(43) },
+          heartbeat: { pid: 1, last_turn_at: minutesAgo(3), turn_count: 3, alive: true },
+          assignedTasks: ['20'],
+        }),
+      ],
+      [task('20', 'pending', { owner: 'worker-18' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-18',
+        kind: 'not_reporting',
+        reason: 'pane is idle while status/heartbeat are stale or missing',
+        since: minutesAgo(3),
+        task_ids: ['20'],
+        key: 'not_reporting:worker-18:stale_or_missing_worker_reports',
+      },
+    ]);
+    expect(formatWorkerAttention(entries[0], NOW)).toBe(
+      `attention worker=worker-18 kind=not_reporting tasks=1 since=${minutesAgo(3)} for=3m reason="pane is idle while status/heartbeat are stale or missing"`,
     );
   });
 
@@ -517,8 +551,8 @@ describe('deriveWorkerAttention', () => {
       [
         worker({
           name: 'worker-6',
-          stallReason: 'stale_or_missing_worker_reports',
-          stallDetail: 'pane is idle at prompt while status/heartbeat are stale or missing',
+          stallReason: 'no_meaningful_turn_progress',
+          stallDetail: 'no meaningful turn progress and pane is idle at prompt',
           unchangedSince: minutesAgo(10),
           status: { state: 'working', updated_at: minutesAgo(-30) },
           heartbeat: null,
@@ -531,10 +565,10 @@ describe('deriveWorkerAttention', () => {
       {
         worker: 'worker-6',
         kind: 'not_reporting',
-        reason: 'pane is idle at prompt while status/heartbeat are stale or missing',
+        reason: 'no meaningful turn progress and pane is idle at prompt',
         since: new Date(NOW).toISOString(),
         task_ids: ['7'],
-        key: 'not_reporting:worker-6:stale_or_missing_worker_reports',
+        key: 'not_reporting:worker-6:no_meaningful_turn_progress',
       },
     ]);
   });

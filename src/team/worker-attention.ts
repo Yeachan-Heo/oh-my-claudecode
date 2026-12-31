@@ -59,19 +59,9 @@ function reportTime(value: unknown): number {
 
 /**
  * The later valid of the status and heartbeat timestamps, never after `now`.
- * For `stale_or_missing_worker_reports` a heartbeat-only update can stamp a fresh
- * last_turn_at while the status stays old, so the older report is kept as the
- * stale signal and the displayed stall clock does not follow the heartbeat. A
- * missing status report falls back to the screen's activity start instead.
+ * Null when neither report has a valid time.
  */
-function lastReportMs(worker: SnapshotWorker, stallReason: SnapshotWorker['stallReason'], now: number): number | null {
-  if (stallReason === 'stale_or_missing_worker_reports') {
-    const statusMs = reportTime(worker.status.updated_at);
-    if (!Number.isFinite(statusMs)) return null;
-    const heartbeatMs = reportTime(worker.heartbeat?.last_turn_at);
-    const staleMs = Number.isFinite(heartbeatMs) ? Math.min(statusMs, heartbeatMs) : statusMs;
-    return Math.min(staleMs, now);
-  }
+function lastReportMs(worker: SnapshotWorker, now: number): number | null {
   const times = [worker.status.updated_at, worker.heartbeat?.last_turn_at]
     .map(reportTime)
     .filter(Number.isFinite);
@@ -118,7 +108,11 @@ function attentionFor(
   if (worker.stallReason && unchangedSince !== null) {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
-      const lastReport = lastReportMs(worker, worker.stallReason, now);
+      // Stale reports use the screen clock: a heartbeat-only refresh does not move
+      // unchangedSince (the runtime-v2 digest leaves out last_turn_at), so report times
+      // are not used here. Other reasons keep the newer valid report time.
+      const lastReport =
+        worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastReportMs(worker, now);
       return {
         worker: worker.name,
         kind: 'not_reporting',
