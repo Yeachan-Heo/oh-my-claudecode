@@ -113,6 +113,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'skill-states.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'team-api-text-command.mjs',
   'tool-groups.mjs',
   'tool-output-redact.mjs',
   'utf8-bom.mjs',

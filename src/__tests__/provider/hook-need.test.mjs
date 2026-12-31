@@ -118,6 +118,33 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
     expect(denial(hookNeed({ tool_name: 'Read', tool_input: { command: 'omc team api read-task' }, session_id: session }, env)), 'only Bash calls are lifecycle commands').not.toBeNull();
   });
 
+  it('(need-5a) the free-text form of a lifecycle command passes after the tool budget is exhausted and is not counted: its text lines are data, so they may hold any characters; a command after the closing marker, a second marker line or an unquoted marker is denied like any call', () => {
+    const state = join(tmp.dir, 'state-text');
+    const session = '01890c5a-6c81-7d20-8000-000000000006';
+    const bash = (command) => ({ tool_name: 'Bash', tool_input: { command }, session_id: session });
+    const env = { OMC_PROVIDER_MAX_TOOL_CALLS: '1', OMC_PROVIDER_STATE_DIR: state };
+    expect(hookNeed(bash('ls'), env).stdout).toBe('');
+    expect(denial(hookNeed(bash('ls'), env)), 'the budget is exhausted').not.toBeNull();
+    const counter = () => JSON.parse(readFileSync(join(state, 'tasks', `session-${session}`, 'calls.json'), 'utf8')).n;
+    const before = counter();
+    const send = `omc team api send-message --input '{}' --text-stdin body`;
+    const allowed = [
+      `${send} <<'OMC_TEXT'\nkill-session $(kill 1) ; rm x && echo > y\nOMC_TEXT`,
+      `${send} <<'OMC_TEXT'\nit\'s "done"\nOMC_TEXT\n`,
+      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api transition-task-status --input '{}' --text-stdin result <<'OMC_TEXT'\nok\nOMC_TEXT`,
+      `omc team api read-task --input - --json <<'OMC_TEXT'\n{}\nOMC_TEXT`,
+    ];
+    for (const command of allowed) expect(hookNeed(bash(command), env).stdout, command).toBe('');
+    expect(counter(), 'the free-text lifecycle commands are not counted').toBe(before);
+    const denied = [
+      `${send} <<'OMC_TEXT'\nx\nOMC_TEXT\nls`,
+      `${send} <<'OMC_TEXT'\nx\nOMC_TEXT\nls\nOMC_TEXT`,
+      `${send} <<OMC_TEXT\nx\nOMC_TEXT`,
+    ];
+    for (const command of denied) expect(denial(hookNeed(bash(command), env)), command).not.toBeNull();
+    expect(counter(), 'the denied calls are counted').toBe(before + denied.length);
+  });
+
   it('addNeed appends the AskUserQuestion hook always and the counter hook only when asked, keeping existing PreToolUse entries; a damaged input is denied fail-closed', () => {
     const settings = { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } };
     need.addNeed(settings, { script: HOOK, counter: false });
