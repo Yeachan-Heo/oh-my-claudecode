@@ -3145,6 +3145,10 @@ stopomc
 
 > **Note**: `ssh_exec` is registered only when the `ssh` group is enabled with `OMC_ENABLE_TOOLS=ssh` (default off). See [MCP Tools — SSH](./TOOLS.md#ssh) for the host registry format, probes, cwd quoting and output limits; `OMC_DISABLE_TOOLS=ssh` hides the tool again.
 
+### Remote Task Tool (opt-in)
+
+`remote_task` is registered only when `OMC_ENABLE_TOOLS` names `remote`. On the host that runs the tasks, `omc remote allow NAME OP` and `omc remote deny NAME OP` set the operations a grant may run (`task`, `overview`) in `remote-grants.json` in the OMC config root, mode 0600. A grant with no entry may run `task` only. `omc remote revoke NAME` stops the live runs of a grant and removes every operation except `task`; an entry left with nothing allows no operation. `overview` lets the key read the session names and directories, what each agent waits on, the questions of queue items, the last answers, ultragoal goal titles and failure reasons, the names of blocked missions and of teams, and the last terminal lines of a team worker with no transcript answer (not a Claude worker with no recorded conversation) on that computer. Off-record sessions are left out, with their workers and mission items. Goal titles, goal failure reasons and team names are not filtered by off-record. A forced ssh command does not see `CLAUDE_CONFIG_DIR`, so the overview reads `~/.claude/settings.json`; a custom `OMC_JEV_LOG_DIR` must be in the `env` block of that file, or the overview does not see the off-record markers. See [MCP Tools — Remote Tasks](./TOOLS.md#remote-tasks) for the file format, the messages and the overview.
+
 ### Telegram Tool (opt-in)
 
 | Tool                | Status                           | Description |
