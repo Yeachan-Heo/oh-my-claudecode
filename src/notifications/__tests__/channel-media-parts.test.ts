@@ -53,6 +53,9 @@ import { INBOUND_MAX_FILES, discordInboundFiles, renderInboundParts, type Inboun
 /** 50 lines of 98 characters: about 5000 characters, which Telegram sends as two messages. */
 const longText = Array.from({ length: 50 }, (_, index) => `${String(index).padStart(2, "0")}${"x".repeat(97)}`).join("\n");
 
+/** Two copies of longText: about 10000 characters, which Telegram sends as three messages. */
+const threeParts = `${longText}\n${longText}`;
+
 const TELEGRAM = { enabled: true, botToken: "123456:ABC_def-GHI", chatId: "100" };
 
 describe("every part of a split message is registered", () => {
@@ -89,6 +92,17 @@ describe("every part of a split message is registered", () => {
     expect(result.error).toBeDefined();
     expect(result.messageIds).toHaveLength(1);
     expect(replyMessageIds(result)).toEqual(result.messageIds);
+  });
+
+  it("keeps the parts after a rate-limited part as unsent, so a retry sends them", async () => {
+    telegram.statuses.push(200, 429);
+
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    expect(telegram.bodies).toHaveLength(2);
+    expect(result.success).toBe(false);
+    expect(result.retry).toMatchObject({ delivered: "no" });
+    expect(result.retry?.unsent).toHaveLength(2);
   });
 
   it("registers nothing for a failed result without sent parts", () => {

@@ -343,7 +343,7 @@ describe("sendDiscord", () => {
       webhookUrl: "https://discord.com/api/webhooks/123/abc",
     };
     const result = await sendDiscord(config, basePayload);
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       platform: "discord",
       success: false,
       error: "Network failure",
@@ -708,7 +708,7 @@ describe("sendTelegram", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     const result = await resultPromise;
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       platform: "telegram",
       success: false,
       error: "Proxy CONNECT timeout",
@@ -1126,7 +1126,7 @@ describe("sendSlack", () => {
       webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx",
     };
     const result = await sendSlack(config, basePayload);
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       platform: "slack",
       success: false,
       error: "Network failure",
