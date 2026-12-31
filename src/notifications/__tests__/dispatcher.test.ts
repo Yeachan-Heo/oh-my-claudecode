@@ -1134,6 +1134,47 @@ describe("sendTelegram parse failures", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("makes no second request when the deadline passed before the plain-text retry, and marks the message as not delivered", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    const timeouts: Array<number | undefined> = [];
+    const nowSpy = vi.spyOn(Date, "now");
+    let clock = 1_000_000;
+    nowSpy.mockImplementation(() => clock);
+    const answer = (status: number, body: unknown) => {
+      vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+        timeouts.push((args[0] as { timeout?: number }).timeout);
+        const callback = args[args.length - 1] as (res: unknown) => void;
+        const req = new EventEmitter();
+        (req as any).write = vi.fn();
+        (req as any).end = vi.fn(() => {
+          const res = new EventEmitter();
+          (res as any).statusCode = status;
+          callback(res);
+          setImmediate(() => {
+            res.emit("data", Buffer.from(JSON.stringify(body)));
+            res.emit("end");
+          });
+        });
+        (req as any).destroy = vi.fn();
+        return req as any;
+      });
+    };
+    answer(400, { ok: false, description: "Bad Request: can't parse entities: Can't find end of the entity" });
+    try {
+      const pending = sendTelegram(
+        { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+        { ...basePayload, message: "CI red on feature_x_" },
+      );
+      clock += 10_000;
+      const result = await pending;
+      expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout", retry: { delivered: "no" } });
+      expect(timeouts).toEqual([10_000]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
 
 describe("sendTelegram retry hint by connection state", () => {
