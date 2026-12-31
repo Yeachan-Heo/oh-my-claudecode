@@ -7496,7 +7496,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           // termination authority. Never fall back to pane-only cleanup.
           return { ok: false, error: "worker_cleanup_incomplete" };
         }
+        // The parked pane number of a stopped worker may belong to the leader, a HUD or another pane now (tmux pane ids restart with the server).
+        // Such a launch is retired without touching that pane: the retirement still ends its provider, while the pane is neither read,
+        // adopted nor killed.
+        const stoppedParkedPaneId = isStoppedParkedWorker(currentWorker)
+          ? currentWorker.parked?.pane_id
+          : undefined;
         for (const priorLaunch of priorLaunches) {
+          if (priorLaunch.pane_id === stoppedParkedPaneId) {
+            if (
+              !(await retireAndCleanupCurrentWorkerLaunchAttempt(
+                priorLaunch,
+                "recovery_replacement",
+                async () => true,
+              ))
+            )
+              return { ok: false, error: "worker_cleanup_incomplete" };
+            continue;
+          }
           const priorOwnership = configuredPaneOwnership(owner.config, {
             pane_id: priorLaunch.pane_id,
           });

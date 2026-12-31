@@ -108,12 +108,17 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
 
 });
 
-const monitorMocks = vi.hoisted(() => ({ readShutdownAck: vi.fn() }));
+const monitorMocks = vi.hoisted(() => ({ readShutdownAck: vi.fn(), writeShutdownRequest: vi.fn() }));
 
 vi.mock('../monitor.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../monitor.js')>();
   monitorMocks.readShutdownAck.mockImplementation(actual.readShutdownAck);
-  return { ...actual, readShutdownAck: monitorMocks.readShutdownAck };
+  monitorMocks.writeShutdownRequest.mockImplementation(actual.writeShutdownRequest);
+  return {
+    ...actual,
+    readShutdownAck: monitorMocks.readShutdownAck,
+    writeShutdownRequest: monitorMocks.writeShutdownRequest,
+  };
 });
 
 const activeLaunches: Array<{ attempt: WorkerLaunchAttempt; bootstrap: Promise<unknown> }> = [];
@@ -1026,6 +1031,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     const configPath = writeTeamWithSleep(teamName, [parkedWorker('worker-1', 1, '%5'), parkedWorker('worker-2', 2, '%6')]);
     tmuxMocks.killOwnedWorkerPane.mockClear();
     tmuxMocks.killWorkerPanes.mockClear();
+    monitorMocks.writeShutdownRequest.mockClear();
 
     const { shutdownTeamV2 } = await import('../runtime-v2.js');
     await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 25, force }))
@@ -1035,7 +1041,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
     expect(tmuxMocks.killWorkerPanes).not.toHaveBeenCalled();
     expect(JSON.stringify(tmuxMocks.killTeamSession.mock.calls)).not.toMatch(/%5|%6/);
-    expect(existsSync(join(fixtureTeamRoot(repoDir, teamName), 'workers', 'worker-1', 'inbox.md'))).toBe(false);
+    expect(monitorMocks.writeShutdownRequest).not.toHaveBeenCalled();
     expect(existsSync(configPath)).toBe(false);
   });
 

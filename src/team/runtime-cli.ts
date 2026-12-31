@@ -123,12 +123,12 @@ export function classifyAllDeadRecoveryEvidence(
   hasOutstanding: boolean,
 ): AllDeadRecoveryEvidence {
   if (!hasOutstanding) return 'clear';
+  // A worker stopped on purpose by a sleep or a parked record has no provider by design: it does not vote.
+  // A team where every worker is stopped on purpose is not all-dead either, so any grace is released before the pane checks.
+  if (workers.length > 0 && workers.every(worker => worker.stoppedOnPurpose)) return 'clear';
   if (!refresh.allWorkerPaneIdsKnown || refresh.authoritativePaneIds.length === 0
     || workers.length !== refresh.authoritativePaneIds.length) return 'unknown';
-  // A worker stopped on purpose by a sleep or a parked record has no provider by design: it does not vote.
-  // A team with no other worker is not all-dead either, so any grace is released.
   const voting = workers.filter(worker => !worker.stoppedOnPurpose);
-  if (voting.length === 0) return 'clear';
   // The pane is an interactive shell that outlives its provider, so a known
   // provider state outranks pane liveness; unknown falls back to the pane.
   const liveness = voting.map(worker =>

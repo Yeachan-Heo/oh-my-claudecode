@@ -113,6 +113,7 @@ import {
   loadCurrentWorkerLaunchAttempt,
   readAndConsumeWorkerLaunchDescriptor,
   runWorkerLaunchBootstrap,
+  retireAndCleanupCurrentWorkerLaunchAttempt,
   retireWorkerLaunchAttempt,
   terminateWorkerLaunchProvider,
 } from '../worker-launch-ack.js';
@@ -1702,6 +1703,16 @@ describe('recovery of a parked worker', () => {
     writeFileSync(configPath, JSON.stringify(config));
   }
 
+  // Retires the current launch with its cleanup recorded, as a restart that closed it does. The current pointer is then gone, and the launch
+  // reads as dead through its retirement. A retirement without the cleanup record reads as unknown.
+  async function retireCurrentWorkerLaunch(teamName: string): Promise<void> {
+    const launch = await loadCurrentWorkerLaunchAttempt({
+      cwd, teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID, provider: 'claude',
+    });
+    expect(launch).not.toBeNull();
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launch!, 'test_retired_before_recovery', async () => true)).resolves.toBe(true);
+  }
+
   // A worker on pane %1 with no launch authority, under a sleep phase. A recovery that passes the sleep check stops at worker_liveness_unknown.
   async function recoverWhileSleeping(phase: 'stopping' | 'waking', name: string) {
     cwd = mkdtempSync(join(tmpdir(), `recovery-sleep-${name}-`));
@@ -1724,13 +1735,16 @@ describe('recovery of a parked worker', () => {
     return { configPath, recoveryId, result };
   }
 
-  it('recovers a stopped worker onto a new pane and never kills the parked pane id that is now the leader pane', async () => {
-    cwd = mkdtempSync(join(tmpdir(), 'recovery-parked-leader-pane-'));
-    const teamName = 'parked-leader-pane-team';
-    const requestId = 'parked-leader-pane-request';
-    const recoveryId = 'parked-leader-pane-recovery';
+  // Recovers a worker parked on %1 while %1 is a live pane: its provider ended, but the number now belongs to another pane. The team's
+  // leader is on `leaderPaneId`. The adoption mock refuses that pane as the leader's, the way adoptWorkerPaneOwnership does (leader_alias),
+  // and accepts every other pane, so an adoption of %1 is visible to the assertions.
+  async function recoverParkedWorkerOnReusedPane(name: string, leaderPaneId: string) {
+    cwd = mkdtempSync(join(tmpdir(), `recovery-parked-reused-${name}-`));
+    const teamName = `parked-reused-${name}-team`;
+    const requestId = `parked-reused-${name}-request`;
+    const recoveryId = `parked-reused-${name}-recovery`;
     const configPath = absPath(cwd, TeamPaths.config(teamName));
-    const stopPath = join(cwd, 'parked-leader-pane-provider-stop');
+    const stopPath = join(cwd, `parked-reused-${name}-provider-stop`);
     const replacement: {
       bootstrap?: ReturnType<typeof runWorkerLaunchBootstrap>;
       attempt?: Awaited<ReturnType<typeof prepareWorkerLaunchAttempt>>;
@@ -1751,7 +1765,7 @@ describe('recovery of a parked worker', () => {
         ].join(';')],
       },
       parked: parkedRecord('%1'),
-    }, { agent_type: 'gemini', leader_pane_id: '%1' });
+    }, { agent_type: 'gemini', leader_pane_id: leaderPaneId });
     await activatePersistedTeamInstance(teamName, cwd);
     attachLaunchAttempt(configPath, await runExitedPriorLaunch(teamName, '%1', 'gemini'));
     reserveRecoveryRequest(cwd, requestId, {
@@ -1761,9 +1775,14 @@ describe('recovery of a parked worker', () => {
       workerName: 'worker-1',
       instanceId: TEAM_INSTANCE_ID,
     }, recoveryId);
-    // %1 is the leader's pane now. The old provider is gone and the mock reports the pane dead, so nothing may kill it.
-    paneMocks.setPaneLiveness('%1', 'dead');
+    // The old provider is gone, but %1 is alive as another pane. Nothing may adopt or kill it.
+    paneMocks.setPaneLiveness('%1', 'alive');
     paneMocks.setPaneLiveness('%2', 'alive');
+    const defaultAdoption = paneMocks.adoptWorkerPaneOwnership.getMockImplementation();
+    paneMocks.adoptWorkerPaneOwnership.mockImplementation(async (input: { provider: 'tmux' | 'cmux'; providerTarget: string; paneId: string }) =>
+      (input.paneId === leaderPaneId
+        ? { ok: false, reason: 'leader_alias' }
+        : await defaultAdoption!(input)) as never);
     paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (
       _sessionName: string,
       ownership: { paneId: string },
@@ -1813,14 +1832,35 @@ describe('recovery of a parked worker', () => {
       return { ownership, provider: config.provider, attempt };
     });
 
+    let result: Awaited<ReturnType<typeof executeRecoverDeadWorkerV2Owner>>;
     try {
-      await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
-        .resolves.toMatchObject({ outcome: 'recovered', committed: true, recoveryId, oldPaneId: '%1', newPaneId: '%2' });
+      result = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
     } finally {
+      paneMocks.adoptWorkerPaneOwnership.mockImplementation(defaultAdoption!);
       writeFileSync(stopPath, 'stop');
       await replacement.bootstrap?.catch(() => undefined);
       if (replacement.attempt) await retireWorkerLaunchAttempt(replacement.attempt, 'test_cleanup').catch(() => false);
     }
+    return { configPath, recoveryId, result };
+  }
+
+  it('recovers a stopped worker onto a new pane and never adopts or kills the parked pane id that is now the leader pane', async () => {
+    const { configPath, recoveryId, result } = await recoverParkedWorkerOnReusedPane('leader', '%1');
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, recoveryId, oldPaneId: '%1', newPaneId: '%2' });
+    expect(paneMocks.adoptWorkerPaneOwnership).not.toHaveBeenCalledWith(expect.objectContaining({ paneId: '%1' }));
+    expect(paneMocks.killOwnedWorkerPane).not.toHaveBeenCalledWith(expect.objectContaining({ paneId: '%1' }));
+    expect(paneMocks.killTeamPane).not.toHaveBeenCalledWith('%1');
+    const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
+    expect(persisted.workers[0]).toMatchObject({ pane_id: '%2' });
+    expect(persisted.workers[0].parked).toBeUndefined();
+    expect(persisted.active_recovery).toBeUndefined();
+  });
+
+  it('recovers a stopped worker onto a new pane when its parked pane number is a live pane that is neither the leader nor a worker', async () => {
+    // The adoption mock accepts %1 here, so the rule that a stopped worker's parked pane is never adopted or killed is what keeps %1 alone.
+    const { configPath, recoveryId, result } = await recoverParkedWorkerOnReusedPane('foreign', '%0');
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, recoveryId, oldPaneId: '%1', newPaneId: '%2' });
+    expect(paneMocks.adoptWorkerPaneOwnership).not.toHaveBeenCalledWith(expect.objectContaining({ paneId: '%1' }));
     expect(paneMocks.killOwnedWorkerPane).not.toHaveBeenCalledWith(expect.objectContaining({ paneId: '%1' }));
     expect(paneMocks.killTeamPane).not.toHaveBeenCalledWith('%1');
     const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
@@ -1853,6 +1893,7 @@ describe('recovery of a parked worker', () => {
     });
     await activatePersistedTeamInstance(teamName, cwd);
     attachLaunchAttempt(configPath, await runExitedPriorLaunch(teamName, '%5', 'claude'));
+    await retireCurrentWorkerLaunch(teamName);
     reserveRecoveryRequest(cwd, requestId, {
       operation: 'recover-worker',
       workspaceHash: createHash('sha256').update(cwd).digest('hex'),
@@ -1862,7 +1903,8 @@ describe('recovery of a parked worker', () => {
     }, recoveryId);
     paneMocks.setPaneLiveness('%5', 'dead');
     paneMocks.setPaneLiveness('%2', 'alive');
-    // The stale original %1 must not stand in for the parked %5: liveness and cleanup have to check %5.
+    // No current pointer names %5, so liveness has to come from the parked %5 receipt. The stale original %1 must not stand in for it:
+    // with %1 in its place, liveness would find no current launch and stop at worker_liveness_unknown.
     await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
       .resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', recoveryId });
     expect(paneMocks.spawnOwnedWorkerInPane).toHaveBeenCalled();

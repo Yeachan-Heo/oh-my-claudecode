@@ -1032,6 +1032,14 @@ describe('runtime-cli recovery intent cleanup', () => {
     ] as never, true)).toBe('alive');
   });
 
+  it('clears all-dead evidence when every worker is stopped on purpose, even with no known worker pane', () => {
+    // Stopped workers have no pane by design, so a team of them has nothing to judge: clear, not unknown.
+    expect(classifyAllDeadRecoveryEvidence({ authoritativePaneIds: [], allWorkerPaneIdsKnown: false },
+      [{ liveness: 'unknown', stoppedOnPurpose: true }, { liveness: 'unknown', stoppedOnPurpose: true }] as never, true)).toBe('clear');
+    expect(classifyAllDeadRecoveryEvidence({ authoritativePaneIds: [], allWorkerPaneIdsKnown: false },
+      [] as never, true)).toBe('unknown');
+  });
+
   it('suspends expired all-dead terminalization for a valid predeadline recovery intent', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-grace-pending-intent-'));
     try {
