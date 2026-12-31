@@ -33,6 +33,7 @@ import {
 import {
   invokeDirectMailboxEffect,
   verifyTeamTargetOwnership,
+  type DirectMailboxEffectOptions,
   type DirectMailboxEffectResult,
 } from './tmux-session.js';
 import { absPath, TeamPaths } from './state-paths.js';
@@ -98,7 +99,11 @@ export interface MailboxNotificationAttemptDependencies {
     messageId: string,
     cwd: string,
   ) => Promise<StrictCanonicalMailboxMessageReadResult>;
-  invokeEffect: (target: MailboxNotificationTarget, message: string) => Promise<DirectMailboxEffectResult>;
+  invokeEffect: (
+    target: MailboxNotificationTarget,
+    message: string,
+    options?: DirectMailboxEffectOptions,
+  ) => Promise<DirectMailboxEffectResult>;
   markMailbox: (teamName: string, workerName: string, messageId: string, cwd: string) => Promise<boolean>;
   markDispatch: (teamName: string, requestId: string, cwd: string) => Promise<TeamDispatchRequest | null>;
   patchPendingReason: (teamName: string, requestId: string, reason: string, cwd: string) => Promise<{ kind: string }>;
@@ -164,7 +169,8 @@ function defaultMailboxNotificationDependencies(): MailboxNotificationAttemptDep
     }),
     readStrictDispatch: readDispatchRequestStrict,
     readStrictMailbox: teamReadCanonicalMailboxMessageStrict,
-    invokeEffect: invokeDirectMailboxEffect,
+    invokeEffect: (target, message, options) =>
+      invokeDirectMailboxEffect(target, message, undefined, options),
     markMailbox: teamMarkMessageNotified,
     markDispatch: (teamName, requestId, cwd) => markDispatchRequestNotified(teamName, requestId, {}, cwd),
     patchPendingReason: patchPendingDispatchReason,
@@ -356,6 +362,11 @@ export async function runMailboxNotificationAttempt(
       }
 
       if (effect.kind === 'not_attempted') {
+        mailboxNotificationTombstones.delete(key);
+        return persistPendingReason(params, deps, effect.reason, true);
+      }
+      if (effect.kind === 'not_submitted') {
+        // The text may still be in the input field: a later attempt only presses Enter, unless the pane has no record of it.
         mailboxNotificationTombstones.delete(key);
         return persistPendingReason(params, deps, effect.reason, true);
       }

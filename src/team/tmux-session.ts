@@ -82,6 +82,19 @@ import {
   type ClaudeStartupDialogKind,
   type PaneTrustPromptKind,
 } from "./pane-readiness.js";
+import {
+  inputFieldHolds,
+  inputFieldIsExactly,
+  readPaneInputField,
+  type PaneInputField,
+} from "./pane-input-field.js";
+import {
+  PANE_INPUT_BUSY,
+  readPaneInputRecord,
+  withPaneInputLock,
+  writePaneInputRecord,
+  type PaneInputRecord,
+} from "./pane-input-lock.js";
 
 export { sanitizeName };
 
@@ -1435,11 +1448,55 @@ export type DirectMailboxEffectResult =
       reason: "worker_pane_notified" | "leader_pane_notified";
     }
   | {
+      kind: "not_submitted";
+      transport: "tmux_send_keys";
+      reason: "notification_not_submitted";
+    }
+  | {
       kind: "attempted_unconfirmed";
       transport: "tmux_send_keys";
       reason: "notification_delivery_uncertain";
       cause: "returned_false" | "threw";
     };
+
+export interface DirectMailboxEffectOptions {
+  /**
+   * `submit_only` sends Enter for text OMC typed earlier into this pane. A pane with no record of that text gets the text typed again.
+   */
+  mode?: "type_and_submit" | "submit_only";
+  /** A repeated attempt waits for the pane input lock briefly, not for the full wait. */
+  retry?: boolean;
+}
+
+/** Maps a guarded input result to a mailbox effect. `held` is `not_submitted`: the text stayed in the field. */
+function directMailboxEffectFromGuarded(
+  result: GuardedInputResult,
+  leader: boolean,
+): DirectMailboxEffectResult {
+  switch (result.kind) {
+    case "submitted":
+      return {
+        kind: "confirmed",
+        transport: "tmux_send_keys",
+        reason: leader ? "leader_pane_notified" : "worker_pane_notified",
+      };
+    case "not_attempted":
+      return { kind: "not_attempted", reason: result.reason };
+    case "held":
+      return {
+        kind: "not_submitted",
+        transport: "tmux_send_keys",
+        reason: "notification_not_submitted",
+      };
+    case "uncertain":
+      return {
+        kind: "attempted_unconfirmed",
+        transport: "tmux_send_keys",
+        reason: "notification_delivery_uncertain",
+        cause: result.cause,
+      };
+  }
+}
 
 export interface DirectMailboxEffectDependencies {
   sendWorker: typeof sendToWorker;
@@ -1461,6 +1518,7 @@ export async function invokeDirectMailboxEffect(
   target: MailboxNotificationTarget,
   message: string,
   dependencies: DirectMailboxEffectDependencies = defaultDirectMailboxEffectDependencies,
+  options: DirectMailboxEffectOptions = {},
 ): Promise<DirectMailboxEffectResult> {
   if (!target.paneId || !message)
     return { kind: "not_attempted", reason: "mailbox_target_missing" };
@@ -1503,66 +1561,23 @@ export async function invokeDirectMailboxEffect(
         reason: "mailbox_membership_unresolvable",
       };
     }
-    const inputBlockReason = await paneInputBlockReason(
-      target.paneId,
-      tmuxServerIdentity,
-      dependencies.serverIdentityDependencies,
-    );
-    if (inputBlockReason)
-      return { kind: "not_attempted", reason: inputBlockReason };
     const text =
       target.recipientRole === "leader"
         ? `[OMC_TMUX_INJECT] ${message}`.slice(0, 200)
         : message;
     try {
-      const literal = await runGuardedNativeTmuxCommand(
-        tmuxServerIdentity,
-        tmuxCommandString(["send-keys", "-t", target.paneId, "-l", "--", text]),
-      );
-      if (literal.outcome !== "executed") {
-        return literal.outcome === "not_executed"
-          ? { kind: "not_attempted", reason: "mailbox_membership_unresolvable" }
-          : {
-              kind: "attempted_unconfirmed",
-              transport: "tmux_send_keys",
-              reason: "notification_delivery_uncertain",
-              cause: "returned_false",
-            };
-      }
-      const postInputBlockReason = await paneInputBlockReason(
-        target.paneId,
-        tmuxServerIdentity,
-        dependencies.serverIdentityDependencies,
+      const result = await typeAndSubmitGuarded({
+        ...options,
+        paneId: target.paneId,
         text,
+        identity: tmuxServerIdentity,
+        lockWaitMs: options.retry ? PANE_LOCK_SHORT_WAIT_MS : PANE_LOCK_WAIT_MS,
+        serverIdentityDependencies: dependencies.serverIdentityDependencies,
+      });
+      return directMailboxEffectFromGuarded(
+        result,
+        target.recipientRole === "leader",
       );
-      if (postInputBlockReason) {
-        return {
-          kind: "attempted_unconfirmed",
-          transport: "tmux_send_keys",
-          reason: "notification_delivery_uncertain",
-          cause: "returned_false",
-        };
-      }
-      const enter = await runGuardedNativeTmuxCommand(
-        tmuxServerIdentity,
-        tmuxCommandString(["send-keys", "-t", target.paneId, "Enter"]),
-      );
-      if (enter.outcome !== "executed") {
-        return {
-          kind: "attempted_unconfirmed",
-          transport: "tmux_send_keys",
-          reason: "notification_delivery_uncertain",
-          cause: enter.outcome === "unknown" ? "threw" : "returned_false",
-        };
-      }
-      return {
-        kind: "confirmed",
-        transport: "tmux_send_keys",
-        reason:
-          target.recipientRole === "leader"
-            ? "leader_pane_notified"
-            : "worker_pane_notified",
-      };
     } catch {
       return {
         kind: "attempted_unconfirmed",
@@ -1572,11 +1587,23 @@ export async function invokeDirectMailboxEffect(
       };
     }
   }
-  // A choice dialog open on the pane takes the typed text as its answer.
+  // cmux and Herdr have no input-field read, so submit_only cannot check the text is there: it sends nothing.
+  if (options.mode === "submit_only")
+    return {
+      kind: "not_submitted",
+      transport: "tmux_send_keys",
+      reason: "notification_not_submitted",
+    };
+  // A choice dialog open on the pane takes the typed text as its answer. A recognized Claude field is not one.
   const dialog = await capturePaneObservation(target.paneId, {
     operation: "mailbox-dialog-check",
   });
-  if (dialog.ok && paneShowsChoiceDialog(dialog.captured))
+  const dialogField = dialog.ok ? readPaneInputField(dialog.captured) : undefined;
+  const inClaudeField =
+    dialogField !== undefined &&
+    dialogField.kind !== "unknown" &&
+    dialogField.agent === "claude";
+  if (dialog.ok && !inClaudeField && paneShowsChoiceDialog(dialog.captured))
     return { kind: "not_attempted", reason: "choice_dialog_open" };
   try {
     const notified =
@@ -4354,24 +4381,225 @@ export async function sendTeamPaneKey(
     throw new Error("tmux_server_guard_failed");
 }
 
-async function guardedSendLiteralAndEnter(
+// Timings of guarded input. A pane read is one tmux call with a 2 s timeout.
+const INPUT_RENDER_POLL_MS = 100;
+const INPUT_RENDER_WAIT_MS = 1_000;
+const INPUT_SUBMIT_POLL_MS = 150;
+const INPUT_SUBMIT_WAIT_MS = 1_500;
+const INPUT_SUBMIT_ATTEMPTS = 2;
+const PANE_LOCK_WAIT_MS = 5_000;
+const PANE_LOCK_SHORT_WAIT_MS = 1_000;
+const PASTED_TEXT_MARKER = "[Pasted text";
+
+/** SHA-256 of the text with all whitespace removed: the form in which a pane input field is compared. */
+function paneInputHash(text: string): string {
+  return createHash("sha256")
+    .update(text.replace(/\s+/gu, ""))
+    .digest("hex");
+}
+
+/** The agent's input field on the visible screen. A failed read, or one with stderr, is `unknown`. */
+async function readInputField(
   paneId: string,
-  text: string,
-  tmuxServerIdentity: TmuxServerIdentity,
-): Promise<boolean> {
-  if (await paneInputBlockReason(paneId, tmuxServerIdentity)) return false;
+  identity: TmuxServerIdentity,
+): Promise<PaneInputField> {
+  try {
+    // tmuxCmdAsync keeps reads out of the tmuxExecAsync calls that tests count.
+    const result = await tmuxCmdAsync(
+      tmuxArgsForIdentity(identity, ["capture-pane", "-e", "-p", "-t", paneId]),
+      { timeout: 2_000, stripTmux: true },
+    );
+    if (result.stderr.trim()) return { kind: "unknown" };
+    return readPaneInputField(result.stdout);
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+/** Records the hash of the text OMC typed and has not seen leave the field. `undefined` clears it. */
+function setTypedHash(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  typedSha256: string | undefined,
+): void {
+  const previous = readPaneInputRecord(identity, paneId);
+  if (previous?.typed_sha256 === typedSha256) return;
+  const next: PaneInputRecord = { schema_version: 1, server_pid: identity.server_pid };
+  if (previous?.wait) next.wait = previous.wait;
+  if (typedSha256 !== undefined) next.typed_sha256 = typedSha256;
+  writePaneInputRecord(identity, paneId, next);
+}
+
+/**
+ * Whether `typed` is still waiting in the field after Enter: our text is in it, a paste placeholder is,
+ * or it is unchanged from `before`. Enter has not taken it yet.
+ */
+function inputTextWaits(
+  field: PaneInputField,
+  before: PaneInputField,
+  typed: string,
+): boolean {
+  if (field.kind !== "text") return false;
+  return (
+    inputFieldHolds(field, typed) ||
+    field.text.includes(PASTED_TEXT_MARKER) ||
+    (before.kind === "text" && inputFieldIsExactly(field, before.text))
+  );
+}
+
+/**
+ * Presses Enter for the text `typed` on the input line, at most INPUT_SUBMIT_ATTEMPTS times. Each round checks
+ * the pane first. The text counts as submitted when it leaves the field.
+ */
+async function submitTypedText(
+  paneId: string,
+  identity: TmuxServerIdentity,
+  serverIdentityDependencies: TmuxServerIdentityDependencies | undefined,
+  typed: string,
+): Promise<GuardedInputResult> {
+  for (let round = 1; round <= INPUT_SUBMIT_ATTEMPTS; round++) {
+    // The typed text is on the input line now: a numbered line that echoes it is not a choice dialog.
+    const blockReason = await paneInputBlockReason(
+      paneId,
+      identity,
+      serverIdentityDependencies,
+      typed,
+    );
+    if (blockReason === "agent_not_running")
+      return { kind: "uncertain", cause: "returned_false" };
+    if (blockReason) return { kind: "held" };
+    const before = await readInputField(paneId, identity);
+    const enter = await runGuardedNativeTmuxCommand(
+      identity,
+      tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
+    );
+    if (enter.outcome === "unknown") return { kind: "uncertain", cause: "threw" };
+    if (enter.outcome === "not_executed") return { kind: "held" };
+    if (before.kind === "unknown") return { kind: "submitted" };
+    let last = before;
+    let sawWaiting = false;
+    for (let waited = 0; waited < INPUT_SUBMIT_WAIT_MS; waited += INPUT_SUBMIT_POLL_MS) {
+      await sleep(INPUT_SUBMIT_POLL_MS);
+      last = await readInputField(paneId, identity);
+      if (last.kind === "unknown") return { kind: "submitted" };
+      if (inputTextWaits(last, before, typed)) sawWaiting = true;
+    }
+    // Still waiting after this round: the next round presses Enter once more; after the last round, held.
+    if (inputTextWaits(last, before, typed)) continue;
+    if (before.kind === "text" || sawWaiting) return { kind: "submitted" };
+    return { kind: "uncertain", cause: "returned_false" };
+  }
+  return { kind: "held" };
+}
+
+/** Outcome of one guarded input. `held` leaves the text in the field, where the next attempt finds it. */
+type GuardedInputResult =
+  | { kind: "submitted" }
+  | {
+      kind: "not_attempted";
+      reason: PaneInputBlockReason | "pane_input_busy" | "leader_draft_pending";
+    }
+  | { kind: "held" }
+  | { kind: "uncertain"; cause: "returned_false" | "threw" };
+
+type TypeAndSubmitRequest = DirectMailboxEffectOptions & {
+  paneId: string;
+  text: string;
+  identity: TmuxServerIdentity;
+  lockWaitMs: number;
+  serverIdentityDependencies?: TmuxServerIdentityDependencies;
+};
+
+/** The steps of one guarded input. They run while the pane's input lock is held. */
+async function typeAndSubmitSteps(
+  request: TypeAndSubmitRequest,
+): Promise<GuardedInputResult> {
+  const { paneId, text, identity, serverIdentityDependencies } = request;
+  const blockReason = await paneInputBlockReason(
+    paneId,
+    identity,
+    serverIdentityDependencies,
+  );
+  if (blockReason) return { kind: "not_attempted", reason: blockReason };
+  let field = await readInputField(paneId, identity);
+  const recordHash = readPaneInputRecord(identity, paneId)?.typed_sha256;
+  const typedHash = paneInputHash(text);
+  if (inputFieldIsExactly(field, text))
+    return submitTypedText(paneId, identity, serverIdentityDependencies, text);
+  if (request.mode === "submit_only") {
+    // Our text with more in the field, or a paste placeholder, belongs to someone else: Enter would send it too.
+    if (
+      field.kind === "text" &&
+      (field.text.includes(PASTED_TEXT_MARKER) || inputFieldHolds(field, text))
+    )
+      return { kind: "held" };
+    if (recordHash === typedHash) {
+      // An unreadable field may still hold our text: Enter could submit something else.
+      if (field.kind === "unknown") return { kind: "held" };
+      // The text left the field without Enter from OMC: it was submitted.
+      setTypedHash(identity, paneId, undefined);
+      return { kind: "submitted" };
+    }
+    // No trace of our text in this pane: type it as usual.
+  }
+  // Residue: an earlier OMC text still sits in the field. Enter clears it before our text is typed.
+  if (
+    field.kind === "text" &&
+    recordHash !== undefined &&
+    paneInputHash(field.text) === recordHash
+  ) {
+    const residue = await submitTypedText(
+      paneId,
+      identity,
+      serverIdentityDependencies,
+      field.text,
+    );
+    if (residue.kind !== "submitted")
+      return { kind: "not_attempted", reason: "pane_input_busy" };
+    field = await readInputField(paneId, identity);
+  }
+  setTypedHash(identity, paneId, typedHash);
   const literal = await runGuardedNativeTmuxCommand(
-    tmuxServerIdentity,
+    identity,
     tmuxCommandString(["send-keys", "-t", paneId, "-l", "--", text]),
   );
-  if (literal.outcome !== "executed") return false;
-  // The typed text is on the input line now: a numbered line that echoes it is not a choice dialog.
-  if (await paneInputBlockReason(paneId, tmuxServerIdentity, undefined, text)) return false;
-  const enter = await runGuardedNativeTmuxCommand(
-    tmuxServerIdentity,
-    tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
+  if (literal.outcome === "not_executed") {
+    setTypedHash(identity, paneId, undefined);
+    return { kind: "not_attempted", reason: "mailbox_membership_unresolvable" };
+  }
+  if (literal.outcome === "unknown")
+    return { kind: "uncertain", cause: "returned_false" };
+  for (
+    let waited = 0;
+    waited < INPUT_RENDER_WAIT_MS;
+    waited += INPUT_RENDER_POLL_MS
+  ) {
+    await sleep(INPUT_RENDER_POLL_MS);
+    field = await readInputField(paneId, identity);
+    if (field.kind === "unknown" || inputFieldHolds(field, text)) break;
+  }
+  return submitTypedText(paneId, identity, serverIdentityDependencies, text);
+}
+
+/** Types `text` into the pane's input field and submits it, under the pane's input lock. */
+async function typeAndSubmitGuarded(
+  request: TypeAndSubmitRequest,
+): Promise<GuardedInputResult> {
+  const outcome = await withPaneInputLock(
+    request.identity.socket_path,
+    request.paneId,
+    request.lockWaitMs,
+    async () => {
+      const result = await typeAndSubmitSteps(request);
+      // A submitted text leaves no hash for the next text to take for residue.
+      if (result.kind === "submitted")
+        setTypedHash(request.identity, request.paneId, undefined);
+      return result;
+    },
   );
-  return enter.outcome === "executed";
+  return outcome === PANE_INPUT_BUSY
+    ? { kind: "not_attempted", reason: "pane_input_busy" }
+    : outcome;
 }
 
 export type PaneInputBlockReason =
@@ -4379,6 +4607,7 @@ export type PaneInputBlockReason =
   | "codex_workspace_untrusted"
   | "cursor_workspace_untrusted"
   | "trust_prompt_pending"
+  | "shell_mode_open"
   | "choice_dialog_open"
   | "pane_in_copy_mode"
   | "agent_not_running";
@@ -4403,7 +4632,16 @@ async function paneInputBlockReason(
   if (trustPrompt === "cursor_workspace_trust")
     return "cursor_workspace_untrusted";
   if (trustPrompt) return "trust_prompt_pending";
-  if (paneShowsChoiceDialog(observation.captured, undefined, typedText))
+  const field = readPaneInputField(observation.captured);
+  // Bash mode in a recognized Claude field: typed text would run as a shell command.
+  if (field.kind !== "unknown" && field.agent === "claude" && field.shell)
+    return "shell_mode_open";
+  // A recognized Claude field shows "1. fix tests" as typed text, not as a choice dialog.
+  const inClaudeField = field.kind !== "unknown" && field.agent === "claude";
+  if (
+    !inClaudeField &&
+    paneShowsChoiceDialog(observation.captured, undefined, typedText)
+  )
     return "choice_dialog_open";
   if (
     (await paneCopyModeObservation(
@@ -4783,6 +5021,16 @@ export async function waitForPaneReady(
 
 function paneTailContainsLiteralLine(captured: string, text: string): boolean {
   return normalizeTmuxCapture(captured).includes(normalizeTmuxCapture(text));
+}
+
+/**
+ * Whether `message` still sits in the agent's input field. Where the field cannot be read, the pane tail decides.
+ */
+function messageStillUnsent(captured: string, message: string): boolean {
+  const field = readPaneInputField(captured);
+  if (field.kind === "unknown")
+    return paneTailContainsLiteralLine(captured, message);
+  return inputFieldHolds(field, message);
 }
 
 /**
@@ -5338,7 +5586,13 @@ export async function sendToWorker(
   )
     return false;
   if (tmuxServerIdentity) {
-    return guardedSendLiteralAndEnter(paneId, message, tmuxServerIdentity);
+    const result = await typeAndSubmitGuarded({
+      paneId,
+      text: message,
+      identity: tmuxServerIdentity,
+      lockWaitMs: PANE_LOCK_SHORT_WAIT_MS,
+    });
+    return result.kind === "submitted";
   }
   try {
     const sendKey = async (key: string) => {
@@ -5447,7 +5701,7 @@ export async function sendToWorker(
         paneHasTrustPrompt(checkObservation.captured)
       )
         return false;
-      if (!paneTailContainsLiteralLine(checkObservation.captured, message))
+      if (!messageStillUnsent(checkObservation.captured, message))
         return true;
 
       await sleep(140);
@@ -5519,7 +5773,7 @@ export async function sendToWorker(
           paneHasTrustPrompt(retryObservation.captured)
         )
           return false;
-        if (!paneTailContainsLiteralLine(retryObservation.captured, message))
+        if (!messageStillUnsent(retryObservation.captured, message))
           return true;
       }
     }
@@ -5547,10 +5801,7 @@ export async function sendToWorker(
     ) {
       return false;
     }
-    return !paneTailContainsLiteralLine(
-      finalCheckObservation.captured,
-      message,
-    );
+    return !messageStillUnsent(finalCheckObservation.captured, message);
   } catch {
     return false;
   }
@@ -5574,11 +5825,13 @@ export async function injectToLeaderPane(
   // Allow both to pass through to their respective injection handlers below.
   if (!isCmuxSurfaceTarget(leaderPaneId) && !isHerdrPaneId(leaderPaneId) && !tmuxServerIdentity) return false;
   if (tmuxServerIdentity) {
-    return guardedSendLiteralAndEnter(
-      leaderPaneId,
-      prefixed,
-      tmuxServerIdentity,
-    );
+    const result = await typeAndSubmitGuarded({
+      paneId: leaderPaneId,
+      text: prefixed,
+      identity: tmuxServerIdentity,
+      lockWaitMs: PANE_LOCK_WAIT_MS,
+    });
+    return result.kind === "submitted";
   }
 
   // A leader running a task (e.g. omc_run_team_wait shows "esc to interrupt")
