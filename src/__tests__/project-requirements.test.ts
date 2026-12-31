@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
+import { missingBin } from '../../scripts/lib/requirement-names.mjs';
 
 // The shared helper and the copy that the video-pipeline skill ships with.
 const REQUIREMENT_NAMES_COPIES = [
@@ -127,6 +128,24 @@ describe('readProjectRequirements', () => {
     const [shared, skill] = REQUIREMENT_NAMES_COPIES.map((path) => withoutHeaderComment(readFileSync(path, 'utf8')));
 
     expect(skill).toBe(shared);
+  });
+});
+
+describe('missingBin', () => {
+  it.skipIf(process.platform === 'win32')('finds a program in the current directory when a PATH component is empty', () => {
+    const name = `omc-empty-path-bin-${process.pid}`;
+    const file = join(root, name);
+    writeFileSync(file, '#!/bin/sh\nexit 0\n');
+    chmodSync(file, 0o755);
+    const previous = process.cwd();
+    process.chdir(root);
+    try {
+      expect(missingBin([name], { PATH: ':/bin' }, process.platform)).toEqual([]);
+      expect(missingBin([name], { PATH: '/bin:' }, process.platform)).toEqual([]);
+      expect(missingBin([name], { PATH: '/bin' }, process.platform)).toEqual([name]);
+    } finally {
+      process.chdir(previous);
+    }
   });
 });
 

@@ -25,9 +25,11 @@ function isExecutableFile(path, platform) {
 function onPath(name, env, platform) {
   const extensions = platform === 'win32' ? ['', ...(env.PATHEXT ?? DEFAULT_PATHEXT).split(';').filter(Boolean)] : [''];
   for (const dir of (env.PATH ?? '').split(delimiter)) {
-    if (dir === '') continue;
+    // An empty PATH component means the current directory on POSIX; on Windows it is skipped.
+    if (dir === '' && platform === 'win32') continue;
+    const base = dir === '' ? '.' : dir;
     for (const extension of extensions) {
-      if (isExecutableFile(join(dir, name + extension), platform)) return true;
+      if (isExecutableFile(join(base, name + extension), platform)) return true;
     }
   }
   return false;
