@@ -158,6 +158,35 @@ function isAgent(command: string[]): boolean {
   return AGENT_NAMES.has(name) || (name === 'git' && GIT_AGENT_COMMANDS.has(command[1] ?? '')) || /^ssh: .*\[mux\]/.test(command[0] ?? '');
 }
 
+/** Whether this command is Git itself. */
+const isGit = (command: string): boolean => /^git(?:-|$)/.test(basename(command));
+
+/**
+ * A process of this user that hides its directory and environment (PR_SET_DUMPABLE=0). Agents do that, but a hook can too. Its
+ * command line and its parents stay readable: it is a hook if it runs a hook file, or if a Git process with the owner's marker is
+ * above it. It is never ended, because its own marker cannot be read. One that became another program and lost its Git parent cannot be
+ * told from an unrelated process of the user, and is skipped.
+ */
+function hiddenHookState(pid: number, marker: string): 'skip' | 'exited' | 'inconclusive' | 'blocking' {
+  let words: string[];
+  try {
+    words = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+  } catch (error) {
+    return procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive';
+  }
+  if (isAgent(words)) return 'skip';
+  try {
+    for (const ancestor of linuxAncestors(pid) ?? []) {
+      const environment = readLinuxHookEnvironment(ancestor);
+      if (environment.kind === 'ok' && environment.value.split('\0').includes(marker)
+        && isGit(readFileSync(`/proc/${ancestor}/cmdline`, 'utf8').split('\0')[0] ?? '')) return 'blocking';
+    }
+  } catch {
+    return 'inconclusive';
+  }
+  return words.some((argument) => GIT_HOOK_NAMES.has(basename(argument))) ? 'inconclusive' : 'skip';
+}
+
 /**
  * A process that works outside the team paths. It belongs to a hook of the owner only if it has the owner's marker and Git
  * started it. Agents that Git starts have the same environment and must neither block cleanup nor be ended, so known ones are
@@ -167,8 +196,7 @@ function isAgent(command: string[]): boolean {
 function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | 'skip' | 'exited' | 'inconclusive' | 'blocking' {
   const environment = readLinuxHookEnvironment(pid);
   if (environment.kind === 'gone') return 'exited';
-  // A denied one, such as that of an agent that hides its memory, ties nothing to the team. A failed read proves nothing.
-  if (environment.kind !== 'ok') return environment.kind === 'denied' ? 'skip' : 'inconclusive';
+  if (environment.kind !== 'ok') return environment.kind === 'denied' ? hiddenHookState(pid, marker) : 'inconclusive';
   const entries = environment.value.split('\0');
   if (!entries.includes(marker) || !entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return 'skip';
   let command: string;
@@ -182,9 +210,9 @@ function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | '
   if (words.some((argument) => GIT_HOOK_NAMES.has(basename(argument)))) return 'hook';
   if (ppid <= 1) return 'inconclusive';
   try {
-    const parent = basename(readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0')[0] ?? '');
+    const parent = readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0')[0] ?? '';
     // Git waits for a hook that replaced itself with this helper. Ending Git now would leave the helper behind.
-    return parent === 'git' || parent.startsWith('git-') ? 'blocking' : 'inconclusive';
+    return isGit(parent) ? 'blocking' : 'inconclusive';
   } catch {
     return 'inconclusive';
   }
@@ -230,8 +258,9 @@ export function classifyFencedOwnerHook(
       const terminal = hookTerminalMembership(pid);
       if (terminal === 'terminal') return { status: 'skip' };
       if (terminal === 'inconclusive') return { status: 'inconclusive' };
-      if (environment.kind === 'denied') return { status: 'skip' };
-      return { status: 'inconclusive' };
+      if (environment.kind !== 'denied') return { status: 'inconclusive' };
+      const hidden = hiddenHookState(pid, context.marker);
+      return hidden === 'blocking' ? { status: 'inconclusive', blocking: true } : { status: hidden };
     }
     const recheck = recheckHookProcess(pid, stat.startTicks);
     if (recheck === 'exited') return { status: 'exited' };

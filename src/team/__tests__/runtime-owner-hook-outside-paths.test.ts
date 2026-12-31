@@ -151,6 +151,73 @@ while True:
     }
   }, 20_000);
 
+  // Root can read every process, so nothing is hidden from it.
+  it.skipIf(process.getuid?.() === 0).each([
+    ['is the hook file, also after Git has ended', 'hook'],
+    ['is a program that the hook became, while Git waits for it', 'helper'],
+  ])('waits for a process that hides its directory and environment and %s', async (_name, kind) => {
+    const root = tempDir('omc-hidden-root-');
+    const outside = tempDir('omc-hidden-outside-');
+    const pidFile = join(outside, 'pid');
+    const program = [
+      'import ctypes, os, time',
+      'os.setsid()',
+      `os.chdir(${JSON.stringify(outside)})`,
+      'ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)',
+      `with open(${JSON.stringify(pidFile)}, 'w') as handle:`,
+      '    handle.write(str(os.getpid()))',
+      'while True:',
+      '    time.sleep(1)',
+      '',
+    ].join('\n');
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: 'outside-instance' };
+    delete env.GIT_PREFIX;
+    const identity = ['-c', 'user.name=t', '-c', 'user.email=t@t'];
+    for (const args of [['init'], ['commit', '--allow-empty', '-m', 'base']]) execFileSync('git', [...identity, ...args], { cwd: root, env, stdio: 'ignore' });
+    const hook = join(root, '.git', 'hooks', 'post-checkout');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    if (kind === 'hook') writeFileSync(hook, `#!/usr/bin/env python3\n${program}`);
+    else {
+      writeFileSync(join(root, 'helper.py'), program);
+      writeFileSync(hook, `#!/bin/sh\nexec python3 '${join(root, 'helper.py')}'\n`);
+    }
+    chmodSync(hook, 0o755);
+    const gitChild = spawn('git', [...identity, 'checkout', '-b', 'next'], { cwd: root, env, stdio: 'ignore' });
+    const gitEnded = new Promise((done) => gitChild.once('exit', done));
+    pids.push(gitChild.pid!);
+    let pid = 0;
+    await expect.poll(() => {
+      try {
+        pid = Number(readFileSync(pidFile, 'utf8'));
+      } catch {
+        return false;
+      }
+      return pid > 0;
+    }, { timeout: 5_000 }).toBe(true);
+    pids.push(pid);
+    expect(() => readFileSync(`/proc/${pid}/environ`)).toThrow(/EACCES/);
+    expect(() => readlinkSync(`/proc/${pid}/cwd`)).toThrow(/EACCES/);
+    const [ownerPid, started, strictStarted, roots, instance] = owner(root);
+    const waits = async (): Promise<void> => {
+      expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe('unknown');
+      await expect(terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 1_000, roots, instance)).resolves.toBe('unknown');
+      expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
+    };
+
+    await waits();
+    expect(gitChild.exitCode).toBeNull();
+    if (kind === 'hook') {
+      gitChild.kill('SIGKILL');
+      await gitEnded;
+      await waits();
+    }
+    process.kill(pid, 'SIGKILL');
+    await gitEnded;
+    await expect.poll(
+      () => inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status, { timeout: 5_000 },
+    ).toBe('stopped');
+  }, 30_000);
+
   it.each([
     ['does not block on or end an agent', 'gpg-agent', 'stopped'],
     ['waits for a helper that a hook became, without ending it,', 'helper', 'unknown'],

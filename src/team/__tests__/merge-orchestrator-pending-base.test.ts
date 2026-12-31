@@ -286,6 +286,35 @@ describe('pending registration bases across reflog expiry and active rebases', (
     expect(pendingBases(repoRoot, teamName)[worker.name]?.baseSha).toBe(integrated);
   }, 30_000);
 
+  it.each([
+    ['merges the replacement of a saved tip that the worker discarded for the current leader', false],
+    ['holds the replacement of a saved tip that the worker discarded for a dropped leader commit', true],
+  ])('%s', async (_name, dropped) => {
+    const teamName = `pending-discarded-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    const discarded = await fixture.commitFile(worker.name, 'discarded.txt', 'discarded\n');
+    await registerAndStop({ ...config, drainTimeoutMs: 0 }, worker.name, base);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    git(worker.worktreePath, 'reset', '-q', '--hard', fixture.leaderBranch);
+    if (dropped) git(repoRoot, 'reset', '-q', '--hard', base);
+    const leader = fixture.getBranchSha(fixture.leaderBranch);
+    const replacement = await fixture.commitFile(worker.name, 'replacement.txt', 'replacement\n');
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(discarded)).toBe(false);
+    expect(isAncestorOfLeader(replacement)).toBe(!dropped);
+    expect(drained.unmerged).toEqual(dropped ? [{ workerName: worker.name, reason: 'worker-base-unknown' }] : []);
+    if (dropped) expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(leader);
+  }, 30_000);
+
   it('keeps the pending base through an active conflicting rebase so an abort still merges', async () => {
     const teamName = `pending-abort-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);

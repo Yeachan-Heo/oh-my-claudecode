@@ -2093,7 +2093,13 @@ export async function startMergeOrchestrator(
     }
     const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
-    if (!proof) return { unproven: true };
+    if (!proof) {
+      // The worker can have discarded the saved tip for a commit the leader still has, and then only committed.
+      const plain = evidence.baseSha
+        ? baseBelowPlainCommits({ baseSha: evidence.baseSha, originalSha: evidence.originalSha }, workerSha, leaderSha, worktreePath)
+        : undefined;
+      return plain?.base && plain.landed ? { base: plain.base } : { unproven: true };
+    }
     /** The saved base after the worker rewrote its own commits, while the leader neither has nor had them. */
     const baseOfOwnRewrite = (): { base?: string; unproven?: true } => {
       const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
@@ -2319,13 +2325,13 @@ export async function startMergeOrchestrator(
   /**
    * The base of a worker that, by its HEAD reflog, only committed or amended since originalSha. A rebase that was aborted
    * changed nothing. A reset, checkout or fast-forward to a commit the leader still has discards what came before, so that
-   * commit is the base if only commits follow. Any other move is unproven. Undefined when the reflog cannot reach originalSha
+   * commit is the base if only commits follow, and `landed` is set. Any other move is unproven. Undefined when the reflog cannot reach originalSha
    * or shows another rebase, so the normal rewrite proof decides. Entries that Git expired can have been resets, so a gap is
    * no proof either.
    */
   function baseBelowPlainCommits(
-    { baseSha, originalSha }: RetiredBaseEvidence, workerSha: string, leaderSha: string, wtPath: string,
-  ): { base?: string; unproven?: true } | undefined {
+    { baseSha, originalSha }: Pick<RetiredBaseEvidence, 'baseSha' | 'originalSha'>, workerSha: string, leaderSha: string, wtPath: string,
+  ): { base?: string; landed?: true; unproven?: true } | undefined {
     const entries = readReflog(wtPath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) return { base: baseSha };
@@ -2363,7 +2369,7 @@ export async function startMergeOrchestrator(
     const landed = lastMove.newSha;
     // Amending the leader's own commit would leave it out of the worker's history.
     return reachesWorker(landed, rest.slice(rest.indexOf(lastMove) + 1)) && isAncestor(landed, leaderSha) && isAncestor(landed, workerSha)
-      ? { base: landed }
+      ? { base: landed, landed: true }
       : { unproven: true };
   }
 
