@@ -1,6 +1,7 @@
 // Git hooks of a detached owner that left its process group and session: how a Linux scan recognizes them by marker, team
 // path and start time, and how they are ended. runtime-owner-process-tree.ts decides from this whether an owner is gone.
 import { readFileSync, readlinkSync } from 'node:fs';
+import { basename } from 'node:path';
 
 import {
   RESIDENT_RUNTIME_INSTANCE_ENV_KEY, belongsToTerminal, linuxAncestors, normalizeProcessRoots, pathIsWithinRoot, readLinuxProcStat,
@@ -137,7 +138,37 @@ function hookTerminalMembership(pid: number): 'terminal' | 'not-terminal' | 'inc
   }
 }
 
-/** Classifies a non-member process as a fenced owner hook without trusting its name or command line. */
+/** The hooks Git runs in a repository with a checkout. */
+const GIT_HOOK_NAMES: ReadonlySet<string> = new Set([
+  'applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg',
+  'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'reference-transaction', 'pre-auto-gc', 'post-rewrite',
+  'sendemail-validate', 'fsmonitor-watchman', 'post-index-change',
+]);
+
+/**
+ * A process that works outside the team paths. It is a hook of the owner only if it has the owner's marker, Git started it, and
+ * it runs a hook file. Git also starts agents that outlive it, such as gpg-agent, with the same environment: they serve every
+ * repository of the user and must neither block cleanup nor be ended.
+ */
+function outsideHookState(pid: number, marker: string): 'hook' | 'skip' | 'exited' | 'inconclusive' {
+  const environment = readLinuxHookEnvironment(pid);
+  if (environment.kind === 'gone') return 'exited';
+  if (environment.kind !== 'ok') return 'skip';
+  const entries = environment.value.split('\0');
+  if (!entries.includes(marker) || !entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return 'skip';
+  let command: string;
+  try {
+    command = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+  } catch (error) {
+    return procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive';
+  }
+  return command.split('\0').some((argument) => GIT_HOOK_NAMES.has(basename(argument))) ? 'hook' : 'skip';
+}
+
+/**
+ * Classifies a non-member process as a fenced owner hook. Inside the team paths its name and command line are not trusted;
+ * outside of them the command line is needed to tell a hook from an agent.
+ */
 export function classifyFencedOwnerHook(
   pid: number,
   stat: NonNullable<ReturnType<typeof readLinuxProcStat>>,
@@ -182,20 +213,21 @@ export function classifyFencedOwnerHook(
     // A vanished cwd of a live process or a transient read error such as EIO is not proof of anything.
     return { status: 'inconclusive' };
   }
-  const insideTeam = context.teamRoots.some((root) => pathIsWithinRoot(cwd.value, root));
+  if (!context.teamRoots.some((root) => pathIsWithinRoot(cwd.value, root))) {
+    const outside = outsideHookState(pid, context.marker);
+    if (outside !== 'hook') return { status: outside };
+  }
   const environment = readLinuxHookEnvironment(pid);
   if (environment.kind !== 'ok') {
     if (environment.kind === 'gone') return { status: 'exited' };
     const owner = linuxProcEntryOwner(pid);
     if (owner === 'gone') return { status: 'exited' };
     if (owner === 'other') return { status: 'skip' };
-    // An unreadable environment of this user may carry the marker: retry, never skip, even for a terminal
-    // process that could be a Git hook with GIT_PREFIX and its own controlling PTY. A hook can also leave its
-    // team path, so an outside cwd does not rule this out.
+    // Inside a team path, an unreadable environment of this user may carry the marker: retry, never skip,
+    // even for a terminal process that could be a Git hook with GIT_PREFIX and its own controlling PTY.
     return { status: 'inconclusive' };
   }
-  const environmentEntries = environment.value.split('\0');
-  if (!environmentEntries.includes(context.marker)) {
+  if (!environment.value.split('\0').includes(context.marker)) {
     if (environment.value === '') {
       const recheck = recheckHookProcess(pid, stat.startTicks);
       if (recheck === 'exited') return { status: 'exited' };
@@ -208,15 +240,12 @@ export function classifyFencedOwnerHook(
     }
     return { status: 'skip' };
   }
-  // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
-  const startedByGit = environmentEntries.some((entry) => entry.startsWith('GIT_PREFIX='));
-  // A Git hook can call setsid() and chdir() outside the team paths while keeping the marker and GIT_PREFIX.
-  // Check that evidence before skipping an outside cwd as unrelated.
-  if (!insideTeam && !startedByGit) return { status: 'skip' };
   const owner = linuxProcEntryOwner(pid);
   if (owner === 'gone') return { status: 'exited' };
   if (owner === 'unknown') return { status: 'inconclusive' };
   if (owner === 'other') return { status: 'skip' };
+  // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
+  const startedByGit = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX='));
   const terminal = hookTerminalMembership(pid);
   // A foreground Git hook can acquire its own controlling terminal after leaving the owner session while still
   // able to update refs: keep it inconclusive instead of skipping it like a daemon behind a terminal.

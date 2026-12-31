@@ -1,0 +1,107 @@
+// A Git hook can leave the owner's session and the team's directories and still move refs. It keeps the owner's marker, so it
+// must fence cleanup. Agents that Git starts, such as gpg-agent, look the same except for their command, and must not.
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
+import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+const DEAD_OWNER_PID = 2_147_483_647;
+
+describe.skipIf(process.platform !== 'linux')('owner Git hooks outside the team paths', () => {
+  const dirs: string[] = [];
+  const pids: number[] = [];
+
+  afterEach(() => {
+    for (const pid of pids.splice(0)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // It has ended.
+      }
+    }
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  const tempDir = (prefix: string): string => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+    dirs.push(dir);
+    return dir;
+  };
+
+  /** Runs `git checkout -b` with a post-checkout hook. A process of the hook leaves its session and works in `outside`. */
+  async function runHook(hookBody: (outside: string, pidFile: string) => string): Promise<{ root: string; outside: string; pid: number }> {
+    const root = tempDir('omc-hook-root-');
+    const outside = tempDir('omc-hook-outside-');
+    const pidFile = join(outside, 'pid');
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: 'outside-instance' };
+    delete env.GIT_PREFIX;
+    const git = (...args: string[]) => execFileSync(
+      'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env, stdio: 'ignore' },
+    );
+    git('init');
+    git('commit', '--allow-empty', '-m', 'base');
+    const hook = join(root, '.git', 'hooks', 'post-checkout');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hook, hookBody(outside, pidFile));
+    chmodSync(hook, 0o755);
+    git('checkout', '-b', 'next');
+    let pid = 0;
+    await expect.poll(() => {
+      try {
+        pid = Number(readFileSync(pidFile, 'utf8').trim());
+      } catch {
+        return false;
+      }
+      return pid > 0 && readlinkSync(`/proc/${pid}/cwd`) === outside && readLinuxProcStat(pid)?.session === pid;
+    }, { timeout: 5_000 }).toBe(true);
+    pids.push(pid);
+    return { root, outside, pid };
+  }
+
+  const owner = (root: string) => [
+    DEAD_OWNER_PID, currentProcessStartIdentity()!, currentStrictProcessStartIdentity()!, [root], 'outside-instance',
+  ] as const;
+
+  it('fences on a hook that moved out of the team paths, and ends it', async () => {
+    // The hook runs itself again in its own session, so the process in the other directory is still the hook file.
+    const { root, pid } = await runHook((outside, pidFile) => [
+      '#!/bin/sh',
+      'if [ "$1" != detached ]; then setsid sh "$0" detached </dev/null >/dev/null 2>&1 & exit 0; fi',
+      `cd '${outside}'`,
+      `echo $$ > '${pidFile}'`,
+      'while :; do sleep 1; done',
+      '',
+    ].join('\n'));
+    const [ownerPid, started, strictStarted, roots, instance] = owner(root);
+
+    expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance)).toMatchObject({
+      status: 'ours-running', pids: expect.arrayContaining([pid]),
+    });
+    await terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 5_000, roots, instance);
+    const stat = readLinuxProcStat(pid);
+    expect(stat === null || stat.state === 'Z' || stat.state === 'X' || stat.exiting).toBe(true);
+    expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe('stopped');
+  }, 20_000);
+
+  it('does not block on or end an agent that a hook started outside the team paths', async () => {
+    const { root, pid } = await runHook((outside, pidFile) => [
+      '#!/bin/sh',
+      `cd '${outside}'`,
+      `setsid sh -c 'echo $$ > "${pidFile}"; exec sleep 60' </dev/null >/dev/null 2>&1 &`,
+      '',
+    ].join('\n'));
+    const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+    expect(environment).toContain(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=outside-instance`);
+    expect(environment.some((entry) => entry.startsWith('GIT_PREFIX='))).toBe(true);
+    const [ownerPid, started, strictStarted, roots, instance] = owner(root);
+
+    expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe('stopped');
+    await terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 5_000, roots, instance);
+    expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
+  }, 20_000);
+});

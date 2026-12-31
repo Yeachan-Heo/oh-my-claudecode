@@ -525,7 +525,10 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(persistedState(repoRoot, teamName).verified?.bases?.[worker.name]).toBeUndefined();
   }, 30_000);
 
-  it('holds a worker that rebases its remaining no-reflog commits onto a withdrawn leader copy of an omitted commit', async () => {
+  it.each([
+    ['with only its author and message', ['shared.txt', 'worker version\n'], ['withdrawn.txt', 'leader withdrawn work\n']],
+    ['that differs in indentation', ['work.py', 'if ready:\n    prepare()\n    call()\n'], ['work.py', 'if ready:\n    prepare()\ncall()\n']],
+  ] as Array<[string, [string, string], [string, string]]>)('holds a worker that rebases its remaining no-reflog commits onto a withdrawn leader copy of an omitted commit %s', async (_name, own, copy) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -543,8 +546,8 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     git(repoRoot, 'commit', '-qm', 'leader advance');
     const target = leaderSha(repoRoot, fixture.leaderBranch);
 
-    writeFileSync(join(worker.worktreePath, 'shared.txt'), 'worker version\n');
-    git(worker.worktreePath, 'add', 'shared.txt');
+    writeFileSync(join(worker.worktreePath, own[0]), own[1]);
+    git(worker.worktreePath, 'add', own[0]);
     git(worker.worktreePath, 'commit', '-qm', 'worker omitted commit');
     const omitted = git(repoRoot, 'rev-parse', `refs/heads/${worker.branch}`);
     writeFileSync(join(worker.worktreePath, 'remaining.txt'), 'remaining worker work\n');
@@ -553,8 +556,8 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     const originalSha = git(repoRoot, 'rev-parse', `refs/heads/${worker.branch}`);
 
     // The leader publishes a commit reusing the omitted worker commit's author and message, then withdraws it.
-    writeFileSync(join(repoRoot, 'withdrawn.txt'), 'leader withdrawn work\n');
-    git(repoRoot, 'add', 'withdrawn.txt');
+    writeFileSync(join(repoRoot, copy[0]), copy[1]);
+    git(repoRoot, 'add', copy[0]);
     git(repoRoot, 'commit', '-C', omitted);
     const withdrawn = leaderSha(repoRoot, fixture.leaderBranch);
     git(worker.worktreePath, 'rebase', '--onto', withdrawn, omitted);
@@ -588,7 +591,7 @@ describe('auto-merge fan-out rebase without reflogs', () => {
 
     expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
     expect(leaderSha(repoRoot, fixture.leaderBranch)).toBe(target);
-    expect(() => git(repoRoot, 'show', `${fixture.leaderBranch}:withdrawn.txt`)).toThrow();
+    expect(() => git(repoRoot, 'show', `${fixture!.leaderBranch}:${copy[0]}`)).toThrow();
   }, 30_000);
 
   it('holds a worker that took an amended leader merge which was undone', async () => {
