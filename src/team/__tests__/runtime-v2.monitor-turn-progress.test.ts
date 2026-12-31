@@ -207,6 +207,46 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     expect(snapshot.workerTurnBaselineByName).toEqual({});
   });
 
+  it('keeps the last count, baseline and activity time when a heartbeat has a turn_count that is not finite', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-infinite-heartbeat-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const teamRoot = teamStateRoot(cwd, 'demo-team');
+    const workerDir = join(teamRoot, 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    const heartbeat = (turnCount: string) => writeFile(
+      join(workerDir, 'heartbeat.json'),
+      `{"pid":1,"last_turn_at":"2026-12-31T11:00:00.000Z","turn_count":${turnCount},"alive":true}`,
+      'utf-8',
+    );
+    const saved = async () => JSON.parse(await readFile(join(teamRoot, 'monitor-snapshot.json'), 'utf-8'));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-31T11:00:00.000Z'));
+      await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+        state: 'working', current_task_id: '1', updated_at: '2026-12-31T11:00:00.000Z',
+      }), 'utf-8');
+      await heartbeat('100');
+      const first = await monitorTeamV2('demo-team', cwd);
+      const before = await saved();
+      expect(before.workerTurnCountByName).toEqual({ 'worker-1': 100 });
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:05.000Z'));
+      // JSON.parse reads this number as Infinity.
+      await heartbeat('1e309');
+      const second = await monitorTeamV2('demo-team', cwd);
+      const after = await saved();
+      expect(after.workerTurnCountByName).toEqual(before.workerTurnCountByName);
+      expect(after.workerTurnBaselineByName).toEqual(before.workerTurnBaselineByName);
+      expect(first?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:00.000Z');
+      expect(second?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:00.000Z');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not count a poll without heartbeat.json as lost turns when turns resume', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-missing-heartbeat-'));
     isolateFixtureRoot(cwd);
