@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { integrityStateDir, readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
-import { captureWish } from '../../../scripts/lib/wishlist.mjs';
+import { captureAsk, captureWish } from '../../../scripts/lib/wishlist.mjs';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -331,6 +331,68 @@ describe('install() standalone hook reconciliation', () => {
 
       const off = JSON.parse(runHook('session-start.mjs', sessionStart, '')) as { hookSpecificOutput?: { additionalContext?: string } };
       expect(off.hookSpecificOutput?.additionalContext ?? '').not.toContain('[WISHES');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('shows the open questions at the standalone SessionStart only with OMC_WISHLIST=1 and a top-level session', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+    expect(result.success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'wishlist.mjs'))).toBe(true);
+
+    const repo = mkdtempSync(join(tmpdir(), 'omc-standalone-questions-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const made = captureAsk(join(repo, '.omc'), { question: 'Keep the old endpoint?', assumption: 'keep going' });
+      expect(made.status).toBe('accepted');
+      const askId = made.ask_id ?? '';
+      expect(askId).not.toBe('');
+
+      const runHook = (wishlist: string, extraEnv: Record<string, string> = {}): { systemMessage: string; additionalContext: string } => {
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: testHomeDir,
+          USERPROFILE: testHomeDir,
+          CLAUDE_CONFIG_DIR: testClaudeDir,
+          CLAUDE_PLUGIN_ROOT: '',
+          OMC_NOTIFY: '0',
+          OMC_HOOK_BACKGROUND_CHILD: '1',
+          OMC_WISHLIST: wishlist,
+        };
+        delete env.OMC_STATE_DIR;
+        delete env.CLAUDE_CODE_ENTRYPOINT;
+        delete env.OMC_TEAM_WORKER;
+        delete env.OMC_WORKER_LEAN_START;
+        Object.assign(env, extraEnv);
+        const run = spawnSync(process.execPath, [join(testClaudeDir, 'hooks', 'session-start.mjs')], {
+          cwd: repo,
+          input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'standalone-questions', cwd: repo }),
+          encoding: 'utf8',
+          timeout: 15_000,
+          env,
+        });
+        expect(run.status, run.stderr).toBe(0);
+        const parsed = JSON.parse(run.stdout.trim()) as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+        return { systemMessage: parsed.systemMessage ?? '', additionalContext: parsed.hookSpecificOutput?.additionalContext ?? '' };
+      };
+
+      const on = runHook('1');
+      expect(on.systemMessage).toContain('1 question waits for your answer:');
+      expect(on.systemMessage).toContain(askId);
+      expect(on.systemMessage).toContain(`omc answer ${askId}`);
+      // The questions are the person's; the model context gets none of them.
+      expect(on.additionalContext).not.toContain('Keep the old endpoint?');
+
+      const off = runHook('');
+      expect(off.systemMessage).not.toContain('for your answer');
+      expect(off.systemMessage).not.toContain(askId);
+
+      // A headless run (claude -p) is not the session the person reads: no questions at its start.
+      const headless = runHook('1', { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' });
+      expect(headless.systemMessage).not.toContain('for your answer');
+      expect(headless.systemMessage).not.toContain(askId);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

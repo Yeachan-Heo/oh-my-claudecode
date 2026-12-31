@@ -5,6 +5,7 @@
  * server starts.
  */
 
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   ASK_TEXT_MAX,
@@ -18,7 +19,9 @@ import {
   captureWish,
   sharedProjectDir,
 } from '../../scripts/lib/wishlist.mjs';
+import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import type { ToolDefinition } from './types.js';
 
@@ -44,6 +47,19 @@ const askSchema = {
   workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
 };
 
+/**
+ * Remembers the project of an omc root under the global state, so `omc attention` and the session start list its questions from any
+ * directory. A failed write leaves the question recorded: only this project is missing from the list.
+ */
+function rememberAskProject(omcRoot: string, project: string): void {
+  try {
+    const name = `${createHash('sha256').update(omcRoot).digest('hex').slice(0, 16)}.json`;
+    atomicWriteJsonSync(getGlobalOmcStatePath('ask-projects', name), { schema_version: 1, omc_root: omcRoot, project });
+  } catch {
+    // the question is recorded already; the list of projects misses this root
+  }
+}
+
 export const askLaterTool: ToolDefinition<typeof askSchema> = {
   name: 'ask_later',
   description:
@@ -58,11 +74,13 @@ export const askLaterTool: ToolDefinition<typeof askSchema> = {
   handler: async (args) => {
     try {
       // one root for every worktree of the repository: the hooks and omc answer read the same questions
-      const omcRoot = getOmcRoot(sharedProjectDir(validateWorkingDirectory(args.workingDirectory)));
+      const project = sharedProjectDir(validateWorkingDirectory(args.workingDirectory));
+      const omcRoot = getOmcRoot(project);
       const result = captureAsk(omcRoot, { question: args.question, assumption: args.assumption });
       if (result.status === 'ask_list_full') {
         return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ status: result.status }) }] };
       }
+      rememberAskProject(omcRoot, project);
       return {
         content: [{ type: 'text' as const, text: JSON.stringify({ status: result.status, ask_id: result.ask_id }) }],
       };

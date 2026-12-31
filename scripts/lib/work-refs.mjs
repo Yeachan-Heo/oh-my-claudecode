@@ -9,8 +9,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, unlinkSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { readRegularFile } from './regular-file.mjs';
@@ -25,7 +25,7 @@ const MAX_REFS = 10;
 const PROMPT_LIMIT = 4000;
 /** A work word counts only when it starts within this many characters before the number. */
 const INTENT_WINDOW = 40;
-/** A record that is not live and was last written longer ago than this (by its written_at) is removed on the next write. */
+/** A session record that is not live and was last written longer ago than this (by its written_at) is removed on the next write. */
 const STALE_MS = 7 * 24 * 60 * 60 * 1000;
 /** Limit of the git call that reads the origin remote. */
 const GIT_TIMEOUT_MS = 500;
@@ -152,9 +152,29 @@ function sessionFile(sessionId) {
   return join(workRefsDir(), `session-${sessionId}.json`);
 }
 
+/** The directory through its symlinks when it exists, so the path git reports and the path teleport was given name one record. */
+function canonicalDir(directory) {
+  try {
+    return realpathSync(directory);
+  } catch {
+    return resolve(directory);
+  }
+}
+
 function worktreeFile(cwd) {
-  const digest = createHash('sha256').update(resolve(cwd)).digest('hex').slice(0, 16);
+  const digest = createHash('sha256').update(canonicalDir(cwd)).digest('hex').slice(0, 16);
   return join(workRefsDir(), `worktree-${digest}.json`);
+}
+
+/** The root of the checkout that holds `directory`: the nearest directory with a `.git` entry (a file in a linked worktree). Null outside git. */
+function checkoutRootOf(directory) {
+  let cursor = resolve(directory);
+  while (true) {
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
 }
 
 function isSafeSessionId(sessionId) {
@@ -272,14 +292,32 @@ function mergeRef(refs, ref) {
   return [...refs.filter((item) => refKey(item) !== refKey(ref)), ref].slice(-MAX_REFS);
 }
 
-/** Removes records that are not live and were last written more than STALE_MS ago. An unreadable file is left alone. */
+/**
+ * True when `path` is missing (stat gives ENOENT) while its parent directory exists. A parent that is missing too means a disk that
+ * is not mounted, so nothing is gone for good; any other stat error also keeps the path.
+ */
+function directoryGone(path) {
+  try {
+    statSync(path);
+    return false;
+  } catch (error) {
+    return error?.code === 'ENOENT' && existsSync(dirname(path));
+  }
+}
+
+/**
+ * Removes the record of a teleported worktree whose directory is gone (see directoryGone), and each session record that is not live
+ * and was last written more than STALE_MS ago. An unreadable file is left alone.
+ */
 function removeStaleRecords() {
   const cutoff = Date.now() - STALE_MS;
   const records = readAllRecords();
   const current = currentRecords(records);
   for (const record of records) {
-    if (Date.parse(record.written_at) >= cutoff) continue;
-    if (current.has(record) && isLive(record)) continue;
+    const stale = record.session_id === null
+      ? directoryGone(record.cwd)
+      : Date.parse(record.written_at) < cutoff && !(current.has(record) && isLive(record));
+    if (!stale) continue;
     try {
       unlinkSync(record.path);
     } catch {
@@ -359,6 +397,18 @@ export function recordWorktreeRef({ cwd, number, repo }) {
   writeRecord(path, { session_id: null, cwd: resolve(cwd), pid: null, pid_start: null, written_at, refs, notified: [] });
   removeStaleRecords();
   return refs.find((item) => refKey(item) === refKey(stored));
+}
+
+/**
+ * The numbers that the teleported worktree holding `directory` names, for the session that works in it: the record of the checkout
+ * root above `directory`. Each is { number, repo, intent: 'work', source: 'teleport' }; none outside a checkout or without a record.
+ */
+export function worktreeRefsOf(directory) {
+  const root = checkoutRootOf(directory);
+  if (root === null) return [];
+  const record = readRecord(worktreeFile(root));
+  if (record === null || record.session_id !== null) return [];
+  return record.refs.map((ref) => ({ number: ref.number, repo: ref.repo, intent: 'work', source: 'teleport' }));
 }
 
 /**

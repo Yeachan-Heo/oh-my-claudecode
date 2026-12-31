@@ -223,6 +223,7 @@ import {
   teleportListCommand,
   teleportRemoveCommand
 } from './commands/teleport.js';
+import { refsCommand } from './commands/refs.js';
 import { publishCommand } from './commands/publish.js';
 import { integrationBranchCommand } from './commands/integration-branch.js';
 
@@ -3859,6 +3860,16 @@ prCmd
   .option('-s, --session <id>', 'Session id (default: the current Claude Code session)')
   .action((reference: string, options) => {
     const exitCode = prUnbindCommand(reference, { session: options.session });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+program
+  .command('refs [number]')
+  .description('Show who works on an issue or pull request number, and who only mentions it')
+  .option('--all', 'Every repository, not only the one of this directory; bindings made by hand still come only from the current project')
+  .option('--json', 'Output as JSON')
+  .action((number: string | undefined, options) => {
+    const exitCode = refsCommand(number, { all: options.all, json: options.json });
     if (exitCode !== 0) process.exit(exitCode);
   });
 

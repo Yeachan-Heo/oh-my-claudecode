@@ -707,3 +707,45 @@ export function askStopText(named) {
   }
   return lines.join('\n');
 }
+
+/** A command with OMC_WISHLIST=1 set for it: `OMC_WISHLIST=1 <command>`, or `$env:OMC_WISHLIST='1'; <command>` on win32. */
+function withWishlistSwitch(command, platform) {
+  if (platform === 'win32') return `$env:OMC_WISHLIST='1'; ${command}`;
+  return `OMC_WISHLIST=1 ${command}`;
+}
+
+/**
+ * The shell command that answers an open ask from its project: `cd <project> && OMC_WISHLIST=1 omc answer <ask_id> <text>`, or
+ * `cd <project>; $env:OMC_WISHLIST='1'; omc answer <ask_id> <text>` on win32. `omc answer` refuses without OMC_WISHLIST=1, so it is set.
+ */
+export function askAnswerCommand(project, askId, platform = process.platform) {
+  return cdCommand(project, withWishlistSwitch(`omc answer ${askId} <text>`, platform), platform);
+}
+
+const START_ASKS_MAX = 3;
+const START_QUESTION_MAX = 120;
+
+/** A question as a session start shows it: plain, and cut to START_QUESTION_MAX characters with `...` when longer. */
+function startQuestion(question) {
+  const chars = [...plainAskText(question)];
+  return chars.length > START_QUESTION_MAX ? `${chars.slice(0, START_QUESTION_MAX - 3).join('')}...` : chars.join('');
+}
+
+/**
+ * The text a session start shows the user for the open questions of an omc root: the count, the oldest questions with the command
+ * that answers each, and how many more there are. Only the asks younger than ASK_STALE_MS count. Returns '' when none is open.
+ */
+export function askStartText(omcRoot, project, now = new Date()) {
+  const open = openAsks(omcRoot)
+    .filter((ask) => now.getTime() - Date.parse(ask.created_at) < ASK_STALE_MS)
+    .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+  if (open.length === 0) return '';
+  const lines = [`OMC: ${open.length} ${open.length === 1 ? 'question waits' : 'questions wait'} for your answer:`];
+  for (const ask of open.slice(0, START_ASKS_MAX)) {
+    lines.push(`- ${startQuestion(ask.question)}`, `  ${askAnswerCommand(project, ask.ask_id)}`);
+  }
+  if (open.length > START_ASKS_MAX) {
+    lines.push(`+${open.length - START_ASKS_MAX} more: ${withWishlistSwitch('omc attention --agents', process.platform)}`);
+  }
+  return lines.join('\n');
+}

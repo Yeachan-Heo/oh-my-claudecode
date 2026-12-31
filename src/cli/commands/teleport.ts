@@ -21,6 +21,7 @@ import {
   preserveMaxBytesFromEnv,
   preserveModeFromEnv,
 } from '../../../scripts/lib/preserve-worktree.mjs';
+import { recordWorktreeRef, workRefsOn } from '../../../scripts/lib/work-refs.mjs';
 
 export interface TeleportOptions {
   worktree?: boolean;
@@ -952,6 +953,15 @@ export async function teleportCommand(
       console.error(chalk.red(`Failed to bootstrap worktree dependencies: ${message}`));
     }
     return { success: false, error: message };
+  }
+
+  // The worktree names its number for `omc refs`, under the same switch as the work-refs notice. A failed write keeps the worktree.
+  if (parsed.number !== undefined && workRefsOn()) {
+    try {
+      recordWorktreeRef({ cwd: worktreePath, number: parsed.number, repo: (parsed.repo || repo).toLowerCase() });
+    } catch {
+      // The record is only read by `omc refs`; the checkout does not depend on it.
+    }
   }
 
   if (!options.json) {
