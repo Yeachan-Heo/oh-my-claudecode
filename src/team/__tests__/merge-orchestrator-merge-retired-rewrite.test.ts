@@ -261,6 +261,55 @@ describe('retired merge base rewritten by the worker', () => {
     expect(persistedState(repoRoot, teamName).verified?.retiredBases?.[worker.name]).toEqual(evidence);
   }, 30_000);
 
+  it.each([
+    ['reset to a removed leader commit', ['reset'], 'older', false],
+    ['reset to a removed leader commit and then committed', ['reset', 'commit'], 'older', false],
+    ['reset to a removed leader commit, with the whole reflog', ['reset', 'commit'], 'none', false],
+    ['committed, reset to a removed leader commit and committed, without the reset entry', ['commit', 'reset', 'commit'], 'reset', false],
+    ['committed and reset to a removed leader commit, without the reset entry', ['commit', 'reset'], 'reset', false],
+    ['only committed', ['commit', 'commit'], 'older', true],
+  ])('with expired worker reflog entries, handles a worker that %s', async (_name, steps, expired, expected) => {
+    const teamName = `merge-retired-expiry-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, worker } = await startRestartFixture(teamName);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const ontoSha = fixture.getBranchSha(fixture.leaderBranch);
+    // The leader takes the saved tip itself, so a newer leader commit still contains it.
+    git(repoRoot, 'merge', '-q', '--no-edit', worker.branch);
+    const kept = fixture.getBranchSha(fixture.leaderBranch);
+    const removedSha = removedLeaderCommit(repoRoot);
+    for (const [index, step] of steps.entries()) {
+      if (step === 'reset') git(worker.worktreePath, 'reset', '--hard', removedSha);
+      else await fixture.commitFile(worker.name, `more-${index}.txt`, `more ${index}\n`);
+    }
+    git(repoRoot, 'reset', '--hard', kept);
+    expireUnreachableLeaderReflog(repoRoot, fixture.leaderBranch);
+    // What `git reflog expire` leaves when these entries are too old.
+    const log = join(git(worker.worktreePath, 'rev-parse', '--absolute-git-dir'), 'logs', 'HEAD');
+    const lines = readFileSync(log, 'utf-8').split('\n').filter(Boolean);
+    const older = lines.findIndex((line) => line.split(' ')[1] === originalSha);
+    const left = lines.filter((line, index) => (expired === 'older' ? index > older : expired === 'none' || !line.includes('\treset: ')));
+    expect(left.length < lines.length).toBe(expired !== 'none');
+    writeFileSync(log, `${left.join('\n')}\n`);
+    const workerSha = fixture.getBranchSha(worker.branch);
+    const instanceId = randomUUID();
+    writeRetiredState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch, workerName: worker.name,
+      evidence: { baseSha: base, originalSha, ontoSha, kind: 'merge' },
+    });
+    const handle = await startHandle(repoRoot, teamName, instanceId);
+    await handle.registerWorker(worker.name);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(isAncestor(workerSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(expected);
+    expect(drained.unmerged).toEqual(expected ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it('holds a worker that amended a removed leader commit', async () => {
     const teamName = `merge-retired-amend-${randomUUID().slice(0, 12)}`;
     const { repoRoot, worker } = await startRestartFixture(teamName);

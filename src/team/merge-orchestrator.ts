@@ -2194,7 +2194,7 @@ export async function startMergeOrchestrator(
       return published ? { unproven: true } : {};
     }
     if (isAncestor(evidence.originalSha, workerSha)) {
-      const plain = workerOnlyPlainCommits(evidence.originalSha, wtPath);
+      const plain = workerOnlyPlainCommits(evidence.originalSha, workerSha, wtPath);
       if (plain && published && readReflog(wtPath)?.length === 0
         && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath)) return { unproven: true };
       if (plain) return { base: evidence.baseSha };
@@ -2223,17 +2223,19 @@ export async function startMergeOrchestrator(
   /**
    * Whether every entry after originalSha in the worker HEAD reflog is a commit or amendment made on this branch. A rebase
    * that was aborted changed nothing. Undefined when the reflog cannot reach originalSha or shows another rebase, so the
-   * normal rewrite proof decides.
+   * normal rewrite proof decides. Entries that Git expired can have been resets, so a gap is no proof either.
    */
-  function workerOnlyPlainCommits(originalSha: string, wtPath: string): boolean | undefined {
+  function workerOnlyPlainCommits(originalSha: string, workerSha: string, wtPath: string): boolean | undefined {
     const entries = readReflog(wtPath);
     if (!entries) return false;
     if (entries.length === 0) return true;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
+    // The entry that made originalSha can have expired. The first one left then already moved the worker away from it.
+    const since = entries.slice(entries[boundary]!.newSha === originalSha ? boundary + 1 : boundary);
     const rest: HeadReflogEntry[] = [];
     let start: number | undefined;
-    for (const entry of entries.slice(boundary + 1)) {
+    for (const entry of since) {
       const phase = parseRebaseReflogPhase(entry.message);
       if (phase === 'abort' && start !== undefined && entry.newSha === rest[start]!.oldSha) {
         rest.length = start;
@@ -2245,7 +2247,14 @@ export async function startMergeOrchestrator(
       rest.push(entry);
     }
     const others = rest.filter((entry) => !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message));
-    if (others.length === 0) return true;
+    if (others.length === 0) {
+      let cursor = originalSha;
+      for (const entry of since) {
+        if (entry.oldSha !== cursor) return false;
+        cursor = entry.newSha;
+      }
+      return cursor === workerSha;
+    }
     return others.every((entry) => !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))
       ? undefined
       : false;
