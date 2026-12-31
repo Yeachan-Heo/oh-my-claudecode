@@ -317,4 +317,18 @@ describe('formatWorkerAttention', () => {
     const long: WorkerAttention = { worker: 'w', kind: 'blocked', reason: 'x'.repeat(400), since: null, task_ids: [], key: 'k' };
     expect(formatWorkerAttention(long, NOW).endsWith(`reason="${'x'.repeat(300)}"`)).toBe(true);
   });
+
+  it('strips terminal escape sequences and C0/C1 control bytes from the reason', () => {
+    const entry: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: '\x1b]0;title\x07needs \x1b[31mAPI\x1b[0m \u009b1mdecision\u009b0m\x07\x85',
+      since: null,
+      task_ids: [],
+      key: 'k',
+    };
+    const line = formatWorkerAttention(entry, NOW);
+    expect(line).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="needs API decision"');
+    expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
 });

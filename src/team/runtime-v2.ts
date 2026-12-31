@@ -11201,6 +11201,7 @@ export async function monitorTeamV2(
   const nonReportingWorkers: string[] = [];
   const recommendations: string[] = [];
   const workerActivityByName: Record<string, { digest: string; changed_at: string }> = {};
+  const workerTurnBaselineByName: Record<string, { task_id: string; turn_count: number }> = {};
 
   const workerScanStartMs = performance.now();
   const workerSignals = await Promise.all(
@@ -11255,22 +11256,36 @@ export async function monitorTeamV2(
       outstandingTask?.id ??
       w.assigned_tasks[0] ??
       "";
-    const previousTurns = previousSnapshot
-      ? (previousSnapshot.workerTurnCountByName[w.name] ?? 0)
-      : null;
     const previousTaskId = previousSnapshot?.workerTaskIdByName[w.name] ?? "";
     const currentTaskId = status.current_task_id ?? "";
-    const turnsWithoutProgress =
-      heartbeat &&
-      previousTurns !== null &&
+    const previousTurnBaseline = previousSnapshot?.workerTurnBaselineByName?.[w.name];
+    const tracksTurnProgress =
+      heartbeat !== null &&
       status.state === "working" &&
-      currentTask &&
+      currentTask !== null &&
       (currentTask.status === "pending" ||
         currentTask.status === "in_progress") &&
-      currentTaskId !== "" &&
-      previousTaskId === currentTaskId
-        ? Math.max(0, heartbeat.turn_count - previousTurns)
-        : 0;
+      currentTaskId !== "";
+    let turnsWithoutProgress = 0;
+    if (tracksTurnProgress && heartbeat !== null) {
+      // Keep the turn baseline across polls so a burst followed by a quiet
+      // poll still counts as no meaningful turn progress.
+      const legacyBaseline =
+        previousSnapshot !== null &&
+        previousTurnBaseline === undefined &&
+        previousTaskId === currentTaskId;
+      const baselineTurnCount =
+        previousTurnBaseline?.task_id === currentTaskId
+          ? previousTurnBaseline.turn_count
+          : legacyBaseline
+            ? (previousSnapshot.workerTurnCountByName[w.name] ?? 0)
+            : heartbeat.turn_count;
+      turnsWithoutProgress = Math.max(0, heartbeat.turn_count - baselineTurnCount);
+      workerTurnBaselineByName[w.name] = {
+        task_id: currentTaskId,
+        turn_count: baselineTurnCount,
+      };
+    }
 
     const entry: TeamSnapshotV2["workers"][number] = {
       name: w.name,
@@ -11474,6 +11489,7 @@ export async function monitorTeamV2(
           workerTaskIdByName: Object.fromEntries(
             workers.map((w) => [w.name, w.status.current_task_id ?? ""]),
           ),
+          workerTurnBaselineByName,
           workerActivityByName,
           mailboxNotifiedByMessageId:
             previousSnapshot?.mailboxNotifiedByMessageId ?? {},
