@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { redactTokens } from '../../notifications/redact.js';
+import { keyShapesEnabled, redactTokens } from '../../notifications/redact.js';
 import { directiveId, isDirectiveActive } from '../../hooks/project-memory/directive-lifecycle.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { PRIVATE_KEY_BLOCK } from './file.js';
@@ -17,14 +17,15 @@ export interface InstructionRule {
   text: string;
 }
 
-// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask.
-const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]{10,})*/g;
+// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
+// end can be Markdown emphasis and stays.
+const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}(?:[A-Za-z0-9_-]*[A-Za-z0-9-])?(?:\.[A-Za-z0-9_-]{10,})*/g;
 
-const maskTokens = (text: string, keyShapes?: boolean): string =>
-  redactTokens(text, { tokenShapedAuthorization: true, keyShapes }).replace(UNMASKED_TAIL, '$1****');
+const maskKeys = (text: string, keyShapes: boolean): string =>
+  maskKeyShapes(redactTokens(text, { tokenShapedAuthorization: true, keyShapes }).replace(UNMASKED_TAIL, '$1****'));
 
 // What can touch a key in a rule and hides its edge from the patterns: the `_` of Markdown emphasis, the end of a sentence, a `=`.
-const KEY_EDGES = /(?<![A-Za-z0-9_-])_+(?=[A-Za-z0-9])|=(?=[0-9a-f])|(?<=[A-Za-z0-9_-])(?=(?<![_.])[_.]+(?![A-Za-z0-9_.-]))/g;
+const RULE_EDGES = /(?<![A-Za-z0-9_-])_+(?=[A-Za-z0-9])|=(?=[0-9a-f])|(?<=[A-Za-z0-9_-])(?=(?<![_.])[_.]+(?![A-Za-z0-9_.-]))/g;
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -40,9 +41,10 @@ function sha1(text: string): string {
  */
 export function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
-  // A NUL at each edge is a word boundary for every pattern. The first pass sees the text as it is, for OMC_REDACT_KEY_SHAPES.
-  const apart = maskTokens(text).replace(KEY_EDGES, '$&\0');
-  return maskKeyShapes(maskTokens(apart, false)).replaceAll('\0', '');
+  // OMC_REDACT_KEY_SHAPES=1 looks for names before values, so it reads the text first.
+  const seen = keyShapesEnabled() ? maskKeys(text, true) : text;
+  // A NUL at each edge is a word boundary for every pattern. The last pass finds a key whose own `_` or `.` was set apart.
+  return maskKeys(maskKeys(seen.replace(RULE_EDGES, '$&\0'), false).replaceAll('\0', ''), false);
 }
 
 /**
@@ -50,7 +52,8 @@ export function maskRuleSecrets(text: string): string {
  * until none is left: one pass would join the pieces of a nested one (`<!<!---->--` becomes `<!--`).
  */
 function sanitizeRuleText(text: string): string {
-  let stripped = text.replace(/<!--|-->/g, '');
+  // maskRuleSecrets removes NUL: one inside a delimiter would hide it from this check.
+  let stripped = text.replaceAll('\0', '').replace(/<!--|-->/g, '');
   while (/<!--|-->/.test(stripped)) stripped = stripped.replace(/<!--|-->/g, '');
   return maskRuleSecrets(stripped.replace(/\s+/g, ' ').trim());
 }
