@@ -2707,6 +2707,16 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(manifest.workspace_mode).toBe('worktree');
     expect(manifest.worktree_mode).toBe('named');
 
+    // Startup records the boot it ran in, once for both files, so a later restart of this machine can be proved.
+    const { hostBootNow, isTeamFromEarlierBoot } = await import('../host-boot.js');
+    const now = hostBootNow();
+    expect(persisted.host_boot).toEqual({ ...now, boot_time: expect.any(Number) });
+    expect(manifest.host_boot).toEqual(persisted.host_boot);
+    for (const saved of [persisted, manifest]) {
+      expect(isTeamFromEarlierBoot(saved, now)).toBe(false);
+      expect(isTeamFromEarlierBoot(saved, { ...now, boot_id: now.boot_id && 'another-boot', boot_time: now.boot_time + 86_400 })).toBe(true);
+    }
+
     const requests = await listDispatchRequests('dispatch-team', cwd, { kind: 'inbox' });
     expect(requests[0]?.trigger_message).toContain('$OMC_TEAM_STATE_ROOT/workers/worker-1/inbox.md');
     expect(requests[0]?.trigger_message).not.toContain('$OMC_TEAM_STATE_ROOT/team/dispatch-team');
