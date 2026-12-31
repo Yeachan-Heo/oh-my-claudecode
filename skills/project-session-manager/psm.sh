@@ -321,12 +321,13 @@ psm_consent_check_reset_head() {
 
 # Read-only review: the diff of the PR against its base branch, fetched now, is saved as .psm/pr.diff in the review worktree.
 # --no-ext-diff and --no-textconv keep a diff driver or a textconv command that the PR names from running.
-# Usage: psm_save_readonly_diff <local_repo> <worktree_path> <base_branch>
+# The base is fetched from the remote of the repository the PR targets, into refs/psm/pr-<n>-base, so a base that moved is compared as it is now.
+# Usage: psm_save_readonly_diff <local_repo> <worktree_path> <base_branch> <remote> <pr_number>
 psm_save_readonly_diff() {
-    local local_repo="$1" worktree_path="$2" base="$3"
-    git -C "$local_repo" fetch -q origin "refs/heads/${base}:refs/remotes/origin/${base}" >/dev/null 2>&1 || return 1
+    local local_repo="$1" worktree_path="$2" base="$3" remote="$4" pr_number="$5"
+    git -C "$local_repo" fetch -q "$remote" "+refs/heads/${base}:refs/psm/pr-${pr_number}-base" >/dev/null 2>&1 || return 1
     psm_write_worktree_file "$worktree_path" .psm/pr.diff \
-        git -C "$worktree_path" diff --no-ext-diff --no-textconv "origin/${base}...HEAD"
+        git -C "$worktree_path" diff --no-ext-diff --no-textconv "refs/psm/pr-${pr_number}-base...HEAD"
 }
 
 # Removes the worktree and the review branch that one review created, when the review stops before it is registered.
@@ -525,7 +526,7 @@ cmd_review() {
     # With consent the worktree is checked out with LFS smudge skipped, so no smudge filter of the PR tree runs.
     worktree_result=$(
         if [[ "$consent_on" == 1 ]]; then export GIT_LFS_SKIP_SMUDGE=1; fi
-        psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch" "$precheck_sha" "$review_skip_deps"
+        psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch" "$precheck_sha" "$review_skip_deps" "$repo"
     ) || worktree_rc=$?
     if [[ "$worktree_rc" -ne 0 && -z "$worktree_result" ]]; then
         return 1
@@ -550,8 +551,15 @@ cmd_review() {
 
     log_success "Worktree created at $worktree_path"
 
+    # Where the fixes go. Without a push target the review goes on; psm_set_pr_push_target only reports why.
+    if [[ "$review_access" != readonly ]]; then
+        psm_set_pr_push_target "$local_path" "$pr_number" "psm-pr-${pr_number}-review" "$pr_info"
+    fi
+
     if [[ "$review_access" == readonly ]]; then
-        if ! psm_save_readonly_diff "$local_path" "$worktree_path" "$base_branch"; then
+        local base_remote
+        base_remote="$(psm_remote_for_repo "$local_path" "$repo")"
+        if ! psm_save_readonly_diff "$local_path" "$worktree_path" "$base_branch" "$base_remote" "$pr_number"; then
             log_error "Could not save the PR diff for the read-only review; review stopped."
             psm_discard_review_worktree "$local_path" "$worktree_path" "$pr_number"
             return 1
@@ -901,6 +909,8 @@ cmd_fix() {
     fi
 
     log_success "Worktree created at $worktree_path"
+    # The base that psm_create_issue_worktree recorded: the source the branch started from. A branch that already existed has none.
+    base=$(git -C "$local_path" config --get "branch.${branch_name}.psmBase" || printf '%s' "${base:-main}")
     log_info "Branch: $branch_name"
 
     # Render issue fix context file into the worktree so Claude starts with full task context
@@ -1001,6 +1011,8 @@ cmd_feature() {
     fi
 
     log_success "Worktree created at $worktree_path"
+    # The base that psm_create_feature_worktree recorded: the source the branch started from. A branch that already existed has none.
+    base=$(git -C "$local_path" config --get "branch.${branch_name}.psmBase" || printf '%s' "${base:-main}")
 
     local safe_name=$(psm_sanitize "$feature_name")
     local session_id="${project}:feat-${safe_name}"

@@ -17,7 +17,7 @@ psm_parse_ref() {
     local repo=""
     local number=""
     local local_path=""
-    local base="main"
+    local base=""
 
     # GitHub PR URL
     if [[ "$ref" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
