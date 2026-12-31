@@ -8,6 +8,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireCheckSlot, checkQueueSlots, listCheckTickets } from '../../scripts/lib/check-queue.mjs';
 
+// While `broken` is set, every queue lock attempt reports busy, as a lock left behind by a stuck process does.
+const queueLock = vi.hoisted(() => ({ broken: false }));
+
+vi.mock('../../scripts/lib/state-lock.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../scripts/lib/state-lock.mjs')>();
+  return {
+    ...actual,
+    withStateFileLockSync: (...args: Parameters<typeof actual.withStateFileLockSync>) =>
+      queueLock.broken ? { acquired: false, value: undefined } : actual.withStateFileLockSync(...args),
+  };
+});
+
 const GIB = 2 ** 30;
 const LIB_URL = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'lib', 'check-queue.mjs')).href;
 const ENV_KEYS = ['CI', 'OMC_HOME', 'OMC_CHECK_QUEUE', 'OMC_CHECK_QUEUE_SLOTS', 'OMC_CHECK_QUEUE_HELD'] as const;
@@ -208,5 +220,61 @@ describe('acquireCheckSlot', () => {
     await expect(second).rejects.toMatchObject({ name: 'AbortError' });
     expect(listCheckTickets().waiting).toHaveLength(0);
     holder.release();
+  });
+
+  it.skipIf(process.platform === 'win32')('starts without a slot once the queue lock stays busy for 30 s after the ticket is written', async () => {
+    const holder = await acquireCheckSlot({ command: ['holder'], maxWaitMs: 1000 });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      let finished = false;
+      const waiter = acquireCheckSlot({ command: ['waiter'], maxWaitMs: 600_000 }).finally(() => {
+        finished = true;
+      });
+      await vi.waitFor(() => expect(listCheckTickets().waiting).toHaveLength(1));
+      queueLock.broken = true;
+      // The next poll starts the busy spell at most 2 s after the lock breaks, so 32 s of breakage always reaches 30 s of it.
+      await vi.advanceTimersByTimeAsync(26_000);
+      expect(finished).toBe(false);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(await waiter).toMatchObject({
+        status: 'bypassed',
+        reason: 'error: The check queue lock stayed busy for 30 s.',
+      });
+      queueLock.broken = false;
+      expect(listCheckTickets().waiting).toHaveLength(0);
+      holder.release();
+    } finally {
+      queueLock.broken = false;
+      vi.useRealTimers();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps waiting through busy spells shorter than 30 s, each separated by a poll that gets the lock', async () => {
+    const holder = await acquireCheckSlot({ command: ['holder'], maxWaitMs: 1000 });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      let finished = false;
+      const waiter = acquireCheckSlot({ command: ['waiter'], maxWaitMs: 600_000 }).finally(() => {
+        finished = true;
+      });
+      await vi.waitFor(() => expect(listCheckTickets().waiting).toHaveLength(1));
+      // Each spell is 20 s, so together they pass 30 s; the poll in between resets the count.
+      queueLock.broken = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      queueLock.broken = false;
+      await vi.advanceTimersByTimeAsync(4_000);
+      queueLock.broken = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      queueLock.broken = false;
+      expect(finished).toBe(false);
+      holder.release();
+      await vi.advanceTimersByTimeAsync(4_000);
+      const slot = await waiter;
+      expect(slot.status).toBe('acquired');
+      slot.release();
+    } finally {
+      queueLock.broken = false;
+      vi.useRealTimers();
+    }
   });
 });

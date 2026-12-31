@@ -30,6 +30,8 @@ const MAX_ANCESTORS = 64;
 const DEFAULT_MAX_WAIT_MS = 600_000;
 // How long a busy or unwritable queue lock is retried before the command starts without a slot. The wait for a slot has its own budget.
 const LOCK_WAIT_MS = 3000;
+// A waiting run whose queue lock stays busy this long in a row gives up its ticket and starts without a slot.
+const BROKEN_LOCK_MS = 30_000;
 
 // A pid names a process only in the PID namespace it was read in, so a ticket from another namespace is not checked by pid.
 const PID_NAMESPACE = currentPidNamespace();
@@ -286,17 +288,23 @@ function sleep(ms, signal) {
 
 /**
  * Waits until the ticket is granted a slot, or until maxWaitMs has passed. Resolves 'acquired' or 'timeout'. A ticket that is not
- * granted is removed on timeout and on abort; an abort rejects with an AbortError.
+ * granted is removed on timeout and on abort; an abort rejects with an AbortError. Rejects with an Error when the queue lock stays busy
+ * for BROKEN_LOCK_MS in a row; any other step resets that count.
  */
 export async function waitForCheckSlot({ ticket, maxWaitMs, onWait, signal }) {
   const deadline = Date.now() + maxWaitMs;
   let reportedAt = null;
+  let busySince = null;
   let acquired = false;
   try {
     for (;;) {
       if (signal?.aborted) throw abortError();
       const now = Date.now();
       const step = queueStep(ticket.id, now);
+      busySince = step.status === 'busy' ? (busySince ?? now) : null;
+      if (busySince !== null && now - busySince >= BROKEN_LOCK_MS) {
+        throw new Error(`The check queue lock stayed busy for ${BROKEN_LOCK_MS / 1000} s.`);
+      }
       if (step.status === 'granted') {
         acquired = true;
         return 'acquired';

@@ -471,7 +471,7 @@ omc queue run -- npx vitest run
 
 **Behavior**:
 - A run waiting for a slot prints `[OMC] Waiting for a check slot: position 2 of 3 (2 slots). See: omc queue` on stderr when it starts to wait and every 15 seconds after that.
-- A run that waits more than 10 minutes, or that finds the queue off or unusable, starts without a slot. A run that cannot take the queue's lock for 3 seconds, for example because the state folder is not writable, is treated the same way. A command that is itself started under `omc queue run` (a descendant of the process holding a slot) starts at once.
+- A run that waits more than 10 minutes, or that finds the queue off or unusable, starts without a slot. A run that cannot take the queue's lock for 3 seconds, for example because the state folder is not writable, is treated the same way. A waiting run whose queue lock stays busy for 30 seconds in a row, for example because a lock was left broken, also starts without a slot; any poll that gets the lock resets that count. A command that is itself started under `omc queue run` (a descendant of the process holding a slot) starts at once.
 - Each waiting or holding run is recorded under the OMC state root in `check-queue/`, with the label of the command (its program name, such as `vitest`), never the whole command. A record whose process has ended is removed on the next call.
 - The queue is bypassed, and the command starts at once, when `CI` is set to a non-empty value, when `OMC_CHECK_QUEUE=0`, on Windows, or when any error prevents the queue from being used.
 
