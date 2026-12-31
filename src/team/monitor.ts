@@ -22,6 +22,7 @@ import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
+import { observeTeamLeader } from './team-leader.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
@@ -917,10 +918,13 @@ export async function rebindTeamLeaderSession(
 
 /**
  * Replaces the leader process of a team that `sessionId` already leads, in one revision: a /resume keeps the session id and starts
- * a new process. Returns false when the team has another leader. Same lock, revision CAS and retries as rebindTeamLeaderSession.
+ * a new process. The record stays while the process it names still runs, so a second process that resumes the same session does not
+ * take the record from a live leader. The check runs on the config of every write attempt. Returns false when the team has another
+ * leader or its recorded process still runs. Same lock, revision CAS and retries as rebindTeamLeaderSession.
  */
 export async function refreshTeamLeaderProcess(teamName: string, cwd: string, sessionId: string, leaderProcess?: TeamLeaderProcess): Promise<boolean> {
-  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {});
+  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {}, (config) =>
+    observeTeamLeader(config, PROCESS_START_PROBE_TIMEOUT_MS) !== 'alive');
 }
 
 async function writeTeamLeaderRecord(
@@ -930,12 +934,14 @@ async function writeTeamLeaderRecord(
   toSessionId: string,
   leaderProcess: TeamLeaderProcess | undefined,
   authorization: Pick<SaveTeamConfigAtRevisionOptions, 'leaderSessionRebind'>,
+  mayWrite: (config: TeamConfig) => boolean = () => true,
 ): Promise<boolean> {
   for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
     // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
     const current = await readRevisionedTeamConfig(teamName, cwd);
     if (!current) throw new Error('team config is missing or not revisioned; the leader record was not written');
     if (current.config.leader_session_id !== fromSessionId) return false;
+    if (!mayWrite(current.config)) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
     // The process of the leader moves with the session, in this same revision. An undefined process drops the old record.
     if (leaderProcess) proposed.leader_process = leaderProcess;

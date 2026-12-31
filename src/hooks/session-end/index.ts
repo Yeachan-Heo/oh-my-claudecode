@@ -31,6 +31,7 @@ import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
+import type { TeamLeaderProcess } from '../../team/types.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
@@ -940,22 +941,40 @@ async function waitForTransitionMarkerChange(markerPath: string, before: string 
   }
 }
 
+type LeaderProcessReader = () => TeamLeaderProcess | undefined;
+
+/**
+ * The leader process of this SessionStart. The first call reads it and later calls return that read, so a SessionStart reads it at
+ * most once, and only for a team it has a record to write. On Windows the probe is bounded by PROCESS_START_PROBE_TIMEOUT_MS.
+ */
+async function leaderProcessReader(): Promise<LeaderProcessReader> {
+  const { currentLeaderProcess } = await import('../../team/team-leader.js');
+  let read = false;
+  let leaderProcess: TeamLeaderProcess | undefined;
+  return () => {
+    if (!read) {
+      leaderProcess = currentLeaderProcess(PROCESS_START_PROBE_TIMEOUT_MS);
+      read = true;
+    }
+    return leaderProcess;
+  };
+}
+
 /**
  * SessionStart side, source resume: a /resume keeps the session id and starts a new process, so the teams this session already leads
- * record the new process. The session id does not change, and the marker is not involved.
+ * record the new process. The session id does not change, and the marker is not involved. A record whose recorded process still runs
+ * is kept by refreshTeamLeaderProcess.
  */
-async function refreshLedTeamLeaderProcesses(root: string, sessionId: string): Promise<void> {
+async function refreshLedTeamLeaderProcesses(root: string, sessionId: string, leaderProcess: LeaderProcessReader): Promise<void> {
   const { teamNames } = await scanSessionOwnedTeams(root, sessionId);
   if (teamNames.length === 0) return;
   const stateTeamName = sessionStateTeamName(root, sessionId);
   const { refreshTeamLeaderProcess } = await import('../../team/monitor.js');
-  const { currentLeaderProcess } = await import('../../team/team-leader.js');
-  const leaderProcess = currentLeaderProcess();
   for (const teamName of teamNames) {
     // A team that only the mode state names has no leader record to refresh while it has no config: it is skipped without a message.
     if (teamName === stateTeamName && !fs.existsSync(path.join(getOmcRoot(root), 'state', 'team', teamName, 'config.json'))) continue;
     try {
-      await refreshTeamLeaderProcess(teamName, root, sessionId, leaderProcess);
+      await refreshTeamLeaderProcess(teamName, root, sessionId, leaderProcess());
     } catch (error) {
       process.stderr.write(`[omc] team ${teamName}: leader process refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
@@ -965,7 +984,8 @@ async function refreshLedTeamLeaderProcesses(root: string, sessionId: string): P
 export async function rebindSessionOwnedTeamsOnTransition(directory: string, sessionId: string, source: string): Promise<string[]> {
   if (source !== 'clear' && source !== 'resume') return [];
   const root = teamTransitionRoot(directory);
-  if (source === 'resume') await refreshLedTeamLeaderProcesses(root, sessionId);
+  const leaderProcess = await leaderProcessReader();
+  if (source === 'resume') await refreshLedTeamLeaderProcesses(root, sessionId, leaderProcess);
   const hostPid = teamTransitionHostPid();
   const markerPath = teamTransitionMarkerPath(root, hostPid);
   // The probe comes first: a probe that fails keeps the marker for a later SessionStart of this host.
@@ -987,8 +1007,6 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
   // The marker is released only when every predecessor's teams are handed over. A failed hand-over leaves it whole for the next
   // SessionStart of this host, which repeats the hand-over; a hand-over that moved a team already finds no team to move then.
   const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
-  const { currentLeaderProcess } = await import('../../team/team-leader.js');
-  const leaderProcess = currentLeaderProcess();
   const predecessors = marker.sessions.map((end) => end.session_id);
   const moved: string[] = [];
   let complete = true;
@@ -1001,7 +1019,7 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
     }
     for (const teamName of teamNames) {
       try {
-        if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId, leaderProcess)) moved.push(teamName);
+        if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId, leaderProcess())) moved.push(teamName);
       } catch (error) {
         complete = false;
         process.stderr.write(`[omc] team ${teamName}: leader hand-over from session ${predecessorSessionId} failed: ${error instanceof Error ? error.message : String(error)}; the marker stays for the next SessionStart of this host.\n`);

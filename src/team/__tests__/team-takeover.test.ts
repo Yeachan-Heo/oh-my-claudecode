@@ -7,6 +7,7 @@ import { hostBootNow } from '../host-boot.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { isFormerLeaderSession, takeoverTeam } from '../team-takeover.js';
+import { killTeamSession } from '../tmux-session.js';
 import type { TeamConfig, TeamLeaderProcess, TeamSleepState, TmuxServerIdentity, WorkerInfo } from '../types.js';
 
 // The tmux server is a stub: panes live in a map from pane id to `session:window`, and `join-pane` moves a pane between windows.
@@ -17,6 +18,8 @@ const state = vi.hoisted(() => ({
   joins: [] as string[],
   /** Panes whose join-pane fails. */
   failJoinFrom: new Set<string>(),
+  /** Panes that cannot be a join-pane target. */
+  failJoinTo: new Set<string>(),
   /** Observed state of the leader process, keyed by pid; a pid not listed is dead. */
   processes: new Map<number, 'matching' | 'dead' | 'unknown'>(),
   /** The leader process of the calling session as currentLeaderProcess reads it; undefined when it cannot be read. */
@@ -34,15 +37,23 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
   tmuxExecAsync: vi.fn(async (args: string[]) => {
     const [command] = args;
     if (command === 'display-message') {
-      const window = state.panes.get(args[3] as string);
-      if (window === undefined) throw new Error(`can't find pane: ${args[3]}`);
-      return { stdout: `${window}\n`, stderr: '' };
+      // As tmux does for a pane it does not know: empty fields, exit 0.
+      const pane = args[3] as string;
+      const window = state.panes.get(pane);
+      return { stdout: window === undefined ? '\t:\n' : `${pane}\t${window}\n`, stderr: '' };
+    }
+    if (command === 'list-panes') {
+      const target = (args[args.indexOf('-t') + 1] as string).replace(/^=/, '');
+      const sessionScope = args.includes('-s');
+      const panes = [...state.panes].filter(([, window]) =>
+        sessionScope ? window.startsWith(`${target.replace(/:$/, '')}:`) : window === target);
+      return { stdout: panes.map(([pane]) => `${pane}\n`).join(''), stderr: '' };
     }
     if (command === 'join-pane') {
       const source = args[args.indexOf('-s') + 1] as string;
       const target = args[args.indexOf('-t') + 1] as string;
       state.joins.push(args.join(' '));
-      if (state.failJoinFrom.has(source)) throw new Error('join-pane failed');
+      if (state.failJoinFrom.has(source) || state.failJoinTo.has(target)) throw new Error('join-pane failed');
       const window = state.panes.get(target);
       if (window === undefined) throw new Error(`can't find pane: ${target}`);
       state.panes.set(source, window);
@@ -57,6 +68,9 @@ vi.mock('../tmux-session.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../tmux-session.js')>()),
   observeTmuxServerIdentity: vi.fn(async () => state.serverObservation),
   captureTmuxServerIdentity: vi.fn(async () => state.currentServer),
+  // The team's leader pane is alive while tmux still has it.
+  workerPaneBelongsToOwnedProviderTarget: vi.fn(async (input: { paneId: string }) => state.panes.has(input.paneId)),
+  killTeamSession: vi.fn(async () => true),
 }));
 
 vi.mock('../team-owner-epoch.js', async (importOriginal) => ({
@@ -167,6 +181,7 @@ beforeEach(() => {
   placePanes();
   state.joins = [];
   state.failJoinFrom = new Set();
+  state.failJoinTo = new Set();
   state.processes = new Map([[OLD_PID, 'dead']]);
   state.leaderProcess = NEW_PROCESS;
   state.serverObservation = 'matching';
@@ -196,7 +211,7 @@ describe('takeoverTeam', () => {
       outcome: 'taken_over',
       moved_panes: ['%2', '%3'],
       previous_leader: { session_id: OLD_SESSION, state: 'dead' },
-      wake_next: false,
+      next_step: null,
     });
     expect(state.joins).toEqual([
       'join-pane -d -h -s %2 -t %9',
@@ -223,7 +238,7 @@ describe('takeoverTeam', () => {
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', wake_next: true, moved_panes: [] });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake', moved_panes: [] });
     expect(readConfigFile()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
     expect(readConfigFile().leader_process).toBeUndefined();
   });
@@ -292,7 +307,7 @@ describe('takeoverTeam', () => {
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', wake_next: true, moved_panes: [] });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'shutdown', moved_panes: [] });
     expect(state.joins).toEqual([]);
     expect(readConfigFile()).toMatchObject({
       leader_session_id: NEW_SESSION,
@@ -308,7 +323,7 @@ describe('takeoverTeam', () => {
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', wake_next: true, moved_panes: [] });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake', moved_panes: [] });
     expect(state.joins).toEqual([]);
     expect(readConfigFile()).toMatchObject({
       leader_session_id: NEW_SESSION,
@@ -336,9 +351,99 @@ describe('takeoverTeam', () => {
     expect(state.joins).toEqual([]);
   });
 
+  it('ignores a worker pane that is gone: the live one moves, the gone one is in neither list', async () => {
+    state.panes.delete('%3');
+    writeConfig(baseConfig());
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', moved_panes: ['%2'] });
+    expect(state.joins).toEqual(['join-pane -d -h -s %2 -t %9']);
+    expect(readConfigFile()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
+  });
+
+  it('reports panes_moved_partially with moved_panes in the caller window and left_panes outside it', async () => {
+    state.failJoinFrom = new Set(['%3']);
+    state.failJoinTo = new Set(['%1']);
+    writeConfig(baseConfig());
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({
+      outcome: 'panes_moved_partially',
+      reason: 'pane_move_failed',
+      moved_panes: ['%2'],
+      left_panes: ['%3'],
+    });
+    expect(state.panes.get('%2')).toBe('leader:0');
+    expect(state.panes.get('%3')).toBe('team:0');
+    expect(readConfigFile()).toMatchObject({ leader_session_id: OLD_SESSION, state_revision: 1 });
+  });
+
+  it('refuses a caller whose pane is recorded as a worker pane, and writes nothing', async () => {
+    writeConfig(baseConfig());
+    const before = readConfigText();
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%2' });
+
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'caller_pane_is_worker' });
+    expect(readConfigText()).toBe(before);
+    expect(state.joins).toEqual([]);
+  });
+
+  it('names shutdown, not wake, when the team tmux server is dead', async () => {
+    state.serverObservation = 'dead';
+    writeConfig(baseConfig());
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'shutdown' });
+  });
+
+  it('sends a sleeping team whose old leader pane is gone back to a takeover from its own server', async () => {
+    state.panes.delete('%1');
+    writeConfig(baseConfig({ sleep: sleepingState(), workers: [worker('worker-1', undefined), worker('worker-2', undefined)] }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'takeover_from_team_server' });
+  });
+
+  it('closes the team own window once only the old leader placeholder is left in it', async () => {
+    writeConfig(baseConfig({ tmux_window_owned: true }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', moved_panes: ['%2', '%3'] });
+    expect(killTeamSession).toHaveBeenCalledWith(
+      'team:0',
+      [],
+      '%1',
+      expect.objectContaining({ sessionMode: 'dedicated-window', tmuxServerIdentity: SERVER }),
+    );
+  });
+
+  it('keeps the team own window when another pane is still in it', async () => {
+    state.panes.set('%7', 'team:0');
+    writeConfig(baseConfig({ tmux_window_owned: true }));
+
+    await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(killTeamSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps the window of a split-pane team, which the user owns', async () => {
+    writeConfig(baseConfig());
+
+    await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(killTeamSession).not.toHaveBeenCalled();
+  });
+
   it('lets the replaced session be refused by the team API and still reads the task list', async () => {
     writeConfig(baseConfig());
-    await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
+    const takeover = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+    expect(takeover).toMatchObject({ outcome: 'taken_over' });
     process.env.CLAUDE_SESSION_ID = OLD_SESSION;
 
     const write = await executeTeamApiOperation('create-task', { team_name: TEAM, subject: 'late', description: 'late' }, cwd);

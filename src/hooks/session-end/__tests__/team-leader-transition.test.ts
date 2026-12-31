@@ -67,16 +67,21 @@ vi.mock('../../../team/team-owner-epoch.js', async () => {
 
 const leaderMocks = vi.hoisted(() => ({
   process: undefined as TeamLeaderProcess | undefined,
+  /** The timeout of every currentLeaderProcess call, in call order. */
+  calls: [] as Array<number | undefined>,
 }));
 
 vi.mock('../../../team/team-leader.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../team/team-leader.js')>()),
-  currentLeaderProcess: () => leaderMocks.process,
+  currentLeaderProcess: (timeoutMs?: number) => {
+    leaderMocks.calls.push(timeoutMs);
+    return leaderMocks.process;
+  },
 }));
 
 import type { TeamLeaderProcess } from '../../../team/types.js';
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
-import { PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
+import { currentStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
 import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition } from '../index.js';
 import { recordTeamLeaderTransition, teamTransitionMarkerPath } from '../team-leader-transition.js';
 import { prepareCoreManifest } from '../cleanup-manifest.js';
@@ -87,8 +92,8 @@ const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const OLD_SESSION = '22222222-2222-4222-8222-222222222221';
 const NEW_SESSION = '22222222-2222-4222-8222-222222222222';
 const SUCCESSOR_SESSION = '22222222-2222-4222-8222-222222222223';
-const PREVIOUS_PROCESS: TeamLeaderProcess = { pid: 4444, start_identity: 'linux:4444', boot_id: null, pid_namespace: null };
-const NEW_PROCESS: TeamLeaderProcess = { pid: 5555, start_identity: 'linux:5555', boot_id: null, pid_namespace: null };
+const PREVIOUS_PROCESS: TeamLeaderProcess = { pid: 4444, start_identity: 'linux:boot-1:4444', boot_id: null, pid_namespace: null };
+const NEW_PROCESS: TeamLeaderProcess = { pid: 5555, start_identity: 'linux:boot-1:5555', boot_id: null, pid_namespace: null };
 
 let dir: string;
 let previousOwnerPid: string | undefined;
@@ -139,6 +144,7 @@ beforeEach(() => {
   process.env.OMC_SESSION_OWNER_PID = String(process.pid);
   runtimeMocks.shutdownTeamV2.mockClear();
   leaderMocks.process = NEW_PROCESS;
+  leaderMocks.calls.length = 0;
 });
 
 afterEach(() => {
@@ -181,6 +187,31 @@ describe('team leader handover on /clear and /resume', () => {
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
     expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it.skipIf(currentStrictProcessStartIdentity() === null)('resume keeps the recorded leader process of a team while that process still runs', async () => {
+    // The recorded process is this test process: its strict identity matches, so the record is alive and stays.
+    const live: TeamLeaderProcess = { pid: process.pid, start_identity: currentStrictProcessStartIdentity()!, boot_id: null, pid_namespace: null };
+    writeTeam(NEW_SESSION, live);
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live, state_revision: 1 });
+  });
+
+  it('resume reads the leader process once, with the hook timeout, for the team it writes', async () => {
+    writeTeam(NEW_SESSION, PREVIOUS_PROCESS);
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
+    expect(leaderMocks.calls).toEqual([PROCESS_START_PROBE_TIMEOUT_MS]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
+  });
+
+  it('clear with no team to move reads no leader process', async () => {
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(leaderMocks.calls).toEqual([]);
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 

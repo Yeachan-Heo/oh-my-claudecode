@@ -6,7 +6,13 @@ import { currentLeaderProcess, observeTeamLeader } from './team-leader.js';
 import { isProcessIdentityDead } from './team-owner-epoch.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { teamListMailbox } from './team-ops.js';
-import { captureTmuxServerIdentity, observeTmuxServerIdentity, providerForTeamTarget } from './tmux-session.js';
+import {
+  captureTmuxServerIdentity,
+  killTeamSession,
+  observeTmuxServerIdentity,
+  providerForTeamTarget,
+  workerPaneBelongsToOwnedProviderTarget,
+} from './tmux-session.js';
 import type { TeamConfig, TeamMailboxMessage, TmuxServerIdentity } from './types.js';
 
 /** Undelivered `leader-fixed` messages a takeover lists: the newest ones. */
@@ -30,6 +36,9 @@ export interface TakeoverTeamOptions {
 /** The state of the leader a takeover replaces. `same`: the caller already leads the team. */
 export type PreviousLeaderState = 'none' | 'same' | 'dead' | 'alive' | 'unknown';
 
+/** The step the user takes after a takeover that only recorded the leader. */
+export type TakeoverNextStep = 'wake' | 'shutdown' | 'takeover_from_team_server';
+
 export interface TakeoverTeamResult {
   outcome: 'taken_over' | 'confirm_required' | 'panes_moved_partially' | 'refused';
   /** Why the takeover stopped. Set for every outcome except `taken_over`. */
@@ -41,16 +50,22 @@ export interface TakeoverTeamResult {
   attach_to?: { socket_path: string; session: string };
   /** Worker panes that now sit in the caller's window. */
   moved_panes: string[];
-  /** Panes still outside the caller's window after a failed move, for `panes_moved_partially`. */
+  /** Worker panes still outside the caller's window, for `panes_moved_partially`. Disjoint from `moved_panes`. */
   left_panes?: string[];
   /** Undelivered `leader-fixed` messages, the newest 20 in time order. They are not marked read. */
   messages: TeamMailboxMessage[];
-  /** The team was left asleep, or its server is gone: the next step is `omc team wake`. */
-  wake_next: boolean;
+  /**
+   * What to do next after a takeover that recorded the leader without moving panes: `wake` when the team can wake,
+   * `shutdown` when its tmux server is gone or it started on an earlier boot, `takeover_from_team_server` when it sleeps and
+   * its old leader pane is gone. Null when nothing is needed next.
+   */
+  next_step: TakeoverNextStep | null;
 }
 
+type PreviousLeader = NonNullable<TakeoverTeamResult['previous_leader']>;
+
 function refused(reason: string, extra: Partial<TakeoverTeamResult> = {}): TakeoverTeamResult {
-  return { outcome: 'refused', reason, moved_panes: [], messages: [], wake_next: false, ...extra };
+  return { outcome: 'refused', reason, moved_panes: [], messages: [], next_step: null, ...extra };
 }
 
 function sameTmuxServer(actual: TmuxServerIdentity | null, expected: TmuxServerIdentity | undefined): boolean {
@@ -60,15 +75,18 @@ function sameTmuxServer(actual: TmuxServerIdentity | null, expected: TmuxServerI
     && actual.process_started_at === expected.process_started_at;
 }
 
-/** `#S:#I` of the window a pane is in. Throws when tmux does not know the pane. */
-async function windowOf(pane: string): Promise<string> {
-  const { stdout } = await tmuxExecAsync(['display-message', '-p', '-t', pane, '#{session_name}:#{window_index}']);
-  return stdout.trim();
-}
-
-/** The window of a pane, or null when the pane no longer exists. */
-async function windowOfIfAlive(pane: string): Promise<string | null> {
-  return windowOf(pane).catch(() => null);
+/**
+ * `#S:#I` of the window a pane is in, or null when the pane is gone. tmux answers a pane it does not know with empty fields and
+ * exit 0, so the pane id echoed back must be the one asked for.
+ */
+async function paneWindow(pane: string): Promise<string | null> {
+  try {
+    const { stdout } = await tmuxExecAsync(['display-message', '-p', '-t', pane, '#{pane_id}\t#{session_name}:#{window_index}']);
+    const [id = '', window = ''] = (stdout.split('\n')[0] ?? '').split('\t');
+    return id === pane && window !== '' ? window : null;
+  } catch {
+    return null;
+  }
 }
 
 function ownerDead(config: TeamConfig): boolean {
@@ -92,7 +110,7 @@ async function movePanes(config: TeamConfig, ownPane: string, targetWindow: stri
     for (const worker of config.workers) {
       const pane = worker.pane_id;
       if (!pane || pane === ownPane) continue;
-      const window = await windowOfIfAlive(pane);
+      const window = await paneWindow(pane);
       if (window === null || window === targetWindow) continue;
       await tmuxExecAsync(['join-pane', '-d', moved.length === 0 ? '-h' : '-v', '-s', pane, '-t', anchor]);
       moved.push(pane);
@@ -108,7 +126,7 @@ async function movePanes(config: TeamConfig, ownPane: string, targetWindow: stri
 /** Sends the moved panes back beside the team's old leader pane. Returns the panes that did not get back. */
 async function returnPanes(panes: string[], home: string | null): Promise<string[]> {
   if (panes.length === 0) return [];
-  if (home === null || (await windowOfIfAlive(home)) === null) return panes;
+  if (home === null || (await paneWindow(home)) === null) return panes;
   const stuck: string[] = [];
   for (const pane of panes) {
     try {
@@ -120,6 +138,85 @@ async function returnPanes(panes: string[], home: string | null): Promise<string
   return stuck;
 }
 
+/** Sends the moved panes back. Returns the partial result when some stayed in the caller's window, otherwise null. */
+async function rollBackPanes(
+  config: TeamConfig,
+  moved: string[],
+  callerWindow: string,
+  previous: PreviousLeader,
+  reason: string,
+): Promise<TakeoverTeamResult | null> {
+  const stuck = await returnPanes(moved, config.leader_pane_id);
+  return stuck.length > 0 ? partialMove(config, callerWindow, previous, reason) : null;
+}
+
+/**
+ * The result when moved panes could not all go back. `moved_panes` are the worker panes now in the caller's window, `left_panes`
+ * the ones still outside it. A worker pane that is gone is in neither list.
+ */
+async function partialMove(config: TeamConfig, callerWindow: string, previous: PreviousLeader, reason: string): Promise<TakeoverTeamResult> {
+  const inWindow: string[] = [];
+  const outside: string[] = [];
+  for (const worker of config.workers) {
+    if (!worker.pane_id) continue;
+    const window = await paneWindow(worker.pane_id);
+    if (window === callerWindow) inWindow.push(worker.pane_id);
+    else if (window !== null) outside.push(worker.pane_id);
+  }
+  return {
+    outcome: 'panes_moved_partially',
+    reason,
+    previous_leader: previous,
+    moved_panes: inWindow,
+    left_panes: outside,
+    messages: [],
+    next_step: null,
+  };
+}
+
+/**
+ * Closes the window or session the team made for its old leader, once a takeover has moved the leader away and the only pane left in
+ * it is that leader's placeholder. A window or session that still holds anything else, or that the user owns, is left alone.
+ */
+async function closeFormerPlaceholder(config: TeamConfig, callerPane: string): Promise<void> {
+  const target = config.tmux_session;
+  const placeholder = config.leader_pane_id;
+  const identity = config.tmux_server_identity;
+  if (!target || !placeholder || !identity || callerPane === placeholder) return;
+  const ownsWindow = config.tmux_window_owned === true;
+  // A split-pane team lives in a window the user owns; only a window or session the team made is closed.
+  if (!ownsWindow && target.includes(':')) return;
+  const sessionMode = ownsWindow && target.includes(':') ? 'dedicated-window' : 'detached-session';
+  const listed = await tmuxExecAsync(sessionMode === 'detached-session'
+    ? ['list-panes', '-s', '-t', `=${target}:`, '-F', '#{pane_id}']
+    : ['list-panes', '-t', `=${target}`, '-F', '#{pane_id}'])
+    .then(({ stdout }) => stdout.split('\n').map((line) => line.trim()).filter(Boolean))
+    .catch(() => null);
+  if (listed === null || listed.length !== 1 || listed[0] !== placeholder) return;
+  await killTeamSession(target, [], placeholder, { sessionMode, tmuxServerIdentity: identity }).catch(() => false);
+}
+
+/**
+ * The step after a takeover that recorded the leader without moving panes. It makes the checks `omc team wake` makes, so the advice
+ * matches what wake would refuse.
+ */
+async function nextStepAfter(
+  config: TeamConfig,
+  serverState: 'matching' | 'dead' | 'unknown',
+  fromTeamServer: boolean,
+): Promise<TakeoverNextStep> {
+  if (serverState === 'dead' || isTeamFromEarlierBoot(config)) return 'shutdown';
+  if (fromTeamServer || serverState === 'unknown') return 'wake';
+  const identity = config.tmux_server_identity;
+  const leaderAlive = identity !== undefined && config.leader_pane_id !== null && (await workerPaneBelongsToOwnedProviderTarget({
+    provider: 'tmux',
+    providerTarget: config.tmux_session,
+    paneId: config.leader_pane_id,
+    tmuxServerIdentity: identity,
+  }));
+  return leaderAlive ? 'wake' : 'takeover_from_team_server';
+}
+
 /** The undelivered `leader-fixed` messages: none marked delivered, the newest 20. */
 async function undeliveredLeaderMessages(teamName: string, cwd: string): Promise<TeamMailboxMessage[]> {
   const messages = await teamListMailbox(teamName, 'leader-fixed', cwd).catch((): TeamMailboxMessage[] => []);
@@ -129,7 +226,7 @@ async function undeliveredLeaderMessages(teamName: string, cwd: string): Promise
 /**
  * Makes the caller the team's leader. Refused while a team change is in progress. An awake team on the caller's tmux server has its
  * worker panes moved into the caller's window. A team that sleeps, has a dead server or started on an earlier boot keeps its panes:
- * only the leader is recorded, and the next step is `omc team wake`. The whole takeover runs under the team's lifecycle lock.
+ * only the leader is recorded, and `next_step` names what to do next. The whole takeover runs under the team's lifecycle lock.
  */
 export async function takeoverTeam(teamName: string, cwd: string, options: TakeoverTeamOptions): Promise<TakeoverTeamResult> {
   if (!options.sessionId) return refused('no_session');
@@ -166,6 +263,8 @@ async function takeOverLocked(
   const recordOnly = asleep || serverState === 'dead' || isTeamFromEarlierBoot(config);
   const ownPane = options.paneId;
   if (ownPane === null && !recordOnly) return refused('no_tmux_pane');
+  // A worker's pane cannot also be the leader's: the team would lose the pane it is cleaned up by.
+  if (ownPane !== null && config.workers.some((worker) => worker.pane_id === ownPane)) return refused('caller_pane_is_worker');
 
   // The leader being replaced: a live or unknown one needs a confirmation that names it.
   const state = previousLeaderState(config, sessionId);
@@ -181,7 +280,7 @@ async function takeOverLocked(
         confirm_token: token,
         moved_panes: [],
         messages: [],
-        wake_next: false,
+        next_step: null,
       };
     }
   }
@@ -198,21 +297,19 @@ async function takeOverLocked(
         attach_to: identity ? { socket_path: identity.socket_path, session: config.tmux_session.split(':')[0] ?? config.tmux_session } : undefined,
       });
     }
-    const window = await windowOfIfAlive(ownPane);
+    const window = await paneWindow(ownPane);
     if (window === null) return refused('tmux_query_failed', { previous_leader: previous });
     const moved = await movePanes(config, ownPane, window);
     movedPanes = moved.moved;
     if (moved.failed) {
-      const stuck = await returnPanes(movedPanes, config.leader_pane_id);
-      if (stuck.length > 0) {
-        return { outcome: 'panes_moved_partially', reason: 'pane_move_failed', previous_leader: previous, moved_panes: stuck, left_panes: stuck, messages: [], wake_next: false };
-      }
+      const partial = await rollBackPanes(config, movedPanes, window, previous, 'pane_move_failed');
+      if (partial) return partial;
       return refused('pane_move_failed', { previous_leader: previous });
     }
     leaderWindow = { pane: ownPane, window };
   } else if (ownPane !== null && asleep && sameTmuxServer(await captureTmuxServerIdentity(), config.tmux_server_identity)) {
     // A sleeping team keeps its panes and windows; the caller's own window is recorded when it is on the team's server.
-    const window = await windowOfIfAlive(ownPane);
+    const window = await paneWindow(ownPane);
     if (window !== null) leaderWindow = { pane: ownPane, window };
   }
 
@@ -235,27 +332,26 @@ async function takeOverLocked(
   try {
     saved = await saveTeamConfigAtRevision(next, revision, cwd, undefined, { leaderTakeover: { from: config.leader_session_id } });
   } catch (error) {
-    const stuck = await returnPanes(movedPanes, config.leader_pane_id);
-    if (stuck.length > 0) {
-      return { outcome: 'panes_moved_partially', reason: 'state_write_failed', previous_leader: previous, moved_panes: stuck, left_panes: stuck, messages: [], wake_next: false };
-    }
+    const partial = leaderWindow ? await rollBackPanes(config, movedPanes, leaderWindow.window, previous, 'state_write_failed') : null;
+    if (partial) return partial;
     if (movedPanes.length > 0) return refused('state_write_failed', { previous_leader: previous });
     throw error;
   }
   if (!saved) {
-    const stuck = await returnPanes(movedPanes, config.leader_pane_id);
-    if (stuck.length > 0) {
-      return { outcome: 'panes_moved_partially', reason: 'state_write_failed', previous_leader: previous, moved_panes: stuck, left_panes: stuck, messages: [], wake_next: false };
-    }
+    const partial = leaderWindow ? await rollBackPanes(config, movedPanes, leaderWindow.window, previous, 'state_write_failed') : null;
+    if (partial) return partial;
     return refused('state_write_failed', { previous_leader: previous });
   }
+
+  // The old leader's window or session is no longer the team's: close it when only its placeholder is left.
+  if (leaderWindow !== null) await closeFormerPlaceholder(config, leaderWindow.pane);
 
   return {
     outcome: 'taken_over',
     previous_leader: previous,
     moved_panes: movedPanes,
     messages: await undeliveredLeaderMessages(config.name, cwd),
-    wake_next: recordOnly,
+    next_step: recordOnly ? await nextStepAfter(config, serverState, leaderWindow !== null) : null,
   };
 }
 

@@ -28,7 +28,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, existsSync, openSync, readFileSync, statSync } from 'node:fs';
 import { isatty } from 'node:tty';
 import { join } from 'node:path';
-import { tmuxExec } from '../tmux-utils.js';
+import { quoteShellArg, tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { canonicalTeamOmcRoot, teamOmcRoot, teamStateRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
@@ -102,9 +102,10 @@ Wake: omc team wake <team-name> returns each stopped worker to its conversation,
   The wake goes on when this command ends. --report only reads the last report; --wait <seconds> (0-100) sets the wait.
   Exit 0 all workers back, 2 refused, 4 some workers not back or still waking.
 
-Takeover: omc team takeover <team-name> makes this session the team's leader. Its worker panes move into this session's window, or, when the team is asleep, its server is gone or it started on an earlier boot, only the leader is recorded and the next step is omc team wake.
+Takeover: omc team takeover <team-name> makes this session the team's leader. Its worker panes move into this session's window. When the team is asleep, only the leader is recorded, and the next step is omc team wake.
+  When the team's tmux server is gone or it started on an earlier boot, only the leader is recorded and omc team wake cannot bring the workers back yet.
   Exit 0 taken over, 2 refused, 3 the leader that is alive or unknown must be confirmed with --confirm <first 8 characters of its session id>, 4 some panes could not go back.
-  A session that was replaced cannot start, wake or shut down the team any more.
+  A session that was replaced cannot sleep, wake or shut down the team any more; wake --report still reads the report.
 
 Worktrees (opt-in): set team.ops.worktreeMode or OMC_TEAM_WORKTREE_MODE=detached|branch to launch workers from .omc/team/<team>/worktrees/<worker>. Status includes workspace/worktree metadata.
 
@@ -1426,7 +1427,7 @@ function sleepWorkerLine(worker: { name: string; stopped: boolean; resumable: bo
 /** `omc team sleep`: stops the workers of a team and keeps its tasks, reports and worktrees. Exit 0 asleep, 2 refused, 4 partly asleep. */
 async function handleTeamSleep(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamSleepArgs(args);
-  if (await refuseFormerLeader(parsed.team, cwd)) return;
+  if (await refuseFormerLeader(parsed.team, cwd, parsed.json)) return;
   try {
     await sleepTeamCommand(parsed, cwd);
   } catch (error) {
@@ -1513,9 +1514,11 @@ function takeoverRefusalLines(team: string, result: TakeoverTeamResult): string[
       return ['This command needs the id of the calling Claude session, and the host did not provide one.'];
     case 'no_tmux_pane':
       return ['Run this from a claude session inside tmux, so the workers can move to its window.'];
+    case 'caller_pane_is_worker':
+      return ['This pane belongs to a team worker. Run this from a claude session in a pane of its own.'];
     case 'tmux_server_mismatch': {
       const attach = result.attach_to;
-      return [`The team runs in another tmux server. Attach with: tmux -S ${attach?.socket_path ?? '<socket>'} attach -t ${attach?.session ?? '<session>'}, start claude there and run this command again.`];
+      return [`The team runs in another tmux server. Attach with: tmux -S ${quoteShellArg(attach?.socket_path ?? '<socket>')} attach -t ${quoteShellArg(attach?.session ?? '<session>')}, start claude there and run this command again.`];
     }
     case 'unsupported_multiplexer':
       return ['The team runs in cmux or herdr; omc team takeover moves tmux panes only.'];
@@ -1526,13 +1529,27 @@ function takeoverRefusalLines(team: string, result: TakeoverTeamResult): string[
   }
 }
 
+/** The step a takeover leaves to the user, as the text the output names. Null when there is none. */
+function takeoverNextStepText(team: string, next: TakeoverTeamResult['next_step']): string | null {
+  switch (next) {
+    case 'wake':
+      return `omc team wake ${team}`;
+    case 'shutdown':
+      return `omc team shutdown ${team}`;
+    case 'takeover_from_team_server':
+      return `run omc team takeover ${team} from a session on the team's tmux server`;
+    default:
+      return null;
+  }
+}
+
 /** `omc team takeover`: makes this session the team's leader. Exit 0 taken over, 2 refused, 3 a confirmation is needed, 4 some panes did not go back. */
 async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamTakeoverArgs(args);
   const workerIdentity = getTeamWorkerIdentityFromEnv();
   const { takeoverTeam } = await import('../../team/team-takeover.js');
   const result: TakeoverTeamResult = workerIdentity
-    ? { outcome: 'refused', reason: 'worker_context', moved_panes: [], messages: [], wake_next: false }
+    ? { outcome: 'refused', reason: 'worker_context', moved_panes: [], messages: [], next_step: null }
     : await takeoverTeam(parsed.team, cwd, {
       sessionId: resolveHostBashSessionId(),
       paneId: ownTmuxPane() ?? null,
@@ -1555,7 +1572,7 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
         created_at: message.created_at,
         body: message.body,
       })),
-      next: result.wake_next ? `omc team wake ${parsed.team}` : null,
+      next: takeoverNextStepText(parsed.team, result.next_step),
     })));
   } else if (result.outcome === 'taken_over') {
     printSafe(`Team "${parsed.team}" is led by this session now.`);
@@ -1568,7 +1585,8 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
       printSafe(`Undelivered leader messages (newest ${result.messages.length}; they are not marked read):`);
       for (const message of result.messages) printSafe(`  ${message.from_worker}  ${message.created_at}  ${message.body}`);
     }
-    if (result.wake_next) printSafe(`Next: omc team wake ${parsed.team}`);
+    const next = takeoverNextStepText(parsed.team, result.next_step);
+    if (next !== null) printSafe(`Next: ${next}`);
   } else if (result.outcome === 'confirm_required') {
     const state = result.previous_leader?.state === 'alive' ? 'alive' : 'unknown';
     const session = result.previous_leader?.session_id?.slice(0, 8) ?? 'unknown';
@@ -1576,7 +1594,10 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
     printSafe('Ask the user which session should lead. If the user chooses this one, run:');
     printSafe(`omc team takeover ${parsed.team} --confirm ${result.confirm_token ?? 'unknown'}`);
   } else if (result.outcome === 'panes_moved_partially') {
-    printSafe(`Some worker panes are not in this window and could not go back: ${(result.left_panes ?? []).join(', ')}.`);
+    // The team config still names the former leader: the takeover was not recorded.
+    if (result.moved_panes.length > 0) printSafe(`Worker panes in this window: ${result.moved_panes.join(', ')}. The team still names the former leader.`);
+    const left = result.left_panes ?? [];
+    if (left.length > 0) printSafe(`Worker panes still outside this window: ${left.join(', ')}.`);
     printSafe(`Run omc team takeover ${parsed.team} again to finish the takeover.`);
   } else {
     for (const line of takeoverRefusalLines(parsed.team, result)) console.error(line);
@@ -1588,12 +1609,15 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
 }
 
 /**
- * A session that a takeover replaced may not sleep, wake or shut down the team. Prints the refusal and returns true when this session is one.
+ * A session that a takeover replaced may not sleep, wake or shut down the team. Prints the refusal (a JSON error object with `json`) and
+ * returns true when this session is one.
  */
-async function refuseFormerLeader(team: string, cwd: string): Promise<boolean> {
+async function refuseFormerLeader(team: string, cwd: string, json: boolean): Promise<boolean> {
   const { isFormerLeaderSession, leaderMovedMessage } = await import('../../team/team-takeover.js');
   if (!(await isFormerLeaderSession(team, cwd, resolveHostBashSessionId()))) return false;
-  console.error(leaderMovedMessage(team));
+  const message = leaderMovedMessage(team);
+  if (json) console.log(JSON.stringify(safeJson({ schema_version: '1.0', ok: false, error: { code: 'leader_moved', message } })));
+  else console.error(message);
   process.exitCode = 2;
   return true;
 }
@@ -1857,7 +1881,8 @@ function emitWake(parsed: TeamWakeArgs, output: WakeOutput): void {
  */
 async function handleTeamWake(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamWakeArgs(args);
-  if (await refuseFormerLeader(parsed.team, cwd)) return;
+  // `--report` only reads the last report, so a replaced session may read it.
+  if (!parsed.report && await refuseFormerLeader(parsed.team, cwd, parsed.json)) return;
   try {
     await wakeTeamCommand(parsed, cwd);
   } catch (error) {
@@ -2331,7 +2356,7 @@ export async function teamCommand(args: string[]): Promise<void> {
     if (!name) throw new Error('Usage: omc team shutdown <team-name> [--force]');
     const force = args.includes('--force');
     try {
-      if (await refuseFormerLeader(name, cwd)) return;
+      if (await refuseFormerLeader(name, cwd, false)) return;
       await handleTeamShutdown(name, cwd, force);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));

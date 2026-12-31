@@ -5,6 +5,7 @@ import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
+import { isFormerLeaderSession, leaderMovedMessage, takeoverTeam, type TakeoverTeamResult } from '../../../team/team-takeover.js';
 import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
 
 const autoMergeMocks = vi.hoisted(() => ({
@@ -21,6 +22,16 @@ vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
     startTeamV2: autoMergeMocks.startTeamV2,
     monitorTeamV2: autoMergeMocks.monitorTeamV2,
     handOffAutoMergeService: autoMergeMocks.handOffAutoMergeService,
+  };
+});
+
+// The takeover calls are spies that keep the real implementation unless a test sets a result for one call.
+vi.mock('../../../team/team-takeover.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/team-takeover.js')>();
+  return {
+    ...actual,
+    takeoverTeam: vi.fn(actual.takeoverTeam),
+    isFormerLeaderSession: vi.fn(actual.isFormerLeaderSession),
   };
 });
 
@@ -149,6 +160,13 @@ describe('team state from a subdirectory of the repository root', () => {
 });
 
 describe('teamCommand help output', () => {
+  it('says a replaced leader cannot sleep, wake or shut down, and does not promise wake when the server is gone', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs[0]).toContain('cannot sleep, wake or shut down the team any more');
+    expect(logs[0]).not.toContain('cannot start');
+    expect(logs[0]).toContain('omc team wake cannot bring the workers back yet');
+  });
+
   it('prints team help for --help', async () => {
     const logs = await captureLog(() => teamCommand(['--help']));
     expect(logs[0]).toContain('omc team api <operation>');
@@ -949,6 +967,127 @@ describe('buildTeamLaunchTasks per-worker fanout', () => {
         delegation: guard,
       }),
     ]);
+  });
+});
+
+describe('omc team takeover output and the replaced leader', () => {
+  const OLD_SESSION = 'aaaaaaaa-old-session';
+  const TEAM_ENV = ['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER'] as const;
+  let wd: string;
+  let previousCwd: string;
+  let previousEnv: Map<string, string | undefined>;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    wd = await mkdtemp(join(tmpdir(), 'omc-team-takeover-output-'));
+    previousCwd = process.cwd();
+    process.chdir(wd);
+    previousEnv = new Map<string, string | undefined>(TEAM_ENV.map((name) => [name, process.env[name]] as const));
+    for (const name of TEAM_ENV) delete process.env[name];
+    vi.mocked(takeoverTeam).mockClear();
+    vi.mocked(isFormerLeaderSession).mockClear();
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    for (const [name, value] of previousEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+    process.exitCode = 0;
+  });
+
+  it('quotes the socket path and the session name in the attach command', async () => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'refused',
+      reason: 'tmux_server_mismatch',
+      attach_to: { socket_path: '/tmp/my sock/tmux', session: 'my team' },
+      moved_panes: [],
+      messages: [],
+      next_step: null,
+    } as unknown as TakeoverTeamResult);
+
+    await teamCommand(['takeover', 'api']);
+
+    expect(errorSpy.mock.calls.map((call) => String(call[0]))).toContainEqual(
+      expect.stringContaining("tmux -S '/tmp/my sock/tmux' attach -t 'my team'"),
+    );
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('names the panes in this window apart from the panes still outside it', async () => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'panes_moved_partially',
+      reason: 'pane_move_failed',
+      previous_leader: { session_id: OLD_SESSION, state: 'alive' },
+      moved_panes: ['%2'],
+      left_panes: ['%3'],
+      messages: [],
+      next_step: null,
+    } as unknown as TakeoverTeamResult);
+
+    await teamCommand(['takeover', 'api']);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0]));
+    expect(printed).toContain('Worker panes in this window: %2. The team still names the former leader.');
+    expect(printed).toContain('Worker panes still outside this window: %3.');
+    expect(printed.join('\n')).not.toMatch(/outside this window: .*%2/);
+    expect(process.exitCode).toBe(4);
+  });
+
+  it.each<[string, string]>([
+    ['wake', 'Next: omc team wake api'],
+    ['shutdown', 'Next: omc team shutdown api'],
+    ['takeover_from_team_server', "Next: run omc team takeover api from a session on the team's tmux server"],
+  ])('prints the next step for next_step %s', async (nextStep, line) => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: nextStep,
+    } as unknown as TakeoverTeamResult);
+
+    await teamCommand(['takeover', 'api']);
+
+    expect(logSpy.mock.calls.map((call) => String(call[0]))).toContain(line);
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('refuses sleep and wake for a replaced session with a JSON error object, and shutdown with text', async () => {
+    vi.mocked(isFormerLeaderSession).mockResolvedValueOnce(true);
+    const slept = await captureLog(() => teamCommand(['sleep', 'api', '--json']));
+    expect(JSON.parse(slept[0])).toEqual({
+      schema_version: '1.0',
+      ok: false,
+      error: { code: 'leader_moved', message: leaderMovedMessage('api') },
+    });
+    expect(process.exitCode).toBe(2);
+
+    process.exitCode = 0;
+    vi.mocked(isFormerLeaderSession).mockResolvedValueOnce(true);
+    const woken = await captureLog(() => teamCommand(['wake', 'api', '--json']));
+    expect(JSON.parse(woken[0])).toMatchObject({ ok: false, error: { code: 'leader_moved' } });
+    expect(process.exitCode).toBe(2);
+
+    process.exitCode = 0;
+    vi.mocked(isFormerLeaderSession).mockResolvedValueOnce(true);
+    await teamCommand(['shutdown', 'api']);
+    expect(errorSpy.mock.calls.map((call) => String(call[0]))).toContain(leaderMovedMessage('api'));
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('lets a replaced session read the last wake report with wake --report', async () => {
+    const logs = await captureLog(() => teamCommand(['wake', 'api', '--report', '--json']));
+
+    expect(isFormerLeaderSession).not.toHaveBeenCalled();
+    expect(JSON.parse(logs[0])).toMatchObject({ team: 'api', code: 2, message: 'Team "api" is not active.' });
   });
 });
 

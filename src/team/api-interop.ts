@@ -778,9 +778,13 @@ function requiredString(args: Record<string, unknown>, field: string): string | 
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
-/** Writes made as the leader: a session that a takeover replaced may not make them any more. */
+/**
+ * Writes made as the leader: a session that a takeover replaced may not make them any more. Workers never write these, and the
+ * current leader is never a former one, so neither is refused.
+ */
 function writesAsLeader(operation: TeamApiOperation, args: Record<string, unknown>): boolean {
-  if (operation === 'create-task' || operation === 'update-task' || operation === 'write-worker-inbox' || operation === 'recover-worker') return true;
+  if (operation === 'create-task' || operation === 'update-task' || operation === 'write-worker-inbox' || operation === 'recover-worker'
+    || operation === 'cleanup' || operation === 'orphan-cleanup' || operation === 'write-shutdown-request' || operation === 'write-task-approval') return true;
   return (operation === 'send-message' || operation === 'broadcast') && String(args.from_worker || '').trim() === 'leader-fixed';
 }
 
