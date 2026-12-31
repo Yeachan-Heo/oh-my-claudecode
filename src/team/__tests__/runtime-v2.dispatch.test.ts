@@ -925,6 +925,30 @@ describe('runtime v2 startup inbox dispatch', () => {
     }));
   }
 
+  // A task the dead worker failed before, pending again for its replacement. `state` overrides the fields a late claim
+  // changes: the status, the version and the claim.
+  async function seedRetriedOwnedTask(teamName: string, state: Record<string, unknown> = {}): Promise<void> {
+    const taskPath = absPath(cwd, TeamPaths.taskFile(teamName, '1'));
+    const failedAt = new Date().toISOString();
+    await mkdir(join(taskPath, '..'), { recursive: true });
+    await writeFile(taskPath, JSON.stringify({
+      id: '1',
+      subject: 'Retry owned task',
+      description: 'The dead worker failed this task before.',
+      status: 'pending',
+      owner: 'worker-1',
+      version: 1,
+      created_at: failedAt,
+      failure_record: {
+        count: 1,
+        total: 1,
+        retries: [],
+        failures: [{ at: failedAt, worker: 'worker-1', reason: 'tests red', source: 'worker' }],
+      },
+      ...state,
+    }));
+  }
+
   function configureOwnerPaneLifecycle(): Set<string> {
     const deadPanes = new Set(['%91']);
     launchMocks.loadCurrentWorkerLaunchAttempt.mockResolvedValue(null);
@@ -4942,6 +4966,126 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', outcome: 'succeeded' });
     const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
     expect(config.active_recovery).toBeUndefined();
+  });
+
+  it('gives an idle recovery its owned retried task with the earlier failure, and signals the worker once', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-retried-task-');
+    const fixture = await seedOwnerRecoveryFixture('codex', 'retried-task');
+    await seedRetriedOwnedTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const result = await executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf8');
+    expect(inbox).toContain('Task ID: 1');
+    expect(inbox).toContain('## Previous attempts');
+    expect(inbox).toContain('- worker-1: tests red');
+    expect(mocks.deliverStartupInbox).toHaveBeenCalledTimes(1);
+    expect(mocks.sendToWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not rewrite the inbox, signal or wait again when a replay finds the task its worker claimed late', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    process.env.OMC_TEAM_ENGAGED_PANE_RECHECK_MS = '2000';
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-late-claim-');
+    mocks.autoStartupEvidence = false;
+    const fixture = await seedOwnerRecoveryFixture('codex', 'late-claim');
+    await seedRetriedOwnedTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    const deliveryGate = deferred<void>();
+    const probeGate = deferred<void>();
+    startupDeliveryGate = deliveryGate;
+    configureOwnerEvidenceProbe('none', probeGate, deferred<void>());
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const recover = () => executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+    // The first attempt sends the inbox and gets no startup evidence within its budget: a transient failure.
+    const firstPromise = recover();
+    await awaitGateOrRecoveryFailure(deliveryGate.promise, firstPromise, 'late-claim delivery');
+    await flushRealIo();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushRealIo();
+    await awaitGateOrRecoveryFailure(probeGate.promise, firstPromise, 'late-claim probe');
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(firstPromise).resolves.toMatchObject({
+      outcome: 'failed',
+      committed: false,
+      error: 'runtime_owner_unavailable',
+    });
+    const inboxPath = absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1'));
+    const inboxAfterFirst = await readFile(inboxPath, 'utf8');
+    expect(inboxAfterFirst).toContain('Task ID: 1');
+    expect(inboxAfterFirst).toContain('## Previous attempts');
+
+    // The worker takes the task late, under the launch attempt the first try started for it.
+    const [startupContext] = mocks.deliverStartupInbox.mock.calls[0] as [{ attempt: { attempt_id: string } }];
+    await seedRetriedOwnedTask(fixture.teamName, {
+      status: 'in_progress',
+      version: 2,
+      claim: {
+        owner: 'worker-1',
+        token: 'late-claim-token',
+        leased_until: '2099-01-01T00:00:00.000Z',
+        launch_attempt_id: startupContext.attempt.attempt_id,
+      },
+    });
+
+    vi.useRealTimers();
+    const replay = await recover();
+
+    expect(replay).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    expect(await readFile(inboxPath, 'utf8')).toBe(inboxAfterFirst);
+    expect(mocks.deliverStartupInbox).toHaveBeenCalledTimes(1);
+    expect(mocks.sendToWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.waitForStartupPaneReady).not.toHaveBeenCalled();
+    expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', outcome: 'succeeded' });
+  }, 60_000);
+
+  it.each<[string, string[]]>([
+    ['assigned to another task', ['2']],
+    ['with no assigned task', []],
+  ])('names one verdict file in the cursor config and inbox for an owned retried task %s', async (_label, assigned) => {
+    cwd = await mkdtempFixture(`omc-runtime-v2-owner-cursor-owned-${assigned.length}-`);
+    const fixture = await seedOwnerRecoveryFixture('cursor', `cursor-owned-${assigned.length}`);
+    await seedRetriedOwnedTask(fixture.teamName);
+    // The verdict contract and its output file exist only for reviewer roles, so the fixture worker needs one.
+    const configFile = absPath(cwd, TeamPaths.config(fixture.teamName));
+    const seeded = JSON.parse(await readFile(configFile, 'utf-8'));
+    seeded.workers[0].role = 'critic';
+    seeded.workers[0].assigned_tasks = assigned;
+    await writeFile(configFile, JSON.stringify(seeded), 'utf-8');
+    configureOwnerPaneLifecycle();
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const result = await executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    // The verdict collector reads the config path, which must name the verdict file of the task the inbox gives.
+    const persisted = JSON.parse(await readFile(configFile, 'utf-8'));
+    expect(persisted.workers[0].output_file).toMatch(/\/workers\/worker-1\/verdict-1-[^/]+\.json$/);
+    const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
+    expect(inbox).toContain('Task ID: 1');
+    expect(inbox).toContain(persisted.workers[0].output_file);
   });
 
   it('ends an idle interactive recovery in a failed final when the replacement pane never becomes ready', async () => {

@@ -83,6 +83,9 @@ import {
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
   renewTaskClaim as renewTaskClaimImpl,
+  reopenFailedTask as reopenFailedTaskImpl,
+  type ReopenFailedTaskInput,
+  type ReopenFailedTaskResult,
   listTasks as listTasksImpl,
   createTaskRecord,
   validateTaskDependencies,
@@ -742,6 +745,37 @@ async function readStackBase(teamName: string, taskId: string, cwd: string): Pro
 }
 
 /**
+ * The commit a stacked task starts from, or the reason its base cannot supply one. Pure: it reads only the base's record.
+ * The claim applies this rule before its worktree step, and so does the owned-task choice of a recovery.
+ */
+function stackBaseCommit(stackBase: StackBase): { ok: true; commit: string } | { ok: false; reason: string } {
+  if (stackBase.owner === null) return { ok: false, reason: 'the base task has no owner yet' };
+  if (stackBase.completionCommit === undefined) {
+    if (stackBase.completionRefusal !== undefined) {
+      return {
+        ok: false,
+        reason: `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
+          + 'Create a new base task, or create this task without base_task_id.',
+      };
+    }
+    return {
+      ok: false,
+      reason: `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
+        + 'Create a new base task, or create this task without base_task_id.',
+    };
+  }
+  return { ok: true, commit: stackBase.completionCommit };
+}
+
+/** The reason the stacked base refuses a claim of this task, undefined when the base does not refuse it. */
+export async function teamStackBaseRefusal(teamName: string, taskId: string, cwd: string): Promise<string | undefined> {
+  const stackBase = await readStackBase(teamName, taskId, cwd);
+  if (stackBase === undefined) return undefined;
+  const base = stackBaseCommit(stackBase);
+  return base.ok ? undefined : base.reason;
+}
+
+/**
  * The roster a claim sees. While a team starts up the leader may have written worker_count but not
  * the workers array yet, so worker_count alone announces worker-1..N (without launch data).
  */
@@ -786,6 +820,20 @@ async function isTeamWorkerClaimFenced(
   return current?.attempt_id !== launchAttemptId;
 }
 
+/**
+ * Whether a claim refuses this task for want of an approved plan: the team requires plan approval and the task changes
+ * code. The claim applies it, and so does the owned-task choice of a recovery, so both refuse the same tasks.
+ */
+export async function claimRefusedForPlanApproval(
+  teamName: string,
+  cwd: string,
+  governance: { plan_approval_required: boolean },
+  task: Pick<TeamTask, 'id' | 'requires_code_change'>,
+): Promise<boolean> {
+  if (!governance.plan_approval_required || !task.requires_code_change) return false;
+  return (await teamReadTaskApproval(teamName, task.id, cwd))?.status !== 'approved';
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -796,14 +844,9 @@ export async function teamClaimTask(
   const stackBase = await readStackBase(teamName, taskId, cwd);
   const config = await teamReadConfig(teamName, cwd);
   const governance = normalizeTeamGovernance(config?.governance, config?.policy);
-  if (governance.plan_approval_required) {
-    const task = await teamReadTask(teamName, taskId, cwd);
-    if (task?.requires_code_change) {
-      const approval = await teamReadTaskApproval(teamName, taskId, cwd);
-      if (!approval || approval.status !== 'approved') {
-        return { ok: false, error: 'blocked_dependency', dependencies: ['approval-required'] };
-      }
-    }
+  const task = await teamReadTask(teamName, taskId, cwd);
+  if (task && await claimRefusedForPlanApproval(teamName, cwd, governance, task)) {
+    return { ok: false, error: 'blocked_dependency', dependencies: ['approval-required'] };
   }
 
   const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
@@ -812,8 +855,7 @@ export async function teamClaimTask(
     cwd,
     readTask: teamReadTask,
     claimGate: governance.plan_approval_required
-      ? async (task) => !task.requires_code_change
-        || (await teamReadTaskApproval(teamName, task.id, cwd))?.status === 'approved'
+      ? async (claimed) => !(await claimRefusedForPlanApproval(teamName, cwd, governance, claimed))
       : undefined,
     readTeamConfig: async (tn: string, c: string) => {
       const cfg = await teamReadConfig(tn, c);
@@ -836,22 +878,15 @@ export async function teamClaimTask(
     },
     prepareWorktree: () => {
       if (stackBase === undefined) return undefined;
-      if (stackBase.owner === null) return 'the base task has no owner yet';
       // The claim runs in the worker pane, which does not carry the leader's switch. Creation is the gate.
-      if (stackBase.completionCommit === undefined) {
-        if (stackBase.completionRefusal !== undefined) {
-          return `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
-            + 'Create a new base task, or create this task without base_task_id.';
-        }
-        return `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
-          + 'Create a new base task, or create this task without base_task_id.';
-      }
+      const base = stackBaseCommit(stackBase);
+      if (!base.ok) return base.reason;
       try {
         // The base is the commit the base task completed with, never the owner's live HEAD, which moves on afterwards.
         if (stackBase.owner === workerName) {
-          assertWorkerWorktreeHasBase(teamName, workerName, cwd, stackBase.completionCommit);
+          assertWorkerWorktreeHasBase(teamName, workerName, cwd, base.commit);
         } else {
-          advanceWorkerWorktreeToBase(teamName, workerName, cwd, stackBase.completionCommit);
+          advanceWorkerWorktreeToBase(teamName, workerName, cwd, base.commit);
         }
         return undefined;
       } catch (error) {
@@ -996,6 +1031,25 @@ export async function teamReleaseTaskClaim(
   cwd: string,
 ): Promise<ReleaseTaskClaimResult> {
   return releaseTaskClaimImpl(taskId, claimToken, workerName, {
+    teamName,
+    cwd,
+    readTask: teamReadTask,
+    readTeamConfig: teamReadConfig as (tn: string, c: string) => Promise<{ workers: Array<{ name: string }> } | null>,
+    withTaskClaimLock,
+    normalizeTask,
+    isTerminalTaskStatus: isTerminalTeamTaskStatus,
+    taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
+    writeAtomic,
+  });
+}
+
+export async function teamReopenFailedTask(
+  teamName: string,
+  taskId: string,
+  input: ReopenFailedTaskInput,
+  cwd: string,
+): Promise<ReopenFailedTaskResult> {
+  return reopenFailedTaskImpl(taskId, input, {
     teamName,
     cwd,
     readTask: teamReadTask,
