@@ -78,6 +78,7 @@ import {
 } from "../reply-listener.js";
 
 const SWITCH = "OMC_REDACT_KEY_SHAPES";
+const TEXT_FILE = "OMC_REPLY_TEXT_FILE";
 const LOG_FILE = join(stateHome, "state", "reply-listener.log");
 
 const configWith = (maxMessageLength: number, includePrefix = false) =>
@@ -286,8 +287,16 @@ describe("replyLogPreview, switch off: the preview is cut first and the output d
 });
 
 describe("injection paths write the masked preview to the log", () => {
+  // The preview shows the cut of the reply, which a long reply gets only from a file: the file is off.
+  let savedTextFile: string | undefined;
   beforeEach(() => {
     process.env[SWITCH] = "1";
+    savedTextFile = process.env[TEXT_FILE];
+    process.env[TEXT_FILE] = "0";
+  });
+  afterEach(() => {
+    if (savedTextFile === undefined) delete process.env[TEXT_FILE];
+    else process.env[TEXT_FILE] = savedTextFile;
   });
 
   it.each(KEYS)("Herdr path, %s key at the cut", async (_name, key, minSuffix, masked) => {
