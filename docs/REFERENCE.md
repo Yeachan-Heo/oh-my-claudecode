@@ -164,6 +164,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_REVIEW_SUGGEST_UNITS` | _(unset)_ | Set to `1` so [`omc review plan`](#omc-review-plan) reports whether a change is large enough to split into review units. |
 | `OMC_PROCESS_REGISTRY` | _(unset)_ | Set to `1` to record the child processes OMC starts (council seats, language servers) for [`omc doctor processes`](#diagnose-installation-issues). Records written earlier are still listed. A record written in another PID namespace, or before the namespace field, is listed as `unknown` and is removed by a later registration once it is older than 30 days (by its `createdAt`, or the file's mtime when that is not a date); no process is ended. |
 | `OMC_MEDIA_VIDEO_SPEECH`, `OMC_MEDIA_ASK_REMOTE`, `OMC_MEDIA_REMOTE` | _(unset)_ | Video speech, and the hold on a remote speech-to-text endpoint, of the prompt media hook. All three are described in [Media Frames](./TOOLS.md#media-frames). |
+| `OMC_MEMORY_HISTORY` | `0` | Set to `1` to record the changes Claude Code makes to its memory files, for [`omc memory changes`](#omc-memory-changes-omc_memory_history1). Off by default: nothing is recorded, and the list shows only what was recorded before. |
 | `OMC_PROFILES_DIR`         | `$XDG_CONFIG_HOME/claude-omc/profiles` | Root directory of the `omc profile` config directories (see [Profiles](#profiles-omc-profile)) |
 | `OMC_BRIDGE_SCRIPT`        | _(auto-detected)_    | Path to the Python bridge script                                                                                                                                                                                                                                            |
 | `OMC_MODEL_COST`           | `0` (off)            | Set to `1` to enable `omc model-cost`, the cost per model from CodexBar cost reports                                                                                                                                                                                         |
@@ -1324,6 +1325,24 @@ omc memory restore <snapshot>
 - Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
 - With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals or fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
 - `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over, for example after the project was moved. With `OMC_STATE_DIR` the snapshots live under `$OMC_STATE_DIR/<project identifier>/backups/memory/`, and the identifier changes with the project, so after a move copy the snapshot into `backups/memory/` of the new state folder first, then restore it with `--other-project`. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.
+
+### `omc memory changes` (`OMC_MEMORY_HISTORY=1`)
+
+```bash
+omc memory changes [--limit <n>] [--json] [--project <dir>]
+omc memory changes --show <id> [--json] [--project <dir>]
+omc memory changes --undo <id> [--project <dir>]
+omc memory changes --clear [--project <dir>]
+```
+
+- Claude Code rewrites its memory files as it works. With `OMC_MEMORY_HISTORY=1` OMC keeps a copy of those files and records each change it notices, with the lines it added and removed, in the global OMC state. The switch is off by default; with it off the list shows only what was recorded before.
+- The list shows the newest changes first, at most five lines per file. `--show <id>` prints every line of one change.
+- `--json` applies to the list and to `--show`; it prints the change rows as JSON.
+- `--project <dir>` names the project whose memory the command reads; the current directory is the default for every form.
+- `--undo <id>` takes one change back and keeps the later ones; it needs the switch on. When a later change touches the same lines, nothing is written and the command names the change. For MEMORY.md, a removed block with no added lines that a later change cuts through is not refused: its lines go to the end of the file, in order, even when the same lines are already there. A memory file that is a link, or a name outside the memory folder, is never written or deleted.
+- `--clear` deletes all recorded changes of this project at once, also with the switch off. Other projects keep theirs.
+- Where the project settings or the switch of Claude Code keep the memory elsewhere (`autoMemoryDirectory`, `autoMemoryEnabled`), nothing is recorded for the project.
+- Recorded text, also text you deleted on purpose, stays on this computer. Changes older than 90 days are never listed or undone; with `OMC_MEMORY_HISTORY=1` the next Claude Code event in this project removes them from disk, at most once a day. `--clear` removes all recorded changes of the project at once, the ones younger than 90 days too.
 
 ### `omc session stuck`
 

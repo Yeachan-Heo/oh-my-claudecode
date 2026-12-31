@@ -3173,6 +3173,22 @@ async function startNotices(directory, sessionId, modes, prompt) {
   return `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
 }
 
+// Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs). The switch is read here, before any module loads, so with the
+// switch off no file is loaded. The rule is the one of memoryHistoryOn in that module. Best-effort: a failure never changes the answer,
+// and the detached child of a hook writes nothing.
+async function recordMemoryHistoryAtPrompt(directory, sessionId) {
+  if (process.env.OMC_MEMORY_HISTORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const { nativeMemoryDir } = await import(new URL('./lib/native-memory-dir.mjs', import.meta.url));
+    const memoryDir = nativeMemoryDir(process.env.CLAUDE_PROJECT_DIR || directory);
+    if (!memoryDir) return;
+    const { recordMemoryChanges } = await import(new URL('./lib/memory-history.mjs', import.meta.url));
+    recordMemoryChanges({ memoryDir, sessionId, event: 'prompt' });
+  } catch {
+    // best-effort: the prompt goes on
+  }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3256,6 +3272,7 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    await recordMemoryHistoryAtPrompt(directory, sessionId);
     // A cancel ends this session's prompt prerequisites before any early return below. Without the key there is no state file, and nothing is read.
     try {
       const { endPromptPrerequisitesOnExit } = await import('./lib/prompt-prerequisites.mjs');
