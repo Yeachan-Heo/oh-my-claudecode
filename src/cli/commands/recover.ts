@@ -21,6 +21,7 @@ import {
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
 import {
+  type DismissResult,
   dismissOffers,
   type OfferTarget,
   offerOfInterruption,
@@ -203,9 +204,16 @@ function resumesWithin(globalRoot: string, sid: string, nowMs: number): number {
 }
 
 /** Records the end of a reservation. A write that fails is reported, not thrown: the resume has already happened or failed. */
-function settleSafely(sid: string, globalRoot: string, target: OfferTarget, failure: string | null, out: Out): void {
+function settleSafely(
+  sid: string,
+  globalRoot: string,
+  target: OfferTarget,
+  failure: string | null,
+  lookup: ProcessLookup,
+  out: Out,
+): void {
   try {
-    settleOffer(globalRoot, target, failure, Date.now());
+    settleOffer(globalRoot, target, failure, lookup, Date.now());
   } catch (error) {
     out(`${sid}: offers.json not updated: ${errorMessage(error)}`);
   }
@@ -259,8 +267,9 @@ function resumeOne(
 
   // Reserved before tmux starts: another process resuming the same interruption is refused until this one settles it.
   const target = targetOf(candidate);
+  const lookup = options.processInfo ?? processInfo;
   try {
-    const reserved = reserveOffer(globalRoot, candidate.omcRoot, target, options.processInfo ?? processInfo, Date.now(), {
+    const reserved = reserveOffer(globalRoot, candidate.omcRoot, target, lookup, Date.now(), {
       auto: options.auto,
     });
     if (reserved === 'settled') return 0;
@@ -283,11 +292,11 @@ function resumeOne(
     tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
   } catch (error) {
     const reason = `tmux did not start the session: ${errorMessage(error)}`;
-    settleSafely(sid, globalRoot, target, reason, out);
+    settleSafely(sid, globalRoot, target, reason, lookup, out);
     out(`${sid}: ${reason}`);
     return 1;
   }
-  settleSafely(sid, globalRoot, target, null, out);
+  settleSafely(sid, globalRoot, target, null, lookup, out);
   appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'resume' });
   out(`${sid}: resumed in tmux session ${sessionName(sid)} (cwd ${candidate.cwd})`);
   return 0;
@@ -384,16 +393,22 @@ export async function recoverDismissCommand(
       code = 2;
     }
   }
-  let held: string[] = [];
+  let result: DismissResult = { held: [], changed: [] };
   try {
-    if (found.length > 0) held = dismissOffers(globalRoot, found.map(targetOf), options.processInfo ?? processInfo, Date.now());
+    if (found.length > 0) {
+      const targets = found.map((candidate) => ({ ...targetOf(candidate), omcRoot: candidate.omcRoot }));
+      result = dismissOffers(globalRoot, targets, options.processInfo ?? processInfo, Date.now());
+    }
   } catch (error) {
     out(`offers.json not updated: ${errorMessage(error)}`);
     return 1;
   }
   for (const candidate of found) {
-    if (held.includes(candidate.sessionId)) {
+    if (result.held.includes(candidate.sessionId)) {
       out(`${candidate.sessionId}: another process is resuming it; not dismissed`);
+      code = 2;
+    } else if (result.changed.includes(candidate.sessionId)) {
+      out(`${candidate.sessionId}: session record changed after the scan; not dismissed`);
       code = 2;
     } else {
       out(`${candidate.sessionId}: dismissed`);
