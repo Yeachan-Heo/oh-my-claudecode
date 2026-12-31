@@ -855,6 +855,18 @@ describe("sendTelegram", () => {
     },
   );
 
+  it("treats a 2xx response closed before end as unknown even when its data chunk looks like a full answer", async () => {
+    const req = await answerNextRequest(200, {}, (res) => {
+      res.emit("data", Buffer.from(JSON.stringify({ ok: true, result: { message_id: 4242 } })));
+      res.emit("close");
+    });
+
+    const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted", retry: { delivered: "unknown" } });
+    expect(req.destroy).toHaveBeenCalledOnce();
+  });
+
   it.each(["aborted", "error", "close"])(
     "keeps the 429 status and Retry-After when the response emits %s before its body ends",
     async (event) => {
@@ -874,6 +886,23 @@ describe("sendTelegram", () => {
       expect(req.destroy).toHaveBeenCalledOnce();
     },
   );
+
+  it("keeps a 503 status and Retry-After when the response body is cut off mid-stream", async () => {
+    const req = await answerNextRequest(503, { "retry-after": "3" }, (res) => {
+      res.emit("data", Buffer.from("Service Unavailable"));
+      res.emit("aborted");
+    });
+
+    const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 503",
+      retry: { delivered: "no", afterMs: 3000 },
+    });
+    expect(req.destroy).toHaveBeenCalledOnce();
+  });
 
   it("keeps a complete answer successful when the response closes after its end", async () => {
     const req = await answerNextRequest(200, {}, (res) => {
