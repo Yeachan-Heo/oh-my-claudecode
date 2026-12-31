@@ -100,7 +100,7 @@ export interface ChatEnqueueInput {
   event: NotificationEvent | "channel-block";
   ownerSessionId: string;
   sessionIds: string[];
-  /** Masked later by the queue; the first part is the one the failed try sent. */
+  /** Masked later by the queue. With `failed`, the first part is the one the failed try stopped at: the uncertain part, or the first unsent one. */
   parts: string[];
   /** The failed first try, which sets the first term. Absent: the message is due at once. */
   failed?: RetryHint;
@@ -481,6 +481,7 @@ export function ensureChatWorker(): void {
 
 /** The message of one chat platform: the parts to send and, for a failed send, the hint that says when to try again. */
 interface ChatMessage {
+  /** Absent: the whole message is queued. */
   parts?: string[];
   failed?: RetryHint;
 }
@@ -538,9 +539,10 @@ export function queueChatNow(
 
 /**
  * Stores the messages of failed chat sends that may be repeated. A result with a retry hint on a chat platform is queued
- * with its unsent parts, and gets `queued` when the queue took it. When the chat already holds an entry refused with its
- * key, nothing is sent to it until a new key is set, so the result also gets `refusedKey`. Any other result, and one the
- * queue did not take, keeps its failure as it was. The worker is started by the caller.
+ * with the parts to repeat (`partsToRepeat`: the uncertain part first, then the unsent ones), and gets `queued` when the
+ * queue took it. When the chat already holds an entry refused with its key, nothing is sent to it until a new key is set,
+ * so the result also gets `refusedKey`. Any other result, and one the queue did not take, keeps its failure as it was.
+ * The worker is started by the caller.
  */
 export function queueFailedChats(
   config: NotificationConfig,
@@ -552,7 +554,7 @@ export function queueFailedChats(
   for (const result of results) {
     if (result.retry === undefined || !isChatPlatform(result.platform)) continue;
     const input = chatInput(result.platform, config, event, payload, platformMessages, {
-      parts: result.retry.unsent,
+      parts: partsToRepeat(result.retry),
       failed: result.retry,
     });
     if (input === undefined || !enqueueChat(input)) continue;
