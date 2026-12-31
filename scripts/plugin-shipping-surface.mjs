@@ -69,6 +69,7 @@ export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/lib/memory-guard/config.js',
   'dist/lib/memory-guard/verdict.js',
   'dist/lib/presence.js',
+  'dist/notifications/open-alerts.js',
   'dist/notifications/outbox.js',
   'dist/openclaw/hook-wake.js',
   'dist/policy/session-drift.js',

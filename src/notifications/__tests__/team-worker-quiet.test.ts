@@ -48,7 +48,7 @@ describe("team worker stays quiet on lifecycle events only with OMC_TEAM_WORKER_
     vi.clearAllMocks();
     vi.unstubAllEnvs();
     vi.stubEnv("OMC_TELEGRAM", "1");
-    vi.stubEnv("OMC_TEAM_WORKER", "t/worker-1");
+    vi.stubEnv("OMC_TEAM_WORKER", "team-a/worker-1");
     vi.stubEnv("OMX_TEAM_WORKER", "");
     vi.stubEnv("OMC_TEAM_WORKER_NOTIFY", "0");
     mockConfig = {
@@ -110,7 +110,7 @@ describe("team worker stays quiet on lifecycle events only with OMC_TEAM_WORKER_
 
   it("OMX_TEAM_WORKER alone makes the process a worker", async () => {
     vi.stubEnv("OMC_TEAM_WORKER", "");
-    vi.stubEnv("OMX_TEAM_WORKER", "t/worker-2");
+    vi.stubEnv("OMX_TEAM_WORKER", "team-a/worker-2");
 
     const result = await notify("session-idle", { sessionId: "s-omx" });
 
@@ -121,13 +121,13 @@ describe("team worker stays quiet on lifecycle events only with OMC_TEAM_WORKER_
 
 describe("getWorkerEnv passes the team worker notify switch", () => {
   it("copies OMC_TEAM_WORKER_NOTIFY from the leader", () => {
-    const workerEnv = getWorkerEnv("t", "worker-1", "claude", { OMC_TEAM_WORKER_NOTIFY: "0" });
+    const workerEnv = getWorkerEnv("team-a", "worker-1", "claude", { OMC_TEAM_WORKER_NOTIFY: "0" });
 
     expect(workerEnv.OMC_TEAM_WORKER_NOTIFY).toBe("0");
   });
 
   it("does not set OMC_TEAM_WORKER_NOTIFY when the leader has none", () => {
-    const workerEnv = getWorkerEnv("t", "worker-1", "claude", {});
+    const workerEnv = getWorkerEnv("team-a", "worker-1", "claude", {});
 
     expect(workerEnv).not.toHaveProperty("OMC_TEAM_WORKER_NOTIFY");
   });
@@ -142,7 +142,7 @@ describe("launch record keeps the team worker notify switch", () => {
 
   it("a recovered worker gets OMC_TEAM_WORKER_NOTIFY=0 back from the record", () => {
     const { stored } = recordableLaunchEnv("claude", { OMC_TEAM_WORKER_NOTIFY: "0" });
-    const workerEnv = getWorkerEnv("t", "worker-1", "claude", stored);
+    const workerEnv = getWorkerEnv("team-a", "worker-1", "claude", stored);
 
     expect(workerEnv.OMC_TEAM_WORKER_NOTIFY).toBe("0");
   });
@@ -157,7 +157,7 @@ describe("launch record keeps the team worker notify switch", () => {
 
 describe("session-end environments take the team worker switches from the job", () => {
   const TEAM_KEYS = ["OMC_TEAM_WORKER", "OMX_TEAM_WORKER", "OMC_TEAM_WORKER_NOTIFY"] as const;
-  const WORKER_ENV = { OMC_TEAM_WORKER: "t/worker-1", OMX_TEAM_WORKER: "t/worker-2", OMC_TEAM_WORKER_NOTIFY: "0" };
+  const WORKER_ENV = { OMC_TEAM_WORKER: "team-a/worker-1", OMX_TEAM_WORKER: "team-a/worker-2", OMC_TEAM_WORKER_NOTIFY: "0" };
   let savedTeam: Record<string, string | undefined> = {};
   let savedNotify: string | undefined;
   let stateRoot = "";
