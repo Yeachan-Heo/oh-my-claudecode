@@ -1,9 +1,15 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
-import { notepadWriteManualTool, notepadWritePriorityTool, notepadWriteWorkingTool } from '../tools/notepad-tools.js';
+import {
+  notepadReadTool,
+  notepadStatsTool,
+  notepadWriteManualTool,
+  notepadWritePriorityTool,
+  notepadWriteWorkingTool,
+} from '../tools/notepad-tools.js';
 import {
   initNotepad,
   readNotepad,
@@ -50,6 +56,69 @@ describe('Notepad Module', () => {
     if (existsSync(testDir)) {
       rmSync(testDir, { recursive: true, force: true });
     }
+  });
+
+  describe('memory location under OMC_MEMORY=1', () => {
+    let previousMemory: string | undefined;
+
+    beforeEach(() => {
+      previousMemory = process.env.OMC_MEMORY;
+      process.env.OMC_MEMORY = '1';
+    });
+
+    afterEach(() => {
+      if (previousMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = previousMemory;
+    });
+
+    it('keeps the notepad of a folder that is no repository in that folder, not in the shared .omc', () => {
+      const folder = join(testDir, 'project');
+      mkdirSync(folder);
+
+      expect(addWorkingMemoryEntry(folder, 'Deploy note.')).toBe(true);
+
+      expect(getNotepadPath(folder)).toBe(join(folder, '.omc', 'notepad.md'));
+      expect(readNotepad(folder)).toContain('Deploy note.');
+    });
+
+    it('refuses a home directory: a write throws the reason, and the notepad reads as empty', () => {
+      expect(() => addWorkingMemoryEntry(testDir, 'Deploy note.')).toThrow('Memory location refused');
+      expect(readNotepad(testDir)).toBeNull();
+      expect(getNotepadStats(testDir).exists).toBe(false);
+    });
+
+    it('without OMC_MEMORY the notepad stays where getOmcRoot puts it', () => {
+      delete process.env.OMC_MEMORY;
+
+      expect(addWorkingMemoryEntry(testDir, 'Home note.')).toBe(true);
+
+      expect(getNotepadPath(testDir)).toBe(join(getOmcRoot(testDir), 'notepad.md'));
+      expect(readNotepad(testDir)).toContain('Home note.');
+    });
+
+    it('makes the notepad tools show and write the file getNotepadPath names, in a folder that is no repository', async () => {
+      const folder = join(testDir, 'project');
+      mkdirSync(folder);
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(folder);
+      try {
+        const written = await notepadWriteWorkingTool.handler({ content: 'Tool note.' });
+        expect(written.isError).toBeUndefined();
+
+        const notepadPath = getNotepadPath(folder);
+        expect(notepadPath).toBe(join(folder, '.omc', 'notepad.md'));
+        expect(readFileSync(notepadPath, 'utf-8')).toContain('Tool note.');
+
+        const read = await notepadReadTool.handler({});
+        expect(read.content[0].text).toContain(`Path: ${notepadPath}`);
+        const stats = await notepadStatsTool.handler({});
+        expect(stats.content[0].text).toContain(`**Path:** ${notepadPath}`);
+
+        // The tools create no empty .omc in the shared state directory: the notepad is not there.
+        expect(existsSync(getOmcRoot(folder))).toBe(false);
+      } finally {
+        cwd.mockRestore();
+      }
+    });
   });
 
   describe('initNotepad', () => {

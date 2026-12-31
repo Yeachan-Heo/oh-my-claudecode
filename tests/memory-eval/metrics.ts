@@ -62,8 +62,8 @@ export interface MemoryMetrics {
    */
   topThree: Record<AnswerKind, Ratio>;
   /**
-   * Share of changed-decision questions with asOf whose expected entry is among the first three hits. The search has
-   * no time parameter, so this shows what the current search returns for a past date, not a correct answer.
+   * Share of changed-decision questions with asOf whose expected entry is among the first three hits. Superseded pages
+   * are not indexed (isActivePage), so the expected entry is never a hit: the count is 0 by construction.
    */
   changedAsOf: Ratio;
   /** Share of no-answer questions that returned any hit. */
@@ -78,7 +78,7 @@ export interface MemoryMetrics {
     foreign: number;
     /** Questions where a foreign hit ranks above a hit of the question's own project. */
     foreignBeforeOwn: number;
-    /** Hits of superseded entries returned for a question without asOf. */
+    /** Hits of superseded entries returned for a question without asOf. Superseded pages are not indexed: 0 by construction. */
     replacedAsCurrent: number;
   };
 }
@@ -89,6 +89,11 @@ function emptyRatio(): Ratio {
 
 function settle(ratio: Ratio): Ratio {
   return { ...ratio, rate: ratio.total === 0 ? null : ratio.count / ratio.total };
+}
+
+/** Share of ordinary prompts that got a memory hit; `withHit` holds one flag per prompt. */
+export function scoreOrdinary(withHit: readonly boolean[]): Ratio {
+  return settle({ count: withHit.filter(Boolean).length, total: withHit.length, rate: null });
 }
 
 /**

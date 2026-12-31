@@ -1,16 +1,17 @@
 /**
  * Sub-step a of the memory bundle: export, offline lint and import of the project memory set.
  */
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
-import { skillPathOf } from '../collect.js';
+import { buildMemoryBundle, skillPathOf } from '../collect.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { parseDocument, renderConcept, sha256 } from '../bundle.js';
+import { KIND_DIR, parseDocument, renderConcept, sha256 } from '../bundle.js';
 import { importMemoryBundle } from '../import.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -1324,5 +1325,55 @@ describe('omc memory export, lint and import', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe('omc memory bundle of the notepad under OMC_MEMORY=1', () => {
+  let base: string;
+  let home: string;
+
+  beforeEach(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-bundle-notepad-')));
+    home = join(base, 'home');
+    mkdirSync(home);
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('exports the notepad of a folder outside git, and leaves the notepad of a home directory out with a note', async () => {
+    const project = join(base, 'project');
+    writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v1\n');
+
+    const files = await buildMemoryBundle({ projectRoot: project, bundleId: 'bundle-a' });
+    expect(files.has(`${KIND_DIR.notepad}/notepad.md`)).toBe(true);
+
+    const skipped: string[] = [];
+    const fromHome = await buildMemoryBundle({ projectRoot: home, bundleId: 'bundle-b', skipped });
+    expect(skipped).toEqual([expect.stringMatching(/^notepad: .*home directory.*; the notepad is left out$/)]);
+    expect(fromHome.has(`${KIND_DIR.notepad}/notepad.md`)).toBe(false);
+  });
+
+  it('imports the other files of a bundle into a home directory, and fails only the notepad part without writing it', async () => {
+    const project = join(base, 'project');
+    writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v1\n');
+    const files = await buildMemoryBundle({ projectRoot: project, bundleId: 'bundle-a' });
+
+    const report = await importMemoryBundle({ projectRoot: home, files });
+
+    expect(report.refused).toBeUndefined();
+    expect(report.code).toBe(1);
+    expect(report.warnings).toEqual([expect.stringMatching(/^notepad was not imported: .*home directory/)]);
+    expect(report.failed.map((element) => element.kind)).toEqual(['notepad']);
+    expect(existsSync(join(home, '.omc', 'notepad.md'))).toBe(false);
+    expect(readFileSync(join(home, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill v1\n');
   });
 });

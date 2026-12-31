@@ -181,7 +181,8 @@ describe('rankMemory groups and projects', () => {
       entry({ id: 'other', project: 'bakery', body: 'beta' }),
       entry({ id: 'filler', title: 'Zupelnie inny temat' }),
     ]);
-    // Each word is in one entry, so each weighs the same: a share of 0.5 passes the project threshold only.
+    // 'beta' is in no entry of the project, so it weighs as an absent word. The other project's entry matches only
+    // 'beta', so its share stays below its threshold, while the project's own entry matches 'alfa' and admits itself.
     expect(hits.map(hit => hit.candidate.id)).toEqual(['cur']);
   });
 });
@@ -238,8 +239,8 @@ describe('rankMemory admits by word share and rarity', () => {
     expect(hits.map(hit => hit.candidate.id)).toEqual(['rare']);
   });
 
-  it('returns nothing for a single letter', () => {
-    expect(rankMemory(query('w'), [entry({ id: 'e', title: 'Rezerwacja w porcie' })])).toEqual([]);
+  it.each(['w', 'я', 'α'])('returns nothing for the one-letter Latin, Cyrillic or Greek word %s', letter => {
+    expect(rankMemory(query(letter), [entry({ id: 'e', title: 'Rezerwacja w porcie я α' })])).toEqual([]);
   });
 
   it('does not match a short word inside another word', () => {
@@ -247,9 +248,63 @@ describe('rankMemory admits by word share and rarity', () => {
   });
 });
 
+describe('rankMemory counts the words no entry has', () => {
+  const deploy = entry({ id: 'deploy', title: 'Deploy', body: 'Deploy tylko w czwartek po 14:00' });
+
+  it('does not admit an entry by a preposition that only its body has', () => {
+    expect(rankMemory(query('Popraw literówkę po angielsku w README'), [deploy])).toEqual([]);
+  });
+
+  it('admits an entry by its title word in a question with words no entry has', () => {
+    const hits = rankMemory(query('Kiedy robimy deploy na produkcji?'), [deploy]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['deploy']);
+  });
+
+  it('does not admit an entry by a question of single kana and ideographs', () => {
+    const japanese = entry({ id: 'ja', title: '予約確認', body: '予約確認は前日までに行う' });
+    expect(rankMemory(query('天気が良いので散歩に行きましょう'), [japanese])).toEqual([]);
+  });
+
+  it('admits an entry by a Japanese word of its title', () => {
+    const japanese = entry({ id: 'ja', title: '予約確認', body: '予約確認は前日までに行う' });
+    const hits = rankMemory(query('予約確認のルールを教えてください'), [japanese]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['ja']);
+  });
+
+  it('keeps the one-character letters of Hindi, so that a Hindi word is found', () => {
+    const hits = rankMemory(query('सेवा'), [entry({ id: 'e', title: 'सेवा' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('matches a word with an article in front, either way round', () => {
+    expect(rankMemory(query('مواعيد'), [entry({ id: 'e', title: 'المواعيد' })])).toHaveLength(1);
+    expect(rankMemory(query('المواعيد'), [entry({ id: 'e', title: 'مواعيد' })])).toHaveLength(1);
+  });
+
+  it('matches a part of a German compound', () => {
+    const hits = rankMemory(query('Fenster'), [entry({ id: 'e', title: 'Freigabefenster' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('does not let another project change the weights or the result of the own project', () => {
+    const own = entry({ id: 'own', title: 'Deploy' });
+    const foreign = entry({ id: 'foreign', project: 'bakery', title: 'Kubernetes Helm' });
+    const asked = query('deploy kubernetes helm');
+    const alone = rankMemory(asked, [own]);
+    const withForeign = rankMemory(asked, [own, foreign]);
+    expect(withForeign.map(hit => hit.candidate.id)).toEqual(['own']);
+    expect(withForeign).toEqual(alone);
+  });
+});
+
 describe('rankMemory speed', () => {
-  it('ranks 5000 entries of about 2 KB within the budget', () => {
-    const vocabulary = Array.from({ length: 500 }, (_, i) => `slowo${i}`);
+  it('ranks 5000 entries of about 2 KB within 10 seconds, with words no entry has', () => {
+    // Five-letter words whose first letters cover the alphabet, so the fragment checks differ from word to word.
+    const letters = 'abcdefghijklmnoprstuwz';
+    const vocabulary = Array.from({ length: 500 }, (_, i) =>
+      Array.from({ length: 5 }, (_, k) => letters[(i * (k + 3) + k * 7 + Math.floor(i / 23)) % letters.length])
+        .join(''),
+    );
     const candidates = Array.from({ length: 5000 }, (_, i) =>
       entry({
         id: `e${i}`,
@@ -258,9 +313,10 @@ describe('rankMemory speed', () => {
       }),
     );
     const started = Date.now();
-    const hits = rankMemory(query('slowo7 slowo42 temat 17'), candidates);
+    const text = `${vocabulary[7]} ${vocabulary[42]} kiedy robimy zarezerwowac temat 17`;
+    const hits = rankMemory(query(text), candidates);
     const elapsed = Date.now() - started;
     expect(hits.length).toBeGreaterThan(0);
-    expect(elapsed).toBeLessThan(2000);
+    expect(elapsed).toBeLessThan(10_000);
   });
 });

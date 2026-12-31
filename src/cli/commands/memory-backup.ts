@@ -35,8 +35,12 @@ export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Pro
   try {
     const options = { projectRoot: projectOf(scope), env: scope.env, now: scope.now };
     const result = scope.ifDue ? runMemoryBackupIfDue(options) : runMemoryBackup(options);
-    if (result === null) console.log('backup skipped: the newest snapshot is within the interval');
-    else console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
+    if (result === null) {
+      console.log('backup skipped: the newest snapshot is within the interval');
+      return 0;
+    }
+    console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
+    for (const item of result.skipped) console.error(`skipped: ${item}`);
     return 0;
   } catch (error) {
     console.error(`memory backup failed: ${errorMessage(error)}`);

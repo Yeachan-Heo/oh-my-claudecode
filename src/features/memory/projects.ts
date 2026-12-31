@@ -4,25 +4,27 @@
  * is written under a file lock and atomically with mode 0600, and is never overwritten when it cannot be read.
  *
  * Identity: an entry is one repository storage. Its anchor is the inode and creation time of the git common directory, or of
- * the directory itself outside git. Checkouts of one storage (the main checkout and its worktrees) are the entry's paths and
- * share its consent. Two clones are two storages, so each has its own consent, even when they share a project identifier.
- * The identifier is only a label. It is read from user-editable files and never proves identity.
+ * the directory itself outside git, with the real path where it was last seen. Checkouts of one storage (the main checkout and
+ * its worktrees) are the entry's paths and share its consent. Two clones are two storages, so each has its own consent, even
+ * when they share a project identifier. The identifier is only a label. It is read from user-editable files and never proves
+ * identity.
  *
  * Matching a directory: its storage must have the anchor of an entry. A recorded checkout path counts only while the directory
  * at that path still has the inode and creation time recorded for it. A moved checkout keeps its consent under the new path,
- * and a checkout that no longer exists is dropped from the entry. A path recorded by another entry is a conflict, and the
- * directory is refused until that entry is removed.
+ * and a checkout that no longer exists is dropped from the entry. A path recorded by another entry leaves that entry when another
+ * storage stands there now (git init, a new clone): the new storage starts without consent. A copy is refused: a storage still
+ * alive at its recorded path, or a linked worktree whose git link names another checkout that still exists.
  *
  * Consent is set and read per directory through resolveProject and grantProjectConsent. Removal goes by identifier.
  * Other stores key their records by projectStorageKey, which comes from the anchor and never from the identifier.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-import { getGitTopLevel, getProjectIdentifier } from '../../lib/worktree-paths.js';
+import { findGitMetadataDir, getGitTopLevel, getProjectIdentifier } from '../../lib/worktree-paths.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 
 /** Inode and creation time of a directory, as decimal strings. Neither is ever 0. */
@@ -36,13 +38,19 @@ export interface ProjectPath extends DirIdentity {
   readonly path: string;
 }
 
+/** A repository storage: its identity and the real path where it was last seen. */
+export interface StorageAnchor extends DirIdentity {
+  /** Real path of the storage: the git common directory, or the directory itself outside git. */
+  readonly path: string;
+}
+
 export interface ProjectEntry {
   /** Project identifier. Clones of one repository share it; consent does not follow it. */
   readonly id: string;
   readonly name: string;
   readonly consent: boolean;
   /** Identity of the repository storage: the git common directory, or the directory itself outside git. */
-  readonly anchor: DirIdentity;
+  readonly anchor: StorageAnchor;
   /** Checkouts of this storage: the main checkout and its worktrees. */
   readonly paths: readonly ProjectPath[];
 }
@@ -62,13 +70,14 @@ export class ProjectRegistryError extends Error {
 
 const DECIMAL = /^[1-9]\d*$/;
 const identitySchema = z.object({ ino: z.string().regex(DECIMAL), birthNs: z.string().regex(DECIMAL) });
+const absolutePath = z.string().refine(isAbsolute, 'path must be absolute');
 
 const entrySchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   consent: z.boolean(),
-  anchor: identitySchema,
-  paths: z.array(identitySchema.extend({ path: z.string().refine(isAbsolute, 'path must be absolute') })),
+  anchor: identitySchema.extend({ path: absolutePath }),
+  paths: z.array(identitySchema.extend({ path: absolutePath })),
 });
 
 const registrySchema = z
@@ -92,7 +101,7 @@ interface ProjectDirectory {
   readonly id: string;
   readonly name: string;
   readonly identity: DirIdentity;
-  readonly anchor: DirIdentity;
+  readonly anchor: StorageAnchor;
 }
 
 function sameIdentity(a: DirIdentity, b: DirIdentity): boolean {
@@ -110,23 +119,72 @@ function identityOf(directory: string): DirIdentity | null {
   }
 }
 
-// The identity of the git common directory of a checkout, or null when git cannot report it.
-function commonDirIdentity(root: string): DirIdentity | null {
+// True when the directory at `path` still has the identity recorded for it.
+function stillAt(path: string, identity: DirIdentity): boolean {
+  const now = identityOf(path);
+  return now !== null && sameIdentity(now, identity);
+}
+
+// Git reads its repository from these variables before the current directory. A git hook exports them for its own checkout,
+// so they would name that checkout here.
+const GIT_REPOSITORY_ENV = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+] as const;
+
+// Runs `run` without the variables above, and restores them afterwards. Used for every git question about a directory.
+function withoutGitRepositoryEnv<T>(run: () => T): T {
+  const saved = GIT_REPOSITORY_ENV.map((key) => [key, process.env[key]] as const);
+  for (const key of GIT_REPOSITORY_ENV) delete process.env[key];
   try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    return run();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value !== undefined) process.env[key] = value;
+    }
+  }
+}
+
+// Git's common directory and git directory of a checkout, as absolute paths, or null when git cannot report them.
+// Only `--git-common-dir` is used, without `--path-format`, which git before 2.31 does not know. Its relative output is resolved here.
+function gitDirectories(root: string): { commonDir: string; gitDir: string } | null {
+  try {
+    const [commonDir, gitDir] = execFileSync('git', ['rev-parse', '--git-common-dir', '--git-dir'], {
       cwd: root,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       timeout: 5000,
-    }).trim();
-    return identityOf(realpathSync.native(commonDir));
+    })
+      .split('\n')
+      .map((line) => line.trim());
+    if (!commonDir || !gitDir) return null;
+    return { commonDir: realpathSync.native(resolve(root, commonDir)), gitDir: resolve(root, gitDir) };
   } catch {
     return null;
   }
 }
 
-// Identifies the project a directory belongs to. Refuses a directory that does not exist or whose identity cannot be read.
+// A linked worktree names its checkout in `<git-dir>/gitdir`. When that checkout still exists, this directory is a copy of it.
+// A name that no longer exists is a moved worktree, whose checkout keeps its consent.
+function isWorktreeCopy(root: string, gitDir: string): boolean {
+  let link: string;
+  try {
+    link = readFileSync(join(gitDir, 'gitdir'), 'utf8').trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw new ProjectRegistryError(`git worktree link cannot be read: ${gitDir}`, { cause: error });
+  }
+  const target = resolve(gitDir, link);
+  if (!existsSync(target)) return false;
+  return realpathSync.native(target) !== realpathSync.native(join(root, '.git'));
+}
+
+// Identifies the project a directory belongs to. Refuses a directory that does not exist, whose identity cannot be read,
+// whose git metadata git cannot use, or that is a copy of a linked worktree.
 function projectDirectory(directory: string): ProjectDirectory {
   let real: string;
   try {
@@ -137,44 +195,62 @@ function projectDirectory(directory: string): ProjectDirectory {
   if (!statSync(real).isDirectory()) {
     throw new ProjectRegistryError(`project path is not a directory: ${directory}`);
   }
-  const top = getGitTopLevel(real);
-  const root = realpathSync.native(top ?? real);
-  const identity = identityOf(root);
-  const anchor = top === null ? identity : commonDirIdentity(root);
-  if (identity === null || anchor === null) {
-    throw new ProjectRegistryError(`project directory identity cannot be read: ${root}`);
-  }
-  return { root, id: getProjectIdentifier(root), name: basename(root) || root, identity, anchor };
+  return withoutGitRepositoryEnv(() => {
+    const top = getGitTopLevel(real);
+    const root = realpathSync.native(top ?? real);
+    const dirs = top === null ? null : gitDirectories(root);
+    // Metadata that git cannot use must not make the directory a plain one, or the wrong storage would be recorded.
+    if (top === null ? findGitMetadataDir(real) !== null : dirs === null) {
+      throw new ProjectRegistryError(`git repository cannot be identified; nothing is registered: ${root}`);
+    }
+    if (dirs !== null && isWorktreeCopy(root, dirs.gitDir)) {
+      throw new ProjectRegistryError(`linked worktree is a copy of a checkout that still exists; refused: ${root}`);
+    }
+    const storagePath = dirs?.commonDir ?? root;
+    const identity = identityOf(root);
+    const storage = identityOf(storagePath);
+    if (identity === null || storage === null) {
+      throw new ProjectRegistryError(`project directory identity cannot be read: ${root}`);
+    }
+    return {
+      root,
+      id: getProjectIdentifier(root),
+      name: basename(root) || root,
+      identity,
+      anchor: { ...storage, path: storagePath },
+    };
+  });
 }
 
-type Lookup =
-  | { readonly kind: 'new' }
-  | { readonly kind: 'found'; readonly index: number }
-  | { readonly kind: 'conflict' };
-
-function lookup(projects: readonly ProjectEntry[], directory: ProjectDirectory): Lookup {
+// The index of the entry whose storage is this directory's storage, or -1. A storage that is still alive at the path its entry
+// recorded was not moved but copied, so that copy is refused.
+function ownerIndex(projects: readonly ProjectEntry[], directory: ProjectDirectory): number {
   const index = projects.findIndex((project) => sameIdentity(project.anchor, directory.anchor));
-  // Another entry that still records this path means a different directory stands here, so it is not refused silently.
-  const claimed = projects.some(
-    (project, i) => i !== index && project.paths.some((checkout) => checkout.path === directory.root),
-  );
-  if (claimed) return { kind: 'conflict' };
-  return index === -1 ? { kind: 'new' } : { kind: 'found', index };
+  if (index !== -1) {
+    const { anchor } = projects[index];
+    if (anchor.path !== directory.anchor.path && stillAt(anchor.path, anchor)) {
+      throw new ProjectRegistryError(
+        `the storage of this directory is still at ${anchor.path}; this copy is refused: ${directory.root}`,
+      );
+    }
+  }
+  return index;
 }
 
 // A checkout still counts only while its directory has the identity recorded for it.
 function isLive(checkout: ProjectPath): boolean {
-  const now = identityOf(checkout.path);
-  return now !== null && sameIdentity(now, checkout);
+  return stillAt(checkout.path, checkout);
 }
 
-// The entry with this directory as a checkout. A project with no live checkout left has moved, so it takes the new name.
+// The entry with this directory as a checkout. A project with no live checkout left has moved, so it takes the new name
+// and the new storage path.
 function withCheckout(project: ProjectEntry, directory: ProjectDirectory): ProjectEntry {
   const moved = project.paths.every((checkout) => !isLive(checkout));
   const kept = project.paths.filter((checkout) => checkout.path !== directory.root && isLive(checkout));
   return {
     ...project,
     name: moved ? directory.name : project.name,
+    anchor: directory.anchor,
     paths: [...kept, { path: directory.root, ...directory.identity }],
   };
 }
@@ -225,14 +301,16 @@ function mutateRegistry<T>(mutate: (registry: ProjectRegistry) => T): T {
 }
 
 // Records the directory as a checkout of its entry, creating the entry without consent when it is new. Returns the index.
+// A recorded path names one checkout. When another storage stands there now, the path leaves its old entry, and that entry
+// goes once no checkout is left, so the new storage starts without consent.
 function place(registry: ProjectRegistry, directory: ProjectDirectory): number {
-  const found = lookup(registry.projects, directory);
-  if (found.kind === 'conflict') {
-    throw new ProjectRegistryError(
-      `the registry holds another directory at ${directory.root}; remove that entry first`,
-    );
-  }
-  if (found.kind === 'new') {
+  registry.projects = registry.projects.flatMap((project) => {
+    if (sameIdentity(project.anchor, directory.anchor)) return [project];
+    const paths = project.paths.filter((checkout) => checkout.path !== directory.root);
+    return paths.length === 0 ? [] : [{ ...project, paths }];
+  });
+  const index = ownerIndex(registry.projects, directory);
+  if (index === -1) {
     registry.projects.push({
       id: directory.id,
       name: directory.name,
@@ -242,8 +320,8 @@ function place(registry: ProjectRegistry, directory: ProjectDirectory): number {
     });
     return registry.projects.length - 1;
   }
-  registry.projects[found.index] = withCheckout(registry.projects[found.index], directory);
-  return found.index;
+  registry.projects[index] = withCheckout(registry.projects[index], directory);
+  return index;
 }
 
 /** Registers the project a directory belongs to, without consent. A known checkout returns its entry. */
@@ -252,12 +330,15 @@ export function registerProject(directory: string): ProjectEntry {
   return mutateRegistry((registry) => registry.projects[place(registry, project)]);
 }
 
-/** The entry that applies to a directory, or null when the directory is not registered or its path belongs to another directory. */
+/**
+ * The entry that applies to a directory, or null when the directory's storage is not registered.
+ * Throws ProjectRegistryError when the directory is refused, for example as a copy of a checkout that still exists.
+ */
 export function resolveProject(directory: string): ProjectEntry | null {
   const project = projectDirectory(directory);
   const projects = readRegistry().projects;
-  const found = lookup(projects, project);
-  return found.kind === 'found' ? withCheckout(projects[found.index], project) : null;
+  const index = ownerIndex(projects, project);
+  return index === -1 ? null : withCheckout(projects[index], project);
 }
 
 /**

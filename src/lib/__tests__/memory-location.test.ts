@@ -6,7 +6,12 @@ import { join, parse } from 'path';
 import { resolveMemoryLocation } from '../memory-location.js';
 
 // The memory location of a directory: its project root and the .omc that holds its wiki. Two folders that are no
-// repository get two roots; a home directory or a filesystem root is refused; the shared ~/.omc is never a project.
+// repository get two roots; a linked worktree gets the memory of its repository; a home directory or a filesystem root
+// is refused; the shared ~/.omc is never a project.
+function git(cwd: string, ...args: string[]): void {
+  execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd });
+}
+
 describe('resolveMemoryLocation', () => {
   let base: string;
   let previousHome: string | undefined;
@@ -51,6 +56,50 @@ describe('resolveMemoryLocation', () => {
     setHome(join(base, 'home'));
 
     expect(resolveMemoryLocation(sub, env)).toEqual({ ok: true, projectRoot: repo, omcRoot: join(repo, '.omc'), sharedLegacy: null });
+  });
+
+  it('gives a linked worktree the memory of its main worktree, from the worktree and its subdirectories', () => {
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const worktree = join(base, 'worktree');
+    git(repo, 'worktree', 'add', '-q', worktree, '-b', 'feature');
+    mkdirSync(join(worktree, 'src'));
+    setHome(join(base, 'home'));
+
+    const expected = { ok: true, projectRoot: repo, omcRoot: join(repo, '.omc'), sharedLegacy: null };
+    expect(resolveMemoryLocation(worktree, env)).toEqual(expected);
+    expect(resolveMemoryLocation(join(worktree, 'src'), env)).toEqual(expected);
+  });
+
+  it('gives a linked worktree of a bare repository the bare repository, which holds every worktree', () => {
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const bare = join(base, 'repo.git');
+    execFileSync('git', ['clone', '-q', '--bare', repo, bare]);
+    const worktree = join(base, 'worktree');
+    git(bare, 'worktree', 'add', '-q', worktree, '-b', 'feature');
+    setHome(join(base, 'home'));
+
+    expect(resolveMemoryLocation(worktree, env)).toEqual({ ok: true, projectRoot: bare, omcRoot: join(bare, '.omc'), sharedLegacy: null });
+  });
+
+  it('keeps a submodule as its own project, not its superproject', () => {
+    const origin = join(base, 'origin');
+    mkdirSync(origin);
+    git(origin, 'init', '-q');
+    git(origin, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const superproject = join(base, 'super');
+    mkdirSync(superproject);
+    git(superproject, 'init', '-q');
+    git(superproject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', origin, 'sub');
+    const sub = join(superproject, 'sub');
+    setHome(join(base, 'home'));
+
+    expect(resolveMemoryLocation(sub, env)).toEqual({ ok: true, projectRoot: sub, omcRoot: join(sub, '.omc'), sharedLegacy: null });
   });
 
   it('refuses the home directory', () => {

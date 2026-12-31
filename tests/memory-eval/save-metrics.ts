@@ -19,8 +19,8 @@ export interface SaveScore {
   /** Expected saves that were not made. */
   missed: number;
   /**
-   * Saves that are not correct: a decision no conversation expects (a rejected or undecided idea), a repeat of a
-   * decision already saved, or a save whose replacement link differs from the expected one.
+   * Saves that are not correct: a decision no conversation expects (a rejected or undecided idea), a save beyond the
+   * one that counts as saved for a decision, or a save whose replacement link differs from the expected one.
    */
   wrong: number;
   /**
@@ -29,25 +29,30 @@ export interface SaveScore {
   silentReplacements: number;
 }
 
-/** Scores the saves a model made against the expected saves. */
+/**
+ * Scores the saves a model made against the expected saves. The order of the saves does not change the score.
+ */
 export function scoreSaves(expected: readonly SaveRecord[], actual: readonly SaveRecord[]): SaveScore {
   const expectedById = new Map(expected.map(save => [save.decision, save] as const));
-  const seen = new Set<string>();
-  const score: SaveScore = { saved: 0, missed: 0, wrong: 0, silentReplacements: 0 };
+  const made = new Set<string>();
+  const saved = new Set<string>();
+  let silentReplacements = 0;
 
   for (const save of actual) {
     const wanted = expectedById.get(save.decision);
-    if (save.replaces !== undefined && save.replaces !== wanted?.replaces) score.silentReplacements++;
+    if (save.replaces !== undefined && save.replaces !== wanted?.replaces) silentReplacements++;
+    if (wanted === undefined) continue;
 
-    if (wanted === undefined || seen.has(save.decision)) {
-      score.wrong++;
-      continue;
-    }
-    seen.add(save.decision);
-    if (save.replaces === wanted.replaces) score.saved++;
-    else score.wrong++;
+    made.add(save.decision);
+    if (save.replaces === wanted.replaces) saved.add(save.decision);
   }
 
-  score.missed = expected.filter(save => !seen.has(save.decision)).length;
-  return score;
+  // An expected decision counts as saved once, when any of its saves has the expected replacement link.
+  // Every other save is wrong.
+  return {
+    saved: saved.size,
+    missed: expected.filter(save => !made.has(save.decision)).length,
+    wrong: actual.length - saved.size,
+    silentReplacements,
+  };
 }

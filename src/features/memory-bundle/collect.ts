@@ -13,7 +13,8 @@ import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
-import { getOmcRoot, getWorktreeNotepadPath, OmcPaths } from '../../lib/worktree-paths.js';
+import { getNotepadPath } from '../../hooks/notepad/index.js';
+import { getOmcRoot, OmcPaths } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   eventsDbPath,
@@ -259,8 +260,31 @@ function skillElements(projectRoot: string, skipped: string[], unreadable: strin
   return elements;
 }
 
-function notepadElement(projectRoot: string, unreadable: string[] | undefined): BundleElement | null {
-  const path = getWorktreeNotepadPath(projectRoot);
+/** The prefix getNotepadPath puts before the reason its memory location is refused. */
+const REFUSED_PREFIX = 'Memory location refused: ';
+
+/**
+ * The notepad file of a project, or the reason its memory location is refused (under OMC_MEMORY=1 a home directory or a filesystem root has
+ * no notepad). Any other error is thrown.
+ */
+export function notepadFileOf(projectRoot: string): { path: string } | { refusal: string } {
+  try {
+    return { path: getNotepadPath(projectRoot) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith(REFUSED_PREFIX)) return { refusal: message.slice(REFUSED_PREFIX.length) };
+    throw error;
+  }
+}
+
+/** The notepad, or none when it does not exist. A refused memory location leaves it out with a note in `skipped`, and the rest of the bundle goes on. */
+function notepadElement(projectRoot: string, skipped: string[], unreadable: string[] | undefined): BundleElement | null {
+  const file = notepadFileOf(projectRoot);
+  if ('refusal' in file) {
+    skipped.push(`notepad: ${file.refusal}; the notepad is left out`);
+    return null;
+  }
+  const path = file.path;
   if (!existsSync(path)) return null;
   const body = readTextOf(path, 'notepad', unreadable);
   return body === undefined ? null : { kind: 'notepad', id: 'notepad', updated: fileTime(path), body, meta: {} };
@@ -319,12 +343,13 @@ export function maskElement(element: BundleElement): BundleElement {
 export async function collectElements(projectRoot: string, options: CollectOptions = {}): Promise<BundleElement[]> {
   const memory = await loadProjectMemory(projectRoot);
   const pages = await readAllPages(projectRoot);
-  const notepad = notepadElement(projectRoot, options.unreadable);
+  const skipped = options.skipped ?? [];
+  const notepad = notepadElement(projectRoot, skipped, options.unreadable);
   const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
     ...pages.map(wikiElement),
-    ...skillElements(projectRoot, options.skipped ?? [], options.unreadable),
+    ...skillElements(projectRoot, skipped, options.unreadable),
     ...(notepad ? [notepad] : []),
     ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
   ];

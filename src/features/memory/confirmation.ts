@@ -1,6 +1,6 @@
 /**
  * Remember-request signs: a one-time mark that the user asked to remember something in a session of a project. The prompt
- * decides whether the mark is made, and its text is never stored. A mark holds the project storage key, the session identifier
+ * decides whether the mark is made or ended, and its text is never stored. A mark holds the project storage key, the session identifier
  * and the time it was made. Clones with one identifier have different storage keys, so a mark never crosses between them. The
  * next save in the same session consumes it, and it expires after SIGN_LIFETIME_MS. Without a session there is no mark, so the
  * save waits for an explicit approval. The file is in the global OMC state, is written under a file lock and atomically with
@@ -37,16 +37,29 @@ export class UserRequestError extends Error {
 
 const SIGN_LIFETIME_MS = 30 * 60 * 1000;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
-// The first line of a prompt is the marker `omc: remember`, or starts with a remember word of en, pl, de, es, tr, ar, ja or zh.
-// Anything else, including a remember word later in the text, makes no mark: the entry then waits for an explicit approval.
+// The first line of a prompt is the marker `omc: remember`, or a remember request of en, pl, de, es, tr, ar, ja or zh. Any other
+// prompt makes no mark and ends the mark of its session: a mark holds only for the turn of its request. A question mark anywhere
+// in the first line makes it a question, not a request.
 // Spaced languages end a word at a letter boundary. Japanese and Chinese have no spaces, so their forms are listed: a Chinese
-// form is not a request when the past, question or modifier particle follows; a Japanese form may not be followed by kana or kanji.
+// form is a request only before a referent (这, 那, 它, 一下, 吧) or the end of the line; a Japanese form may not be followed by
+// kana or kanji. Turkish and Japanese put the verb last, so their forms also count at the end of the first line.
 const MARKER_LINE = /^omc:\s*remember(?!\p{L})/iu;
-const REMEMBER_START =
-  /^(?:remember|zapamiętaj|zapamietaj|pamiętaj|pamietaj|merk dir|merke dir|merken sie sich|recuerda|recuerde|acuérdate|hatırla|hatirla|hatırlayın|hatirlayin|تذكر|تذكري|تذكروا)(?!\p{L})|^(?:请|帮我)?记住(?![了过的吗么呢])|^(?:覚えておいてください|覚えておいてね|覚えておいて|覚えてください|覚えてね|覚えてて|覚えといて|覚えて)(?![\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}])/iu;
-// Arabic vowel marks and tatweel do not change a word, so they are removed before matching. A question ends with a question mark.
+// A polite word of eight languages may come before the remember word, with spaces or punctuation between.
+const POLITE = String.raw`(?:(?:please|proszę|bitte|por favor|lütfen|من فضلك|请|帮我|お願い(?:します)?)[\s,，、]*)?`;
+// English "remember" is a request only before this, that, it and similar words, before a colon or at the end of the line:
+// "remember me" and "remember-me" are not.
+const EN_REMEMBER = String.raw`remember(?=\s+(?:this|that|these|those|it|the|to|about)(?!\p{L})|\s*:|$)`;
+const SPACED_REMEMBER = String.raw`(?:zapamiętaj|zapamietaj|pamiętaj|pamietaj|merk dir|merke dir|merken sie sich|recuerda|recuerde|acuérdate|hatırla|hatirla|hatırlayın|hatirlayin|تذكر|تذكري|تذكروا)(?!\p{L})`;
+const ZH_REMEMBER = String.raw`记住(?=这|那|它|一下|吧|$)(?!.*[了吗么呢]$)`;
+const JA_FORMS = String.raw`覚えておいてください|覚えておいてね|覚えておいて|覚えてください|覚えてね|覚えてて|覚えといて|覚えて`;
+const REMEMBER_START = new RegExp(
+  String.raw`^${POLITE}(?:${EN_REMEMBER}|${SPACED_REMEMBER}|${ZH_REMEMBER}|(?:${JA_FORMS})(?![\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]))`,
+  'iu',
+);
+const REMEMBER_END = new RegExp(String.raw`(?:^|\s)(?:hatırla|hatirla|hatırlayın|hatirlayin)$|(?:${JA_FORMS})$`, 'iu');
+// Arabic vowel marks and tatweel do not change a word, so they are removed before matching.
 const ARABIC_MARKS = /[\u0640\u064B-\u065F\u0670]/g;
-const QUESTION_END = /[?？؟]$/u;
+const QUESTION_MARK = /[?？؟]/u;
 
 const requestSchema = z.object({
   storageKey: z.string().min(1),
@@ -66,7 +79,8 @@ export function userRequestStorePath(): string {
 function isRememberRequest(prompt: string): boolean {
   const firstLine = (prompt.split(/\r?\n/, 1)[0] ?? '').normalize('NFC').replace(ARABIC_MARKS, '').trim();
   if (MARKER_LINE.test(firstLine)) return true;
-  return !QUESTION_END.test(firstLine) && REMEMBER_START.test(firstLine);
+  if (QUESTION_MARK.test(firstLine)) return false;
+  return REMEMBER_START.test(firstLine) || REMEMBER_END.test(firstLine);
 }
 
 function readStore(): UserRequestStore {
@@ -111,23 +125,40 @@ function isLive(request: UserRequest, now: number): boolean {
   return age >= 0 && age < SIGN_LIFETIME_MS;
 }
 
+// Removes the mark of the storage key and session from the store, and the expired marks.
+function dropMark(store: UserRequestStore, storageKey: string, sessionId: string, now: number): void {
+  store.requests = store.requests.filter(
+    (request) => isLive(request, now) && (request.storageKey !== storageKey || request.sessionId !== sessionId),
+  );
+}
+
 /**
- * Makes the mark for the project of the directory and session when the prompt asks to remember. Returns false, and writes
- * nothing, when there is no valid session or the prompt is not such a request. Replaces an earlier mark of the same session.
- * Registers the project without consent when it is new. The prompt text is not stored.
+ * Makes the mark for the project of the directory and session when the prompt asks to remember. A prompt that is not such a
+ * request ends the mark of that session and project, and returns false. Returns false, and writes nothing, when there is no
+ * valid session. Replaces an earlier mark of the same session. Registers the project without consent when it is new. The prompt
+ * text is not stored.
  */
 export function recordUserRequest(root: string, sessionId: string | undefined, prompt: string): boolean {
   if (sessionId === undefined || !SESSION_ID_PATTERN.test(sessionId)) return false;
-  if (!isRememberRequest(prompt)) return false;
+  if (!isRememberRequest(prompt)) {
+    endMark(root, sessionId);
+    return false;
+  }
   const storageKey = projectStorageKey(registerProject(root));
   return mutateStore((store) => {
     const now = Date.now();
-    store.requests = store.requests.filter(
-      (request) => isLive(request, now) && (request.storageKey !== storageKey || request.sessionId !== sessionId),
-    );
+    dropMark(store, storageKey, sessionId, now);
     store.requests.push({ storageKey, sessionId, createdAt: new Date(now).toISOString() });
     return true;
   });
+}
+
+// Ends the mark of the project of the directory and session. An unregistered project has no mark, so the store is not written.
+function endMark(root: string, sessionId: string): void {
+  const project = resolveProject(root);
+  if (project === null) return;
+  const storageKey = projectStorageKey(project);
+  mutateStore((store) => dropMark(store, storageKey, sessionId, Date.now()));
 }
 
 /**

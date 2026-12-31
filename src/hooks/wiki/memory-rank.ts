@@ -21,8 +21,18 @@ const FRAGMENT_FACTOR = 0.5;
  */
 const FRAGMENT_MIN_SHARE = 0.5;
 /**
- * Share of the query's word weight that an entry must match to be returned. A word weighs by its rarity among the
- * entries in force (see rankMemory). Starting value; the measurement sets it.
+ * Weight of a query word that no entry of the current project, team or library has (see rankMemory). Starting value;
+ * the measurement sets it.
+ */
+const ABSENT_WORD_WEIGHT = 1.2;
+/**
+ * A query word found in a title, alias or tag admits its entry on its own when it weighs at least this much: a word in
+ * at most two thirds of the entries that set the weights. Starting value; the measurement sets it.
+ */
+const HEAD_WORD_MIN_WEIGHT = 1.5;
+/**
+ * Share of the query's word weight that an entry must match to be returned, unless a title, alias or tag word admits it
+ * (see rankMemory). Starting value; the measurement sets it.
  */
 const WORD_SHARE_MIN = 0.5;
 /** The same share for an entry from another project. Starting value; the measurement sets it. */
@@ -38,6 +48,11 @@ const DAY_MS = 86_400_000;
 const CJK_CHAR = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
 /** A CJK run, or a letter and digit run with no CJK character. Same pattern as memory-index.ts. */
 const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{N}])+/gu;
+/**
+ * A one-character query term that is kept: a letter outside Latin, Greek and Cyrillic (Hindi, Thai and Tamil letters, CJK
+ * characters). A one-letter Latin, Greek or Cyrillic word is a preposition or an article, and it finds only noise.
+ */
+const KEPT_SINGLE_CHAR = /^(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L}$/u;
 
 export type MemoryRankScope = 'project' | 'team' | 'global';
 /** Notes and the notepad are working entries: their order score falls with age. Wiki pages never lose score with age. */
@@ -46,6 +61,8 @@ export type MemoryRankGroup = 'project' | 'team' | 'global' | 'other' | 'session
 
 /** Result order of the groups: current project, team, global library, other projects, session evidence. */
 const GROUP_ORDER: readonly MemoryRankGroup[] = ['project', 'team', 'global', 'other', 'session'];
+/** The groups whose entries set the word weights. Another project's entries and the session evidence never do. */
+const WEIGHING_GROUPS: readonly MemoryRankGroup[] = ['project', 'team', 'global'];
 
 export interface MemoryRankCandidate {
   id: string;
@@ -143,25 +160,39 @@ interface QueryTerm {
 }
 
 /**
- * Query terms: the unique search tokens. A single non-CJK character is not a term: in most languages it is a
- * preposition or an article, and it finds only noise.
+ * Query terms: the unique search tokens. A one-character token is a term only when KEPT_SINGLE_CHAR keeps it.
  */
 function queryTermsOf(text: string): QueryTerm[] {
-  const texts = [...new Set(searchTokens(text))].filter(term => CJK_CHAR.test(term) || Array.from(term).length > 1);
+  const texts = [...new Set(searchTokens(text))].filter(
+    term => Array.from(term).length > 1 || KEPT_SINGLE_CHAR.test(term),
+  );
   return texts.map(term => ({ text: term, grams: gramsOf(term) }));
 }
 
-/** The folded words of one field, all of its texts together, with the field weight. */
+/**
+ * A term that may admit an entry. A single kana, syllable or ideograph is a word part too common to admit an entry on
+ * its own: it adds to the total of the query, never to an entry's share.
+ */
+function admits(term: string): boolean {
+  return Array.from(term).length > 1 || !CJK_CHAR.test(term);
+}
+
+/** The folded words of one field, all of its texts together, with the field weight. `head` is a title, alias or tag. */
 interface Field {
   weight: number;
   words: Set<string>;
+  head: boolean;
 }
 
-/** One query term found in an entry: the best field value, and whether a word matched exactly. */
+/**
+ * One query term found in an entry: the best field value, whether a word matched exactly, and whether a title, alias or
+ * tag word matched.
+ */
 interface TermMatch {
   term: string;
   value: number;
   exact: boolean;
+  head: boolean;
 }
 
 /** Trigrams of a word as a set, memoized for one query: the same words repeat across entries. */
@@ -175,16 +206,17 @@ function gramSetOf(word: string, cache: Map<string, Set<string>>): Set<string> {
 }
 
 /**
- * A fragment match is one word that starts with the term's first trigram and shares enough of the term's trigrams.
- * Each word is compared alone, never with the other words of its field. The anchor at the start keeps an inner
- * substring such as `the` in `other` from matching.
+ * A fragment match is one word that shares enough of the term's trigrams. Each word is compared alone, never with the
+ * other words of its field. A term of one trigram must start the word, so that `the` does not match inside `other`; a
+ * longer term matches anywhere in the word, so that a compound (Freigabefenster) and a word with an article in front
+ * (Arabic al-) still match.
  */
 function hasFragment(grams: readonly string[], words: ReadonlySet<string>, cache: Map<string, Set<string>>): boolean {
   const first = grams[0];
   if (first === undefined) return false;
   const need = Math.max(Math.min(2, grams.length), FRAGMENT_MIN_SHARE * grams.length);
   for (const word of words) {
-    if (!word.startsWith(first)) continue;
+    if (grams.length === 1 && !word.startsWith(first)) continue;
     const own = gramSetOf(word, cache);
     let shared = 0;
     for (const gram of grams) if (own.has(gram)) shared++;
@@ -195,17 +227,16 @@ function hasFragment(grams: readonly string[], words: ReadonlySet<string>, cache
 
 /** The best match of a term in the fields of an entry, or null when no field matches it. */
 function matchTerm(term: QueryTerm, fields: readonly Field[], cache: Map<string, Set<string>>): TermMatch | null {
-  let best: TermMatch | null = null;
+  let best: { value: number; exact: boolean } | null = null;
+  let head = false;
   for (const field of fields) {
-    let found: TermMatch | null = null;
-    if (field.words.has(term.text)) {
-      found = { term: term.text, value: field.weight, exact: true };
-    } else if (term.grams.length > 0 && hasFragment(term.grams, field.words, cache)) {
-      found = { term: term.text, value: field.weight * FRAGMENT_FACTOR, exact: false };
-    }
-    if (found !== null && (best === null || found.value > best.value)) best = found;
+    const exact = field.words.has(term.text);
+    if (!exact && !hasFragment(term.grams, field.words, cache)) continue;
+    head = head || field.head;
+    const value = field.weight * (exact ? 1 : FRAGMENT_FACTOR);
+    if (best === null || value > best.value) best = { value, exact };
   }
-  return best;
+  return best === null ? null : { term: term.text, value: best.value, exact: best.exact, head };
 }
 
 function wordsOf(texts: readonly string[]): Set<string> {
@@ -224,10 +255,10 @@ function fieldsOf(candidate: MemoryRankCandidate): { fields: Field[]; key: strin
   const body = searchTokens(candidate.body);
   return {
     fields: [
-      { weight: TITLE_WEIGHT, words: wordsOf([candidate.title]) },
-      { weight: ALIAS_WEIGHT, words: wordsOf(candidate.aliases) },
-      { weight: TAG_WEIGHT, words: wordsOf(candidate.tags) },
-      { weight: BODY_WEIGHT, words: new Set(body) },
+      { weight: TITLE_WEIGHT, words: wordsOf([candidate.title]), head: true },
+      { weight: ALIAS_WEIGHT, words: wordsOf(candidate.aliases), head: true },
+      { weight: TAG_WEIGHT, words: wordsOf(candidate.tags), head: true },
+      { weight: BODY_WEIGHT, words: new Set(body), head: false },
     ],
     key: body.length === 0 ? `id:${candidate.id}` : `body:${body.join(' ')}`,
   };
@@ -300,9 +331,11 @@ interface Row {
  * for a query with no words.
  *
  * Which entries are returned is decided by the word share: the weight of the query terms an entry matches, divided by
- * the weight of all query terms that some entry in force has. A term weighs `(entries + 1) / entries that have it`,
- * so a word found in few entries outweighs a word found in many, and a term no entry in force has adds nothing. The
- * field weights and the age only order the hits. A replaced entry is returned only for a date before its replacement.
+ * the weight of all query terms, including those no entry has. A term weighs `(entries + 1) / entries that have it`,
+ * counting only the entries of the current project, team and library, so another project's entries never change it. A
+ * term none of them has weighs ABSENT_WORD_WEIGHT, so it lowers the share of every entry. An entry is also returned
+ * when a title, alias or tag word of it weighs at least HEAD_WORD_MIN_WEIGHT. The field weights and the age only order
+ * the hits. A replaced entry is returned only for a date before its replacement.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {
   const terms = queryTermsOf(query.text);
@@ -323,34 +356,40 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   }
 
   const docs = new Map<string, number>();
+  let weighing = 0;
   for (const row of rows) {
+    if (!WEIGHING_GROUPS.includes(row.group)) continue;
+    weighing++;
     for (const match of row.matches) docs.set(match.term, (docs.get(match.term) ?? 0) + 1);
   }
   const weights = new Map<string, number>();
   let total = 0;
-  for (const [term, count] of docs) {
-    const weight = (rows.length + 1) / count;
-    weights.set(term, weight);
+  for (const term of terms) {
+    const count = docs.get(term.text) ?? 0;
+    const weight = count === 0 ? ABSENT_WORD_WEIGHT : (weighing + 1) / count;
+    weights.set(term.text, weight);
     total += weight;
   }
-  if (total === 0) return [];
 
   const pairs: Array<{ hit: MemoryRankHit; key: string }> = [];
   for (const row of rows) {
     let matched = 0;
     let ordered = 0;
+    let head = false;
     const words: string[] = [];
     const fragments: string[] = [];
     for (const match of row.matches) {
-      const weight = weights.get(match.term) ?? 0;
-      matched += weight;
+      const weight = weights.get(match.term) ?? ABSENT_WORD_WEIGHT;
+      if (admits(match.term)) {
+        matched += weight;
+        if (match.head && weight >= HEAD_WORD_MIN_WEIGHT) head = true;
+      }
       ordered += weight * match.value;
       (match.exact ? words : fragments).push(match.term);
     }
-    if (matched === 0) continue;
-    const minShare = row.group === 'other' ? OTHER_PROJECT_WORD_SHARE_MIN : WORD_SHARE_MIN;
-    // Written as a negated comparison so that a NaN share is rejected.
-    if (!(matched / total >= minShare)) continue;
+    const share = matched / total;
+    const admitted = row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN;
+    if (!admitted) continue;
     pairs.push({
       key: row.key,
       hit: {

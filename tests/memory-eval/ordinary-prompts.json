@@ -39,7 +39,7 @@
   { "id": "de-o12", "language": "de", "text": "Ergänze den Kommandozeilen-Parser um ein Flag --verbose und gib den aufgelösten Konfigurationspfad aus." },
   { "id": "de-o13", "language": "de", "text": "Ersetze die veraltete Datumsformatierung mit moment.js in diesem Helfer durch Intl.DateTimeFormat." },
   { "id": "es-o01", "language": "es", "text": "Renombra la variable userCount a activeUserCount en el componente del panel y actualiza todos los usos." },
-  { "id": "es-o02", "language": "es", "text": "¿Por qué este programa en Rust no compila y no compila por un fallo del borrow checker en este bucle?" },
+  { "id": "es-o02", "language": "es", "text": "¿Por qué este programa en Rust no compila por un fallo del borrow checker en este bucle?" },
   { "id": "es-o03", "language": "es", "text": "Escribe una expresión regular que reconozca versiones semánticas como 1.2.3-beta.4." },
   { "id": "es-o04", "language": "es", "text": "Reescribe estos if anidados con retornos tempranos sin cambiar el comportamiento." },
   { "id": "es-o05", "language": "es", "text": "Explica la diferencia entre un mutex y un semáforo con un ejemplo corto en Go." },

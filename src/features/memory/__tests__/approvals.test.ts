@@ -8,8 +8,21 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ApprovalError, approvalStorePath, approveEntry, isApproved, revokeApproval } from '../approvals.js';
-import { grantProjectConsent, registerProject, resolveProject } from '../projects.js';
+import {
+  ApprovalError,
+  approvalStorePath,
+  approveEntry,
+  isApproved,
+  removeProjectApprovals,
+  revokeApproval,
+} from '../approvals.js';
+import {
+  grantProjectConsent,
+  projectStorageKey,
+  registerProject,
+  removeProject,
+  resolveProject,
+} from '../projects.js';
 
 const APPROVALS_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'approvals.ts')).href;
 // One process: approve the entry named in ENTRY_ID for the directory named in PROJECT_DIR. Several run at once to test no approval is lost.
@@ -174,6 +187,25 @@ describe('approvals', () => {
     expect(revokeApproval(dir, 'deploy.md')).toBe(false);
   });
 
+  it('removes every approval of a project, so registering its directory again starts with none', () => {
+    const alpha = plainDir('alpha');
+    const beta = plainDir('beta');
+    const entry = registerProject(alpha);
+    const key = projectStorageKey(entry);
+    approveEntry(alpha, 'deploy.md', HASH_A);
+    approveEntry(alpha, 'other.md', HASH_A);
+    approveEntry(beta, 'deploy.md', HASH_B);
+
+    expect(removeProject(entry.id)).toBe(true);
+    expect(removeProjectApprovals(key)).toBe(true);
+
+    registerProject(alpha);
+    expect(isApproved(alpha, 'deploy.md', HASH_A)).toBe(false);
+    expect(isApproved(alpha, 'other.md', HASH_A)).toBe(false);
+    expect(isApproved(beta, 'deploy.md', HASH_B)).toBe(true);
+    expect(removeProjectApprovals(key)).toBe(false);
+  });
+
   it('does not change consent: approving an entry does not grant consent to the project', () => {
     const dir = plainDir('alpha');
     approveEntry(dir, 'deploy.md', HASH_A);
@@ -201,7 +233,7 @@ describe('approvals', () => {
 
   it('grants nothing and does not overwrite a damaged store', () => {
     const dir = plainDir('alpha');
-    registerProject(dir);
+    const key = projectStorageKey(registerProject(dir));
     const path = approvalStorePath();
     mkdirSync(dirname(path), { recursive: true });
     const damaged = '{"schemaVersion":1,"approvals":[{"storageKey":';
@@ -210,6 +242,7 @@ describe('approvals', () => {
     expect(() => isApproved(dir, 'deploy.md', HASH_A)).toThrow(ApprovalError);
     expect(() => approveEntry(dir, 'deploy.md', HASH_A)).toThrow(ApprovalError);
     expect(() => revokeApproval(dir, 'deploy.md')).toThrow(ApprovalError);
+    expect(() => removeProjectApprovals(key)).toThrow(ApprovalError);
     expect(readFileSync(path, 'utf8')).toBe(damaged);
   });
 

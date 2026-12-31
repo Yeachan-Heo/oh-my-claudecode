@@ -141,3 +141,15 @@ export function revokeApproval(root: string, entryId: string): boolean {
     return store.approvals.length !== before;
   });
 }
+
+/**
+ * Removes every approval of the project with this storage key, so a directory registered again under that storage starts with none.
+ * Returns false when there was none. Throws ApprovalError when the store is damaged, and writes nothing then.
+ */
+export function removeProjectApprovals(storageKey: string): boolean {
+  return mutateStore((store) => {
+    const before = store.approvals.length;
+    store.approvals = store.approvals.filter((a) => a.storageKey !== storageKey);
+    return store.approvals.length !== before;
+  });
+}

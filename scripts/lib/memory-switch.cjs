@@ -58,4 +58,8 @@ function memorySwitch(name, env = process.env) {
   return on;
 }
 
-module.exports = { memorySwitch };
+// The variable of every switch. The inventory test reads it: these variables are read here through memorySwitch, not as
+// literals in src/, so the scan of src/ does not see them.
+const SWITCH_VARIABLES = Object.values(SWITCHES).map((spec) => spec.variable);
+
+module.exports = { memorySwitch, SWITCH_VARIABLES };

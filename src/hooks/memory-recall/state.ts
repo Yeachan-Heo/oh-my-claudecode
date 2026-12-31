@@ -26,6 +26,8 @@ export interface RecallState {
   injected: Record<string, InjectedRecord>;
   /** Wiki hits the judge or the reranker chose, injected in the last turns: dedupe and the pre-compaction list only. */
   freeInjected: Record<string, InjectedRecord>;
+  /** Wiki titles shown as pointers (the local gate), id to the turn shown: dedupe only, never injected content. */
+  pointed: Record<string, number>;
   /** sha256 of each candidate at the last turn, for the hint. */
   seen: Record<string, string>;
   seenReady: boolean;
@@ -36,7 +38,7 @@ export interface RecallState {
 }
 
 export function emptyState(): RecallState {
-  return { turn: 0, injected: {}, freeInjected: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] };
+  return { turn: 0, injected: {}, freeInjected: {}, pointed: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] };
 }
 
 /** The state file of a session, resolved through the canonical session-state path helper. */
@@ -71,5 +73,8 @@ export function expireDedupe(root: string, sessionId: string): void {
   const state = readState(root, sessionId);
   const expire = (records: Record<string, InjectedRecord>): Record<string, InjectedRecord> =>
     Object.fromEntries(Object.entries(records).map(([id, record]) => [id, { ...record, turn: Math.min(record.turn, state.turn - DEDUPE_TURNS) }]));
-  writeState(root, sessionId, { ...state, injected: expire(state.injected), freeInjected: expire(state.freeInjected) });
+  const pointed = Object.fromEntries(
+    Object.entries(state.pointed).map(([id, turn]) => [id, Math.min(turn, state.turn - DEDUPE_TURNS)]),
+  );
+  writeState(root, sessionId, { ...state, injected: expire(state.injected), freeInjected: expire(state.freeInjected), pointed });
 }

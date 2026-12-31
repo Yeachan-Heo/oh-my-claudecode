@@ -9,7 +9,7 @@ import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig, projectRoo
 import { claudeMemContext, claudeMemEnvelope } from '../../lib/memory-provider/claude-mem.js';
 import { createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope } from '../../lib/memory-provider/provider.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
-import { resolveAnchoredProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 
 const SEARCH_LIMIT = 5;
@@ -44,11 +44,13 @@ export async function externalRecallText(
  * the configured timeout and budgetMs.
  */
 export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessEnv, budgetMs?: number): Promise<string | null> {
+  const session = resolveSessionMemoryRoot(cwd);
+  if (!session.ok) return null;
   const config = loadClaudeMemConfig(env, cwd);
   if (config === null || !isInsideRepository(config.repositoryRoot, cwd)) return null;
   // The switch is read from the project root, as the prompt path reads it, as well as from the directory and the configured root.
   // A configured root below the project does not hide the switch of the project root: projectRootOf walks up to its .git entry.
-  if (isExternalLLMDisabled(cwd) || isExternalLLMDisabled(resolveAnchoredProjectMemoryRoot(cwd)) || isExternalLLMDisabled(config.repositoryRoot) || isExternalLLMDisabled(projectRootOf(config.repositoryRoot))) return null;
+  if (isExternalLLMDisabled(cwd) || isExternalLLMDisabled(session.root) || isExternalLLMDisabled(config.repositoryRoot) || isExternalLLMDisabled(projectRootOf(config.repositoryRoot))) return null;
   const requestConfig = budgetMs === undefined ? config : { ...config, timeoutMs: Math.min(config.timeoutMs, budgetMs) };
   const context = await claudeMemContext(requestConfig, env, { scope: 'session-start' });
   return context === null ? null : claudeMemEnvelope(context);

@@ -15,11 +15,11 @@ import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
-import { getOmcRoot, getProjectIdentifier, getWorktreeNotepadPath, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getProjectIdentifier, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockAtPathSync } from '../../../scripts/lib/state-lock.mjs';
-import { skillsDirOf } from './collect.js';
+import { notepadFileOf, skillsDirOf } from './collect.js';
 
 const DEFAULT_RETAIN = 7;
 const DEFAULT_INTERVAL_HOURS = 24;
@@ -115,8 +115,11 @@ function projectRootOf(directory: string): string {
   return getWorktreeRoot(dir) === null ? dir : resolveToWorktreeRoot(dir);
 }
 
-/** The files of the memory set as they are now, by their archive path. Reads the events database through VACUUM INTO. */
-export function collectMemorySet(directory: string): BackupFile[] {
+/**
+ * The files of the memory set as they are now, by their archive path. Reads the events database through VACUUM INTO. A refused notepad
+ * location leaves the notepad out and names it in `skipped`; the rest of the memory set is still kept.
+ */
+export function collectMemorySet(directory: string, skipped: string[] = []): BackupFile[] {
   const projectRoot = projectRootOf(directory);
   const omcRoot = getOmcRoot(projectRoot);
   const files: BackupFile[] = [];
@@ -125,7 +128,9 @@ export function collectMemorySet(directory: string): BackupFile[] {
     files.push({ path, mode: statSync(file).mode & 0o777, data: readFileSync(file) });
   };
   add('project-memory.json', getMemoryPath(projectRoot));
-  add('notepad.md', getWorktreeNotepadPath(projectRoot));
+  const notepad = notepadFileOf(projectRoot);
+  if ('refusal' in notepad) skipped.push(`notepad: ${notepad.refusal}; the notepad is left out`);
+  else add('notepad.md', notepad.path);
   for (const name of markdownNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
   for (const name of markdownNames(skillsDirOf(projectRoot))) add(`skills/${name}`, join(skillsDirOf(projectRoot), name));
 
@@ -204,6 +209,8 @@ export interface RunBackupResult {
   path: string;
   records: number;
   files: number;
+  /** What the snapshot does not hold, as `path: reason`. */
+  skipped: string[];
 }
 
 /** Snapshots of one project are taken one at a time: the lock lives beside the snapshots, not inside them. */
@@ -221,7 +228,8 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   const name = `${options.prefix ?? ''}${snapshotName(now)}`;
   const path = join(dir, `${name}.ndjson`);
   if (existsSync(path)) throw new Error(`snapshot ${name} already exists`);
-  const files = collectMemorySet(projectRoot);
+  const skipped: string[] = [];
+  const files = collectMemorySet(projectRoot, skipped);
   const encoded = encodeBackup({
     createdAt: now.toISOString(),
     omcVersion: getRuntimePackageVersion(),
@@ -232,7 +240,7 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   writeFileSync(temp, encoded.text, { flag: 'wx', mode: 0o600 });
   renameSync(temp, path);
   pruneSnapshots(omcRoot, retain);
-  return { name, path, records: encoded.records, files: files.length };
+  return { name, path, records: encoded.records, files: files.length, skipped };
 }
 
 /** Writes a snapshot of the memory set and applies the retention. The snapshot name is the time, so it must be new. */
@@ -310,7 +318,11 @@ export function memoryBackupStatus(directory: string, env: NodeJS.ProcessEnv = p
 /** Where an archive path lands in the project, or null for a path outside the memory set. */
 function targetOf(projectRoot: string, omcRoot: string, path: string): string | null {
   if (path === 'project-memory.json') return getMemoryPath(projectRoot);
-  if (path === 'notepad.md') return getWorktreeNotepadPath(projectRoot);
+  if (path === 'notepad.md') {
+    const notepad = notepadFileOf(projectRoot);
+    if ('refusal' in notepad) throw new Error(`the snapshot holds the notepad, but its memory location is refused: ${notepad.refusal}; nothing was restored`);
+    return notepad.path;
+  }
   if (path === EVENTS_DB) return eventsDbPath(omcRoot);
   if (path === EVENTS_DB_WAL) return `${eventsDbPath(omcRoot)}-wal`;
   const wiki = /^wiki\/([^/]+\.md)$/.exec(path);
@@ -322,9 +334,10 @@ function targetOf(projectRoot: string, omcRoot: string, path: string): string | 
 
 /** The files of the memory set on disk now, as restore targets. */
 function currentTargets(projectRoot: string, omcRoot: string): string[] {
+  const notepad = notepadFileOf(projectRoot);
   const names = [
     getMemoryPath(projectRoot),
-    getWorktreeNotepadPath(projectRoot),
+    ...('path' in notepad ? [notepad.path] : []),
     eventsDbPath(omcRoot),
     ...markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name)),
     ...markdownNames(skillsDirOf(projectRoot)).map((name) => join(skillsDirOf(projectRoot), name)),

@@ -1,13 +1,13 @@
 /**
- * Project registry: identifiers, consent per directory, moves, conflicts and damaged files. Each test uses its own state root through OMC_HOME.
+ * Project registry: identifiers, consent per directory, moves, replaced checkouts, copies and damaged files. Each test uses its own state root through OMC_HOME.
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   grantProjectConsent,
   listProjects,
@@ -26,6 +26,8 @@ const { registerProject } = await import(process.env.PROJECTS_URL);
 registerProject(process.env.PROJECT_DIR);
 `;
 const SLOW = 60_000;
+// Bind mounts need root on Linux. They give a copy with the same inode and creation time as the original.
+const canBindMount = process.platform === 'linux' && process.getuid?.() === 0;
 
 let base = '';
 let savedOmcHome: string | undefined;
@@ -37,6 +39,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (savedOmcHome === undefined) delete process.env.OMC_HOME;
   else process.env.OMC_HOME = savedOmcHome;
   rmSync(base, { recursive: true, force: true });
@@ -90,7 +93,7 @@ describe('project registry', () => {
     const entry = registerProject(dir);
 
     expect(entry).toMatchObject({ name: 'alpha', consent: false });
-    expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync(dir)]);
+    expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(dir)]);
     expect(listProjects()).toEqual([entry]);
   });
 
@@ -117,7 +120,7 @@ describe('project registry', () => {
     expect(linked.id).toBe(main.id);
     expect(linked.consent).toBe(true);
     expect(linked.paths.map((checkout) => checkout.path).sort()).toEqual(
-      [realpathSync(repo), realpathSync(worktree)].sort(),
+      [realpathSync.native(repo), realpathSync.native(worktree)].sort(),
     );
     expect(listProjects()).toHaveLength(1);
     expect(resolveProject(worktree)?.consent).toBe(true);
@@ -150,7 +153,7 @@ describe('project registry', () => {
     const moved = registerProject(after);
 
     expect(moved).toMatchObject({ id: entry.id, name: 'after', consent: true });
-    expect(moved.paths.map((checkout) => checkout.path)).toEqual([realpathSync(after)]);
+    expect(moved.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(after)]);
     expect(listProjects()).toHaveLength(1);
   });
 
@@ -165,7 +168,7 @@ describe('project registry', () => {
     const entry = registerProject(moved);
 
     expect(entry).toMatchObject({ id: first.id, consent: true });
-    expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync(moved)]);
+    expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(moved)]);
     expect(resolveProject(old)).toBeNull();
   });
 
@@ -185,7 +188,7 @@ describe('project registry', () => {
     expect(listProjects().find((project) => project.id === first.id)?.consent).toBe(true);
   });
 
-  it('refuses a different directory at the path of a registered directory outside git', () => {
+  it('gives a different directory at the path of a registered directory a new entry without consent', () => {
     const original = plainDir('gamma');
     grantProjectConsent(original);
 
@@ -193,11 +196,14 @@ describe('project registry', () => {
     renameSync(original, join(base, 'gamma-moved'));
     mkdirSync(original);
 
-    expect(() => registerProject(original)).toThrow(ProjectRegistryError);
-    expect(resolveProject(original)).toBeNull();
+    const entry = registerProject(original);
+    expect(entry).toMatchObject({ name: 'gamma', consent: false });
+    expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(original)]);
+    expect(listProjects()).toHaveLength(1);
+    expect(grantProjectConsent(original).consent).toBe(true);
   });
 
-  it('refuses a directory whose creation time differs from the recorded one, even with the same inode', () => {
+  it('starts a directory whose recorded creation time differs without consent', () => {
     const dir = plainDir('zeta');
     grantProjectConsent(dir);
     // The recorded storage keeps its inode, but its creation time is not the one this directory has.
@@ -207,8 +213,9 @@ describe('project registry', () => {
     recorded.projects[0].anchor.birthNs = '1';
     writeFileSync(projectRegistryPath(), JSON.stringify(recorded));
 
-    expect(() => registerProject(dir)).toThrow(ProjectRegistryError);
-    expect(resolveProject(dir)).toBeNull();
+    expect(registerProject(dir)).toMatchObject({ consent: false });
+    expect(resolveProject(dir)?.consent).toBe(false);
+    expect(listProjects()).toHaveLength(1);
   });
 
   it('replaces a stale checkout of the same repository when a new worktree takes its path', () => {
@@ -227,8 +234,114 @@ describe('project registry', () => {
 
     expect(entry).toMatchObject({ id: main.id, consent: true });
     expect(entry.paths.map((checkout) => checkout.path).sort()).toEqual(
-      [realpathSync(repo), realpathSync(worktree)].sort(),
+      [realpathSync.native(repo), realpathSync.native(worktree)].sort(),
     );
+  });
+
+  it('ignores GIT_DIR inherited from another checkout, so that checkout gets no consent or entry', () => {
+    const a = join(base, 'a');
+    const b = join(base, 'b');
+    makeRepo(a, 'https://example.com/acme/first.git');
+    makeRepo(b, 'https://example.com/acme/second.git');
+    const granted = grantProjectConsent(a);
+
+    vi.stubEnv('GIT_DIR', join(a, '.git'));
+    const other = registerProject(b);
+
+    expect(other).toMatchObject({ consent: false });
+    expect(other.id).not.toBe(granted.id);
+    expect(other.anchor.path).toBe(realpathSync.native(join(b, '.git')));
+    expect(other.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(b)]);
+    expect(resolveProject(b)?.consent).toBe(false);
+    expect(grantProjectConsent(b).consent).toBe(true);
+    expect(listProjects()).toHaveLength(2);
+    expect(listProjects().find((project) => project.id === granted.id)).toMatchObject({
+      consent: true,
+      paths: [{ path: realpathSync.native(a) }],
+    });
+  });
+
+  it('gives a directory that becomes a git repository a new entry without consent', () => {
+    const dir = plainDir('iota');
+    grantProjectConsent(dir);
+
+    git(dir, ['init', '-q']);
+
+    expect(registerProject(dir)).toMatchObject({ consent: false });
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(dir)?.consent).toBe(false);
+    expect(grantProjectConsent(dir).consent).toBe(true);
+  });
+
+  it('gives a repository cloned again into the same place a new entry without consent', () => {
+    const repo = join(base, 'repo');
+    makeRepo(repo, 'https://example.com/acme/again.git');
+    grantProjectConsent(repo);
+
+    rmSync(repo, { recursive: true, force: true });
+    makeRepo(repo, 'https://example.com/acme/again.git');
+
+    expect(registerProject(repo)).toMatchObject({ consent: false });
+    expect(listProjects()).toHaveLength(1);
+  });
+
+  it('keeps consent when a linked worktree is moved', () => {
+    const repo = join(base, 'repo');
+    const worktree = join(base, 'repo-feature');
+    const moved = join(base, 'moved-feature');
+    makeRepo(repo, 'https://example.com/acme/moving.git');
+    git(repo, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
+    grantProjectConsent(worktree);
+
+    renameSync(worktree, moved);
+    const entry = registerProject(moved);
+
+    expect(entry).toMatchObject({ consent: true });
+    expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(moved)]);
+  });
+
+  it('refuses a copy of a linked worktree, whose git link names the checkout that still exists', () => {
+    const repo = join(base, 'repo');
+    const worktree = join(base, 'repo-feature');
+    const copy = join(base, 'repo-copy');
+    makeRepo(repo, 'https://example.com/acme/linked.git');
+    git(repo, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
+    grantProjectConsent(worktree);
+
+    cpSync(worktree, copy, { recursive: true });
+
+    expect(() => registerProject(copy)).toThrow(ProjectRegistryError);
+    expect(() => resolveProject(copy)).toThrow(ProjectRegistryError);
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(worktree)?.consent).toBe(true);
+  });
+
+  it.skipIf(!canBindMount)('refuses a copy of a storage that is still alive at its recorded path', () => {
+    const repo = join(base, 'repo');
+    const copy = join(base, 'copy');
+    makeRepo(repo, 'https://example.com/acme/bound.git');
+    grantProjectConsent(repo);
+    mkdirSync(copy);
+
+    // The copy has the inode and creation time of the original, at another path.
+    execFileSync('mount', ['--bind', repo, copy]);
+    try {
+      expect(() => registerProject(copy)).toThrow(ProjectRegistryError);
+      expect(() => resolveProject(copy)).toThrow(ProjectRegistryError);
+      expect(listProjects()).toHaveLength(1);
+      expect(resolveProject(repo)?.consent).toBe(true);
+    } finally {
+      execFileSync('umount', [copy]);
+    }
+  });
+
+  it('refuses a directory whose git metadata cannot be used, and registers nothing', () => {
+    const dir = plainDir('nu');
+    mkdirSync(join(dir, '.git'));
+
+    expect(() => registerProject(dir)).toThrow(ProjectRegistryError);
+    expect(() => grantProjectConsent(dir)).toThrow(ProjectRegistryError);
+    expect(listProjects()).toEqual([]);
   });
 
   it('does not give one directory the consent of another with the same workspace marker identifier', () => {

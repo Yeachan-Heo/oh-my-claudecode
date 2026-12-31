@@ -11,6 +11,7 @@ import { searchMemoryWiki, memoryIndexEnabled, globalWikiDir } from '../wiki/mem
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
+import { loadClaudeMemConfig, loadProviderConfig } from '../../lib/memory-provider/config.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
 import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, wordsOf, type Candidate } from './candidates.js';
@@ -96,14 +97,27 @@ export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env
   );
 }
 
+/**
+ * Whether an external memory service is configured with autoRecall (OMC_MEMORY_EXTERNAL_CONFIG). Only the configuration file
+ * is read, so nothing is sent by the check.
+ */
+export function externalAutoRecallOn(root: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (loadClaudeMemConfig(env, root) !== null) return true;
+  const config = loadProviderConfig(env, root);
+  return config !== null && config.autoRecall !== null;
+}
+
 export function dedupedRecently(state: RecallState, id: string): boolean {
   const record = state.injected[id];
   return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
 }
 
+/** A wiki hit injected, or shown as a title, within the dedupe window. A title is not injected content, so it is kept apart. */
 function dedupedFreeRecently(state: RecallState, id: string): boolean {
   const record = state.freeInjected[id];
-  return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
+  if (record !== undefined && state.turn - record.turn < DEDUPE_TURNS) return true;
+  const pointedTurn = state.pointed[id];
+  return pointedTurn !== undefined && state.turn - pointedTurn < DEDUPE_TURNS;
 }
 
 /**
@@ -245,6 +259,21 @@ async function freeHits(
   return hits;
 }
 
+function pointerItemsOf(hits: FreeHit[], mask: (text: string) => string): PointerItem[] {
+  return hits.map(hit => ({ id: mask(hit.id), title: hit.title }));
+}
+
+/**
+ * The hits whose titles the pointer block writes: the shortest prefix of `hits` that already gives the whole block, none
+ * when the block is empty. The block cuts its list where the byte limit ends, so the rest is not shown and not recorded.
+ */
+function pointedHits(hits: FreeHit[], mask: (text: string) => string): FreeHit[] {
+  const block = pointerBlock(pointerItemsOf(hits, mask));
+  if (block === '') return [];
+  const count = hits.findIndex((_, index) => pointerBlock(pointerItemsOf(hits.slice(0, index + 1), mask)) === block);
+  return hits.slice(0, count + 1);
+}
+
 /**
  * The judge decides which free hits are injected, or writes one summary of them. Without a judge the hits are
  * pointers only (see runRecall). `summarized` lists the hits the summary was written from.
@@ -311,7 +340,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   }));
   // The local gate (the default with OMC_MEMORY=1) gives no directive: the session start and the summary before a
   // compaction already show them, so the hook does not repeat them on every prompt.
-  const gate = recallGate(env);
+  const gate = recallGate(env, externalAutoRecallOn(input.root, env));
   const local = gate === 'local';
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id) && !(local && candidate.kind === 'directive'));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
@@ -342,7 +371,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   let freeItems: MemoryItem[] = [];
   let summarized: FreeHit[] = [];
   let verdicts: Array<{ id: string; verdict: string }> = [];
-  let pointers: PointerItem[] = [];
+  let pointed: FreeHit[] = [];
   // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
   // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
   const externalSearch = mode === 'on' && pastOK && !local && judgeBudget(input.deadline) > 0
@@ -366,7 +395,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
           verdicts = judged.verdicts;
           summarized = judged.summarized;
         }
-        if (!judge && approvedItems.length === 0) pointers = freeFound.map(hit => ({ id: mask(hit.id), title: hit.title }));
+        if (!judge && approvedItems.length === 0) pointed = freeFound;
       } else if (judgeable.length > 0) {
         const scores = await rerankScores(rerank, query, judgeable.map(hit => hit.judgeText), timeoutMs);
         if (scores.ok) {
@@ -384,7 +413,9 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const shown = recalledItemsFit(items);
   const shownReminders = keepChangesFit(reminding, reminder => reminder.change);
   const changesText = changesBlock(shownReminders.map(reminder => reminder.change));
-  const itemsBlock = shown.length > 0 ? recalledBlock(shown) : pointerBlock(pointers);
+  // The titles are shown only when no item is, and only those that fit the pointer block.
+  const pointedShown = shown.length === 0 ? pointedHits(pointed, mask) : [];
+  const itemsBlock = shown.length > 0 ? recalledBlock(shown) : pointerBlock(pointerItemsOf(pointedShown, mask));
   const seenBefore = state.seen;
   const seenReadyBefore = state.seenReady;
 
@@ -424,6 +455,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
       state.freeInjected[hit.id] = { turn: state.turn, sha256: sha256Of(hit.text), preview: cpSlice(hit.text, PREVIEW_CHARS) };
     }
   }
+  for (const hit of pointedShown) state.pointed[hit.id] = state.turn;
   state.seen = Object.fromEntries(candidates.map(candidate => [candidate.id, candidate.sha256]));
   state.seenReady = true;
   writeState(input.root, input.sessionId, state);

@@ -21,7 +21,14 @@ vi.mock('node:fs', async (importOriginal) => {
   return { ...actual, readFileSync };
 });
 
-const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY'] as const;
+const KEYS = [
+  'HOME',
+  'USERPROFILE',
+  'OMC_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
+  'CLAUDE_CODE_PROJECT_DIR_NAME',
+] as const;
 const saved: Record<string, string | undefined> = {};
 const WHEN = new Date('2026-12-30T12:00:00Z');
 let box: string;
@@ -238,12 +245,29 @@ describe('readNativeMemoryEntries', () => {
     expect(readNativeMemoryEntries(other.project)).toEqual([]);
   });
 
-  it('reads another project from its own folder when the environment names the folder of a session', () => {
+  it('returns nothing when the environment names the folder of a session, and does not read the folder without the name', () => {
     const named = join(config, 'projects', 'session', 'memory');
     writeFile(join(named, 'session.md'), 'notes of the session');
     const { project, memory } = makeProject('other');
     writeFile(join(memory, 'other.md'), 'notes of the other project');
 
-    expect(ids(readNativeMemoryEntries(project, { CLAUDE_CODE_PROJECT_DIR_NAME: 'session' }))).toEqual(['other.md']);
+    expect(readNativeMemoryEntries(project, { CLAUDE_CODE_PROJECT_DIR_NAME: 'session' })).toEqual([]);
+  });
+
+  it('returns nothing when the process environment names the folder of a session', () => {
+    const named = join(config, 'projects', 'session', 'memory');
+    writeFile(join(named, 'session.md'), 'notes of the session');
+    const { project, memory } = makeProject('other');
+    writeFile(join(memory, 'other.md'), 'notes of the other project');
+    process.env.CLAUDE_CODE_PROJECT_DIR_NAME = 'session';
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+  });
+
+  it('reads the project folder when the name variable is not a valid folder name', () => {
+    const { project, memory } = makeProject('other');
+    writeFile(join(memory, 'other.md'), 'notes of the other project');
+
+    expect(ids(readNativeMemoryEntries(project, { CLAUDE_CODE_PROJECT_DIR_NAME: 'not a name!' }))).toEqual(['other.md']);
   });
 });

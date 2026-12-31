@@ -12,3 +12,6 @@ export type MemorySwitchValue<N extends MemorySwitchName> = N extends 'recall' ?
  * under it. Throws on an unknown name.
  */
 export declare function memorySwitch<N extends MemorySwitchName>(name: N, env?: NodeJS.ProcessEnv): MemorySwitchValue<N>;
+
+/** The environment variable of every memory switch, OMC_MEMORY included. */
+export declare const SWITCH_VARIABLES: readonly string[];

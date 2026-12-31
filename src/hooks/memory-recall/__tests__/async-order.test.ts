@@ -260,6 +260,15 @@ describe('runRecallWorker with the local gate (OMC_MEMORY=1)', () => {
   it('leaves out an entry that was injected within the dedupe window', async () => {
     expect(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, pages: pages(), injected: ['wiki:deployment-window'] })).toEqual([]);
   });
+
+  it('settles no entry beyond the first three, so an injected one does not bring in the fourth', async () => {
+    const slots = Array.from({ length: 5 }, (_, i) => approvedPage(`Deployment window slot ${i + 1} on Thursday`, `slot-${i + 1}.md`, `Deployment window slot ${i + 1}`));
+    const prompt = 'Wann ist das Deployment-Fenster?';
+    const top = ids(await runWorker({ prompt, env: LOCAL, pages: slots }));
+    expect(top).toHaveLength(3);
+    const [first, ...rest] = top;
+    expect(ids(await runWorker({ prompt, env: LOCAL, pages: slots, injected: [first] }))).toEqual(rest);
+  });
 });
 
 describe('runRecallWorker keeps the escalate and always gates', () => {

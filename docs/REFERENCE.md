@@ -1181,6 +1181,24 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 - `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
 - `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
 
+### `OMC_MEMORY=1` (project memory, opt-in)
+
+`OMC_MEMORY=1` turns on these switches of `scripts/lib/memory-switch.cjs` together:
+
+- `OMC_MEMORY_INDEX=1`: the memory index (see the index commands below).
+- `OMC_MEMORY_RECALL=on`: prompt recall, with the gate `local`, or `escalate` when an external memory service has `autoRecall` (see below).
+- `OMC_RECALL_SEARCH=1`: the `recall_search` tool.
+- `OMC_WIKI_HISTORY=1`: wiki history.
+- `OMC_OFF_RECORD=1`: the off-record commands.
+
+It does not turn on memory capture, which needs `OMC_MEMORY_CAPTURE=1`. Only the value `1` of `OMC_MEMORY` turns it on. A single variable that holds a value decides its own switch and wins over `OMC_MEMORY`: `OMC_WIKI_HISTORY=0` keeps history off even with `OMC_MEMORY=1`. A blank variable counts as unset.
+
+The wiki and the memory index (`.omc/state/index/memory.db`) are kept in the `.omc` folder of the project: the git top level, the root marked by `.omc-workspace`, or, for a linked worktree, its main worktree. With `OMC_STATE_DIR` set, the project's centralized state directory is used instead. Outside a project the directory itself holds them. A home directory or a filesystem root is refused, and the shared `~/.omc` is not used for the wiki or the index.
+
+With `OMC_MEMORY_RECALL_GATE` unset or `auto`, `OMC_MEMORY=1` sets the gate to `local`: each prompt is searched against the project's wiki pages, claims and notes, on this computer only. The prompt hook then uses no judge, no reranker, no vectors and no external memory service. The exception is an external memory service with `autoRecall` (`OMC_MEMORY_EXTERNAL_CONFIG`): then the default is `escalate`, so questions about the past reach the judge, the reranker and that service. `escalate` or `always` replaces the default, `auto` is the same as unset, and any other value counts as unset.
+
+With none of the variables below set, `OMC_MEMORY=1` calls no model and makes no network request. Setting one starts that traffic: `OMC_EMBED_URL` (the index sends wiki pages, notes, directives, the notepad and queries to it), `OMC_MEMORY_EXTERNAL_CONFIG` (a `claude-mem` provider sends a request at session start), and, with a gate other than `local`, `OMC_MEMORY_JUDGE_URL`, `OMC_MEMORY_RERANK_URL` and `OMC_MEMORY_SELECTOR=model`.
+
 ### `omc memory directives`
 
 ```bash
@@ -1482,7 +1500,7 @@ The file must lie outside the project, for every provider type: outside the proj
 - `provider.baseUrl`: the origin only (scheme, host, port), `https`, or `http` for a literal `127.0.0.1` or `[::1]`. No path, query, fragment or credentials.
 - `provider.dialectPath`: absolute path to the dialect file below.
 - `scope.userId`: the scope. Records of another scope are dropped from results and never deleted.
-- `autoRecall` (optional): `repositoryRoot` (absolute, resolved to its real path, not the filesystem root) and `timeoutMs` (1 to 5000, default 1500). With `OMC_MEMORY_RECALL=on`, the prompt hook runs one search per eligible prompt for prompts inside this repository. Its presence also means `external_memory_search` is not registered.
+- `autoRecall` (optional): `repositoryRoot` (absolute, resolved to its real path, not the filesystem root) and `timeoutMs` (1 to 5000, default 1500). With `OMC_MEMORY_RECALL=on` and the gate `escalate` or `always`, the prompt hook runs one search per eligible prompt for prompts inside this repository (with `escalate`, only for questions about the past). Under the `local` gate, which `OMC_MEMORY=1` sets when the gate is unset, the hook runs no such search; with `autoRecall`, `OMC_MEMORY=1` with no gate set gives `escalate` instead (see `OMC_MEMORY=1` above). Its presence also means `external_memory_search` is not registered: the prompt hook is the one search of a turn.
 - `delete` (optional): `enabled` (boolean) and `timeoutMs` (1 to 10000, default 10000). Enables `external_memory_get` and `external_memory_forget`.
 
 The dialect file is a closed grammar; any other value is refused:

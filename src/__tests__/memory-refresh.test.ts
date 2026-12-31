@@ -152,5 +152,18 @@ describe('memory refresh', () => {
       await expect(runMemoryRefresh({ directory: '/repo', lockPath, bridge })).rejects.toThrow('disk full');
       expect(existsSync(lockPath)).toBe(false);
     });
+
+    it('does nothing and takes no lock when the memory location is refused (null root)', async () => {
+      const bridge: MemoryRefreshBridge = {
+        refreshMemoryIndex: vi.fn(async (_root: string | null) => {}),
+        anchoredMemoryRoot: vi.fn((_cwd: string) => null),
+      };
+
+      await runMemoryRefresh({ directory: '/refused', lockPath, bridge });
+
+      expect(bridge.anchoredMemoryRoot).toHaveBeenCalledWith('/refused');
+      expect(bridge.refreshMemoryIndex).not.toHaveBeenCalled();
+      expect(existsSync(lockPath)).toBe(false);
+    });
   });
 });

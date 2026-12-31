@@ -18,13 +18,14 @@ import { saveProjectMemory } from '../../project-memory/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { isPastQuestion, isUserPrompt, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
-import { runRecall, preCompactText, postCompactClear } from '../recall.js';
+import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
-import { emptyState, readState, writeState } from '../state.js';
+import { emptyState, readState, writeState, type RecallState } from '../state.js';
 import { loadApprovedCandidates } from '../candidates.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { recallForPrompt } from '../bridge.js';
-import { recordFeedback } from '../../memory-utility/record.js';
+import { recordFeedback, recordOwnerCorrection } from '../../memory-utility/record.js';
+import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
 
 const SESSION = 'session-recall-1';
@@ -1383,6 +1384,15 @@ describe('local gate (OMC_MEMORY=1)', () => {
     expect(recallGate({ OMC_MEMORY_RECALL_GATE: 'always' })).toBe('always');
   });
 
+  it.each([
+    [{ OMC_MEMORY: '1' }, false, 'local'],
+    [{}, false, 'escalate'],
+    [{ OMC_MEMORY: '1' }, true, 'escalate'],
+  ] as const)('reads auto as unset: env %j, external autoRecall %s gives %s', (env, externalAutoRecall, gate) => {
+    expect(recallGate(env, externalAutoRecall)).toBe(gate);
+    expect(recallGate({ ...env, OMC_MEMORY_RECALL_GATE: 'auto' }, externalAutoRecall)).toBe(gate);
+  });
+
   it('turns recall on with OMC_MEMORY=1 unless OMC_MEMORY_RECALL says otherwise', () => {
     expect(recallMode({ OMC_MEMORY: '1' })).toBe('on');
     expect(recallMode({ OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'off' })).toBe('off');
@@ -1453,6 +1463,88 @@ describe('local gate (OMC_MEMORY=1)', () => {
     const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'Jaki jest plan deploy na produkcji?', env: LOCAL, now: Date.now() });
     expect(result.context).toContain('Deploy own plan');
     expect(result.context ?? '').not.toContain('Deploy team plan');
+  });
+
+  it('does not show the same title in the next turn', async () => {
+    writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
+    const prompt = 'Jaki jest plan deploy na produkcji?';
+    const first = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    expect(first.context).toContain('Deploy own plan');
+    const second = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    expect(second.context ?? '').not.toContain('Deploy own plan');
+  });
+
+  it('keeps a shown title out of the injected records, the pre-compaction list and the memory-utility observations', async () => {
+    writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
+    const prompt = 'Jaki jest plan deploy na produkcji?';
+    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
+    const state = readState(root, SESSION);
+    expect(Object.keys(state.pointed)).toEqual(['wiki:own']);
+    expect(state.injected).toEqual({});
+    expect(state.freeInjected).toEqual({});
+    expect(preCompactText(root, SESSION)).not.toContain('wiki:own');
+    recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'own jest nieaktualne' });
+    expect(readObservations(root)).toEqual([]);
+
+    // Control: the same correction names an item that was injected as content, so the observation is written.
+    const control = 'session-recall-utility-control';
+    writeState(root, control, { ...emptyState(), turn: 1, freeInjected: { 'wiki:own': { turn: 1, sha256: 'x', preview: 'Deploy own plan notes.' } } });
+    recordOwnerCorrection(root, root, { sessionId: control, prompt: 'own jest nieaktualne' });
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:own']]);
+  });
+
+  it('reads a state file written before the pointed field as having no pointed titles', () => {
+    const legacy: Partial<RecallState> = emptyState();
+    delete legacy.pointed;
+    writeState(root, SESSION, legacy as RecallState);
+    expect(readState(root, SESSION).pointed).toEqual({});
+  });
+
+  it('gives no recall for an omc: no-recall turn with OMC_MEMORY=1 alone, and an explicit OMC_OFF_RECORD=0 keeps the recall', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    const question = 'Kiedy robimy deploy na produkcji?';
+    const muted = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-muted`, prompt: `omc: no-recall ${question}`, env: LOCAL, now: Date.now() });
+    expect(muted.context).toBeNull();
+    const plain = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-plain`, prompt: question, env: LOCAL, now: Date.now() });
+    expect(plain.context).toContain('Deploy tylko w czwartek po 14:00');
+    const explicit = await runRecall({
+      root, utilityRoot: root, sessionId: `${SESSION}-explicit`, prompt: `omc: no-recall ${question}`,
+      env: { ...LOCAL, OMC_OFF_RECORD: '0' }, now: Date.now(),
+    });
+    expect(explicit.context).toContain('Deploy tylko w czwartek po 14:00');
+  });
+
+  it('keeps an external memory with autoRecall on the escalate gate with OMC_MEMORY=1, and sends nothing to check it', async () => {
+    const file = path.join(home, 'external-memory.json');
+    await fsp.writeFile(file, JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: 'user-1' },
+      autoRecall: { repositoryRoot: root },
+    }));
+    const external = { OMC_MEMORY: '1', OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ context: 'earlier work' })));
+    try {
+      expect(externalAutoRecallOn(root, external)).toBe(true);
+      expect(externalAutoRecallOn(root, { OMC_MEMORY: '1' })).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const past = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-external`, prompt: PAST_PROMPT, env: external, now: Date.now() });
+      expect(past.context).toContain('earlier work');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      const ordinary = await runRecall({ root, utilityRoot: root, sessionId: `${SESSION}-ordinary`, prompt: 'Napisz funkcję sortującą tablicę', env: external, now: Date.now() });
+      expect(ordinary.context).toBeNull();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      const explicitLocal = await runRecall({
+        root, utilityRoot: root, sessionId: `${SESSION}-explicit`, prompt: PAST_PROMPT,
+        env: { ...external, OMC_MEMORY_RECALL_GATE: 'local' }, now: Date.now(),
+      });
+      expect(explicitLocal.context ?? '').not.toContain('earlier work');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
 

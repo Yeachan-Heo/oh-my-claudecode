@@ -9,8 +9,8 @@ export interface MemoryRefreshChild {
 
 /** The part of the recall bridge the refresh child calls (src/hooks/memory-recall/bridge.ts). */
 export interface MemoryRefreshBridge {
-  refreshMemoryIndex(root: string): Promise<void>;
-  anchoredMemoryRoot(cwd: string): string;
+  refreshMemoryIndex(root: string | null): Promise<void>;
+  anchoredMemoryRoot(cwd: string): string | null;
 }
 
 export const MEMORY_REFRESH_FLAG: string;
@@ -27,7 +27,7 @@ export function requestMemoryRefresh(
   },
 ): boolean;
 
-/** The body of the refresh child: rebuilds the index of the project of `directory`, then releases the lock. */
+/** The body of the refresh child: rebuilds the index of the project of `directory`, then releases the lock. Nothing is rebuilt when the bridge is null or its root is null. */
 export function runMemoryRefresh(input: {
   directory: string;
   lockPath: string;

@@ -2727,7 +2727,7 @@ const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
 /** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
 function recordHelpReason(offRecord) {
   return [
-    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    'OMC record commands (OMC_OFF_RECORD=1, or OMC_MEMORY=1 with OMC_OFF_RECORD unset). Write one on the first line of a prompt:',
     '- omc: off-record: this session sends nothing out and writes no <remember> entry.',
     '- omc: on-record: this session sends again',
     '- omc: no-recall <prompt>: no learned skills for this prompt',
@@ -2985,11 +2985,11 @@ function addTimeLine(output, line) {
 let finishPlanAttestationNotice = null;
 
 /**
- * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * `omc: off-record` that recorded nothing (the off-record switch is off, or no session id). The notice joins the single JSON this
  * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
  * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
  */
-const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 (or OMC_MEMORY=1 with OMC_OFF_RECORD unset) and a session id.';
 // A near miss of the command in a session that is already off-record: nothing changes, and the session stays off-record.
 const OFF_RECORD_NEAR_MISS_STAYS = 'omc: off-record was not read as the command (the first line must be exactly `omc: off-record`). This session is already off-record and stays so.';
 let finishOffRecordNotice = null;
@@ -3352,7 +3352,7 @@ async function main() {
       if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
     }
 
-    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // Record commands act only with the off-record switch (OMC_OFF_RECORD=1, or OMC_MEMORY=1 with OMC_OFF_RECORD unset). `omc: help` blocks the prompt with the list of forms; the host
     // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
     const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
     if (recordSwitch.command === 'help') {

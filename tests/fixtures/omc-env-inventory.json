@@ -1282,6 +1282,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_MEMORY_BACKUP",
       "class": "public"
     },

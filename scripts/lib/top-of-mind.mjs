@@ -91,10 +91,11 @@ async function readHighPriorityDirectives(projectRoot) {
   });
   if (!storage) return [];
   const roots = await import(pathToFileURL(rootPath).href).catch(() => null);
-  const root = typeof roots?.resolveAnchoredProjectMemoryRoot === 'function'
-    ? roots.resolveAnchoredProjectMemoryRoot(projectRoot)
-    : projectRoot;
-  const memory = await storage.loadProjectMemory(root);
+  const session = typeof roots?.resolveSessionMemoryRoot === 'function'
+    ? roots.resolveSessionMemoryRoot(projectRoot)
+    : { ok: true, root: projectRoot };
+  if (!session.ok) return [];
+  const memory = await storage.loadProjectMemory(session.root);
   if (!Array.isArray(memory?.userDirectives)) return [];
   const now = Date.now();
   return memory.userDirectives

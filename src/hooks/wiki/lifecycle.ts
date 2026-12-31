@@ -302,6 +302,11 @@ function ownFieldsOf(fields: Partial<OwnFields>): Partial<OwnFields> {
   };
 }
 
+/** Content with LF line endings and no surrounding blank lines: the form parseFrontmatter reads a page back in. */
+function comparableContent(text: string): string {
+  return text.replace(/\r\n/g, '\n').trim();
+}
+
 /**
  * A replacement an interrupted correct left behind: it supersedes the page and holds the content, tags, category and own
  * fields the request gives. A request that gives other ones does not finish it.
@@ -313,7 +318,8 @@ function isInterruptedReplacement(
   content: string,
 ): boolean {
   const supersedes = replacement.frontmatter.supersedes ?? [];
-  return supersedes.length === 1 && supersedes[0] === original.filename && replacement.content.trim() === content.trim()
+  return supersedes.length === 1 && supersedes[0] === original.filename
+    && comparableContent(replacement.content) === comparableContent(content)
     && (request.tags === undefined || canonical(request.tags) === canonical(replacement.frontmatter.tags))
     && (request.category === undefined || request.category === replacement.frontmatter.category)
     && canonical(ownFieldsOf(ownOverrides(original, request))) === canonical(ownFieldsOf(replacement.frontmatter));

@@ -95,11 +95,12 @@ export function requestMemoryRefresh(directory, env = process.env, { lockPath, s
 
 /**
  * The body of the refresh child: rebuilds the index of the project of `directory` through the bridge, then releases the lock.
- * `bridge` is null when the bridge bundle is missing; the refresh then does nothing.
+ * `bridge` is null when the bridge bundle is missing; a null root (the memory location is refused) ends the refresh before any work.
  */
 export async function runMemoryRefresh({ directory, lockPath, bridge }) {
   try {
-    if (bridge) await bridge.refreshMemoryIndex(bridge.anchoredMemoryRoot(directory));
+    const root = bridge ? bridge.anchoredMemoryRoot(directory) : null;
+    if (root !== null) await bridge.refreshMemoryIndex(root);
   } finally {
     releaseLock(lockPath);
   }

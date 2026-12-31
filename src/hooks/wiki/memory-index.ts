@@ -27,7 +27,7 @@ import {
   type EmbedConfig,
 } from '../../lib/embed-client.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
-import { getNotepadPath, NOTEPAD_FILENAME } from '../notepad/index.js';
+import { getNotepadPath } from '../notepad/index.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { getMemoryPath, loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { historyEnabled } from './history.js';
@@ -385,16 +385,8 @@ function wikiDoc(dir: string, page: WikiPage, scope: MemoryScope): MemoryDoc {
   };
 }
 
-/**
- * Path of the notepad of root: under OMC_MEMORY=1 the file in the project's memory location, which the shared ~/.omc is not
- * part of; getNotepadPath otherwise.
- */
-function notepadPathOf(root: string): string {
-  return memorySwitch('memory', process.env) ? join(memoryOmcRoot(root), NOTEPAD_FILENAME) : getNotepadPath(root);
-}
-
 function notepadDoc(root: string): MemoryDoc[] {
-  const path = notepadPathOf(root);
+  const path = getNotepadPath(root);
   if (!existsSync(path)) return [];
   let text: string;
   try {
@@ -579,7 +571,7 @@ function sourceFiles(root: string): string[] {
     ...pageFilesIn(getWikiDir(root)),
     ...pageFilesIn(globalWikiDir()),
     ...(projectMemoryIsOwn(root) ? [readableMemoryPath(root)] : []),
-    notepadPathOf(root),
+    getNotepadPath(root),
   ].filter(file => existsSync(file));
 }
 

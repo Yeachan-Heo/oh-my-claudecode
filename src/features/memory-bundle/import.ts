@@ -26,7 +26,7 @@ import {
 } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   insertObservation,
@@ -43,6 +43,7 @@ import {
   maskBundleText,
   maskValue,
   noteElementId,
+  notepadFileOf,
   skillPathOf,
   skillSegmentsOf,
 } from './collect.js';
@@ -407,7 +408,19 @@ function importFileElements(
   for (const element of elements) {
     const key = keyOf(element);
     const label = element.kind === 'skill' ? `skill ${String(element.meta.location)}` : element.kind;
-    const target = element.kind === 'notepad' ? getWorktreeNotepadPath(projectRoot) : skillPathOf(projectRoot, element.meta.location);
+    let target: string;
+    if (element.kind === 'notepad') {
+      // A refused memory location has no notepad: nothing is written, and the element is failed, so the sync does not take it as seen.
+      const file = notepadFileOf(projectRoot);
+      if ('refusal' in file) {
+        warnings.push(`notepad was not imported: ${file.refusal}`);
+        failed.push(element);
+        continue;
+      }
+      target = file.path;
+    } else {
+      target = skillPathOf(projectRoot, element.meta.location);
+    }
     let live: string | null;
     try {
       live = existsSync(target) ? readFileSync(target, 'utf8') : null;

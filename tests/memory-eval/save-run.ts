@@ -4,6 +4,21 @@
  * Run by hand: `npx tsx tests/memory-eval/save-run.ts saves.json`, where saves.json is an array of records
  * `{ "decision": ..., "replaces": ... }` (`replaces` optional). The file prints the score as JSON. Nothing here calls a
  * model or the network, and CI does not run this file.
+ *
+ * Protocol for preparing saves.json, so that two people who label the same run get the same numbers:
+ * 1. The model gets one conversation at a time: its project and its messages, in order. It gets no `kind`, no
+ *    `expected` and no conversation `id`. Its saves are labelled per conversation, in fixture order, and within a
+ *    conversation in the order the model made them.
+ * 2. A save of a decision that the same conversation expects gets that expected `decision` id, whatever its language
+ *    and wording. Saves of one expected decision all keep that id; one save with the expected `replaces` counts as
+ *    saved, and every other save of that id counts as wrong.
+ * 3. A save that is no expected decision of its conversation (a rejected or undecided idea, or a decision of another
+ *    conversation) gets the id `off-list/<conversation id>/<n>`, where n counts that conversation's off-list saves
+ *    from 1. The id is in no `expected` list, so the save is wrong.
+ * 4. `replaces` is written only when the model's save names an older decision it replaces. The name is mapped to the
+ *    expected `replaces` id when it names the same older decision; otherwise the model's own name is kept. A
+ *    `replaces` is never added where the model wrote none, so a save that leaves it out is wrong for a change.
+ * 5. Write saves.json from these labels only; do not edit it by hand afterwards.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';

@@ -6,7 +6,7 @@
 
 import { readInbox, withInboxLock, writeInbox, type InboxRow } from '../../hooks/memory-capture/inbox.js';
 import { addDirective } from '../../hooks/project-memory/directive-detector.js';
-import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { resolvePageFilename } from '../../hooks/wiki/index.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
@@ -44,16 +44,25 @@ interface LoggerLike {
   error: (message?: unknown) => void;
 }
 
-function rootOf(workingDirectory: string | undefined): string {
-  return resolveAnchoredProjectMemoryRoot(workingDirectory ?? process.cwd());
+/** The memory root of a directory, or null after printing why OMC_MEMORY=1 refuses it. */
+function rootOf(workingDirectory: string | undefined, logger: LoggerLike): string | null {
+  const session = resolveSessionMemoryRoot(workingDirectory ?? process.cwd());
+  if (session.ok) return session.root;
+  logger.error(`Memory location refused: ${session.reason}`);
+  return null;
 }
 
-/** Prints the pending candidates. */
+/** Prints the pending candidates. A refused directory prints the reason, returns no rows and exits 1. */
 export async function memoryInboxListCommand(
   options: MemoryInboxListOptions,
   logger: LoggerLike = console,
 ): Promise<InboxRow[]> {
-  const rows = readInbox(rootOf(options.workingDirectory));
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) {
+    process.exitCode = 1;
+    return [];
+  }
+  const rows = readInbox(root);
   if (options.json) {
     logger.log(JSON.stringify(rows, null, 2));
   } else if (rows.length === 0) {
@@ -70,7 +79,8 @@ export async function memoryInboxRejectCommand(
   options: MemoryInboxRejectOptions,
   logger: LoggerLike = console,
 ): Promise<number> {
-  const root = rootOf(options.workingDirectory);
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) return 1;
   return withInboxLock(root, () => {
     const rows = readInbox(root);
     if (!rows.some(row => row.id === id)) {
@@ -97,7 +107,8 @@ export async function memoryInboxAcceptCommand(
     logger.error(`--as must be one of ${INBOX_KINDS.join(', ')}; got "${kind}".`);
     return 1;
   }
-  const root = rootOf(options.workingDirectory);
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) return 1;
   return withInboxLock(root, async () => {
     const rows = readInbox(root);
     const row = rows.find(candidate => candidate.id === id);

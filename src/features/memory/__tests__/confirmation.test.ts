@@ -109,7 +109,17 @@ describe('remember-request marks', () => {
     },
   );
 
-  it.each(['deploy tylko w czwartek', 'Co pamiętasz o deployu?', 'zapamiętajmy to', 'pytanie\nzapamiętaj to'])(
+  it.each([
+    'deploy tylko w czwartek',
+    'Co pamiętasz o deployu?',
+    'zapamiętajmy to',
+    'pytanie\nzapamiętaj to',
+    'Remember me checkbox is broken',
+    'remember-me token expires too early',
+    '记住密码功能失效了',
+    '记住我',
+    'Remember that bug from yesterday? It is back.',
+  ])(
     'makes no mark for a prompt that is not a remember request: %s',
     (prompt) => {
       const dir = plainDir('alpha');
@@ -134,7 +144,25 @@ describe('remember-request marks', () => {
     '覚えてください',
     '记住这个',
     '请记住这个',
+    'これを覚えておいて',
+    'Bunu hatırla',
   ])('makes a mark for a remember request in another language: %s', (prompt) => {
+    const dir = plainDir('alpha');
+    registerProject(dir);
+
+    expect(recordUserRequest(dir, 'sess-1', prompt)).toBe(true);
+    expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+  });
+
+  it.each([
+    'please remember this',
+    'proszę zapamiętaj to',
+    'bitte merk dir das',
+    'por favor recuerda esto',
+    'lütfen hatırla bunu',
+    'من فضلك تذكر هذا',
+    'お願い、覚えておいて',
+  ])('makes a mark for a polite remember request: %s', (prompt) => {
     const dir = plainDir('alpha');
     registerProject(dir);
 
@@ -183,6 +211,27 @@ describe('remember-request marks', () => {
 
   it('refuses a directory that cannot be placed', () => {
     expect(() => recordUserRequest(join(base, 'missing'), 'sess-1', MARK)).toThrow();
+  });
+
+  it('a prompt that is not a request ends the mark of its session and project only', () => {
+    const dir = plainDir('alpha');
+    const other = plainDir('beta');
+    expect(recordUserRequest(dir, 'sess-1', MARK)).toBe(true);
+    expect(recordUserRequest(dir, 'sess-2', MARK)).toBe(true);
+    expect(recordUserRequest(other, 'sess-1', MARK)).toBe(true);
+
+    expect(recordUserRequest(dir, 'sess-1', 'deploy tylko w czwartek')).toBe(false);
+
+    expect(consumeUserRequest(dir, 'sess-1')).toBe(false);
+    expect(consumeUserRequest(dir, 'sess-2')).toBe(true);
+    expect(consumeUserRequest(other, 'sess-1')).toBe(true);
+  });
+
+  it('a prompt that is not a request writes no store for an unregistered project', () => {
+    const dir = plainDir('alpha');
+
+    expect(recordUserRequest(dir, 'sess-1', 'deploy tylko w czwartek')).toBe(false);
+    expect(existsSync(userRequestStorePath())).toBe(false);
   });
 
   it('does not consume a mark for an unregistered project', () => {

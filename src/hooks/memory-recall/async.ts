@@ -22,7 +22,7 @@ import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, wordsOf, 
 import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
 import { appendRecallFailed } from './log.js';
-import { attenuatedIds, dedupedRecently, MAX_ITEMS, MIN_HIT } from './recall.js';
+import { attenuatedIds, dedupedRecently, externalAutoRecallOn, MAX_ITEMS, MIN_HIT } from './recall.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { rankMemory } from '../wiki/memory-rank.js';
 import { readState, writeState, type RecallState } from './state.js';
@@ -250,9 +250,11 @@ function scoredCandidates(pool: Candidate[], query: string): Candidate[] {
 }
 
 /**
- * The approved items the local gate injects for a prompt, picked as runRecall picks them: memory-rank.ts ranks the entries,
- * directives are left out (the session start shows them), and an item injected within the dedupe window is dropped before
- * the cut. No question check, no model and no network.
+ * The approved items the local gate settles for a prompt: memory-rank.ts ranks the entries, directives are left out (the
+ * session start shows them), and the top MAX_ITEMS are kept. An item injected within the dedupe window is dropped after
+ * that cut, not before it: the synchronous part picks the first MAX_ITEMS entries that are not in the window, so the items
+ * settled here are never more than those, and the worker cannot add entries beyond MAX_ITEMS to a prompt. No question
+ * check, no model and no network.
  */
 function localChoice(pool: Candidate[], prompt: string, state: RecallState, root: string, now: number): Candidate[] {
   const text = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
@@ -268,8 +270,8 @@ function localChoice(pool: Candidate[], prompt: string, state: RecallState, root
       const candidate = byId.get(hit.candidate.id);
       return candidate ? [candidate] : [];
     })
-    .filter(candidate => !dedupedRecently(state, candidate.id))
-    .slice(0, MAX_ITEMS);
+    .slice(0, MAX_ITEMS)
+    .filter(candidate => !dedupedRecently(state, candidate.id));
 }
 
 /**
@@ -292,7 +294,7 @@ export async function runRecallWorker(input: {
   let items: RecallItem[] = [];
   // As in the synchronous path (runRecall): without a readable secret store nothing is selected.
   const secrets = loadSecretLiterals();
-  const gate = recallGate();
+  const gate = recallGate(process.env, externalAutoRecallOn(input.root));
   // The local gate serves every prompt; the other gates serve a prompt only when it asks about the past (or always).
   const served = secrets.notice === '' && (gate === 'local' || gate === 'always' || isPastQuestion(input.prompt));
   if (served) {

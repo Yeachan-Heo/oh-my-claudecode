@@ -85,6 +85,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'edit-apply.mjs',
   'edit-file-targets.mjs',
   'effect-guard.mjs',
+  'memory-switch.cjs',
   'model-routing-override-message.mjs',
   'off-record-gate.mjs',
   'onepassword.mjs',

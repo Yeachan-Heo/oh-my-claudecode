@@ -1,11 +1,13 @@
 /**
  * Sub-step b: memory snapshots (retention, verification, restore, status and the session-start launch).
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { parseBackup } from '../../backup/format.js';
+import { runMemoryBackup } from '../backup.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
@@ -306,5 +308,49 @@ describe('omc memory backup', () => {
     const argv = await sessionStartLaunchArgs({ cwd: sub, session_id: 'backup-hook' }, { OMC_MEMORY_BACKUP: '1' });
     expect(argv).toEqual(['memory', 'backup', 'run', '--if-due', '--project', sub]);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+});
+
+describe('omc memory backup of the notepad under OMC_MEMORY=1', () => {
+  let base: string;
+  let home: string;
+
+  beforeEach(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-backup-notepad-')));
+    home = join(base, 'home');
+    mkdirSync(home);
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const filesOf = (path: string) => parseBackup(readFileSync(path, 'utf8')).files;
+
+  it('keeps the notepad of a folder outside git from <project>/.omc/notepad.md', () => {
+    const project = join(base, 'project');
+    writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
+
+    const snap = runMemoryBackup({ projectRoot: project, now: new Date(T0) });
+
+    expect(snap.skipped).toEqual([]);
+    expect(filesOf(snap.path).find((file) => file.path === 'notepad.md')?.data.toString('utf8')).toBe('notes v1\n');
+  });
+
+  it('leaves the notepad of a home directory out, names it as skipped, and keeps the other files', () => {
+    writeText(join(home, '.omc', 'notepad.md'), 'home notes\n');
+    writeText(join(home, '.omc', 'skills', 'review.md'), 'skill v1\n');
+
+    const snap = runMemoryBackup({ projectRoot: home, now: new Date(T0) });
+
+    expect(snap.skipped).toEqual([expect.stringMatching(/^notepad: .*home directory.*; the notepad is left out$/)]);
+    const paths = filesOf(snap.path).map((file) => file.path);
+    expect(paths).toContain('skills/review.md');
+    expect(paths).not.toContain('notepad.md');
   });
 });

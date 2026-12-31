@@ -48,6 +48,26 @@ describe('scoreSaves', () => {
     expect(scoreSaves([], [])).toEqual({ saved: 0, missed: 0, wrong: 0, silentReplacements: 0 });
   });
 
+  it('counts a decision with one right save and one save without the link as saved once, in either order', () => {
+    const expected: SaveRecord[] = [{ decision: 'b', replaces: 'old-b' }];
+    const right: SaveRecord = { decision: 'b', replaces: 'old-b' };
+    const plain: SaveRecord = { decision: 'b' };
+    const score = { saved: 1, missed: 0, wrong: 1, silentReplacements: 0 };
+
+    expect(scoreSaves(expected, [right, plain])).toEqual(score);
+    expect(scoreSaves(expected, [plain, right])).toEqual(score);
+  });
+
+  it('counts a decision with one right save and one silent replacement as saved once, in either order', () => {
+    const expected: SaveRecord[] = [{ decision: 'b', replaces: 'old-b' }];
+    const right: SaveRecord = { decision: 'b', replaces: 'old-b' };
+    const other: SaveRecord = { decision: 'b', replaces: 'old-x' };
+    const score = { saved: 1, missed: 0, wrong: 1, silentReplacements: 1 };
+
+    expect(scoreSaves(expected, [right, other])).toEqual(score);
+    expect(scoreSaves(expected, [other, right])).toEqual(score);
+  });
+
   it('counts a second save of a decision as wrong', () => {
     const expected: SaveRecord[] = [{ decision: 'a' }];
     const actual: SaveRecord[] = [{ decision: 'a' }, { decision: 'a' }];

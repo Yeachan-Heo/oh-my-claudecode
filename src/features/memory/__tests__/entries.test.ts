@@ -7,6 +7,7 @@ import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { parseFrontmatter, serializePage } from '../../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
+import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { createEntry, listEntries, readEntry, replaceEntry, type EntryRecord, type ReplaceOptions } from '../entries.js';
 
@@ -77,9 +78,13 @@ beforeEach(() => {
   delete process.env.OMC_MEMORY_GUARD;
   failure.on = null;
   clearWorktreeCache();
+  // Only Date is faked: the tests name days up to 2027-01-15 and do not depend on the real date.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2027, 0, 15, 12));
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   restoreEnv('HOME', savedHome);
   restoreEnv('USERPROFILE', savedUserProfile);
   restoreEnv('OMC_STATE_DIR', savedStateDir);
@@ -284,7 +289,7 @@ describe('memory entries', () => {
     const read = readEntry(dir, old.id)!;
     writeFileSync(old.path, readFileSync(old.path, 'utf-8') + '\nAdded by hand.\n');
 
-    expect(() => replaceEntry(dir, old.id, { title: 'Keep text v2', body: 'second' }, optionsFor(read, 'req-manual')))
+    expect(() => replaceEntry(dir, old.id, { title: 'Keep text v2', body: 'second', decidedOn: '2027-01-15' }, optionsFor(read, 'req-manual')))
       .toThrow(/hash_mismatch/);
     expect(existsSync(join(wikiDirOf(dir), 'keep-text-v2.md'))).toBe(false);
     expect(readFileSync(old.path, 'utf-8')).toContain('Added by hand.');
@@ -296,11 +301,11 @@ describe('memory entries', () => {
     const options = optionsFor(readEntry(dir, old.id)!, 'req-interrupt-before');
     failure.on = 'new-thing.md';
 
-    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options)).toThrow('interrupted');
+    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y', decidedOn: '2027-01-15' }, options)).toThrow('interrupted');
     expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
     expect(readEntry(dir, 'new-thing.md')).toBeNull();
 
-    replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options);
+    replaceEntry(dir, old.id, { title: 'New thing', body: 'y', decidedOn: '2027-01-15' }, options);
     expect(readEntry(dir, old.id)?.lifecycle).toBe('superseded');
     expect(readEntry(dir, 'new-thing.md')?.lifecycle).toBe('active');
   });
@@ -328,10 +333,10 @@ describe('memory entries', () => {
     const old = createEntry(dir, { title: 'Old thing', body: 'x' });
     const options = optionsFor(readEntry(dir, old.id)!, 'req-interrupt-manual');
     failure.on = old.id;
-    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options)).toThrow('interrupted');
+    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y', decidedOn: '2027-01-15' }, options)).toThrow('interrupted');
 
     writeFileSync(old.path, readFileSync(old.path, 'utf-8') + '\nEdited by hand.\n');
-    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y' }, options)).toThrow(/hash_mismatch/);
+    expect(() => replaceEntry(dir, old.id, { title: 'New thing', body: 'y', decidedOn: '2027-01-15' }, options)).toThrow(/hash_mismatch/);
     expect(readFileSync(old.path, 'utf-8')).toContain('Edited by hand.');
     expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
   });
@@ -351,15 +356,12 @@ describe('memory entries', () => {
   it('refuses a blacklisted text in the evidence of a new or replacing entry, and writes nothing', () => {
     const dir = project('guard');
     const old = createEntry(dir, { title: 'Old guard', body: 'x' });
-    mkdirSync(join(dir, '.omc', 'memory'), { recursive: true });
-    writeFileSync(join(dir, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
-      id: 'bl-entry001', pattern: 'forbidden phrase', kind: 'substring', reason: 'test', createdAt: new Date().toISOString(),
-    }]));
+    const entry = addBlacklistEntry(dir, { pattern: 'forbidden phrase', kind: 'substring', reason: 'test' });
     process.env.OMC_MEMORY_GUARD = '1';
 
-    expect(() => createEntry(dir, { title: 'Fresh', body: 'x', evidence: 'a forbidden phrase' })).toThrow('BLACKLISTED:bl-entry001');
-    expect(() => replaceEntry(dir, old.id, { title: 'Newer', body: 'y', evidence: 'a forbidden phrase' },
-      optionsFor(readEntry(dir, old.id)!, 'req-guard'))).toThrow('BLACKLISTED:bl-entry001');
+    expect(() => createEntry(dir, { title: 'Fresh', body: 'x', evidence: 'a forbidden phrase' })).toThrow(`BLACKLISTED:${entry.id}`);
+    expect(() => replaceEntry(dir, old.id, { title: 'Newer', body: 'y', evidence: 'a forbidden phrase', decidedOn: '2027-01-15' },
+      optionsFor(readEntry(dir, old.id)!, 'req-guard'))).toThrow(`BLACKLISTED:${entry.id}`);
     expect(existsSync(join(wikiDirOf(dir), 'fresh.md'))).toBe(false);
     expect(existsSync(join(wikiDirOf(dir), 'newer.md'))).toBe(false);
     expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
@@ -397,11 +399,43 @@ describe('memory entries', () => {
     expect(readEntry(repo, ref.id)?.title).toBe('From worktree');
   });
 
-  it('refuses a missing project, an empty path and the home directory, and creates nothing in the home directory', () => {
-    const input = { title: 'Nowhere', body: 'x' };
-    expect(() => createEntry('', input)).toThrow();
-    expect(() => createEntry(join(base, 'missing'), input)).toThrow();
-    expect(() => createEntry(process.env.HOME!, input)).toThrow();
+  it('refuses an empty path, a missing directory and the home directory, and writes nothing', () => {
+    const input = { title: 'Nowhere', body: 'x', decidedOn: '2027-01-15' };
+    const replacing = { expectedRevision: 1, expectedSha256: 'unused', requestId: 'req-nowhere' };
+    const empty = 'memory entries need a project directory, not an empty path';
+    expect(() => createEntry('', input)).toThrow(empty);
+    expect(() => createEntry('   ', input)).toThrow(empty);
+    expect(() => readEntry('', 'nowhere.md')).toThrow(empty);
+    expect(() => listEntries('')).toThrow(empty);
+    expect(() => replaceEntry('', 'nowhere.md', input, replacing)).toThrow(empty);
+    expect(existsSync(join(process.cwd(), '.omc', 'wiki', 'nowhere.md'))).toBe(false);
+    expect(() => createEntry(join(base, 'missing'), input)).toThrow(`${join(base, 'missing')} cannot be read`);
+    expect(() => createEntry(process.env.HOME!, input)).toThrow('is a home directory or a filesystem root, not a project');
     expect(existsSync(join(process.env.HOME!, '.omc'))).toBe(false);
+  });
+
+  it('refuses a blank title for a new entry and for a replacement, and leaves the old entry active', () => {
+    const dir = project('blank-title');
+    const old = createEntry(dir, { title: 'Keep title', body: 'x', decidedOn: '2026-06-01' });
+    expect(() => createEntry(dir, { title: '   ', body: 'y' })).toThrow('an entry needs a title');
+    expect(() => replaceEntry(dir, old.id, { title: '   ', body: 'y', decidedOn: '2026-07-01' },
+      optionsFor(readEntry(dir, old.id)!, 'req-blank-title'))).toThrow('an entry needs a title');
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id]);
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
+  });
+
+  it('repeats an interrupted replacement after midnight with the decision day it was given', () => {
+    const dir = project('midnight');
+    vi.setSystemTime(new Date(2027, 0, 14, 23, 59));
+    const old = createEntry(dir, { title: 'Old night', body: 'x', decidedOn: '2026-01-01' });
+    const options = optionsFor(readEntry(dir, old.id)!, 'req-midnight');
+    const input = { title: 'New night', body: 'y', decidedOn: '2027-01-14' };
+    failure.on = old.id;
+    expect(() => replaceEntry(dir, old.id, input, options)).toThrow('interrupted');
+
+    vi.setSystemTime(new Date(2027, 0, 15, 0, 1));
+    replaceEntry(dir, old.id, input, options);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: 'new-night.md', validUntil: '2027-01-14' });
+    expect(readEntry(dir, 'new-night.md')).toMatchObject({ lifecycle: 'active', supersedes: [old.id], validFrom: '2027-01-14' });
   });
 });

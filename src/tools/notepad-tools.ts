@@ -6,11 +6,7 @@
  */
 
 import { z } from 'zod';
-import {
-  getWorktreeNotepadPath,
-  ensureOmcDir,
-  validateWorkingDirectory,
-} from '../lib/worktree-paths.js';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import {
   getPriorityContext,
   getWorkingMemory,
@@ -19,6 +15,7 @@ import {
   addWorkingMemoryEntry,
   addManualEntry,
   pruneOldEntries,
+  getNotepadPath,
   getNotepadStats,
   formatFullNotepad,
   DEFAULT_CONFIG,
@@ -65,7 +62,7 @@ export const notepadReadTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: `## Notepad\n\nPath: ${getWorktreeNotepadPath(root)}\n\n${content}`
+            text: `## Notepad\n\nPath: ${getNotepadPath(root)}\n\n${content}`
           }]
         };
       }
@@ -134,9 +131,6 @@ export const notepadWritePriorityTool: ToolDefinition<{
     try {
       const root = validateWorkingDirectory(workingDirectory);
 
-      // Ensure .omc directory exists
-      ensureOmcDir('', root);
-
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
       const result = setPriorityContext(root, maskForStorage(content));
 
@@ -192,9 +186,6 @@ export const notepadWriteWorkingTool: ToolDefinition<{
     try {
       const root = validateWorkingDirectory(workingDirectory);
 
-      // Ensure .omc directory exists
-      ensureOmcDir('', root);
-
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
       const success = addWorkingMemoryEntry(root, maskForStorage(content));
 
@@ -244,9 +235,6 @@ export const notepadWriteManualTool: ToolDefinition<{
 
     try {
       const root = validateWorkingDirectory(workingDirectory);
-
-      // Ensure .omc directory exists
-      ensureOmcDir('', root);
 
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
       const success = addManualEntry(root, maskForStorage(content));
@@ -350,7 +338,7 @@ export const notepadStatsTool: ToolDefinition<{
         `- **Priority Context Size:** ${stats.prioritySize} bytes`,
         `- **Working Memory Entries:** ${stats.workingMemoryEntries}`,
         `- **Oldest Entry:** ${stats.oldestEntry || 'None'}`,
-        `- **Path:** ${getWorktreeNotepadPath(root)}`,
+        `- **Path:** ${getNotepadPath(root)}`,
       ];
 
       return {

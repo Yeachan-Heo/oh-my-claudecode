@@ -23,6 +23,9 @@ export function projectIdentifierOf(directory: string, env?: Record<string, stri
 /** The project root that holds the .omc of a directory (workspace root, or git top), or null outside both. */
 export function projectRootOf(directory: string): string | null;
 
+/** The .omc directory of the memory location of a directory (OMC_MEMORY=1), or null when that location is refused. */
+export function memoryOmcRoot(directory: string): Promise<string | null>;
+
 /** The session-scoped and legacy paths of a state file for a worktree directory. */
 export function resolveSessionStatePathsForHook(
   directory: string,

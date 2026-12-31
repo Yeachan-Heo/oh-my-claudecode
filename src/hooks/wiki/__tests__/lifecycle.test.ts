@@ -509,6 +509,17 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(runWikiLifecycle(tempDir, input)).toEqual(receipt);
   });
 
+  it('finishes an interrupted correct whose content has CRLF line endings, as text pasted from Windows has', () => {
+    seed('auth.md', 'Auth', 'old text');
+    // The interrupted run wrote the replacement with CRLF line endings and stopped before it superseded the page.
+    leftReplacement({}, 'line one\r\nline two');
+
+    const receipt = runWikiLifecycle(tempDir, { ...resumeInput, requestId: 'req-correct-crlf', content: 'line one\r\nline two' });
+
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
+    expect(receipt.effects.map(effect => effect.kind)).toEqual(['create', 'write']);
+  });
+
   it('finishes a correct that an interruption stopped before its receipt, and undo of it restores the page', () => {
     seed('auth.md', 'Auth', 'old text');
     const input = {

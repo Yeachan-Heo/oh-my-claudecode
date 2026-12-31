@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { advisoryMarkClaimed, claimAdvisoryMark, clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { memoryOmcRoot, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
@@ -74,6 +74,7 @@ import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents,
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { MEMORY_REFRESH_FLAG, requestMemoryRefresh, runMemoryRefresh } from './lib/memory-refresh.mjs';
+import { memorySwitch } from './lib/memory-switch.cjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
@@ -1139,6 +1140,29 @@ function validateCwd(candidate) {
     `[OMC] session-start: refusing to use cwd '${candidate}' as workspace anchor (no .omc-workspace or .git marker)\n`
   );
   return null;
+}
+
+// The Priority Context of a notepad file as the message the session starts with, or null when it has none (the file is missing,
+// unreadable, or its section is empty).
+function notepadPriorityMessage(notepadPath) {
+  if (!existsSync(notepadPath)) return null;
+  try {
+    const notepadContent = readFileSync(notepadPath, 'utf-8');
+    // The section ends at the next line that starts with `## `: `###`
+    // subheadings and `##` inside a line are part of the Priority Context.
+    const priorityMatch = notepadContent.match(/^## Priority Context\r?\n([\s\S]*?)(?=^## [^#]|(?![\s\S]))/m);
+    if (!priorityMatch || !priorityMatch[1].trim()) return null;
+    // Only inject if there's actual content (not just the placeholder comment)
+    const cleanContent = priorityMatch[1].trim().replace(/<!--[\s\S]*?-->/g, '').trim();
+    if (!cleanContent) return null;
+    return `<notepad-context>
+[NOTEPAD - Priority Context]
+${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
+</notepad-context>`;
+  } catch {
+    // Silently ignore notepad read errors
+    return null;
+  }
 }
 
 // isTruthyProviderFlag is imported from ./lib/provider-env-helpers.mjs
@@ -2782,7 +2806,10 @@ async function main() {
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', ...advisories].filter(Boolean);
+      // The notepad of a directory outside a workspace is read only under OMC_MEMORY=1, from its memory location; without the switch none is.
+      const noWorkspaceNotepadRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(rawDirectory) : null;
+      const noWorkspaceNotepadBlock = noWorkspaceNotepadRoot === null ? null : notepadPriorityMessage(join(noWorkspaceNotepadRoot, 'notepad.md'));
+      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', noWorkspaceNotepadBlock, ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
@@ -2868,7 +2895,12 @@ async function main() {
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // The memory index is refreshed in a detached child while OMC_MEMORY_INDEX is on. An off-record session refreshes nothing.
-    if (!offRecord) requestMemoryRefresh(directory, process.env, { lockPath: join(omcRoot, 'state', 'index', 'memory-refresh.lock'), script: __filename });
+    // The lock sits beside the index: the memory location's .omc under OMC_MEMORY=1 (memoryOmcRoot), else the state root, where the index is too.
+    // A refused memory location has no index, so nothing is refreshed there.
+    if (!offRecord && memorySwitch('index', process.env)) {
+      const indexRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : omcRoot;
+      if (indexRoot !== null) requestMemoryRefresh(directory, process.env, { lockPath: join(indexRoot, 'state', 'index', 'memory-refresh.lock'), script: __filename });
+    }
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
     let messages = [];
@@ -3289,29 +3321,10 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 `);
     }
 
-    // Check for notepad Priority Context
-    const notepadPath = join(omcRoot, 'notepad.md');
-    if (existsSync(notepadPath)) {
-      try {
-        const notepadContent = readFileSync(notepadPath, 'utf-8');
-        // The section ends at the next line that starts with `## `: `###`
-        // subheadings and `##` inside a line are part of the Priority Context.
-        const priorityMatch = notepadContent.match(/^## Priority Context\r?\n([\s\S]*?)(?=^## [^#]|(?![\s\S]))/m);
-        if (priorityMatch && priorityMatch[1].trim()) {
-          const priorityContext = priorityMatch[1].trim();
-          // Only inject if there's actual content (not just the placeholder comment)
-          const cleanContent = priorityContext.replace(/<!--[\s\S]*?-->/g, '').trim();
-          if (cleanContent) {
-            messages.push(`<notepad-context>
-[NOTEPAD - Priority Context]
-${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
-</notepad-context>`);
-          }
-        }
-      } catch (err) {
-        // Silently ignore notepad read errors
-      }
-    }
+    // Check for notepad Priority Context: the memory location's notepad under OMC_MEMORY=1 (memoryOmcRoot), else the state root's.
+    const notepadRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : omcRoot;
+    const notepadBlock = notepadRoot === null ? null : notepadPriorityMessage(join(notepadRoot, 'notepad.md'));
+    if (notepadBlock) messages.push(notepadBlock);
 
     // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
     if (process.env.OMC_WISHLIST === '1' && !leanStart) {

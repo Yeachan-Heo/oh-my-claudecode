@@ -17,6 +17,7 @@ import {
   wikiReadIndexTool,
   wikiToolsFor,
 } from '../../../tools/wiki-tools.js';
+import { notepadWriteWorkingTool } from '../../../tools/notepad-tools.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
@@ -1228,6 +1229,25 @@ describe('memory index: readOnly, now, refreshIndex and the memory location', ()
       expect(notes?.matches).toEqual([]);
       expect(pages?.matches.map(match => match.doc.title)).toEqual(['Local deploy']);
     } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('with OMC_MEMORY=1 a note the notepad tool writes in a folder that is no repository is found by the index', async () => {
+    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-loc-note-')));
+    process.env.OMC_MEMORY = '1';
+    // The session runs in the folder, as the notepad tool expects: its working directory is the folder itself.
+    process.chdir(plain);
+    clearWorktreeCache();
+    try {
+      const written = await notepadWriteWorkingTool.handler({ content: 'Blue green deploy notes.', workingDirectory: plain });
+      expect(written.content[0].text).toContain('Successfully added entry to Working Memory');
+
+      const notes = await searchMemoryWiki(plain, 'deploy', { limit: 5, kinds: ['notepad'] });
+      expect(notes?.matches.map(match => match.doc.path)).toEqual([join(plain, '.omc', 'notepad.md')]);
+    } finally {
+      process.chdir(root);
+      clearWorktreeCache();
       rmSync(plain, { recursive: true, force: true });
     }
   });

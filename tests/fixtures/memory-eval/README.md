@@ -11,8 +11,9 @@ language as a sample.
 
 - `<lang>.json` for `en`, `pl`, `de`, `es`, `tr`, `ar`, `ja`, `zh`: the entries and questions of one language.
 - `tests/memory-eval/fixtures.test.ts` checks every file against the shape below.
-- `tests/memory-eval/run.ts` writes the entries into temporary projects, searches every question and prints the scores.
-- `tests/memory-eval/run.test.ts` measures one language and checks that the switches for history and publishing change nothing.
+- `tests/memory-eval/run.ts` writes the entries into temporary projects, searches every question, runs the ordinary prompts through the local recall gate and prints the scores.
+- `tests/memory-eval/ordinary-prompts.json` holds 13 ordinary coding prompts per language; `tests/memory-eval/ordinary-prompts.test.ts` checks them.
+- `tests/memory-eval/run.test.ts` measures one language, checks that the umbrella and publishing switches change nothing, and checks that both are cleared while each page is written.
 - `tests/memory-eval/metrics.ts` scores the hits; it does no I/O.
 
 ## File shape
@@ -86,19 +87,28 @@ Each question has `split`: `tune` or `eval`. Each kind has at least one question
 15 of each. Use `tune` questions to adjust the search. Report the `eval` questions as the measurement; do not tune on
 them.
 
+## Ordinary prompts
+
+`ordinary-prompts.json` holds 13 prompts per language: everyday coding requests, not questions about the fixtures. A
+prompt is a hit when the local recall gate (`OMC_MEMORY_RECALL_GATE=local`) injects memory for it; memory-rank.ts decides
+which pages it keeps. The gate reads the index as it is on disk, so the run builds each project's index before the prompts.
+The prompt runs in each of the language's four projects and is a hit when one of them gives memory. The result is
+`ordinary` in each language's measurement. It is not split into tune and eval.
+
 ## Limitations
 
 The search has no time parameter yet. A question with `asOf` is searched as if it were asked today. Its result is
-reported apart as `changedAsOf`, and `topThree['changed-decision']` counts only questions without `asOf`. A hit in
-`changedAsOf` does not show a correct answer: a newer entry may rank above the expected one. Time-aware search will
-change this.
+reported apart as `changedAsOf`, and `topThree['changed-decision']` counts only questions without `asOf`. Superseded
+pages are not indexed, and the entry such a question expects is a superseded one. So `changedAsOf.count` and
+`replacedAsCurrent` are 0 by construction. Time-aware search, which reads superseded pages for a past date, will change
+this.
 
 The search reads only the wiki of the question's own project. The global library is empty in the measurement and
 `OMC_MEMORY_SCOPE` is cleared. So an `other-project` question always misses, and `foreign`, `foreignBeforeOwn` and
 `unlabeled` are zero by construction. The checks stay in place for a search that reads more than one project.
 
-Entry dates are shifted so that every entry has the same age on every run. The seconds between writing and searching
-still count, so in rare ties the order can differ between runs.
+Entry dates are written as they are, and every search runs on 2026-12-31, so an entry has the same age on every run,
+whatever day the measurement runs.
 
 ## Running the measurement
 

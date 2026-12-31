@@ -1558,15 +1558,6 @@ export function ensureOmcDir(relativePath: string, worktreeRoot?: string): strin
 }
 
 /**
- * Get the absolute path to the notepad file.
- * NOTE: Named differently from hooks/notepad/getNotepadPath which takes `directory` (required).
- * This version auto-detects worktree root.
- */
-export function getWorktreeNotepadPath(worktreeRoot?: string): string {
-  return join(getOmcRoot(worktreeRoot), 'notepad.md');
-}
-
-/**
  * Get the absolute path to the project memory file.
  *
  * A directory outside git with no workspace marker has no repository to key

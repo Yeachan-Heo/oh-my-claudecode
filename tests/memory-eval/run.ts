@@ -2,7 +2,8 @@
  * Measures the default memory search on the evaluation sets in tests/fixtures/memory-eval.
  *
  * Each language is written into one temporary project per project name, as wiki pages. Every question is searched in
- * its own project, and the hits are scored by scoreQueries. Run by hand with
+ * its own project, and the hits are scored by scoreQueries. The ordinary prompts of the language go through the local
+ * recall gate in each project, and scoreOrdinary counts the prompts that get a memory hit. Run by hand with
  * `npx tsx tests/memory-eval/run.ts > baseline.json`; the README in the fixture directory describes the data.
  */
 import { execFileSync } from 'node:child_process';
@@ -10,7 +11,8 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { searchMemoryWiki } from '../../src/hooks/wiki/memory-index.js';
+import { runRecall } from '../../src/hooks/memory-recall/recall.js';
+import { refreshIndex, searchMemoryWiki } from '../../src/hooks/wiki/memory-index.js';
 import { getWikiDir, titleToSlug, writePage } from '../../src/hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../src/hooks/wiki/types.js';
 import {
@@ -18,7 +20,9 @@ import {
   type EvalQuery,
   type JudgedQuery,
   type MemoryMetrics,
+  type Ratio,
   type Split,
+  scoreOrdinary,
   scoreQueries,
 } from './metrics.js';
 
@@ -53,10 +57,18 @@ export interface EvalDataset {
   queries: EvalQuery[];
 }
 
+export interface OrdinaryPrompt {
+  id: string;
+  language: EvalLanguage;
+  text: string;
+}
+
 export interface LanguageMeasurement {
   all: MemoryMetrics;
   tune: MemoryMetrics;
   eval: MemoryMetrics;
+  /** Ordinary prompts that the local recall gate answers with memory. Not split: the prompts are not labelled. */
+  ordinary: Ratio;
 }
 
 export interface MemoryEvalBaseline {
@@ -69,6 +81,14 @@ export interface MemoryEvalBaseline {
 /** Reads the dataset of one language. The shape is checked by fixtures.test.ts. */
 export function loadDataset(language: EvalLanguage): EvalDataset {
   return JSON.parse(readFileSync(join(FIXTURE_DIR, `${language}.json`), 'utf-8')) as EvalDataset;
+}
+
+const ORDINARY_PROMPTS_FILE = join(dirname(fileURLToPath(import.meta.url)), 'ordinary-prompts.json');
+
+/** The ordinary prompts of one language. Their shape is checked by ordinary-prompts.test.ts. */
+export function loadOrdinaryPrompts(language: EvalLanguage): OrdinaryPrompt[] {
+  const prompts = JSON.parse(readFileSync(ORDINARY_PROMPTS_FILE, 'utf-8')) as OrdinaryPrompt[];
+  return prompts.filter(prompt => prompt.language === language);
 }
 
 /**
@@ -114,17 +134,15 @@ function createProjectRoot(language: EvalLanguage, project: EvalProject): string
   return root;
 }
 
-/** Entry ages are counted from this date, so an entry is as old on every run, whatever day the measurement runs. */
-const AGE_REFERENCE = Date.parse('2026-12-31T00:00:00.000Z');
 /**
- * Added to every written date. At search time an entry is then AGE_REFERENCE minus its date old, plus the time from
- * writing to searching.
+ * The day every search runs on, passed as its clock. An entry is as old as the days from its date to this day, so the
+ * ages are the same on every run, whatever day the measurement runs.
  */
-const CLOCK_SHIFT_MS = Date.now() - AGE_REFERENCE;
+const AGE_REFERENCE = Date.parse('2026-12-31T00:00:00.000Z');
 
 /** The wiki page of an entry. `replaces` and `replacedBy` are the entries on either side of a supersession. */
 function pageOf(entry: EvalEntry, replaces: EvalEntry | undefined, replacedBy: EvalEntry | undefined): WikiPage {
-  const when = new Date(Date.parse(`${entry.created}T00:00:00.000Z`) + CLOCK_SHIFT_MS).toISOString();
+  const when = `${entry.created}T00:00:00.000Z`;
   return {
     filename: titleToSlug(entry.title),
     content: entry.body,
@@ -180,8 +198,36 @@ function projectOf(path: string, wikiDirs: ReadonlyMap<string, string>): string 
   return null;
 }
 
-/** Writes one dataset into temporary projects and searches every question in its own project. */
-async function judgeLanguage(dataset: EvalDataset): Promise<JudgedQuery[]> {
+/** What one language measured: the hits of every question, and per ordinary prompt whether the gate injects memory. */
+interface Judgement {
+  judged: JudgedQuery[];
+  ordinaryHits: boolean[];
+}
+
+/** The settings of the local recall gate: injection on, ranking with memory-rank.ts, nothing sent off this machine. */
+const LOCAL_GATE_ENV: NodeJS.ProcessEnv = { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_RECALL_GATE: 'local' };
+
+/**
+ * Whether the local recall gate injects memory for an ordinary prompt in any project. Each project gets its own
+ * session, so the dedupe of one prompt does not reach the next.
+ */
+async function injectsMemory(roots: ReadonlyMap<string, string>, prompt: OrdinaryPrompt): Promise<boolean> {
+  for (const [project, root] of roots) {
+    const result = await runRecall({
+      root,
+      utilityRoot: root,
+      sessionId: `${prompt.id}-${project}`,
+      prompt: prompt.text,
+      env: LOCAL_GATE_ENV,
+      now: AGE_REFERENCE,
+    });
+    if (result.context !== null) return true;
+  }
+  return false;
+}
+
+/** Writes one dataset into temporary projects, searches every question in its own project, runs the ordinary prompts. */
+async function judgeLanguage(dataset: EvalDataset): Promise<Judgement> {
   const roots = new Map<string, string>();
   try {
     for (const project of EVAL_PROJECTS) roots.set(project, createProjectRoot(dataset.language, project));
@@ -192,7 +238,7 @@ async function judgeLanguage(dataset: EvalDataset): Promise<JudgedQuery[]> {
     for (const query of dataset.queries) {
       const root = roots.get(query.project);
       if (root === undefined) throw new Error(`${query.id}: unknown project ${query.project}`);
-      const found = await searchMemoryWiki(root, query.text, { limit: HIT_LIMIT });
+      const found = await searchMemoryWiki(root, query.text, { limit: HIT_LIMIT, now: AGE_REFERENCE });
       if (found === null) throw new Error(`${dataset.language}: memory index unavailable`);
       const hits: EvalHit[] = found.matches.map(match => {
         const project = projectOf(match.doc.path, wikiDirs);
@@ -201,18 +247,27 @@ async function judgeLanguage(dataset: EvalDataset): Promise<JudgedQuery[]> {
       });
       judged.push({ query, hits });
     }
-    return judged;
+    // The local gate reads the index as it is on disk and builds none, so every project's index is built first.
+    for (const root of roots.values()) await refreshIndex(root);
+    const ordinaryHits: boolean[] = [];
+    for (const prompt of loadOrdinaryPrompts(dataset.language)) ordinaryHits.push(await injectsMemory(roots, prompt));
+    return { judged, ordinaryHits };
   } finally {
     for (const root of roots.values()) rmSync(root, { recursive: true, force: true });
   }
 }
 
-/** Scores all questions of a language, and the tune and eval splits apart. */
-function measure(dataset: EvalDataset, judged: JudgedQuery[]): LanguageMeasurement {
+/** Scores all questions of a language, the tune and eval splits apart, and the ordinary prompts. */
+function measure(dataset: EvalDataset, judgement: Judgement): LanguageMeasurement {
   const replaced = new Set(dataset.entries.flatMap(entry => (entry.supersedes === undefined ? [] : [entry.supersedes])));
   const scored = (split?: Split): MemoryMetrics =>
-    scoreQueries(judged.filter(item => split === undefined || item.query.split === split), replaced);
-  return { all: scored(), tune: scored('tune'), eval: scored('eval') };
+    scoreQueries(judgement.judged.filter(item => split === undefined || item.query.split === split), replaced);
+  return {
+    all: scored(),
+    tune: scored('tune'),
+    eval: scored('eval'),
+    ordinary: scoreOrdinary(judgement.ordinaryHits),
+  };
 }
 
 /** Runs the callback with the search environment and a fresh OMC_HOME, which is removed afterwards. */

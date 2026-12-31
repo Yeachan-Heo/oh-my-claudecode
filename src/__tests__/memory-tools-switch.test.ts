@@ -1,9 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
-/** The variables the memory switches read: each one set on its own, or all of them through OMC_MEMORY. */
-const SWITCH_VARIABLES = ['OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_WIKI_HISTORY', 'OMC_RECALL_SEARCH'] as const;
-
 type Env = Record<string, string | undefined>;
 
 /** Tool names of the standalone MCP registry for an environment; the registry takes the environment as an argument. */
@@ -11,23 +8,32 @@ function registryNames(env: Env): string[] {
   return buildAllTools(env).map((tool) => tool.name);
 }
 
-/** Tool names of the public aggregate allCustomTools, which reads process.env when its module loads. */
+/** The OMC_* variables of a process environment. */
+function omcVariables(): Env {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('OMC_')));
+}
+
+function clearOmcVariables(): void {
+  for (const key of Object.keys(omcVariables())) delete process.env[key];
+}
+
+/**
+ * Tool names of the public aggregate allCustomTools, which reads process.env when its module loads. The shell's own OMC_*
+ * variables are set aside while it loads, so the names depend on env alone.
+ */
 async function aggregateNames(env: Env): Promise<string[]> {
-  const saved = Object.fromEntries(SWITCH_VARIABLES.map((key) => [key, process.env[key]]));
-  for (const key of SWITCH_VARIABLES) delete process.env[key];
+  const saved = omcVariables();
+  clearOmcVariables();
   for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+    if (value !== undefined) process.env[key] = value;
   }
   vi.resetModules();
   try {
     const aggregate = await import('../tools/index.js');
     return aggregate.allCustomTools.map((tool) => tool.name);
   } finally {
-    for (const key of SWITCH_VARIABLES) {
-      if (saved[key] === undefined) delete process.env[key];
-      else process.env[key] = saved[key];
-    }
+    clearOmcVariables();
+    Object.assign(process.env, saved);
     vi.resetModules();
   }
 }

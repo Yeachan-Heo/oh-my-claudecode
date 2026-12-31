@@ -1,6 +1,6 @@
 // Reads the notes that Claude Code keeps in the auto memory directory of a project. Read only: nothing is written, and the
-// directory comes from scripts/lib/native-memory-dir.mjs, so a switched-off memory, a directory the project names, or a directory
-// shared by every project gives no notes.
+// directory comes from scripts/lib/native-memory-dir.mjs, so a switched-off memory, a directory the project names, a directory
+// shared by every project, or a project name variable that names another folder gives no notes.
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultMemoryDir, nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
@@ -29,8 +29,8 @@ export interface NativeMemoryEntry {
 
 /**
  * The notes of the auto memory directory of the project of `directory`, ordered by file name. Returns [] when the memory is
- * off, the project names its own directory, the directory is shared (a user setting names it for every project), or the
- * directory does not exist. A file that cannot be read is logged and left out; the other files are still returned.
+ * off, the project names its own directory, the directory is shared (a user setting names it for every project), the project
+ * name variable names another folder, or the directory does not exist. A file that cannot be read is logged and left out; the other files are still returned.
  */
 export function readNativeMemoryEntries(directory: string, env?: Env): NativeMemoryEntry[] {
   const dir = ownMemoryDir(directory, env);
@@ -56,12 +56,14 @@ export function readNativeMemoryEntries(directory: string, env?: Env): NativeMem
   return entries;
 }
 
-// The folder that Claude Code keeps for `directory` alone, or null when there is none or it is shared. The project name variable
-// is left out: it names the folder of the session that set it, not of `directory`.
+// The folder that Claude Code keeps for `directory` alone, or null when there is none, it is shared, or the project name variable
+// names another folder. That folder belongs to the session that set the variable, and the folder without the variable is not the
+// current folder of `directory`, so neither is read.
 function ownMemoryDir(directory: string, env: Env | undefined): string | null {
-  const scope: Env = { ...(env ?? process.env), CLAUDE_CODE_PROJECT_DIR_NAME: undefined };
-  const dir = nativeMemoryDir(directory, scope);
-  return dir !== null && dir === defaultMemoryDir(directory, scope) ? dir : null;
+  const current = env ?? process.env;
+  const dir = nativeMemoryDir(directory, current);
+  const plain = defaultMemoryDir(directory, { ...current, CLAUDE_CODE_PROJECT_DIR_NAME: undefined });
+  return dir !== null && dir === plain ? dir : null;
 }
 
 function isMissing(error: unknown): boolean {

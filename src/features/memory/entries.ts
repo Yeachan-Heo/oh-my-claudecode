@@ -5,9 +5,10 @@
  * repository that is the shared root of the repository, so a linked worktree writes to the main repository. Outside
  * git it is <project>/.omc, never a directory shared by every project.
  *
- * Every write holds the wiki lock. A replacement is one lifecycle operation (runWikiLifecycle): both pages change
- * under that lock, each version stays in the history, and undo reverts both. Reads take the same lock, so no reader
- * sees the old and the new entry both active.
+ * Every write holds the wiki lock, and a replacement is one lifecycle operation (runWikiLifecycle): both pages change
+ * under that lock, each version stays in the history, and undo reverts both. Reads take the same lock, so they never
+ * see a page half written. The lock does not make a replacement atomic: when a run stops between its two writes, the
+ * old and the new entry are both active until the same request is repeated, which finishes the replacement.
  */
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
@@ -98,6 +99,7 @@ export interface ReplaceOptions {
  */
 export function createEntry(project: string, input: EntryInput): EntryRef {
   const root = projectRootOf(project);
+  requireTitle(input.title);
   assertNotBlacklisted(root, entryTexts(input));
   const decidedOn = decisionDay(input.decidedOn);
   return withWikiLock(root, () => {
@@ -137,10 +139,17 @@ export function listEntries(project: string): EntryRecord[] {
  * Replace an active entry with a new one. The old entry gets lifecycle superseded, valid_until set to the decision day;
  * the new entry gets valid_from set to the decision day. The request must name the revision and file hash it read: an
  * entry changed since then is refused, and nothing is written. Repeating the same request id completes an interrupted
- * replacement. Needs the wiki history (OMC_MEMORY=1 turns it on), so the replacement can be undone.
+ * replacement; the decision day is part of the request, so a repeat on a later day names the same day. Needs the wiki
+ * history (OMC_MEMORY=1 turns it on), so the replacement can be undone.
  */
-export function replaceEntry(project: string, oldId: string, input: EntryInput, options: ReplaceOptions): EntryRef {
+export function replaceEntry(
+  project: string,
+  oldId: string,
+  input: EntryInput & { decidedOn: string },
+  options: ReplaceOptions,
+): EntryRef {
   const root = projectRootOf(project);
+  requireTitle(input.title);
   assertNotBlacklisted(root, entryTexts(input));
   const receipt = runWikiLifecycle(root, {
     action: 'correct',
@@ -152,7 +161,7 @@ export function replaceEntry(project: string, oldId: string, input: EntryInput, 
     origin: input.origin ?? null,
     evidence: input.evidence ?? null,
     about: (input.about ?? []).filter(item => item !== ''),
-    decidedAt: decisionDay(input.decidedOn),
+    decidedAt: checkDecidedAt(input.decidedOn),
     expectedRevision: options.expectedRevision,
     expectedSha256: options.expectedSha256,
     requestId: options.requestId,
@@ -169,6 +178,7 @@ export function replaceEntry(project: string, oldId: string, input: EntryInput, 
 
 /** The project root of a directory, where its entries are kept. Refuses a directory that cannot identify one project. */
 function projectRootOf(project: string): string {
+  if (project.trim() === '') throw new Error('memory entries need a project directory, not an empty path');
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new Error(location.reason);
   return location.projectRoot;
@@ -206,8 +216,12 @@ function readPageFile(wikiDir: string, id: string): StoredPage | null {
   return { page: { filename: id, frontmatter: parsed.frontmatter, content: parsed.content }, sha256: sha256Hex(bytes) };
 }
 
+/** A blank title would make an empty heading and a page file with no name of its own. */
+function requireTitle(title: string): void {
+  if (title.trim() === '') throw new Error('an entry needs a title');
+}
+
 function newPage(input: EntryInput, decidedOn: string, now: string, supersedes: string[]): WikiPage {
-  if (input.title.trim() === '') throw new Error('an entry needs a title');
   const about = (input.about ?? []).filter(item => item !== '');
   return {
     filename: titleToSlug(input.title),

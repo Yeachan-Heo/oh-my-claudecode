@@ -154,7 +154,8 @@ export const projectMemoryWriteTool: ToolDefinition<{
         }
 
         // The guard judges what the caller wrote, so the required fields the tool fills in are set after the settlement.
-        // The wiki the guard judges against is the caller's worktree (a linked worktree keeps its own wiki); the notes and directives are the memory root's.
+        // The wiki the guard judges against is the caller's worktree (a linked worktree keeps its own wiki) without OMC_MEMORY=1;
+        // with it both roots are the session root. The notes and directives are the memory root's.
         const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
         decisions = await settleChangedMemoryItems(wikiRoot, root, previous, finalMemory);
         // Ensure required fields

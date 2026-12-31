@@ -19,7 +19,7 @@
  */
 
 import { join, basename, dirname, resolve, sep } from 'path';
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
@@ -346,6 +346,63 @@ export async function projectOmcRoot(directory) {
   // (git cannot be spawned) uses the inline resolver. A timeout or a non-zero exit keeps the built resolver, so the state of
   // one repository stays in one tree.
   return resolveOmcStateRoot(root, !inWorkspace && probe.gitAbsent);
+}
+
+/**
+ * The .omc directory that holds the memory of a directory under OMC_MEMORY=1, where the notepad lives: a mirror of
+ * resolveMemoryLocation(dir).omcRoot in src/lib/memory-location.ts, which the standalone hooks cannot import. A linked worktree
+ * shares the memory of its repository, a folder that is no repository has its own <folder>/.omc, and a home directory or a
+ * filesystem root is refused.
+ *
+ * @param {string} directory - Directory the hook runs in
+ * @returns {Promise<string|null>} Absolute path of the .omc root, or null when the location is refused
+ */
+export async function memoryOmcRoot(directory) {
+  let dir;
+  try {
+    dir = realpathSync(resolve(directory));
+    if (!statSync(dir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const marker = findWorkspaceRoot(dir);
+  const anchor = marker !== null && isSafeWorkspaceRoot(marker) ? marker : gitTopOf(dir);
+  let project = null;
+  if (anchor !== null) {
+    const shared = sharedRootOf(anchor);
+    if (shared === null) return null;
+    if (!isHomeOrFilesystemRoot(shared)) project = shared;
+  }
+  if (project === null) return isHomeOrFilesystemRoot(dir) ? null : join(dir, '.omc');
+  return resolveOmcStateRoot(project);
+}
+
+// The git top level of a directory as getGitTopLevel reports it (src/lib/worktree-paths.ts): null outside a repository and when
+// git cannot say.
+function gitTopOf(directory) {
+  return findGitRootFs(directory) === null ? null : gitTopLevelBySpawn(directory).top;
+}
+
+// The root that holds the memory of a git anchor, as sharedRootOf in src/lib/memory-location.ts: a linked worktree belongs to its
+// repository (the directory above the common .git, or the common directory of a bare repository). Null when git cannot say.
+function sharedRootOf(anchor) {
+  // A linked worktree has a .git file; a main worktree has a .git directory and needs no git call.
+  if (statSync(join(anchor, '.git'), { throwIfNoEntry: false })?.isFile() !== true) return anchor;
+  let output;
+  try {
+    output = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { cwd: anchor, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
+  } catch {
+    return null;
+  }
+  const [gitDir, commonDir] = output.split(/\r?\n/);
+  if (gitDir === undefined || commonDir === undefined) return null;
+  if (canonicalPath(gitDir) === canonicalPath(commonDir)) return anchor;
+  return canonicalPath(basename(commonDir) === '.git' ? dirname(commonDir) : commonDir);
+}
+
+function isHomeOrFilesystemRoot(path) {
+  const real = canonicalPath(path);
+  return real === canonicalPath(homedir()) || dirname(real) === real;
 }
 
 /**
