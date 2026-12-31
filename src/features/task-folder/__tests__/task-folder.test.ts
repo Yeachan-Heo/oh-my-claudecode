@@ -1,10 +1,20 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as providers from '../../../providers/index.js';
-import { readWorkspaceMarkerConfig } from '../../../lib/worktree-paths.js';
+import { getOmcRoot, readWorkspaceMarkerConfig } from '../../../lib/worktree-paths.js';
 import {
   createTaskFolder,
   removeTaskFolder,
@@ -17,6 +27,21 @@ const processState = vi.hoisted(() => ({ cwds: [] as string[], complete: true })
 vi.mock('../../../lib/process-cwd.js', () => ({
   processCwds: () => ({ cwds: [...processState.cwds], complete: processState.complete }),
 }));
+
+// Replaces the link removal for one test: the hook returns what stays linked, or null for the real function.
+const linkState = vi.hoisted(() => ({
+  hook: null as null | ((repoRoot: string, path: string) => string[] | null),
+}));
+vi.mock('../../../lib/node-modules-link.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/node-modules-link.js')>();
+  return {
+    ...actual,
+    unlinkNodeModules: (repoRoot: string, path: string) => {
+      const remaining = linkState.hook?.(repoRoot, path) ?? null;
+      return remaining === null ? actual.unlinkNodeModules(repoRoot, path) : { removed: 0, remaining };
+    },
+  };
+});
 
 // Counts resolveForkSource calls and can replace its answer; the default is the real function.
 const forkState = vi.hoisted(() => ({
@@ -35,7 +60,10 @@ vi.mock('../../../cli/commands/fork-source.js', async (importOriginal) => {
   };
 });
 
-const GIT_ENV = {
+/** Variables that point git at another repository. A hook may export them, so the helpers and the setup drop them. */
+const GIT_REPOSITORY_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'];
+
+const GIT_ENV: NodeJS.ProcessEnv = {
   ...process.env,
   GIT_AUTHOR_NAME: 'Test',
   GIT_AUTHOR_EMAIL: 'test@example.invalid',
@@ -44,6 +72,7 @@ const GIT_ENV = {
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_SYSTEM: '/dev/null',
 };
+for (const name of GIT_REPOSITORY_VARS) delete GIT_ENV[name];
 
 let root: string;
 let home: string;
@@ -53,6 +82,9 @@ beforeEach(() => {
   home = join(root, 'home');
   mkdirSync(home);
   vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
+  for (const name of GIT_REPOSITORY_VARS) vi.stubEnv(name, undefined);
+  linkState.hook = null;
   processState.cwds = [];
   processState.complete = true;
   forkState.calls = 0;
@@ -114,7 +146,7 @@ function listedWorktrees(repo: string): string[] {
   return git(repo, 'worktree', 'list', '--porcelain')
     .split('\n')
     .filter((line) => line.startsWith('worktree '))
-    .map((line) => line.slice('worktree '.length));
+    .map((line) => resolve(line.slice('worktree '.length)));
 }
 
 describe('task folder creation', () => {
@@ -180,6 +212,28 @@ describe('task folder creation', () => {
 
     expect(result.copies).toHaveLength(2);
     expect(result.warnings).toContain('backend: fetch failed, using the last fetched main');
+  });
+
+  it('starts from the fetched origin default branch when no base is given', () => {
+    const workspace = makeWorkspace();
+    const backend = join(workspace, 'backend');
+    const origin = join(root, 'origin.git');
+    execFileSync('git', ['clone', '--bare', '-q', backend, origin], { env: GIT_ENV, stdio: 'pipe' });
+    git(backend, 'remote', 'add', 'origin', origin);
+    git(backend, 'fetch', '-q', 'origin');
+    git(backend, 'remote', 'set-head', 'origin', 'main');
+    // origin moves on after the clone; the new copy must start from its current main.
+    const pusher = join(root, 'pusher');
+    execFileSync('git', ['clone', '-q', origin, pusher], { env: GIT_ENV, stdio: 'pipe' });
+    write(join(pusher, 'new.txt'), 'moved\n');
+    git(pusher, 'add', '.');
+    git(pusher, 'commit', '-q', '-m', 'moved');
+    git(pusher, 'push', '-q', 'origin', 'main');
+    const moved = git(origin, 'rev-parse', 'main');
+
+    const result = createTask(workspace);
+
+    expect(result.copies[0].baseCommit).toBe(moved);
   });
 });
 
@@ -308,6 +362,131 @@ describe('task folder removal: blockers', () => {
     expect(result.blockers.some((row) => /^frontend: directory is missing and commit [0-9a-f]{7} exists only in this copy$/.test(row))).toBe(true);
     expect(listedWorktrees(join(workspace, 'frontend'))).toContain(copy);
   });
+
+  it.each(['--skip-worktree', '--assume-unchanged'])(
+    'keeps the folder when a tracked file is hidden from git status by %s',
+    (flag) => {
+      const workspace = makeWorkspace();
+      const created = createTask(workspace);
+      const copy = join(created.folder, 'frontend');
+      write(join(copy, 'README.md'), 'local edit\n');
+      git(copy, 'update-index', flag, 'README.md');
+
+      const result = removeFrom(workspace, created.folder);
+
+      expect(git(copy, 'status', '--porcelain')).toBe('');
+      expect(result.removed).toBe(false);
+      expect(result.blockers).toContain('frontend: README.md is marked skip-worktree or assume-unchanged');
+      expect(readFileSync(join(copy, 'README.md'), 'utf8')).toBe('local edit\n');
+      expect(existsSync(join(created.folder, 'backend'))).toBe(true);
+    },
+  );
+
+  it('keeps every copy when a copy has a checked-out submodule', () => {
+    const workspace = makeWorkspace();
+    const submodule = join(root, 'submodule');
+    makeRepo(submodule);
+    const frontend = join(workspace, 'frontend');
+    git(frontend, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'libsub');
+    git(frontend, 'commit', '-q', '-m', 'add submodule');
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    git(copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('frontend: contains a submodule; git cannot remove this copy');
+    expect(existsSync(join(created.folder, 'backend'))).toBe(true);
+    expect(existsSync(copy)).toBe(true);
+  });
+
+  it('keeps the folder when a copy holds an ignored file that exists only there', () => {
+    const workspace = makeWorkspace();
+    write(join(workspace, 'backend', '.gitignore'), '.env\n');
+    git(join(workspace, 'backend'), 'add', '.gitignore');
+    git(join(workspace, 'backend'), 'commit', '-q', '-m', 'ignore env');
+    const created = createTask(workspace);
+    write(join(created.folder, 'backend', '.env'), 'SECRET=1\n');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('backend: .env exists only here');
+    expect(existsSync(join(created.folder, 'backend', '.env'))).toBe(true);
+    expect(existsSync(join(created.folder, 'frontend'))).toBe(true);
+  });
+
+  it('keeps the folder when a copy has a commit that no branch holds', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    git(copy, 'checkout', '-q', '--detach');
+    write(join(copy, 'work.txt'), 'work\n');
+    git(copy, 'add', '.');
+    git(copy, 'commit', '-q', '-m', 'work');
+    const sha = git(copy, 'rev-parse', 'HEAD').slice(0, 7);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain(`frontend: commit ${sha} exists only in this copy`);
+    expect(existsSync(join(copy, 'work.txt'))).toBe(true);
+  });
+
+  it('keeps the folder when a git operation is in progress in a copy', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    write(join(resolve(copy, git(copy, 'rev-parse', '--git-dir')), 'MERGE_HEAD'), 'x\n');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('frontend: operation in progress: MERGE_HEAD');
+    expect(existsSync(copy)).toBe(true);
+  });
+
+  it('keeps the folder when a copy contains another worktree', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const nested = join(created.folder, 'frontend', 'nested');
+    git(join(workspace, 'frontend'), 'worktree', 'add', '-q', '-b', 'nested', nested);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain(`frontend: contains another worktree: ${nested}`);
+    expect(existsSync(nested)).toBe(true);
+  });
+
+  it('keeps the folder when a team has its leader in it while the team state lies outside it', () => {
+    vi.stubEnv('OMC_STATE_DIR', join(root, 'state'));
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    write(
+      join(getOmcRoot(created.folder), 'state', 'team', 't', 'config.json'),
+      JSON.stringify({ leader_cwd: created.folder }),
+    );
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('task folder: team t has its leader in this folder');
+    expect(existsSync(created.folder)).toBe(true);
+  });
+
+  it('keeps the folder when a team config in it cannot be read', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    write(join(created.folder, '.omc', 'state', 'team', 't', 'config.json'), '{ broken');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('task folder: team t config cannot be read');
+    expect(existsSync(created.folder)).toBe(true);
+  });
 });
 
 describe('task folder removal: clean folders', () => {
@@ -405,6 +584,19 @@ describe('task folder removal: commits, branches and copies removed by hand', ()
     expect(existsSync(first.folder)).toBe(false);
     expect(listedWorktrees(join(workspace, 'backend'))).toContain(join(second.folder, 'backend'));
   });
+
+  it('keeps a branch that another checkout of the repository has checked out', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    git(join(created.folder, 'frontend'), 'checkout', '-q', '-b', 'other');
+    git(join(workspace, 'frontend'), 'checkout', '-q', 'feat/login');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(true);
+    expect(result.notes).toContain(`Kept branch feat/login in frontend: it is checked out in ${join(workspace, 'frontend')}`);
+    expect(git(join(workspace, 'frontend'), 'branch', '--show-current')).toBe('feat/login');
+  });
 });
 
 describe('task folder removal: safety', () => {
@@ -458,7 +650,7 @@ describe('task folder creation with origin', () => {
     git(backend, 'fetch', '-q', 'upstream');
     const realParse = providers.parseRemoteUrl;
     vi.spyOn(providers, 'parseRemoteUrl').mockImplementation((url) =>
-      realParse(url.startsWith(root) ? `https://github.com/${url.slice(root.length + 1).split('/').slice(-2).join('/')}` : url),
+      realParse(url.startsWith(root) ? `https://github.com/${url.slice(root.length + 1).split(/[\\/]/).slice(-2).join('/')}` : url),
     );
     return { backend, fork };
   }
@@ -483,5 +675,81 @@ describe('task folder creation with origin', () => {
     expect(result.warnings).toContain('backend: could not check whether origin is a fork, starting from origin');
     expect(result.copies[0].baseCommit).toBe(git(backend, 'rev-parse', 'refs/remotes/origin/main'));
     expect(forkState.calls).toBe(1);
+  });
+});
+
+describe('task folder node_modules links', () => {
+  /** The backend checkout is installed: its packages sit in an ignored node_modules, as after an install. */
+  function installedBackend(workspace: string): void {
+    const backend = join(workspace, 'backend');
+    write(join(backend, 'package.json'), '{ "name": "backend" }\n');
+    write(join(backend, '.gitignore'), 'node_modules/\n');
+    git(backend, 'add', '.');
+    git(backend, 'commit', '-q', '-m', 'package');
+    write(join(backend, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n');
+  }
+
+  it('links the packages into the copy, notes it, and removal leaves the packages in place', () => {
+    const workspace = makeWorkspace();
+    installedBackend(workspace);
+
+    const created = createTask(workspace);
+
+    expect(lstatSync(join(created.folder, 'backend', 'node_modules', 'pkg')).isSymbolicLink()).toBe(true);
+    expect(created.notes).toContain(`backend: node_modules linked to ${join(workspace, 'backend')}; do not install there`);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(true);
+    expect(existsSync(join(workspace, 'backend', 'node_modules', 'pkg', 'index.js'))).toBe(true);
+  });
+
+  it('does not link packages when team.ops.linkNodeModules is false', () => {
+    const workspace = makeWorkspace();
+    installedBackend(workspace);
+    write(join(workspace, '.claude', 'omc.jsonc'), JSON.stringify({ team: { ops: { linkNodeModules: false } } }));
+
+    const created = createTask(workspace);
+
+    expect(existsSync(join(created.folder, 'backend', 'node_modules'))).toBe(false);
+    expect(created.notes.some((note) => note.includes('node_modules linked'))).toBe(false);
+  });
+});
+
+describe('task folder removal: interrupted', () => {
+  it('finishes a removal that stopped after the first copy when the same command runs again', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const frontend = join(created.folder, 'frontend');
+    linkState.hook = (_repoRoot, path) => (path === frontend ? ['node_modules'] : null);
+
+    expect(() => removeFrom(workspace, created.folder)).toThrow(
+      'frontend: node_modules links could not be removed: node_modules',
+    );
+    expect(existsSync(join(created.folder, 'backend'))).toBe(false);
+    expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['frontend']);
+    expect(existsSync(created.folder)).toBe(true);
+
+    linkState.hook = null;
+    expect(removeFrom(workspace, created.folder).removed).toBe(true);
+    expect(existsSync(created.folder)).toBe(false);
+  });
+
+  it('keeps the folder when a file appears in it during the removal', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const frontend = join(created.folder, 'frontend');
+    linkState.hook = (_repoRoot, path) => {
+      if (path === frontend) write(join(created.folder, 'late.md'), 'late\n');
+      return null;
+    };
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.copiesRemoved).toBe(2);
+    expect(result.blockers).toContain('task folder: late.md exists only here');
+    expect(existsSync(join(created.folder, 'late.md'))).toBe(true);
+    expect(existsSync(created.folder)).toBe(true);
   });
 });

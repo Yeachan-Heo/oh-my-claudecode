@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { type Dirent, existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { localOnlyFiles } from '../../lib/local-only-files.js';
+import { hiddenChanges, localOnlyFiles } from '../../lib/local-only-files.js';
 import { processCwds } from '../../lib/process-cwd.js';
 import { getOmcRoot, getProjectOmcDir } from '../../lib/worktree-paths.js';
 
@@ -450,36 +450,6 @@ function hasGitEntry(dir: string, depth: number): boolean {
   return listDirs(dir).some((name) => hasGitEntry(join(dir, name), depth - 1));
 }
 
-function existsOnDisk(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Paths whose changes `git status` does not show: skip-worktree (tag `S`, or `s` with assume-unchanged) and
- * assume-unchanged (a lowercase tag). A skip-worktree path that is not on disk is a sparse-checkout gap, not a change.
- * Null when git cannot list the index.
- */
-function hiddenChanges(copy: string): string[] | null {
-  const run = git(copy, ['ls-files', '-v', '-z'], undefined, LOG_BUFFER_BYTES);
-  if (!run.ok) return null;
-  const hidden: string[] = [];
-  for (const record of run.stdout.split('\0')) {
-    // Each record is `<tag> <path>`; the path is not quoted with -z.
-    const tag = record.charAt(0);
-    const path = record.slice(2);
-    const skipWorktree = tag === 'S' || tag === 's';
-    if (!skipWorktree && !/^[a-z]$/.test(tag)) continue;
-    if (skipWorktree && !existsOnDisk(join(copy, path))) continue;
-    hidden.push(path);
-  }
-  return hidden;
-}
-
 /** Rules 7 to 15 for a copy whose directory exists. */
 function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState): Decision {
   const status = git(copy.path, ['status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal']);
@@ -503,8 +473,12 @@ function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, st
     return keep('dirty', `${changes.length} uncommitted or untracked ${changes.length === 1 ? 'file' : 'files'}`);
   }
 
-  const hidden = hiddenChanges(copy.path);
-  if (hidden === null) return keep('unreadable', 'git ls-files failed; check this copy by hand');
+  let hidden: string[];
+  try {
+    hidden = hiddenChanges(copy.path);
+  } catch {
+    return keep('unreadable', 'git ls-files failed; check this copy by hand');
+  }
   if (hidden.length > 0) {
     const shown = hidden.slice(0, LIST_LIMIT).join(', ');
     const noun = hidden.length === 1 ? 'file' : 'files';
@@ -516,8 +490,9 @@ function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, st
 
   const submodules = git(copy.path, ['submodule', 'status']);
   if (!submodules.ok) return keep('unreadable', 'git submodule status failed; check this copy by hand');
-  if (submodules.stdout.split('\n').some((line) => line !== '' && !line.startsWith('-'))) {
-    return keep('submodules', 'submodules are checked out in this copy');
+  // git refuses to remove a working tree with a submodule entry, checked out or not: the same rule as remove.
+  if (submodules.stdout.trim() !== '') {
+    return keep('submodules', 'a submodule is registered in this copy; git cannot remove it');
   }
 
   if (repo.base === null) return keep('no_base', 'no base branch found; pass --base <ref>');

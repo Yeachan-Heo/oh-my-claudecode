@@ -1781,6 +1781,75 @@ Text output has one block per repository that has copies, then skipped repositor
 
 **Exit codes.** `0`: report printed, also when repositories were skipped or no copies exist. `2`: usage error: a bad option value, an unknown option, a `--repo` path that is not a directory, or a `--scan` directory that is not one when `--repo` is not given.
 
+### `omc worktree create`
+
+Creates a task folder: one git worktree ("copy") per repository of a multi-repo workspace, each on a new branch, all in one folder. The command runs from inside a workspace that has an `.omc-workspace` marker (see [Multi-repo workspaces](#multi-repo-workspaces-with-omc-workspace)).
+
+```bash
+omc worktree create login
+omc worktree create login --repos backend,frontend --base origin/main
+omc worktree create login --path /srv/work --json
+```
+
+The folder is `<path>/task/<workspace>-<name>`, where `<path>` is `~/Workspace/omc-worktrees` by default. Options (default in brackets):
+
+- `<name>`: the task name. It is lowercased, its words are joined by `-`, and it is cut to 48 characters.
+- `--repos <dirs>` [the `repos` list of `.omc-workspace`; inside a task folder, that folder's repositories]: comma-separated repository folder names under the workspace. A list with no name exits 2.
+- `--base <ref>` [the upstream default branch when `origin` is a GitHub fork, else `origin/HEAD`]: the commit each copy starts from. `origin/<branch>` takes that branch from origin after a fetch. A bare name is tried on origin, then as a local branch.
+- `--branch <name>` [`feat/<name>`]: the branch created in each repository. When a repository already has that branch, nothing is created.
+- `--path <dir>` [`~/Workspace/omc-worktrees`]: the folder that holds the `task` directory. A relative path is taken from the current directory.
+- `--json`: print `success`, `folder`, `branch`, `copies` and `warnings` as JSON. A failure prints `success: false` and `error`.
+
+The text output lists each copy with its branch, the `cd` command for the folder, and the command that removes it later. In the default root that command takes the folder name; outside it, the command takes the quoted full path.
+
+A failed create leaves nothing behind: the copies made by the call are removed again, and so is the folder when the call made it. Exit codes: `0` created, `1` failed (for example the folder exists, there is no `.omc-workspace`, or a repository has no commit to start from), `2` usage error.
+
+**Linked `node_modules`.** When a repository has a `package.json` and a `node_modules` folder that git ignores, each copy gets a link to that repository's `node_modules` (a symbolic link, or a junction on Windows). This is on by default for task folders. Set `team.ops.linkNodeModules` to `false` to turn it off; team worktrees keep the opposite default (see [TEAM-WORKTREE-MODE.md](TEAM-WORKTREE-MODE.md)). A copy that cannot be linked prints a warning with the reason, such as `workspaces` or `different_dependencies`; a missing `package.json` or `node_modules` gives no warning. Do not install dependencies in a linked copy: the packages are those of the main checkout, so `npm install` there changes them for that checkout too.
+
+### `omc worktree remove`
+
+Removes a task folder, every copy in it, and the branch of each copy that has no commits of its own.
+
+```bash
+omc worktree remove login
+omc worktree remove /srv/work/task/shop-login --json
+```
+
+`<name-or-path>` is an absolute path to the task folder, a folder name under `~/Workspace/omc-worktrees/task`, or a task name that only one folder has. A folder made with `--path` is found by its absolute path, which `create` prints.
+
+There is no `--force`. The command checks every copy before it removes the first one. When any check fails, nothing is removed, and each reason is printed as a blocker prefixed with the copy's name:
+
+```text
+Nothing was removed.
+  backend: 1 uncommitted or untracked file
+```
+
+A copy is blocked when any of these holds:
+
+- It has uncommitted or untracked files, or `git status` fails.
+- A file marked skip-worktree or assume-unchanged has changes. `git status` does not show them, so the command checks them separately.
+- It holds a submodule. Git refuses to remove such a worktree.
+- It has an ignored file that the main repository lacks or holds with different content. Build and cache names (`node_modules`, `dist`, `build`, `target`, `*.log` and similar) are not checked and are removed with the copy.
+- Its HEAD commit is on no branch, tag or remote-tracking ref.
+- A rebase, merge, cherry-pick, revert or bisect is in progress.
+- git has the copy locked, another worktree lies inside it, or its `.git` points to another repository.
+- A process you can inspect works in the folder. On Linux and macOS the processes are checked; where they cannot be listed, a warning says so.
+- A team whose leader works in the folder.
+- The task folder or its `.omc` directory holds entries the command does not own, listed as `<path> exists only here`.
+- A copy whose directory is gone has a HEAD commit that exists only in that copy.
+
+The command also stops, with exit 1, when run from inside the task folder.
+
+Then each copy is removed in turn:
+
+1. Its links to the main checkout's `node_modules` are removed. The packages of the main checkout are never touched. A link that cannot be removed stops the command with an error.
+2. Its worktree is removed with `git worktree remove`, without `--force`.
+3. Its branch (`feat/<name>` by default) is deleted only while it still points at the commit the copy started from. A branch with commits stays, and the command prints `Kept branch <branch> in <repo>: it has commits`.
+
+The marker drops each copy after it is gone, so an interrupted removal is finished by running the same command again. When a removal fails after some copies are gone, the output says `Some copies were removed; the task folder stays.`
+
+Exit codes: `0` removed, `1` blocked, failed or stopped partway, `2` usage error. With `--json`, the output has `success`, `folder`, `error` and `blockers` when nothing was removed, and `warnings`.
+
 ### `omc ci-evidence`
 
 Signed evidence that one push run passed on GitHub. The commands run only when you type them; no hook calls them. OMC reads the run through `gh api`, so `gh` holds the credentials and OMC never reads or passes a token.

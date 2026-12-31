@@ -8,7 +8,8 @@
 
 import { Command, InvalidArgumentError } from 'commander';
 import chalk from 'chalk';
-import { basename } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import {
   formatWorktreeReport,
   runWorktreeReport,
@@ -30,17 +31,36 @@ function splitList(value: string): string[] {
   return value.split(',').map((item) => item.trim()).filter((item) => item !== '');
 }
 
+/** `--repos` names at least one repository: an empty list would make create fall back to the workspace marker. */
+function parseRepos(value: string): string[] {
+  const names = splitList(value);
+  if (names.length === 0) throw new InvalidArgumentError(`--repos needs at least one repository folder name, got "${value}"`);
+  return names;
+}
+
+/** A path as one POSIX shell word, so that a printed command can be pasted as it is. */
+function shellQuote(path: string): string {
+  return `'${path.replace(/'/g, "'\\''")}'`;
+}
+
+/** The argument that `omc worktree remove` takes for a folder: its name in the default root, else its quoted path. */
+function removeArgument(folder: string): string {
+  const defaultTaskDir = join(homedir(), 'Workspace', 'omc-worktrees', 'task');
+  return dirname(folder) === defaultTaskDir ? basename(folder) : shellQuote(folder);
+}
+
 function printCreated(result: TaskFolderCreateResult): void {
   for (const note of result.notes) console.log(chalk.gray(note));
   for (const warning of result.warnings) console.warn(chalk.yellow(warning));
   console.log(`Task folder ready: ${result.folder}`);
+  const width = Math.max(0, ...result.copies.map((copy) => copy.name.length)) + 2;
   for (const copy of result.copies) {
-    console.log(`  ${copy.name.padEnd(10)}${copy.branch ?? 'detached'}`);
+    console.log(`  ${copy.name.padEnd(width)}${copy.branch ?? 'detached'}`);
   }
   console.log('Start working:');
-  console.log(`  cd '${result.folder}'`);
+  console.log(`  cd ${shellQuote(result.folder)}`);
   console.log('Remove it later:');
-  console.log(`  omc worktree remove ${basename(result.folder)}`);
+  console.log(`  omc worktree remove ${removeArgument(result.folder)}`);
 }
 
 function printRemoved(result: TaskFolderRemoveResult): void {
@@ -113,17 +133,17 @@ export function worktreeCommand(): Command {
   worktree
     .command('create <name>')
     .description('Create a task folder with one git worktree per repository of the workspace')
-    .option('--repos <dirs>', 'Repository folder names under the workspace, comma-separated (default: the repos list of .omc-workspace)')
+    .option('--repos <dirs>', 'Repository folder names under the workspace, comma-separated (default: the repos list of .omc-workspace)', parseRepos)
     .option('--base <branch>', 'Base branch; origin/<branch> starts from origin (default: the fork source, else origin/HEAD)')
     .option('--branch <name>', 'Branch created in each repository (default: feat/<name>)')
     .option('--path <dir>', 'Folder that holds the task directory (default: ~/Workspace/omc-worktrees)')
     .option('--json', 'Output as JSON')
-    .action((name: string, options: { repos?: string; base?: string; branch?: string; path?: string; json?: boolean }) => {
+    .action((name: string, options: { repos?: string[]; base?: string; branch?: string; path?: string; json?: boolean }) => {
       try {
         const result = createTaskFolder({
           name,
           cwd: process.cwd(),
-          repos: options.repos === undefined ? undefined : splitList(options.repos),
+          repos: options.repos,
           base: options.base,
           branch: options.branch,
           path: options.path,

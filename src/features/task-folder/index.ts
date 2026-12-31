@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -23,7 +24,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { loadConfig } from '../../config/loader.js';
 import { resolveBaseCommit, resolveForkSource } from '../../cli/commands/fork-source.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { localOnlyFiles, omcLocalEntries } from '../../lib/local-only-files.js';
+import { hiddenChanges, localOnlyFiles, omcLocalEntries } from '../../lib/local-only-files.js';
 import { linkNodeModules, unlinkNodeModules } from '../../lib/node-modules-link.js';
 import { processCwds } from '../../lib/process-cwd.js';
 import {
@@ -83,7 +84,7 @@ export interface TaskFolderCreateResult {
 }
 
 export interface TaskFolderRemoveOptions {
-  /** Absolute path, a folder name under ~/Workspace/omc-worktrees/task, or the task name when only one folder has it. */
+  /** Absolute path, a relative path (it has a separator), a folder name under ~/Workspace/omc-worktrees/task, or the task name when only one folder has it. */
   target: string;
   /** Directory the command runs from; the folder cannot be removed from inside itself. */
   cwd: string;
@@ -109,6 +110,8 @@ interface ListedWorktree {
   path: string;
   head: string;
   locked: boolean;
+  /** Full ref of the branch the worktree has checked out, or null when detached. */
+  branch: string | null;
 }
 
 type Listings = Map<string, ListedWorktree[] | null>;
@@ -129,6 +132,8 @@ const OMC_DIR = '.omc';
 const CLAUDE_DIR = '.claude';
 const LOCAL_SETTINGS = 'settings.local.json';
 const TASK_LABEL = 'task folder';
+const ORIGIN_HEAD = 'refs/remotes/origin/HEAD';
+const ORIGIN_PREFIX = 'refs/remotes/origin/';
 const NO_PROMPT_ENV = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const PROCESS_WARNING = 'Running processes could not be checked. Close agents working in a copy before you remove it.';
 const OPERATION_FILES = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
@@ -262,12 +267,13 @@ function listWorktrees(repoRoot: string): ListedWorktree[] | null {
   let current: ListedWorktree | null = null;
   for (const line of run.stdout.split('\n')) {
     if (line.startsWith('worktree ')) {
-      current = { path: line.slice('worktree '.length), head: '', locked: false };
+      current = { path: line.slice('worktree '.length), head: '', locked: false, branch: null };
       listed.push(current);
     } else if (line === '') {
       current = null;
     } else if (current !== null) {
       if (line.startsWith('HEAD ')) current.head = line.slice('HEAD '.length);
+      else if (line.startsWith('branch ')) current.branch = line.slice('branch '.length);
       else if (line === 'locked' || line.startsWith('locked ')) current.locked = true;
     }
   }
@@ -360,8 +366,11 @@ function chooseBase(repo: WorkspaceRepo, requested: string | undefined, out: Not
     if (sha === null) throw new TaskFolderError(`${repo.name}: no origin/${requested} and no local branch ${requested}`);
     return sha;
   }
-  const sha = commitOf(repo.repoRoot, 'refs/remotes/origin/HEAD');
-  if (sha !== null) return sha;
+  const originHead = gitText(repo.repoRoot, ['symbolic-ref', '--quiet', ORIGIN_HEAD]);
+  if (originHead !== null && originHead.startsWith(ORIGIN_PREFIX)) {
+    const sha = originBranch(repo, originHead.slice(ORIGIN_PREFIX.length), out);
+    if (sha !== null) return sha;
+  }
   out.warnings.push(`${repo.name}: no origin default branch, starting from the current commit`);
   const head = commitOf(repo.repoRoot, 'HEAD');
   if (head === null) throw new TaskFolderError(`${repo.name}: the repository has no commit to start from`);
@@ -416,18 +425,35 @@ function linkingEnabled(cwd: string): boolean {
   }
 }
 
-/** Creates the copies, or none: createWorkspaceCopies removes what it made when one copy fails. */
+/** Claims the folder with an exclusive mkdir, so two creates with one name cannot share it. */
+function claimFolder(folder: string): void {
+  mkdirSync(dirname(folder), { recursive: true });
+  try {
+    mkdirSync(folder);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new TaskFolderError(`The task folder already exists: ${folder}`);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Creates the copies, or none: createWorkspaceCopies removes what it made when one copy fails.
+ * The folder claimed by the caller is removed with them when it is empty.
+ */
 function createCopies(folder: string, plans: WorkspaceCopyPlan[]): WorkspaceCopy[] {
   try {
     return createWorkspaceCopies(folder, plans);
   } catch (error) {
+    if (existsOnDisk(folder) && readdirSync(folder).length === 0) rmdirSync(folder);
     throw wrapError(error);
   }
 }
 
 /**
  * Writes the marker of a new folder. When that fails, the copies are removed again, as after a git failure.
- * Each copy's repoRoot is stored relative to the workspace, so the folder still works when the workspace moves.
+ * Each copy's repoRoot is stored relative to the workspace root, which is stored as an absolute path.
  */
 function recordTask(folder: string, workspace: string, name: string, copies: WorkspaceCopy[]): void {
   const realWorkspace = realpathSync(workspace);
@@ -451,7 +477,10 @@ function recordTask(folder: string, workspace: string, name: string, copies: Wor
 function rollbackCopies(folder: string, copies: WorkspaceCopy[]): string[] {
   const leftovers: string[] = [];
   for (const copy of copies) {
-    if (!runGit(copy.repoRoot, ['worktree', 'remove', copy.path]).ok) leftovers.push(copy.path);
+    if (!runGit(copy.repoRoot, ['worktree', 'remove', copy.path]).ok) {
+      leftovers.push(copy.path);
+      continue;
+    }
     if (copy.branch === null) continue;
     const ref = `refs/heads/${copy.branch}`;
     if (commitOf(copy.repoRoot, ref) === copy.baseCommit) {
@@ -466,11 +495,13 @@ function rollbackCopies(folder: string, copies: WorkspaceCopy[]): string[] {
   return leftovers;
 }
 
-function linkCopies(copies: WorkspaceCopy[], warnings: string[]): void {
+function linkCopies(copies: WorkspaceCopy[], out: Notices): void {
   for (const copy of copies) {
     const result = linkNodeModules(copy.repoRoot, copy.path);
-    if (!result.linked && LINK_WARNING_REASONS.has(result.reason)) {
-      warnings.push(`${copy.name}: node_modules not linked (${result.reason}). Install dependencies there before you run tests.`);
+    if (result.linked) {
+      out.notes.push(`${copy.name}: node_modules linked to ${copy.repoRoot}; do not install there`);
+    } else if (LINK_WARNING_REASONS.has(result.reason)) {
+      out.warnings.push(`${copy.name}: node_modules not linked (${result.reason}). Install dependencies there before you run tests.`);
     }
   }
 }
@@ -509,16 +540,20 @@ export function createTaskFolder(options: TaskFolderCreateOptions): TaskFolderCr
     branch,
   }));
 
+  claimFolder(folder);
   const copies = createCopies(folder, plans);
   recordTask(folder, workspace, name, copies);
-  if (linked) linkCopies(copies, out.warnings);
+  if (linked) linkCopies(copies, out);
   return { folder, branch, copies, notes: out.notes, warnings: out.warnings };
 }
 
-/** Finds the task folder for `target`: an absolute path, a folder name, or a task name that only one folder has. */
-function findTaskFolder(target: string): string {
-  if (isAbsolute(target)) {
-    const folder = resolve(target);
+/**
+ * Finds the task folder for `target`: a path (absolute, or relative to `cwd` when it has a separator), a folder name,
+ * or a task name that only one folder has.
+ */
+function findTaskFolder(target: string, cwd: string): string {
+  if (isAbsolute(target) || /[\\/]/.test(target)) {
+    const folder = resolve(cwd, target);
     if (readTask(folder) === null) throw notTaskFolder(folder);
     return folder;
   }
@@ -549,10 +584,18 @@ function copyBlockers(folder: string, workspace: string, copy: TaskCopy, listing
   const label = copy.name;
   const repoRoot = resolve(workspace, copy.repoRoot);
   const listed = listingOf(repoRoot, listings);
-  if (listed === null) return [`${label}: git could not list the worktrees of this repository`];
+  if (listed === null) {
+    return [
+      existsOnDisk(repoRoot)
+        ? `${label}: git could not list the worktrees of this repository`
+        : `${label}: repository ${repoRoot} does not exist; the workspace may have moved`,
+    ];
+  }
   const entry = listed.find((item) => samePath(item.path, copy.path));
   if (!existsOnDisk(copy.path)) return missingCopyRows(label, repoRoot, entry);
-  if (entry === undefined) return [`${label}: git does not list this directory as a worktree`];
+  if (entry === undefined) {
+    return [`${label}: git does not list this directory as a worktree; delete it by hand: ${copy.path}`];
+  }
   try {
     validateWorktreeRemovalTarget({ candidatePath: copy.path, expectedRoots: [folder], mainRepoRoots: [repoRoot] });
   } catch (error) {
@@ -562,6 +605,7 @@ function copyBlockers(folder: string, workspace: string, copy: TaskCopy, listing
   if (entry.locked) rows.push(`${label}: locked as a worktree`);
   if (!sharesRepository(copy.path, repoRoot)) rows.push(`${label}: its .git points to another repository`);
   rows.push(...dirtyRows(label, copy.path));
+  rows.push(...submoduleRows(label, copy.path));
   const nested = listed.find((other) => !samePath(other.path, copy.path) && within(copy.path, other.path));
   if (nested !== undefined) rows.push(`${label}: contains another worktree: ${nested.path}`);
   rows.push(...commitRows(label, copy.path));
@@ -592,6 +636,7 @@ function dirtyRows(label: string, copyPath: string): string[] {
   const rows: string[] = [];
   const count = countStatusEntries(status.stdout);
   if (count > 0) rows.push(`${label}: ${count} uncommitted or untracked ${count === 1 ? 'file' : 'files'}`);
+  rows.push(...hiddenRows(label, copyPath));
   const gitDir = gitText(copyPath, ['rev-parse', '--git-dir']);
   if (gitDir === null) {
     rows.push(`${label}: git could not read this copy; check it by hand`);
@@ -601,6 +646,22 @@ function dirtyRows(label: string, copyPath: string): string[] {
   const operation = OPERATION_FILES.find((name) => existsSync(join(dir, name)));
   if (operation !== undefined) rows.push(`${label}: operation in progress: ${operation}`);
   return rows;
+}
+
+/** Paths that git status does not show because they are marked skip-worktree or assume-unchanged. */
+function hiddenRows(label: string, copyPath: string): string[] {
+  try {
+    return listRows(label, hiddenChanges(copyPath), (path) => `${path} is marked skip-worktree or assume-unchanged`);
+  } catch {
+    return [`${label}: git could not list the index of this copy; check it by hand`];
+  }
+}
+
+/** Git refuses to remove a working tree that has a submodule entry, whether the submodule is checked out or not. */
+function submoduleRows(label: string, copyPath: string): string[] {
+  const run = runGit(copyPath, ['submodule', 'status']);
+  if (!run.ok) return [`${label}: git submodule status failed; check this copy by hand`];
+  return run.stdout.trim() === '' ? [] : [`${label}: contains a submodule; git cannot remove this copy`];
 }
 
 /** Commits that no branch, tag or remote branch holds: they exist only in this copy. */
@@ -682,12 +743,20 @@ function blockersOf(folder: string, task: TaskState, warnings: string[]): string
   return [...copyRows, ...folderBlockers(folder, task.copies.map((copy) => copy.name), warnings)];
 }
 
-/** Deletes the branch only while it still points at the base commit. Returns the note to print, or null. */
+/**
+ * Deletes the branch only while it points at the base commit and no worktree of the repository has it checked out.
+ * Returns the note to print, or null.
+ */
 function deleteBranch(repoRoot: string, name: string, branch: string, baseCommit: string): string | null {
   const ref = `refs/heads/${branch}`;
   const tip = commitOf(repoRoot, ref);
   if (tip === null) return null;
   if (tip !== baseCommit) return `Kept branch ${branch} in ${name}: it has commits`;
+  // Listed again: the copy being removed no longer counts as a holder of the branch.
+  const listed = listWorktrees(repoRoot);
+  if (listed === null) throw new TaskFolderError(`${name}: git could not list the worktrees of this repository`);
+  const holder = listed.find((item) => item.branch === ref);
+  if (holder !== undefined) return `Kept branch ${branch} in ${name}: it is checked out in ${holder.path}`;
   const run = runGit(repoRoot, ['update-ref', '-d', ref, baseCommit]);
   if (!run.ok) throw new TaskFolderError(`${name}: could not delete branch ${branch}: ${run.stderr}`);
   return null;
@@ -710,12 +779,32 @@ function removeCopy(folder: string, workspace: string, copy: TaskCopy, notes: st
   const listed = listWorktrees(repoRoot);
   if (listed === null) throw new TaskFolderError(`${copy.name}: git could not list the worktrees of this repository`);
   if (listed.some((item) => samePath(item.path, copy.path))) {
-    const run = runGit(repoRoot, ['worktree', 'remove', copy.path]);
-    if (!run.ok) throw new TaskFolderError(`${copy.name}: git worktree remove failed: ${run.stderr}`);
+    // No time limit: removing a copy with installed packages can take longer than the limit of the other git calls.
+    const run = runGit(repoRoot, ['worktree', 'remove', copy.path], { timeout: 0 });
+    if (!run.ok) failedRemoval(copy, repoRoot, run.stderr);
   }
   if (copy.branch !== null) {
     const note = deleteBranch(repoRoot, copy.name, copy.branch, copy.baseCommit);
     if (note !== null) notes.push(note);
+  }
+}
+
+/**
+ * git drops a copy's registration even when it cannot delete the directory. The leftover directory is then deleted here:
+ * the checks before the removal already passed for this copy, so what git kept is cache output or a file it could not
+ * delete. Stops with the path when the directory stays, or when git still lists the copy.
+ */
+function failedRemoval(copy: TaskCopy, repoRoot: string, stderr: string): void {
+  const listed = listWorktrees(repoRoot);
+  if (listed === null || listed.some((item) => samePath(item.path, copy.path))) {
+    throw new TaskFolderError(`${copy.name}: git worktree remove failed: ${stderr}`);
+  }
+  try {
+    rmSync(copy.path, { recursive: true, force: true });
+  } catch (error) {
+    throw new TaskFolderError(
+      `${copy.name}: git removed the copy but its directory stays: ${copy.path} (${errorMessage(error)}). Delete it by hand, then run this command again.`,
+    );
   }
 }
 
@@ -731,7 +820,9 @@ function removeFolderContents(folder: string): void {
   try {
     rmdirSync(folder);
   } catch (error) {
-    throw new TaskFolderError(`The task folder still holds entries: ${folder} (${errorMessage(error)})`);
+    throw new TaskFolderError(
+      `The task folder could not be removed and no longer has its marker; delete the rest by hand: ${folder} (${errorMessage(error)})`,
+    );
   }
 }
 
@@ -741,7 +832,7 @@ function removeFolderContents(folder: string): void {
  */
 export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRemoveResult {
   const cwd = resolve(options.cwd);
-  const folder = findTaskFolder(options.target);
+  const folder = findTaskFolder(options.target, cwd);
   if (within(folder, cwd)) {
     throw new TaskFolderError('You are inside this folder. Run the command from another directory.');
   }
