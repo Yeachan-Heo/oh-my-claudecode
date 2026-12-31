@@ -6,6 +6,8 @@ import { teamCommand } from '../team.js';
 
 const LIST_TASKS_NEXT = 'Run omc team api list-tasks to see the task ids.';
 const CLAIM_CONFLICT_NEXT = 'Read the task with omc team api read-task. Do not work on a task that another worker holds.';
+const RENEW_INVALID_TRANSITION_NEXT = 'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim.';
+const TRANSITION_INVALID_TRANSITION_NEXT = 'Read the task with omc team api read-task and use its current status as from. If it is no longer in_progress, your claim has ended: do not send this result again.';
 
 /** Helper: capture console.log output during a callback */
 async function captureLog(fn: () => Promise<void>): Promise<string[]> {
@@ -42,6 +44,23 @@ async function initTeamState(teamName: string, wd: string): Promise<void> {
 async function runApi(args: string[]): Promise<Record<string, any>> {
   const logs = await captureLog(() => teamCommand(['api', ...args, '--json']));
   return JSON.parse(logs[0]);
+}
+
+/** Runs one `omc team api` call without --json and returns what it printed to stdout and stderr. */
+async function runApiText(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = (...parts: unknown[]) => stdout.push(parts.map(String).join(' '));
+  console.error = (...parts: unknown[]) => stderr.push(parts.map(String).join(' '));
+  try {
+    await teamCommand(['api', ...args]);
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+  return { stdout: stdout.join('\n'), stderr: stderr.join('\n') };
 }
 
 describe('omc team api next step', () => {
@@ -112,5 +131,100 @@ describe('omc team api next step', () => {
     expect(envelope.ok).toBe(true);
     expect(envelope.data.count).toBe(0);
     expect(Object.keys(envelope)).not.toContain('next');
+  });
+
+  it('gives the read-task step for renew-task-claim on a pending task, without as from', async () => {
+    const created = await runApi(['create-task', '--input', JSON.stringify({
+      team_name: TEAM_NAME,
+      subject: 'Renew pending task',
+      description: 'CLI next step test',
+    })]);
+    const envelope = await runApi(['renew-task-claim', '--input', JSON.stringify({
+      team_name: TEAM_NAME,
+      task_id: created.data.task.id,
+      claim_token: 'stale-token',
+      worker: 'worker-1',
+    })]);
+
+    expect(envelope.ok).toBe(true);
+    expect(envelope.data).toEqual({ ok: false, error: 'invalid_transition' });
+    expect(envelope.next).toBe(RENEW_INVALID_TRANSITION_NEXT);
+    expect(envelope.next).not.toContain('as from');
+  });
+
+  it('gives the read-task step for renew-task-claim on a blocked task, without as from', async () => {
+    await writeFile(join(wd, '.omc', 'state', 'team', TEAM_NAME, 'tasks', 'task-1.json'), JSON.stringify({
+      id: '1',
+      subject: 'Blocked task',
+      description: 'CLI next step test',
+      status: 'blocked',
+      created_at: new Date().toISOString(),
+      version: 1,
+    }));
+
+    const envelope = await runApi(['renew-task-claim', '--input', JSON.stringify({
+      team_name: TEAM_NAME,
+      task_id: '1',
+      claim_token: 'stale-token',
+      worker: 'worker-1',
+    })]);
+
+    expect(envelope.ok).toBe(true);
+    expect(envelope.data).toEqual({ ok: false, error: 'invalid_transition' });
+    expect(envelope.next).toBe(RENEW_INVALID_TRANSITION_NEXT);
+    expect(envelope.next).not.toContain('as from');
+  });
+
+  it('keeps the as-from step for invalid_transition from transition-task-status', async () => {
+    const created = await runApi(['create-task', '--input', JSON.stringify({
+      team_name: TEAM_NAME,
+      subject: 'Transition pending task',
+      description: 'CLI next step test',
+    })]);
+    const envelope = await runApi(['transition-task-status', '--input', JSON.stringify({
+      team_name: TEAM_NAME,
+      task_id: created.data.task.id,
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: 'stale-token',
+    })]);
+
+    expect(envelope.ok).toBe(true);
+    expect(envelope.data).toEqual({ ok: false, error: 'invalid_transition' });
+    expect(envelope.next).toBe(TRANSITION_INVALID_TRANSITION_NEXT);
+    expect(envelope.next).toContain('use its current status as from');
+  });
+
+  it('prints the next step to stderr only when read-task fails without --json', async () => {
+    const { stdout, stderr } = await runApiText(['read-task', '--input', JSON.stringify({ team_name: TEAM_NAME, task_id: '999' })]);
+
+    expect(stdout).toBe('');
+    expect(stderr).toBe(`error operation=read-task code=task_not_found: task_not_found\nnext: ${LIST_TASKS_NEXT}`);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('prints the next step to stderr only when claim-task reports claim_conflict without --json', async () => {
+    const created = await runApi(['create-task', '--input', JSON.stringify({
+      team_name: TEAM_NAME,
+      subject: 'Text mode conflict',
+      description: 'CLI next step test',
+    })]);
+    const claimInput = JSON.stringify({ team_name: TEAM_NAME, task_id: created.data.task.id, worker: 'worker-1' });
+    await runApi(['claim-task', '--input', claimInput]);
+
+    const { stdout, stderr } = await runApiText(['claim-task', '--input', claimInput]);
+
+    expect(JSON.parse(stdout)).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(stderr).toBe(`next: ${CLAIM_CONFLICT_NEXT}`);
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it('prints no next step to stderr after a successful call without --json', async () => {
+    const { stdout, stderr } = await runApiText(['list-tasks', '--input', JSON.stringify({ team_name: TEAM_NAME })]);
+
+    expect(stdout.split('\n')[0]).toBe('ok operation=list-tasks');
+    expect(JSON.parse(stdout.slice('ok operation=list-tasks\n'.length))).toMatchObject({ count: 0 });
+    expect(stderr).toBe('');
+    expect(process.exitCode ?? 0).toBe(0);
   });
 });

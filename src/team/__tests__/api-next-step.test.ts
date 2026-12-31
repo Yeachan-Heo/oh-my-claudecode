@@ -3,6 +3,8 @@ import type { TeamApiEnvelope } from '../api-interop.js';
 import { teamApiNextStep } from '../api-next-step.js';
 
 const APPROVAL_NEXT = "The task needs the leader's approval. Ask leader-fixed with omc team api send-message, then claim it again after the approval.";
+const RENEW_INVALID_TRANSITION_NEXT = 'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim.';
+const CLAIM_CONFLICT_NEXT = 'Read the task with omc team api read-task. Do not work on a task that another worker holds.';
 
 function failure(code: string, message = code): TeamApiEnvelope {
   return { ok: false, operation: 'claim-task', error: { code, message } };
@@ -21,13 +23,29 @@ describe('teamApiNextStep', () => {
     ['blocked_dependency', 'Wait until the listed dependencies are completed, then claim the task again.'],
     ['already_terminal', 'The task is already finished. Do not change it; take the next assigned task.'],
     ['lease_expired', 'Your claim ended and cannot be renewed. Send your result to leader-fixed with omc team api send-message.'],
-    ['invalid_transition', 'Read the task with omc team api read-task and use its current status as from.'],
+    ['invalid_transition', 'Read the task with omc team api read-task and use its current status as from. If it is no longer in_progress, your claim has ended: do not send this result again.'],
     [
       'missing_delegation_compliance_evidence',
       'Send the transition again with a result that has a summary, verification and a line Subagent skip reason: <why>.',
     ],
   ])('maps %s to its next step', (code, next) => {
     expect(teamApiNextStep('transition-task-status', failure(code))).toBe(next);
+  });
+
+  it('keeps the as-from step for invalid_transition from transition-task-status', () => {
+    expect(teamApiNextStep('transition-task-status', failure('invalid_transition')))
+      .toContain('use its current status as from');
+  });
+
+  it('gives the read-task step for invalid_transition from renew-task-claim, without as from', () => {
+    const next = teamApiNextStep('renew-task-claim', failure('invalid_transition'));
+
+    expect(next).toBe(RENEW_INVALID_TRANSITION_NEXT);
+    expect(next).not.toContain('as from');
+  });
+
+  it('keeps the generic step for other codes from renew-task-claim', () => {
+    expect(teamApiNextStep('renew-task-claim', failure('claim_conflict'))).toBe(CLAIM_CONFLICT_NEXT);
   });
 
   it('substitutes the operation name into invalid_input', () => {

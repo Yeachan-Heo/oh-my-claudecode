@@ -10,6 +10,9 @@ const APPROVAL_NEXT_STEP =
 const PARSE_FAILURE_NEXT_STEP =
   'Run omc team api --help to see the operations, then omc team api <operation> --help for the required fields and an example.';
 
+const RENEW_INVALID_TRANSITION_NEXT_STEP =
+  'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim.';
+
 const NEXT_STEP_BY_CODE = new Map<string, string>([
   ['team_not_found', 'Check team_name, and run the command from the project that started the team.'],
   ['task_not_found', 'Run omc team api list-tasks to see the task ids.'],
@@ -18,11 +21,16 @@ const NEXT_STEP_BY_CODE = new Map<string, string>([
   ['blocked_dependency', 'Wait until the listed dependencies are completed, then claim the task again.'],
   ['already_terminal', 'The task is already finished. Do not change it; take the next assigned task.'],
   ['lease_expired', 'Your claim ended and cannot be renewed. Send your result to leader-fixed with omc team api send-message.'],
-  ['invalid_transition', 'Read the task with omc team api read-task and use its current status as from.'],
+  ['invalid_transition', 'Read the task with omc team api read-task and use its current status as from. If it is no longer in_progress, your claim has ended: do not send this result again.'],
   [
     'missing_delegation_compliance_evidence',
     'Send the transition again with a result that has a summary, verification and a line Subagent skip reason: <why>.',
   ],
+]);
+
+// Codes whose next step depends on the operation that returned them, keyed by `operation/code`.
+const NEXT_STEP_BY_OPERATION_CODE = new Map<string, string>([
+  ['renew-task-claim/invalid_transition', RENEW_INVALID_TRANSITION_NEXT_STEP],
 ]);
 
 interface TeamApiFailure {
@@ -58,5 +66,5 @@ export function teamApiNextStep(operation: string, envelope: TeamApiEnvelope): s
       ? PARSE_FAILURE_NEXT_STEP
       : `Run omc team api ${operation} --help for the required fields and an example.`;
   }
-  return NEXT_STEP_BY_CODE.get(code);
+  return NEXT_STEP_BY_OPERATION_CODE.get(`${operation}/${code}`) ?? NEXT_STEP_BY_CODE.get(code);
 }
