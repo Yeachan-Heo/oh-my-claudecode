@@ -98,6 +98,7 @@ import type {
   TeamInstanceDisposalAuthorization,
   TeamInstanceId,
   TeamInstanceReservation,
+  TeamMonitorSnapshotState,
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
@@ -11201,7 +11202,7 @@ export async function monitorTeamV2(
   const deadWorkers: string[] = [];
   const nonReportingWorkers: string[] = [];
   const recommendations: string[] = [];
-  const workerActivityByName: Record<string, { digest: string; changed_at: string }> = {};
+  const workerActivityByName: NonNullable<TeamMonitorSnapshotState["workerActivityByName"]> = {};
   const workerTurnCountByName: Record<string, number> = {};
   const workerTurnBaselineByName: Record<string, { task_id: string; turn_count: number }> = {};
 
@@ -11337,13 +11338,17 @@ export async function monitorTeamV2(
         paneCapture,
         w.launch_descriptor?.provider ?? w.worker_cli,
       );
+      // A status that cannot be read for one poll is not activity: the last one read stays in the digest.
+      const statusUnread = status.state === "unknown" && status.updated_at === "";
+      const reportedStatus = statusUnread
+        ? previousActivity?.status
+        : JSON.stringify([status.state, status.updated_at]);
       const digest = createHash("sha256")
         .update(
           JSON.stringify([
             w.launch_attempt_id ?? "",
             activityText,
-            status.state,
-            status.updated_at,
+            reportedStatus ?? "",
             // The kept count: a heartbeat that cannot be read for one poll is not activity.
             turnProgress.turnCount ?? 0,
           ]),
@@ -11353,7 +11358,11 @@ export async function monitorTeamV2(
         previousActivity?.digest === digest
           ? previousActivity.changed_at
           : new Date().toISOString();
-      workerActivityByName[w.name] = { digest, changed_at: changedAt };
+      workerActivityByName[w.name] = {
+        digest,
+        changed_at: changedAt,
+        ...(reportedStatus !== undefined ? { status: reportedStatus } : {}),
+      };
       entry.unchangedSince = changedAt;
     } else if (previousActivity) {
       workerActivityByName[w.name] = previousActivity;

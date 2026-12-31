@@ -560,6 +560,42 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     }
   });
 
+  it('keeps the unchanged time while the status file is missing or half written', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-status-unread-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
+      stdout: args[0] === 'capture-pane' ? '> \n' : '',
+      stderr: '',
+    }));
+    const statusPath = join(workerDir, 'status.json');
+    const working = JSON.stringify({ state: 'working', current_task_id: '1', updated_at: '2026-12-31T11:00:00.000Z' });
+    const blocked = JSON.stringify({ state: 'blocked', current_task_id: '1', updated_at: '2026-12-31T11:05:00.000Z' });
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const pollAt = async (time: string, status: string | null): Promise<string | undefined> => {
+        vi.setSystemTime(new Date(time));
+        if (status === null) await rm(statusPath, { force: true });
+        else await writeFile(statusPath, status, 'utf-8');
+        return (await monitorTeamV2('demo-team', cwd))?.workers[0]?.unchangedSince;
+      };
+      const start = '2026-12-31T11:00:00.000Z';
+      expect(await pollAt(start, working)).toBe(start);
+      expect(await pollAt('2026-12-31T11:01:00.000Z', null)).toBe(start);
+      expect(await pollAt('2026-12-31T11:02:00.000Z', working.slice(0, 20))).toBe(start);
+      expect(await pollAt('2026-12-31T11:03:00.000Z', working)).toBe(start);
+      // A new status is still activity, also right after a failed read.
+      expect(await pollAt('2026-12-31T11:04:00.000Z', null)).toBe(start);
+      expect(await pollAt('2026-12-31T11:05:00.000Z', blocked)).toBe('2026-12-31T11:05:00.000Z');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not add up the turns of a worker that takes a few turns between polls', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-turn-pace-'));
     isolateFixtureRoot(cwd);

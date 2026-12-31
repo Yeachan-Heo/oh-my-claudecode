@@ -42,6 +42,21 @@ describe('paneActivityText', () => {
     expect(paneActivityText(frame.replace('? for shortcuts', '41% context left'), 'codex')).toBe(early);
   });
 
+  it.each(['? for shortcuts', '← for agents', '41% context left', '41% context remaining', '⌃J newline'])(
+    'ignores the rows below an unframed input row whose only known footer is "%s"',
+    (footer) => {
+      const screen = (hud: string): string => ['• Done', '', '› Write tests for @filename', '', footer, hud].join('\n');
+      expect(paneActivityText(screen('HUD 58%'), 'codex')).toBe(paneActivityText(screen('HUD 41%'), 'codex'));
+      expect(paneActivityText(screen('HUD 41%'), 'codex')).toBe('Done');
+    },
+  );
+
+  it('keeps ordinary output below an unframed prompt row', () => {
+    const screen = (output: string): string => ['• Done', '', '› Write tests for @filename', '', 'Reading the context file', output].join('\n');
+    expect(paneActivityText(screen('Ran 14 tests'), 'codex')).not.toBe(paneActivityText(screen('Ran 12 tests'), 'codex'));
+    expect(paneActivityText(screen('Ran 12 tests'), 'codex')).toContain('Ran 12 tests');
+  });
+
   it.each([['is empty', '❯  '], ['holds a draft', '❯ a']])('ignores the HUD below a framed Claude input box that %s', (_name, prompt) => {
     const frame = readFileSync(join(FRAMES_ROOT, 'claude/2.1.142/idle-gutter.txt'), 'utf8').trimEnd().replace(/❯ {2}/u, prompt);
     expect(frame).toContain(`│ ${prompt}`);
