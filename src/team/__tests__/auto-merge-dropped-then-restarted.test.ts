@@ -141,13 +141,14 @@ describe('dropped leader commits that a worker still has', () => {
 
   describe.each([false, true])('after the leader added a line, the worker edited it and the leader removed it again, with a restart: %s', (restart) => {
     it.each([
-      ['keeps the edited line', false],
-      ['takes the line out', true],
-    ])('handles a worker that %s', async (_name, expected) => {
+      ['keeps the edited line', false, []],
+      ['keeps the edited line, where another function has the same name', false, ['function other() {', '  const limit = 5;', '}']],
+      ['takes the line out', true, []],
+    ])('handles a worker that %s', async (_name, expected, rest) => {
       const cwd = fixture.workers[0]!.worktreePath;
       const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
       const body = (added: string[] = []): string => (
-        `${lines.flatMap((line, i) => [...(i === 5 ? added : []), line]).join('\n')}\n`
+        `${[...lines.flatMap((line, i) => [...(i === 5 ? added : []), line]), ...rest].join('\n')}\n`
       );
       const edited = body(['const limit = 250;']);
       commit(config.repoRoot, 'x.ts', body());

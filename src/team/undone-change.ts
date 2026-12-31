@@ -362,11 +362,16 @@ function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunk
     && hasLine(repoRoot, leaderSha, line);
 }
 
-/** The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. */
-function inheritedLines(repoRoot: string, commit: string, tip: string): Set<string> {
-  const lines = new Set<string>();
+/**
+ * The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. By the
+ * header line of the file, because the same line in another file, such as a blank one, can be the worker's own.
+ */
+function inheritedLines(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
+  const files = new Map<string, Set<string>>();
   for (const [path, { to }] of changedPaths(repoRoot, `${commit}^`, commit)) {
     if (!to.mode.startsWith('100') || !hasPath(repoRoot, tip, path)) continue;
+    const lines = new Set<string>();
+    for (const file of addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).keys()) files.set(file, lines);
     let mine = false;
     for (const line of git(
       repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', path,
@@ -376,7 +381,7 @@ function inheritedLines(repoRoot: string, commit: string, tip: string): Set<stri
       } else if (/^[0-9a-f]{40,64} \d+ \d+/.test(line)) mine = line.startsWith(`${commit} `);
     }
   }
-  return lines;
+  return files;
 }
 
 /**
@@ -390,18 +395,18 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   const [added, notInLeader, own] = [[base, tip], [leaderSha, tip], [`${commit}^`, commit]]
     .map(([from, to]) => addedByFile(repoRoot, from!, to!, 0, [], true)) as [LinesByFile, LinesByFile, LinesByFile];
   const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
-  let inherited: Set<string> | undefined;
+  let inherited: Map<string, Set<string>> | undefined;
   // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
   // A blank line has no text that could match: blame alone tells whether the worker has it from the commit.
-  const isInherited = (line: string, others: string[]): boolean => (
+  const isInherited = (file: string, line: string, others: string[]): boolean => (
     (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other)))
-      && (inherited ??= inheritedLines(repoRoot, commit, tip)).has(line)
+      && (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
   );
   return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
     const lines = own.get(file)?.flat() ?? [];
     if (line !== '' && !word(line) && lines.some(word)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
-      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(line, lines));
+      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(file, line, lines));
   });
 }
 
@@ -451,16 +456,21 @@ function samePlace(mine: Place, theirs: Place): boolean {
 
 const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$]+/gu));
 
+/** The line without its numbers and quoted texts: what is left of `const limit = 100;` when only the value may differ. */
+const withoutValues = (line: string): string => line.replace(/"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])\d[\p{L}\p{N}_.]*/gu, '#');
+
 /**
  * Whether `mine` has an edited form of a line that `theirs` adds: more than half of its words are the same, and one of
- * them is not in the leader's file, which has only common words such as `const` in both. Equal lines are not edited.
+ * them is not in the leader's file, which has only common words such as `const` in both. If the leader's file has all of
+ * them, for example another `const limit`, the lines must differ only in a value. Equal lines are not edited.
  */
 function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
   const lines = added(mine);
-  return added(theirs).filter((line) => !lines.includes(line)).map(wordsOf).some((words) => lines.map(wordsOf).some((own) => {
-    const shared = Array.from(words).filter((word) => own.has(word));
-    return shared.length * 2 > words.size && shared.some((word) => !known.has(word));
+  return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
+    const [words, ownWords] = [wordsOf(line), wordsOf(own)];
+    const shared = Array.from(words).filter((word) => ownWords.has(word));
+    return shared.length * 2 > words.size && (shared.some((word) => !known.has(word)) || withoutValues(line) === withoutValues(own));
   }));
 }
 
