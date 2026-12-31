@@ -359,6 +359,19 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       }
     });
 
+    it('forwards the team worker reports switch only at 1, by name and never with a value', () => {
+      const argsWith = (value: string | undefined) => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], {
+        PATH: process.env.PATH,
+        ...CONTAINER_ENV,
+        ...(value === undefined ? {} : { OMC_TEAM_WORKER_REPORTS: value }),
+      }).args;
+      expect(argsWith('1').filter((arg) => arg === 'OMC_TEAM_WORKER_REPORTS')).toHaveLength(1);
+      expect(argsWith('1').join('\n')).not.toContain('OMC_TEAM_WORKER_REPORTS=');
+      for (const value of [undefined, '', '0', 'true']) {
+        expect(argsWith(value)).not.toContain('OMC_TEAM_WORKER_REPORTS');
+      }
+    });
+
     it('writes the git directory read-write at the same path so workers can commit', () => {
       const repo = join(ROOT, 'repo');
       mkdirSync(repo, { recursive: true });

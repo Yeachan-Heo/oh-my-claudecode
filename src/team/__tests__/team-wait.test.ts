@@ -69,7 +69,7 @@ function snapshotOf(workers: SnapshotWorker[], items: TeamTask[]): TeamSnapshotV
   const count = (status: TeamTask['status']): number => items.filter((item) => item.status === status).length;
   return {
     teamName: TEAM,
-    phase: 'team-exec',
+    phase: 'executing',
     workers,
     tasks: {
       total: items.length,
@@ -132,11 +132,32 @@ function waitedMs(result: TeamWaitResult): number {
   return result.ok ? result.waited_ms : Number.NaN;
 }
 
+// Outside a git repository the team state and the instance registry live under HOME/.omc, so each test gets its own HOME.
+function isolateFixtureRoot(root: string): () => void {
+  const previousHome = process.env.HOME;
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousOmcStateDir = process.env.OMC_STATE_DIR;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
+  delete process.env.OMC_STATE_DIR;
+
+  return () => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousOmcStateDir;
+  };
+}
+
 let cwd = '';
 let root = '';
+let restoreFixtureEnv: (() => void) | undefined;
 
 beforeEach(async () => {
   cwd = mkdtempSync(join(tmpdir(), 'team-wait-'));
+  restoreFixtureEnv = isolateFixtureRoot(cwd);
   root = absPath(cwd, TeamPaths.root(TEAM));
   await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE });
   mkdirSync(root, { recursive: true });
@@ -144,6 +165,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  restoreFixtureEnv?.();
+  restoreFixtureEnv = undefined;
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -221,6 +244,51 @@ describe('team wait: dead workers', () => {
     });
 
     expect(result).toMatchObject({ ok: true, reason: 'all_tasks_finished', tasks: { completed: 1 }, workers: [] });
+  });
+});
+
+describe('team wait: provider errors', () => {
+  const providerError = (error: string): NonNullable<SnapshotWorker['providerFailure']> => ({
+    error,
+    at: iso(T0),
+    launch_attempt_id: null,
+  });
+
+  it('ends with worker_provider_error for a worker with an open task and a recorded provider error', async () => {
+    // The provider error stopped the worker, so its pane is idle; the wait must not read that as a free worker first.
+    const snap = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', providerFailure: providerError('rate_limit') })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'] });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_provider_error',
+      waited_ms: 0,
+      workers: [
+        {
+          worker: 'worker-1',
+          kind: 'provider_error',
+          reason: 'the provider returned rate_limit',
+          task_ids: ['1'],
+          new: true,
+        },
+      ],
+    });
+  });
+
+  it('does not report team_idle while a reported provider-error worker still has an open task', async () => {
+    seedWaitState({ reported: { 'provider_error:worker-1:rate_limit': iso(T0) } });
+    const snap = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', providerFailure: providerError('rate_limit') }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'completed', 'worker-2')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap, timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', new: false }] });
   });
 });
 

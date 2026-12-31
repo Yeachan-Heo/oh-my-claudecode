@@ -1124,6 +1124,11 @@ export function getWorkerEnv(
     }
   }
 
+  // Team worker reports are off unless the leader sets the switch to exactly 1; any other value leaves the worker without it.
+  if (env.OMC_TEAM_WORKER_REPORTS === '1') {
+    workerEnv.OMC_TEAM_WORKER_REPORTS = '1';
+  }
+
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
     const value = env[key];
     if (typeof value === 'string' && value.length > 0) {
@@ -1172,11 +1177,12 @@ export function getWorkerEnv(
   return workerEnv;
 }
 
-/** The passthrough list and the work point switches: a recorded opt-out reaches a recovered worker as it reached the started one. */
+/** The passthrough list, the work point switches and the team worker reports switch: a recorded setting reaches a recovered worker as it reached the started one. */
 const LAUNCH_SWITCH_ENV_ALLOWLIST = [
   'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
   'OMC_PRESERVE_DIRTY',
   'OMC_AUTO_CHECKPOINT',
+  'OMC_TEAM_WORKER_REPORTS',
 ] as const;
 
 /** Variables that a launch never records, even when a list above would carry them. */
@@ -1243,6 +1249,8 @@ export function recordableLaunchEnv(
   for (const key of keys) {
     const value = env[key];
     if (!hasValue(value) || UNRECORDED_LAUNCH_ENV_KEYS.has(key) || passthrough.includes(key)) continue;
+    // The reports switch reaches the worker only at 1 (getWorkerEnv), so only 1 is kept on the record.
+    if (key === 'OMC_TEAM_WORKER_REPORTS' && value !== '1') continue;
     if (key === 'ANTHROPIC_BASE_URL') {
       if (isAllowedLoopbackProxyUrl(value, loopbackProxyPortOf(env))) continue;
       if (!urlHasNoCredentials(value)) {

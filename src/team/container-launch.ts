@@ -94,7 +94,9 @@ export function readContainerTeamConfig(env: NodeJS.ProcessEnv = process.env): C
   // OMC_TEAM_WORKER turns saved work on inside the container, so an opt-out goes with it (getWorkerEnv). Only one that is set: `-e NAME`
   // without a value unsets the variable of the image.
   const optOuts = ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT'].filter((name) => env[name] === '0');
-  const envNames = [...new Set([...splitList(env.OMC_TEAM_CONTAINER_ENV, ','), ...optOuts])];
+  // The reports switch is opt-in: the worker gets it only at 1 (getWorkerEnv), so it is forwarded only then.
+  const reports = env.OMC_TEAM_WORKER_REPORTS === '1' ? ['OMC_TEAM_WORKER_REPORTS'] : [];
+  const envNames = [...new Set([...splitList(env.OMC_TEAM_CONTAINER_ENV, ','), ...optOuts, ...reports])];
   for (const name of envNames) {
     if (!ENV_NAME.test(name)) {
       throw new Error(`team_container_unavailable: invalid variable name in OMC_TEAM_CONTAINER_ENV: ${name}`);
