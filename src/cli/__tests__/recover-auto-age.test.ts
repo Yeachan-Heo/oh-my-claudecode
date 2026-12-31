@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { recoverAutoCommand, recoverListCommand } from '../commands/recover.js';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
-import { machineIdNow } from '../../../scripts/lib/session-recover.mjs';
+import { hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import { type Fixture, GONE, calls, captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
 
 // Lets one test make reading the saved age cutoffs fail, as a transient I/O error does.
@@ -500,6 +500,36 @@ describe('omc recover offers', () => {
     });
   });
 
+  it('auto ignores a saved age cutoff of the same machine id but another host name', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const at = new Date(Date.now() - 60_000).toISOString();
+    // Containers can share a machine id: only the host name separates their cutoffs.
+    sessionRow(f, 'victim', { bootTime: 1001 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [{
+        boot_time: 1000,
+        newest_ms: (boot - 3600) * 1000,
+        at,
+        machine_id: machineIdNow(),
+        hostname: `${hostnameNow()}-another-container`,
+      }],
+    });
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+    expect(savedCutoffs(f).cutoffs.find((entry) => entry.boot_time === 1000)).toMatchObject({
+      boot_time: 1000,
+      newest_ms: (boot - 3600) * 1000,
+      machine_id: machineIdNow(),
+      hostname: `${hostnameNow()}-another-container`,
+    });
+  });
+
   it('auto applies a saved age cutoff stamped with the current machine identity and stamps the cutoffs it writes', async () => {
     const f = fixture();
     const boot = 2_000_000_000;
@@ -515,6 +545,7 @@ describe('omc recover offers', () => {
         newest_ms: (boot - 3600) * 1000,
         at,
         machine_id: machineIdNow(),
+        hostname: hostnameNow(),
       }],
     });
     const auto = captured();
@@ -522,7 +553,7 @@ describe('omc recover offers', () => {
     expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
     expect(startedSessions(f)).toEqual([]);
     expect(savedCutoffs(f).cutoffs).toEqual(expect.arrayContaining([
-      expect.objectContaining({ boot_time: 1001, machine_id: machineIdNow() }),
+      expect.objectContaining({ boot_time: 1001, machine_id: machineIdNow(), hostname: hostnameNow() }),
     ]));
   });
 

@@ -14,6 +14,7 @@ import {
   BOOT_CHANGE_TOLERANCE_SECONDS,
   bootTimeNow,
   globalStateRoot,
+  hostnameNow,
   machineIdNow,
   processInfo,
   readJsonLinesFile,
@@ -157,6 +158,8 @@ interface AgeCutoff {
   at: string;
   /** The machine that recorded the cutoff. A cutoff saved before this field existed has none and still applies (conservatively). */
   machine_id?: string;
+  /** The host name that recorded the cutoff, alongside the machine id: containers can share a machine id. */
+  hostname?: string;
 }
 
 interface AgeRow {
@@ -175,6 +178,7 @@ const AgeCutoffSchema = z
     newest_ms: z.number().finite(),
     at: z.string().refine((at) => !Number.isNaN(Date.parse(at))),
     machine_id: z.string().optional(),
+    hostname: z.string().optional(),
   })
   .passthrough();
 
@@ -205,9 +209,10 @@ function sameStart(a: unknown, b: unknown): boolean {
     : String(a) === String(b);
 }
 
-/** A cutoff with a machine identity governs only that machine; a legacy cutoff without one applies conservatively everywhere. */
-function sameMachine(entry: AgeCutoff, machineId: string): boolean {
-  return entry.machine_id === undefined || entry.machine_id === machineId;
+/** A cutoff with a machine identity (machine id and host name) governs only that host; a legacy cutoff without either applies conservatively everywhere. */
+function sameMachine(entry: AgeCutoff, machineId: string, hostname: string): boolean {
+  if (entry.machine_id === undefined && entry.hostname === undefined) return true;
+  return entry.machine_id === machineId && entry.hostname === hostname;
 }
 
 /**
@@ -220,6 +225,7 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   const path = ageCutoffsPath(globalRoot);
   const nowMs = Date.now();
   const machineId = machineIdNow();
+  const hostname = hostnameNow();
   const file = readAgeCutoffs(globalRoot);
   const cutoffs = file.cutoffs;
   for (const row of rows) {
@@ -227,7 +233,7 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
     // fresh retention timestamp; refreshing only an exact boot match would let retention prune a cutoff that still applies.
     // Only the row's own estimate takes its activity: a session within tolerance of another estimate need not be within tolerance of the row.
     // Another machine's cutoff never governs or refreshes this machine's rows.
-    const matching = cutoffs.filter((entry) => sameMachine(entry, machineId) && sameStart(entry.boot_time, row.boot));
+    const matching = cutoffs.filter((entry) => sameMachine(entry, machineId, hostname) && sameStart(entry.boot_time, row.boot));
     for (const entry of matching) {
       if (entry.boot_time === row.boot) entry.newest_ms = Math.max(entry.newest_ms, row.at);
       entry.at = new Date(nowMs).toISOString();
@@ -235,7 +241,7 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
     // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
     // hide the estimate from sessions that are not within tolerance of it.
     if (!matching.some((entry) => entry.boot_time === row.boot)) {
-      cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString(), machine_id: machineId });
+      cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString(), machine_id: machineId, hostname });
     }
   }
   const kept = cutoffs.filter((entry) => nowMs - Date.parse(entry.at) < AGE_CUTOFF_RETENTION_MS);
@@ -274,11 +280,12 @@ function ageVerdicts(
   });
   const verdicts = new Map<string, AgeVerdict>();
   const machineId = machineIdNow();
+  const hostname = hostnameNow();
   for (const row of rows) {
     if (isActiveTeamLeader(row.candidate)) continue;
     const newest = Math.max(
       ...rows.filter((other) => sameStart(other.boot, row.boot)).map((other) => other.at),
-      ...savedCutoffs.filter((entry) => sameMachine(entry, machineId) && sameStart(entry.boot_time, row.boot)).map((entry) => entry.newest_ms),
+      ...savedCutoffs.filter((entry) => sameMachine(entry, machineId, hostname) && sameStart(entry.boot_time, row.boot)).map((entry) => entry.newest_ms),
     );
     let reason: AgeVerdict['reason'] | null = null;
     if (row.at < bootTime * 1000 - TOO_OLD_MS) reason = 'too old';
