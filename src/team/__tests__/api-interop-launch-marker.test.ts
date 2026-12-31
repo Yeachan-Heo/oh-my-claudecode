@@ -89,21 +89,39 @@ describe('withLaunchMarker', () => {
   });
 });
 
+// Outside a git repository the team state lives under HOME/.omc, so each test gets its own HOME.
+function isolateFixtureRoot(root: string): () => void {
+  const previousHome = process.env.HOME;
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousOmcStateDir = process.env.OMC_STATE_DIR;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
+  delete process.env.OMC_STATE_DIR;
+
+  return () => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousOmcStateDir;
+  };
+}
+
 describe('launch marker on mailbox triggers', () => {
   let cwd: string;
-  let previousStateDir: string | undefined;
+  let restoreFixtureEnv: (() => void) | undefined;
 
   beforeEach(async () => {
     tmuxUtilsMocks.tmuxExecAsync.mockReset().mockResolvedValue({ stdout: '', stderr: '' });
     tmuxUtilsMocks.tmuxCmdAsync.mockReset().mockResolvedValue({ stdout: '', stderr: '' });
     cwd = await mkdtemp(join(tmpdir(), 'omc-api-interop-launch-marker-'));
-    previousStateDir = process.env.OMC_STATE_DIR;
-    delete process.env.OMC_STATE_DIR;
+    restoreFixtureEnv = isolateFixtureRoot(cwd);
   });
 
   afterEach(async () => {
-    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
-    else process.env.OMC_STATE_DIR = previousStateDir;
+    restoreFixtureEnv?.();
+    restoreFixtureEnv = undefined;
     await rm(cwd, { recursive: true, force: true });
   });
 
