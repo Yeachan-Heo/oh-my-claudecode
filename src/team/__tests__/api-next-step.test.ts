@@ -6,6 +6,8 @@ const APPROVAL_NEXT = "The task needs the leader's approval. Ask leader-fixed wi
 const RENEW_INVALID_TRANSITION_NEXT = 'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim. Tell leader-fixed what you have done so far with omc team api send-message.';
 const TRANSITION_INVALID_TRANSITION_NEXT = 'Read the task with omc team api read-task. If it is still in_progress, send the transition again with from in_progress and to completed or failed. Otherwise your claim has ended: do not retry the transition; send your result to leader-fixed with omc team api send-message.';
 const CLAIM_CONFLICT_NEXT = 'Read the task with omc team api read-task. Do not work on a task that another worker holds.';
+const TASK_BLOCKED_AFTER_FAILURES_NEXT = 'The task has failed too many times, so do not claim it again. Tell leader-fixed with omc team api send-message; the leader can let it run again with omc team retry <team> <task> --override "<reason>".';
+const RETRY_BLOCKED_AFTER_FAILURES_NEXT = 'The task is still past its failure limit. Run omc team api retry-task again with the same team_name and task_id, and set override_reason to the reason the task can run now.';
 
 function failure(code: string, message = code): TeamApiEnvelope {
   return { ok: false, operation: 'claim-task', error: { code, message } };
@@ -75,6 +77,18 @@ describe('teamApiNextStep', () => {
       error: 'blocked_dependency',
       dependencies: ['2'],
     }))).toBe('Wait until the listed dependencies are completed, then claim the task again.');
+  });
+
+  it('tells the worker not to claim a task that failed too often, and names the leader retry command', () => {
+    expect(teamApiNextStep('claim-task', dataFailure({ ok: false, error: 'task_blocked_after_failures' })))
+      .toBe(TASK_BLOCKED_AFTER_FAILURES_NEXT);
+  });
+
+  it('tells the leader to run retry-task again with override_reason for task_blocked_after_failures from retry-task', () => {
+    const next = teamApiNextStep('retry-task', failure('task_blocked_after_failures'));
+
+    expect(next).toBe(RETRY_BLOCKED_AFTER_FAILURES_NEXT);
+    expect(next).toContain('override_reason');
   });
 
   it('reads the error code from data when the operation reports ok: true with data.ok false', () => {

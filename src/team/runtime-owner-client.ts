@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, openSync, readdirSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync } from 'node:fs';
 import { link, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
@@ -225,6 +225,35 @@ async function intentResumeMode(cwd: string, teamName: string, recoveryId: strin
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
+}
+
+/**
+ * The identical recovery of a worker that is still in flight, so a caller can join it with its own request ID instead of starting
+ * another one. The conversation mode is read from the published intent; a missing intent or a missing field means a fresh start.
+ */
+export function findPendingRecovery(
+  cwd: string,
+  teamName: string,
+  workerName: string,
+  instanceId: string,
+): { requestId: string; resumeConversation: boolean } | null {
+  const payload: RecoveryRequestPayload = {
+    operation: 'recover-worker',
+    workspaceHash: workspaceHash(cwd),
+    teamName,
+    workerName,
+    instanceId: normalizeRecoveryInstanceId(instanceId),
+  };
+  const active = findActiveIdenticalReservation(cwd, payload);
+  if (!active) return null;
+  let resumeConversation = false;
+  try {
+    resumeConversation = parseRecoveryIntent(readFileSync(absPath(cwd, TeamPaths.recoveryIntent(teamName, active.recovery_id)), 'utf8'))
+      .resume_conversation === true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return { requestId: active.request_id, resumeConversation };
 }
 
 /**

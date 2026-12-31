@@ -463,6 +463,26 @@ describe('owner-goals export: owner prompts', () => {
     expect(owner).not.toContain('environment_context');
   });
 
+  it('reads no transcript of a session that was switched off-record, and keeps the other sessions', () => {
+    // The off-record trace of a session is an empty file under <Jev log directory>/off-record-seen/<session id> (scripts/lib/off-record-gate.mjs).
+    const jev = join(root, 'jev');
+    const OFF = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const ON = 'bbbbbbbb-1111-2222-3333-444444444444';
+    mkdirSync(join(jev, 'off-record-seen'), { recursive: true });
+    writeFileSync(join(jev, 'off-record-seen', OFF), '');
+    writeRecords(join(claudeDir, 'projects', 'app', 'off.jsonl'), fixtureTurns().map((turn) => ({ ...record(turn), sessionId: OFF })));
+    writeRecords(join(claudeDir, 'projects', 'app', 'on.jsonl'), [
+      { ...record({ type: 'user', ts: at(120), text: 'Keep this owner prompt about the export report format.' }), sessionId: ON },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31'], { env: { OMC_JEV_LOG_DIR: jev } }).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 1, excluded_agent_written: 0 });
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('Keep this owner prompt');
+    expect(owner).not.toContain('Please fix the login bug');
+  });
+
   it('hardens the executable search on Windows when the script loads', () => {
     const probe = `Object.defineProperty(process, 'platform', { value: 'win32' }); import(${JSON.stringify(pathToFileURL(EXPORT).href)}).then(() => process.stdout.write(String(process.env.NoDefaultCurrentDirectoryInExePath)));`;
 

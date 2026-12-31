@@ -845,6 +845,72 @@ describe('install() standalone hook reconciliation', () => {
       rmSync(packageRoot, { recursive: true, force: true });
     }
   });
+  it('leaves a missing statusLine unset on forced reconciliation when HUD is not explicitly enabled', async () => {
+    mkdirSync(testClaudeDir, { recursive: true });
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({}, null, 2));
+
+    vi.resetModules();
+    const { reconcileUpdateRuntime } = await import('../../features/auto-update.js');
+    const result = reconcileUpdateRuntime({ verbose: false, skipGracePeriod: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      statusLine?: unknown;
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.statusLine).toBeUndefined();
+  });
+
+  it('restores the statusLine on forced reconciliation when hudEnabled is true', async () => {
+    mkdirSync(testClaudeDir, { recursive: true });
+    writeFileSync(join(testClaudeDir, '.omc-config.json'), JSON.stringify({ hudEnabled: true }, null, 2));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({}, null, 2));
+
+    vi.resetModules();
+    const { reconcileUpdateRuntime } = await import('../../features/auto-update.js');
+    const result = reconcileUpdateRuntime({ verbose: false, skipGracePeriod: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      statusLine?: { command?: string };
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.statusLine?.command).toContain('omc-hud');
+  });
+
+  it('replaces an existing OMC statusLine command with the current one on forced reconciliation', async () => {
+    mkdirSync(testClaudeDir, { recursive: true });
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      statusLine: { type: 'command', command: 'node /old/omc-hud.mjs' },
+    }, null, 2));
+
+    vi.resetModules();
+    const { reconcileUpdateRuntime } = await import('../../features/auto-update.js');
+    const result = reconcileUpdateRuntime({ verbose: false, skipGracePeriod: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      statusLine?: { command?: string };
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.statusLine?.command).toContain(
+      `${join(testClaudeDir, 'hud', 'omc-hud.mjs').replace(/\\/g, '/')}`,
+    );
+    expect(writtenSettings.statusLine?.command).not.toContain('/old/omc-hud.mjs');
+  });
+
+  it('adds the statusLine on a plain forced install when settings.json has none', async () => {
+    mkdirSync(testClaudeDir, { recursive: true });
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({}, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      statusLine?: { command?: string };
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.statusLine?.command).toContain(
+      `${join(testClaudeDir, 'hud', 'omc-hud.mjs').replace(/\\/g, '/')}`,
+    );
+  });
 });
 
 // ── Plugin-provided hooks: duplicate prevention (#2252) ─────────────────────

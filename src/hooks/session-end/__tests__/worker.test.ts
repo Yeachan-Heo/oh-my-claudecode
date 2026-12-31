@@ -1179,7 +1179,7 @@ describe('SessionEnd durable worker', () => {
         expect(worker).toMatchObject(presence);
         // The action runner reads its environment from the worker's process.env, so the chain is run from the worker's environment.
         process.env = worker;
-        expect(runnerEnvironment({ actionName: 'notification' } as Parameters<typeof runnerEnvironment>[0])).toMatchObject(presence);
+        expect(runnerEnvironment({ actionName: 'notification', action: { payload: {} } } as unknown as Parameters<typeof runnerEnvironment>[0])).toMatchObject(presence);
       } finally {
         process.env = saved;
       }
@@ -1198,8 +1198,8 @@ describe('SessionEnd durable worker', () => {
         const worker = workerEnvironment();
         expect(worker).toMatchObject(delivery);
         process.env = worker;
-        expect(runnerEnvironment({ actionName: 'notification' } as Parameters<typeof runnerEnvironment>[0])).toMatchObject(delivery);
-        expect(runnerEnvironment({ actionName: 'spawn-next' } as Parameters<typeof runnerEnvironment>[0])).not.toHaveProperty('MY_HOOK_SECRET');
+        expect(runnerEnvironment({ actionName: 'notification', action: { payload: {} } } as unknown as Parameters<typeof runnerEnvironment>[0])).toMatchObject(delivery);
+        expect(runnerEnvironment({ actionName: 'spawn-next', action: { payload: {} } } as unknown as Parameters<typeof runnerEnvironment>[0])).not.toHaveProperty('MY_HOOK_SECRET');
       } finally {
         process.env = saved;
         rmSync(configDir, { recursive: true, force: true });

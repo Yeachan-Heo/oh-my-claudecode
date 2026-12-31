@@ -11,6 +11,12 @@ export function projectMemoryRootOf(cwd: string): string;
 /** The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf. */
 export function autoMemoryDir(omcRoot: string, project: string): string;
 
+/** The store name a project directory had at `oldPath`: hashed by the path text, since the old path may be gone or a link. */
+export function movedProjectName(oldPath: string): string;
+
+/** Gives the consent of a project moved from `oldPath` to `project` (a result of autoMemoryProjectOf): the new name gets consent when the old one had it and the new one has no entry. Returns whether it did; with `dryRun` it writes nothing. */
+export function carryConsent(oldPath: string, project: string, options?: { dryRun?: boolean }): boolean;
+
 /** Whether autonomous memory is on for `cwd`: OMC_AUTO_MEMORY decides; otherwise the consent the user gave for the project. */
 export function autoMemoryEnabled(env?: Env, cwd?: string): boolean;
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CliAgentType } from '../model-contract.js';
+import bundledPaneRules from '../pane-rules.json' with { type: 'json' };
 import { parsePaneRules } from '../pane-rules.js';
 import {
   PANE_PATTERNS,
@@ -129,64 +130,160 @@ describe('parsePaneRules', () => {
     providers: { cursor: { busyLines: [{ source: 'ctrl\\+c', flags: 'i' }] } },
   };
 
+  // The error of a file that is refused. A complete file is the bundled one.
+  function refusal(text: string, complete = true): string {
+    const result = parsePaneRules(text, { complete });
+    if (result.ok) throw new Error('expected the file to be refused');
+    return result.error;
+  }
+
+  // A complete file whose only busy pattern is `source`.
+  function withBusyPattern(source: string, flags = ''): string {
+    return JSON.stringify({ ...VALID, shared: { ...VALID.shared, busyLines: [{ source, flags }] } });
+  }
+
   it('accepts a well-formed file', () => {
-    expect(() => parsePaneRules(JSON.stringify(VALID))).not.toThrow();
+    expect(parsePaneRules(JSON.stringify(VALID), { complete: true }).ok).toBe(true);
+  });
+
+  it('accepts the bundled file as complete, and every pattern in it', () => {
+    expect(parsePaneRules(JSON.stringify(bundledPaneRules), { complete: true }).ok).toBe(true);
   });
 
   it('reports text that is not JSON', () => {
-    expect(() => parsePaneRules('{')).toThrow(/^pane rules are not valid JSON/);
+    expect(refusal('{')).toMatch(/^pane rules are not valid JSON/);
   });
 
   it('rejects a schema version it does not read', () => {
-    expect(() => parsePaneRules(JSON.stringify({ ...VALID, schema_version: 2 }))).toThrow(
-      /invalid pane rules at schema_version/,
-    );
+    expect(refusal(JSON.stringify({ ...VALID, schema_version: 2 }))).toMatch(/invalid pane rules at schema_version/);
   });
 
-  it('names a missing shared field', () => {
+  it('names a missing shared field of a complete file', () => {
     const shared = {
       idlePromptLine: VALID.shared.idlePromptLine,
       busyLines: [],
       startupBannerLines: [],
       startupStatusLines: [],
     };
-    expect(() => parsePaneRules(JSON.stringify({ ...VALID, shared }))).toThrow(
-      /invalid pane rules at shared\.loadingLines: missing required field/,
+    expect(refusal(JSON.stringify({ ...VALID, shared }))).toBe(
+      'invalid pane rules at shared.loadingLines: missing required field',
     );
+  });
+
+  it('refuses a complete file without its version', () => {
+    const { version: _version, ...withoutVersion } = VALID;
+    expect(refusal(JSON.stringify(withoutVersion))).toBe('invalid pane rules at version: missing required field');
+  });
+
+  it('accepts a user file that sets one field and has no version', () => {
+    const text = JSON.stringify({ providers: { codex: { idlePromptLine: { source: '^READY>', flags: '' } } } });
+    expect(parsePaneRules(text, { complete: false }).ok).toBe(true);
   });
 
   it('names an unknown key inside a provider', () => {
     const providers = { cursor: { busyLines: [], extra: 1 } };
-    expect(() => parsePaneRules(JSON.stringify({ ...VALID, providers }))).toThrow(
-      /invalid pane rules at providers\.cursor: unrecognized key "extra"/,
+    expect(refusal(JSON.stringify({ ...VALID, providers }))).toBe(
+      'invalid pane rules at providers.cursor: unrecognized key "extra"',
     );
   });
 
   it('names a provider that is not built in', () => {
     const providers = { mystery: {} };
-    expect(() => parsePaneRules(JSON.stringify({ ...VALID, providers }))).toThrow(
-      /invalid pane rules at providers\.mystery: not a built-in provider/,
+    expect(refusal(JSON.stringify({ ...VALID, providers }))).toBe(
+      'invalid pane rules at providers.mystery: not a built-in provider',
     );
   });
 
   it('names a pattern that is not a regular expression', () => {
-    const shared = { ...VALID.shared, busyLines: [{ source: '(', flags: '' }] };
-    expect(() => parsePaneRules(JSON.stringify({ ...VALID, shared }))).toThrow(
-      /invalid pane rules at shared\.busyLines\.0: not a regular expression/,
+    expect(refusal(withBusyPattern('('))).toMatch(
+      /^invalid pane rules at shared\.busyLines\.0: not a regular expression/,
     );
   });
 
-  it('rejects flags that would make the pattern stateful', () => {
-    const shared = { ...VALID.shared, busyLines: [{ source: 'a', flags: 'g' }] };
-    expect(() => parsePaneRules(JSON.stringify({ ...VALID, shared }))).toThrow(
-      /invalid pane rules at shared\.busyLines\.0\.flags: flags must only contain/,
+  it.each([[''], ['i'], ['u'], ['iu'], ['ui']])('accepts the flags "%s"', (flags) => {
+    expect(parsePaneRules(withBusyPattern('a', flags), { complete: true }).ok).toBe(true);
+  });
+
+  it.each([['g'], ['m'], ['s'], ['ii'], ['x']])('rejects the flags "%s", which would make the pattern stateful or unknown', (flags) => {
+    expect(refusal(withBusyPattern('a', flags))).toMatch(
+      /^invalid pane rules at shared\.busyLines\.0\.flags: flags must only contain i and u/,
     );
   });
 
   it('rejects a verified version that is not a version', () => {
     const providers = { codex: { verifiedVersion: 'v2' } };
-    expect(() => parsePaneRules(JSON.stringify({ ...VALID, providers }))).toThrow(
+    expect(refusal(JSON.stringify({ ...VALID, providers }))).toMatch(
       /invalid pane rules at providers\.codex\.verifiedVersion/,
     );
+  });
+
+  it('refuses a file of more than 64 KiB, unread', () => {
+    const text = JSON.stringify({ ...VALID, pad: 'x'.repeat(65 * 1024) });
+    expect(refusal(text, false)).toBe('the file is larger than 64 KiB');
+  });
+
+  it('refuses more than 32 patterns in one field', () => {
+    const busyLines = Array.from({ length: 33 }, () => ({ source: 'a', flags: '' }));
+    expect(refusal(JSON.stringify({ ...VALID, shared: { ...VALID.shared, busyLines } }))).toMatch(
+      /invalid pane rules at shared\.busyLines: more than 32 patterns/,
+    );
+  });
+
+  it('refuses an empty pattern', () => {
+    expect(refusal(withBusyPattern(''))).toMatch(/shared\.busyLines\.0\.source: the pattern is empty/);
+  });
+
+  it('refuses a pattern of more than 400 characters', () => {
+    expect(refusal(withBusyPattern('a'.repeat(401)))).toMatch(
+      /shared\.busyLines\.0\.source: the pattern is longer than 400 characters/,
+    );
+    expect(parsePaneRules(withBusyPattern('a'.repeat(400)), { complete: true }).ok).toBe(true);
+  });
+
+  it.each([
+    ['(a+)+$'],
+    ['(a?)+$'],
+    ['^(?:a|aa)+$'],
+    ['^(?:a|aa){40}$'],
+    ['(a|aa){0,1000}$'],
+    ['(?:a|aa)*'],
+    ['(a+){10}$'],
+    ['(\\w+\\s?){10}$'],
+    ['((a|a){10}){10}$'],
+    ['(\\p{1,100})+$'],
+  ])('refuses the repeat of a group that can run long: %s', (source) => {
+    expect(refusal(withBusyPattern(source))).toMatch(/shared\.busyLines\.0\.source: a group with an alternative/);
+  });
+
+  it('refuses repeats that follow each other, which can take polynomial time', () => {
+    expect(refusal(withBusyPattern('a*a*a*a*a*b'))).toMatch(
+      /shared\.busyLines\.0\.source: more than two repeats that can run long follow each other/,
+    );
+  });
+
+  it('reads \\p as a property escape only with the u flag', () => {
+    expect(parsePaneRules(withBusyPattern('\\p{L}+', 'u'), { complete: true }).ok).toBe(true);
+  });
+
+  it('refuses an idle prompt that matches an empty line', () => {
+    const shared = { ...VALID.shared, idlePromptLine: { source: '^', flags: '' } };
+    expect(refusal(JSON.stringify({ ...VALID, shared }))).toMatch(
+      /invalid pane rules at shared\.idlePromptLine: matches an empty line/,
+    );
+  });
+
+  it.each([['^(?:a|aa){0,3}$'], ['(?:ab)+$'], ['a{0,3}b?c+'], ['(?:\\s+[A-Za-z]+){0,3}'], ['((ab)+)?c']])(
+    'accepts the repeat that cannot run long: %s',
+    (source) => {
+      expect(parsePaneRules(withBusyPattern(source), { complete: true }).ok).toBe(true);
+    },
+  );
+
+  it('refuses a backreference', () => {
+    expect(refusal(withBusyPattern('(a)\\1'))).toMatch(/shared\.busyLines\.0\.source: a backreference is not allowed/);
+  });
+
+  it('refuses a lookbehind', () => {
+    expect(refusal(withBusyPattern('(?<=a)b'))).toMatch(/shared\.busyLines\.0\.source: a lookbehind is not allowed/);
   });
 });

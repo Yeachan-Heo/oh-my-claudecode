@@ -30,6 +30,7 @@ import type {
   DispatchResult,
   NotificationConfig,
   NotificationEvent,
+  AskUserQuestionPrompt,
 } from "./types.js";
 
 import {
@@ -739,6 +740,7 @@ async function sendChunks(
 ): Promise<NotificationResult> {
   const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
   const messageIds: string[] = [];
+  let lastText: string | undefined;
   for (const [index, text] of chunks.entries()) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
@@ -757,6 +759,7 @@ async function sendChunks(
     const sent = await withinBudget(send(text), remaining);
     if (sent?.success) {
       if (sent.messageId) messageIds.push(sent.messageId);
+      lastText = sent.lastText ?? text;
       continue;
     }
     // A part that ran out of series time or failed with an unknown outcome may already be in the chat: it is the
@@ -784,7 +787,7 @@ async function sendChunks(
     success: true,
     messageId: messageIds[messageIds.length - 1],
     messageIds,
-    lastText: chunks.at(-1),
+    lastText,
   };
 }
 
@@ -879,7 +882,9 @@ async function sendTelegramText(
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
       sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined), ...markup });
     }
-    return sent.result;
+    // The text without the parse-mode escapes of the task label: an edit of the message is sent as plain text, so this is the
+    // text it shows. Set on success only; the chat queue records it for a later edit (open-alerts.ts).
+    return sent.result.success ? { ...sent.result, lastText: textFor(undefined) } : sent.result;
   } catch (error) {
     return {
       platform: "telegram",
@@ -1329,6 +1334,8 @@ export async function sendFeishu(
   }
 
   const domain = config.domain ?? "feishu";
+  // The card and the text carry the same masked message, so a token in it never reaches Feishu in clear text.
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
   try {
     const token = await getTenantToken({
       fetch,
@@ -1353,15 +1360,13 @@ export async function sendFeishu(
         operators,
         approvalRef: payload.approval,
         title: "Approval requested",
-        summary: payload.message,
+        summary: message,
         mention: config.mention,
         nowMs: Date.now(),
       });
       return { platform: "feishu", success: true, messageId };
     }
-    const text = config.mention
-      ? `${config.mention} ${redactTokens(payload.message, { tokenShapedAuthorization: true })}`
-      : redactTokens(payload.message, { tokenShapedAuthorization: true });
+    const text = config.mention ? `${config.mention} ${message}` : message;
     const messageId = await sendFeishuText({ domain, chatId, text, token });
     return { platform: "feishu", success: true, messageId };
   } catch (error) {
@@ -1426,11 +1431,7 @@ export async function sendWebhook(
           active_mode: payload.activeMode,
           question: payload.question && redactTokens(payload.question, { tokenShapedAuthorization: true }),
           // Every string in the prompts (question, header, option labels and descriptions) is masked.
-          ask_user_question_prompts:
-            payload.askUserQuestionPrompts &&
-            JSON.parse(JSON.stringify(payload.askUserQuestionPrompts), (_key, value: unknown) =>
-              typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
-            ),
+          ask_user_question_prompts: payload.askUserQuestionPrompts && redactPrompts(payload.askUserQuestionPrompts),
           ...(payload.replyChannel && { channel: payload.replyChannel }),
           ...(payload.replyTarget && { to: payload.replyTarget }),
           ...(payload.replyThread && { thread_id: payload.replyThread }),
@@ -1551,6 +1552,26 @@ function dispatchTimeout(platform: NotificationPlatform): NotificationResult {
   return TIMED_OUT_CHAT_PLATFORMS.has(platform) ? { ...result, retry: { delivered: "unknown" } } : result;
 }
 
+/** Masks every string of the ask-user-question prompts: question, header, option labels and descriptions. */
+function redactPrompts(prompts: readonly AskUserQuestionPrompt[]): AskUserQuestionPrompt[] {
+  return JSON.parse(JSON.stringify(prompts), (_key, value: unknown) =>
+    typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
+  );
+}
+
+/**
+ * The payload a chat adapter receives. Adapters send their text as it is, so the text fields are masked here the way the
+ * built-in senders mask them. The caller's payload is left unchanged.
+ */
+function redactedPayload(payload: NotificationPayload): NotificationPayload {
+  return {
+    ...payload,
+    message: redactTokens(payload.message, { tokenShapedAuthorization: true }),
+    ...(payload.question !== undefined && { question: redactTokens(payload.question, { tokenShapedAuthorization: true }) }),
+    ...(payload.askUserQuestionPrompts !== undefined && { askUserQuestionPrompts: redactPrompts(payload.askUserQuestionPrompts) }),
+  };
+}
+
 /**
  * Dispatch notifications to all enabled platforms for an event.
  *
@@ -1657,7 +1678,7 @@ export async function dispatchNotifications(
   const presence = cachedPresenceSensor(defaultPresenceSensor);
   for (const adapter of platformAdapters()) {
     if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id, presence)) continue;
-    sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
+    sends.set(adapter.id, adapter.send(redactedPayload(payloadFor(adapter.id))));
   }
 
   if (sends.size === 0) {

@@ -1138,6 +1138,17 @@ function teamWorkerIdentityFromEnv(
   return omx;
 }
 
+/**
+ * Whether this process is a team worker whose leader set OMC_TEAM_WORKER_NOTIFY=0: it sends no session-idle notice,
+ * so it must not record the shared idle cooldown either (teamWorkerQuiet in notifications/index.ts).
+ */
+function teamWorkerIdleNoticeOff(): boolean {
+  return (
+    process.env.OMC_TEAM_WORKER_NOTIFY === "0" &&
+    Boolean(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER)
+  );
+}
+
 // Stands for a word whose value the shell parser cannot decode (an ANSI-C escape it does not read). Such a word may spell tmux, so
 // a command that starts with it is refused.
 const UNREADABLE_WORD = "\u0000";
@@ -2276,7 +2287,7 @@ async function processPersistentMode(input: HookInput): Promise<HookOutput> {
           _openclaw.wake("stop", { sessionId, projectPath: directory });
         }
         // An off-record session sends no idle notification and records no cooldown for it.
-        if (!isOffRecordEgress({ sessionId }) && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
+        if (!isOffRecordEgress({ sessionId }) && !teamWorkerIdleNoticeOff() && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
           recordIdleNotificationSent(stateDir, sessionId, idleRepoState);
           dispatchNotificationInBackground("session-idle", {
             sessionId,

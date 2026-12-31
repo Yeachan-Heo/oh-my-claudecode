@@ -493,6 +493,42 @@ describe("rollback across swapped entry types and links, refusals that name path
     for (const name of names.slice(3)) expect(held).not.toContain(name);
   });
 
+  const automaticPoints: Array<[string, (dir: string) => string]> = [
+    ["a work point", (dir) => {
+      recordWorkPoint(dir, "work s/a in r: before Bash");
+      return listCheckpoints(dir)[0].id;
+    }],
+    ["a turn point", (dir) => recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: before the edit")],
+  ];
+  for (const [name, takePoint] of automaticPoints) {
+    it(`keeps a secret file that ${name} did not hold, tracked and changed since, with its content`, () => {
+      const dir = makeRepo();
+      writeFileSync(join(dir, "credentials.json"), '{"token":"fake-value"}\n');
+      const id = takePoint(dir);
+      git(dir, ["add", "credentials.json"]);
+      commit(dir, "track credentials");
+      writeFileSync(join(dir, "credentials.json"), '{"token":"edited"}\n');
+
+      const result = rollbackToCheckpoint(dir, id, true);
+
+      expect(readFileSync(join(dir, "credentials.json"), "utf8")).toBe('{"token":"edited"}\n');
+      expect(result.kept).toContain("credentials.json");
+    });
+  }
+
+  it("still removes a file that a manual point lacks, when it is tracked now", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "manual");
+    writeFileSync(join(dir, "credentials.json"), "created later\n");
+    git(dir, ["add", "credentials.json"]);
+    commit(dir, "track credentials");
+
+    const result = rollbackToCheckpoint(dir, id, true);
+
+    expect(existsSync(join(dir, "credentials.json"))).toBe(false);
+    expect(result.kept).toEqual([]);
+  });
+
   it("removes the copies of killed snapshots older than ten minutes, and nothing else", () => {
     const dir = makeRepo();
     const gitDir = join(dir, ".git");

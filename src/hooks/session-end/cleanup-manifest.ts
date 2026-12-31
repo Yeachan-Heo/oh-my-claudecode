@@ -46,6 +46,11 @@ export interface SessionEndJobV1 {
 
 /** The switch and routing of an OpenClaw wake. They belong to the session that ends; tokens are never stored. The config path is made absolute here, because the worker that runs the job may have another working directory or CLAUDE_CONFIG_DIR. */
 export const OPENCLAW_ENVIRONMENT_KEYS = ['OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OPENCLAW_REPLY_CHANNEL', 'OPENCLAW_REPLY_TARGET', 'OPENCLAW_REPLY_THREAD', 'TMUX', 'TMUX_PANE'] as const;
+/** The team worker identity and notify switch of the session that ends. A worker that another session started never decides them for this job. */
+export const TEAM_WORKER_ENVIRONMENT_KEYS = ['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER', 'OMC_TEAM_WORKER_NOTIFY'] as const;
+function teamWorkerEnvironmentSnapshot(): Record<string, string> {
+  return Object.fromEntries(TEAM_WORKER_ENVIRONMENT_KEYS.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
+}
 function openClawEnvironmentSnapshot(): Record<string, string> {
   const snapshot: Record<string, string> = Object.fromEntries(OPENCLAW_ENVIRONMENT_KEYS.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
   if (process.env.OMC_OPENCLAW === '1') snapshot.OMC_OPENCLAW_CONFIG = path.resolve(process.env.OMC_OPENCLAW_CONFIG || path.join(getClaudeConfigDir(), 'omc_config.openclaw.json'));
@@ -426,7 +431,8 @@ export function prepareSessionEndManifest(directory: string, sessionId: string, 
 export function prepareCoreManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
   const durablePayload = payload;
   const openClawPayload = { ...payload, openClawEnvironment: openClawEnvironmentSnapshot() };
-  const payloadFor = (name: string): Record<string, unknown> => name === 'openclaw' ? openClawPayload : durablePayload;
+  const notifyPayload = { ...payload, teamWorkerEnvironment: teamWorkerEnvironmentSnapshot() };
+  const payloadFor = (name: string): Record<string, unknown> => name === 'openclaw' ? openClawPayload : name === 'callback' || name === 'notification' ? notifyPayload : durablePayload;
   let jobPath: string; try { jobPath = sessionEndJobPath(directory, sessionId); } catch { return null; }
   try {
     let written = false;

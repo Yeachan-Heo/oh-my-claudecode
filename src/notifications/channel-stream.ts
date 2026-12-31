@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { textOf } from '../features/session-history-search/slim.js';
 import { getGlobalOmcStateRoot } from '../utils/paths.js';
 import {
+  ChannelApiError,
   type ChannelDestination,
   type ChannelPlatform,
   defaultChannelHttp,
@@ -18,9 +19,11 @@ import {
   slackDestination,
   telegramDestination,
 } from './channel-transports.js';
+import { chatOutboxEnabled, enqueueChat, hasQueuedReplies } from './chat-outbox.js';
 import { chunkBlock, formatProgressDraft, type ProgressRow } from './progress-draft.js';
 import { registerMessage } from './session-registry.js';
 import { redactTokens } from './redact.js';
+import { SendNetworkError, type RetryHint } from './send-failure.js';
 import { offRecordMarkerExists } from '../../scripts/lib/off-record-gate.mjs';
 
 /** How often the daemon checks the pointers and the rows. */
@@ -60,6 +63,13 @@ export interface ChannelStreamConfig {
   slackChannelId?: string;
 }
 
+/** The turn a queued reply belongs to: its session, and the pane and project its hooks recorded. */
+export interface ChannelReplyTurn {
+  sessionId: string;
+  tmuxPaneId: string | null;
+  projectPath: string;
+}
+
 export interface ChannelStreamOptions {
   flags: ReadonlySet<string>;
   destinations: readonly ChannelDestination[];
@@ -67,6 +77,12 @@ export interface ChannelStreamOptions {
   onDraftSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null, projectPath: string) => void;
   /** Called once per text block that was sent, with the id the chat gave it and the project path of its turn. */
   onBlockSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null, projectPath: string) => void;
+  /**
+   * Puts reply parts of a text block in the chat queue, which sends them later and in order. `failed` is the chat's refusal
+   * of the first part when the chat says it was not delivered: the queue then waits as the chat asked. Returns false when
+   * nothing was stored. Absent when the chat queue is off: the stream then sends as it did before.
+   */
+  queueReply?: (destination: ChannelDestination, parts: string[], turn: ChannelReplyTurn, failed?: RetryHint) => boolean;
   /** Directory of the pointers; default: the channel-stream directory under the global OMC state root. */
   pointerDir?: string;
   /** Repeat interval of the typing action; default TYPING_INTERVAL_MS. */
@@ -535,23 +551,58 @@ export class ChannelStream {
   }
 
   /**
-   * Sends one text block to each destination, cut to the platform's limit. A chunk the chat refuses is not retried
-   * (the other destinations may already have it); the log says how many characters of the block did not go out.
+   * Sends one text block to each destination, cut to the platform's limit. While the chat queue holds a reply to the
+   * same chat, the block goes to the queue whole, so it stays behind the queued text. A chunk the chat refuses is not
+   * sent again here: see blockFailed.
    */
   private async sendBlock(turn: Turn, text: string): Promise<void> {
+    const queueReply = this.options.queueReply;
     for (const destination of this.options.destinations) {
       const chunks = chunkBlock(text, destination.textLimit);
+      if (queueReply !== undefined && hasQueuedReplies(destination.platform, destination.target)) {
+        // Checked just before the write: the session may have turned off-record while the chat was being sent to.
+        if (offRecordMarkerExists(turn.sessionId, process.env)) return;
+        if (queueReply(destination, chunks, replyTurnOf(turn))) continue;
+        // A block the queue does not take goes out directly, as it would without the queue, ahead of the queued replies.
+        this.log(`channel block ${destination.platform}: chat queue refused the block; it goes out ahead of queued replies`);
+      }
       for (const [index, chunk] of chunks.entries()) {
         try {
           const messageId = await destination.sendText(chunk, false);
           this.options.onBlockSent?.(destination.platform, messageId, turn.sessionId, turn.pointer.tmuxPaneId, turn.pointer.projectPath);
         } catch (error) {
-          const unsent = chunks.slice(index).join('').length;
-          this.log(`channel block ${destination.platform}: ${reasonOf(error)}; ${unsent} characters not sent`);
+          this.blockFailed(turn, destination, chunks, index, error);
           break;
         }
       }
     }
+  }
+
+  /**
+   * Settles a chunk the chat refused. With the chat queue on, the chunks that may still go out are queued, in order: from
+   * the refused chunk when the chat says it was not delivered, after it when the outcome is unknown, since the refused
+   * chunk may already be in the chat. Only a refusal that was not delivered is queued as failed: the queue then waits the
+   * chat's wait. A session that turned off-record meanwhile drops the block. A refusal with no retry hint, or a block the
+   * queue does not take, is only logged, with the count of characters that did not go out.
+   */
+  private blockFailed(turn: Turn, destination: ChannelDestination, chunks: string[], index: number, error: unknown): void {
+    const reason = reasonOf(error);
+    const retry = error instanceof ChannelApiError || error instanceof SendNetworkError ? error.retry : undefined;
+    const queueReply = this.options.queueReply;
+    if (retry !== undefined && queueReply !== undefined) {
+      const parts = chunks.slice(retry.delivered === 'no' ? index : index + 1);
+      if (parts.length === 0) {
+        this.log(`channel block ${destination.platform}: ${reason}; ${queuedOutcome(retry, 0)}`);
+        return;
+      }
+      if (offRecordMarkerExists(turn.sessionId, process.env)) return;
+      if (queueReply(destination, parts, replyTurnOf(turn), retry.delivered === 'no' ? retry : undefined)) {
+        this.log(`channel block ${destination.platform}: ${reason}; ${queuedOutcome(retry, parts.length)}`);
+        return;
+      }
+    }
+    const unsent = chunks.slice(index).join('').length;
+    this.log(`channel block ${destination.platform}: ${reason}; ${unsent} characters not sent`);
   }
 
   /** Deletes the sent drafts of a turn that ended or was cut off. */
@@ -606,6 +657,42 @@ function registerChannelMessage(event: 'channel-draft' | 'channel-block') {
   };
 }
 
+/** The turn a queued reply is recorded for: the same session, pane and project as the block's registration. */
+function replyTurnOf(turn: Turn): ChannelReplyTurn {
+  return { sessionId: turn.sessionId, tmuxPaneId: turn.pointer.tmuxPaneId, projectPath: turn.pointer.projectPath };
+}
+
+/**
+ * Stores the parts of a text block in the chat queue for the chat's reply worker. A message without a pane takes no reply,
+ * as in registerChannelMessage, so it gets no mapping either. Returns false when the queue did not take the parts.
+ */
+function queueChannelReply(destination: ChannelDestination, parts: string[], turn: ChannelReplyTurn, failed?: RetryHint): boolean {
+  const pane = turn.tmuxPaneId;
+  return enqueueChat({
+    purpose: 'reply',
+    platform: destination.platform,
+    target: destination.target,
+    event: 'channel-block',
+    ownerSessionId: turn.sessionId,
+    sessionIds: [turn.sessionId],
+    parts,
+    failed,
+    mapping: pane ? { sessionId: turn.sessionId, tmuxPaneId: pane, tmuxSessionName: '', event: 'channel-block', projectPath: turn.projectPath } : undefined,
+    tmuxPaneId: pane ?? undefined,
+  });
+}
+
+/**
+ * The end of a block's log line for the parts the queue took: how many go out later. An unknown outcome names the one part
+ * that is not repeated, and the parts after it that the queue takes.
+ */
+function queuedOutcome(retry: RetryHint, queued: number): string {
+  const count = `${queued} part${queued === 1 ? '' : 's'}`;
+  if (retry.delivered === 'no') return `${count} queued for retry`;
+  const note = '1 part not repeated, outcome unknown';
+  return queued === 0 ? note : `${note}; ${count} queued for retry`;
+}
+
 /** The stream the reply daemon runs, or null when no flag is set or no chat is configured. */
 export function createDaemonChannelStream(
   config: ChannelStreamConfig,
@@ -631,6 +718,7 @@ export function createDaemonChannelStream(
     typingIntervalMs: typingIntervalMs(env),
     onDraftSent: registerChannelMessage('channel-draft'),
     onBlockSent: registerChannelMessage('channel-block'),
+    queueReply: chatOutboxEnabled(env) ? queueChannelReply : undefined,
     log,
   });
 }

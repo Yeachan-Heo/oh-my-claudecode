@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
@@ -23,7 +24,8 @@ import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
 
 const REPLY_MAX_BYTES = 3000;
-const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY_INDEX', 'CLAUDE_CONFIG_DIR'] as const;
+const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY_INDEX', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const FAKE_TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
 const ON = { OMC_RECALL_SEARCH: '1' };
 const QUERY = 'blue green deploy';
 
@@ -162,6 +164,44 @@ describe('recall_search: scopes over the real stores', () => {
 
     expect(replyText(reply)).toContain('scope=wiki ');
     expect(existsSync(memoryIndexPath(root))).toBe(false);
+  });
+});
+
+describe('recall_search: session history', () => {
+  function writeSession(sessionId: string, text: string): void {
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), `${sessionId}.jsonl`), [{
+      sessionId,
+      cwd: root,
+      type: 'assistant',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    }]);
+  }
+
+  it('leaves out a session that was switched off-record', async () => {
+    const jevDir = join(tempRoot, 'jev');
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = jevDir;
+    writeSession('session-open', 'We picked the blue green deploy for the API.');
+    writeSession('session-off', 'Off-record: the blue green deploy budget is secret.');
+    expect(setOffRecord({ sessionId: 'session-off', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir })).toBe(true);
+
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root });
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(texts).toContain('blue green deploy for the API');
+    expect(texts).not.toContain('budget is secret');
+  });
+
+  it('masks a credential in a session before it reaches the reply', async () => {
+    writeSession('session-token', `The blue green deploy uses the token ${FAKE_TOKEN} for the API.`);
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['sessions'], workingDirectory: root }) as Reply;
+    const text = replyText(reply);
+
+    expect(text).toContain('scope=sessions ');
+    expect(text).not.toContain(FAKE_TOKEN);
   });
 });
 

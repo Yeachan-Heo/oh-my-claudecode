@@ -34,9 +34,20 @@ export interface WorkerBootstrapParams {
    * the launch, and the overlay tells the worker to change them with Edit at absolute paths, with no mkdir or touch.
    */
   readOnlyRole?: boolean;
+  /**
+   * The worktree's node_modules was not linked to the leader's packages (workspaces or different_dependencies).
+   * The overlay then tells the worker to install dependencies before it trusts test results.
+   */
+  packagesNotLinked?: boolean;
 }
 
 const DEFAULT_INSTRUCTION_STATE_ROOT = '.omc/state';
+const PACKAGES_NOT_LINKED_NOTE = 'Imports may resolve to the leader checkout. Install dependencies in this worktree before you trust test results.';
+
+/** Only these skip reasons change what the worker must do; the others get no note. */
+export function packagesNeedInstallNote(skip: string | undefined): boolean {
+  return skip === 'workspaces' || skip === 'different_dependencies';
+}
 
 function buildInstructionPath(...parts: string[]): string {
   return join(...parts).replaceAll('\\', '/');
@@ -241,7 +252,7 @@ function agentTypeGuidance(agentType: CliAgentType, reviewerRole = false): strin
  * Does NOT mutate the project AGENTS.md.
  */
 export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
-  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch } = params;
+  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch, packagesNotLinked } = params;
   const instructionStateRoot = params.instructionStateRoot ?? DEFAULT_INSTRUCTION_STATE_ROOT;
 
   // Sanitize all task content before embedding
@@ -361,7 +372,7 @@ You are a **team worker**, not the team leader. Operate strictly within worker p
 ## FIRST ACTION REQUIRED
 ${firstAction}
 
-## MANDATORY WORKFLOW — Follow These Steps In Order
+${packagesNotLinked === true ? `${PACKAGES_NOT_LINKED_NOTE}\n\n` : ''}## MANDATORY WORKFLOW — Follow These Steps In Order
 ${mandatoryWorkflow}
 
 ## Recovery-safe Boundaries

@@ -143,6 +143,7 @@ import {
   containerNameFor,
   containerRuntimeOfDescriptor,
   isContainerLaunch,
+  resolveExecutionBackend,
 } from "./container-launch.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import {
@@ -231,6 +232,7 @@ import {
 import {
   composeInitialInbox,
   ensureWorkerStateDir,
+  packagesNeedInstallNote,
   writeWorkerOverlay,
   generateTriggerMessage,
   generatePromptModeStartupPrompt,
@@ -2010,7 +2012,7 @@ function readFencedWorkerPaneTree(
  * readWorkerPaneProcessTree) and, when `proved` is given, that it also proves to be the pane of the team in that way; what is not read is
  * not signalled.
  */
-function paneTreeFence(
+export function paneTreeFence(
   ownership: WorkerPaneOwnership | null | undefined,
   proved?: () => Promise<boolean>,
 ): {
@@ -2079,6 +2081,17 @@ function recordedPaneId(
 export function teamSleepBlocksRecovery(config: TeamConfig): boolean {
   const phase = config.sleep?.phase;
   return phase === "stopping" || phase === "partial" || phase === "asleep";
+}
+
+/**
+ * Whether a sleep holds its workers stopped on purpose. A stopping or waking sleep whose owner is dead holds nothing: its workers are
+ * not stopped on purpose, so the wait reports the interrupted sleep instead of reading them as dead workers to reassign.
+ */
+export function sleepStopsWorkers(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  if (sleep === undefined) return false;
+  if (sleep.phase === "stopping" || sleep.phase === "waking") return !isProcessIdentityDead(sleep.owner);
+  return true;
 }
 
 /**
@@ -2845,6 +2858,7 @@ const CLAIM_ERROR_CODES = new Set([
   "invalid_input",
   "operation_failed",
   "stack_base_unavailable",
+  "task_blocked_after_failures",
   "task_not_found",
   "worker_not_found",
 ]);
@@ -9964,6 +9978,17 @@ export function resolveTeamStartupPlan(
 }
 
 /**
+ * The failure limit a team stores at start: only an explicitly set, valid OMC_TEAM_TASK_FAILURE_LIMIT.
+ * Unset, empty, or invalid returns undefined, so the team stores no field and claims without a limit check.
+ */
+function explicitTaskFailureLimit(rawValue: string | undefined): number | undefined {
+  const trimmed = rawValue?.trim();
+  if (!trimmed) return undefined;
+  const limit = Number(trimmed);
+  return resolveTaskFailureLimit(limit) === limit ? limit : undefined;
+}
+
+/**
  * Start a team with the v2 event-driven runtime.
  * Creates state directories, writes config + task files, spawns workers via
  * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
@@ -9977,8 +10002,7 @@ export async function startTeamV2(
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
   const trackRecordEnabled = isTeamRoutingEnabled();
-  const rawLimit = process.env.OMC_TEAM_TASK_FAILURE_LIMIT?.trim();
-  const taskFailureLimit = resolveTaskFailureLimit(rawLimit ? Number(rawLimit) : undefined);
+  const taskFailureLimit = explicitTaskFailureLimit(process.env.OMC_TEAM_TASK_FAILURE_LIMIT);
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: pluginCfg,
     env: process.env,
@@ -10159,6 +10183,9 @@ export async function startTeamV2(
               "OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it",
             );
           }
+          // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
+          const linkPackages =
+            pluginCfg.team?.ops?.linkNodeModules === true && resolveExecutionBackend(process.env) === "host";
           for (const workerName of workerNames) {
             const worktree = ensureWorkerWorktree(
               sanitized,
@@ -10168,6 +10195,7 @@ export async function startTeamV2(
                 mode: worktreeMode,
                 requireCleanLeader: true,
                 ...(resumeBranch ? { resumeBranch } : {}),
+                ...(linkPackages ? { linkNodeModules: true } : {}),
               },
             );
             if (worktree) workerWorktrees.set(workerName, worktree);
@@ -10277,6 +10305,7 @@ export async function startTeamV2(
           i,
           prepared.role,
         );
+        const worktree = workerWorktrees.get(wName);
         const overlayPath = await writeWorkerOverlay({
           teamName: sanitized,
           workerName: wName,
@@ -10298,8 +10327,9 @@ export async function startTeamV2(
             : {}),
           ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
           readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole),
+          // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
+          ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
         });
-        const worktree = workerWorktrees.get(wName);
         if (worktree) {
           const overlayContent = await readFile(overlayPath, "utf-8");
           installWorktreeRootAgents(
@@ -10415,7 +10445,7 @@ export async function startTeamV2(
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
       track_record_enabled: trackRecordEnabled,
-      task_failure_limit: taskFailureLimit,
+      ...(taskFailureLimit !== undefined ? { task_failure_limit: taskFailureLimit } : {}),
       ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
@@ -10502,7 +10532,7 @@ export async function startTeamV2(
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
       track_record_enabled: teamConfig.track_record_enabled,
-      task_failure_limit: teamConfig.task_failure_limit,
+      ...(teamConfig.task_failure_limit !== undefined ? { task_failure_limit: teamConfig.task_failure_limit } : {}),
       ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
@@ -12307,7 +12337,7 @@ export async function monitorTeamV2(
     const turnsWithoutProgress = turnProgress.turnsWithoutProgress;
 
     // A sleeping team, or a parked worker, has no provider running on purpose: a dead provider there is not a dead worker to reassign.
-    const stoppedOnPurpose = config.sleep !== undefined || w.parked !== undefined;
+    const stoppedOnPurpose = sleepStopsWorkers(config) || w.parked !== undefined;
     const entry: TeamSnapshotV2["workers"][number] = {
       name: w.name,
       alive,

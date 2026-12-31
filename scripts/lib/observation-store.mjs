@@ -2,12 +2,15 @@
  * Observation queue and observation store of one project: `<omcRoot>/state/observations/events.db` on better-sqlite3 (an
  * optional dependency, loaded on first use like the FTS index). Capture writes the raw tool events into `events`; the observer
  * turns batches of them into `observations` and `summaries`, and the FTS index (fts-store.mjs) is built from these tables.
- * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText).
+ * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText). The masking keeps commit
+ * SHAs and long names readable, so it uses the credential patterns only: maskSpecific, then maskHighConfidenceSecrets (jev-mask.mjs),
+ * which has no long-string rule.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { maskHighConfidenceSecrets } from './jev-mask.mjs';
 import { stripPrivate } from './private-tags.mjs';
 import { providerLib } from './provider-lib.mjs';
 
@@ -19,8 +22,8 @@ let maskText = null;
 function redact(text) {
   if (maskText === null) {
     const redactor = providerLib('redact.cjs');
-    if (typeof redactor?.mask !== 'function') throw new Error('redaction library unavailable: scripts/provider/lib/redact.cjs has no mask');
-    maskText = redactor.mask;
+    if (typeof redactor?.maskSpecific !== 'function') throw new Error('redaction library unavailable: scripts/provider/lib/redact.cjs has no maskSpecific');
+    maskText = redactor.maskSpecific;
   }
   return maskText(text);
 }
@@ -172,7 +175,7 @@ export function vacuumEventsInto(file, target) {
 
 /** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
 export function sanitizeText(text) {
-  return redact(stripPrivate(String(text ?? '')));
+  return maskHighConfidenceSecrets(redact(stripPrivate(String(text ?? ''))));
 }
 
 /** Stores one captured tool event. */
