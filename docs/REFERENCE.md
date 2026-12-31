@@ -400,6 +400,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_SLASH_SEED_AFTER_FILTERS` | _(unset)_ | Set to `1` to seed an explicit workflow slash, such as `/autopilot`, only when the filters keep that mode. Unset: an explicit slash is not filtered and writes its state as before. Plugin only, and only with `taskSizeDetection.enabled: true`: then a small explicit `/ralph` or `/autopilot` runs as its skill without its state. A short `ralph` prompt (15 words or fewer, no path, symbol, issue or PR number, list, error name or test command) goes to `ralplan` with or without this filter; `force:` runs it directly. After an approved `ralplan` plan with a launch hint, a short `ralph` request starts it at once. See HOOKS.md, Task-size filter. |
 | `OMC_REPLAY_CYCLE_RECENT_200` | _(unset)_ | Set to `1` to make the session-replay cycle detector search only the last 200 agent starts and try every start offset. Unset: a cycle must start at the first agent start, and the whole session is scanned. |
 | `OMC_MAX_BACKGROUND_TASKS` | _(unset)_ | Whole number from 1 to 50: how many background commands and subagents one session may run at once. Overrides `permissions.maxBackgroundTasks`. Plugin only. See HOOKS.md, Background task limit. |
+| `OMC_CHECK_QUEUE` | _(unset)_ | `0` turns the check queue off: `omc queue run -- <command...>` starts the command at once. Unset, the queue is on. See Check Queue. |
+| `OMC_CHECK_QUEUE_SLOTS` | _(dynamic)_ | Whole number from 1 to 64: how many checks may run at once across sessions. Unset, one slot per 4 cores and per 4 GiB of memory, whichever is less, at least 1. See Check Queue. |
 | `OMC_HOST_LOAD_GATE` | _(unset)_ | `warn` writes one stderr line when a team start finds the host saturated, and the start goes on; `enforce` refuses the start. Unset: off, unless a threshold is set (then `warn`). `off` or `0` turns it off even when a threshold is set. See Host Load Gate. |
 | `OMC_HOST_LOAD_THRESHOLD` | _(dynamic)_ | CPU load threshold (1-minute average). The host counts as saturated above it. Setting it alone selects `warn`. Default: 80% of available cores. Zero is valid; empty, malformed, negative, or non-finite values use the default. |
 | `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. The host counts as saturated when free memory falls below this. Setting it alone selects `warn`. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
@@ -455,6 +457,23 @@ The host load gate checks host resources (CPU load, free memory, and the number 
 export OMC_HOST_LOAD_GATE=enforce
 export OMC_MAX_SIBLING_SESSIONS=4
 ```
+
+#### Check Queue
+
+`omc queue` is a shared pool of check slots for the whole computer, so several sessions that run full test suites at once take turns. Nothing uses it unless a command is wrapped:
+
+- `omc queue` prints the slots in use and the runs waiting for one.
+- `omc queue run -- <command...>` waits for a free slot, then starts the command without a shell. Arguments are passed as they are, a space included. The exit status and the signals SIGINT, SIGTERM and SIGHUP are passed to the command; a command that ends by a signal exits with 128 plus the signal number. The slot is released when the command ends, however it ends.
+
+```bash
+omc queue run -- npx vitest run
+```
+
+**Behavior**:
+- A run waiting for a slot prints `[OMC] Waiting for a check slot: position 2 of 3 (2 slots). See: omc queue` on stderr when it starts to wait and every 15 seconds after that.
+- A run that waits more than 10 minutes, or that finds the queue off or unusable, starts without a slot. A command that is itself started under `omc queue run` (a descendant of the process holding a slot) starts at once.
+- Each waiting or holding run is recorded under the OMC state root in `check-queue/`, with the label of the command (its program name, such as `vitest`), never the whole command. A record whose process has ended is removed on the next call.
+- The queue is bypassed, and the command starts at once, when `CI` is set to a non-empty value, when `OMC_CHECK_QUEUE=0`, on Windows, or when any error prevents the queue from being used.
 
 #### Centralized State with `OMC_STATE_DIR`
 
@@ -3159,6 +3178,8 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 
 ```bash
 omc hud                              # Render the current HUD statusline
+omc queue                            # Show the check slots in use and the runs waiting for one
+omc queue run -- npx vitest run      # Wait for a check slot, then run the command (exit status passed through)
 OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
 omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
