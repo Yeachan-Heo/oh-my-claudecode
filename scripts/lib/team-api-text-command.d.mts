@@ -4,6 +4,8 @@ export interface RenderTeamApiTextOptions {
   input: Record<string, unknown>;
   field: string;
   text: string;
+  /** Adds `--json`, which asks for JSON output. */
+  jsonOutput?: boolean;
 }
 
 export interface RenderTeamApiJsonStdinOptions {

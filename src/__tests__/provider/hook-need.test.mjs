@@ -104,6 +104,7 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
       "omc team api release-task-claim --input '{\"a\":\"x;y\"}' --json",
       'omc team api renew-task-claim',
       ...prefixes.map(textForm),
+      ...prefixes.map((prefix) => textForm(prefix).replace("--text-stdin result <<", '--text-stdin result --json <<')),
       ...prefixes.map(jsonForm),
     ];
     for (const command of allowed) expect(hookNeed(bash(command), env).stdout, command).toBe('');

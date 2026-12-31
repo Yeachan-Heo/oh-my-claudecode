@@ -387,6 +387,8 @@ describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
       const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: 'hello' });
       const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: 'hi' } });
       expect(verdictOf(callBash(text, null, env)), text).toBe('allow');
+      const withJson = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: 'hello', jsonOutput: true });
+      expect(verdictOf(callBash(withJson, null, env)), withJson).toBe('allow');
       expect(verdictOf(callBash(json, null, env)), json).toBe('allow');
       const expandable = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: '$(touch pwned)' });
       expect(verdictOf(callBash(expandable.replace("<<'OMC_TEXT'", '<<OMC_TEXT'), null, env))).toBe('deny');

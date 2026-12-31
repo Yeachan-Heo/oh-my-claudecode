@@ -435,7 +435,7 @@ const TEAM_API_PREFIX_PATTERN = '(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\
 const TEAM_API_CHANNEL = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
 const TEAM_API_STDIN_MARKER = 'OMC_TEXT';
 const TEAM_API_STDIN_HEREDOC = ` <<'${TEAM_API_STDIN_MARKER}'`;
-const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input '([^']*)' --text-stdin [a-z_]+$`);
+const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input '([^']*)' --text-stdin [a-z_]+(?: --json)?$`);
 const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input - --json$`);
 // The same canonical spelling as scripts/lib/team-api-text-command.mjs: the header, the quoted here-document marker alone on the last line, no marker line inside the body,
 // and JSON that re-serializes to the exact text OMC renders. Anything else (an unquoted delimiter, a second command, trailing text on the marker line) is read as any other command.
@@ -2819,7 +2819,8 @@ function shellFragmentsOf(command, names, ambiguousAsShift) {
 function commandReason(command, config, powershellTool = false) {
   const w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
   if (w || config.scope !== 'worker') return w;
-  const fragments = windowsShellFragments(command);
+  // The here-document of a rendered stdin form is data, so only its command line can start a Windows shell (see reason()).
+  const fragments = windowsShellFragments(powershellTool ? command : (teamApiStdinHead(command) ?? command));
   if (powershellTool) { // the whole text is PowerShell; only the carets of the cmd fragments are removed
     let text = '';
     let last = 0;

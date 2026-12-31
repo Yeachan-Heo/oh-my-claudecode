@@ -2,14 +2,14 @@
 const MARKER = 'OMC_TEXT';
 const HEREDOC = `<<'${MARKER}'`;
 
-/** `prefix team api <operation> --input '<json>' --text-stdin <field>`, then the text as a here-document. */
-export function renderTeamApiText({ prefix, operation, input, field, text }) {
+/** `prefix team api <operation> --input '<json>' --text-stdin <field>`, with ` --json` for JSON output, then the text as a here-document. */
+export function renderTeamApiText({ prefix, operation, input, field, text, jsonOutput = false }) {
   if (text.split('\n').includes(MARKER)) throw new Error(`text must not contain a line equal to ${MARKER}`);
   // A NUL byte ends the script the shell reads, so the here-document would close early: no text with NUL is rendered.
   if (text.includes('\0')) throw new Error('text must not contain a NUL byte');
   // The JSON sits inside single quotes, so its apostrophes become the equivalent JSON escape.
   const json = JSON.stringify(input).replace(/'/g, '\\u0027');
-  return `${prefix} team api ${operation} --input '${json}' --text-stdin ${field} ${HEREDOC}\n${text}\n${MARKER}`;
+  return `${prefix} team api ${operation} --input '${json}' --text-stdin ${field}${jsonOutput ? ' --json' : ''} ${HEREDOC}\n${text}\n${MARKER}`;
 }
 
 /** `prefix team api <operation> --input - --json`, with the whole JSON object as the here-document. */
@@ -19,7 +19,7 @@ export function renderTeamApiJsonStdin({ prefix, operation, json }) {
 
 // The only prefixes OMC renders for a team API command: `omc`, or the plugin bridge when omc is not on PATH
 // (formatOmcCliInvocation in src/utils/omc-cli-rendering.ts, omcPrefix in scripts/lib/stalled-waiters.mjs).
-const TEXT_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input '([^']*)' --text-stdin ([a-z_]+) <<'OMC_TEXT'$/;
+const TEXT_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input '([^']*)' --text-stdin ([a-z_]+)( --json)? <<'OMC_TEXT'$/;
 const JSON_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input - --json <<'OMC_TEXT'$/;
 
 /**
@@ -39,7 +39,7 @@ export function teamApiCommandHead(command) {
   let rendered;
   try {
     rendered = textMatch
-      ? renderTeamApiText({ prefix: textMatch[1], operation: textMatch[2], input: JSON.parse(textMatch[3]), field: textMatch[4], text: body })
+      ? renderTeamApiText({ prefix: textMatch[1], operation: textMatch[2], input: JSON.parse(textMatch[3]), field: textMatch[4], text: body, jsonOutput: textMatch[5] !== undefined })
       : renderTeamApiJsonStdin({ prefix: jsonMatch[1], operation: jsonMatch[2], json: JSON.parse(body) });
   } catch {
     return command;

@@ -38,6 +38,14 @@ describe('teamApiCommandHead, on commands the renderers write', () => {
     );
   });
 
+  it.each(PREFIXES)('returns the command line of a text form with --json under the prefix %s', (prefix) => {
+    const rendered = renderTeamApiText({ prefix, operation: 'send-message', input: INPUT, field: 'body', text: 'hello', jsonOutput: true });
+
+    expect(teamApiCommandHead(rendered)).toBe(
+      `${prefix} team api send-message --input '${JSON.stringify(INPUT)}' --text-stdin body --json`,
+    );
+  });
+
   it.each(PREFIXES)('returns the command line of a JSON form under the prefix %s', (prefix) => {
     const rendered = renderJson(prefix, { team_name: 'demo', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'hi' });
 
@@ -115,6 +123,8 @@ const TEXT_FORM_CASES: Array<[string, string]> = [
   ['--input in double quotes', withBody(`${OMC} team api send-message --input "{}" --text-stdin body <<'OMC_TEXT'`, 'hello')],
   ['--text-stdin before --input', withBody(`${OMC} team api send-message --text-stdin body --input '${TEXT_INPUT}' <<'OMC_TEXT'`, 'hello')],
   ['--input - with --text-stdin', withBody(`${OMC} team api send-message --input - --text-stdin body <<'OMC_TEXT'`, 'hello')],
+  ['--json before --text-stdin', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --json --text-stdin body <<'OMC_TEXT'`, 'hello')],
+  ['--json twice', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --text-stdin body --json --json <<'OMC_TEXT'`, 'hello')],
   ['--input with --json', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --json <<'OMC_TEXT'`, 'hello')],
   ['a text line equal to the marker', withBody(TEXT_HEAD(TEXT_INPUT), 'hello\nOMC_TEXT\nworld')],
 ];

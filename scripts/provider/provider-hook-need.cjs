@@ -77,7 +77,7 @@ const LIFECYCLE_COMMAND = new RegExp(`^\\s*(?:(?:[\\w.~/-]*/)?omc|node\\s+(?:"[^
 const TEAM_API_STDIN_MARKER = 'OMC_TEXT';
 const TEAM_API_STDIN_HEREDOC = ` <<'${TEAM_API_STDIN_MARKER}'`;
 const TEAM_API_STDIN_PREFIX = '(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api ';
-const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_STDIN_PREFIX}[a-z-]+ --input '([^']*)' --text-stdin [a-z_]+$`);
+const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_STDIN_PREFIX}[a-z-]+ --input '([^']*)' --text-stdin [a-z_]+(?: --json)?$`);
 const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_STDIN_PREFIX}[a-z-]+ --input - --json$`);
 
 // The command line of a canonical rendered stdin form, without its quoted here-document; null for every other command.
