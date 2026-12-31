@@ -8,8 +8,6 @@ import { createHash } from 'crypto';
 import { existsSync, readdirSync } from 'fs';
 import { open, type FileHandle } from 'fs/promises';
 import { join } from 'path';
-// scripts/lib/transcript-reader.d.mts does not declare entriesOf; the runtime export is the Claude record-to-entry mapping.
-// @ts-expect-error entriesOf is exported by transcript-reader.mjs but missing from its declaration file
 import { entriesOf } from '../../scripts/lib/transcript-reader.mjs';
 import { isRecord } from '../features/session-import/builder.js';
 import {
@@ -103,7 +101,7 @@ interface ClaudeEntry {
   text: string | null;
   tool: string | null;
   target: string | null;
-  isError: boolean;
+  isError?: boolean;
   isSidechain: boolean;
 }
 
@@ -376,10 +374,12 @@ async function readTranscriptFile(
   };
 }
 
-async function panelText(config: TeamConfig, worker: WorkerInfo, paneText: string | undefined): Promise<string> {
+/** The text of the worker's panel; null when there is no panel to read: none is configured, or the worker is parked. */
+async function panelText(config: TeamConfig, worker: WorkerInfo, paneText: string | undefined): Promise<string | null> {
   if (paneText !== undefined) return paneText;
+  if (worker.parked !== undefined) return null;
   const ownership = configuredPaneOwnership(config, worker);
-  return ownership ? captureOwnedTeamPane(ownership) : '';
+  return ownership ? captureOwnedTeamPane(ownership) : null;
 }
 
 /**
@@ -393,7 +393,12 @@ async function readPanel(
   sourceNote: string,
   sessionId: string | null,
 ): Promise<WorkerReadResult> {
-  const value = redactImportedText(await panelText(config, worker, paneText)).value;
+  const text = await panelText(config, worker, paneText);
+  // Without a conversation, an unreadable panel is an error; an empty one is not. A parked worker has no panel by design.
+  if (text === null && sessionId === null && worker.parked === undefined) {
+    throw new Error(`The panel of ${worker.name} cannot be read and no conversation is recorded.`);
+  }
+  const value = redactImportedText(text ?? '').value;
   const session = worker.pane_id ?? '';
   const sha = createHash('sha256').update(value).digest('hex');
   const resume = cursor?.source === 'terminal' && cursor.session === session ? cursor : null;
@@ -464,7 +469,8 @@ export function claudeTranscriptPath(cwd: string, sessionId: string): string | n
 /**
  * The entries of a worker since `cursor`. The conversation is the one recorded for the worker's launch attempt; with
  * `discover` a Codex rollout of that attempt is looked up and recorded too. Without a readable transcript the worker's
- * panel is read. A cursor that does not decode throws `Invalid cursor`.
+ * panel is read. A cursor that does not decode throws `Invalid cursor`. With no conversation and no panel to read, a worker
+ * that is not parked throws `The panel of <worker> cannot be read and no conversation is recorded.`
  */
 export async function readWorkerEntries(options: {
   config: TeamConfig;

@@ -1,9 +1,10 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { existsSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
+import { absPath, TeamPaths } from '../../../team/state-paths.js';
 import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
 
 const autoMergeMocks = vi.hoisted(() => ({
@@ -948,5 +949,76 @@ describe('buildTeamLaunchTasks per-worker fanout', () => {
         delegation: guard,
       }),
     ]);
+  });
+});
+
+describe('omc team read', () => {
+  const PARKED_AT = '2026-12-31T10:00:00.000Z';
+  let wd: string;
+  let previousCwd: string;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logs: string[];
+  let errors: string[];
+
+  /** Writes the team config of team `t` with the given workers, where the read finds it. */
+  async function writeTeam(workers: Record<string, unknown>[]): Promise<void> {
+    const file = absPath(wd, TeamPaths.config('t'));
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify({
+      name: 't',
+      task: 'test',
+      agent_type: 'executor',
+      worker_count: workers.length,
+      workers,
+      created_at: PARKED_AT,
+      tmux_session: 'test-session:0',
+    }));
+  }
+
+  beforeEach(async () => {
+    wd = await mkdtemp(join(tmpdir(), 'omc-team-read-'));
+    previousCwd = process.cwd();
+    process.chdir(wd);
+    logs = [];
+    errors = [];
+    logSpy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
+    errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
+    autoMergeMocks.startTeamV2.mockClear();
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    process.exitCode = undefined;
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('exits 1 and lists the workers when the named worker is not in the team, without starting a team', async () => {
+    await writeTeam([{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], worker_cli: 'claude' }]);
+
+    await teamCommand(['read', 't', 'nope']);
+
+    expect(errors).toEqual(['No worker named nope in team t. Workers: worker-1']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('says a sleeping worker is asleep, then that no conversation is recorded, and exits 1', async () => {
+    await writeTeam([{
+      name: 'worker-1',
+      index: 1,
+      role: 'executor',
+      assigned_tasks: [],
+      worker_cli: 'claude',
+      parked: { pane_id: '%9', reason: 'sleep', interrupted: false, parked_at: PARKED_AT, conversation: null },
+    }]);
+
+    await teamCommand(['read', 't', 'worker-1']);
+
+    expect(logs).toEqual(['worker-1 is asleep. Wake it: omc team wake t', 'No conversation is recorded.']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
   });
 });
