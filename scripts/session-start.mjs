@@ -2593,6 +2593,16 @@ async function main() {
       clearSessionAdvisories(configDir, deltaSessionId);
     }
     const directory = validateCwd(rawDirectory);
+    // A team worker records the conversation it runs in, so a recovery can reopen it (scripts/lib/worker-conversation.mjs). Outside a team
+    // nothing is loaded or written, and a failure here never stops the start.
+    if (process.env.OMC_TEAM_WORKER) {
+      try {
+        const { recordWorkerConversation } = await import(pathToFileURL(join(__dirname, 'lib', 'worker-conversation.mjs')).href);
+        recordWorkerConversation({ data, env: process.env, hostPid: resolveHostPid(process.env) });
+      } catch {
+        // never breaks the start
+      }
+    }
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
     // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either. The hand-over has its own limit:
     // past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.

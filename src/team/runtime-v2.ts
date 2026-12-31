@@ -141,6 +141,7 @@ import {
   isContainerLaunch,
 } from "./container-launch.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import { resolveWorkerConversation } from "./worker-conversation.js";
 import {
   assertHostRecordedLaunch,
   forgetContainerLaunches,
@@ -2164,6 +2165,8 @@ interface SpawnV2WorkerOptions {
   taskId: string;
   cwd: string;
   workerCwd?: string;
+  /** The worker record as persisted at start: its launch env, account home and worktree. The attempt id is added at spawn. */
+  workerRecord: WorkerInfo;
   worktreePath?: string;
   autoMerge?: boolean;
   /** Base branch of the team PR flow; the task instruction then carries the publication step. */
@@ -3274,6 +3277,19 @@ async function spawnV2Worker(
     };
   }
 
+  // Records which Codex rollout the worker runs, for a reopen later. Only a read and, when found, one record write: the
+  // start result is never changed, and a failure here is found again by the next resolve.
+  if (opts.agentType === "codex") {
+    try {
+      await resolveWorkerConversation(
+        { name: opts.teamName },
+        { ...opts.workerRecord, launch_attempt_id: startupContext.attempt.attempt_id },
+        opts.cwd,
+      );
+    } catch {
+      // The conversation stays unrecorded until a later resolve finds it.
+    }
+  }
   return {
     paneId,
     startupAssigned: true,
@@ -9762,6 +9778,7 @@ export async function startTeamV2(
           taskId,
           cwd: leaderCwd,
           workerCwd: workerInfo.working_dir ?? leaderCwd,
+          workerRecord: workerInfo,
           worktreePath: workerInfo.worktree_path,
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
