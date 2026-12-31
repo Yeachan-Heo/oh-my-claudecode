@@ -77,6 +77,7 @@ import {
   paneLooksReady,
   claudeDialogFocus,
   detectClaudeStartupDialog,
+  paneShowsChoiceDialog,
   startupActivitySignal,
   type ClaudeStartupDialogKind,
   type PaneTrustPromptKind,
@@ -1532,6 +1533,7 @@ export async function invokeDirectMailboxEffect(
         target.paneId,
         tmuxServerIdentity,
         dependencies.serverIdentityDependencies,
+        text,
       );
       if (postInputBlockReason) {
         return {
@@ -1570,6 +1572,12 @@ export async function invokeDirectMailboxEffect(
       };
     }
   }
+  // A choice dialog open on the pane takes the typed text as its answer.
+  const dialog = await capturePaneObservation(target.paneId, {
+    operation: "mailbox-dialog-check",
+  });
+  if (dialog.ok && paneShowsChoiceDialog(dialog.captured))
+    return { kind: "not_attempted", reason: "choice_dialog_open" };
   try {
     const notified =
       target.recipientRole === "leader"
@@ -1875,9 +1883,23 @@ export function paneCurrentCommandLooksReady(command: string): boolean {
   const normalized = basename(command.replace(/\\/g, "/"))
     .replace(/\.(exe|cmd|bat)$/i, "")
     .toLowerCase();
+  // Any shell missing here is taken for a running provider by paneProviderRunning,
+  // so keep the common POSIX and tcsh-family shells in this list.
   return (
     SUPPORTED_POSIX_SHELLS.has(normalized) ||
-    ["cmd", "powershell", "pwsh", "nu", "elvish"].includes(normalized)
+    [
+      "cmd",
+      "powershell",
+      "pwsh",
+      "nu",
+      "elvish",
+      "dash",
+      "ash",
+      "mksh",
+      "yash",
+      "csh",
+      "tcsh",
+    ].includes(normalized)
   );
 }
 
@@ -4343,7 +4365,8 @@ async function guardedSendLiteralAndEnter(
     tmuxCommandString(["send-keys", "-t", paneId, "-l", "--", text]),
   );
   if (literal.outcome !== "executed") return false;
-  if (await paneInputBlockReason(paneId, tmuxServerIdentity)) return false;
+  // The typed text is on the input line now: a numbered line that echoes it is not a choice dialog.
+  if (await paneInputBlockReason(paneId, tmuxServerIdentity, undefined, text)) return false;
   const enter = await runGuardedNativeTmuxCommand(
     tmuxServerIdentity,
     tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
@@ -4351,17 +4374,21 @@ async function guardedSendLiteralAndEnter(
   return enter.outcome === "executed";
 }
 
-async function paneInputBlockReason(
-  paneId: string,
-  tmuxServerIdentity: TmuxServerIdentity,
-  serverIdentityDependencies?: TmuxServerIdentityDependencies,
-): Promise<
+export type PaneInputBlockReason =
   | "mailbox_membership_unresolvable"
   | "codex_workspace_untrusted"
   | "cursor_workspace_untrusted"
   | "trust_prompt_pending"
-  | undefined
-> {
+  | "choice_dialog_open"
+  | "pane_in_copy_mode"
+  | "agent_not_running";
+
+async function paneInputBlockReason(
+  paneId: string,
+  tmuxServerIdentity: TmuxServerIdentity,
+  serverIdentityDependencies?: TmuxServerIdentityDependencies,
+  typedText?: string,
+): Promise<PaneInputBlockReason | undefined> {
   const observation = await capturePaneObservation(paneId, {
     operation: "guarded-notification",
     tmuxServerIdentity,
@@ -4376,7 +4403,39 @@ async function paneInputBlockReason(
   if (trustPrompt === "cursor_workspace_trust")
     return "cursor_workspace_untrusted";
   if (trustPrompt) return "trust_prompt_pending";
+  if (paneShowsChoiceDialog(observation.captured, undefined, typedText))
+    return "choice_dialog_open";
+  if (
+    (await paneCopyModeObservation(
+      paneId,
+      tmuxServerIdentity,
+      serverIdentityDependencies,
+    )) === true
+  )
+    return "pane_in_copy_mode";
+  // Only a proven exit refuses: a wrapper script or an unreadable process table keeps delivery.
+  if (await paneShowsShell(paneId, tmuxServerIdentity)) return "agent_not_running";
   return undefined;
+}
+
+/** Whether the provider has exited and its shell is the pane's foreground program. Only a proven exit counts. */
+async function paneShowsShell(
+  paneId: string,
+  tmuxServerIdentity: TmuxServerIdentity,
+): Promise<boolean> {
+  // The Windows process check knows only Claude, so its "false" is no proof for other providers.
+  if (process.platform === "win32") return false;
+  try {
+    // Lazy import: tmux-detector imports this module, so a static import would form a cycle.
+    const { providerRunningInPane } = await import(
+      "../features/rate-limit-wait/tmux-detector.js"
+    );
+    return (
+      providerRunningInPane(paneId, tmuxServerIdentity.socket_path) === false
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Test seams for the pane process tree functions; production callers pass none. */
@@ -4732,6 +4791,7 @@ function paneTailContainsLiteralLine(captured: string, text: string): boolean {
 export async function paneCopyModeObservation(
   paneId: string,
   tmuxServerIdentity?: TmuxServerIdentity,
+  serverIdentityDependencies?: TmuxServerIdentityDependencies,
 ): Promise<boolean | null> {
   // Herdr panes have no tmux copy mode, and pane read answers regardless of
   // the pane's scroll state. Reporting a definitive false (not null) keeps
@@ -4743,7 +4803,10 @@ export async function paneCopyModeObservation(
   if (!tmuxServerIdentity) return null;
   if (
     !isValidTmuxServerIdentity(tmuxServerIdentity) ||
-    (await observeTmuxServerIdentity(tmuxServerIdentity)) !== "matching"
+    (await observeTmuxServerIdentity(
+      tmuxServerIdentity,
+      serverIdentityDependencies,
+    )) !== "matching"
   )
     return null;
   try {
@@ -4758,7 +4821,12 @@ export async function paneCopyModeObservation(
       { timeout: 2_000, stripTmux: true },
     );
     if (result.stderr.trim()) return null;
-    if ((await observeTmuxServerIdentity(tmuxServerIdentity)) !== "matching")
+    if (
+      (await observeTmuxServerIdentity(
+        tmuxServerIdentity,
+        serverIdentityDependencies,
+      )) !== "matching"
+    )
       return null;
     const state = result.stdout.trim();
     return state === "1" ? true : state === "0" ? false : null;
