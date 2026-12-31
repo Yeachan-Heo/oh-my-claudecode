@@ -80,3 +80,38 @@ describe('omc worktree report', () => {
     await expect(runWorktree(['report', '--repo', repo, '--idle-days', 'soon'])).rejects.toMatchObject({ exitCode: 2 });
   });
 });
+
+describe('omc worktree create', () => {
+  it('creates the task folder with one copy per repository and prints it as JSON', async () => {
+    const workspace = join(root, 'shop');
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '{}\n');
+    for (const name of ['backend', 'frontend']) {
+      const path = join(workspace, name);
+      mkdirSync(path);
+      git(path, 'init', '-q', '-b', 'main');
+      writeFileSync(join(path, 'README.md'), 'base\n');
+      git(path, 'add', '.');
+      git(path, 'commit', '-q', '-m', 'base');
+    }
+    vi.stubEnv('HOME', join(root, 'home'));
+    mkdirSync(join(root, 'home'));
+    const lines: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      lines.push(String(line));
+    });
+    const cwd = process.cwd();
+    process.chdir(workspace);
+    try {
+      await runWorktree(['create', 'login', '--repos', 'backend,frontend', '--json']);
+    } finally {
+      process.chdir(cwd);
+    }
+
+    const result = JSON.parse(lines.join('\n'));
+    expect(result.success).toBe(true);
+    expect(result.copies.map((copy: { name: string }) => copy.name)).toEqual(['backend', 'frontend']);
+    expect(result.folder).toBe(join(root, 'home', 'Workspace', 'omc-worktrees', 'task', 'shop-login'));
+    expect(process.exitCode).toBeUndefined();
+  });
+});

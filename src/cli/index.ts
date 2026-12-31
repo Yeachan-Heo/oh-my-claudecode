@@ -1614,7 +1614,7 @@ Note:
 // Teleport still works in this release. The notice goes to stderr only, so --json and list output stay unchanged.
 // Commander runs a parent preAction hook for subcommands too, so this prints once for `teleport <ref>`, `list` and `remove`.
 teleportCmd.hook('preAction', () => {
-  console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead.');
+  console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead. For one task in several repositories, use omc worktree create <name> --repos <dir,dir>.');
 });
 
 teleportCmd
