@@ -217,13 +217,13 @@ describe.skipIf(process.platform === 'win32')('keyword detector: work refs', () 
     const dirOld = repo('clear-quiet-old', ORIGIN);
     const dirNew = repo('clear-quiet-new', ORIGIN);
     const dirWatch = repo('clear-quiet-watch', ORIGIN);
-    expect(runHook(dirOld, 'work-refs-clear-quiet-old', 'fix issue #111', { workRefs: '1', owner: host }).status).toBe(0);
+    expect(runHook(dirOld, 'work-refs-clear-quiet-old', 'fix issue #515', { workRefs: '1', owner: host }).status).toBe(0);
 
     const cleared = runHook(dirNew, 'work-refs-clear-quiet-new', 'hello', { workRefs: '1', owner: host });
     expect(cleared.status).toBe(0);
     expect(systemMessage(cleared)).toBe('');
 
-    const watcher = runHook(dirWatch, 'work-refs-clear-quiet-watch', 'work on issue 111', { workRefs: '1', owner: peerPid('clear-quiet-watch') });
+    const watcher = runHook(dirWatch, 'work-refs-clear-quiet-watch', 'work on issue 515', { workRefs: '1', owner: peerPid('clear-quiet-watch') });
     expect(systemMessage(watcher)).toBe('');
   });
 
