@@ -297,6 +297,7 @@ import {
   parseRecoveryIntent,
   resolveRuntimeCliPath,
   teamRecoveryState,
+  type RecoveryOwnerBootstrap,
   type RecoverDeadWorkerOwnerInput,
 } from "./runtime-owner-client.js";
 import { scaleUpFenceBlocks } from "./scaling.js";
@@ -5185,6 +5186,32 @@ function candidateMatchesBootstrap(
   );
 }
 
+/**
+ * The config still names the dead predecessor and no recovery is in flight,
+ * so a successor may take over without a matching active_recovery.
+ */
+function isIdleDeadPredecessor(
+  config: TeamConfig,
+  bootstrap: RecoveryOwnerBootstrap,
+): boolean {
+  const owner = config.runtime_owner_epoch;
+  const { predecessorPid, predecessorProcessStartedAt } = bootstrap;
+  return (
+    !config.active_recovery &&
+    !!owner &&
+    predecessorPid !== null &&
+    predecessorProcessStartedAt !== null &&
+    owner.epoch === bootstrap.predecessorEpoch &&
+    owner.nonce === bootstrap.predecessorNonce &&
+    owner.pid === predecessorPid &&
+    owner.process_started_at === predecessorProcessStartedAt &&
+    isProcessIdentityDead({
+      pid: predecessorPid,
+      process_started_at: predecessorProcessStartedAt,
+    })
+  );
+}
+
 async function isExactDeadOrphanBootstrapCandidate(
   teamName: string,
   cwd: string,
@@ -5256,12 +5283,12 @@ async function isExactDeadOrphanBootstrapCandidate(
     ) {
       const active = config.active_recovery;
       return (
-        !!active &&
-        active.request_id === input.requestId &&
-        active.recovery_id === bootstrap.recoveryId &&
-        active.worker_name === input.workerName &&
-        active.owner_epoch === candidate.predecessor_epoch &&
-        active.owner_nonce === candidate.predecessor_nonce
+        !active ||
+        (active.request_id === input.requestId &&
+          active.recovery_id === bootstrap.recoveryId &&
+          active.worker_name === input.workerName &&
+          active.owner_epoch === candidate.predecessor_epoch &&
+          active.owner_nonce === candidate.predecessor_nonce)
       );
     }
     if (expectedEpoch <= 1 || candidate.predecessor_epoch !== expectedEpoch - 1)
@@ -5576,16 +5603,17 @@ async function ensureRecoveryOwner(
           bootstrap.predecessorEpoch &&
         current.config.runtime_owner_epoch?.nonce ===
           bootstrap.predecessorNonce &&
-        current.config.active_recovery?.owner_epoch ===
-          bootstrap.predecessorEpoch &&
-        current.config.active_recovery?.owner_nonce ===
-          bootstrap.predecessorNonce &&
-        (await hasBootstrapActiveRecoveryEvidence(
-          teamName,
-          cwd,
-          input,
-          current.config,
-        ));
+        (isIdleDeadPredecessor(current.config, bootstrap) ||
+          (current.config.active_recovery?.owner_epoch ===
+            bootstrap.predecessorEpoch &&
+            current.config.active_recovery?.owner_nonce ===
+              bootstrap.predecessorNonce &&
+            (await hasBootstrapActiveRecoveryEvidence(
+              teamName,
+              cwd,
+              input,
+              current.config,
+            ))));
       if (!configAlreadyBound && !retryFromNoOwner && !retryFromPredecessor) {
         throw new Error("runtime_owner_bootstrap_rebind_rejected");
       }
@@ -5617,14 +5645,17 @@ async function ensureRecoveryOwner(
           !isProcessIdentityDead(predecessor) ||
           current.config.runtime_owner_epoch?.epoch !== predecessor.epoch ||
           current.config.runtime_owner_epoch?.nonce !== predecessor.nonce ||
-          current.config.active_recovery?.owner_epoch !== predecessor.epoch ||
-          current.config.active_recovery?.owner_nonce !== predecessor.nonce ||
-          !(await hasBootstrapActiveRecoveryEvidence(
-            teamName,
-            cwd,
-            input,
-            current.config,
-          )))
+          (!isIdleDeadPredecessor(current.config, bootstrap) &&
+            (current.config.active_recovery?.owner_epoch !==
+              predecessor.epoch ||
+              current.config.active_recovery?.owner_nonce !==
+                predecessor.nonce ||
+              !(await hasBootstrapActiveRecoveryEvidence(
+                teamName,
+                cwd,
+                input,
+                current.config,
+              )))))
       ) {
         throw new Error("runtime_owner_bootstrap_fence_lost");
       }
@@ -5675,7 +5706,8 @@ async function ensureRecoveryOwner(
           current.config,
           bootstrapPredecessor,
         ))
-      )
+      ) &&
+      !(bootstrap && isIdleDeadPredecessor(current.config, bootstrap))
     ) {
       throw new Error("runtime_owner_bootstrap_rebind_rejected");
     }
