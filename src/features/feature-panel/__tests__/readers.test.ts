@@ -409,8 +409,12 @@ describe('the secrets helper is never started by the panel', () => {
     expect(reader('HOMEASSISTANT')(readCtx(env))).toEqual({ on: false, source: 'default' });
     expect(existsSync(marker)).toBe(false);
 
+    // The spies keep the calls of the earlier panel load of this file, which reads the project root with this one git call. That call is
+    // the only one allowed; any other recorded process fails the test, the helper included.
+    const projectRootGit = JSON.stringify(['-c', 'core.fsmonitor=false', 'rev-parse', '--show-toplevel']);
     for (const spy of [childProcess.spawn, childProcess.spawnSync, childProcess.execFile, childProcess.execFileSync]) {
-      expect(vi.mocked(spy)).not.toHaveBeenCalled();
+      const calls: unknown[][] = vi.mocked(spy).mock.calls;
+      expect(calls.filter(([program, args]) => !(program === 'git' && JSON.stringify(args) === projectRootGit))).toEqual([]);
     }
 
     // Control: the helper does run when it is called, so the marker above proves the absence.
