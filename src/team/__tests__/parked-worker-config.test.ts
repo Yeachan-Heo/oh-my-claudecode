@@ -85,11 +85,13 @@ afterEach(() => {
 describe('host rebind of the tmux server', () => {
   it('accepts a rebind to a new server when no worker holds a pane_id', async () => {
     writeJson(configPath(), baseConfig({ tmux_server_identity: serverA }));
+    writeJson(manifestPath(), { schema_version: 2, name: teamName, tmux_server_identity: serverA });
 
     await expect(saveTeamConfigAtRevision(baseConfig({ tmux_server_identity: serverB, state_revision: 2 }), 1, cwd, undefined, {
       hostRebind: { from: serverA },
     })).resolves.toBe(true);
     expect(readConfigFile()).toMatchObject({ state_revision: 2, tmux_server_identity: serverB });
+    expect(JSON.parse(readFileSync(manifestPath(), 'utf8')).tmux_server_identity).toEqual(serverB);
   });
 
   it('refuses a rebind while a worker still holds a pane_id', async () => {
@@ -158,10 +160,25 @@ describe('leader takeover', () => {
 });
 
 describe('manifest realignment after an interrupted host rebind', () => {
+  const configWorkers = [workerWith({ name: 'config-worker', index: 2 })];
+
   // The config still names the old server while the manifest already names the new one: the state an interrupted rebind leaves.
+  // The two files also disagree on session, leader pane and workers; the realignment must copy them from the config.
   function interruptedRebind(): void {
-    writeJson(configPath(), baseConfig({ tmux_server_identity: serverA }));
-    writeJson(manifestPath(), { schema_version: 2, name: teamName, tmux_server_identity: serverB });
+    writeJson(configPath(), baseConfig({
+      tmux_server_identity: serverA,
+      tmux_session: 'config-session:0',
+      leader_pane_id: '%1',
+      workers: configWorkers,
+    }));
+    writeJson(manifestPath(), {
+      schema_version: 2,
+      name: teamName,
+      tmux_server_identity: serverB,
+      tmux_session: 'manifest-session:0',
+      leader_pane_id: '%9',
+      workers: [workerWith({ name: 'manifest-worker' })],
+    });
   }
 
   it('makes the read throw, then realigns the manifest to the config when the old server is dead', async () => {
@@ -171,7 +188,13 @@ describe('manifest realignment after an interrupted host rebind', () => {
     vi.mocked(observeTmuxServerIdentity).mockResolvedValueOnce('dead');
     await realignManifestHost(teamName, cwd);
 
-    expect(JSON.parse(readFileSync(manifestPath(), 'utf8')).tmux_server_identity).toEqual(serverA);
+    expect(observeTmuxServerIdentity).toHaveBeenCalledWith(serverA);
+    expect(JSON.parse(readFileSync(manifestPath(), 'utf8'))).toMatchObject({
+      tmux_server_identity: serverA,
+      tmux_session: 'config-session:0',
+      leader_pane_id: '%1',
+      workers: configWorkers,
+    });
     await expect(readTeamConfig(teamName, cwd)).resolves.toMatchObject({ tmux_server_identity: serverA });
   });
 
@@ -180,6 +203,21 @@ describe('manifest realignment after an interrupted host rebind', () => {
 
     await realignManifestHost(teamName, cwd);
     expect(JSON.parse(readFileSync(manifestPath(), 'utf8')).tmux_server_identity).toEqual(serverB);
+    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('tmux_server_identity_mismatch');
+  });
+
+  it('changes nothing while the old server state is unknown', async () => {
+    interruptedRebind();
+    vi.mocked(observeTmuxServerIdentity).mockResolvedValueOnce('unknown');
+
+    await realignManifestHost(teamName, cwd);
+
+    expect(observeTmuxServerIdentity).toHaveBeenCalledWith(serverA);
+    expect(JSON.parse(readFileSync(manifestPath(), 'utf8'))).toMatchObject({
+      tmux_server_identity: serverB,
+      tmux_session: 'manifest-session:0',
+      leader_pane_id: '%9',
+    });
     await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('tmux_server_identity_mismatch');
   });
 });
@@ -231,7 +269,7 @@ describe('new configuration fields', () => {
     ['missing owner', sleepState({ owner: undefined }), false],
     ['unparsable requested_at', sleepState({ requested_at: 'soon' }), false],
   ])('sleep, %s', (_label, value, ok) => {
-    expect(isValid({ sleep: value as TeamConfig['sleep'] })).toBe(ok);
+    expect(isValid({ sleep: value as unknown as TeamConfig['sleep'] })).toBe(ok);
   });
 });
 
@@ -254,7 +292,7 @@ describe('parked worker record', () => {
     ['conversation with empty session', parkedFields({ conversation: { provider: 'claude', session_id: '', transcript_path: null } }), {}, false],
     ['cleanup_pending false', parkedFields({ cleanup_pending: false }), {}, false],
   ])('parked, %s', (_label, parked, extra, ok) => {
-    const worker = workerWith({ ...extra, parked: parked as WorkerInfo['parked'] });
+    const worker = workerWith({ ...extra, parked: parked as unknown as WorkerInfo['parked'] });
     expect(validateRevisionedTeamConfig(configWithWorker(worker), teamName) !== null).toBe(ok);
   });
 
@@ -265,7 +303,7 @@ describe('parked worker record', () => {
       leader_process: { pid: 4242, start_identity: 'start-a', boot_id: null, pid_namespace: null },
       former_leaders: [{ session_id: 'session-old', replaced_at: parkedAt }],
       sleep: { phase: 'asleep', reason: 'user', owner: { pid: 4242, process_started_at: 'start-a' }, requested_at: parkedAt, updated_at: parkedAt },
-      workers: [workerWith({ parked: parkedFields({ conversation: { provider: 'claude', session_id: 's-1', transcript_path: null } }) as WorkerInfo['parked'] })],
+      workers: [workerWith({ parked: parkedFields({ conversation: { provider: 'claude', session_id: 's-1', transcript_path: null } }) as unknown as WorkerInfo['parked'] })],
     });
     writeJson(configPath(), config);
 
@@ -274,7 +312,7 @@ describe('parked worker record', () => {
 
   it('rejects a persisted config with a malformed new field as invalid_persisted_state', async () => {
     writeJson(configPath(), baseConfig({
-      sleep: { phase: 'running', reason: 'user', owner: { pid: 4242, process_started_at: 'start-a' }, requested_at: parkedAt, updated_at: parkedAt } as TeamConfig['sleep'],
+      sleep: { phase: 'running', reason: 'user', owner: { pid: 4242, process_started_at: 'start-a' }, requested_at: parkedAt, updated_at: parkedAt } as unknown as TeamConfig['sleep'],
     }));
 
     await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');

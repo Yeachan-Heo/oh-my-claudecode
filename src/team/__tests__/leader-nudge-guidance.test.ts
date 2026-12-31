@@ -9,6 +9,14 @@ function worker(state: string, providerLiveness: SnapshotWorker['providerLivenes
   return { alive: true, providerLiveness, status: { state } } as unknown as SnapshotWorker;
 }
 
+function stoppedWorker(alive: boolean, providerLiveness: SnapshotWorker['providerLiveness']): SnapshotWorker {
+  return { alive, stoppedOnPurpose: true, providerLiveness, status: { state: 'idle' } } as unknown as SnapshotWorker;
+}
+
+function deadWorker(): SnapshotWorker {
+  return { alive: false, providerLiveness: 'dead', status: { state: 'working' } } as unknown as SnapshotWorker;
+}
+
 function snapshotWith(workers: SnapshotWorker[]) {
   return {
     workers,
@@ -118,6 +126,28 @@ describe('deriveTeamLeaderGuidance', () => {
     expect(guidance.nextAction).toBe('launch-new-team');
     expect(guidance.reason).toContain('no_alive_workers');
   });
+
+  it('waits when every worker is stopped on purpose and tasks remain', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 2, blocked: 0, inProgress: 0, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 0, idle: 0, nonReporting: 0, stopped: 2 },
+    });
+
+    expect(guidance.nextAction).toBe('wait-for-team');
+    expect(guidance.reason).toBe('workers_stopped_on_purpose:active=2,stopped=2');
+    expect(guidance.message).toContain('stopped on purpose');
+    expect(guidance.message).toContain('do not launch a new team');
+  });
+
+  it('launches a new team when a stopped worker is paired with a dead one', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 2, blocked: 0, inProgress: 0, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 0, idle: 0, nonReporting: 0, stopped: 1 },
+    });
+
+    expect(guidance.nextAction).toBe('launch-new-team');
+    expect(guidance.reason).toContain('no_alive_workers');
+  });
 });
 
 describe('teamWaitGuidance', () => {
@@ -191,5 +221,49 @@ describe('buildTeamLeaderGuidanceInput', () => {
     const withSwitch = buildTeamLeaderGuidanceInput(snapshotWith(workers));
 
     expect(withSwitch).toEqual(without);
+  });
+
+  it('waits for a team whose workers are all stopped on purpose', () => {
+    vi.stubEnv('OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', undefined);
+
+    const guidance = deriveTeamLeaderGuidance(
+      buildTeamLeaderGuidanceInput(snapshotWith([stoppedWorker(true, 'dead'), stoppedWorker(false, 'dead')])),
+    );
+
+    expect(guidance.nextAction).toBe('wait-for-team');
+    expect(guidance.reason).toBe('workers_stopped_on_purpose:active=2,stopped=2');
+  });
+
+  it('waits for a team whose workers are all stopped on purpose with the switch', () => {
+    vi.stubEnv('OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', '1');
+
+    const guidance = deriveTeamLeaderGuidance(
+      buildTeamLeaderGuidanceInput(snapshotWith([stoppedWorker(false, 'dead'), stoppedWorker(false, 'dead')])),
+    );
+
+    expect(guidance.nextAction).toBe('wait-for-team');
+    expect(guidance.reason).toBe('workers_stopped_on_purpose:active=2,stopped=2');
+  });
+
+  it('launches a new team when one worker is stopped on purpose and the other is dead', () => {
+    vi.stubEnv('OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', undefined);
+
+    const guidance = deriveTeamLeaderGuidance(
+      buildTeamLeaderGuidanceInput(snapshotWith([stoppedWorker(false, 'dead'), deadWorker()])),
+    );
+
+    expect(guidance.nextAction).toBe('launch-new-team');
+    expect(guidance.reason).toContain('no_alive_workers');
+  });
+
+  it('does not count a stopped worker with a live pane as alive or idle', () => {
+    vi.stubEnv('OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', undefined);
+
+    const input = buildTeamLeaderGuidanceInput(snapshotWith([stoppedWorker(true, 'alive'), worker('working', 'alive')]));
+    const guidance = deriveTeamLeaderGuidance(input);
+
+    expect(input.workers).toEqual({ total: 2, alive: 1, idle: 0, nonReporting: 0, stopped: 1 });
+    expect(guidance.nextAction).toBe('wait-for-team');
+    expect(guidance.reason).toContain('alive=1,idle=0');
   });
 });

@@ -1763,7 +1763,8 @@ describe('scaleUp duplicate worker guard', () => {
     config = makeConfig({ state_revision: 4, worker_count: 2,
       workers: [
         { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
-        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
       ],
     });
     let slept = false;
@@ -1778,7 +1779,7 @@ describe('scaleUp duplicate worker guard', () => {
     const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 25 },
       { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
 
-    // Reason: before the change the effects step ignored the sleep and went on to remove worker-2.
+    // The effects step must see the sleep and stop before it removes worker-2 or kills its pane; worker-2 carries a full launch so that removal would run.
     expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
     expect(config.active_scale_down).toBeUndefined();
     expect(config.workers.map(worker => worker.name)).toEqual(['worker-1', 'worker-2']);
