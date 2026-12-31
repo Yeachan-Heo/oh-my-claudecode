@@ -193,6 +193,17 @@ describe('memory publish obsidian', () => {
     expect(readdirSync(folder).filter(name => name.endsWith('.md'))).toHaveLength(1);
   });
 
+  it('a --project outside git is that directory, not the repository of the process cwd', async () => {
+    ingestKnowledge(project, { title: 'Auth', content: 'Token rules.', tags: [], category: 'reference', sources: [] });
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+    const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project: outside });
+    expect(code).toBe(0);
+    expect(JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])).created).toHaveLength(0);
+    expect(existsSync(join(vault, 'OMC', 'laptop', projectSegment(project)))).toBe(false);
+  });
+
   it('skips a page without readable frontmatter when --pages is not given, and still fails on it when it is named', async () => {
     ingestKnowledge(project, { title: 'Auth', content: 'Token rules.', tags: [], category: 'reference', sources: [] });
     writeFileSync(join(getWikiDir(project), 'broken.md'), '# Hand-written page without frontmatter\n');

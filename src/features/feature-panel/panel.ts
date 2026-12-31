@@ -534,10 +534,33 @@ function strictForcing(sw: ConfigSwitch, ctx: Ctx): Lookup | undefined {
 /** The note of a config switch whose key the project `.claude/omc.jsonc` sets: the loader merges that file over the user file. */
 const PROJECT_CONFIG_NOTE = 'This switch saves only the user config; this project uses the value in .claude/omc.jsonc, so change it there.';
 const PROJECT_CONFIG_UNREADABLE = '.claude/omc.jsonc cannot be read, so OMC skips it and the user or default value is shown; fix that file.';
+const PROJECT_CONFIG_HELD = '.claude/omc.jsonc sets it; change it there.';
 
 /** The state of a config switch for the value of its key: `custom` for a value that the switch does not name. */
 function configStateOf(sw: ConfigSwitch, value: ConfigJson): ViewState {
   return value === sw.on ? 'on' : value === sw.off ? 'off' : 'custom';
+}
+
+/**
+ * The value of a config key that the project `.claude/omc.jsonc` sets and the loader uses, or undefined. The project file wins over the
+ * user file in the loader, so a key it sets is the value omc uses, whatever the user file says. A tightening flag is the exception: its
+ * project value counts only when true, so a project false leaves the user file in charge.
+ */
+function projectValueOf(sw: ConfigSwitch, ctx: Ctx): ConfigJson | undefined {
+  if (sw.file !== 'omc-jsonc') return undefined;
+  const project = ctx.projectConfig(sw.path);
+  if (project.ok !== true || !project.present) return undefined;
+  return isTighteningFlag(sw) && project.value !== true ? undefined : project.value;
+}
+
+/**
+ * Whether the project file decides the state of a config switch: no strict force, a readable user file and no session variable come
+ * first in resolveConfig, and the project sets the key.
+ */
+function projectDecidesConfig(sw: ConfigSwitch, ctx: Ctx): boolean {
+  if (strictForcing(sw, ctx) !== undefined || !ctx.config(sw.file, sw.path).ok) return false;
+  if (sw.env !== undefined && ctx.layers.lookup(sw.env) !== undefined) return false;
+  return projectValueOf(sw, ctx) !== undefined;
 }
 
 function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
@@ -551,12 +574,11 @@ function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
     const found = ctx.layers.lookup(sw.env);
     if (found !== undefined) return { state: booleanText(found.value), source: found.source, canToggle: true, revision };
   }
-  // The project file wins over the user file in the loader, so a key it sets is the value omc uses, whatever the user file says.
-  // A tightening flag is the exception: its project value counts only when true, so a project false leaves the user file in charge.
-  const project = sw.file === 'omc-jsonc' ? ctx.projectConfig(sw.path) : undefined;
-  if (project?.ok === true && project.present && (!isTighteningFlag(sw) || project.value === true)) {
-    return { state: configStateOf(sw, project.value), source: 'project', note: PROJECT_CONFIG_NOTE, canToggle: true, revision };
+  const projectValue = projectValueOf(sw, ctx);
+  if (projectValue !== undefined) {
+    return { state: configStateOf(sw, projectValue), source: 'project', note: PROJECT_CONFIG_NOTE, canToggle: true, revision };
   }
+  const project = sw.file === 'omc-jsonc' ? ctx.projectConfig(sw.path) : undefined;
   const note = project?.ok === false ? PROJECT_CONFIG_UNREADABLE : undefined;
   if (!read.present) return { state: whenUnset.state, source: 'default', note, canToggle: true, revision };
   return { state: configStateOf(sw, read.value), source, note, canToggle: true, revision };
@@ -775,6 +797,8 @@ function heldOf(sw: Switch, ctx: Ctx): string | undefined {
   if (sw.kind === 'config') {
     const forced = strictForcing(sw, ctx);
     if (forced !== undefined) return `OMC_SECURITY=strict in ${placeOf(forced)} forces this on; change OMC_SECURITY there.`;
+    // The project file sets the key and the loader uses it, so a user-file write would not change the state: a bundle leaves it by hand.
+    if (projectDecidesConfig(sw, ctx)) return PROJECT_CONFIG_HELD;
   }
   if (sw.kind === 'list') {
     const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');

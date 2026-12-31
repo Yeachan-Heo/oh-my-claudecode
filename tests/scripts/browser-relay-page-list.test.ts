@@ -2,8 +2,8 @@
  * The page list of a fallback new_page in scripts/lib/browser-relay.mjs.
  *
  * The session window cannot open a page (window.open fails), so the relay sends the new_page to the server unchanged. The fake
- * server opens its page and answers with a list line `N: title (url)`; the relay takes the page into the session's tabs by the
- * URL in the last brackets of that line. The fake browser lists the pages the server opened (server-pages.log), like Chrome does.
+ * server opens its page and answers with a list line `N: title (url)` plus a trailer such as ` [selected]`; the relay takes the page
+ * into the session's tabs by the URL in the brackets that precede the trailer. The fake browser lists the pages the server opened (server-pages.log), like Chrome does.
  * HOME points into the temporary directory, so the real home directory is not read or written.
  */
 import { describe, expect, it } from 'vitest';
@@ -19,8 +19,9 @@ import { relayStdio } from '../../scripts/lib/browser-relay.mjs';
 // The relay reads the DevTools WebSocket with the global WebSocket, which Node.js 22 and later have.
 const NODE_22_OR_NEWER = Number.parseInt(process.versions.node, 10) >= 22;
 
-// The fake server answers new_page: it opens the page in server-pages.log and names it in its list, as `N: title (url)`, with the
-// title from FAKE_PAGE_TITLE. Other lines are ignored.
+// The fake server answers new_page: it opens the page in server-pages.log and names it in its list, as `N: title (url)` followed by
+// FAKE_PAGE_TRAILER (as chrome-devtools-mcp marks the newest page). The title comes from FAKE_PAGE_TITLE. The old page is not marked.
+// Other lines are ignored.
 const SERVER_SCRIPT = String.raw`
 const fs = require('fs');
 const path = require('path');
@@ -37,7 +38,7 @@ process.stdin.on('data', (chunk) => {
     if (message.method !== 'tools/call' || message.params.name !== 'new_page') continue;
     const url = message.params.arguments.url;
     fs.appendFileSync(pagesFile, 'S1 ' + url + '\n');
-    const lines = ['new_page ok', '## Pages', '1: https://other.test [selected]', '2: ' + process.env.FAKE_PAGE_TITLE + ' (' + url + ')'];
+    const lines = ['new_page ok', '## Pages', '1: https://other.test', '2: ' + process.env.FAKE_PAGE_TITLE + ' (' + url + ')' + process.env.FAKE_PAGE_TRAILER];
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: lines.join('\n') }] } }) + '\n');
   }
 });
@@ -77,14 +78,14 @@ async function waitUntil(check: () => boolean, timeoutMs: number): Promise<void>
 }
 
 describe.runIf(NODE_22_OR_NEWER)('the page list of a fallback new_page', () => {
-  it('records the page of a fallback whose list line is a title with brackets and the URL in the last brackets', async () => {
+  it.each([' [selected]', ' [selected] isolatedContext=ctx'])('records the page of a fallback whose list line ends with %j', async (trailer) => {
     const root = mkdtempSync(join(tmpdir(), 'omc-relay-page-list-'));
     const browser = await fakeBrowser(root);
     const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
     writeFileSync(join(root, 'server.cjs'), SERVER_SCRIPT);
     const server = spawn(process.execPath, [join(root, 'server.cjs')], {
       cwd: root,
-      env: { ...process.env, HOME: root, FAKE_ROOT: root, FAKE_PAGE_TITLE: 'Raport (wersja 2)' },
+      env: { ...process.env, HOME: root, FAKE_ROOT: root, FAKE_PAGE_TITLE: 'Raport (wersja 2)', FAKE_PAGE_TRAILER: trailer },
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     const input = new PassThrough();

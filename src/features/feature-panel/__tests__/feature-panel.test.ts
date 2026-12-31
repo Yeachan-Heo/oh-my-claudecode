@@ -585,6 +585,14 @@ describe('a config key that the project .claude/omc.jsonc sets', () => {
       note: 'This switch saves only the user config; this project uses the value in .claude/omc.jsonc, so change it there.',
     });
   });
+
+  it('is held by the project file, so a bundle leaves the user file alone for it', () => {
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ autopilot: { skipValidation: true } }));
+    const view = loadPanelWith({ registry, env: {}, cwd: project, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'project-config',
+    );
+    expect(view?.held).toBe('.claude/omc.jsonc sets it; change it there.');
+  });
 });
 
 describe('a security flag that the project .claude/omc.jsonc sets', () => {
@@ -631,15 +639,17 @@ describe('a security flag that the project .claude/omc.jsonc sets', () => {
     writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableRemoteMcp: false } }));
     expect(viewOf()).toMatchObject({ state: 'on', source: 'other-file' });
     expect(viewOf()?.note).toBeUndefined();
+    expect(viewOf()?.held).toBeUndefined();
   });
 
-  it('counts a project true: its value shows with the project source and the note', () => {
+  it('counts a project true: its value shows with the project source and the note, and the switch is held', () => {
     writeUserConfig(false);
     writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableRemoteMcp: true } }));
     expect(viewOf()).toMatchObject({
       state: 'on',
       source: 'project',
       note: 'This switch saves only the user config; this project uses the value in .claude/omc.jsonc, so change it there.',
+      held: '.claude/omc.jsonc sets it; change it there.',
     });
   });
 

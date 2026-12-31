@@ -2863,6 +2863,9 @@ async function main() {
       commitTaskSizeNotes();
       return;
     }
+
+    // Nothing survived the filters and no notice is due: pass the prompt through, as scripts/keyword-detector.mjs does.
+    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   } catch (error) {
     // On any error, allow continuation
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));

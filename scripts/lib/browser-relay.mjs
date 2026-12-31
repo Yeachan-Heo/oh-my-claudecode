@@ -295,12 +295,15 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }));
   };
 
-  // The URLs that a list_pages-style answer names. A page line is `N: url` or `N: title (url)`: when the line ends in brackets, the
-  // URL is the word in them, so a title may hold brackets of its own.
+  // The URLs that a list_pages-style answer names. A page line is `N: url` or `N: title (url)`, and chrome-devtools-mcp may
+  // append ` [selected]` and ` isolatedContext=<name>` after the URL. Those trailers are cut first. Then, when the line ends in
+  // brackets, the URL is the word in them, so a title may hold brackets of its own and a URL may hold brackets in its middle.
+  const PAGE_TRAILERS = /(?:\s+(?:\[selected\]|isolatedContext=\S+))+\s*$/;
   const urlsNamed = (result) => {
     const text = (result.content ?? []).filter((block) => block.type === 'text').map((block) => block.text).join('\n');
     const urls = new Set();
-    for (const line of text.split('\n')) {
+    for (const raw of text.split('\n')) {
+      const line = raw.replace(PAGE_TRAILERS, '');
       const match = /^\s*\d+:\s*(?:.*\s)?\((\S+)\)\s*$/.exec(line) ?? /^\s*\d+:\s*(\S+)/.exec(line);
       if (match) urls.add(match[1]);
     }

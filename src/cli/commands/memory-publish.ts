@@ -5,7 +5,7 @@
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { listPages, readPage } from '../../hooks/wiki/storage.js';
-import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
 import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
@@ -16,9 +16,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state. */
+/**
+ * The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state.
+ * A directory outside git is the project itself; it never falls back to the repository of the process cwd.
+ */
 function projectRootOf(project: string | undefined): string {
-  return resolveToWorktreeRoot(resolve(project ?? process.cwd()));
+  return resolveSessionStateAnchor(resolve(project ?? process.cwd()));
 }
 
 export interface MemoryPublishObsidianOptions {

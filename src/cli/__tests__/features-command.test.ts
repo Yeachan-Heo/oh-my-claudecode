@@ -1240,6 +1240,31 @@ describe('omc features', () => {
 
       expect(await stateNow('telegram')).toBe('off');
     });
+
+    it('an enable after the session started with the value of settings.json shows the new state in its result, list and show', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_TELEGRAM: '0' } }));
+      // The session started with the value that settings.json had before the enable, in its environment.
+      process.env.CLAUDECODE = '1';
+      process.env.OMC_TELEGRAM = '0';
+
+      await run('enable', 'telegram');
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '1' } });
+      const result = stdout.join('\n');
+      expect(result).toContain('telegram: saved to settings.json: OMC_TELEGRAM=1.');
+      expect(result).not.toContain('(the shell)');
+      expect(result).not.toContain('because of');
+
+      stdout = [];
+      await run('list');
+      expect(stdout.join('\n')).toMatch(/^telegram\s+on\*?\s/m);
+
+      stdout = [];
+      await run('show', 'telegram');
+      expect(stdout.join('\n')).toContain('State: on, from settings.json');
+
+      expect(await stateNow('telegram')).toBe('on');
+    });
   });
 
   describe('a mode that was asked for', () => {

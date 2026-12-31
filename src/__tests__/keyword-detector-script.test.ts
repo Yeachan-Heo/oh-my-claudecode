@@ -328,6 +328,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     try {
       const reviewSession = 'session-template-read-only-review';
       const review = runKeywordDetector('ralph: review src/auth.ts, read-only review, no code changes', cwd, reviewSession, {}, TEMPLATE_PATH);
+      expect(review).toEqual({ continue: true, suppressOutput: true });
       expect(review.hookSpecificOutput?.additionalContext ?? '').not.toContain('[MAGIC KEYWORD: RALPH]');
       expect(existsSync(join(cwd, '.omc', 'state', 'sessions', reviewSession, 'ralph-state.json'))).toBe(false);
 
