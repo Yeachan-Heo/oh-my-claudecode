@@ -11,13 +11,15 @@ type DaemonCodeModule = typeof import('../daemon-code.js');
 const PAST_REJECT_WINDOW_MS = 10 * 60_000 + 1;
 const ONE_MINUTE_MS = 60_000;
 const RATE_LIMIT = 'omc wait still runs the code from before this update. Restart it once: omc wait --stop, then omc wait --start';
-const EVENT_WATCH = 'omc event-watch still runs the code from before this update. Restart it once: omc event-watch stop, then omc event-watch start with the same options';
+const EVENT_WATCH = 'omc event-watch still runs the code from before this update. Restart it once: OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch start with the same options';
+const EVENT_WATCH_RULES_ONLY = 'omc event-watch still runs the code from before this update. Restart it once: OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch start --rules-only';
+const EVENT_WATCH_RULES_ONLY_WIN32 = 'omc event-watch still runs the code from before this update. Restart it once: in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, then set "OMC_EVENT_WATCH=1" && omc event-watch start --rules-only; in PowerShell: $env:OMC_EVENT_WATCH=\'1\'; omc event-watch stop, then $env:OMC_EVENT_WATCH=\'1\'; omc event-watch start --rules-only';
 const PR_WATCH = 'omc pr-watch daemon still runs the code from before this update. Restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start';
 const OTHER_VERSION = '0.0.0-other';
 
 // Notes for a running version other than the installed one: both versions are named, and the PATH step comes first.
 function eventWatchOtherVersion(running: string, installed: string): string {
-  return `omc event-watch still runs OMC ${running}, but the installed version is ${installed}. Make sure \`omc\` on PATH runs ${installed}, then restart it once: omc event-watch stop, then omc event-watch start with the same options`;
+  return `omc event-watch still runs OMC ${running}, but the installed version is ${installed}. Make sure \`omc\` on PATH runs ${installed}, then restart it once: OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch start with the same options`;
 }
 
 function prWatchOtherVersion(running: string, installed: string): string {
@@ -544,6 +546,23 @@ describe('unversionedDaemons', () => {
     expect(mod.unversionedDaemons()).toEqual([]);
     writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, version: OTHER_VERSION }));
     expect(mod.unversionedDaemons()).toEqual([eventWatchOtherVersion(OTHER_VERSION, mod.RUNNING_VERSION)]);
+  });
+
+  it('names a rules-only event-watch with its own restart flag and the switch, in the platform syntax', () => {
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, rules: 'only' }));
+    const expected = process.platform === 'win32' ? EVENT_WATCH_RULES_ONLY_WIN32 : EVENT_WATCH_RULES_ONLY;
+    expect(mod.unversionedDaemons()).toEqual([expected]);
+  });
+
+  it('writes the rules-only restart in cmd and PowerShell syntax on Windows', () => {
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, rules: 'only' }));
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(mod.unversionedDaemons()).toEqual([EVENT_WATCH_RULES_ONLY_WIN32]);
+    } finally {
+      if (real !== undefined) Object.defineProperty(process, 'platform', real);
+    }
   });
 
   it('leaves out a recorded process that is no longer alive', () => {

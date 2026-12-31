@@ -7,7 +7,7 @@ import { RUNNING_VERSION } from '../../lib/daemon-code.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getProcessStartIdentitySync, killProcessTreeSync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { RUNS_KEEP, retainedRow, ruleRunsFile } from '../event-rules/run.js';
+import { finishUnstartedRun, RUNS_KEEP, retainedRow, ruleRunsFile } from '../event-rules/run.js';
 import type { RuleRow } from '../event-rules/types.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
@@ -168,6 +168,9 @@ export function readRuleRuns(file: string = ruleRunsFile()): RuleRow[] {
   return rows;
 }
 
+/** The reason a run with only a spawning row is reported with: claude may have started, and the run is not run again. */
+const UNSTARTED_REASON = 'may not have started; it is not run again';
+
 /** The `copying`, `spawning` and `started` rows at or after `sinceMs` that have no `done` row, in file order. */
 function openRuleRuns(sinceMs: number): Extract<RuleRow, { type: 'copying' | 'spawning' | 'started' }>[] {
   const open = new Map<string, Extract<RuleRow, { type: 'copying' | 'spawning' | 'started' }>>();
@@ -182,12 +185,13 @@ function openRuleRuns(sinceMs: number): Extract<RuleRow, { type: 'copying' | 'sp
 }
 
 /**
- * True while a rule session that started at or after `sinceMs` has no `done` row and has not yet passed
- * RULE_SESSION_LIMIT_MS. A session counts from its first row (`copying`, `spawning` or `started`), so a copy in progress blocks as a running session does.
- * Rows of an earlier watcher are not counted: a watcher that crashed leaves its rows open.
+ * True while a rule session has no `done` row and has not yet passed RULE_SESSION_LIMIT_MS. A session counts from its first
+ * row (`copying`, `spawning` or `started`), so a copy in progress blocks as a running session does. A row left open by a
+ * watcher that crashed counts until the limit passes, as it does for the watcher that takes it over.
  */
-export function ruleSessionRunning(sinceMs: number, nowMs: number = Date.now()): boolean {
-  return openRuleRuns(sinceMs).some((row) => nowMs - Date.parse(row.at) < RULE_SESSION_LIMIT_MS);
+export function ruleSessionRunning(): boolean {
+  const now = Date.now();
+  return openRuleRuns(0).some((row) => now - Date.parse(row.at) < RULE_SESSION_LIMIT_MS);
 }
 
 /** The local day of a time, the key run.ts counts the day's starts by. */
@@ -209,12 +213,18 @@ function stopOpenRuleRuns(sinceMs: number): void {
   try {
     for (const row of openRuleRuns(sinceMs)) {
       run = row.run;
-      // claude may have started for a spawning or started row; a copy alone has not started it.
-      const spawned = row.type !== 'copying';
+      // claude may have started for a spawning row, and then the run is not run again: it is reported failed.
+      if (row.type === 'spawning') {
+        finishUnstartedRun(row, UNSTARTED_REASON, now);
+        continue;
+      }
+      // A started row has claude running; a copy alone has not started it.
+      const spawned = row.type === 'started';
       appendBoundedJsonl(ruleRunsFile(), { type: 'done', at, run, ok: false, reason: 'stopped', spawned }, { keep: RUNS_KEEP, retain });
     }
   } catch (error) {
-    throw new Error(`could not write the stop of rule run ${run} to ${ruleRunsFile()}: ${error instanceof Error ? error.message : String(error)}`);
+    const what = run === '' ? 'the rule runs' : `rule run ${run}`;
+    throw new Error(`could not write the stop of ${what} to ${ruleRunsFile()}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -253,7 +263,12 @@ export function stopBackground(): 'stopped' | 'not-running' {
     throw new Error(`event-watch did not stop: pid ${record.pid} is still running; its record is kept`);
   }
   rmSync(eventWatchDaemonFile(), { force: true });
-  stopOpenRuleRuns(Date.parse(record.startedAt));
+  try {
+    stopOpenRuleRuns(Date.parse(record.startedAt));
+  } catch (error) {
+    // The daemon is gone and its record removed: only its rule rows are left open for the next watcher to close.
+    throw new Error(`event-watch has stopped (pid ${record.pid}), but ${error instanceof Error ? error.message : String(error)}`);
+  }
   return 'stopped';
 }
 

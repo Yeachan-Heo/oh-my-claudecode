@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withFileLockSync } from '../../../lib/file-lock.js';
 import { isEventWatchEvent } from '../../../notifications/config.js';
 import * as processUtils from '../../../platform/process-utils.js';
+import { ruleRunsFile } from '../../event-rules/run.js';
 import { stopBackground } from '../daemon.js';
 import { emitWatchEvent } from '../emit.js';
 import { createGithubState, githubWebhookEvent, observeGithub } from '../github.js';
@@ -411,26 +412,37 @@ describe('claim memory and owner checks', () => {
     }
   });
 
-  it('reads the own start identity again after a failed read instead of keeping the failed read', async () => {
+  it('retries the own start identity at most once a minute after a failed read', async () => {
     vi.resetModules();
     const freshProcessUtils = await import('../../../platform/process-utils.js');
     const fresh = await import('../register.js');
     const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-identity-'));
     const file = join(dir, 'claimed-events.txt');
+    const now = vi.spyOn(Date, 'now').mockReturnValue(10_000_000);
+    const ownReads = (): number =>
+      vi.mocked(freshProcessUtils.getProcessStartIdentitySync).mock.calls.filter(([pid]) => pid === process.pid).length;
     try {
       vi.mocked(freshProcessUtils.getProcessStartIdentitySync).mockReturnValueOnce(null);
       expect(fresh.claimEventId('test:identity-first', dir, start)).toBe('claimed');
       expect(readFileSync(file, 'utf8')).toBe(`pending\t${start}\t${process.pid}\t\ttest:identity-first\n`);
+      // Within the minute the failed read is not repeated, so the identity stays unknown.
+      now.mockReturnValue(10_000_000 + 59_999);
       expect(fresh.claimEventId('test:identity-second', dir, start)).toBe('claimed');
-      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`test:identity-second\\n$`));
-      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`pending\\t${start}\\t${process.pid}\\t[^\\t\\n]+\\ttest:identity-second`));
+      expect(ownReads()).toBe(1);
+      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`pending\\t${start}\\t${process.pid}\\t\\ttest:identity-second`));
+      // A minute after the failed read it is read again and kept.
+      now.mockReturnValue(10_000_000 + 60_000);
+      expect(fresh.claimEventId('test:identity-third', dir, start)).toBe('claimed');
+      expect(ownReads()).toBe(2);
+      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`pending\\t${start}\\t${process.pid}\\t[^\\t\\n]+\\ttest:identity-third`));
     } finally {
+      now.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
-describe.skipIf(process.platform === 'win32')('stopBackground on Windows', () => {
+describe('stopBackground on Windows', () => {
   let home: string;
   let previousHome: string | undefined;
 
@@ -457,10 +469,37 @@ describe.skipIf(process.platform === 'win32')('stopBackground on Windows', () =>
     }
   }
 
-  /** A process this test does not own as a child: the shell that starts it exits, so init reaps it once it is killed. */
-  function detachedSleeper(): number {
-    const out = spawnSync('sh', ['-c', `"${process.execPath}" -e 'setTimeout(() => {}, 60000)' & echo $!`], { encoding: 'utf8' });
-    return Number(out.stdout.trim());
+  /**
+   * A node process that sleeps, started without a shell and with no inherited pipes. Its pid must be a live positive pid,
+   * checked here, before a test uses it.
+   */
+  function sleeper(): number {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
+    child.unref();
+    const pid = child.pid;
+    if (pid === undefined || !Number.isInteger(pid) || pid <= 0 || !processUtils.isProcessAlive(pid)) {
+      throw new Error(`the sleeper did not start: pid ${String(pid)}`);
+    }
+    return pid;
+  }
+
+  /**
+   * Kills the sleeper the way the Windows tree kill does, then makes its pid read as gone. A killed child stays a zombie until
+   * its parent reaps it, and the stop must not depend on that. Returns the function that restores process.kill.
+   */
+  function killedAsWindowsTree(pid: number): () => void {
+    const realKill = process.kill.bind(process);
+    let killed = false;
+    const kill = vi.spyOn(process, 'kill').mockImplementation((target: number, signal?: string | number) => {
+      if (killed && target === pid && signal === 0) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      return realKill(target, signal);
+    });
+    vi.mocked(processUtils.killProcessTreeSync).mockImplementationOnce((target: number) => {
+      realKill(target, 'SIGKILL');
+      killed = true;
+      return true;
+    });
+    return () => kill.mockRestore();
   }
 
   function writeRecord(pid: number): void {
@@ -469,7 +508,7 @@ describe.skipIf(process.platform === 'win32')('stopBackground on Windows', () =>
   }
 
   it('keeps the record and fails when the daemon is still alive after the kill', () => {
-    const pid = detachedSleeper();
+    const pid = sleeper();
     try {
       writeRecord(pid);
       vi.mocked(processUtils.killProcessTreeSync).mockImplementationOnce(() => false);
@@ -482,14 +521,51 @@ describe.skipIf(process.platform === 'win32')('stopBackground on Windows', () =>
   }, 10_000);
 
   it('removes the record once the daemon is gone', () => {
-    const pid = detachedSleeper();
+    const pid = sleeper();
     writeRecord(pid);
-    vi.mocked(processUtils.killProcessTreeSync).mockImplementationOnce((target: number) => {
-      process.kill(target, 'SIGKILL');
-      return true;
-    });
-    expect(asWindows(() => stopBackground())).toBe('stopped');
-    expect(existsSync(eventWatchDaemonFile())).toBe(false);
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(asWindows(() => stopBackground())).toBe('stopped');
+      expect(existsSync(eventWatchDaemonFile())).toBe(false);
+    } finally {
+      restore();
+    }
+  }, 10_000);
+
+  it('reports a run that only had a spawning row as failed, and closes it as spawned', () => {
+    const pid = sleeper();
+    writeRecord(pid);
+    // The row comes after the record's start, so it belongs to this watcher.
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    const spawning = { type: 'spawning', at: new Date().toISOString(), run: 'run-1', ruleId: 'rule-1', rule: 'r', key: 'pr:7', subject: '#7' };
+    writeFileSync(ruleRunsFile(), `${JSON.stringify(spawning)}\n`);
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(asWindows(() => stopBackground())).toBe('stopped');
+      const rows = readFileSync(ruleRunsFile(), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(rows).toContainEqual(
+        expect.objectContaining({ type: 'failed', ruleId: 'rule-1', key: 'pr:7', subject: '#7', reason: 'may not have started; it is not run again' }),
+      );
+      expect(rows).toContainEqual(expect.objectContaining({ type: 'done', run: 'run-1', spawned: true }));
+    } finally {
+      restore();
+      rmSync(ruleRunsFile(), { force: true });
+    }
+  }, 10_000);
+
+  it('says the watcher has stopped when the stop of its rule runs cannot be written', () => {
+    const pid = sleeper();
+    writeRecord(pid);
+    // A directory where the rule file is: reading the open rows fails, so the stop cannot be written.
+    mkdirSync(ruleRunsFile(), { recursive: true });
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(() => asWindows(() => stopBackground())).toThrow(/event-watch has stopped \(pid \d+\), but could not write the stop of/);
+      expect(existsSync(eventWatchDaemonFile())).toBe(false);
+    } finally {
+      restore();
+      rmSync(ruleRunsFile(), { recursive: true, force: true });
+    }
   }, 10_000);
 });
 

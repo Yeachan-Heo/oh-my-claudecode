@@ -354,6 +354,19 @@ function staleNote(
 }
 
 /**
+ * The restart line for event-watch. The switch OMC_EVENT_WATCH=1 is part of each command, in the syntax of `platform`: a
+ * command without it stops with "is off", so a copied restart would fail. `rules` is the record's mode: 'only' restarts a
+ * rules-only watcher with its own flag.
+ */
+function eventWatchRestart(rules: unknown, platform: NodeJS.Platform): string {
+  const start = rules === 'only' ? 'start --rules-only' : 'start with the same options';
+  if (platform !== 'win32') {
+    return `OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch ${start}`;
+  }
+  return `in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, then set "OMC_EVENT_WATCH=1" && omc event-watch ${start}; in PowerShell: $env:OMC_EVENT_WATCH='1'; omc event-watch stop, then $env:OMC_EVENT_WATCH='1'; omc event-watch ${start}`;
+}
+
+/**
  * One sentence per background daemon that runs code other than the installed version; empty unless OMC_DAEMON_HANDOFF=1.
  * The installed version is the one announced in daemon-code.json, or RUNNING_VERSION when that record is missing or
  * unreadable. Callers announce the installed code before they call this.
@@ -370,9 +383,7 @@ export function unversionedDaemons(): string[] {
     eventWatchRecord,
     installed,
     'omc event-watch',
-    eventWatchRecord?.rules === 'only'
-      ? 'omc event-watch stop, then omc event-watch start --rules-only'
-      : 'omc event-watch stop, then omc event-watch start with the same options',
+    eventWatchRestart(eventWatchRecord?.rules, process.platform),
   );
   if (eventWatch !== null) notes.push(eventWatch);
   const prWatch = staleNote(

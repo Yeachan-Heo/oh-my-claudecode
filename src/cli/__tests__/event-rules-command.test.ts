@@ -348,6 +348,27 @@ describe('omc event-rules command', () => {
     expect(rule.enabledAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
+  it('enabling a rule that is already on keeps its enabledAt', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-30T10:00:00Z'));
+      expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
+      vi.setSystemTime(new Date('2026-12-30T11:00:00Z'));
+      expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(listRules(file).rules[0].enabledAt).toBe('2026-12-30T10:00:00.000Z');
+  });
+
+  it('enable prints the stop and the rules-only start with their switch when the watcher has no rule support', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    startBackground(['event-watch'], () => livePid);
+    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(1);
+    expect(errors.at(-1)).toBe('event-watch runs without rule support. Restart it: run: OMC_EVENT_WATCH=1 omc event-watch stop, then run: OMC_EVENT_WATCH=1 omc event-watch start --rules-only.');
+  });
+
   it('refuses to enable an unknown rule', async () => {
     expect(await runEventRules({ action: 'enable', name: 'nope' }, deps())).toBe(1);
     expect(errors.at(-1)).toBe('no rule named nope');
@@ -366,7 +387,7 @@ describe('omc event-rules command', () => {
     ]);
   });
 
-  it('counts runs today by rule id, and not a run whose claude never started', async () => {
+  it('counts runs today by rule id, including a run that may have started', async () => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     const [rule] = listRules(file).rules;
     const at = new Date().toISOString();
@@ -375,24 +396,29 @@ describe('omc event-rules command', () => {
       { type: 'spawning', at, run: 'b', ruleId: rule.id, rule: 'pr-rule', key: 'k2' },
       { type: 'done', at, run: 'b', ok: false, reason: 'cannot start claude', spawned: false },
       { type: 'started', at, run: 'c', ruleId: 'other-id', rule: 'pr-rule', key: 'k3', title: 't', sessionId: 's3', cwd: root, worktree: null, pid: null, start: null },
+      // Renamed in the file, not closed: it counts by its id, and a count by name would miss it.
+      { type: 'spawning', at, run: 'd', ruleId: rule.id, rule: 'renamed', key: 'k4' },
     ];
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
     writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
     logs.length = 0;
     expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
-    expect(logs.find((line) => line.startsWith('pr-rule'))).toMatch(/runs today 1$/);
+    expect(logs.find((line) => line.startsWith('pr-rule'))).toMatch(/runs today 2$/);
   });
 
-  it('says how to start the watcher when an enabled rule has none running', async () => {
+  it.each([
+    ['linux', 'run: OMC_EVENT_WATCH=1 omc event-watch start --rules-only'],
+    ['win32', `run in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch start --rules-only, or in PowerShell: $env:OMC_EVENT_WATCH='1'; omc event-watch start --rules-only`],
+  ] as const)('says how to start the watcher on %s when an enabled rule has none running', async (platform, hint) => {
     const repo = makeRepo();
     expect(await add('ci-rule', addOptions({ on: 'ci-passed', new: true, maxUsd: '1', cwd: repo }))).toBe(0);
     expect(await runEventRules({ action: 'enable', name: 'ci-rule' }, deps())).toBe(0);
     rmSync(eventWatchDaemonFile(), { force: true });
     logs.length = 0;
-    expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
+    expect(await runEventRules({ action: 'list' }, deps({ platform }))).toBe(0);
     expect(logs).toEqual([
       `ci-rule  on  acme/shop  ci-passed  any  new in ${repo}, read  runs today 0`,
-      '  watcher: not running, start it with omc event-rules enable ci-rule',
+      `  watcher: not running, ${hint}`,
     ]);
   });
 
@@ -493,6 +519,21 @@ describe('omc event-rules disable and remove stop the rules-only watcher', () =>
     expect(logs.at(-1)).toBe(`the rules-only watcher (pid ${livePid}) stays while its rule session runs; then ${hint}`);
   });
 
+  it('says the watcher still runs when its SIGTERM fails, and prints the stop command', async () => {
+    await enabledRule();
+    const realKill = process.kill.bind(process);
+    vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
+      if (signal === 'SIGTERM') throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      return realKill(pid, signal);
+    });
+    expect(await runEventRules({ action: 'disable', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
+    expect(errors).toEqual([
+      `the rules-only watcher (pid ${livePid}) is still running: kill EPERM`,
+      'then run: OMC_EVENT_WATCH=1 omc event-watch stop',
+    ]);
+    expect(runningDaemon()?.pid).toBe(livePid);
+  });
+
   it.each(['disable', 'remove'] as const)('leaves a watcher that also runs the watchers alone on %s', async (action) => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     startBackground(['event-watch'], () => livePid, { rules: 'with-watch' });
@@ -500,6 +541,69 @@ describe('omc event-rules disable and remove stop the rules-only watcher', () =>
     expect(logs).toEqual([action === 'disable' ? 'rule pr-rule is off' : 'rule pr-rule removed']);
     expect(runningDaemon()?.pid).toBe(livePid);
     expect(isProcessAlive(livePid)).toBe(true);
+  });
+});
+
+describe('omc event-rules runs', () => {
+  /** Writes rule-runs.jsonl under OMC_HOME, one row per entry. */
+  function writeRows(rows: object[]): void {
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+  }
+
+  /** A started row of a run of pr-rule, whose session is in `worktree`. */
+  function runRow(run: string, ruleId: string, worktree: string, at: string): object {
+    return { type: 'started', at, run, ruleId, rule: 'pr-rule', key: `k-${run}`, title: 'Change 12', subject: '#12', sessionId: 'sess-9', cwd: root, worktree, pid: null, start: null };
+  }
+
+  it('shows a run that may not have started, and only the runs of the rule by its id', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    const [rule] = listRules(file).rules;
+    const at = new Date().toISOString();
+    writeRows([
+      { type: 'failed', at, ruleId: rule.id, rule: 'renamed', key: 'k1', subject: '#12', reason: 'may not have started; it is not run again' },
+      { type: 'failed', at, ruleId: 'other-id', rule: 'pr-rule', key: 'k2', subject: '#13', reason: 'another rule' },
+    ]);
+    logs.length = 0;
+    expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps())).toBe(0);
+    expect(logs).toEqual([`${localStamp(at)}  renamed  #12  failed to start: may not have started; it is not run again`]);
+  });
+
+  it('shows a run and a failed start written before the subject field by their key', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    const [rule] = listRules(file).rules;
+    const at = new Date().toISOString();
+    writeRows([
+      { type: 'started', at, run: 'old', ruleId: rule.id, rule: 'pr-rule', key: 'pr:12:merged:2026-12-30', title: 'Change 12', sessionId: 'sess-9', cwd: root, worktree: null, pid: null, start: null },
+      { type: 'failed', at, ruleId: rule.id, rule: 'pr-rule', key: 'k9', reason: 'cannot start claude' },
+    ]);
+    logs.length = 0;
+    expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
+    expect(logs).toEqual([
+      `${localStamp(at)}  pr-rule  pr:12:merged:2026-12-30  Change 12`,
+      '  running',
+      `  cd '${root}' && claude --resume sess-9`,
+      `${localStamp(at)}  pr-rule  k9  failed to start: cannot start claude`,
+    ]);
+  });
+
+  it('gives a directory that cmd or PowerShell expands one complete line per shell', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    const [rule] = listRules(file).rules;
+    const at = new Date().toISOString();
+    writeRows([runRow('plain', rule.id, 'C:\\repo', at), runRow('odd', rule.id, "C:\\it's$b", at)]);
+    logs.length = 0;
+    expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'win32' }))).toBe(0);
+    expect(logs).toEqual([
+      `${localStamp(at)}  pr-rule  #12  Change 12`,
+      '  running',
+      '  pushd "C:\\repo"',
+      '  claude --resume sess-9',
+      `${localStamp(at)}  pr-rule  #12  Change 12`,
+      '  running',
+      '  cmd: pushd "C:\\it\'s$b" && claude --resume sess-9',
+      "  PowerShell: Push-Location -LiteralPath 'C:\\it''s$b'; claude --resume sess-9",
+    ]);
   });
 });
 

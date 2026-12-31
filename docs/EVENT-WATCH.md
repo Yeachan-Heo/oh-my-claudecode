@@ -104,8 +104,8 @@ A rule runs only when it is on and a watcher runs it:
 - A rule with `--session` is stored and listed, but `enable` refuses it and the watcher
   does not run it. Remove it and add it again with `--new`.
 - A watcher started before rules existed runs none. `enable` still turns the rule on,
-  then exits with code 1 and asks you to restart the watcher: `omc event-watch stop`,
-  then start it again.
+  then exits with code 1 and asks you to restart the watcher: `OMC_EVENT_WATCH=1 omc event-watch stop`,
+  then `OMC_EVENT_WATCH=1 omc event-watch start --rules-only` (Windows: the cmd and PowerShell forms).
 - `omc event-watch start`, `omc event-watch start --foreground` and `omc event-watch` with
   no action replace a rules-only watcher. They stop it, wait up to 10 seconds for it to
   exit, and then run the full watcher. They refuse while a rule session runs or its copy
@@ -114,10 +114,11 @@ A rule runs only when it is on and a watcher runs it:
   rule session runs, it stays, and the command that stops it is printed. That includes a
   session an earlier watcher left open and this watcher took over, until its time limit
   passes. A watcher that also runs the watchers is left alone.
-- To restart a rules-only watcher, for example after an update, run `omc event-watch stop`
-  and then `omc event-watch start --rules-only`, both with `OMC_EVENT_WATCH=1`. Do not
-  disable and enable the rule to restart it: `enable` stamps a new `enabledAt`, so events
-  from before that moment are not run.
+- To restart a rules-only watcher, for example after an update, run `OMC_EVENT_WATCH=1 omc
+  event-watch stop` and then `OMC_EVENT_WATCH=1 omc event-watch start --rules-only`. Do not
+  disable and enable the rule to restart it: `disable` clears `enabledAt` and the next `enable`
+  stamps a new one, so events from before that moment are not run. Enabling a rule that is
+  already on keeps its `enabledAt`.
 
 `add`, `test` and `enable` need `OMC_EVENT_WATCH=1` (exactly `1`). `list`, `runs`,
 `disable` and `remove` work without it.
@@ -140,8 +141,8 @@ watcher runs it`.
 | `add <name>` | yes | saves a rule, always off |
 | `test <name>` | yes | prints the recent events with `would run` or `skipped`; saves nothing |
 | `enable <name>` | yes | refuses a `--session` rule and a `--pr` that is already merged; checks `gh`, turns the rule on, stores `enabledAt` and starts a rules-only watcher when none runs |
-| `list` | no | lists the saved rules with their state, target and `runs today`; an enabled rule shows its repository's last read error, or that no watcher runs it |
-| `runs [name]` | no | lists the last 20 runs, or those of one rule |
+| `list` | no | lists the saved rules with their state, target and `runs today`; an enabled rule shows its repository's last read error, or that no watcher runs it, and the command that starts a rules-only one |
+| `runs [name]` | no | lists the last 20 runs, or those of one rule, matched by its id (a rule added again under the same name shows only its own runs) |
 | `disable <name>` | no | turns the rule off and clears `enabledAt`; a session already running goes on |
 | `remove <name>` | no | deletes the rule, an unreadable one too |
 
@@ -306,12 +307,16 @@ outcome, the reply of the session, and the commands that open the session. On Li
 macOS it is one line, `cd '<directory>' && claude --resume <session-id>`. On Windows it is
 two lines, run in cmd or in PowerShell: `pushd "<directory>"`, then
 `claude --resume <session-id>`. `pushd` also changes the drive, which `cd` does not in cmd.
+A directory that contains $, a backtick, %, [, ], * or ? gets one line for each shell instead:
+`cmd: pushd "<directory>" && claude --resume <session-id>` and
+`PowerShell: Push-Location -LiteralPath '<directory>'; claude --resume <session-id>`. cmd still
+expands %NAME% inside quotes, so a directory with a % can fail in cmd.
 
 The outcome is `running`, `ok` or `failed` with the reason, followed by the cost in
 dollars when claude reports one. A run with no end row 61 minutes after its start shows
 `unknown (the watcher stopped)`. A run is listed once its session has started, so a run
 whose copy is still being made is not shown. A run that could not start shows `failed to
-start` with the reason. The replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`. The
+start` with the reason. Each runs line has the subject, for example `2026-12-30 13:02  pr-rule  #12  failed to start: may not have started; it is not run again`; a row written before the subject field shows its key instead. The replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`. The
 `rule-runs.jsonl` file keeps the newest 400 rows of the other kinds (finished runs and
 failed starts). The `truncated` reads are always kept, and so are the `copying`,
 `spawning`, `started` and `done` rows of the current day. It is trimmed once more than 800 of the other rows are

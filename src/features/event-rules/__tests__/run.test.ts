@@ -8,7 +8,7 @@ import { readJsonlRows } from '../../../lib/bounded-jsonl.js';
 import type { ClaudeOnce, ClaudeOnceResult } from '../../../lib/claude-once.js';
 import { getProcessStartIdentitySync } from '../../../platform/process-utils.js';
 import type { GhResult, GhRunner } from '../../pr-watch/gh.js';
-import { addRule, enableRule, type NewRule, removeRule } from '../rules.js';
+import { addRule, disableRule, enableRule, type NewRule, removeRule } from '../rules.js';
 import { createRuleRunner, type RuleRunner, type RuleRunnerOptions, retainedRow, ruleRunsFile, ruleStatusFile } from '../run.js';
 import type { RuleRow, RuleStatus } from '../types.js';
 
@@ -18,16 +18,43 @@ const SHA = 'a'.repeat(40);
 const POSIX = process.platform !== 'win32';
 const DAY = 24 * 60 * MIN;
 
-/** Faults a test switches on: failed writes of the runs file, and failed reads of a process's start identity. Off otherwise. */
-const faults = vi.hoisted(() => ({ writes: false, identity: false }));
+/**
+ * Faults a test switches on: failed writes of the runs file (all rows, or rows of the types in `failTypes`), failed releases of a claim
+ * (after the release happened), failed reads of a process's start identity, the pid whose identity has changed, and the reads of the
+ * runs file. Off otherwise.
+ */
+const faults = vi.hoisted(() => ({
+  writes: false,
+  failTypes: [] as string[],
+  releaseFails: false,
+  identity: false,
+  reusedPid: null as number | null,
+  reads: 0,
+}));
 
 vi.mock('../../../lib/bounded-jsonl.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/bounded-jsonl.js')>();
   return {
     ...actual,
     appendBoundedJsonl: (...args: Parameters<typeof actual.appendBoundedJsonl>) => {
-      if (faults.writes) throw new Error('disk full');
+      const row = args[1] as { type?: string };
+      if (faults.writes || faults.failTypes.includes(row.type ?? '')) throw new Error('disk full');
       return actual.appendBoundedJsonl(...args);
+    },
+    readJsonlRows: (file: string) => {
+      faults.reads += 1;
+      return actual.readJsonlRows(file);
+    },
+  };
+});
+
+vi.mock('../../event-watch/register.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../event-watch/register.js')>();
+  return {
+    ...actual,
+    releaseEventId: (...args: Parameters<typeof actual.releaseEventId>) => {
+      actual.releaseEventId(...args);
+      if (faults.releaseFails) throw new Error('lock busy');
     },
   };
 });
@@ -36,7 +63,8 @@ vi.mock('../../../platform/process-utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../platform/process-utils.js')>();
   return {
     ...actual,
-    getProcessStartIdentitySync: (pid: number) => (faults.identity ? null : actual.getProcessStartIdentitySync(pid)),
+    getProcessStartIdentitySync: (pid: number) =>
+      faults.identity ? null : pid === faults.reusedPid ? 'reused process' : actual.getProcessStartIdentitySync(pid),
   };
 });
 
@@ -57,7 +85,11 @@ beforeEach(() => {
   logs = [];
   notices = [];
   faults.writes = false;
+  faults.failTypes = [];
+  faults.releaseFails = false;
   faults.identity = false;
+  faults.reusedPid = null;
+  faults.reads = 0;
 });
 
 afterEach(() => {
@@ -928,8 +960,8 @@ describe('event rule runs', () => {
     const runner = runnerWith({
       gh: fakeGh({ pulls: [pull(12, T - 10 * MIN), pull(13, T - 5 * MIN)] }),
       runClaude: async (request) => {
-        // Once claude has spawned, the runs file is lost and cannot be written: the start row and the done row are both missing.
-        faults.writes = true;
+        // Once claude has spawned, the runs file is lost, and the rows that close a start cannot be written. The spawning row is written.
+        faults.failTypes = ['started', 'done'];
         rmSync(ruleRunsFile(stateDir), { force: true });
         return claude.run(request);
       },
@@ -981,21 +1013,229 @@ describe('event rule runs', () => {
     enable(readRule('review', { target: { kind: 'new', cwd: dir, access: 'read', commands: [], maxUsd: 1, claude: claudeScript('claude-sleep', 'sleep 10') } }), T - 60 * MIN);
     const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }) });
     await runner.tick();
-    expect(rowsOf('started')[0]).toEqual(expect.objectContaining({ pid: expect.any(Number), start: null }));
+    const started = rowsOf('started')[0] as Extract<RuleRow, { type: 'started' }>;
+    expect(started).toEqual(expect.objectContaining({ pid: expect.any(Number), start: null }));
 
     await runner.close();
+    // The session's group was signaled without a check of its identity: its leader is gone when close returns.
+    await waitFor(() => isDead(started.pid!), 5_000);
+    expect(isDead(started.pid!)).toBe(true);
     expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, reason: 'stopped', spawned: true })]);
   }, 20_000);
+
+  it.skipIf(!POSIX)('an earlier run whose identity cannot be read is never signaled: it holds its place until the limit, then it is closed with a notice', async () => {
+    const first = sleeper();
+    const second = sleeper();
+    const startedAt = iso(T - 59 * MIN);
+    writeRows([
+      { type: 'started', at: startedAt, run: 'old1', ruleId: 'r1', rule: 'review', key: 'k1', subject: '#1', title: 't', sessionId: 's', cwd: dir, worktree: null, pid: first.pid, start: first.start },
+      { type: 'started', at: startedAt, run: 'old2', ruleId: 'r2', rule: 'review', key: 'k2', subject: '#2', title: 't', sessionId: 's', cwd: dir, worktree: null, pid: second.pid, start: second.start },
+    ]);
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
+    faults.identity = true;
+    // Both slots are held by the two earlier runs, so the event waits.
+    await runner.tick();
+    expect(claude.calls).toEqual([]);
+    expect(rowsOf('done')).toEqual([]);
+
+    now += 2 * MIN;
+    await runner.tick();
+    await runner.close();
+    expect(rowsOf('done').filter((row) => row.type === 'done' && (row.run === 'old1' || row.run === 'old2'))).toEqual([
+      expect.objectContaining({ run: 'old1', ok: false, spawned: true, reason: expect.stringContaining('was not signaled') }),
+      expect.objectContaining({ run: 'old2', ok: false, spawned: true, reason: expect.stringContaining('was not signaled') }),
+    ]);
+    expect(notices).toHaveLength(2);
+    expect(processExists(first.pid)).toBe(true);
+    expect(processExists(second.pid)).toBe(true);
+    expect(claude.calls).toHaveLength(1);
+  }, 20_000);
+
+  it('a run whose start failed does not count against the daily limit, even when its done row is not written yet; the row is written later', async () => {
+    enable(readRule('review', { maxRunsPerDay: 1 }), T - 60 * MIN);
+    const claude = fakeClaude();
+    let attempts = 0;
+    const runner = runnerWith({
+      gh: fakeGh({ pulls: [pull(12, T - 10 * MIN), pull(13, T - 5 * MIN)] }),
+      runClaude: async (request) => {
+        attempts += 1;
+        if (attempts === 1) {
+          // The first start is refused, and the row that closes it cannot be written.
+          faults.failTypes = ['done'];
+          throw new Error('refused');
+        }
+        faults.failTypes = [];
+        return claude.run(request);
+      },
+    });
+    await runner.tick();
+    // The second event starts in the same tick: the refused run does not use up the day's one run.
+    expect(attempts).toBe(2);
+    expect(claude.calls).toHaveLength(1);
+    await runner.close();
+    expect(rowsOf('done').filter((row) => row.type === 'done' && row.spawned === false)).toEqual([
+      expect.objectContaining({ ok: false, spawned: false, reason: expect.stringContaining('refused') }),
+    ]);
+  });
+
+  it('a claim that fails to release does not stop the tries: the event fails after three tries, with one failed row and one notice', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    faults.releaseFails = true;
+    let attempts = 0;
+    const runner = runnerWith({
+      gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }),
+      runClaude: async () => {
+        attempts += 1;
+        throw new Error('refused');
+      },
+    });
+    for (let tick = 0; tick < 3; tick += 1) {
+      await runner.tick();
+      now += MIN;
+    }
+    await runner.close();
+    expect(attempts).toBe(3);
+    expect(rowsOf('failed')).toEqual([expect.objectContaining({ subject: '#12', reason: expect.stringContaining('refused') })]);
+    expect(notices).toHaveLength(1);
+    expect(logs.some((line) => line.includes('cannot release the claim'))).toBe(true);
+  });
+
+  it('a run with only its spawning row is closed as failed, with a notice, and its event is not run again', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const first = fakeClaude();
+    const earlier = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: first.run });
+    await earlier.tick();
+    await waitFor(() => rowsOf('done').length > 0, 2_000);
+    await earlier.close();
+    const spawning = rowsOf('spawning')[0] as Extract<RuleRow, { type: 'spawning' }>;
+    writeRows([spawning]);
+    leaveDeadClaim(spawning.ruleId, spawning.key);
+
+    const second = fakeClaude();
+    const later = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: second.run });
+    await later.tick();
+    await later.close();
+
+    expect(second.calls).toEqual([]);
+    expect(rowsOf('failed')).toEqual([
+      expect.objectContaining({ ruleId: spawning.ruleId, key: spawning.key, subject: '#12', reason: 'may not have started; it is not run again' }),
+    ]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: spawning.run, ok: false, spawned: true })]);
+    expect(notices).toEqual([expect.stringContaining('#12')]);
+  });
+
+  it('an event that waits in the queue for more than 24 h fails, and one notice on the tick names all of them', async () => {
+    enable(readRule('review', { maxRunsPerDay: 1 }), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 10 * MIN), pull(13, T - 5 * MIN), pull(14, T - 5 * MIN)] }), runClaude: claude.run });
+    // 12 starts; 13 and 14 wait for the day's limit.
+    await runner.tick();
+    expect(claude.calls).toHaveLength(1);
+
+    now += DAY + MIN;
+    await runner.tick();
+    await runner.close();
+    expect(claude.calls).toHaveLength(1);
+    expect(rowsOf('failed')).toHaveLength(2);
+    expect(rowsOf('failed')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ subject: '#13', reason: expect.stringContaining('24 h') }),
+        expect.objectContaining({ subject: '#14', reason: expect.stringContaining('24 h') }),
+      ]),
+    );
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('2 event(s) expired');
+  });
+
+  it('a row written after a line cut short is not glued to it: the copying and spawning rows are both kept', async () => {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(ruleRunsFile(stateDir), '{"type":"copying","at":"2026-12-31T1');
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
+    await runner.tick();
+    await runner.close();
+    expect(claude.calls).toHaveLength(1);
+    expect(rowsOf('copying')).toHaveLength(1);
+    expect(rowsOf('spawning')).toHaveLength(1);
+  });
+
+  it.skipIf(!POSIX)('after its leader has exited, a group whose leader pid now names another process is not signaled at close', async () => {
+    const pidFile = join(dir, 'grandchild.pid');
+    const script = claudeScript('claude-detached', `sleep 60 &\necho $! > '${pidFile}'`);
+    enable(readRule('review', { target: { kind: 'new', cwd: dir, access: 'read', commands: [], maxUsd: 1, claude: script } }), T - 60 * MIN);
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }) });
+    await runner.tick();
+    const started = rowsOf('started')[0] as Extract<RuleRow, { type: 'started' }>;
+    // The leader exits at once; the sleep keeps the session open, so the session is still running at close.
+    sleepers.push(started.pid!);
+    await waitFor(() => !processExists(started.pid!), 5_000);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const grandchild = Number(readFileSync(pidFile, 'utf8').trim());
+
+    faults.reusedPid = started.pid!;
+    await runner.close();
+    expect(processExists(grandchild)).toBe(true);
+  }, 20_000);
+
+  it('a rule disabled while its repository is read starts no claude', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const base = fakeGh({ pulls: [pull(12, T - 5 * MIN)] });
+    const runner = runnerWith({
+      gh: async (args) => {
+        if ((args[1] ?? '').includes('/pulls?')) disableRule('review', file);
+        return base(args);
+      },
+      runClaude: claude.run,
+    });
+    await runner.tick();
+    await runner.close();
+    expect(claude.calls).toEqual([]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, spawned: false, reason: expect.stringContaining('disabled or removed') })]);
+  });
+
+  it('a rule removed while its repository is read starts no claude', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const base = fakeGh({ pulls: [pull(12, T - 5 * MIN)] });
+    const runner = runnerWith({
+      gh: async (args) => {
+        if ((args[1] ?? '').includes('/pulls?')) removeRule('review', file);
+        return base(args);
+      },
+      runClaude: claude.run,
+    });
+    await runner.tick();
+    await runner.close();
+    expect(claude.calls).toEqual([]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ ok: false, spawned: false, reason: expect.stringContaining('disabled or removed') })]);
+  });
+
+  it('the runs file is read once per tick and after each start, not once per queued event', async () => {
+    enable(readRule('review', { maxRunsPerDay: 1 }), T - 60 * MIN);
+    const pulls = Array.from({ length: 20 }, (_, index) => pull(index + 1, T - 5 * MIN));
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls }), runClaude: claude.run });
+    faults.reads = 0;
+    await runner.tick();
+    await runner.close();
+    expect(claude.calls).toHaveLength(1);
+    expect(faults.reads).toBeLessThan(10);
+  });
 
   it('the cap keeps the runs of the day and the truncated reads, whatever their age', () => {
     const date = new Date(T);
     const today = `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
-    const base = { run: 'r', ruleId: 'x', rule: 'review', key: 'k' };
+    const base = { run: 'r', ruleId: 'x', rule: 'review', key: 'k', subject: '#12' };
     expect(retainedRow({ type: 'spawning', at: iso(T), ...base }, today)).toBe(true);
     expect(retainedRow({ type: 'done', at: iso(T), run: 'r', ok: true, reason: null, spawned: true }, today)).toBe(true);
     expect(retainedRow({ type: 'started', at: iso(T - 3 * DAY), title: 't', sessionId: 's', cwd: dir, worktree: null, pid: null, start: null, ...base }, today)).toBe(false);
     expect(retainedRow({ type: 'truncated', at: iso(T - 3 * DAY), repo: 'acme/app', kind: 'pr-merged' }, today)).toBe(true);
-    expect(retainedRow({ type: 'failed', at: iso(T), ruleId: 'x', rule: 'review', key: 'k', reason: 'x' }, today)).toBe(false);
+    expect(retainedRow({ type: 'failed', at: iso(T), ruleId: 'x', rule: 'review', key: 'k', subject: '#12', reason: 'x' }, today)).toBe(true);
+    expect(retainedRow({ type: 'failed', at: iso(T - 3 * DAY), ruleId: 'x', rule: 'review', key: 'k', subject: '#12', reason: 'x' }, today)).toBe(false);
   });
 
 });

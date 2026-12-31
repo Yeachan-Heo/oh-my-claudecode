@@ -201,7 +201,7 @@ export async function runEventRules(request: EventRulesRequest, deps: EventRules
       case 'runs':
         return runsCommand(request.name, file, platform);
       case 'list':
-        return listCommand(file);
+        return listCommand(file, platform);
       case 'disable': {
         const rule = disableRule(request.name, file);
         console.log(`rule ${rule.name} is off`);
@@ -443,7 +443,7 @@ function findRule(name: string, file: string): EventRule {
   throw new Error(`no rule named ${name}`);
 }
 
-function listCommand(file: string): number {
+function listCommand(file: string, platform: NodeJS.Platform): number {
   const { rules, unreadable } = listRules(file);
   if (rules.length === 0 && unreadable.length === 0) {
     console.log('No event rules yet. Add one with: omc event-rules add <name> --repo <owner/repo> --on <event> --prompt <text> --new --max-usd <n>');
@@ -458,9 +458,9 @@ function listCommand(file: string): number {
     const error = repoErrors[rule.repo];
     if (error !== undefined) console.log(`  last read error ${localStamp(error.at)}: ${terminalText(error.error)}`);
     if (watcher === null) {
-      console.log(`  watcher: not running, start it with omc event-rules enable ${terminalText(rule.name)}`);
+      console.log(`  watcher: not running, ${watchHintOf('start --rules-only', platform)}`);
     } else if (watcher.rules === undefined) {
-      console.log('  watcher: runs without rule support. Restart it: omc event-watch stop, then start it again.');
+      console.log(`  watcher: runs without rule support. Restart it: ${restartHintOf(platform)}.`);
     }
   }
   for (const entry of unreadable) {
@@ -508,7 +508,7 @@ async function enableCommand(name: string, file: string, deps: EventRulesDeps): 
   const watcher = runningDaemon();
   if (watcher === null) throw new Error(`event-watch did not stay running; its log: ${eventWatchLogFile()}`);
   if (watcher.rules === undefined) {
-    console.error('event-watch runs without rule support. Restart it: omc event-watch stop, then start it again.');
+    console.error(`event-watch runs without rule support. Restart it: ${restartHintOf(deps.platform ?? process.platform)}.`);
     return 1;
   }
   console.log(`rule ${saved.name} is on; the background watcher runs it`);
@@ -523,8 +523,8 @@ async function enableCommand(name: string, file: string, deps: EventRulesDeps): 
 function stopIdleRulesWatcher(file: string, platform: NodeJS.Platform): void {
   const watcher = runningDaemon();
   if (watcher?.rules !== 'only' || listRules(file).rules.some((rule) => rule.enabled)) return;
-  if (ruleSessionRunning(0)) {
-    console.log(`the rules-only watcher (pid ${watcher.pid}) stays while its rule session runs; then ${stopHintOf(platform)}`);
+  if (ruleSessionRunning()) {
+    console.log(`the rules-only watcher (pid ${watcher.pid}) stays while its rule session runs; then ${watchHintOf('stop', platform)}`);
     return;
   }
   try {
@@ -533,19 +533,24 @@ function stopIdleRulesWatcher(file: string, platform: NodeJS.Platform): void {
     // The rule is off either way. Say what is left: a watcher that still runs keeps its record, a stopped one may leave runs open.
     const stillRunning = runningDaemon() !== null;
     console.error(`the rules-only watcher (pid ${watcher.pid}) ${stillRunning ? 'is still running' : 'has stopped'}: ${messageOf(error)}`);
-    if (stillRunning) console.error(`then ${stopHintOf(platform)}`);
+    if (stillRunning) console.error(`then ${watchHintOf('stop', platform)}`);
     return;
   }
   console.log(`the rules-only watcher (pid ${watcher.pid}) is stopped: no rule is on`);
 }
 
 /**
- * The command that stops a watcher, in the shell syntax of `platform`. cmd needs the quoted set form: an unquoted value would
- * keep the space before `&&`, and the watcher checks for exactly "1".
+ * The command that runs `omc event-watch <args>` with its switch on, in the shell syntax of `platform`. cmd needs the quoted set
+ * form: an unquoted value would keep the space before `&&`, and the watcher checks for exactly "1".
  */
-function stopHintOf(platform: NodeJS.Platform): string {
-  if (platform !== 'win32') return 'run: OMC_EVENT_WATCH=1 omc event-watch stop';
-  return 'run in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, or in PowerShell: $env:OMC_EVENT_WATCH=\'1\'; omc event-watch stop';
+function watchHintOf(args: string, platform: NodeJS.Platform): string {
+  if (platform !== 'win32') return `run: OMC_EVENT_WATCH=1 omc event-watch ${args}`;
+  return `run in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch ${args}, or in PowerShell: $env:OMC_EVENT_WATCH='1'; omc event-watch ${args}`;
+}
+
+/** The two steps that replace a watcher without rule support: stop it, then start the rules-only one. */
+function restartHintOf(platform: NodeJS.Platform): string {
+  return `${watchHintOf('stop', platform)}, then ${watchHintOf('start --rules-only', platform)}`;
 }
 
 /** Whether GitHub reports pull request `number` of `repo` as merged. A failed read throws. */
@@ -576,15 +581,20 @@ function runEntries(rows: RuleRow[], rule: EventRule | undefined): RunEntry[] {
   }
   const entries: RunEntry[] = [];
   for (const row of rows) {
-    if (row.type === 'started' && (rule === undefined || row.rule === rule.name)) {
+    if (row.type === 'started' && (rule === undefined || row.ruleId === rule.id)) {
       entries.push({ kind: 'run', started: row, done: doneOf.get(row.run) });
-    } else if (row.type === 'failed' && (rule === undefined || row.rule === rule.name)) {
+    } else if (row.type === 'failed' && (rule === undefined || row.ruleId === rule.id)) {
       entries.push({ kind: 'failed', row });
     } else if (row.type === 'truncated' && (rule === undefined || row.repo === rule.repo)) {
       entries.push({ kind: 'truncated', row });
     }
   }
   return entries;
+}
+
+/** The subject of a row. A row written before the subject field has only its key, which names the event the same way. */
+function subjectText(row: { subject?: string; key: string }): string {
+  return terminalText(row.subject ?? row.key);
 }
 
 function printEntry(entry: RunEntry, platform: NodeJS.Platform): void {
@@ -594,11 +604,11 @@ function printEntry(entry: RunEntry, platform: NodeJS.Platform): void {
     return;
   }
   if (entry.kind === 'failed') {
-    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.rule)}  failed to start: ${terminalText(entry.row.reason)}`);
+    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.rule)}  ${subjectText(entry.row)}  failed to start: ${terminalText(entry.row.reason)}`);
     return;
   }
   const { started, done } = entry;
-  console.log(`${localStamp(started.at)}  ${terminalText(started.rule)}  ${terminalText(started.title)}`);
+  console.log(`${localStamp(started.at)}  ${terminalText(started.rule)}  ${subjectText(started)}  ${terminalText(started.title)}`);
   console.log(`  ${outcomeText(started.at, done)}`);
   const reply = replyOf(started.run);
   if (reply !== undefined) {
@@ -625,13 +635,23 @@ function replyOf(run: string): string | undefined {
   return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
 }
 
+/** Characters that cmd or PowerShell expands inside double quotes, or that PowerShell reads as a wildcard in a path. */
+const SHELL_EXPANDED = /[$`%[\]*?]/;
+
 /**
  * The lines that resume a run's session in its directory. POSIX shells get one line with a single-quoted cd. Windows gets
  * two lines, pushd and then the resume, which cmd and PowerShell both run; pushd also changes the drive, cd does not in cmd.
+ * A directory with a character a shell expands gets one complete line per shell instead, with a PowerShell literal path.
  */
 function resumeLinesOf(dir: string, sessionId: string, platform: NodeJS.Platform): string[] {
   const resume = `claude --resume ${sessionId}`;
-  if (platform === 'win32') return [`pushd "${dir}"`, resume];
+  if (platform === 'win32') {
+    if (!SHELL_EXPANDED.test(dir)) return [`pushd "${dir}"`, resume];
+    return [
+      `cmd: pushd "${dir}" && ${resume}`,
+      `PowerShell: Push-Location -LiteralPath '${dir.replace(/'/g, "''")}'; ${resume}`,
+    ];
+  }
   return [`cd '${dir.replace(/'/g, "'\\''")}' && ${resume}`];
 }
 

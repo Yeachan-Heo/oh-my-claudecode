@@ -7,8 +7,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ruleRunsFile } from '../../features/event-rules/run.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from '../../features/event-watch/paths.js';
 import { startSubscription } from '../../features/event-watch/websocket.js';
+import { isProcessAlive, stopBackground } from '../../features/event-watch/daemon.js';
 import { runEventWatch, type EventWatchOptions } from '../commands/event-watch.js';
 import type { NotificationConfig } from '../../notifications/types.js';
+
+// A stop whose write fails is simulated by the test; the other functions of the daemon run as they are.
+vi.mock('../../features/event-watch/daemon.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../features/event-watch/daemon.js')>();
+  return { ...actual, stopBackground: vi.fn(actual.stopBackground), isProcessAlive: vi.fn(actual.isProcessAlive) };
+});
 
 // The notification config is read from .omc-config.json at import time; the tests choose it here.
 let notificationConfig: NotificationConfig | null = null;
@@ -146,6 +153,52 @@ describe('omc event-watch command', () => {
       expect(existsSync(eventWatchDaemonFile())).toBe(false);
     } finally {
       child.kill('SIGKILL');
+    }
+  });
+
+  it('stop reports a SIGTERM the system refuses, and keeps the record of the watcher', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date().toISOString());
+    const realKill = process.kill.bind(process);
+    const kill = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
+      if (signal === 'SIGTERM') throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      return realKill(pid, signal);
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('stop', baseOptions())).toBe(1);
+      expect(errors).toHaveBeenCalledWith('kill EPERM');
+      expect(JSON.parse(readFileSync(eventWatchDaemonFile(), 'utf8')).pid).toBe(child.pid);
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      kill.mockRestore();
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a stop whose write fails after the watcher died does not block the start of the full watcher', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 2 * 60 * 60_000).toISOString());
+    writeRuleRuns([startedRow('old', new Date(Date.now() - 90 * 60_000).toISOString())]);
+    // The watcher is killed and its record removed, then the write of its stop fails; the process is gone by then.
+    vi.mocked(stopBackground).mockImplementationOnce(() => {
+      rmSync(eventWatchDaemonFile(), { force: true });
+      throw new Error('event-watch has stopped (pid 1), but could not write the stop of rule run old');
+    });
+    vi.mocked(isProcessAlive).mockReturnValueOnce(false);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(0);
+      expect(errors).toHaveBeenCalledWith('event-watch has stopped (pid 1), but could not write the stop of rule run old');
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
     }
   });
 
@@ -353,11 +406,29 @@ describe('omc event-watch command', () => {
     }
   });
 
-  it('a rule session that an earlier watcher left open does not block the replacement', async () => {
+  it('a rule session that an earlier watcher left open blocks the replacement while it is within the session limit', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    writeRuleRuns([startedRow('old', new Date(Date.now() - 20 * 60_000).toISOString())]);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('A rule session is running'));
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a rule session that an earlier watcher left open past the session limit does not block the replacement', async () => {
     process.env.OMC_EVENT_WATCH = '1';
     const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
     const exited = once(child, 'exit');
-    writeRuleRuns([startedRow('old', new Date(Date.now() - 20 * 60_000).toISOString())]);
+    writeRuleRuns([startedRow('old', new Date(Date.now() - 62 * 60_000).toISOString())]);
     const spawnFn = vi.fn((_argv: string[]) => process.pid);
     try {
       expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(0);

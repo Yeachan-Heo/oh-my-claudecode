@@ -202,13 +202,17 @@ function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: Event
 async function stopRulesOnlyWatcher(): Promise<string | undefined> {
   const running = runningDaemon();
   if (running?.rules !== 'only') return undefined;
-  if (ruleSessionRunning(0)) {
+  if (ruleSessionRunning()) {
     return 'A rule session is running. Try again when it ends. A run that is still copying is listed by omc event-rules runs only after its session starts.';
   }
   try {
     stopBackground();
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    const message = error instanceof Error ? error.message : String(error);
+    // A stop that killed the watcher and then failed to write its rows still leaves a dead process, and the start goes on.
+    if (isProcessAlive(running.pid)) return message;
+    console.error(message);
+    return undefined;
   }
   const deadline = Date.now() + RULES_ONLY_STOP_MS;
   while (isProcessAlive(running.pid)) {

@@ -139,22 +139,22 @@ describe('omc event-rules enable', () => {
 
   it('reports a running watcher without rule support, and keeps the rule on', async () => {
     startBackground(['event-watch'], () => livePid);
-    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(1);
-    expect(errors.at(-1)).toBe('event-watch runs without rule support. Restart it: omc event-watch stop, then start it again.');
+    expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(1);
+    expect(errors.at(-1)).toBe('event-watch runs without rule support. Restart it: run: OMC_EVENT_WATCH=1 omc event-watch stop, then run: OMC_EVENT_WATCH=1 omc event-watch start --rules-only.');
     expect(enabledState()).toBe(true);
     expect(spawnCalls).toHaveLength(0);
   });
 
   it('list says when no watcher runs an enabled rule', async () => {
     enableRule('pr-rule', file);
-    expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
-    expect(logs).toContain('  watcher: not running, start it with omc event-rules enable pr-rule');
+    expect(await runEventRules({ action: 'list' }, deps({ platform: 'linux' }))).toBe(0);
+    expect(logs).toContain('  watcher: not running, run: OMC_EVENT_WATCH=1 omc event-watch start --rules-only');
   });
 
   it('runs shows the reply, the cost and how to resume a finished session, and the truncated reads', async () => {
     const at = new Date().toISOString();
     const rows = [
-      { type: 'started', at, run: 'r1', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k1', title: 'Change 12', sessionId: 'sess-9', cwd: '/repo', worktree: '/tmp/wt', pid: null, start: null },
+      { type: 'started', at, run: 'r1', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k1', title: 'Change 12', subject: '#12', sessionId: 'sess-9', cwd: '/repo', worktree: '/tmp/wt', pid: null, start: null },
       { type: 'done', at, run: 'r1', ok: true, costUsd: 0.12, reason: null, spawned: true },
       { type: 'truncated', at, repo: 'acme/shop', kind: 'pr-merged' },
     ];
@@ -173,7 +173,7 @@ describe('omc event-rules enable', () => {
   it('runs quotes a single quote in the directory for a POSIX shell', async () => {
     const at = new Date().toISOString();
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
-    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r4', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k4', title: 'Change 15', sessionId: 'sess-12', cwd: "/it's", worktree: null, pid: null, start: null })}\n`);
+    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r4', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k4', title: 'Change 15', subject: '#15', sessionId: 'sess-12', cwd: "/it's", worktree: null, pid: null, start: null })}\n`);
 
     expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
     expect(logs).toContain("  cd '/it'\\''s' && claude --resume sess-12");
@@ -182,7 +182,7 @@ describe('omc event-rules enable', () => {
   it('runs prints pushd and the resume on their own lines for Windows', async () => {
     const at = new Date().toISOString();
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
-    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r5', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k5', title: 'Change 16', sessionId: 'sess-13', cwd: 'D:\\repo', worktree: null, pid: null, start: null })}\n`);
+    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r5', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k5', title: 'Change 16', subject: '#16', sessionId: 'sess-13', cwd: 'D:\\repo', worktree: null, pid: null, start: null })}\n`);
 
     expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'win32' }))).toBe(0);
     expect(logs).toContain('  pushd "D:\\repo"');
@@ -193,9 +193,9 @@ describe('omc event-rules enable', () => {
   it('runs shows the outcome alone when claude reported no cost', async () => {
     const at = new Date().toISOString();
     const rows = [
-      { type: 'started', at, run: 'r2', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k2', title: 'Change 13', sessionId: 'sess-10', cwd: '/repo', worktree: null, pid: null, start: null },
+      { type: 'started', at, run: 'r2', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k2', title: 'Change 13', subject: '#13', sessionId: 'sess-10', cwd: '/repo', worktree: null, pid: null, start: null },
       { type: 'done', at, run: 'r2', ok: true, reason: null, spawned: true },
-      { type: 'started', at, run: 'r3', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k3', title: 'Change 14', sessionId: 'sess-11', cwd: '/repo', worktree: null, pid: null, start: null },
+      { type: 'started', at, run: 'r3', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k3', title: 'Change 14', subject: '#14', sessionId: 'sess-11', cwd: '/repo', worktree: null, pid: null, start: null },
       { type: 'done', at, run: 'r3', ok: false, reason: 'stopped', spawned: true },
     ];
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });

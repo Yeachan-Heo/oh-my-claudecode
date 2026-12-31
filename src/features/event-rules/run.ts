@@ -37,6 +37,11 @@ const READ_OVERLAP_MS = 10 * 60_000;
 const MAX_SESSIONS = 2;
 const SESSION_LIMIT_MS = 60 * 60_000;
 const START_TRIES = 3;
+/** The reason of the `failed` row of an event whose run has only its spawning row: claude may have started, so it is not run again. */
+export const UNSTARTED_REASON = 'may not have started; it is not run again';
+const EXPIRED_REASON = 'expired after 24 h without a session';
+/** How many expired events the notice names. The rest are counted. */
+const EXPIRED_LISTED = 10;
 export const RUNS_KEEP = 400;
 const OUTPUTS_KEEP = 50;
 const STOP_GRACE_MS = 5_000;
@@ -104,6 +109,8 @@ interface Session {
   readonly rule: string;
   readonly subject: string;
   readonly pid: number | undefined;
+  /** The leader of the session: `exited` turns true when the leader ends, while its group may still have members. */
+  readonly leader: { exited: boolean };
   finished: boolean;
 }
 
@@ -114,7 +121,13 @@ interface Launched {
   readonly cwd: string;
   readonly worktree: string | null;
   readonly pid: number | undefined;
+  readonly leader: { exited: boolean };
   readonly finished: Promise<ClaudeOnceResult>;
+}
+
+/** A launch that did not start claude, and the reason for its `done` row. */
+interface Skipped {
+  readonly skipped: string;
 }
 
 interface Outcome {
@@ -131,17 +144,22 @@ interface Member {
 }
 
 /**
- * A run that an earlier watcher opened and did not close. `spawned` says claude may have started (a spawning or started row);
- * `member` is its process group, when the started row had one.
+ * A run that an earlier watcher opened and did not close. `phase` is its last row: a copying run has not spawned claude, a spawning run
+ * may have, and a started run has its process group in `member`, which is null when its row had no pid.
  */
 interface Orphan {
   readonly run: string;
+  readonly ruleId: string;
   readonly rule: string;
   readonly key: string;
+  readonly subject: string;
   readonly at: number;
-  readonly spawned: boolean;
+  readonly phase: 'copying' | 'spawning' | 'started';
   readonly member: Member | null;
 }
+
+/** The fields of a spawning row that close its run: what `finishUnstartedRun` writes. */
+export type UnstartedRun = Pick<Extract<RuleRow, { type: 'spawning' }>, 'run' | 'ruleId' | 'rule' | 'key' | 'subject'>;
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -197,12 +215,14 @@ type Ownership = 'own' | 'foreign' | 'unknown';
  * Whether `member` is still the process group it was when it started. While the leader lives its start identity must match, so a
  * reused pid is never taken for the run. A failed identity read while the leader lives is `unknown`: the group is checked again later.
  * Once the leader is gone its group id is in use only while the group has members, and those are the run's own. Windows has no
- * groups: only the leader's identity counts there. A member recorded without an identity cannot be verified, so it is `foreign`.
+ * groups: only the leader's identity counts there. A member recorded without an identity cannot be told from another process's, so
+ * it is `unknown`: it is never signaled.
  */
 function ownershipOf(member: Member): Ownership {
+  if (member.start === null) return 'unknown';
   const start = getProcessStartIdentitySync(member.pid);
   if (start !== null) return start === member.start ? 'own' : 'foreign';
-  if (isProcessAlive(member.pid)) return member.start === null ? 'foreign' : 'unknown';
+  if (isProcessAlive(member.pid)) return 'unknown';
   if (process.platform === 'win32') return 'foreign';
   return groupAlive(member.pid) ? 'own' : 'foreign';
 }
@@ -378,13 +398,29 @@ function failedOutcome(reason: string): Outcome & { readonly raw: string } {
 function unfinishedRuns(rows: RuleRow[]): Orphan[] {
   const open = new Map<string, Orphan>();
   for (const row of rows) {
-    if (row.type === 'copying') {
-      open.set(row.run, { run: row.run, rule: row.rule, key: row.key, at: Date.parse(row.at), spawned: false, member: null });
-    } else if (row.type === 'spawning') {
-      open.set(row.run, { run: row.run, rule: row.rule, key: row.key, at: Date.parse(row.at), spawned: true, member: null });
+    if (row.type === 'copying' || row.type === 'spawning') {
+      open.set(row.run, {
+        run: row.run,
+        ruleId: row.ruleId,
+        rule: row.rule,
+        key: row.key,
+        subject: row.subject,
+        at: Date.parse(row.at),
+        phase: row.type,
+        member: null,
+      });
     } else if (row.type === 'started') {
       const member = typeof row.pid === 'number' ? { pid: row.pid, start: row.start } : null;
-      open.set(row.run, { run: row.run, rule: row.rule, key: row.key, at: Date.parse(row.at), spawned: true, member });
+      open.set(row.run, {
+        run: row.run,
+        ruleId: row.ruleId,
+        rule: row.rule,
+        key: row.key,
+        subject: row.subject,
+        at: Date.parse(row.at),
+        phase: 'started',
+        member,
+      });
     } else if (row.type === 'done') {
       open.delete(row.run);
     }
@@ -433,13 +469,26 @@ export function runsTodayByRule(
 }
 
 /**
- * Rows the cap keeps whatever their age: truncated reads, and the rows of the day's runs. The rows of today's runs show whether an
- * event already has a run, and how many runs the day has (see runOpenedFor and todayCounts).
+ * Rows the cap keeps whatever their age: truncated reads, and the rows of the day. The rows of today's runs show whether an event
+ * already has a run, and how many runs the day has (see runOpenedFor and todayCounts); today's `failed` rows stay with them.
  */
 export function retainedRow(row: RuleRow, day: string): boolean {
   if (row.type === 'truncated') return true;
-  if (row.type === 'failed') return false;
   return localDay(Date.parse(row.at)) === day;
+}
+
+/**
+ * Closes a run that has only its spawning row: claude may have started, so the event is not run again. Writes its `failed` row, then a
+ * `done` row with spawned: true. Throws when a row is not written; the caller tries again.
+ */
+export function finishUnstartedRun(run: UnstartedRun, reason: string, at: number, dir: string = eventWatchStateDir()): void {
+  const day = localDay(at);
+  const iso = new Date(at).toISOString();
+  const write = (row: RuleRow): void => {
+    appendBoundedJsonl(ruleRunsFile(dir), row, { keep: RUNS_KEEP, retain: (value) => retainedRow(value as RuleRow, day), durable: true });
+  };
+  write({ type: 'failed', at: iso, ruleId: run.ruleId, rule: run.rule, key: run.key, subject: run.subject, reason });
+  write({ type: 'done', at: iso, run: run.run, ok: false, reason: 'stopped', spawned: true });
 }
 
 /** The repositories whose last read failed, as the status file holds them. A missing or unreadable file has none. */
@@ -476,13 +525,18 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const launchedHere = new Map<string, { ruleId: string; at: number }>();
   const orphans: Orphan[] = unfinishedRuns(readRows());
   const announced = new Set<string>();
+  /** Runs whose start failed and whose `done` row is not written yet: they count for nothing. */
+  const notStarted = new Set<string>();
+  /** Rows that could not be written. Each tick writes them again, in order. */
+  const unwritten: RuleRow[] = [];
   let closed = false;
   let closing = false;
   let inTick: Promise<void> | undefined;
 
   function appendRow(row: RuleRow): void {
     const day = localDay(clock());
-    appendBoundedJsonl(runsFile, row, { keep: RUNS_KEEP, retain: (value) => retainedRow(value as RuleRow, day) });
+    // Every row is written durably: each one closes or opens a run, and a run must not be lost by a crash after its row.
+    appendBoundedJsonl(runsFile, row, { keep: RUNS_KEEP, retain: (value) => retainedRow(value as RuleRow, day), durable: true });
   }
 
   function safeAppend(row: RuleRow): void {
@@ -497,28 +551,33 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     return readJsonlRows(runsFile) as RuleRow[];
   }
 
+  /** The rows that count: all but those of runs whose start failed and whose `done` row is not written yet. */
+  function countable(rows: RuleRow[]): RuleRow[] {
+    return rows.filter((row) => !('run' in row) || !notStarted.has(row.run));
+  }
+
   /**
-   * Runs of today per rule id that may have started claude, from the file and from this process. A run counts once. This process
+   * Runs of today per rule id that may have started claude, from `rows` and from this process. A run counts once. This process
    * remembers the runs it spawned, so a row that failed to write does not lift the limit.
    */
-  function todayCounts(now: number): Map<string, number> {
+  function todayCounts(rows: RuleRow[], now: number): Map<string, number> {
     const day = localDay(now);
     for (const [run, entry] of launchedHere) {
       if (localDay(entry.at) !== day) launchedHere.delete(run);
     }
-    return runsTodayByRule(readRows(), now, launchedHere);
+    return runsTodayByRule(countable(rows), now, launchedHere);
   }
 
   /**
-   * Whether the runs file already holds a spawn or a start of this rule for this event that may have started claude. The spawning
-   * row is written before claude starts, so a watcher that died after it left that row while its claim was still pending, and the
-   * event is not run again. A failed start of this watcher closed its run with `spawned: false`, so its retry still runs.
+   * Whether `rows` already hold a spawn or a start of this rule for this event that may have started claude. The spawning row is
+   * written before claude starts, so a watcher that died after it left that row while its claim was still pending, and the event is
+   * not run again. A failed start of this watcher closed its run with `spawned: false`, so its retry still runs.
    */
-  function runOpenedFor(item: Queued): boolean {
+  function runOpenedFor(item: Queued, rows: RuleRow[]): boolean {
     if (startTries.has(claimKeyOf(item))) return false;
-    const rows = readRows();
-    const spawned = spawnedRuns(rows);
-    return rows.some(
+    const counted = countable(rows);
+    const spawned = spawnedRuns(counted);
+    return counted.some(
       (row) =>
         (row.type === 'spawning' || row.type === 'started') &&
         row.ruleId === item.active.rule.id &&
@@ -567,6 +626,45 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   function removeItem(item: Queued): void {
     const index = queue.indexOf(item);
     if (index >= 0) queue.splice(index, 1);
+  }
+
+  /** Queues a row that could not be written, for the next tick. */
+  function queueWrite(row: RuleRow): void {
+    unwritten.push(row);
+  }
+
+  /** Writes the queued rows in order. A row that still fails stays queued, and the rows behind it wait, so the file keeps their order. */
+  function flushUnwritten(): void {
+    while (unwritten.length > 0) {
+      const row = unwritten[0] as RuleRow;
+      try {
+        appendRow(row);
+      } catch (error) {
+        log(`[event-rules] cannot write ${runsFile}: ${messageOf(error)}`);
+        return;
+      }
+      unwritten.shift();
+      if (row.type === 'done' && !row.spawned) notStarted.delete(row.run);
+    }
+  }
+
+  /** Releases the claim of an event. A release that throws is logged: the next claim of this process frees its own pending record. */
+  function releaseClaim(key: string): void {
+    try {
+      releaseEventId(key, stateDir, clock());
+    } catch (error) {
+      log(`[event-rules] cannot release the claim of ${key}: ${messageOf(error)}`);
+    }
+  }
+
+  /** Whether the rule is still enabled with the enable time the event was queued for. A rules file that cannot be read counts as off. */
+  function ruleStillOn(active: Active): boolean {
+    try {
+      const current = listRules(file).rules.find((rule) => rule.id === active.rule.id);
+      return current?.enabled === true && current.enabledAt !== undefined && Date.parse(current.enabledAt) === active.enabledMs;
+    } catch {
+      return false;
+    }
   }
 
   /** The enabled rules that start a new session, by rule id. A session rule is named once and not run. */
@@ -659,17 +757,18 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   }
 
   /**
-   * Makes the copy of an edit session and starts claude in it. Resolves to null when the runner was closed during the copy:
-   * nothing starts, and the copy is removed. Rejects when claude does not start, and the copy is removed too.
+   * Makes the copy of an edit session and starts claude in it. Resolves to a skip, with its reason, when the runner was closed or the
+   * rule was disabled or removed during the copy: nothing starts, and the copy is removed. Rejects when claude does not start, and
+   * the copy is removed too.
    */
-  async function launch(item: Queued, run: string, short: string): Promise<Launched | null> {
+  async function launch(item: Queued, run: string, short: string): Promise<Launched | Skipped> {
     const { active, event } = item;
     const { rule, target } = active;
     const sessionId = randomUUID();
     let worktree: string | null = null;
     if (target.access === 'edit') {
       await requireGitHooksOff(target.cwd);
-      if (closed) return null;
+      if (closed) return { skipped: 'stopped' };
       worktree = await createWorktree(target, event, rule.name, short);
     }
     const copy = worktree;
@@ -681,18 +780,30 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     };
     if (closed) {
       await discard();
-      return null;
+      return { skipped: 'stopped' };
+    }
+    if (!ruleStillOn(active)) {
+      await discard();
+      return { skipped: 'the rule was disabled or removed during the copy' };
     }
     // The spawning row comes before claude starts: a watcher that dies after it does not run the event again. A failed write starts nothing.
     try {
-      appendRow({ type: 'spawning', at: new Date(clock()).toISOString(), run, ruleId: rule.id, rule: rule.name, key: event.key });
+      appendRow({
+        type: 'spawning',
+        at: new Date(clock()).toISOString(),
+        run,
+        ruleId: rule.id,
+        rule: rule.name,
+        key: event.key,
+        subject: subjectOf(event),
+      });
     } catch (error) {
       await discard();
       throw new Error(`cannot write the runs file (${codeOrMessage(error)})`);
     }
     const cwd = worktree ?? target.cwd;
     const env = sessionEnv(target.access);
-    const spawn: { pid?: number } = {};
+    const spawn: { pid?: number; exited: boolean } = { exited: false };
     let onSpawned: () => void = () => undefined;
     let onFailed: (error: unknown) => void = () => undefined;
     const spawned = new Promise<void>((resolve, reject) => {
@@ -716,6 +827,9 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
           spawn.pid = child.pid;
           child.once('spawn', () => onSpawned());
           child.once('error', (error) => onFailed(error));
+          child.once('exit', () => {
+            spawn.exited = true;
+          });
         },
       });
       finished.then(
@@ -723,7 +837,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
         (error: unknown) => onFailed(error),
       );
       await spawned;
-      return { run, short, sessionId, cwd, worktree, pid: spawn.pid, finished };
+      return { run, short, sessionId, cwd, worktree, pid: spawn.pid, leader: spawn, finished };
     } catch (error) {
       await discard();
       throw new Error(`cannot start claude (${codeOrMessage(error)})`);
@@ -742,20 +856,23 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
    * START_TRIES the event is failed.
    */
   function startFailed(item: Queued, key: string, run: string, reason: string): void {
-    releaseEventId(key, stateDir, clock());
-    safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason, spawned: false });
     const tries = (startTries.get(key) ?? 0) + 1;
+    startTries.set(key, tries);
+    const at = new Date(clock()).toISOString();
+    // The run did not start claude, so it counts for nothing from here on, even when its `done` row is not written yet.
+    notStarted.add(run);
+    queueWrite({ type: 'done', at, run, ok: false, reason, spawned: false });
+    flushUnwritten();
+    releaseClaim(key);
     log(`[event-rules] ${item.active.rule.name}: cannot start for ${subjectOf(item.event)}: ${reason} (try ${tries} of ${START_TRIES})`);
-    if (tries < START_TRIES) {
-      startTries.set(key, tries);
-      return;
-    }
+    if (tries < START_TRIES) return;
     startTries.delete(key);
     removeItem(item);
     recordDelivered(key, clock());
-    const at = new Date(clock()).toISOString();
-    safeAppend({ type: 'failed', at, ruleId: item.active.rule.id, rule: item.active.rule.name, key: item.event.key, reason });
-    notifyFailure(item.active.rule.name, subjectOf(item.event), reason);
+    const subject = subjectOf(item.event);
+    queueWrite({ type: 'failed', at, ruleId: item.active.rule.id, rule: item.active.rule.name, key: item.event.key, subject, reason });
+    flushUnwritten();
+    notifyFailure(item.active.rule.name, subject, reason);
   }
 
   function complete(session: Session, outcome: Outcome & { readonly raw?: string }): void {
@@ -802,25 +919,28 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       ruleId: item.active.rule.id,
       rule: item.active.rule.name,
       key: item.event.key,
+      subject: subjectOf(item.event),
     });
-    let launched: Launched | null;
+    let launched: Launched | Skipped;
     try {
       launched = await launch(item, run, short);
     } catch (error) {
       startFailed(item, key, run, messageOf(error));
       return;
     }
-    if (launched === null) {
-      releaseEventId(key, stateDir, clock());
+    if ('skipped' in launched) {
+      queueWrite({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason: launched.skipped, spawned: false });
+      flushUnwritten();
+      releaseClaim(key);
       removeItem(item);
-      safeAppend({ type: 'done', at: new Date(clock()).toISOString(), run, ok: false, reason: 'stopped', spawned: false });
+      log(`[event-rules] ${item.active.rule.name}: run ${short} did not start: ${launched.skipped}`);
       return;
     }
     const { active, event } = item;
-    const { sessionId, cwd, worktree, pid, finished } = launched;
+    const { sessionId, cwd, worktree, pid, finished, leader } = launched;
     const now = clock();
     const start = pid === undefined ? null : getProcessStartIdentitySync(pid);
-    const session: Session = { run, rule: active.rule.name, subject: subjectOf(event), pid, finished: false };
+    const session: Session = { run, rule: active.rule.name, subject: subjectOf(event), pid, leader, finished: false };
     running.set(run, session);
     if (pid !== undefined) groups.set(pid, { pid, start });
     if (pid !== undefined && start === null) {
@@ -840,6 +960,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       ruleId: active.rule.id,
       rule: active.rule.name,
       key: event.key,
+      subject: session.subject,
       title: event.title,
       sessionId,
       cwd,
@@ -852,35 +973,63 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   }
 
   /**
-   * Runs of an earlier watcher. A run whose group is live within the time limit still counts against MAX_SESSIONS; a run whose
-   * identity cannot be read while its leader lives stays open until the next check; a run past the time limit is killed and reported.
+   * Runs of an earlier watcher. A copying run has no claude. A spawning run may have started claude: it is closed as failed, so the
+   * event is not run again. A started run whose group is live counts against MAX_SESSIONS until the time limit, then it is killed. A run
+   * whose identity cannot be read is never signaled: it counts until the time limit, then it is closed with a notice.
    */
   function settleOrphans(now: number): void {
     for (const orphan of [...orphans]) {
-      const { member } = orphan;
-      if (member === null) {
+      if (orphan.phase === 'copying') {
         finishOrphan(orphan, 'stopped', now);
         continue;
       }
-      const ownership = ownershipOf(member);
-      if (ownership === 'unknown') continue;
+      if (orphan.phase === 'spawning') {
+        finishUnstartedOrphan(orphan, now);
+        continue;
+      }
+      const { member } = orphan;
+      const ownership = member === null ? 'unknown' : ownershipOf(member);
       if (ownership === 'foreign') {
         finishOrphan(orphan, 'stopped', now);
         continue;
       }
       if (now - orphan.at < SESSION_LIMIT_MS) continue;
-      signalGroup(member.pid, 'SIGKILL');
-      const reason = `timed out after ${SESSION_LIMIT_MS / 60_000} min`;
-      finishOrphan(orphan, reason, now);
-      notifyFailure(orphan.rule, orphan.key, reason);
+      const timeout = `timed out after ${SESSION_LIMIT_MS / 60_000} min`;
+      if (member !== null && ownership === 'own') {
+        signalGroup(member.pid, 'SIGKILL');
+        endOrphan(orphan, timeout, now);
+        continue;
+      }
+      endOrphan(orphan, `${timeout}; its process cannot be identified, so it was not signaled`, now);
     }
   }
 
-  /** Closes an orphan with a `done` row. `spawned` comes from its rows: a run with a spawning row may have started claude. */
+  /** Closes an orphan with a `done` row. A run that never spawned claude has `spawned: false`. */
   function finishOrphan(orphan: Orphan, reason: string, now: number): void {
     orphans.splice(orphans.indexOf(orphan), 1);
     log(`[event-rules] ${orphan.rule}: run ${orphan.run.slice(0, 8)} of an earlier watcher ended: ${reason}`);
-    safeAppend({ type: 'done', at: new Date(now).toISOString(), run: orphan.run, ok: false, reason, spawned: orphan.spawned });
+    safeAppend({ type: 'done', at: new Date(now).toISOString(), run: orphan.run, ok: false, reason, spawned: orphan.phase !== 'copying' });
+  }
+
+  /** Closes an orphan with its `done` row, and notifies about it. */
+  function endOrphan(orphan: Orphan, reason: string, now: number): void {
+    finishOrphan(orphan, reason, now);
+    notifyFailure(orphan.rule, orphan.subject, reason);
+  }
+
+  /**
+   * Closes a run that has only its spawning row, as failed. A write that fails keeps the run open: the next tick tries again.
+   */
+  function finishUnstartedOrphan(orphan: Orphan, now: number): void {
+    try {
+      finishUnstartedRun(orphan, UNSTARTED_REASON, now, stateDir);
+    } catch (error) {
+      log(`[event-rules] cannot close run ${orphan.run.slice(0, 8)} of an earlier watcher: ${messageOf(error)}`);
+      return;
+    }
+    orphans.splice(orphans.indexOf(orphan), 1);
+    log(`[event-rules] ${orphan.rule}: run ${orphan.run.slice(0, 8)} of an earlier watcher may not have started claude; it is not run again`);
+    notifyFailure(orphan.rule, orphan.subject, UNSTARTED_REASON);
   }
 
   /** Forgets the groups of finished sessions that have no member left. The groups of running sessions and unverified groups are kept. */
@@ -892,17 +1041,45 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     }
   }
 
+  /**
+   * Queued events older than DAY_MS never start. Each gets a `failed` row, and one notice on the tick names them all.
+   */
+  function expireQueued(now: number): void {
+    const expired = queue.filter((item) => Date.parse(item.event.at) < now - DAY_MS);
+    if (expired.length === 0) return;
+    const at = new Date(now).toISOString();
+    for (const item of expired) {
+      removeItem(item);
+      queueWrite({
+        type: 'failed',
+        at,
+        ruleId: item.active.rule.id,
+        rule: item.active.rule.name,
+        key: item.event.key,
+        subject: subjectOf(item.event),
+        reason: EXPIRED_REASON,
+      });
+    }
+    flushUnwritten();
+    const names = expired.slice(0, EXPIRED_LISTED).map((item) => `${item.active.rule.name} ${subjectOf(item.event)}`);
+    const more = expired.length - names.length;
+    const list = more > 0 ? `${names.join(', ')} and ${more} more` : names.join(', ');
+    void notify(`${expired.length} event(s) expired after 24 h without a session: ${list}. Details: omc event-rules runs`).catch(
+      (error: unknown) => log(`[event-rules] notice not sent: ${messageOf(error)}`),
+    );
+  }
+
   async function drain(): Promise<void> {
     queue.sort((a, b) => Date.parse(a.event.at) - Date.parse(b.event.at) || a.event.key.localeCompare(b.event.key));
+    expireQueued(clock());
+    // The runs file is read here and after each start, not once per queued event.
+    let rows = readRows();
+    let counts = todayCounts(rows, clock());
     for (const item of [...queue]) {
       if (closed || running.size + orphans.length >= MAX_SESSIONS) return;
       const now = clock();
-      if (Date.parse(item.event.at) < now - DAY_MS) {
-        removeItem(item);
-        continue;
-      }
       const { id, name, maxRunsPerDay } = item.active.rule;
-      if ((todayCounts(now).get(id) ?? 0) >= maxRunsPerDay) continue;
+      if ((counts.get(id) ?? 0) >= maxRunsPerDay) continue;
       const key = claimKeyOf(item);
       const claim = claimEventId(key, stateDir, now);
       if (claim === 'delivered') {
@@ -911,17 +1088,20 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       }
       // Busy: another writer holds the claim. The event stays queued until that claim is released or expires.
       if (claim === 'busy') continue;
-      if (runOpenedFor(item)) {
+      if (runOpenedFor(item, rows)) {
         recordDelivered(key, now);
         removeItem(item);
         log(`[event-rules] ${name}: ${subjectOf(item.event)} already has a run in the runs file; it is not started again`);
         continue;
       }
       await startRun(item, key);
+      rows = readRows();
+      counts = todayCounts(rows, clock());
     }
   }
 
   async function runTick(): Promise<void> {
+    flushUnwritten();
     settleOrphans(clock());
     pruneGroups();
     let rules: EventRule[];
@@ -967,7 +1147,8 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
    * any other group only while its identity still matches.
    */
   function signalRun(member: Member, signal: NodeJS.Signals): void {
-    const live = [...running.values()].some((session) => session.pid === member.pid);
+    // A session whose leader has not exited is signaled without a check of its identity; after its exit, the group must match again.
+    const live = [...running.values()].some((session) => session.pid === member.pid && !session.leader.exited);
     if (!live && ownershipOf(member) !== 'own') return;
     signalGroup(member.pid, signal);
   }
@@ -982,6 +1163,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     for (const member of groups.values()) signalRun(member, 'SIGKILL');
     await waitUntil(() => running.size === 0, STOP_WAIT_MS);
     for (const session of [...running.values()]) complete(session, failedOutcome('stopped'));
+    flushUnwritten();
   }
 
   return { tick, close };

@@ -11,6 +11,9 @@ const MAX_CLAIMED_IDS = 5000;
 /** The daemon and the webhook listener share this file; wait for the other writer instead of failing. */
 const CLAIM_LOCK_TIMEOUT_MS = 5000;
 
+/** A failed read of this process's own start identity is not repeated sooner than this. */
+const OWN_IDENTITY_RETRY_MS = 60_000;
+
 /** A pending claim is held for this long without a check of its owner; after that it is held only while its owner lives. */
 export const CLAIM_EXPIRY_MS = 2 * 60_000;
 
@@ -68,13 +71,19 @@ function readRecords(file: string): ClaimRecord[] {
 }
 
 let ownIdentity: string | null = null;
+/** When the last failed read of this process's identity started: a failed read is retried at most once a minute. */
+let ownIdentityFailedAt: number | null = null;
 
 /**
- * The start identity of this process. A failed read is not kept: the next call reads again. On Windows each read starts
- * PowerShell, so a successful read is kept.
+ * The start identity of this process. A failed read is retried at most once per OWN_IDENTITY_RETRY_MS, so an unavailable
+ * PowerShell does not stall every claim. On Windows each read starts PowerShell, so a successful read is kept.
  */
 function ownStartIdentity(): string | null {
-  if (ownIdentity === null) ownIdentity = getProcessStartIdentitySync(process.pid);
+  if (ownIdentity !== null) return ownIdentity;
+  const now = Date.now();
+  if (ownIdentityFailedAt !== null && now - ownIdentityFailedAt < OWN_IDENTITY_RETRY_MS) return null;
+  ownIdentity = getProcessStartIdentitySync(process.pid);
+  ownIdentityFailedAt = ownIdentity === null ? now : null;
   return ownIdentity;
 }
 
