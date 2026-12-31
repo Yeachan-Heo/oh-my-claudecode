@@ -472,9 +472,14 @@ const withoutValues = (line: string): string => line.replace(
   ),
 );
 
+/** The name and sign of a line that only sets a value, such as `mode:` of `mode: fast`: the value can be any text without quotes. */
+const settingOf = (line: string): string | undefined => (
+  /^(?:-\s+)?((["'`]?)[\p{L}\p{N}_$.-]+\2\s*(?::(?=\s)|=(?![=>])))\s*\S/u.exec(line)?.[1]!.replace(/\s+/g, '')
+);
+
 /**
  * Whether `mine` has an edited form of a line that `theirs` adds. Lines that share a word and differ only in a value are one,
- * such as `timeout: 100` and `timeout: 250`. Otherwise more than half of the words must be the same, and one of them must not be
+ * such as `timeout: 100` and `timeout: 250`, and so are lines that set the same name, such as `mode: fast` and `mode: slow`. Otherwise more than half of the words must be the same, and one of them must not be
  * in the leader's file, which can have common words such as `const` too. Equal lines are not edited.
  */
 function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
@@ -483,7 +488,9 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
     const [words, ownWords] = [wordsOf(line), wordsOf(own)];
     const shared = Array.from(words).filter((word) => ownWords.has(word));
+    const setting = settingOf(line);
     return (shared.length > 0 && withoutValues(line) === withoutValues(own))
+      || (setting !== undefined && setting === settingOf(own))
       || (shared.length * 2 > words.size && shared.some((word) => !known.has(word)));
   }));
 }
