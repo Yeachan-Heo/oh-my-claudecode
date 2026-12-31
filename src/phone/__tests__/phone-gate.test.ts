@@ -39,6 +39,7 @@ describe('the secrets file, when a program opens it', () => {
     "omc-phone-bridge answer 5 <<'ODP'\nI did not read secrets.env; the owner can check it.\nODP",
     'omc-phone-bridge say "The file secrets.env stays closed."',
     'omc-phone-bridge later 5 "look at secrets.env tomorrow"',
+    'omc-phone-bridge later "check /state/phone/secrets.env"',
     'git commit -m "docs: secrets.env is never read"',
     'grep -rn "secrets.env" src/',
     'cat templates/secrets.env.example',
@@ -157,6 +158,23 @@ describe('ordinary irreversible commands', () => {
     ['publish', 'cargo publish'],
     ['message', 'msmtp -t < mail.txt'],
     ['message', 'mutt -s "Hi" a@example.com < body.txt'],
+    ['delete', 'curl -X DELETE https://example.invalid/item/1'],
+    ['delete', 'curl -XDELETE https://example.invalid/item/1'],
+    ['delete', 'curl --request DELETE https://example.invalid/item/1'],
+    ['delete', 'curl --request=DELETE https://example.invalid/item/1'],
+    ['delete', 'docker run --rm -it alpine rm -rf /data'],
+    ['delete', 'docker run --rm -e MODE=1 alpine rm -rf /data'],
+    ['delete', "docker run --rm alpine sh -c 'rm -rf /data'"],
+    ['delete', 'docker compose run --rm web rm -rf /data'],
+    ['publish', 'docker push registry.example.invalid/app:1'],
+    ['publish', 'docker compose push web'],
+    ['publish', 'gh pr merge 12 --squash'],
+    ['publish', 'npm -w packages/core publish'],
+    ['publish', 'npm --workspace core publish'],
+    ['publish', 'yarn workspace core publish'],
+    ['publish', 'yarn npm publish'],
+    ['publish', 'pnpm --filter @scope/pkg publish'],
+    ['publish', 'cargo publish -p core'],
   ])('refuses %s: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
   });
@@ -180,6 +198,16 @@ describe('ordinary irreversible commands', () => {
     'pm2 list',
     'helm list',
     'mongosh --eval "db.stats()"',
+    'cargo test publish',
+    'npm run publish-docs',
+    'yarn test publish',
+    'npm -w packages/core publish --dry-run',
+    'docker run --rm -it alpine echo hi',
+    'docker run -d -p 8080:80 nginx',
+    'docker compose run --rm web npm test',
+    'curl https://example.invalid/item/1',
+    'curl -X GET https://example.invalid/item/1',
+    'gh pr view 12',
   ])('lets through: %s', (command) => {
     expect(classifyIrreversible(bash(command))).toBeNull();
   });
@@ -199,6 +227,9 @@ describe('MCP tools', () => {
     ['message', 'mcp__github__add_comment'],
     ['message', 'mcp__github__create_review'],
     ['message', 'mcp__chat__forward_message'],
+    ['message', 'mcp__gmail__forward_thread'],
+    ['message', 'mcp__outlook__forward_item'],
+    ['message', 'mcp__mail__forward_thread'],
   ])('refuses the MCP tool %s as %s', (kind, toolName) => {
     expect(classifyIrreversible({ toolName, toolInput: {} })).toBe(kind);
   });
@@ -216,6 +247,34 @@ describe('MCP tools', () => {
     'mcp__github__checkout_pr',
   ])('lets through the MCP tool %s', (toolName) => {
     expect(classifyIrreversible({ toolName, toolInput: {} })).toBeNull();
+  });
+});
+
+describe('code given to an interpreter, and the body of curl or patch', () => {
+  it.each([
+    "python3 - <<'EOF'\nf.truncate()\nEOF",
+    "python3 - <<'EOF'\ncache = 'DELETE FROM cache'\nEOF",
+    "python3 - <<'EOF'\nmail = get_mail()\nhalt = False\nEOF",
+    "python3.12 - <<'EOF'\nprint('rm -rf build')\nEOF",
+    `node - <<'EOF'\nel.className="truncate";\nEOF`,
+    "ssh host python3 - <<'EOF'\nmail = get_mail()\nEOF",
+    "docker exec -i web python3 - <<'EOF'\nf.truncate()\nEOF",
+    "docker compose exec -T web python3 - <<'EOF'\nf.truncate()\nEOF",
+    "kubectl exec -i pod -- python3 - <<'EOF'\nf.truncate()\nEOF",
+    "python3 <<< 'f.truncate()'",
+    "echo 'DROP TABLE users' | python3",
+    "echo 'rm -rf build' | node",
+    "bun - <<'EOF'\nrm -rf build\nEOF",
+    `curl -d @- <<'JSON'\n{"cmd": "rm -rf x", "sql": "DROP TABLE x"}\nJSON`,
+    "patch -p1 <<'EOF'\n+rm -rf build\nEOF",
+  ])('lets through: %s', (command) => {
+    expect(classifyIrreversible(bash(command))).toBeNull();
+  });
+
+  it.each<[string, string]>([
+    ['delete', "bun run build.ts <<'EOF'\nrm -rf build\nEOF"],
+  ])('refuses %s, read as shell text: %s', (kind, command) => {
+    expect(classifyIrreversible(bash(command))).toBe(kind);
   });
 });
 
@@ -279,6 +338,8 @@ describe('text that a program reads: here-documents, here-strings and pipes', ()
     "omc-phone-bridge say <<'ODP' 2>&1\nrm -rf build\nODP",
     "omc-phone-bridge later 5 <<'ODP'\nDROP TABLE users;\nODP",
     "cat > notes.md <<'EOF'\nrm -rf build\nEOF",
+    "cat >| notes.md <<'EOF'\nrm -rf build\nEOF",
+    `echo "$(grep -c "can't" app.log)"; omc-phone-bridge answer 5 <<'EOF'\nrm -rf build\nEOF`,
     "git commit -F - <<'EOF'\ndocs\n\ngit push --force\nEOF",
     "gh pr view --json body | grep 'rm -rf'",
     "python3 - <<'EOF'\nprint('rm -rf')\nEOF",
@@ -300,6 +361,13 @@ describe('the secrets file in code and in redirections', () => {
     "node -e \"require('fs').readFileSync('/state/phone/secrets.env')\"",
     'echo x > secrets.env',
     'cat </state/phone/secrets.env',
+    'KEY=$(< /state/phone/secrets.env)',
+    'echo "$(<secrets.env)"',
+    'find . -name secrets.env -exec cat {} +',
+    "python3 - <<'EOF'\np = Path('/state/phone/secrets.env')\nEOF",
+    "ssh host python3 - <<'EOF'\nopen('secrets.env')\nEOF",
+    "docker exec -i web python3 - <<'EOF'\nprint(open('/state/phone/secrets.env').read())\nEOF",
+    "echo 'secrets.env' | python3",
   ])('refuses: %s', (command) => {
     expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toMatchObject(DENY);
   });
@@ -316,6 +384,13 @@ describe('the secrets file in code and in redirections', () => {
 });
 
 describe('a long command', () => {
+  it('ends within one second for a long run of digits in a text that does not parse', () => {
+    const command = `echo "${'1'.repeat(100_000)} '`;
+    const started = Date.now();
+    expect(classifyIrreversible(bash(command))).toBeNull();
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
   it('ends within one second for a command of 200 kB', () => {
     const flags = `bash -${'c'.repeat(100_000)}!`;
     const lines = "echo a#b ${x#y} $# 'q' \"r\" # it's\n".repeat(3_000);
