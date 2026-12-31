@@ -12,7 +12,7 @@ The switch is off by default. With it off, no recovery file is written and no pe
   time, permission mode (when the host sends it), model, plugin root, config directory, and the claude host process (its
   pid and start time), the machine id, the host name and the pid namespace (Linux, when readable).
 - `<global state root>/recover/projects.jsonl`: one row per project state root (no duplicates).
-- Nothing for a team worker: when `OMC_TEAM_WORKER` is set, SessionStart writes no record. The team's leader is the session that is resumed.
+- Nothing for a team worker: when `OMC_TEAM_WORKER` is set, SessionStart writes no record, and an existing record of the same session id keeps its files but loses its host fields, so a live worker is not listed. The team's leader is the session that is resumed.
 - `<omc state root>/state/sessions/<session id>/pending-ask.json` while an `AskUserQuestion` waits for an answer. It is
   removed by the answer (PostToolUse with the same tool use id), by an interrupt (Interrupt hook), or shown once on resume.
 
@@ -64,7 +64,7 @@ omc recover dismiss --all
   needs `OMC_RECOVER=1`. It leaves out, with a row on the output, a session whose last activity (the later of the transcript
   mtime and the `turn.json` mtime) is more than 24 h before the boot (`too old`), or more than 30 minutes older than the newest
   last activity of the same previous boot (`stopped before the restart`). A session that leads an active team (its `team-state.json`
-  is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`. Install it as a user service that runs at login:
+  is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 
 ```
 [Unit]

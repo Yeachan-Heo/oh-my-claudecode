@@ -57,7 +57,7 @@ export interface RecoverHookData {
   [key: string]: unknown;
 }
 
-/** SessionStart: writes the recover record of the session. Writes nothing for a team worker or without OMC_RECOVER=1. */
+/** SessionStart: writes the recover record of the session. Writes no record for a team worker (an existing record keeps its files but loses its host) or without OMC_RECOVER=1. */
 export function recordSessionForRecovery(args: {
   omcRoot: string;
   directory: string;

@@ -8,7 +8,7 @@ import {
   recoverListCommand,
   recoverResumeCommand,
 } from '../commands/recover.js';
-import { interruptionOf, offersPath } from '../../features/session-recovery/offers.js';
+import { dismissOffers, interruptionOf, offersPath, settleOffer } from '../../features/session-recovery/offers.js';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 import { hostnameNow, machineIdNow, recordSessionForRecovery } from '../../../scripts/lib/session-recover.mjs';
 
@@ -277,5 +277,67 @@ describe('omc recover offers', () => {
     expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'worker', 'recover.json'))).toBe(false);
     recordSessionForRecovery({ ...base, sessionId: 'lead', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot } });
     expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'lead', 'recover.json'))).toBe(true);
+  });
+
+  it('a team worker starting an existing session id clears its old host so the live worker is not listed', async () => {
+    const f = fixture();
+    sessionRow(f, 'worker');
+    const base = { omcRoot: f.omcRoot, directory: f.project, data: {}, lookup: GONE };
+    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, OMC_TEAM_WORKER: 'team/worker-1' } });
+    const record = JSON.parse(readFileSync(join(f.omcRoot, 'state', 'sessions', 'worker', 'recover.json'), 'utf-8')) as Record<string, unknown>;
+    expect(record).toMatchObject({
+      cwd: f.project,
+      hostPid: null,
+      hostStart: null,
+      hostUnreadable: false,
+      machineId: null,
+      hostname: null,
+      pidNamespace: null,
+    });
+    const list = captured();
+    expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, list.out)).toBe(0);
+    expect(list.lines).toEqual(['no interrupted sessions']);
+  });
+
+  it('auto keeps an active team leader older than the age limit, reading team state through the canonical resolver', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'lead', {}, boot - 25 * 3600);
+    // With no session-scoped file, the canonical resolver reads the legacy state file.
+    writeFileSync(join(f.omcRoot, 'state', 'team-state.json'), JSON.stringify({ active: true }));
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const io = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it.each(['dismissed', 'failed'] as const)('auto rechecks a %s offer under the reservation lock and starts nothing', async (state) => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    let settled = false;
+    const lookup: ProcessLookup = () => {
+      if (!settled) {
+        settled = true;
+        if (state === 'dismissed') dismissOffers(f.globalRoot, [target], Date.now());
+        else settleOffer(f.globalRoot, target, 'failed earlier', Date.now());
+      }
+      return null;
+    };
+    const io = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: lookup }, io.out)).toBe(0);
+    expect(calls(f)).toHaveLength(0);
+    const saved = JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as {
+      offers: Array<{ session_id: string; interruption: string; state: string; reason: string | null }>;
+    };
+    expect(saved.offers).toMatchObject([{
+      session_id: 'abc',
+      interruption: target.interruption,
+      state,
+      ...(state === 'failed' ? { reason: 'failed earlier' } : {}),
+    }]);
   });
 });

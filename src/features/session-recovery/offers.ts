@@ -137,15 +137,29 @@ function ownStart(lookup: ProcessLookup): string | null {
   }
 }
 
-/** Reserves the resume of one interruption for this process. False when a live reservation of it is held by another process. */
-export function reserveOffer(globalRoot: string, target: OfferTarget, lookup: ProcessLookup, nowMs: number): boolean {
+export type ReserveResult = 'reserved' | 'held' | 'settled';
+
+/**
+ * Reserves the resume of one interruption for this process. `held` when a live reservation of it is held by another process. With
+ * `auto`, an interruption already dismissed or failed is not offered again: `settled`, and the existing entry is left as it is.
+ */
+export function reserveOffer(
+  globalRoot: string,
+  target: OfferTarget,
+  lookup: ProcessLookup,
+  nowMs: number,
+  options: { auto?: boolean } = {},
+): ReserveResult {
   return locked(globalRoot, () => {
     const offers = current(globalRoot);
     const existing = offers.find((offer) => offer.session_id === target.sessionId);
-    if (existing?.interruption === target.interruption && isHeld(existing, nowMs, lookup)) return false;
+    if (existing?.interruption === target.interruption) {
+      if (options.auto && (existing.state === 'dismissed' || existing.state === 'failed')) return 'settled';
+      if (isHeld(existing, nowMs, lookup)) return 'held';
+    }
     const owner = { owner_pid: process.pid, owner_start: ownStart(lookup), reason: null };
     save(globalRoot, withOffer(offers, offerOf(target, 'reserved', nowMs, owner)), nowMs);
-    return true;
+    return 'reserved';
   });
 }
 

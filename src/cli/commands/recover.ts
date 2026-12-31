@@ -16,7 +16,6 @@ import {
   readJsonLinesFile,
   readRecoverRecord,
   resumeLogPath,
-  sessionDir,
   turnStatePath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
@@ -30,6 +29,7 @@ import {
   reserveOffer,
   settleOffer,
 } from '../../features/session-recovery/offers.js';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 import { takeLoadedSwitches } from '../settings-env.js';
@@ -56,6 +56,8 @@ export interface ResumeOptions extends ScanSettings {
   prompt?: string;
   allowBypass?: boolean;
   dryRun?: boolean;
+  /** Internal: the call comes from `auto`, so an interruption dismissed or failed after the snapshot is not claimed. */
+  auto?: boolean;
 }
 
 function settings(options: ScanSettings): { globalRoot: string; bootTime: number } {
@@ -96,7 +98,8 @@ function lastActivityMs(candidate: RecoverCandidate): number | undefined {
 /** A session that leads an active team (its team mode state is active). The age limits do not apply to it. */
 function isActiveTeamLeader(candidate: RecoverCandidate): boolean {
   try {
-    const state = JSON.parse(readFileSync(join(sessionDir(candidate.omcRoot, candidate.sessionId), 'team-state.json'), 'utf8')) as { active?: unknown };
+    const { effectiveRead } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
+    const state = JSON.parse(readFileSync(effectiveRead, 'utf8')) as { active?: unknown };
     return state.active === true;
   } catch {
     return false;
@@ -247,7 +250,9 @@ function resumeOne(
   // Reserved before tmux starts: another process resuming the same interruption is refused until this one settles it.
   const target = targetOf(candidate);
   try {
-    if (!reserveOffer(globalRoot, target, options.processInfo ?? processInfo, Date.now())) {
+    const reserved = reserveOffer(globalRoot, target, options.processInfo ?? processInfo, Date.now(), { auto: options.auto });
+    if (reserved === 'settled') return 0;
+    if (reserved === 'held') {
       out(`${sid}: another process is resuming it; not resumed`);
       return 2;
     }
@@ -329,7 +334,7 @@ export async function recoverAutoCommand(
     sids.push(candidate.sessionId);
   }
   if (sids.length === 0) return 0;
-  return recoverResumeCommand(sids, options, out);
+  return recoverResumeCommand(sids, { ...options, auto: true }, out);
 }
 
 /** Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. `resume <id>` still resumes them. */
