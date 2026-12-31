@@ -357,6 +357,55 @@ describe('passKey', () => {
     writeFakeGo(go, 'go version go2.0 test/fake');
     expect(keyOf(dir, tree, ['go', 'test', './...'])).not.toBe(first);
   });
+
+  it('names the copy when the run started from an ignored entry that the run removed', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    ignore(dir, 'local-cache/');
+    mkdirSync(join(dir, 'local-cache'));
+    writeFileSync(join(dir, 'local-cache', 'cache.bin'), 'x\n');
+    const start = readRunPoint(dir, dir);
+    rmSync(join(dir, 'local-cache'), { recursive: true });
+    const end = readRunPoint(dir, dir);
+    const tree = treeId(dir);
+    const argv = ['npm', 'run', 'test'];
+
+    const shared = passKey({ root: dir, treeId: tree, argv, cwd: dir, point: end });
+    const bound = passKey({ root: dir, treeId: tree, argv, cwd: dir, point: end, startPoint: start });
+    expect(shared).not.toBeNull();
+    expect(bound).not.toBe(shared);
+    // The key written for the run is the key that a read at the state the run started from finds.
+    expect(bound).toBe(passKey({ root: dir, treeId: tree, argv, cwd: dir, point: start }));
+  });
+
+  it('names the copy when the run left an ignored entry that the run started without', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    ignore(dir, 'local-cache/');
+    const start = readRunPoint(dir, dir);
+    mkdirSync(join(dir, 'local-cache'));
+    writeFileSync(join(dir, 'local-cache', 'cache.bin'), 'x\n');
+    const end = readRunPoint(dir, dir);
+    const tree = treeId(dir);
+    const argv = ['npm', 'run', 'test'];
+
+    const bound = passKey({ root: dir, treeId: tree, argv, cwd: dir, point: end, startPoint: start });
+    expect(bound).not.toBeNull();
+    expect(bound).toBe(passKey({ root: dir, treeId: tree, argv, cwd: dir, point: end }));
+  });
+
+  it('keeps the key of a run shared by two copies when neither state has an unknown ignored entry', () => {
+    const base = workspace();
+    const first = makeRepo(join(base, 'first'));
+    const second = makeRepo(join(base, 'second'));
+    const tree = treeId(first);
+    const argv = ['npm', 'run', 'test'];
+    const pointOf = (dir: string) => readRunPoint(dir, dir);
+
+    const firstKey = passKey({ root: first, treeId: tree, argv, cwd: first, point: pointOf(first), startPoint: pointOf(first) });
+    expect(firstKey).not.toBeNull();
+    expect(passKey({ root: second, treeId: tree, argv, cwd: second, point: pointOf(second), startPoint: pointOf(second) })).toBe(
+      firstKey,
+    );
+  });
 });
 
 describe('readRunPoint', () => {

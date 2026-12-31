@@ -109,7 +109,7 @@ export interface CommandRun {
 interface RunStart {
   tree: string | null;
   point: RunPoint | null;
-  /** Read before the run, so a failure removes the passes of the state the run started from, whatever it left behind. */
+  /** Read before the run. A failure removes these passes, and the passes of the state the run left (see keysAfter). */
   forget: string[];
 }
 
@@ -323,7 +323,8 @@ async function execute(check: PlannedCheck, ctx: RunContext, tree: string | null
 
 /**
  * The outcome of a finished run. A pass is remembered under `argv`, keyed by the state the run left, only when `remember` is set
- * and nothing the run depends on changed during it. A failure forgets the passes of both commands for the state the run started from.
+ * and nothing the run depends on changed during it. A failure forgets the passes of both commands for the state the run started
+ * from and for the state it left.
  */
 function outcomeOf(
   check: PlannedCheck,
@@ -336,11 +337,12 @@ function outcomeOf(
 ): CheckOutcome {
   const passed = run.exitCode === 0;
   if (!passed) {
-    for (const key of start.forget) forgetPass(key);
+    for (const key of [...start.forget, ...keysAfter(ctx, check)]) forgetPass(key);
   } else if (remember) {
-    // The key is that of the copy as the run left it: the ignored entries that the run created belong to it.
+    // The key is that of the copy as the run left it. It also names the copy when the state the run started from had ignored
+    // entries beyond the known caches, because the run may have removed them.
     const end = endPointIfUnchanged(ctx, check, start);
-    if (end !== null) writePass(keyOf(ctx, argv, check.cwd, start.tree, end), run.durationMs);
+    if (end !== null) writePass(keyOf(ctx, argv, check.cwd, start.tree, end, start.point), run.durationMs);
   }
   return {
     ...baseOf(check, ctx, argv, scope),
@@ -419,15 +421,19 @@ async function acquireLock(key: string, ctx: RunContext): Promise<FileLockHandle
   }
 }
 
-/** The pass key of `argv` in `cwd` for the tree `tree` and the state at `point`. Null when the run cannot be keyed. */
+/**
+ * The pass key of `argv` in `cwd` for the tree `tree` and the state at `point`. `startPoint` is the state a run started from, for the
+ * key of a pass that the run wrote. Null when the run cannot be keyed.
+ */
 function keyOf(
   ctx: RunContext,
   argv: readonly string[],
   cwd: string,
   tree: string | null,
   point: RunPoint | null,
+  startPoint: RunPoint | null = null,
 ): string | null {
-  return passKey({ root: ctx.root, treeId: tree, argv, cwd, point });
+  return passKey({ root: ctx.root, treeId: tree, argv, cwd, point, startPoint });
 }
 
 /** The run point of `cwd`, read once for the keys made now. Without a tree id no key is made, so none is read. */
@@ -435,10 +441,16 @@ function pointOf(ctx: RunContext, cwd: string, tree: string | null): RunPoint | 
   return tree === null ? null : readRunPoint(ctx.root, cwd);
 }
 
-/** The keys of both commands of `check` at the state `point`: a failed run removes these passes. */
+/** The keys of both commands of `check` at the state `point`. */
 function keysOf(ctx: RunContext, check: PlannedCheck, tree: string | null, point: RunPoint | null): string[] {
   const keys = [check.argv, check.fullArgv].map((argv) => keyOf(ctx, argv, check.cwd, tree, point));
   return [...new Set(keys.filter((key): key is string => key !== null))];
+}
+
+/** The keys of both commands of `check` at the state the run left: a failed run removes these passes too. */
+function keysAfter(ctx: RunContext, check: PlannedCheck): string[] {
+  const tree = treeId(ctx.root);
+  return keysOf(ctx, check, tree, pointOf(ctx, check.cwd, tree));
 }
 
 function baseOf(

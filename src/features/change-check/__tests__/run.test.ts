@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { runCheckCommand, runChecks } from '../run.js';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type CheckResult, runCheckCommand, runChecks } from '../run.js';
 
 const bases: string[] = [];
 
@@ -70,4 +71,91 @@ describe('runChecks', () => {
     expect(result.checks).toHaveLength(0);
     expect(lines).toHaveLength(1);
   });
+});
+
+/** Writes test-results/ and fails while `fail-next` exists next to the repository. */
+const REPORTING_CHECK = `import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+mkdirSync('test-results', { recursive: true });
+writeFileSync('test-results/report.txt', 'report\\n');
+process.exit(existsSync('../fail-next') ? 1 : 0);
+`;
+
+/** Removes local-cache/, an ignored folder that exists only in the copy of the repository it was made in. */
+const CLEANING_CHECK = `import { rmSync } from 'node:fs';
+rmSync('local-cache', { recursive: true, force: true });
+`;
+
+/** The environment of a git call without variables that point git at another repository. */
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_')) delete env[key];
+  }
+  return env;
+}
+
+/** A repository whose `npm run test` runs `check`, with one changed file. test-results/ and local-cache/ are ignored. */
+function makeCheckRepo(dir: string, check: string): string {
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 1;\n');
+  writeFileSync(join(dir, 'check.mjs'), check);
+  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ private: true, scripts: { test: 'node check.mjs' } }, null, 2)}\n`);
+  writeFileSync(join(dir, '.gitignore'), 'test-results/\nlocal-cache/\n');
+  const git = (args: string[]): void => {
+    execFileSync('git', args, { cwd: dir, env: cleanGitEnv(), stdio: 'ignore', windowsHide: true });
+  };
+  git(['init', '-q', '-b', 'main']);
+  git(['add', '-A']);
+  git(['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init']);
+  writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 2;\n');
+  return dir;
+}
+
+async function runTests(dir: string): Promise<CheckResult> {
+  return runChecks({ cwd: dir, full: false, fresh: false, timeoutMs: 60_000 }, (): void => undefined);
+}
+
+const statusesOf = (result: CheckResult): string[] => result.checks.map((check) => check.status);
+
+describe('runChecks and the pass memory', () => {
+  beforeEach(() => {
+    vi.stubEnv('OMC_HOME', workspace());
+    vi.stubEnv('OMC_CHECK_REUSE', '1');
+    vi.stubEnv('npm_config_update_notifier', 'false');
+    vi.stubEnv('npm_config_fund', 'false');
+    vi.stubEnv('npm_config_audit', 'false');
+  });
+
+  it('checks again after a failure, even when the failed run left behind the ignored output of a passed run', async () => {
+    const base = workspace();
+    const dir = makeCheckRepo(join(base, 'repo'), REPORTING_CHECK);
+    expect(statusesOf(await runTests(dir))).toEqual(['passed']);
+
+    // The pass is remembered for the copy that has test-results/. The next run starts without it, fails, and leaves it behind.
+    rmSync(join(dir, 'test-results'), { recursive: true, force: true });
+    writeFileSync(join(base, 'fail-next'), '');
+    expect(statusesOf(await runTests(dir))).toEqual(['failed']);
+    expect(existsSync(join(dir, 'test-results'))).toBe(true);
+
+    rmSync(join(base, 'fail-next'));
+    expect(statusesOf(await runTests(dir))).toEqual(['passed']);
+  }, 120_000);
+
+  it('does not reuse a pass written for a copy with an ignored entry that the run removed', async () => {
+    const base = workspace();
+    const first = makeCheckRepo(join(base, 'first'), CLEANING_CHECK);
+    const second = makeCheckRepo(join(base, 'second'), CLEANING_CHECK);
+    mkdirSync(join(first, 'local-cache'));
+    writeFileSync(join(first, 'local-cache', 'cache.bin'), 'x\n');
+    expect(statusesOf(await runTests(first))).toEqual(['passed']);
+    expect(existsSync(join(first, 'local-cache'))).toBe(false);
+
+    // The second copy has the same content and no local-cache: the pass of the first copy does not apply there.
+    expect(statusesOf(await runTests(second))).toEqual(['passed']);
+
+    // The first copy still reuses its own pass while its local-cache is there.
+    mkdirSync(join(first, 'local-cache'));
+    writeFileSync(join(first, 'local-cache', 'cache.bin'), 'x\n');
+    expect(statusesOf(await runTests(first))).toEqual(['reused']);
+  }, 120_000);
 });

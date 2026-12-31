@@ -106,6 +106,11 @@ export interface PassKeyInput {
   earlier?: readonly string[];
   /** The run point of `cwd` that the key reads. Read now when omitted; null when it cannot be read, so there is no key. */
   point?: RunPoint | null;
+  /**
+   * The run point the run started from, for the key of a pass that the run wrote. The copy is named when either state has ignored
+   * entries beyond the known caches, because the run may have removed them.
+   */
+  startPoint?: RunPoint | null;
 }
 
 /** The inputs that a run reads from outside the tree: the lock files and the `.env*` files of the repository and of `cwd`. */
@@ -132,7 +137,7 @@ export interface RunPoint {
  * The memory key of one check run, or null when the run cannot be keyed: no tree id, a build command, or a program that
  * does not answer its version command.
  */
-export function passKey({ root, treeId, argv, cwd, earlier = [], point }: PassKeyInput): string | null {
+export function passKey({ root, treeId, argv, cwd, earlier = [], point, startPoint = null }: PassKeyInput): string | null {
   if (treeId === null || argv.length === 0 || isBuildCommand(argv)) return null;
   try {
     const repo = resolve(root);
@@ -156,7 +161,8 @@ export function passKey({ root, treeId, argv, cwd, earlier = [], point }: PassKe
       at.inputs.env,
     ];
     // A copy of the repository that has ignored files beyond the known caches differs from its siblings, so its key names it.
-    if (!npm || at.ignored.some((entry) => !isKnownIgnored(entry, relCwd))) parts.push(repo);
+    const ignored = [...at.ignored, ...(startPoint?.ignored ?? [])];
+    if (!npm || ignored.some((entry) => !isKnownIgnored(entry, relCwd))) parts.push(repo);
     if (!npm) parts.push(programVersion(program, dir));
     return sha256(JSON.stringify(parts));
   } catch {

@@ -88,7 +88,7 @@ const JS_TS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'vu
 const DOCS = new Set(['md', 'rst', 'adoc']);
 const TSC_FILES = new Set(['ts', 'tsx', 'mts', 'cts']);
 const TSC_JS_FILES = new Set(['js', 'jsx', 'mjs', 'cjs']);
-const OTHER_CODE = new Set(['py', 'go', 'rs', 'rb', 'java', 'kt', 'php', 'c', 'sh']);
+const OTHER_CODE = new Set(['py', 'go', 'rs', 'rb', 'java', 'kt', 'php', 'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'swift', 'scala', 'sh', 'bash', 'ps1']);
 const ESLINT_EXTENSIONS = ['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts'];
 const MARKER_FILES = new Set(['pyproject.toml', 'go.mod', 'Cargo.toml', 'package.json']);
 const PACKAGE_MANAGERS = ['npm', 'pnpm', 'yarn', 'bun'] as const;
@@ -114,7 +114,10 @@ const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
 const TESTS_LINE = /^\s*Tests:?\s.*\b[1-9]\d* (?:passed|failed)\b/m;
 const JS_RUNNERS = new Set(['vitest', 'jest', 'mocha', 'ava', 'playwright']);
 // Commands that run the command after them: a runner behind one of them is the first word that is not an option or an assignment.
-const COMMAND_WRAPPERS = new Set(['npx', 'cross-env']);
+const COMMAND_WRAPPERS = new Set(['npx', 'bunx', 'cross-env', 'c8', 'nyc']);
+// Package managers that run a binary of the project: `pnpm vitest`, `yarn exec jest`, `npm run jest`.
+const PACKAGE_MANAGER_NAMES = new Set<string>(PACKAGE_MANAGERS);
+const RUN_VERBS = new Set(['exec', 'run', 'dlx']);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 const extOf = (path: string): string => posix.extname(path).slice(1).toLowerCase();
@@ -129,8 +132,11 @@ const trimSlashes = (path: string): string => path.replace(/\/+$/, '') || '.';
 const under = (file: string, base: string): boolean => base === '.' || file === base || file.startsWith(`${base}/`);
 const argvChars = (argv: readonly string[]): number => argv.reduce((total, arg) => total + arg.length + 1, 0);
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-/** The pattern of a file name in a line: nothing of a file name (`[\w.-]`) may stand right before it, so `domain.py` does not name `main.py`. */
-const namePattern = (name: string): RegExp => new RegExp(`(?<![\\w.-])${escapeRegExp(name)}`);
+/**
+ * The pattern of a file name in a line: nothing of a file name (`[\w.-]`) may stand right before it or right after it, so `domain.py`
+ * does not name `main.py`, and `a.c` does not name `a.css`.
+ */
+const namePattern = (name: string): RegExp => new RegExp(`(?<![\\w.-])${escapeRegExp(name)}(?![\\w-]|\\.\\w)`);
 
 interface GitRun {
   status: number;
@@ -522,36 +528,44 @@ function extendedPath(repo: Repo, dir: string, spec: string): string | null {
   return path.endsWith('.json') || existsSync(join(repo.root, path)) ? path : `${path}.json`;
 }
 
+/** A config of an extends chain, or null for one that cannot be read or resolved. */
+type TsConfigLink = Record<string, unknown> | null;
+
 /**
- * The tsconfig at `file` and the configs it extends, the nearest first. A later parent overrides an earlier one. Null when a config
- * cannot be read or resolved, or when the extends chain loops.
+ * The tsconfig at `file` and the configs it extends, the nearest first; a later parent overrides an earlier one. A null link stands for
+ * a config that cannot be read or resolved, and for an extends chain that loops.
  */
-function tsconfigChain(repo: Repo, file: string, ancestors: readonly string[] = []): Record<string, unknown>[] | null {
-  const config = readConfig(repo, file);
-  if (config === null || ancestors.includes(file)) return null;
+function tsconfigChain(repo: Repo, file: string, ancestors: readonly string[] = []): TsConfigLink[] {
+  const config = ancestors.includes(file) ? null : readConfig(repo, file);
+  if (config === null) return [null];
   const spec = config.extends;
-  const parents: unknown[] | null =
-    spec === undefined ? [] : typeof spec === 'string' ? [spec] : Array.isArray(spec) ? spec : null;
-  if (parents === null) return null;
-  const chain = [config];
+  const parents: unknown[] = spec === undefined ? [] : Array.isArray(spec) ? spec : [spec];
+  const chain: TsConfigLink[] = [config];
   for (const parent of [...parents].reverse()) {
     const path = typeof parent === 'string' ? extendedPath(repo, posix.dirname(file), parent) : null;
-    const parentChain = path === null ? null : tsconfigChain(repo, path, [...ancestors, file]);
-    if (parentChain === null) return null;
-    chain.push(...parentChain);
+    chain.push(...(path === null ? [null] : tsconfigChain(repo, path, [...ancestors, file])));
   }
   return chain;
 }
 
-/** Whether a bare tsc checks JS files: `allowJs ?? checkJs` of the nearest config that sets either. True when the chain cannot be read. */
-function tscChecksJs(chain: Record<string, unknown>[] | null): boolean {
-  if (chain === null) return true;
+/**
+ * Whether a bare tsc checks JS files: `allowJs ?? checkJs`, where each is the first value that the chain sets, nearest first. A link that
+ * cannot be read before either is set may hold the setting, so the JS files are not checked then.
+ */
+function tscChecksJs(chain: TsConfigLink[]): boolean {
+  let allowJs: unknown;
+  let checkJs: unknown;
   for (const config of chain) {
-    const options = config.compilerOptions;
-    const setting = isObject(options) ? (options.allowJs ?? options.checkJs) : undefined;
-    if (setting !== undefined) return setting === true;
+    if (config === null) {
+      if (allowJs === undefined && checkJs === undefined) return false;
+      continue;
+    }
+    const compilerOptions = config.compilerOptions;
+    const options: Record<string, unknown> = isObject(compilerOptions) ? compilerOptions : {};
+    if (allowJs === undefined) allowJs = options.allowJs;
+    if (checkJs === undefined) checkJs = options.checkJs;
   }
-  return false;
+  return (allowJs ?? checkJs) === true;
 }
 
 /** Whether the tsconfig has no `references` and no empty `files`, so a plain `tsc --noEmit` checks it. */
@@ -580,31 +594,75 @@ function typesCommand(repo: Repo, dir: string): Command | null {
   const chain = tsconfigChain(repo, posix.join(dir, 'tsconfig.json'));
   const checksJs = tscChecksJs(chain);
   const covers = (file: string): boolean => TSC_FILES.has(extOf(file)) || (checksJs && TSC_JS_FILES.has(extOf(file)));
-  // include, exclude and files choose the files tsc checks, and an unreadable chain may set them, so the result is uncertain then.
-  const scoped =
-    chain === null || chain.some(link => link.include !== undefined || link.exclude !== undefined || link.files !== undefined);
+  // include, exclude and files choose the files tsc checks, and an unreadable link may set them: the files it covers are then
+  // uncertain, and named as such.
+  const scoped = chain.some(
+    link => link === null || link.include !== undefined || link.exclude !== undefined || link.files !== undefined,
+  );
   const where = dir === '.' ? 'the root' : dir;
   return {
     full: [...binArgv(repo, dir, pm, 'tsc'), '--noEmit'],
     covers,
     ...(scoped
-      ? { caveat: `The types check of ${where} is uncertain: its tsconfig chain sets include, exclude or files, or cannot be read.` }
+      ? {
+          unhandled: covers,
+          caveat: `The types check of ${where} is uncertain: its tsconfig chain sets include, exclude or files, or cannot be read.`,
+        }
       : {}),
   };
 }
 
+/** The kind of tests that a script segment runs, or null for a segment this module does not recognize. */
+type SegmentRunner = 'js' | 'py' | 'go' | 'rs';
+
 /**
- * Whether a script runs a JS test runner. Each command of the script (split at `&&`, `||`, `;`, `&` and `|`) is looked at for the
- * first word that is not an option, an env assignment or npx or cross-env: that word, or `node --test`, names the runner.
+ * The kind of tests that a script segment runs: a JS runner (behind a wrapper, a package manager, `bun test`, `react-scripts test` or
+ * `node <path to jest, vitest or mocha>`), pytest, `go test` or `cargo test`. Null for any other segment.
  */
-function runsJsRunner(text: string): boolean {
-  return text.split(/&&|\|\||[;&|]/).some(segment => {
-    const words = segment.trim().split(/\s+/);
-    const at = words.findIndex(word => !ENV_ASSIGNMENT.test(word) && !word.startsWith('-') && !COMMAND_WRAPPERS.has(word));
-    if (at < 0) return false;
-    const name = posix.basename(words[at]);
-    return JS_RUNNERS.has(name) || (name === 'node' && words.includes('--test'));
-  });
+function segmentRunner(segment: string): SegmentRunner | null {
+  const words = segment.trim().split(/\s+/);
+  const at = words.findIndex(word => !ENV_ASSIGNMENT.test(word) && !word.startsWith('-') && !COMMAND_WRAPPERS.has(word));
+  if (at < 0) return null;
+  const name = posix.basename(words[at]);
+  // The arguments without options: the first of them names what the command runs.
+  const args = words.slice(at + 1).filter(word => !word.startsWith('-'));
+  const first: string | undefined = args[0];
+  if (JS_RUNNERS.has(name)) return 'js';
+  if (name === 'node') {
+    if (words.includes('--test')) return 'js';
+    return JS_RUNNERS.has(posix.basename(first ?? '').replace(/\.[cm]?js$/, '')) ? 'js' : null;
+  }
+  if ((name === 'bun' || name === 'react-scripts') && first === 'test') return 'js';
+  if (PACKAGE_MANAGER_NAMES.has(name)) {
+    const target: string | undefined = first !== undefined && RUN_VERBS.has(first) ? args[1] : first;
+    return target !== undefined && JS_RUNNERS.has(posix.basename(target)) ? 'js' : null;
+  }
+  if (name === 'pytest' || (/^python3?$/.test(name) && first === 'pytest')) return 'py';
+  if (name === 'go' && first === 'test') return 'go';
+  if (name === 'cargo' && first === 'test') return 'rs';
+  return null;
+}
+
+const RUNNER_COVERS: Record<SegmentRunner, (file: string) => boolean> = {
+  js: isJsTs,
+  py: file => extOf(file) === 'py',
+  go: file => extOf(file) === 'go',
+  rs: file => extOf(file) === 'rs',
+};
+
+/**
+ * The files a test script checks: the union of what each of its segments (split at `&&`, `||`, `;`, `&` and `|`) checks. A segment this
+ * module does not recognize checks what a script without a recognized runner checks: JS and TS files when the script has a JS runner,
+ * all code otherwise.
+ */
+function scriptCovers(text: string): (file: string) => boolean {
+  const runners = text
+    .split(/&&|\|\||[;&|]/)
+    .filter(segment => segment.trim() !== '')
+    .map(segmentRunner);
+  const unrecognized = runners.includes('js') ? isJsTs : isCode;
+  const scopes = runners.map(runner => (runner === null ? unrecognized : RUNNER_COVERS[runner]));
+  return file => scopes.some(scope => scope(file));
 }
 
 function scriptTestCommand(repo: Repo, dir: string, name: string, text: string): Command {
@@ -614,9 +672,7 @@ function scriptTestCommand(repo: Repo, dir: string, name: string, text: string):
   const separator = pm === 'npm' ? ['--'] : [];
   const tokens = text.trim().split(/\s+/);
   const runner = tokens[0];
-  // A JS test runner checks the JS and TS files it finds; the Python tests run in their own pytest command. Any other script is
-  // taken to check all code.
-  const covers = runsJsRunner(text) ? isJsTs : isCode;
+  const covers = scriptCovers(text);
   if (SHELL_SYNTAX.test(text) || (runner !== 'vitest' && runner !== 'jest')) return { full: run, covers };
   if (runner === 'vitest') {
     const runsAlready = tokens.includes('run') || tokens.includes('--run');
@@ -805,7 +861,8 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
     for (const dir of touched) {
       if (dir === '.' || (rootCommand && coveredByRoot(dir, kind))) continue;
       const command = commandOf(repo, dir, kind);
-      if (command && emit(dir, kind, command, filesFor(dir, kind)) && coveredByRoot(dir, kind)) {
+      // Without a root command the root covers a package of its workspaces and runs nothing of it: the package is checked on its own.
+      if (command && emit(dir, kind, command, filesFor(dir, kind)) && rootCommand === null && coversDir(repo, dir)) {
         coveredWithoutRootCommand = true;
       }
     }
