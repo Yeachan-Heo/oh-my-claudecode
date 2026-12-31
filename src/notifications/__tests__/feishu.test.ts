@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { SessionMapping } from "../session-registry.js";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -84,6 +84,7 @@ const ENV_KEYS = [
   "OMC_FEISHU_PROVIDER",
   "OMC_FEISHU_CONSUME",
   "OMC_REPLY_ROUTES",
+  "OMC_REPLY_TEXT_FILE",
 ] as const;
 
 const base = {
@@ -270,6 +271,7 @@ describe("Feishu reply channel", () => {
   });
 
   it("cuts a long reply at maxMessageLength even when the sender types the separator", async () => {
+    process.env.OMC_REPLY_TEXT_FILE = "0";
     installFeishuFetch([
       listPage([message({ body: { content: JSON.stringify({ text: `${"x".repeat(600)}\uE000tail` }) } })]),
     ]);
@@ -281,6 +283,28 @@ describe("Feishu reply channel", () => {
     expect(injected.startsWith("[Feishu | ou_alice | oc_chat1 | ")).toBe(true);
     expect(injected).toHaveLength(500);
     expect(injected).not.toContain("tail");
+  });
+
+  it("saves a 600-character reply to a file and types the envelope with the path of that file", async () => {
+    process.env.OMC_REPLY_TEXT_FILE = "1";
+    const projectDir = mkdtempSync(join(tmpdir(), "omc-feishu-reply-"));
+    vi.mocked(lookupByMessageId).mockReturnValue({ ...mapping, projectPath: projectDir } as SessionMapping);
+    try {
+      installFeishuFetch([listPage([message({ body: { content: JSON.stringify({ text: "x".repeat(600) }) } })])]);
+
+      await pollFeishu(config, freshState(), new RateLimiter(10));
+
+      expect(sendToPane).toHaveBeenCalledTimes(1);
+      const injected = vi.mocked(sendToPane).mock.calls[0][1];
+      expect(injected.startsWith("[Feishu | ou_alice | oc_chat1 | ")).toBe(true);
+      expect(injected).toContain("[message: ");
+      expect(injected).not.toContain("xxxxx");
+      const path = /\[message: (.+?)\] /.exec(injected)?.[1] ?? "";
+      expect(path.startsWith(join(projectDir, ".omc", "inbox", "replies"))).toBe(true);
+      expect(readFileSync(path, "utf-8")).toBe("x".repeat(600));
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
   });
 
   it("does not inject the same reply again when a later poll lists it again in the same second", async () => {

@@ -91,6 +91,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'NOTIFY_OUTBOX',
     'REPLY_ENABLED',
     'REPLY_STOP',
+    'REPLY_TEXT_FILE',
     'PRESENCE_GATE',
     'PRESENCE_HINT',
     'RELAY',
