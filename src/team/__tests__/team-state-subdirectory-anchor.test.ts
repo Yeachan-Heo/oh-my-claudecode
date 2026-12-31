@@ -171,7 +171,7 @@ describe('team state created from a repository subdirectory', () => {
     const result = await executeTeamApiOperation('cleanup', { team_name: TEAM }, repoReal);
 
     expect(result).toEqual({ ok: true, operation: 'cleanup', data: { team_name: TEAM } });
-    expect(runtimeMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, repoReal, { instanceId });
+    expect(runtimeMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, repoReal, { instanceId, closedBy: 'api' });
     expect(existsSync(teamRootAt(repoReal))).toBe(false);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
@@ -183,7 +183,7 @@ describe('team state created from a repository subdirectory', () => {
     const result = await executeTeamApiOperation('cleanup', { team_name: TEAM }, sub);
 
     expect(result).toEqual({ ok: true, operation: 'cleanup', data: { team_name: TEAM } });
-    expect(runtimeMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, repoReal, { instanceId });
+    expect(runtimeMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, repoReal, { instanceId, closedBy: 'api' });
     expect(existsSync(teamRootAt(repoReal))).toBe(false);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });

@@ -2510,6 +2510,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_HISTORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_IN_CONTAINER",
       "class": "internal"
     },

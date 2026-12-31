@@ -858,6 +858,7 @@ export async function handleCleanup(args: unknown): Promise<TeamToolResponse> {
       instanceId: job.instanceId,
       force: true,
       timeoutMs: Math.max(0, grace_ms ?? 10_000),
+      closedBy: 'mcp',
     });
     if (shutdown.outcome !== 'cleaned') {
       const reason = shutdown.outcome === 'preserved'

@@ -60,6 +60,12 @@ export const guide: GuideFile = {
         { feature: 'team-routing', why: 'There you choose the program for each role, for example by these counts.' },
       ],
     },
+    'team-history': {
+      does: 'Keeps a record of each closed omc team: its workers and their branches, its tasks with titles and outcomes, and when and why it closed. omc team list and show read the records, so a closed team can still be looked up after its state files are gone.',
+      when: 'You shut a team down and want to look up later which worker had which branch, or why one task failed.',
+      after: 'Only a team that closes with OMC_TEAM_HISTORY=1 set gets a record, so set it before omc team shutdown. Descriptions and messages are not stored; titles and outcomes of up to 200 tasks are. Only the 50 newest records of a project are kept. A failed write is reported and the team still closes.',
+      with: [],
+    },
     'file-locks': {
       does: 'Tells Claude who else is working on a file. The first edit marks the file as taken. When another Claude agent or session in the same project folder writes to it, that one gets a line with the holder, its session, its branch and the time.',
       when: 'Two Claude sessions work in one folder, and the second is about to overwrite what the first wrote a minute ago.',

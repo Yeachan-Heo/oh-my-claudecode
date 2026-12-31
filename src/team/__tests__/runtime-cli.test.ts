@@ -1511,7 +1511,7 @@ describe('detached persistent recovery owner', () => {
         sleep: async () => undefined,
       });
       expect(shutdown).toHaveBeenCalledTimes(1);
-      expect(shutdown).toHaveBeenCalledWith(teamName, cwd, { force: true, instanceId: INSTANCE_ID });
+      expect(shutdown).toHaveBeenCalledWith(teamName, cwd, { force: true, instanceId: INSTANCE_ID, closedBy: 'runtime-exit' });
       expect(monitor).toHaveBeenCalledWith(teamName, cwd, INSTANCE_ID);
       expect(JSON.parse(readFileSync(configPath, 'utf8')).lifecycle_state).toBe('stopped');
     } finally {

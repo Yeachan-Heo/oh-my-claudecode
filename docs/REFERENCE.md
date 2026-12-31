@@ -314,6 +314,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS` | `15000` | Time to wait for the decision after a launch acknowledgement, in milliseconds. |
 | `OMC_TEAM_START_SUBMIT_TIMEOUT_MS` | `8000` | Time to wait for the start prompt to be submitted, in milliseconds. |
 | `OMC_TEAM_TRACK_RECORD` | `0` | Set to `1` to add each finished team task's outcome to the track-record file. |
+| `OMC_TEAM_HISTORY` | `0` | Set to `1` to keep a record of each team that closes, for `omc team list` and `omc team show`. |
 | `OMC_TEAM_SCALING_ENABLED` | _(unset)_ | Set to `1` (also `true`, `yes`, `on` or `enabled`) to enable dynamic team scaling. Off otherwise. |
 | `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
 | `OMC_TELEGRAM_NOTIFIER_BOT_TOKEN` | _(unset)_ | Telegram bot token for notifications (`OMC_TELEGRAM_BOT_TOKEN` is read too). |
@@ -3067,7 +3068,7 @@ ls .omc/sessions/*.json
 
 ### Team History
 
-A closed-team record is written only when `OMC_TEAM_HISTORY=1` is set while the team closes. Without it, a closed team leaves no record: `omc team list` shows no closed section for the project, and `omc team show <name>` reports that no open or closed team has that name. A record keeps the team name, the workers, the tasks (titles and outcomes, up to 200 per team), the close reason (`closed_by`) and the close time. Task descriptions and messages are not stored. The 50 newest records of a project are kept.
+A closed-team record is written only when `OMC_TEAM_HISTORY=1` is set while the team closes. Without it, a closed team leaves no record: `omc team list` shows no closed section for the project, and `omc team show <name>` reports that no open or closed team has that name. A record keeps the team name, the workers and their branches, the tasks (titles, outcomes, branches and commits, up to 200 per team), the close reason (`closed_by`) and the close time. Task descriptions and messages are not stored. The 50 newest records of a project are kept.
 
 ```bash
 OMC_TEAM_HISTORY=1 omc team shutdown fix-login   # the shutdown writes the record
