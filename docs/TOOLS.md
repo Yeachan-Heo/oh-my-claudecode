@@ -1962,7 +1962,7 @@ Reads GitLab. `op` selects the operation:
 | `repo` | the project | |
 | `file` | a file at `ref` (default `HEAD`) | `path` |
 | `pipeline_list` | the newest pipelines of the project | |
-| `pipeline_view` | a pipeline with its jobs and trigger (bridge) jobs; every job is listed, whatever its `allow_failure` | `pipeline_id`, or `iid` for the newest pipeline of the merge request |
+| `pipeline_view` | a pipeline with its jobs and trigger (bridge) jobs; every job is listed, whatever its `allow_failure`. Each job line gives its `job_id`, for `job_log`. A trigger job line gives the `pipeline_id` and the numeric `project` id of the downstream pipeline it started, or says there is none; `pipeline_view` takes `project` as a `group/project` path, so that pipeline is read with the path of its project, not the number | `pipeline_id`, or `iid` for the newest pipeline of the merge request |
 | `pipeline_watch` | waits for that pipeline; `done:false` when it still runs after `timeout_s` (5 to 1800, default 100) | `pipeline_id`, or `iid` |
 | `job_log` | the end of a job trace, at most 24 KB; the whole redacted trace is kept in `.omc/artifacts/gitlab/` with mode `0600` | `job_id` |
 | `search_mrs`, `search_issues`, `search_code`, `search_commits` | a search in the project | `query` |

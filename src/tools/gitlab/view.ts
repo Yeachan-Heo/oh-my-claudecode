@@ -104,6 +104,11 @@ interface Job {
   status?: string;
 }
 
+/** A trigger job: `downstream_pipeline` is the pipeline it started, or null when it started none. */
+interface Bridge extends Job {
+  downstream_pipeline?: { id?: number; project_id?: number; status?: string } | null;
+}
+
 interface Note {
   body?: string | null;
   system?: boolean;
@@ -240,6 +245,26 @@ function pipelineLine(pipeline: Pipeline): string {
   return `#${pipeline.id} [${text(pipeline.status)}] ${text(pipeline.ref)} ${text(pipeline.sha).slice(0, 8)} ${text(pipeline.created_at)}`;
 }
 
+/** A job line. The job_id is printed, because job_log reads a job by it; a job without an id is printed without one. */
+function jobLine(job: Job): string {
+  const id = job.id === undefined ? '' : ` (job_id ${job.id})`;
+  return `  ${text(job.stage)}/${text(job.name)} ${text(job.status)}${id}`;
+}
+
+/**
+ * A trigger job line. Its own job_id is left out, because job_log cannot read it; the pipeline it started is printed with
+ * the pipeline_id and project that pipeline_view takes.
+ */
+function bridgeLine(bridge: Bridge): string {
+  const head = `  ${text(bridge.stage)}/${text(bridge.name)} ${text(bridge.status)}`;
+  const downstream = bridge.downstream_pipeline;
+  if (downstream?.id === undefined) return `${head} (no downstream pipeline)`;
+  const parts = [`downstream pipeline_id ${downstream.id}`];
+  if (downstream.project_id !== undefined) parts.push(`project ${downstream.project_id}`);
+  if (downstream.status !== undefined) parts.push(downstream.status);
+  return `${head} (${parts.join(', ')})`;
+}
+
 export async function fetchPipelineList(target: GitlabTarget): Promise<string> {
   const pipelines = await glabJson<Pipeline[]>(target, `${projectEndpoint(target.project)}/pipelines?per_page=20`);
   return pipelines.map(pipelineLine).join('\n');
@@ -262,13 +287,12 @@ async function pipelineState(target: GitlabTarget, id: number): Promise<{ status
   const base = `${projectEndpoint(target.project)}/pipelines/${id}`;
   const pipeline = await glabJson<Pipeline>(target, base);
   const jobs = await glabPages<Job>(target, `${base}/jobs`);
-  const bridges = await glabPages<Job>(target, `${base}/bridges`);
+  const bridges = await glabPages<Bridge>(target, `${base}/bridges`);
   const status = text(pipeline.status);
   const warnings = jobs.complete && bridges.complete ? [] : [listIncomplete('jobs and bridges')];
   const lines = [...warnings, pipelineLine(pipeline)];
-  for (const job of [...jobs.items, ...bridges.items]) {
-    lines.push(`  ${text(job.stage)}/${text(job.name)} ${text(job.status)}`);
-  }
+  for (const job of jobs.items) lines.push(jobLine(job));
+  for (const bridge of bridges.items) lines.push(bridgeLine(bridge));
   return { status, text: lines.join('\n') };
 }
 

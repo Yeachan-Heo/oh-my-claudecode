@@ -354,6 +354,39 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(now - T0).toBe(100_000);
   }, 30_000);
 
+  it('gives the job_id of a job, and the pipeline_id and project of the pipeline a trigger job started, with no job_id for the trigger job', async () => {
+    setRoutes([
+      ...baseRoutes(),
+      { re: `^projects/${PROJECT}/merge_requests/5/pipelines`, out: json([{ id: 77 }]) },
+      { re: `^projects/${PROJECT}/pipelines/77$`, out: json({ id: 77, status: 'failed', ref: SOURCE_BRANCH }) },
+      {
+        re: `^projects/${PROJECT}/pipelines/77/jobs`,
+        out: json([
+          { id: 9, name: 'unit', stage: 'test', status: 'failed', allow_failure: false },
+          { name: 'lint', stage: 'test', status: 'failed', allow_failure: false },
+        ]),
+      },
+      {
+        re: `^projects/${PROJECT}/pipelines/77/bridges`,
+        out: json([
+          { id: 10, name: 'child', stage: 'deploy', status: 'failed', downstream_pipeline: { id: 88, project_id: 42, status: 'failed' } },
+          { id: 11, name: 'noproject', stage: 'deploy', status: 'manual', downstream_pipeline: { id: 89 } },
+          { name: 'none', stage: 'deploy', status: 'manual', downstream_pipeline: null },
+        ]),
+      },
+    ]);
+    const result = await tool.handler({ op: 'pipeline_view', project: 'g/s/p', iid: 5 });
+    const lines = textOf(result).split('\n');
+    expect(result.isError).toBeFalsy();
+    expect(lines).toContain('  test/unit failed (job_id 9)');
+    expect(lines).toContain('  test/lint failed');
+    expect(lines).toContain('  deploy/child failed (downstream pipeline_id 88, project 42, failed)');
+    expect(lines).toContain('  deploy/noproject manual (downstream pipeline_id 89)');
+    expect(lines).toContain('  deploy/none manual (no downstream pipeline)');
+    expect(textOf(result)).not.toContain('job_id 10');
+    expect(textOf(result)).not.toContain('job_id 11');
+  });
+
   it('answers an error for a watch timeout above 1800 s, before glab runs', async () => {
     const result = await tool.handler({ op: 'pipeline_watch', project: 'g/s/p', iid: 5, timeout_s: 2000 });
     expect(result.isError).toBe(true);
