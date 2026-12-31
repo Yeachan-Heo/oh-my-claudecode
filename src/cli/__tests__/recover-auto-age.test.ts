@@ -444,7 +444,10 @@ describe('omc recover offers', () => {
     });
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, captured().out)).toBe(0);
     const kept = savedCutoffs(f).cutoffs;
-    expect(kept.map((entry) => entry.boot_time).sort()).toEqual([1000, 1001]);
+    expect(kept.map(({ boot_time, newest_ms }) => ({ boot_time, newest_ms }))).toEqual([
+      { boot_time: 1000, newest_ms: (boot - 7200) * 1000 },
+      { boot_time: 1001, newest_ms: (boot - 3600) * 1000 },
+    ]);
     for (const entry of kept) expect(Date.parse(entry.at as string)).toBeGreaterThanOrEqual(now);
   });
 

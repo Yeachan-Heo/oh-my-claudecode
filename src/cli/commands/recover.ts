@@ -209,9 +209,10 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   for (const row of rows) {
     // Every saved estimate whose start matches the row still governs it through sameStart() at verdict time, so all of them get a
     // fresh retention timestamp; refreshing only an exact boot match would let retention prune a cutoff that still applies.
+    // Only the row's own estimate takes its activity: a session within tolerance of another estimate need not be within tolerance of the row.
     const matching = cutoffs.filter((entry) => sameStart(entry.boot_time, row.boot));
     for (const entry of matching) {
-      entry.newest_ms = Math.max(entry.newest_ms, row.at);
+      if (entry.boot_time === row.boot) entry.newest_ms = Math.max(entry.newest_ms, row.at);
       entry.at = new Date(nowMs).toISOString();
     }
     // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
