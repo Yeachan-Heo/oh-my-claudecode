@@ -21,7 +21,7 @@ const POSIX = process.platform !== 'win32';
 
 /**
  * Faults a test switches on: failed writes of the runs file (all rows, or rows of the types in `failTypes`), failed reads of a process's
- * start identity, the pid whose identity has changed, and the reads of the runs file. Off otherwise.
+ * start identity, a reused pid (`reusedPid`: alive, with another start identity), and the reads of the runs file. Off otherwise.
  */
 const faults = vi.hoisted(() => ({
   writes: false,
@@ -51,6 +51,8 @@ vi.mock('../../../platform/process-utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../platform/process-utils.js')>();
   return {
     ...actual,
+    // A reused pid is alive; any other pid is as the real function reports it.
+    isProcessAlive: (pid: number) => pid === faults.reusedPid || actual.isProcessAlive(pid),
     getProcessStartIdentitySync: (pid: number) =>
       faults.identity ? null : pid === faults.reusedPid ? 'reused process' : actual.getProcessStartIdentitySync(pid),
   };
@@ -1089,7 +1091,7 @@ describe('event rule runs', () => {
     expect(claude.calls).toHaveLength(1);
     await runner.close();
     expect(rowsOf('done').filter((row) => row.type === 'done' && row.end === 'not-started')).toEqual([
-      expect.objectContaining({ end: 'not-started', reason: expect.stringContaining('refused') }),
+      expect.objectContaining({ end: 'not-started', reason: 'cannot start claude (ENOENT)' }),
     ]);
   });
 
@@ -1402,6 +1404,7 @@ describe('event rule runs', () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     const grandchild = Number(readFileSync(pidFile, 'utf8').trim());
 
+    // The leader's pid is now another live process: it is alive, but its start identity differs from the recorded one.
     faults.reusedPid = started.pid!;
     await runner.close();
     expect(processExists(grandchild)).toBe(true);
