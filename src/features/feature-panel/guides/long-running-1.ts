@@ -100,7 +100,7 @@ export const guide: GuideFile = {
       with: [],
     },
     'ralph-verify-reuse': {
-      does: 'Ralph spends less time on tests. If the commit and the files are the same as at the last run of a check command, omc ralph verify takes the saved result and does not start the command again. Ralph is the OMC mode that repeats work until it is verified.',
+      does: 'Ralph spends less time on tests. If the commit and files match the last run of a check command, omc ralph verify reuses the saved result. Shared omc check results count too; build and the final full run always run. Ralph is the OMC mode that repeats work until verified.',
       when: 'Your tests take ten minutes, and Ralph starts them again although no file has changed.',
       example: 'omc ralph verify says "reused the remembered result" and names the command. omc ralph verify --fresh runs everything anyway.',
       after: 'The saved result can be wrong if a test depends on something git does not track, such as an ignored file, a server or the date. A saved failure is reused too. Once all parts of the task are marked done, every check runs for real. It does not speed up omc ralph loop. Needs a project in git.',

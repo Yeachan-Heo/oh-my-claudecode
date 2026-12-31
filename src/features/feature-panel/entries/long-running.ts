@@ -118,7 +118,7 @@ const features: FeatureEntry[] = [
     id: 'ralph-verify-reuse',
     group: 'long-running',
     title: 'Skip repeated Ralph checks',
-    summary: 'Do not run a check command again while the commit and the files are the same as last time.',
+    summary: 'Do not run a check again while the commit and the files match last time; shared omc check results count too.',
     switch: { kind: 'env', env: 'OMC_RALPH_VERIFY_REUSE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [

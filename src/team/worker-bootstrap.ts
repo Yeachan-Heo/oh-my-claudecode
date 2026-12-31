@@ -361,6 +361,9 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
       '2. **Send exactly one startup ACK** to the leader before work; do not repeat it for later tasks:',
       `   \`${sendAckCommand}\``,
       '3. **Do the work** described in your task assignment below.',
+      ...(process.env.OMC_RALPH_VERIFY_REUSE === '1'
+        ? [`   Before you report success, run \`${formatOmcCliInvocation('check')}\` if you work in your own worktree. In a shared tree run only the tests of the files you changed, because the check would also judge the work of others.`]
+        : []),
       ...publishSteps,
       persistentCursor
         ? `${transitionStep}. **Transition** the task status when that task is done:`

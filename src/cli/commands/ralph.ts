@@ -40,6 +40,8 @@ import {
 } from '../../hooks/ralph/feedback-baseline.js';
 import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache, type VerifyCache } from '../../hooks/ralph/verify-cache.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
+import { forgetPass, passKey, readPass, readRunPoint, reuseEnabled, writePass, type RunPoint } from '../../features/change-check/pass-store.js';
+import { treeId } from '../../features/change-check/tree-id.js';
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
 import { closeoutPath, deactivateRalphStateForCloseout, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
@@ -542,6 +544,49 @@ export function resolveFeedbackCommands(directory: string, sessionId?: string): 
   }
 }
 
+/** The package scripts whose passes are shared with `omc check`, which runs them as `npm run <script>`. */
+const SHARED_PACKAGE_CHECKS = ['typecheck', 'lint', 'test', 'test:run'] as const;
+type PackageCheckScript = (typeof SHARED_PACKAGE_CHECKS)[number];
+
+/**
+ * The package script that `command` runs when it is a shared package check (`npm run <script>` or `npm test`) and the script exists
+ * in `directory`'s package.json. Null for any other command, `build` included: its outputs are never reused.
+ */
+function packageCheckOf(command: string, directory: string): PackageCheckScript | null {
+  const script = command === 'npm test' ? 'test' : SHARED_PACKAGE_CHECKS.find((name) => command === `npm run ${name}`);
+  if (script === undefined) return null;
+  try {
+    const pkg = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> };
+    return typeof pkg.scripts?.[script] === 'string' ? script : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the session's PRD has a story that is not complete yet. No session, no PRD or no story: nothing is open. */
+function hasUnfinishedStories(directory: string, sessionId: string): boolean {
+  const prdPath = sessionId ? findPrdPath(directory, sessionId) : null;
+  if (!prdPath) return false;
+  const { prd, error } = readPrdFromPath(prdPath);
+  if (error || !prd || prd.userStories.length === 0) return false;
+  return !getPrdStatus(prd).allComplete;
+}
+
+/**
+ * The pass key of a shared package check run in `directory` (see change-check/pass-store.ts). `point` is the run point the key names;
+ * `startPoint` is the run point the run started from, for a pass that the run wrote. Null when no key can be made.
+ */
+function sharedPassKey(
+  directory: string,
+  script: PackageCheckScript,
+  tree: string | null,
+  earlier: readonly string[],
+  point: RunPoint | null,
+  startPoint: RunPoint | null = null,
+): string | null {
+  return passKey({ root: directory, treeId: tree, argv: ['npm', 'run', script], cwd: directory, earlier, point, startPoint });
+}
+
 interface FeedbackApprovalRecord {
   directory: string;
   code: string;
@@ -1036,22 +1081,66 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const cachePath = path ? verifyCachePath(path) : '';
     const remembered: VerifyCache = reuse ? readVerifyCache(cachePath) : {};
     const reusedCommands: string[] = [];
+    const sharedCommands: string[] = [];
     const current: Record<string, CommandBaseline> = {};
+    // Shared passes of the package checks are read and written only with the same switch, and never by the loop's gate.
+    const shareMemory = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && reuseEnabled();
+    // A read needs an open story: a complete PRD, --fresh and --write-baseline run every command. Their passes are still written.
+    const sharedReuse = shareMemory && !options.writeBaseline && !options.fresh && hasUnfinishedStories(directory, sessionId);
+    // Non-package commands that exited 0 earlier in this run, in order: a build may change ignored files that a check reads.
+    const earlier: string[] = [];
+    // Once a command that is not a package check fails, or its result comes from the own cache, the rest of the run leaves the shared memory alone.
+    let sharedOpen = shareMemory;
     for (const command of commands) {
+      const script = packageCheckOf(command, directory);
       const before = reuse ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS) : null;
       const cached = before ? cachedResultFor(remembered, command, before) : null;
       if (cached) {
         current[command] = cached;
         reusedCommands.push(command);
+        if (script === null) sharedOpen = false;
         continue;
       }
+      const tree = script !== null && sharedOpen ? treeId(directory) : null;
+      const startPoint = tree === null ? null : readRunPoint(directory, directory);
+      if (sharedReuse && script !== null && tree !== null && readPass(sharedPassKey(directory, script, tree, earlier, startPoint)) !== null) {
+        current[command] = { signatures: [], exitCode: 0 };
+        reusedCommands.push(command);
+        sharedCommands.push(command);
+        continue;
+      }
+      const startedAt = Date.now();
       const result = runFeedbackCommand(command, directory, { timeoutMs: options.timeoutMs });
+      const durationMs = Date.now() - startedAt;
       current[command] = result;
       // Remember only a result whose tree is unchanged by the run itself: a command that edits the tree describes neither state.
       if (before && isRememberable(result)) {
         const after = currentTreeBinding(directory, TREE_BINDING_BUDGET_MS);
         if (after.head !== null && after.dirtyHash !== null && after.head === before.head && after.dirtyHash === before.dirtyHash) {
           remembered[command] = { head: after.head, dirtyHash: after.dirtyHash, result, ts: now.toISOString() };
+        }
+      }
+      if (script === null) {
+        if (result.exitCode === 0) earlier.push(command);
+        else sharedOpen = false;
+      } else if (tree !== null) {
+        if (result.exitCode === 0) {
+          // The pass is written only when the run left the tree and the state it reads as they were.
+          const endPoint = treeId(directory) === tree ? readRunPoint(directory, directory) : null;
+          if (startPoint !== null && endPoint !== null && endPoint.state === startPoint.state) {
+            writePass(sharedPassKey(directory, script, tree, earlier, endPoint, startPoint), durationMs);
+          }
+        } else {
+          // A failed run removes the passes of the state it started from and of the state it left.
+          const endTree = treeId(directory);
+          const endPoint = endTree === null ? null : readRunPoint(directory, directory);
+          for (const key of [
+            sharedPassKey(directory, script, tree, earlier, startPoint),
+            sharedPassKey(directory, script, endTree, earlier, endPoint),
+            sharedPassKey(directory, script, endTree, earlier, endPoint, startPoint),
+          ]) {
+            forgetPass(key);
+          }
         }
       }
     }
@@ -1120,7 +1209,10 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       if (!failed) deactivateAfterSuccessfulVerification();
       return failed ? 1 : 0;
     }
-    for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${commandText(command)}" from ${cachePath} (same HEAD and tree)`);
+    for (const command of reusedCommands) {
+      if (sharedCommands.includes(command)) console.log(`ralph verify: reused a pass of "${commandText(command)}" (same files)`);
+      else console.log(`ralph verify: reused the remembered result of "${commandText(command)}" from ${cachePath} (same HEAD and tree)`);
+    }
     // Report no commands case only when not outputting JSON (JSON case is above).
     if (commands.length === 0) {
       const message = 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts';
