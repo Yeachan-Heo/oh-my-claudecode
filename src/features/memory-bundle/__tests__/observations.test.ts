@@ -137,6 +137,19 @@ describe('observations in the memory bundle and the snapshots', () => {
     }
   });
 
+  it('keeps a full 40-character commit SHA in a stored observation', () => {
+    const sha = '3f9c2b7e1a4d8f06c5b2e9d71a3f8c0b6e4d2a95';
+    const db = openTestEvents(tempDir('omc-obs-sha-'));
+    try {
+      insertObservation(db, 'session-1', Date.UTC(2026, 11, 3), {
+        type: 'change', title: 'Fixed rollback', narrative: `Commit ${sha} restores it.`, files: '', concepts: '',
+      });
+      expect(observationRows(db, 10).map((row) => row.narrative)).toEqual([`Commit ${sha} restores it.`]);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
   it('imports observations and summaries into an empty project once and skips them on a second import', async () => {
     const src = tempDir('omc-obs-import-src-');
     seedEvents(src);
