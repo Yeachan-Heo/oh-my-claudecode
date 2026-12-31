@@ -954,6 +954,7 @@ describe('buildTeamLaunchTasks per-worker fanout', () => {
 
 describe('omc team read', () => {
   const PARKED_AT = '2026-12-31T10:00:00.000Z';
+  const LAUNCH_ATTEMPT_ID = '0123456789abcdef';
   let wd: string;
   let previousCwd: string;
   let logSpy: ReturnType<typeof vi.spyOn>;
@@ -1003,6 +1004,50 @@ describe('omc team read', () => {
     expect(errors).toEqual(['No worker named nope in team t. Workers: worker-1']);
     expect(process.exitCode).toBe(1);
     expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  /** Records a Claude conversation for worker-1 whose transcript holds one answer of `text`. */
+  async function recordAnswer(text: string): Promise<void> {
+    const transcript = join(wd, 'claude.jsonl');
+    await writeFile(transcript, `${JSON.stringify({
+      type: 'assistant',
+      timestamp: PARKED_AT,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    })}\n`);
+    const record = absPath(wd, `${TeamPaths.workerDir('t', 'worker-1')}/provider-session.json`);
+    await mkdir(dirname(record), { recursive: true });
+    await writeFile(record, JSON.stringify({
+      schema_version: 1,
+      provider: 'claude',
+      session_id: 'claude-s1',
+      transcript_path: transcript,
+      cwd: wd,
+      launch_attempt_id: LAUNCH_ATTEMPT_ID,
+      host_pid: null,
+      source: 'hook',
+      recorded_at: PARKED_AT,
+    }));
+  }
+
+  it('keeps the line breaks and tabs of an answer in --json, and indents its further lines in the text output', async () => {
+    await writeTeam([{
+      name: 'worker-1',
+      index: 1,
+      role: 'executor',
+      assigned_tasks: [],
+      worker_cli: 'claude',
+      launch_attempt_id: LAUNCH_ATTEMPT_ID,
+    }]);
+    await recordAnswer('line one\nline two\tTabbed');
+
+    await teamCommand(['read', 't', 'worker-1', '--json']);
+    const json = JSON.parse(logs[0] ?? '') as { entries: Array<{ text: string }> };
+    expect(json.entries.map((entry) => entry.text)).toEqual(['line one\nline two\tTabbed']);
+
+    logs = [];
+    await teamCommand(['read', 't', 'worker-1']);
+    expect(logs[1]).toMatch(/ answer {2}line one$/);
+    expect(logs[2]).toBe(`${' '.repeat(14)}line two\x09Tabbed`);
   });
 
   it('says a sleeping worker is asleep, then that no conversation is recorded, and exits 1', async () => {

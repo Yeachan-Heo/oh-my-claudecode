@@ -18,6 +18,10 @@ function decodeCursor(cursor: string): { offset: number; pending: unknown[] } {
   return JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as { offset: number; pending: unknown[] };
 }
 
+function panelHash(cursor: string): string {
+  return (JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as { sha: string }).sha;
+}
+
 function claudeAnswer(text: string): string {
   return `${JSON.stringify({ type: 'assistant', timestamp: TS, message: { role: 'assistant', content: [{ type: 'text', text }] } })}\n`;
 }
@@ -137,6 +141,40 @@ describe('worker read', () => {
       const next = await readWorkerEntries({ config, cwd, worker: worker(), cursor: first.cursor, limit: 2 });
       expect(texts(next)).toEqual(['four']);
       expect(next.more).toBe(false);
+    });
+
+    it('shows a skipped marker for a last record longer than 2 MiB, read without a cursor', async () => {
+      const content = claudeAnswer('one') + `${'x'.repeat(2 * 1024 * 1024 + 10)}\n`;
+      recordConversation('claude', CLAUDE_SESSION, transcript('claude.jsonl', content));
+      const result = await readWorkerEntries({ config, cwd, worker: worker() });
+      expect(texts(result)).toEqual(['(record larger than 2 MiB skipped)']);
+      expect(decodeCursor(result.cursor).offset).toBe(Buffer.byteLength(content));
+    });
+
+    it('reads the last entries of a transcript longer than the 2 MiB window', async () => {
+      const filler = claudeAnswer('x'.repeat(1000));
+      recordConversation('claude', CLAUDE_SESSION, transcript('claude.jsonl', `${filler.repeat(3000)}${claudeAnswer('last')}`));
+      const result = await readWorkerEntries({ config, cwd, worker: worker(), limit: 3 });
+      expect(texts(result)).toEqual(['x'.repeat(1000), 'x'.repeat(1000), 'last']);
+      expect(result.more).toBe(false);
+    });
+
+    it('reads the conversation a parked worker was parked with, though the record names a newer launch', async () => {
+      const path = transcript('claude.jsonl', claudeAnswer('parked answer'));
+      recordConversation('claude', 'claude-s2', transcript('newer.jsonl', claudeAnswer('newer')), 'fedcba9876543210');
+      const parked = worker({
+        parked: {
+          pane_id: '%3',
+          reason: 'sleep',
+          interrupted: false,
+          parked_at: TS,
+          conversation: { provider: 'claude', session_id: CLAUDE_SESSION, transcript_path: path },
+        },
+      });
+      const result = await readWorkerEntries({ config, cwd, worker: parked });
+      expect(result.source).toBe('claude');
+      expect(result.session_id).toBe(CLAUDE_SESSION);
+      expect(texts(result)).toEqual(['parked answer']);
     });
 
     it('leaves a line that is still being written for the next read', async () => {
@@ -285,6 +323,20 @@ describe('worker read', () => {
       expect(texts(result)).toEqual(['continue', 'continue']);
     });
 
+    it('masks a credential in the decoded arguments of a call without a command', async () => {
+      const secret = 'ab12'.repeat(10);
+      const call = JSON.stringify({
+        type: 'response_item',
+        timestamp: TS,
+        payload: { type: 'function_call', name: 'apply', arguments: JSON.stringify({ note: `first line\n${secret}` }) },
+      });
+      recordConversation('codex', CODEX_SESSION, rollout(CODEX_SESSION, `${call}\n`));
+      const result = await readWorkerEntries({ config, cwd, worker: codexWorker() });
+      expect(texts(result)).toHaveLength(1);
+      expect(texts(result)[0]).toContain('***');
+      expect(texts(result)[0]).not.toContain(secret);
+    });
+
     it('maps a shell function call to a tool entry with its command', async () => {
       const call = JSON.stringify({
         type: 'response_item',
@@ -311,6 +363,32 @@ describe('worker read', () => {
       const changed = await readWorkerEntries({ config, cwd, worker: gemini, cursor: first.cursor, paneText: 'Build ok\nTests pass' });
       expect(changed.restarted).toBe(false);
       expect(texts(changed)).toEqual(['Build ok\nTests pass']);
+    });
+
+    it('keeps the end of a panel longer than 2000 characters', async () => {
+      const result = await readWorkerEntries({
+        config,
+        cwd,
+        worker: worker({ worker_cli: 'gemini', pane_id: '%3' }),
+        paneText: `${'a'.repeat(2500)}END`,
+      });
+      expect(texts(result)).toEqual([`...${'a'.repeat(1994)}END`]);
+    });
+
+    it('throws when the panel cannot be read and no conversation is recorded', async () => {
+      await expect(readWorkerEntries({ config, cwd, worker: worker() })).rejects.toThrow(
+        'The panel of worker-1 cannot be read and no conversation is recorded.',
+      );
+    });
+
+    it('keeps the cursor hash when the panel cannot be read and a conversation is recorded', async () => {
+      recordConversation('claude', CLAUDE_SESSION, join(root, 'missing.jsonl'));
+      const first = await readWorkerEntries({ config, cwd, worker: worker(), paneText: 'Build ok' });
+      expect(texts(first)).toEqual(['Build ok']);
+
+      const failed = await readWorkerEntries({ config, cwd, worker: worker(), cursor: first.cursor });
+      expect(failed.entries).toEqual([]);
+      expect(panelHash(failed.cursor)).toBe(panelHash(first.cursor));
     });
 
     it('names the earlier launch when the recorded conversation belongs to it', async () => {

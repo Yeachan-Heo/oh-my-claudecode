@@ -1246,8 +1246,10 @@ function clockOf(iso: string | null): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function readEntryLine(entry: WorkerReadEntry): string {
-  return `${clockOf(entry.ts)} ${entry.kind.padEnd(Math.max(8, entry.kind.length + 1))}${entry.text}`;
+/** Prints an entry: its first line after the time and kind; each further line of its text is indented under that. */
+function printEntry(entry: WorkerReadEntry): void {
+  const head = `${clockOf(entry.ts)} ${entry.kind.padEnd(Math.max(8, entry.kind.length + 1))}`;
+  entry.text.split(/\r?\n/).forEach((line, index) => printSafe(`${index === 0 ? head : ' '.repeat(head.length)}${line}`));
 }
 
 async function handleTeamRead(args: string[], cwd: string): Promise<void> {
@@ -1262,9 +1264,9 @@ async function handleTeamRead(args: string[], cwd: string): Promise<void> {
     throw new Error(`No worker named ${parsed.worker} in team ${parsed.team}. Workers: ${names}`);
   }
   const result = await readWorkerEntries({ config, cwd, worker, cursor: parsed.cursor, limit: parsed.limit, discover: true });
-  // A parked worker has no panel, so without a recorded conversation there is nothing to show.
-  const withoutConversation = worker.parked !== undefined && result.source === 'terminal';
-  if (withoutConversation) process.exitCode = 1;
+  // A parked worker has no panel, so a read that falls back to one shows nothing and exits 1.
+  const parkedPanel = worker.parked !== undefined && result.source === 'terminal';
+  if (parkedPanel) process.exitCode = 1;
   if (parsed.json) {
     console.log(JSON.stringify(safeJson(result), null, 2));
     return;
@@ -1273,12 +1275,12 @@ async function handleTeamRead(args: string[], cwd: string): Promise<void> {
     const state = worker.parked.reason === 'sleep' ? 'is asleep' : 'was stopped by a restart';
     printSafe(`${worker.name} ${state}. Wake it: omc team wake ${parsed.team}`);
   }
-  if (withoutConversation) {
+  if (parkedPanel && result.session_id === null) {
     printSafe('No conversation is recorded.');
     return;
   }
   printSafe(sourceLineOf(result));
-  for (const entry of result.entries) printSafe(readEntryLine(entry));
+  for (const entry of result.entries) printEntry(entry);
   if (result.entries.length === 0) printSafe('(no new entries)');
   if (result.restarted) printSafe('The conversation changed since this cursor; showing the latest entries.');
   if (result.more) printSafe('more entries follow');
@@ -1445,9 +1447,12 @@ function printSafe(line: string): void {
   console.log(terminalText(line));
 }
 
-/** JSON keeps its structure; every string value is made safe like the text output. */
+/**
+ * JSON keeps its structure, and its line breaks and tabs, which JSON escapes itself; every other run of characters in a
+ * string value is made safe like the text output.
+ */
 function safeJson(value: unknown): unknown {
-  if (typeof value === 'string') return terminalText(value);
+  if (typeof value === 'string') return value.replace(/[^\n\t]+/g, (run) => terminalText(run));
   if (Array.isArray(value)) return value.map(safeJson);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeJson(item)]));

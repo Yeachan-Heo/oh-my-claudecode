@@ -21,7 +21,7 @@ import { redactImportedText } from '../features/session-import/redact.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 import { configuredPaneOwnership } from './runtime-v2.js';
-import { captureOwnedTeamPane } from './tmux-session.js';
+import { readOwnedTeamPane } from './tmux-session.js';
 import type { TeamConfig, WorkerInfo } from './types.js';
 import {
   locateTranscript,
@@ -110,6 +110,9 @@ interface Consumed {
   end: number;
 }
 
+/** The conversation a read follows: the recorded one, or the one a parked worker was parked with. */
+type ReadConversation = Pick<WorkerConversation, 'provider' | 'session_id' | 'transcript_path' | 'cwd'>;
+
 function encodeCursor(cursor: Cursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString('base64url');
 }
@@ -149,6 +152,11 @@ function clip(text: string): string {
 
 function truncate(text: string): string {
   return text.length > TEXT_MAX_CHARS ? `${text.slice(0, TEXT_MAX_CHARS - 3)}...` : text;
+}
+
+/** The end of `text` clipped to TEXT_MAX_CHARS: the newest lines of a panel are at its end. */
+function tailText(text: string): string {
+  return text.length > TEXT_MAX_CHARS ? `...${text.slice(-(TEXT_MAX_CHARS - 3))}` : text;
 }
 
 /** One entry of `text`, or none when the text is blank. */
@@ -200,7 +208,7 @@ function codexToolEntries(payload: Record<string, unknown>, ts: string | null): 
   const name = typeof payload.name === 'string' ? payload.name : 'tool';
   switch (payload.type) {
     case 'function_call':
-      return textEntry(ts, 'tool', toolText(name, summarizeArguments(payload.arguments, (text) => text)));
+      return textEntry(ts, 'tool', toolText(name, summarizeArguments(payload.arguments, (text) => redactImportedText(text).value)));
     case 'custom_tool_call':
       return textEntry(ts, 'tool', toolText(name, typeof payload.input === 'string' ? payload.input : ''));
     case 'local_shell_call': {
@@ -267,18 +275,36 @@ async function findLine(file: FileHandle, from: number, limit: number): Promise<
   return null;
 }
 
+/** The bytes from `from` to `to`, read by one call where the file allows it; fewer only at the end of the file. */
+async function readBytes(file: FileHandle, from: number, to: number): Promise<Buffer> {
+  const bytes = Buffer.alloc(to - from);
+  let filled = 0;
+  while (filled < bytes.length) {
+    const { bytesRead } = await file.read(bytes, filled, bytes.length - filled, from + filled);
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  return filled === bytes.length ? bytes : bytes.subarray(0, filled);
+}
+
 /**
- * The whole lines from `from` on, within `budget` bytes of it. The first line is always taken, even when it is longer
- * than the budget (it is then skipped); a later line is taken only when it ends within the budget.
+ * The whole lines from `from` on that end within TRANSCRIPT_TAIL_BYTES of it, taken from one window read. When no line
+ * end lies in the window, the first line runs past it: that line alone is read in chunks (findLine), so only a line too
+ * long to keep comes back with null text.
  */
-async function readLines(file: FileHandle, size: number, from: number, budget: number): Promise<RawLine[]> {
+async function readLines(file: FileHandle, size: number, from: number): Promise<RawLine[]> {
+  const bytes = await readBytes(file, from, Math.min(size, from + TRANSCRIPT_TAIL_BYTES));
   const lines: RawLine[] = [];
-  const windowEnd = Math.min(size, from + budget);
-  for (let pos = from; pos < size; ) {
-    const line = await findLine(file, pos, pos === from ? size : windowEnd);
-    if (line === null) break;
-    lines.push(line);
-    pos = line.end;
+  let at = 0;
+  let newline = bytes.indexOf(NEWLINE);
+  while (newline !== -1) {
+    lines.push({ end: from + newline + 1, text: bytes.toString('utf8', at, newline) });
+    at = newline + 1;
+    newline = bytes.indexOf(NEWLINE, at);
+  }
+  if (lines.length === 0 && from < size) {
+    const line = await findLine(file, from, size);
+    if (line !== null) lines.push(line);
   }
   return lines;
 }
@@ -333,7 +359,7 @@ function resumableCursor(cursor: Cursor | null, provider: 'claude' | 'codex', se
  */
 async function readTranscriptFile(
   file: FileHandle,
-  conversation: WorkerConversation,
+  conversation: ReadConversation,
   cursor: Cursor | null,
   limit: number,
 ): Promise<WorkerReadResult> {
@@ -345,20 +371,22 @@ async function readTranscriptFile(
   const mapper: Mapper = provider === 'codex' ? (record) => codexEntries(record, pending) : claudeEntries;
 
   let from = 0;
-  let budget = size;
+  let lines: RawLine[];
   if (resume) {
     from = resume.offset;
-    budget = TRANSCRIPT_TAIL_BYTES;
+    lines = await readLines(file, size, from);
   } else {
     const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
     if (start > 0) {
       // The line that holds the byte before `start` is cut at `start`; the first whole line starts after its end.
       const boundary = await findLine(file, start - 1, size);
       from = boundary ? boundary.end : await lineStartBefore(file, start);
+      // A line cut at `start` that ends at the end of the file starts before the tail, so it is longer than the tail.
+      lines = boundary?.end === size ? [{ end: size, text: null }] : await readLines(file, size, from);
+    } else {
+      lines = await readLines(file, size, 0);
     }
   }
-
-  const lines = await readLines(file, size, from, budget);
   const consumed = consume(lines, from, mapper, resume ? limit : null);
   const chunk = consumed.entries;
   return {
@@ -374,16 +402,20 @@ async function readTranscriptFile(
   };
 }
 
-/** The text of the worker's panel; null when there is no panel to read: none is configured, or the worker is parked. */
+/**
+ * The text of the worker's panel; null when it cannot be read: none is configured, the worker is parked, or the capture
+ * failed. An empty pane is ''.
+ */
 async function panelText(config: TeamConfig, worker: WorkerInfo, paneText: string | undefined): Promise<string | null> {
   if (paneText !== undefined) return paneText;
   if (worker.parked !== undefined) return null;
   const ownership = configuredPaneOwnership(config, worker);
-  return ownership ? captureOwnedTeamPane(ownership) : null;
+  return ownership ? readOwnedTeamPane(ownership) : null;
 }
 
 /**
- * The panel as one answer. The cursor holds the hash of the redacted text: the same text gives no entries again.
+ * The panel as one answer. The cursor holds the hash of the redacted text: the same text gives no entries again. A panel
+ * that cannot be read shows nothing and keeps the hash the cursor holds.
  */
 async function readPanel(
   config: TeamConfig,
@@ -394,16 +426,20 @@ async function readPanel(
   sessionId: string | null,
 ): Promise<WorkerReadResult> {
   const text = await panelText(config, worker, paneText);
-  // Without a conversation, an unreadable panel is an error; an empty one is not. A parked worker has no panel by design.
+  // Without a conversation, a panel that cannot be read is an error; an empty one is not. A parked worker has no panel by design.
   if (text === null && sessionId === null && worker.parked === undefined) {
     throw new Error(`The panel of ${worker.name} cannot be read and no conversation is recorded.`);
   }
-  const value = redactImportedText(text ?? '').value;
+  const value = text === null ? null : redactImportedText(text).value;
   const session = worker.pane_id ?? '';
-  const sha = createHash('sha256').update(value).digest('hex');
   const resume = cursor?.source === 'terminal' && cursor.session === session ? cursor : null;
+  const sha = value === null && resume !== null
+    ? resume.sha
+    : createHash('sha256').update(value ?? '').digest('hex');
   const unchanged = resume !== null && resume.sha === sha;
-  const entries: WorkerReadEntry[] = unchanged || value === '' ? [] : [{ ts: null, kind: 'answer', text: truncate(value) }];
+  const entries: WorkerReadEntry[] = value === null || unchanged || value === ''
+    ? []
+    : [{ ts: null, kind: 'answer', text: tailText(value) }];
   return {
     source: 'terminal',
     source_note: sourceNote,
@@ -417,13 +453,29 @@ async function readPanel(
   };
 }
 
-/** The recorded conversation of the worker's launch attempt. Without discover, nothing is looked up or written. */
+/** The conversation a parked worker was parked with, or null when none was recorded or its provider has no transcript here. */
+function parkedConversationOf(worker: WorkerInfo, cwd: string): ReadConversation | null {
+  const parked = worker.parked?.conversation;
+  if (!parked || (parked.provider !== 'claude' && parked.provider !== 'codex')) return null;
+  return {
+    provider: parked.provider,
+    session_id: parked.session_id,
+    transcript_path: parked.transcript_path,
+    cwd: worker.working_dir ?? cwd,
+  };
+}
+
+/**
+ * The conversation a read follows. A parked worker follows the one it was parked with, whichever launch recorded the current
+ * one. Otherwise it is the recorded conversation of the worker's launch attempt; without discover nothing is looked up or written.
+ */
 async function conversationOf(
   config: TeamConfig,
   worker: WorkerInfo,
   cwd: string,
   discover: boolean,
-): Promise<{ conversation: WorkerConversation | null; earlier: boolean }> {
+): Promise<{ conversation: ReadConversation | null; earlier: boolean }> {
+  if (worker.parked !== undefined) return { conversation: parkedConversationOf(worker, cwd), earlier: false };
   const recorded = await readWorkerConversation(config.name, worker.name, cwd);
   const earlier = recorded !== null
     && recorded.launch_attempt_id !== null
@@ -432,7 +484,7 @@ async function conversationOf(
   return { conversation: earlier ? null : recorded, earlier };
 }
 
-function transcriptOf(worker: WorkerInfo, conversation: WorkerConversation): string | null {
+function transcriptOf(worker: WorkerInfo, conversation: ReadConversation): string | null {
   const located = locateTranscript(worker, conversation);
   if (located !== null || conversation.provider !== 'claude') return located;
   return claudeTranscriptPath(conversation.cwd, conversation.session_id);
@@ -467,8 +519,8 @@ export function claudeTranscriptPath(cwd: string, sessionId: string): string | n
 }
 
 /**
- * The entries of a worker since `cursor`. The conversation is the one recorded for the worker's launch attempt; with
- * `discover` a Codex rollout of that attempt is looked up and recorded too. Without a readable transcript the worker's
+ * The entries of a worker since `cursor`. The conversation is the one recorded for the worker's launch attempt, or for a
+ * parked worker the one it was parked with; with `discover` a Codex rollout of that attempt is looked up and recorded too. Without a readable transcript the worker's
  * panel is read. A cursor that does not decode throws `Invalid cursor`. With no conversation and no panel to read, a worker
  * that is not parked throws `The panel of <worker> cannot be read and no conversation is recorded.`
  */
