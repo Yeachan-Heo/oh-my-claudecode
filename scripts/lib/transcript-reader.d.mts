@@ -16,7 +16,6 @@ export interface TranscriptEntry {
   targetKey: string | null;
   /** Set on tool_result entries: the is_error flag of the block. */
   isError?: boolean;
-  input: string | null;
   text: string | null;
   chars: number;
   usage: Record<string, unknown> | null;
@@ -29,6 +28,18 @@ export interface TranscriptEntry {
   isMeta: boolean;
   sessionId: string | null;
   cwd: string | null;
+}
+
+/** The usage of one record (`message.usage`), kept whatever its content blocks are. */
+export interface UsageRow {
+  usage: Record<string, unknown>;
+  ts: string | null;
+  model: string | null;
+  messageId: string | null;
+  sessionId: string | null;
+  cwd: string | null;
+  agent: string | null;
+  line: number;
 }
 
 export interface TranscriptRead {
@@ -83,6 +94,11 @@ export function forEachTranscriptEntry(
   file: string,
   visit: (entry: TranscriptEntry) => void,
   options?: { agent?: string | null; withInput?: boolean; withHooks?: boolean },
+): Promise<{ skipped: number; records: number }>;
+export function forEachTranscriptUsage(
+  file: string,
+  visit: (row: UsageRow) => void,
+  options?: { agent?: string | null },
 ): Promise<{ skipped: number; records: number }>;
 export function isHookAttachment(record: Record<string, unknown>): boolean;
 export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;

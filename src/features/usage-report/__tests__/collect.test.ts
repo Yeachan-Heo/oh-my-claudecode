@@ -1,4 +1,4 @@
-import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -103,6 +103,19 @@ const claudeProjects = (...parts: string[]): string => join(root, 'claude', 'pro
 const codexSessions = (...parts: string[]): string => join(root, 'codex', 'sessions', ...parts);
 const memoFiles = (): string[] => readdirSync(join(root, 'omc', 'state', 'usage-report', 'v1')).filter((name) => name.endsWith('.json'));
 
+// A git worktree of the repository `root/repo`, linked the way git links it: its admin folder under `.git/worktrees` and its `.git` file.
+function addWorktree(name: string): { repo: string; worktree: string } {
+  const repo = join(root, 'repo');
+  const worktree = join(root, 'elsewhere', name);
+  const admin = join(repo, '.git', 'worktrees', name);
+  mkdirSync(admin, { recursive: true });
+  mkdirSync(worktree, { recursive: true });
+  writeFileSync(join(admin, 'commondir'), '../..\n');
+  writeFileSync(join(admin, 'gitdir'), `${join(worktree, '.git')}\n`);
+  writeFileSync(join(worktree, '.git'), `gitdir: ${admin}\n`);
+  return { repo, worktree };
+}
+
 describe('collectUsage', () => {
   it('counts a 7-day and a 30-day window from the same memory, reading the file once', async () => {
     writeLines(claudeProjects('p', 's1.jsonl'), [claudeRow('old', 5, daysAgo(10)), claudeRow('new', 7, daysAgo(1))]);
@@ -134,6 +147,32 @@ describe('collectUsage', () => {
     expect(result.events).toHaveLength(2);
     expect(result.events.reduce((sum, event) => sum + event.input, 0)).toBe(1100);
     expect(result.events.reduce((sum, event) => sum + event.cacheRead, 0)).toBe(1400);
+  });
+
+  it('keeps the original of a forked Codex turn when the copy is archived under a later name', async () => {
+    const work = join(root, 'work');
+    const original = daysAgo(2);
+    writeLines(codexSessions('a', 'rollout-a.jsonl'), codexLines(original, 'turn-1', work));
+    writeLines(join(root, 'codex', 'archived_sessions', 'rollout-b.jsonl'), codexLines(daysAgo(1), 'turn-1', work));
+
+    const result = await collectUsage({ sinceMs: sinceDays(7) });
+
+    expect(result.events).toHaveLength(2);
+    expect(result.events.map((event) => event.ts)).toEqual([original, original]);
+  });
+
+  it('does not count a forked Codex turn again when its original is older than the window', async () => {
+    const work = join(root, 'work');
+    const original = writeLines(codexSessions('a', 'rollout-a.jsonl'), codexLines(daysAgo(10), 'turn-old', work));
+    const tenDaysAgo = new Date(Date.now() - 10 * DAY);
+    utimesSync(original, tenDaysAgo, tenDaysAgo);
+    writeLines(codexSessions('b', 'rollout-b.jsonl'), codexLines(daysAgo(1), 'turn-old', work));
+
+    const week = await collectUsage({ sinceMs: sinceDays(7) });
+    const month = await collectUsage({ sinceMs: sinceDays(30) });
+
+    expect(week.events).toEqual([]);
+    expect(month.events).toHaveLength(2);
   });
 
   it('keeps the Claude copy of a message with more output', async () => {
@@ -169,7 +208,7 @@ describe('collectUsage', () => {
   it('counts the transcripts of the team account directories', async () => {
     const account = join(root, 'account');
     mocks.loadConfig.mockReturnValue({ team: { accounts: [{ id: 'work', type: 'cli', key: { dir: account } }] } });
-    writeLines(join(account, 'sessions', 'r.jsonl'), codexLines(daysAgo(1), 'turn-acc', join(root, 'work')));
+    writeLines(join(account, 'sessions', 'rollout-r.jsonl'), codexLines(daysAgo(1), 'turn-acc', join(root, 'work')));
 
     const result = await collectUsage({ sinceMs: sinceDays(7) });
 
@@ -201,7 +240,7 @@ describe('collectUsage', () => {
 
   it('does not open a transcript again when nothing changed, and reads only the changed file after an append', async () => {
     const claude = writeLines(claudeProjects('p', 's1.jsonl'), [claudeRow('first', 5, daysAgo(1))]);
-    writeLines(codexSessions('r.jsonl'), codexLines(daysAgo(1), 'turn-2', join(root, 'work')));
+    writeLines(codexSessions('rollout-r.jsonl'), codexLines(daysAgo(1), 'turn-2', join(root, 'work')));
     await collectUsage({ sinceMs: sinceDays(7) });
 
     const again = await collectUsage({ sinceMs: sinceDays(7) });
@@ -229,15 +268,8 @@ describe('collectUsage', () => {
   });
 
   it('keeps the project of a worktree after the worktree is removed', async () => {
-    const repo = join(root, 'repo');
-    const worktree = join(root, 'elsewhere', 'feature');
-    const admin = join(repo, '.git', 'worktrees', 'feature');
-    mkdirSync(admin, { recursive: true });
-    mkdirSync(worktree, { recursive: true });
-    writeFileSync(join(admin, 'commondir'), '../..\n');
-    writeFileSync(join(admin, 'gitdir'), `${join(worktree, '.git')}\n`);
-    writeFileSync(join(worktree, '.git'), `gitdir: ${admin}\n`);
-    writeLines(codexSessions('w.jsonl'), codexLines(daysAgo(0), 'turn-w', worktree));
+    const { repo, worktree } = addWorktree('feature');
+    writeLines(codexSessions('rollout-w.jsonl'), codexLines(daysAgo(0), 'turn-w', worktree));
     const project = repoOf(repo).key;
     expect(repoOf(worktree).key).toBe(project);
 
@@ -246,6 +278,33 @@ describe('collectUsage', () => {
     rmSync(worktree, { recursive: true, force: true });
 
     expect(projectOf(worktree)).toBe(project);
+  });
+
+  it('keeps the project of a worktree whose only use is before the window', async () => {
+    const { repo, worktree } = addWorktree('old');
+    const file = writeLines(codexSessions('a', 'rollout-a.jsonl'), codexLines(daysAgo(10), 'turn-old-w', worktree));
+    const tenDaysAgo = new Date(Date.now() - 10 * DAY);
+    utimesSync(file, tenDaysAgo, tenDaysAgo);
+    const project = repoOf(repo).key;
+
+    const result = await collectUsage({ sinceMs: sinceDays(7) });
+    expect(result.events).toEqual([]);
+    rmSync(worktree, { recursive: true, force: true });
+
+    expect(projectOf(worktree)).toBe(project);
+  });
+
+  it('does not write over a worktree registry that cannot be read', async () => {
+    const { worktree } = addWorktree('feature');
+    const registry = join(root, 'omc', 'state', 'usage-report', 'v1', 'worktrees.json');
+    mkdirSync(dirname(registry), { recursive: true });
+    writeFileSync(registry, 'not json');
+    writeLines(codexSessions('rollout-w.jsonl'), codexLines(daysAgo(0), 'turn-w', worktree));
+
+    const result = await collectUsage({ sinceMs: sinceDays(7) });
+
+    expect(readFileSync(registry, 'utf8')).toBe('not json');
+    expect(result.warnings).toEqual([expect.stringContaining('the worktrees are not saved')]);
   });
 
   it('reports a failed memory save as a warning and still returns the events', async () => {

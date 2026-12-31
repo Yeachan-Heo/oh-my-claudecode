@@ -22,7 +22,13 @@ function write(file: string, lines: Array<object | string>): string {
   return path;
 }
 
-const assistant = (fields: { messageId?: string; sessionId?: string; usage?: Record<string, unknown>; text?: string }) => ({
+const assistant = (fields: {
+  messageId?: string;
+  sessionId?: string;
+  usage?: Record<string, unknown>;
+  text?: string;
+  content?: Array<Record<string, unknown>>;
+}) => ({
   type: 'assistant',
   timestamp: '2026-12-30T10:00:00Z',
   sessionId: fields.sessionId ?? 'session-1',
@@ -31,7 +37,7 @@ const assistant = (fields: { messageId?: string; sessionId?: string; usage?: Rec
     id: fields.messageId,
     role: 'assistant',
     model: 'claude-sonnet-4-5',
-    content: [{ type: 'text', text: fields.text ?? 'answer' }],
+    content: fields.content ?? [{ type: 'text', text: fields.text ?? 'answer' }],
     usage: fields.usage,
   },
 });
@@ -47,6 +53,21 @@ describe('readClaudeUsage', () => {
 
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ key: 'claude:msg-1', input: 10, output: 50, cacheRead: 200 });
+  });
+
+  it('keeps the usage of a record whose content blocks are all unknown or absent', async () => {
+    const file = write('session.jsonl', [
+      assistant({ messageId: 'msg-4', usage: { input_tokens: 10, output_tokens: 5 } }),
+      assistant({ messageId: 'msg-4', content: [{ type: 'server_tool_use' }], usage: { input_tokens: 10, output_tokens: 50 } }),
+      assistant({ messageId: 'msg-5', content: [], usage: { input_tokens: 3, output_tokens: 7 } }),
+    ]);
+
+    const events = await readClaudeUsage(file);
+
+    expect(events.map((event) => [event.key, event.input, event.output])).toEqual([
+      ['claude:msg-4', 10, 50],
+      ['claude:msg-5', 3, 7],
+    ]);
   });
 
   it('gives a row without a message id a fallback key of session, agent and line', async () => {

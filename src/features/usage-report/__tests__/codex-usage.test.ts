@@ -88,6 +88,25 @@ describe('readCodexUsage', () => {
     expect(events[2]).toMatchObject({ input: 300, cacheRead: 0, output: 20 });
   });
 
+  it('judges each replay condition alone, and a replay keeps the base of the running total', async () => {
+    const file = write('rollout.jsonl', [
+      turnContext('2026-12-30T10:00:00Z', 'turn-1'),
+      tokenCount('2026-12-30T10:00:01Z', usage(1000, 400, 50), usage(1000, 400, 50)),
+      tokenCount('2026-12-30T10:05:00Z', usage(2500, 1400, 120), usage(1500, 1000, 70)),
+      // Only the 98% condition holds: the sum 2580 is at least 98% of the base 2620, and 2580 + 2 * 10 is below it.
+      tokenCount('2026-12-30T10:06:00Z', usage(2460, 1380, 120), usage(10, 0, 0)),
+      // Only the sum-plus-two-last condition holds: 1600 is far below 98% of 2620, and 1600 + 2 * 610 reaches it.
+      tokenCount('2026-12-30T10:07:00Z', usage(1500, 0, 100), usage(600, 0, 10)),
+      // Counted from the base 2620 that both replays kept: the difference is 100 input and 10 output.
+      tokenCount('2026-12-30T10:08:00Z', usage(2600, 1400, 130), null),
+    ]);
+
+    const events = await readCodexUsage(file);
+
+    expect(events).toHaveLength(3);
+    expect(events[2]).toMatchObject({ input: 100, cacheRead: 0, output: 10 });
+  });
+
   it('gives the same keys to a copy of a transcript with other times and the same turn', async () => {
     const lines = (ts: string) => [
       turnContext(ts, 'turn-1'),

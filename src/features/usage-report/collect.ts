@@ -26,7 +26,8 @@ export interface UsageCollection {
 
 type Kind = 'claude' | 'codex' | 'compressed';
 interface Listed { file: string; kind: Kind }
-interface Identity { size: number; mtimeMs: number; dev: number; ino: number }
+// The device and the inode are kept as text: a Windows file index has 64 bits, past the exact range of a number.
+interface Identity { size: number; mtimeMs: number; dev: string; ino: string }
 type Source = Listed & Identity;
 /** The rows of one file as they were last read, with the file identity they belong to. */
 interface Memo extends Identity { events: UsageEvent[] }
@@ -47,12 +48,16 @@ export async function collectUsage({ sinceMs }: { sinceMs: number }): Promise<Us
   let notRead = 0;
   const rows: UsageEvent[] = [];
   for (const source of distinctFiles(sources)) {
-    if (source.mtimeMs < sinceMs) continue;
     if (source.kind === 'compressed') {
-      notRead += 1;
+      if (source.mtimeMs >= sinceMs) notRead += 1;
       continue;
     }
-    for (const row of await eventsOf(source, warnings)) rows.push(row);
+    // A Codex file from before the window still gives its dated rows, so that a copy of its turns written in the window is recognized as a copy.
+    const outside = source.mtimeMs < sinceMs;
+    if (outside && source.kind === 'claude') continue;
+    for (const row of await eventsOf(source, warnings)) {
+      if (!outside || row.ts !== null) rows.push(row);
+    }
   }
 
   const events: UsageEvent[] = [];
@@ -65,7 +70,7 @@ export async function collectUsage({ sinceMs }: { sinceMs: number }): Promise<Us
       events.push(row);
     }
   }
-  recordWorktrees(events.flatMap((event) => (event.cwd === null ? [] : [event.cwd])), warnings);
+  recordWorktrees(rows.flatMap((row) => (row.cwd === null ? [] : [row.cwd])), warnings);
   return { events, undated, warnings, notRead };
 }
 
@@ -75,7 +80,7 @@ export async function collectUsage({ sinceMs }: { sinceMs: number }): Promise<Us
  */
 export function projectOf(cwd: string): string {
   if (!existsSync(cwd)) {
-    const registry = readRegistry();
+    const registry = readRegistry() ?? {};
     let dir = physicalPath(cwd);
     for (;;) {
       if (Object.hasOwn(registry, dir)) return registry[dir];
@@ -119,25 +124,33 @@ async function listFiles(roots: string[], warnings: string[]): Promise<Listed[]>
   return listed;
 }
 
-// The identity of each listed file, sorted by path: the order in which a row written in two files is taken from the first.
+// The identity of each listed file, sorted by name and then by path: the order in which a row written in two files is taken from the first.
+// A Codex file name starts with its session's date, so the original of a copy comes before the copy.
 async function statListed(listed: Listed[], warnings: string[]): Promise<Source[]> {
   const sources: Source[] = [];
   for (const entry of listed) {
     try {
-      const { size, mtimeMs, dev, ino } = await stat(entry.file);
-      sources.push({ ...entry, size, mtimeMs, dev, ino });
+      const { size, mtimeMs, dev, ino } = await stat(entry.file, { bigint: true });
+      sources.push({ ...entry, size: Number(size), mtimeMs: Number(mtimeMs), dev: String(dev), ino: String(ino) });
     } catch (error) {
       unreadable(entry.file, error, warnings);
     }
   }
-  return sources.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  return sources.sort((a, b) => {
+    const byName = compareText(basename(a.file), basename(b.file));
+    return byName !== 0 ? byName : compareText(a.file, b.file);
+  });
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 // A file reached by two paths (a hard link or a link to a directory) is one file. An inode of 0 means the file system has none.
 function distinctFiles(sources: Source[]): Source[] {
   const seen = new Set<string>();
   return sources.filter((source) => {
-    const id = source.ino > 0 ? `${source.dev}:${source.ino}` : `path:${source.file}`;
+    const id = source.ino !== '0' ? `${source.dev}:${source.ino}` : `path:${source.file}`;
     if (seen.has(id)) return false;
     seen.add(id);
     return true;
@@ -178,16 +191,25 @@ function dedupe(rows: UsageEvent[]): UsageEvent[] {
 }
 
 // A worktree that exists is recorded with its project, so the project still names it after the worktree is removed.
+// The registry is read again just before it is written, so the entries saved meanwhile are kept, and a registry that cannot be read is not written over.
 function recordWorktrees(cwds: string[], warnings: string[]): void {
-  const registry = readRegistry();
-  let changed = false;
+  const found = new Map<string, string>();
   for (const cwd of new Set(cwds)) {
     if (!existsSync(cwd)) continue;
     const { root, key } = repoOf(cwd);
-    if (root !== key && registry[root] !== key) {
-      registry[root] = key;
-      changed = true;
-    }
+    if (root !== key) found.set(root, key);
+  }
+  if (found.size === 0) return;
+  const registry = readRegistry();
+  if (registry === null) {
+    warnings.push('usage: the worktrees are not saved (the registry cannot be read)');
+    return;
+  }
+  let changed = false;
+  for (const [root, key] of found) {
+    if (registry[root] === key) continue;
+    registry[root] = key;
+    changed = true;
   }
   if (!changed) return;
   try {
@@ -231,8 +253,8 @@ function isMemo(value: unknown): value is Memo {
   return value !== null && typeof value === 'object'
     && typeof (value as Memo).size === 'number'
     && typeof (value as Memo).mtimeMs === 'number'
-    && typeof (value as Memo).dev === 'number'
-    && typeof (value as Memo).ino === 'number'
+    && typeof (value as Memo).dev === 'string'
+    && typeof (value as Memo).ino === 'string'
     && Array.isArray((value as Memo).events);
 }
 
@@ -240,14 +262,21 @@ function sameIdentity(memo: Identity, source: Identity): boolean {
   return memo.size === source.size && memo.mtimeMs === source.mtimeMs && memo.dev === source.dev && memo.ino === source.ino;
 }
 
-function readRegistry(): Record<string, string> {
+// The registry: empty when there is none, null when it exists but cannot be read or is not a registry.
+function readRegistry(): Record<string, string> | null {
+  let text: string;
+  try {
+    text = readFileSync(registryPath(), 'utf8');
+  } catch (error) {
+    return codeOf(error) === 'ENOENT' ? {} : null;
+  }
   let value: unknown;
   try {
-    value = JSON.parse(readFileSync(registryPath(), 'utf8'));
+    value = JSON.parse(text);
   } catch {
-    return {};
+    return null;
   }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
   return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
 }
 

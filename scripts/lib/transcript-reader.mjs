@@ -17,7 +17,8 @@
 // notebook_path, command, pattern, url or description); both are null for other entries.
 // `input` is the input object of a tool call; it is null on other kinds, and when the input of a call is not an object.
 // `command` is the input command of a tool_use (null for other tools).
-// `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
+// `usage` is set on the first entry of a record only, so a sum over entries counts a record once. A record with no entry (only
+// unknown content blocks, or none) has no entry to carry it: `forEachTranscriptUsage` reads the usage of each record instead.
 // `inputJson` is the serialized input of a tool call, kept only when the read asks for it (`withInput`), otherwise null. `origin` is the object the host writes for a message (or null), `entrypoint` the host
 // entrypoint string (or null), `isMeta` the record's meta flag, `sessionId` and `cwd` the record's session and working directory.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
@@ -186,10 +187,9 @@ function filesTouchedOf(entries) {
   return [...paths];
 }
 
-// Calls `visit(entry)` for each entry of a transcript file, in order, without keeping the entries. Each entry carries `line`, the
-// number of its record. Returns the counts of records and of skipped lines. Throws the file system error when the file cannot be read
-// (ENOENT for a missing file).
-export async function forEachTranscriptEntry(file, visit, { agent = null, withInput = false, withHooks = false } = {}) {
+// Calls `visit(record, line)` for each JSON object line of a file, in order; `line` numbers the records from 1. Returns the counts
+// of records and of skipped lines. Throws the file system error when the file cannot be read (ENOENT for a missing file).
+async function forEachRecord(file, visit) {
   await stat(file);
   let skipped = 0;
   let records = 0;
@@ -200,9 +200,38 @@ export async function forEachTranscriptEntry(file, visit, { agent = null, withIn
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
     records += 1;
-    for (const entry of entriesOf(record, agent, withInput, withHooks)) visit({ ...entry, line: records });
+    visit(record, records);
   }
   return { skipped, records };
+}
+
+// Calls `visit(entry)` for each entry of a transcript file, in order, without keeping the entries. Each entry carries `line`, the
+// number of its record. Returns the counts of records and of skipped lines. Throws the file system error when the file cannot be read
+// (ENOENT for a missing file).
+export function forEachTranscriptEntry(file, visit, { agent = null, withInput = false, withHooks = false } = {}) {
+  return forEachRecord(file, (record, line) => {
+    for (const entry of entriesOf(record, agent, withInput, withHooks)) visit({ ...entry, line });
+  });
+}
+
+// Calls `visit(row)` for the usage of each record of a transcript file that has a message usage, in order. The usage is kept whatever
+// the content blocks of the record are. `line` and the other fields name the record as the entries of forEachTranscriptEntry do.
+// Returns the counts of records and of skipped lines.
+export function forEachTranscriptUsage(file, visit, { agent = null } = {}) {
+  return forEachRecord(file, (record, line) => {
+    const message = isObject(record.message) ? record.message : null;
+    if (!message || !isObject(message.usage)) return;
+    visit({
+      usage: message.usage,
+      ts: typeof record.timestamp === 'string' ? record.timestamp : null,
+      model: typeof message.model === 'string' ? message.model : null,
+      messageId: typeof message.id === 'string' ? message.id : null,
+      sessionId: typeof record.sessionId === 'string' ? record.sessionId : null,
+      cwd: typeof record.cwd === 'string' ? record.cwd : null,
+      agent,
+      line,
+    });
+  });
 }
 
 // Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).

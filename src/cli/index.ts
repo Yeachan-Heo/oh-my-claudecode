@@ -56,6 +56,7 @@ import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { budgetCommand } from './commands/budget.js';
+import { usageReportCommand } from './commands/usage-report.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
@@ -3621,6 +3622,21 @@ registerTermCommand(program);
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
 budgetCommand(program);
+
+// `omc usage`: token usage and cost at list prices by day, project, worktree, agent or model. Off unless OMC_USAGE_REPORT=1.
+if (process.env.OMC_USAGE_REPORT === '1') {
+  program
+    .command('usage')
+    .description('Token usage and cost at list prices by day, project, worktree, agent or model (not a bill)')
+    .option('--since <duration|date>', 'Only include usage since a duration (e.g. 7d, 24h) or absolute date', '7d')
+    .option('--by <fields>', 'Group by these fields, comma-separated: day, project, worktree, agent, model', 'day,project,agent')
+    .option('--project <path>', 'Only count the project of this directory')
+    .option('--json', 'Output the report as JSON')
+    .action(async (options) => {
+      const code = await usageReportCommand(options);
+      if (code !== 0) process.exit(code);
+    });
+}
 
 // Refinement controller: frozen rubric, two blind judges, acceptance on conservative gain. Off by default: the command spends judge calls and writes run state.
 if (process.env.OMC_REFINE === '1') refineCommand(program);
