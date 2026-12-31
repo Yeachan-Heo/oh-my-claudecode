@@ -127,14 +127,22 @@ function readPre(file: string, call: Call = {}): HookOutput {
 
 const denied = (out: HookOutput): boolean => out.hookSpecificOutput?.permissionDecision === 'deny';
 
-// Every read-dedup state file the switch could have written under the sandbox.
-function dedupFiles(dir: string = base): string[] {
+// A read-dedup state file of an agent: <omc root>/state/sessions/<session>/read-dedup-<agent>.json, or the legacy <omc root>/state/read-dedup-<agent>.json.
+const READ_DEDUP_FILE = /[\\/]state[\\/](?:sessions[\\/][^\\/]+[\\/])?read-dedup-[^\\/]*\.json$/;
+
+function filesUnder(dir: string, match: (path: string) => boolean): string[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) return dedupFiles(path);
-    return /^read-dedup-.*\.json$/.test(entry.name) ? [path] : [];
+    if (entry.isDirectory()) return filesUnder(path, match);
+    return match(path) ? [path] : [];
   });
+}
+
+// Every read-dedup state file the switch could have written under the sandbox. The README record of a session
+// (directory-readme/<session>.json) is not one, even when the session id starts with read-dedup-.
+function dedupFiles(dir: string = base): string[] {
+  return filesUnder(dir, (path) => READ_DEDUP_FILE.test(path));
 }
 
 function seedUpdateCache(): void {
@@ -301,6 +309,15 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     runSessionStart(source);
     expect(dedupFiles()).toEqual([]);
     expect(denied(readPre('a.txt'))).toBe(false);
+  }, 90_000);
+
+  // After a compaction the README files the directory injector put into the context are gone: the main session's README record is emptied.
+  it('leaves the README record of the main session empty on SessionStart source compact', () => {
+    seedUpdateCache();
+    runSessionStart('compact');
+    const records = filesUnder(base, (path) => path.endsWith(join('directory-readme', `${SESSION}.json`)));
+    expect(records).toHaveLength(1);
+    expect(JSON.parse(readFileSync(records[0]!, 'utf8'))).toMatchObject({ injectedPaths: [] });
   }, 90_000);
 
   // The records belong to one session: another session's first Read of the same file is not refused.

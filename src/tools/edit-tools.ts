@@ -25,6 +25,7 @@ import {
 } from '../../scripts/lib/edit-apply.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
+import { EMPTY_LEAF_KINDS } from '../features/enclosing-symbol/index.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file (a Read shows it only with OMC_HASHLINE=1).
@@ -375,7 +376,7 @@ function hasParseError(parser: AstModule, lang: AstLang, content: string): boole
   const visit = (node: ParsedNode, root: boolean): boolean => {
     if (node.kind() === 'ERROR') return true;
     const children = node.children();
-    if (children.length === 0) return !root && node.kind() !== '' && node.text() === '';
+    if (children.length === 0) return !root && node.kind() !== '' && !EMPTY_LEAF_KINDS.has(node.kind()) && node.text() === '';
     return children.some((child) => visit(child, false));
   };
   return visit(parser.parse(lang, content).root(), true);

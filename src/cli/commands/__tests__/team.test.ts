@@ -964,6 +964,8 @@ describe('buildTeamLaunchTasks per-worker fanout', () => {
 });
 
 describe('omc team read', () => {
+  // A valid team name: validateTeamName needs two or more characters, and the read finds no conversation for any other.
+  const READ_TEAM = 'read-team';
   const PARKED_AT = '2026-12-31T10:00:00.000Z';
   const LAUNCH_ATTEMPT_ID = '0123456789abcdef';
   let wd: string;
@@ -975,10 +977,10 @@ describe('omc team read', () => {
 
   /** Writes the team config of team `t` with the given workers, where the read finds it. */
   async function writeTeam(workers: Record<string, unknown>[]): Promise<void> {
-    const file = absPath(wd, TeamPaths.config('t'));
+    const file = absPath(wd, TeamPaths.config(READ_TEAM));
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, JSON.stringify({
-      name: 't',
+      name: READ_TEAM,
       task: 'test',
       agent_type: 'executor',
       worker_count: workers.length,
@@ -1010,9 +1012,9 @@ describe('omc team read', () => {
   it('exits 1 and lists the workers when the named worker is not in the team, without starting a team', async () => {
     await writeTeam([{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], worker_cli: 'claude' }]);
 
-    await teamCommand(['read', 't', 'nope']);
+    await teamCommand(['read', READ_TEAM, 'nope']);
 
-    expect(errors).toEqual(['No worker named nope in team t. Workers: worker-1']);
+    expect(errors).toEqual([`No worker named nope in team ${READ_TEAM}. Workers: worker-1`]);
     expect(process.exitCode).toBe(1);
     expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
   });
@@ -1025,7 +1027,7 @@ describe('omc team read', () => {
       timestamp: PARKED_AT,
       message: { role: 'assistant', content: [{ type: 'text', text }] },
     })}\n`);
-    const record = absPath(wd, `${TeamPaths.workerDir('t', 'worker-1')}/provider-session.json`);
+    const record = absPath(wd, `${TeamPaths.workerDir(READ_TEAM, 'worker-1')}/provider-session.json`);
     await mkdir(dirname(record), { recursive: true });
     await writeFile(record, JSON.stringify({
       schema_version: 1,
@@ -1051,12 +1053,12 @@ describe('omc team read', () => {
     }]);
     await recordAnswer('line one\nline two\tTabbed');
 
-    await teamCommand(['read', 't', 'worker-1', '--json']);
+    await teamCommand(['read', READ_TEAM, 'worker-1', '--json']);
     const json = JSON.parse(logs[0] ?? '') as { entries: Array<{ text: string }> };
     expect(json.entries.map((entry) => entry.text)).toEqual(['line one\nline two\tTabbed']);
 
     logs = [];
-    await teamCommand(['read', 't', 'worker-1']);
+    await teamCommand(['read', READ_TEAM, 'worker-1']);
     expect(logs[1]).toMatch(/ answer {2}line one$/);
     expect(logs[2]).toBe(`${' '.repeat(14)}line two\\x09Tabbed`);
   });
@@ -1072,7 +1074,7 @@ describe('omc team read', () => {
     }]);
     await recordAnswer('first\r\nsecond');
 
-    await teamCommand(['read', 't', 'worker-1', '--json']);
+    await teamCommand(['read', READ_TEAM, 'worker-1', '--json']);
     const json = JSON.parse(logs[0] ?? '') as { entries: Array<{ text: string }> };
     expect(json.entries.map((entry) => entry.text)).toEqual(['first\r\nsecond']);
   });
@@ -1087,9 +1089,9 @@ describe('omc team read', () => {
       parked: { pane_id: '%9', reason: 'sleep', interrupted: false, parked_at: PARKED_AT, conversation: null },
     }]);
 
-    await teamCommand(['read', 't', 'worker-1']);
+    await teamCommand(['read', READ_TEAM, 'worker-1']);
 
-    expect(logs).toEqual(['worker-1 is asleep. Wake it: omc team wake t', 'No conversation is recorded.']);
+    expect(logs).toEqual([`worker-1 is asleep. Wake it: omc team wake ${READ_TEAM}`, 'No conversation is recorded.']);
     expect(process.exitCode).toBe(1);
     expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
   });

@@ -65,8 +65,8 @@ function createdFields(request: FakeRequest): Record<string, string> {
 }
 
 /**
- * A service that keeps the work items it creates: a create stores its fields and answers with a new id in state New; the query answers
- * with every stored id, and the batch read answers with the stored title and state.
+ * A service that keeps the work items it creates: a create stores its fields and answers with a new id in state New; a state write moves
+ * the stored item; the query answers with every stored id, and the batch read answers with the stored title and state.
  */
 function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
   return (request) => {
@@ -98,6 +98,13 @@ function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
         ];
       });
       return { status: 200, json: { count: value.length, value } };
+    }
+    if (request.method === 'PATCH' && request.path.startsWith(`/${PROJECT}/_apis/wit/workitems/`)) {
+      const id = Number(request.path.split('/').pop());
+      const item = remote.get(id);
+      if (item === undefined) return undefined;
+      item.state = createdFields(request)['System.State'];
+      return { status: 200, json: { id, rev: 2, fields: {} } };
     }
     return undefined;
   };
@@ -136,12 +143,17 @@ describe('a task longer than the title of a work item', () => {
     const result = await push(sid);
 
     expect(result.code).toBe(0);
-    const creates = writes();
+    const creates = writes().filter((request) => request.method === 'POST');
     expect(creates).toHaveLength(1);
     const fields = createdFields(creates[0]);
     expect(fields['System.Title']).toBe(LONG.slice(0, 255));
     expect(fields['System.Description']).toBe(LONG);
     expect(remote.size).toBe(1);
+    // the list starts the only open task (normalizeInProgress), so the push moves the new work item to Active: a state write on that item only
+    const moves = writes().filter((request) => request.method === 'PATCH');
+    expect(moves.map((request) => [request.path, request.body])).toEqual([
+      [`/${PROJECT}/_apis/wit/workitems/100`, [{ op: 'add', path: '/fields/System.State', value: 'Active' }]],
+    ]);
   });
 
   it('a pull after the push adds no task and leaves the local text whole; a second push sends nothing', async () => {
@@ -155,7 +167,7 @@ describe('a task longer than the title of a work item', () => {
     expect(pulled.code).toBe(0);
     expect(pulled.stdout).toContain('0 added');
     expect(remote.size).toBe(1);
-    expect(mainList(sid)).toEqual([{ content: LONG, status: 'pending' }]);
+    expect(mainList(sid)).toEqual([{ content: LONG, status: 'in_progress' }]);
     const links = Object.values(JSON.parse(readFileSync(linksFile(sid), 'utf8')).links) as Array<{ id: number }>;
     expect(links.map((link) => link.id)).toEqual([100]);
 
@@ -168,13 +180,14 @@ describe('a task longer than the title of a work item', () => {
   it('a pull of a work item with no saved link links it to the task its title cuts: no second task, the text whole', async () => {
     const sid = session();
     saveList(sid, [{ content: LONG, status: 'pending' }]);
-    remote.set(100, { id: 100, title: LONG.slice(0, 255), description: LONG, state: 'New' });
+    // the work item is already Active, as the list's in_progress task is: a state that agrees with the list is no conflict
+    remote.set(100, { id: 100, title: LONG.slice(0, 255), description: LONG, state: 'Active' });
 
     const pulled = await pull(sid);
 
     expect(pulled.code).toBe(0);
     expect(pulled.stdout).toContain('0 added');
-    expect(mainList(sid)).toEqual([{ content: LONG, status: 'pending' }]);
+    expect(mainList(sid)).toEqual([{ content: LONG, status: 'in_progress' }]);
     const links = Object.values(JSON.parse(readFileSync(linksFile(sid), 'utf8')).links) as Array<{ id: number }>;
     expect(links.map((link) => link.id)).toEqual([100]);
 
@@ -195,7 +208,7 @@ describe('a task longer than the title of a work item', () => {
     expect(pulled.code).toBe(0);
     expect(pulled.stdout).toContain('0 added');
     expect(pulled.stdout).not.toContain('matches');
-    expect(mainList(sid)).toEqual([{ content: LONG, status: 'pending' }, { content: `${LONG}x`, status: 'pending' }]);
+    expect(mainList(sid)).toEqual([{ content: LONG, status: 'in_progress' }, { content: `${LONG}x`, status: 'pending' }]);
     const links = JSON.parse(readFileSync(linksFile(sid), 'utf8')).links;
     expect(Object.keys(links)).toEqual([contentKey(`${LONG}x`)]);
     expect(links[contentKey(`${LONG}x`)].id).toBe(100);
@@ -211,7 +224,7 @@ describe('a task longer than the title of a work item', () => {
     expect(pulled.code).toBe(0);
     expect(pulled.stdout).toContain('1 added');
     expect(mainList(sid)).toEqual([
-      { content: LONG, status: 'pending' },
+      { content: LONG, status: 'in_progress' },
       { content: LONG.slice(0, 255), status: 'completed' },
     ]);
     const links = JSON.parse(readFileSync(linksFile(sid), 'utf8')).links;
@@ -231,7 +244,7 @@ describe('a task longer than the title of a work item', () => {
 
     expect(pulled.code).toBe(0);
     expect(pulled.stdout).toContain('0 added');
-    expect(mainList(second)).toEqual([{ content: text, status: 'pending' }]);
+    expect(mainList(second)).toEqual([{ content: text, status: 'in_progress' }]);
     const links = JSON.parse(readFileSync(linksFile(second), 'utf8')).links;
     expect(Object.keys(links)).toEqual([contentKey(text)]);
     expect(links[contentKey(text)].id).toBe(100);

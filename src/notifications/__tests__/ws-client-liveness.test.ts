@@ -148,9 +148,11 @@ describe("ws-client liveness", () => {
           connection.send(dm("before the break", startSec));
           return;
         }
-        // The message from the break arrives twice, as a relay may repeat it; the live one comes after.
-        connection.send(dm("in the break", startSec + 30));
-        connection.send(dm("in the break", startSec + 30));
+        // The message from the break arrives twice, as a relay may repeat it: the same event, so the same id.
+        // The live one comes after. Each dm() call encrypts with a new IV, so a second call would be a second event.
+        const inBreak = dm("in the break", startSec + 30);
+        connection.send(inBreak);
+        connection.send(inBreak);
         connection.send(JSON.stringify(["EOSE", "omc-dm"]));
         connection.send(dm("after the resume", startSec + 130));
       },

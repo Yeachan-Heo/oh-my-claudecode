@@ -70,6 +70,12 @@ function targetTable(cmd: string): Map<number, Row> {
   ]);
 }
 
+// The one row of aborted.tsv as the guard writes it. No trim(): unknown cwd and session are empty last columns, and trim() would drop their tabs.
+function abortedRow(dir: string): string {
+  const [row] = readFileSync(join(dir, 'aborted.tsv'), 'utf8').split('\n');
+  return row;
+}
+
 let root: string;
 let claudeDir: string;
 let stubDir: string;
@@ -98,7 +104,7 @@ describe('quota guard on Windows: cwd and session of a stopped process are unkno
     const r = stopOnce(guard, table, claudeDir, dir);
     expect(r.n, 'number of marked processes stopped').toBe(1);
     expect(r.killed, 'no SIGKILL for a process that is gone in the injected table').toEqual([2001]);
-    const [row] = readFileSync(join(dir, 'aborted.tsv'), 'utf8').trim().split('\n');
+    const row = abortedRow(dir);
     expect(row.split('\t').slice(1), 'pid, --settings file, empty cwd, empty session').toEqual(['2001', 'settings-1.json', '', '']);
     expect(readFileSync(join(dir, 'quota-guard.log'), 'utf8')).toMatch(/working directory and session unknown on Windows/);
   });
@@ -128,7 +134,7 @@ describe.skipIf(process.platform === 'win32')('quota guard on macOS: cwd of a st
 
     expect(r.n).toBe(1);
     expect(readFileSync(argsFile, 'utf8').trim(), 'lsof arguments').toBe('-a -p 2001 -d cwd -Fn');
-    const [row] = readFileSync(join(dir, 'aborted.tsv'), 'utf8').trim().split('\n');
+    const row = abortedRow(dir);
     expect(row.split('\t').slice(1), 'pid, --settings file, cwd, session').toEqual(['2001', 'settings-1.json', '/work/projekt-one', 'sesja-1']);
     expect(() => readFileSync(join(dir, 'quota-guard.log'), 'utf8'), 'no Windows message on macOS').toThrow();
   });
@@ -143,7 +149,7 @@ describe.skipIf(process.platform === 'win32')('quota guard on macOS: cwd of a st
 
     expect(r.n).toBe(1);
     expect(Date.now() - started, 'lsof is cut off at its time limit, not after sleep 30').toBeLessThan(25_000);
-    const [row] = readFileSync(join(dir, 'aborted.tsv'), 'utf8').trim().split('\n');
+    const row = abortedRow(dir);
     expect(row.split('\t').slice(1)).toEqual(['2001', 'settings-1.json', '', '']);
   }, 60_000);
 });

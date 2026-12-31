@@ -819,10 +819,11 @@ export async function teleportCommand(
     const slug = sanitize(title, 20);
 
     if (isPR) {
-      // For PRs, use the PR's branch. A fork branch whose name is already taken locally gets a PR-specific name.
+      // For PRs, use the PR's branch. A branch whose name is already taken locally gets a PR-specific name, for a fork
+      // and for the target repository alike: `git worktree add -b` refuses an existing name either way.
       const headBranch = info.branch || `pr-${parsed.number}-review`;
       branchName = headBranch;
-      if (info.head?.crossRepository && branchExists(repoRoot, headBranch)) {
+      if (branchExists(repoRoot, headBranch)) {
         branchName = `pr-${parsed.number}-${sanitize(headBranch)}`;
       }
       worktreeDirName = `pr/${repoName}-${parsed.number}`;
