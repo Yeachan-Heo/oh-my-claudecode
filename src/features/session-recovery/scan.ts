@@ -17,6 +17,7 @@ import {
   globalStateRoot,
   foreignHost,
   hostAlive,
+  hostnameNow,
   isSafeSessionId,
   type ProcessInfo,
   processInfo,
@@ -232,11 +233,27 @@ function hostUnknown(record: RecoverRecord): boolean {
 }
 
 /**
+ * A record written while the machine id could not be read, on the host it names by host name. Its machine cannot be told apart from
+ * another one, so it is unknown here and never resumed, whatever its host says.
+ */
+function machineUnreadable(record: RecoverRecord): boolean {
+  return record.machineIdUnreadable === true && typeof record.hostname === 'string' && record.hostname === hostnameNow();
+}
+
+/**
  * The record names a boot time that differs from this one by more than the tolerance: the machine restarted after the session started.
  * A clock step of that size reads the same way; docs/RECOVER.md states the limit.
  */
 function restartedSince(record: RecoverRecord, bootTime: number): boolean {
   return typeof record.bootTime === 'number' && Math.abs(bootTime - record.bootTime) > BOOT_CHANGE_TOLERANCE_SECONDS;
+}
+
+function unknownOf(session: JudgedSession): UnknownSession {
+  return {
+    sessionId: session.sessionId,
+    projectRoot: session.projectRoot,
+    cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
+  };
 }
 
 function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
@@ -271,6 +288,11 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   for (const session of judgeSessions(reader, options)) {
     // A session is listed once, even when more than one state root holds it with a gone host.
     if (candidates.some((candidate) => candidate.sessionId === session.sessionId)) continue;
+    if (machineUnreadable(session.record)) {
+      if (restartedSince(session.record, bootTime)) ageOnly.push(candidateOf(session, bootTime));
+      if (!unknown.some((u) => u.sessionId === session.sessionId)) unknown.push(unknownOf(session));
+      continue;
+    }
     // A host that could not be read is unknown, unless the machine restarted since: the restart ended that host too.
     const lostAcrossRestart = session.record.hostUnreadable === true && restartedSince(session.record, bootTime) && !foreignHost(session.record);
     if (session.alive === false || lostAcrossRestart) {
@@ -279,13 +301,7 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
     }
     if (foreignHost(session.record) || !hostUnknown(session.record)) continue;
     if (restartedSince(session.record, bootTime)) ageOnly.push(candidateOf(session, bootTime));
-    if (session.alive !== true && !unknown.some((u) => u.sessionId === session.sessionId)) {
-      unknown.push({
-        sessionId: session.sessionId,
-        projectRoot: session.projectRoot,
-        cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
-      });
-    }
+    if (session.alive !== true && !unknown.some((u) => u.sessionId === session.sessionId)) unknown.push(unknownOf(session));
   }
   return {
     candidates,

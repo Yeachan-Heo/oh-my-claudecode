@@ -389,25 +389,30 @@ export function hostAlive(record, lookup = processInfo) {
 /** The machine id once it was read: it does not change while a process runs, but a later read of it can fail. */
 let knownMachineId = null;
 
-/** The machine id: /etc/machine-id, else the dbus copy, else the host name. Throws when a file that exists cannot be read. */
+/**
+ * The machine id: /etc/machine-id, else the dbus copy, else the host name. A file that exists but cannot be read does not stop the
+ * next one; the first such error is thrown only when no file gives an id.
+ */
 export function readMachineId() {
   if (knownMachineId) return knownMachineId;
+  let failure = null;
   for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
     let id = '';
     try {
       id = readFileSync(file, 'utf8').trim();
     } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
+      if (error?.code !== 'ENOENT') failure ??= error;
     }
     if (id) {
       knownMachineId = id;
       return id;
     }
   }
+  if (failure) throw failure;
   return hostname();
 }
 
-/** readMachineId(), or the host name where that fails. Never null, so a record always names its machine. */
+/** readMachineId(), or the host name where that fails. Never null. */
 export function machineIdNow() {
   try {
     return readMachineId();
@@ -487,7 +492,16 @@ function sameDir(a, b) {
 function forgetHostOfRecord(omcRoot, sid) {
   const record = readRecoverRecord(omcRoot, sid);
   if (!record) return;
-  writeRecoverRecord(omcRoot, sid, { ...record, hostPid: null, hostStart: null, hostUnreadable: false, machineId: null, hostname: null, pidNamespace: null });
+  writeRecoverRecord(omcRoot, sid, {
+    ...record,
+    hostPid: null,
+    hostStart: null,
+    hostUnreadable: false,
+    machineId: null,
+    machineIdUnreadable: false,
+    hostname: null,
+    pidNamespace: null,
+  });
 }
 
 /**
@@ -506,6 +520,12 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
   }
   recordProject(globalStateRoot(env), { projectRoot: directory, omcRoot, ts: new Date().toISOString() });
   mkdirSync(sessionDir(omcRoot, sessionId), { recursive: true });
+  let machineId = null;
+  try {
+    machineId = readMachineId();
+  } catch {
+    // Recorded as unreadable, not as the host name: a host name is no machine id, and it would look foreign once the id reads.
+  }
   const fields = {
     cwd: data.cwd || directory,
     transcript_path: data.transcript_path ?? null,
@@ -514,7 +534,8 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     model: data.model ?? null,
     pluginRoot: env.CLAUDE_PLUGIN_ROOT || null,
     configDir: configDirToSave(env, data.transcript_path),
-    machineId: machineIdNow(),
+    machineId,
+    machineIdUnreadable: machineId === null,
     hostname: hostnameNow(),
     pidNamespace: pidNamespaceNow(),
   };
