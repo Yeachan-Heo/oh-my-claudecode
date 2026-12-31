@@ -4683,7 +4683,10 @@ async function refreshResumedCodexRecord(
   );
 }
 
-/** The conversation fields of a recovery that asked to resume, taken from its decision record. */
+/**
+ * The conversation fields of a recovery that asked to resume, taken from its decision record. An unreadable record adds no
+ * fields and never yields another decision: the recovery still ends with its own outcome, so the owner can release it.
+ */
 async function withConversationOutcome(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
@@ -4691,11 +4694,16 @@ async function withConversationOutcome(
   deps: RecoveryOwnerFinalizationDeps,
 ): Promise<RecoverDeadWorkerV2Result> {
   if (input.resumeConversation !== true) return result;
-  const decision = await readRecoveryConversation(
-    input.cwd,
-    input.teamName,
-    recoveryId,
-  );
+  let decision: RecoveryConversationDecision | null;
+  try {
+    decision = await readRecoveryConversation(
+      input.cwd,
+      input.teamName,
+      recoveryId,
+    );
+  } catch {
+    return result;
+  }
   if (!decision) return result;
   if (decision.conversation === "fresh")
     return { ...result, conversation: "fresh", conversation_reason: decision.reason };
@@ -8160,6 +8168,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         // persists the final result, so the recover-worker caller reads the code instead of timing out on a
         // retried transient failure. An unknown exit keeps its own failure.
         const conversationResumed = pending.conversation?.conversation === "resumed";
+        // Only a resumed Claude conversation can open the "Resume this conversation?" choice.
+        const resumeChoice = conversationResumed && pending.agentType === "claude";
         const failStartup = async (failure: string, providerGone: boolean): Promise<never> => {
           const providerError = providerGone
             ? await readProviderExitError(
@@ -8398,6 +8408,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               const ready = await waitForStartupPaneReady(startupContext, {
                 timeoutMs: resolveStartupReadyTimeoutMs(process.env),
                 attemptAlreadyFenced: true,
+                ...(resumeChoice ? { resumeChoice: true } : {}),
               });
               if (!ready.ok)
                 return {
@@ -8428,7 +8439,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   const attempted = await deliverStartupInbox(
                     startupContext,
                     triggerMessage,
-                    { attemptAlreadyFenced: true },
+                    {
+                      attemptAlreadyFenced: true,
+                      ...(resumeChoice ? { resumeChoice: true } : {}),
+                    },
                   );
                   if (!attempted.ok) {
                     return {

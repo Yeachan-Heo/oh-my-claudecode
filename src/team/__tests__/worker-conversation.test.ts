@@ -20,7 +20,7 @@ const ATTEMPT = '0123456789abcdef';
 const MARKER = '[launch:0123456789ab]';
 const STARTED_AT = new Date(Date.now() - 60_000).toISOString();
 
-const HOOK_RECORD = {
+const HOOK_RECORD: WorkerConversation = {
   schema_version: 1,
   provider: 'claude',
   session_id: 's-1',

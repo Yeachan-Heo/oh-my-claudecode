@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync as createTempDir, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,11 +8,12 @@ import { createHash } from 'node:crypto';
 import {
   canonicalRecoveryPayloadHash,
   isMatchingRecoveryFinal,
+  readRecoveryOutcome,
   readRecoveryRequestReservation,
   type RecoveryOutcomeFinal,
 } from '../recovery-request-store.js';
-import { createRecoveryOwnerClient, parseRecoveryIntent } from '../runtime-owner-client.js';
-import { currentProcessStartIdentity } from '../team-owner-epoch.js';
+import { createRecoveryOwnerClient, parseRecoveryIntent, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
+import { currentProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import type { RecoverDeadWorkerV2Failure, RecoverDeadWorkerV2Result } from '../types.js';
@@ -125,6 +127,18 @@ function intentPath(cwd: string, recoveryId: string): string {
   return absPath(cwd, TeamPaths.recoveryIntent(TEAM, recoveryId));
 }
 
+/** Publishes the owner epoch of a process that has already exited, so the owner is dead. */
+function publishDeadOwner(cwd: string): void {
+  const exited = spawnSync(process.execPath, ['-e', '']);
+  publishOwnerEpoch(cwd, TEAM, 1, { pid: exited.pid, processStartedAt: currentProcessStartIdentity()!, nonce: 'dead-owner' });
+}
+
+/** A persistent-bootstrap client whose owner bootstrap is observed instead of spawning a runtime owner. */
+function bootstrapClient(bootstrapOwner: (input: RecoverDeadWorkerOwnerInput, priorEpoch: number | null) => Promise<boolean>) {
+  return createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true, bootstrapOwner,
+    minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
+}
+
 function expectedPayloadHash(cwd: string): string {
   return canonicalRecoveryPayloadHash({
     operation: 'recover-worker',
@@ -234,6 +248,75 @@ describe('recovery conversation request flag', () => {
 
       expect(joined).toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout', recoveryId: first.recoveryId });
       expect(readRecoveryRequestReservation(cwd, 'joined-request')).toMatchObject({ kind: 'alias', recovery_id: first.recoveryId });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['another request', 'joining-resume'],
+    ['the same request retried', 'in-flight-plain'],
+  ])('joins an in-flight plain request whose intent is missing, for %s asking to resume', async (_name, requestId) => {
+    const cwd = createTeamRoot();
+    try {
+      const plain = await admit(cwd, 'in-flight-plain');
+      // The process stopped between reserving the request and publishing its intent.
+      rmSync(intentPath(cwd, plain.recoveryId));
+
+      const resumed = await admit(cwd, requestId, true);
+
+      expect(resumed).toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout', recoveryId: plain.recoveryId });
+      expect(parseRecoveryIntent(readFileSync(intentPath(cwd, plain.recoveryId), 'utf8')))
+        .toMatchObject({ request_id: 'in-flight-plain', resume_conversation: true });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('raises a dead owner for the intent in flight, then answers a different mode with team_mutation_busy', async () => {
+    const cwd = createTeamRoot();
+    try {
+      publishDeadOwner(cwd);
+      const bootstrapOwner = vi.fn(async (_input: RecoverDeadWorkerOwnerInput, _priorEpoch: number | null) => false);
+      const client = bootstrapClient(bootstrapOwner);
+      const resumed = await client.recoverDeadWorker(recoveryRequest(cwd, 'in-flight-resume', true));
+      bootstrapOwner.mockClear();
+
+      const plain = await client.recoverDeadWorker(recoveryRequest(cwd, 'joining-plain'));
+
+      expect(plain).toMatchObject({
+        outcome: 'failed', committed: false, error: 'team_mutation_busy',
+        requestId: 'joining-plain', recoveryId: resumed.recoveryId,
+      });
+      expect(bootstrapOwner).toHaveBeenCalledTimes(1);
+      expect(bootstrapOwner.mock.calls[0][0]).toMatchObject({
+        requestId: 'in-flight-resume', workerName: WORKER, resumeConversation: true,
+      });
+      expect(parseRecoveryIntent(readFileSync(intentPath(cwd, resumed.recoveryId), 'utf8')).resume_conversation).toBe(true);
+      expect(readRecoveryRequestReservation(cwd, 'joining-plain')).toBeNull();
+      expect(readRecoveryOutcome(cwd, 'joining-plain')).toBeNull();
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('answers a different mode with team_mutation_busy and no bootstrap while the owner is live', async () => {
+    const cwd = createTeamRoot();
+    try {
+      publishOwnerEpoch(cwd, TEAM, 1, { nonce: 'live-owner' });
+      const bootstrapOwner = vi.fn(async (_input: RecoverDeadWorkerOwnerInput, _priorEpoch: number | null) => false);
+      const client = bootstrapClient(bootstrapOwner);
+      const resumed = await client.recoverDeadWorker(recoveryRequest(cwd, 'in-flight-resume', true));
+
+      const plain = await client.recoverDeadWorker(recoveryRequest(cwd, 'joining-plain'));
+
+      expect(plain).toMatchObject({
+        outcome: 'failed', committed: false, error: 'team_mutation_busy',
+        requestId: 'joining-plain', recoveryId: resumed.recoveryId,
+      });
+      expect(bootstrapOwner).not.toHaveBeenCalled();
+      expect(readRecoveryRequestReservation(cwd, 'joining-plain')).toBeNull();
+      expect(readRecoveryOutcome(cwd, 'joining-plain')).toBeNull();
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

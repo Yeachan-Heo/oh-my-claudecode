@@ -134,9 +134,12 @@ describe('ensureRuntimeCheckpoints', () => {
     writeFileSync(join(checkpointDir(), '01.json'), JSON.stringify({
       ...original, resume_payload: { a: 2 }, resume_payload_hash: hashTaskRecoveryCheckpointPayload({ a: 2 }),
     }));
+    // latest.json is written beside the checkpoints by the first publication; the selector ignores it.
+    const before = readdirSync(checkpointDir()).sort();
+    expect(before).toEqual(['01.json', '1.json', 'latest.json']);
     const results = await ensureRuntimeCheckpoints(teamName, workerName, cwd, 'worker_stopped');
     expect(results).toEqual([{ taskId: '1', ok: false, error: 'ambiguous' }]);
-    expect(readdirSync(checkpointDir()).sort()).toEqual(['01.json', '1.json']);
+    expect(readdirSync(checkpointDir()).sort()).toEqual(before);
   });
 
   it('leaves a task owned by another worker untouched', async () => {

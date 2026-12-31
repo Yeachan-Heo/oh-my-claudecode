@@ -4742,6 +4742,11 @@ export interface WaitForPaneReadyOptions {
   tmuxServerIdentity?: TmuxServerIdentity;
 }
 
+export interface WaitForStartupPaneReadyOptions extends WaitForPaneReadyOptions {
+  // Set only when the caller resumes a conversation: Claude's "Resume this conversation?" offer is answered only then.
+  resumeChoice?: boolean;
+}
+
 export async function waitForPaneReady(
   paneId: string,
   opts: WaitForPaneReadyOptions = {},
@@ -4929,7 +4934,7 @@ const CLAUDE_RESUME_CHOICE_GRACE_MS = 5_000;
 
 export async function waitForStartupPaneReady(
   context: StartupPaneContext,
-  opts: WaitForPaneReadyOptions = {},
+  opts: WaitForStartupPaneReadyOptions = {},
 ): Promise<StartupPaneReadyResult> {
   if (
     context.ownership.paneId !== context.attempt.pane_id ||
@@ -4977,7 +4982,9 @@ export async function waitForStartupPaneReady(
     if (!observation.ok) return { ok: false, reason: "capture_failed" };
     const captured = observation.captured;
     const selector =
-      (context.provider === "claude" ? detectClaudeStartupDialog(captured) : null) ??
+      (context.provider === "claude"
+        ? detectClaudeStartupDialog(captured, { resumeChoice: opts.resumeChoice })
+        : null) ??
       detectPaneTrustPromptKind(captured, context.provider);
     if (selector === "claude_resume_choice") {
       // The same conversation is what the user asked for, so "Resume" gets one
@@ -5149,7 +5156,7 @@ async function startupPaneSubmitBlockReason(
 export async function deliverStartupInbox(
   context: StartupPaneContext,
   message: string,
-  options: { attemptAlreadyFenced?: boolean } = {},
+  options: { attemptAlreadyFenced?: boolean; resumeChoice?: boolean } = {},
 ): Promise<
   { ok: true; kind: "attempted_unconfirmed" } | { ok: false; reason: string }
 > {
@@ -5157,6 +5164,7 @@ export async function deliverStartupInbox(
   const ready = await waitForStartupPaneReady(context, {
     timeoutMs: resolveStartupReadyTimeoutMs(process.env),
     attemptAlreadyFenced: options.attemptAlreadyFenced,
+    resumeChoice: options.resumeChoice,
   });
   if (!ready.ok) return { ok: false, reason: ready.reason };
   try {
@@ -5170,6 +5178,7 @@ export async function deliverStartupInbox(
       const answered = await waitForStartupPaneReady(context, {
         timeoutMs: resolveStartupReadyTimeoutMs(process.env),
         attemptAlreadyFenced: options.attemptAlreadyFenced,
+        resumeChoice: options.resumeChoice,
       });
       if (!answered.ok) return { ok: false, reason: answered.reason };
       preInputBlockReason = await startupPaneSubmitBlockReason(

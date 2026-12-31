@@ -314,7 +314,42 @@ describe('a recovery that resumes the worker conversation', () => {
       source: 'rollout',
     });
   });
+
+  it.each([
+    ['invalid JSON', '{"schema_version":1,'],
+    ['a record of another schema', JSON.stringify({ schema_version: 2 })],
+  ])('finalizes the recovery and releases active_recovery when the decision record is %s', async (_label, content) => {
+    await mkdir(join(decisionFile(), '..'), { recursive: true });
+    await writeFile(decisionFile(), content, 'utf8');
+    const { finalizeRecoveryOwnerResult } = await import('../runtime-v2.js');
+    const deps = statefulOwnerDeps(ownerConfig(cwd, [worker('claude')]));
+    const finalized = await finalizeRecoveryOwnerResult(
+      ownerInput(cwd, true) as never,
+      RECOVERY,
+      launchDescriptorUnresolvable() as never,
+      deps as never,
+    );
+    expect(finalized).toMatchObject({ outcome: 'failed', error: 'launch_descriptor_unresolvable' });
+    expect(finalized).not.toHaveProperty('conversation');
+    expect(deps.current().config.active_recovery).toBeUndefined();
+    expect(deps.current().config.last_recovery).toMatchObject({ recovery_id: RECOVERY, phase: 'failed' });
+    expect(deps.publishFinal).toHaveBeenCalledWith(expect.anything(), RECOVERY, finalized);
+  });
 });
+
+/** The result of a recovery attempt whose replacement could not be built: final, with no reservation left to retry. */
+function launchDescriptorUnresolvable() {
+  return {
+    outcome: 'failed',
+    committed: false,
+    error: 'launch_descriptor_unresolvable',
+    requestId: 'request-1',
+    recoveryId: RECOVERY,
+    teamName: TEAM,
+    workerName: WORKER,
+    updatedAt: NOW,
+  };
+}
 
 /** The result of a recovery attempt whose replacement failed to spawn: a transient failure the owner retries. */
 function spawnFailed() {
@@ -372,6 +407,27 @@ function ownerDeps(config: TeamConfig) {
     readRevisionedConfig: async () => ({ config, stateRevision: 5 }),
     saveConfigAtRevision: async () => true,
     publishFinal: vi.fn(),
+  };
+}
+
+/** Owner dependencies that store each saved config and run its verification, as the team state does. */
+function statefulOwnerDeps(initial: TeamConfig) {
+  let current = { config: initial, stateRevision: 5 };
+  return {
+    current: () => current,
+    publishFinal: vi.fn((_input: unknown, _recoveryId: string, result: unknown) => result),
+    readRevisionedConfig: async () => current,
+    saveConfigAtRevision: async (
+      config: TeamConfig,
+      expectedRevision: number,
+      _cwd: string,
+      verify?: () => Promise<void>,
+    ) => {
+      if (current.stateRevision !== expectedRevision) return false;
+      current = { config, stateRevision: config.state_revision ?? expectedRevision + 1 };
+      await verify?.();
+      return true;
+    },
   };
 }
 

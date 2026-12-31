@@ -353,6 +353,8 @@ function claudeTrustDialogDrawing(lines: readonly string[]): boolean {
 const CLAUDE_RESUME_QUESTION = /Resumethisconversation\?|Resumefromsummary/;
 // The options of the offer, squeezed, with their numbers removed: "Resume", "Start a new conversation", "Don't ask again".
 const CLAUDE_RESUME_OPTION = /^(?:Resume|Startanewconversation|Don['’]taskagain)/;
+// A numbered option line, squeezed and with its focus marker: "2.Startanewconversation", "❯1.Resume".
+const CLAUDE_RESUME_NUMBERED_OPTION = /^[❯›]?\d+[.)]/u;
 
 function claudeResumeQuestionStartsAt(lines: readonly string[], index: number): boolean {
   return CLAUDE_RESUME_QUESTION.test(squeezeFramed(lines.slice(index, index + 3).join('')));
@@ -363,30 +365,49 @@ function claudeResumeOption(line: string): string {
   return squeezeFramed(line.replace(PANE_PATTERNS.claude.idlePromptLine, '')).replace(/^\d+[.)]/, '');
 }
 
-// The focused line of the resume offer, or null. The offer's question must be on screen above the last input
-// prompt, and that prompt must be its focused option: a known option or a numbered choice. Any other line there is
-// an input field, so a conversation that quotes the question above its input is not the offer.
-function claudeResumeChoiceLine(lines: readonly string[]): string | null {
+// The index of the focused line of the resume offer, or -1. The offer's question must be on screen above the last
+// input prompt, and that prompt must be its focused option: a known option or a numbered choice. Any other line there
+// is an input field, so a conversation that quotes the question above its input is not the offer.
+function claudeResumeChoiceIndex(lines: readonly string[]): number {
   const question = lines.findIndex((_, index) => claudeResumeQuestionStartsAt(lines, index));
   const prompt = lines.findLastIndex((line) => PANE_PATTERNS.claude.idlePromptLine.test(line));
-  if (question < 0 || prompt < question) return null;
+  if (question < 0 || prompt < question) return -1;
   const focused = lines[prompt]!;
-  return CLAUDE_RESUME_OPTION.test(claudeResumeOption(focused)) || FOCUSED_CHOICE_LINE.test(focused) ? focused : null;
+  return CLAUDE_RESUME_OPTION.test(claudeResumeOption(focused)) || FOCUSED_CHOICE_LINE.test(focused) ? prompt : -1;
+}
+
+// "Resume" is the whole focused label only when the next line that has text is another numbered option, a known option
+// label, or the footer, or when there is no such line. A label that wraps puts its rest on that line: "❯ 1. Resume"
+// over "from summary" is "Resume from summary".
+function claudeResumeLabelIsWhole(lines: readonly string[], index: number): boolean {
+  const next = lines.slice(index + 1).find((line) => squeezeFramed(line) !== '');
+  if (next === undefined) return true;
+  return (
+    CLAUDE_RESUME_NUMBERED_OPTION.test(squeezeFramed(next)) ||
+    CLAUDE_RESUME_OPTION.test(claudeResumeOption(next)) ||
+    CHOICE_FOOTER_LINE.test(next)
+  );
 }
 
 // Which option of the resume offer is focused: 'resume' only for "Resume" itself, 'other' for any other option,
 // null while the offer is not on screen.
 export function claudeResumeChoiceFocus(captured: string): 'resume' | 'other' | null {
-  const focused = claudeResumeChoiceLine(paneLines(captured));
-  if (focused === null) return null;
-  return claudeResumeOption(focused) === 'Resume' ? 'resume' : 'other';
+  const lines = paneLines(captured);
+  const index = claudeResumeChoiceIndex(lines);
+  if (index < 0) return null;
+  return claudeResumeOption(lines[index]!) === 'Resume' && claudeResumeLabelIsWhole(lines, index) ? 'resume' : 'other';
 }
 
-// Read only by the Claude startup wait, before it reads the trust dialogs.
-export function detectClaudeStartupDialog(captured: string): ClaudeStartupDialogKind | null {
-  if (claudeResumeChoiceLine(paneLines(captured)) !== null) return 'claude_resume_choice';
+// Read only by the Claude startup wait, before it reads the trust dialogs. The resume offer is read only with
+// `resumeChoice`, which the caller sets when it resumes a conversation: elsewhere a focused "Resume" is not an offer.
+export function detectClaudeStartupDialog(
+  captured: string,
+  options: { resumeChoice?: boolean } = {},
+): ClaudeStartupDialogKind | null {
+  const lines = paneLines(captured);
+  if (options.resumeChoice === true && claudeResumeChoiceIndex(lines) >= 0) return 'claude_resume_choice';
   return claudeStartupDialogIn(claudeDialogTail(captured), captured)
-    ?? (claudeTrustDialogDrawing(paneLines(captured)) ? 'claude_startup_dialog_unidentified' : null);
+    ?? (claudeTrustDialogDrawing(lines) ? 'claude_startup_dialog_unidentified' : null);
 }
 
 function detectTrustPrompt(
