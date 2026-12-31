@@ -459,6 +459,24 @@ describe('channel stream over Discord and Slack', () => {
   });
 });
 
+describe('telegram destination target', () => {
+  it('is the bot id and the chat id, never the token', () => {
+    const http = vi.fn(fakeHttp);
+    const destination = telegramDestination({ botToken: '123456:ABCdef', chatId: '999' }, http);
+    expect(destination.target).toBe('123456:999');
+    expect(destination.target).not.toContain('ABCdef');
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it('is an empty bot id before the chat id when the token has no colon, so the token never becomes a target', () => {
+    const http = vi.fn(fakeHttp);
+    const destination = telegramDestination({ botToken: 'malformedtoken', chatId: '999' }, http);
+    expect(destination.target).toBe(':999');
+    expect(destination.target).not.toContain('malformedtoken');
+    expect(http).not.toHaveBeenCalled();
+  });
+});
+
 describe('chat text masking on the send path', () => {
   const sendMasked = async (text: string): Promise<string> => {
     await telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp).sendText(text, false);
