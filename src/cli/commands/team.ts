@@ -20,6 +20,7 @@ import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/t
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 import { existsSync, readFileSync } from 'node:fs';
+import { isatty } from 'node:tty';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -747,7 +748,8 @@ const TEAM_API_TEXT_FIELDS: Partial<Record<TeamApiOperation, readonly string[]>>
 };
 
 function readTeamApiStdin(): string {
-  if (process.stdin.isTTY === true) {
+  // isatty(0) checks the descriptor without creating process.stdin: that would make a pipe non-blocking, and a late write would then fail with EAGAIN.
+  if (isatty(0)) {
     throw new Error('standard input is a terminal; pass the text through a here-document');
   }
   return readFileSync(0, 'utf8');

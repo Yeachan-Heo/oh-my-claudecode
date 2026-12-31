@@ -15,8 +15,10 @@ export function renderTeamApiJsonStdin({ prefix, operation, json }) {
   return `${prefix} team api ${operation} --input - --json ${HEREDOC}\n${JSON.stringify(json)}\n${MARKER}`;
 }
 
-const TEXT_FORM = /^(.+?) team api ([a-z-]+) --input '([^']*)' --text-stdin ([a-z_]+) <<'OMC_TEXT'$/;
-const JSON_FORM = /^(.+?) team api ([a-z-]+) --input - --json <<'OMC_TEXT'$/;
+// The only prefixes OMC renders for a team API command: `omc`, or the plugin bridge when omc is not on PATH
+// (formatOmcCliInvocation in src/utils/omc-cli-rendering.ts, omcPrefix in scripts/lib/stalled-waiters.mjs).
+const TEXT_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input '([^']*)' --text-stdin ([a-z_]+) <<'OMC_TEXT'$/;
+const JSON_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input - --json <<'OMC_TEXT'$/;
 
 /**
  * The command line of a text-form command, without its here-document. Any other command comes back unchanged.

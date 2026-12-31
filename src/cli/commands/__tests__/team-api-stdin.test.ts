@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -11,6 +11,8 @@ const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 // Each call loads the whole CLI through tsx, so a loaded runner can take several seconds per call.
 const CLI_TIMEOUT_MS = 60_000;
+// Standard input is written this long after the command starts; the CLI loads through tsx for longer than this on a typical machine.
+const LATE_STDIN_DELAY_MS = 5_000;
 const TEAM = 'stdin-team';
 const SENDER = { team_name: TEAM, from_worker: 'worker-1', to_worker: 'leader-fixed' };
 
@@ -38,6 +40,37 @@ function runTeamApi(args: string[], stdin?: string): CliRun {
     env: { ...cleanEnv, HOME: wd, USERPROFILE: wd },
   });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+/** Like runTeamApi, but writes standard input only after `delayMs`, so the input is not there yet when the command starts reading. */
+function runTeamApiWithLateStdin(args: string[], stdin: string, delayMs: number): Promise<CliRun> {
+  const { CLAUDECODE: _cc, OMC_SECURITY: _sec, OMC_STATE_DIR: _state, ...cleanEnv } = process.env;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', TSX_LOADER, CLI_ENTRY, 'team', 'api', ...args], {
+      cwd: wd,
+      env: { ...cleanEnv, HOME: wd, USERPROFILE: wd },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf-8');
+    child.stderr.setEncoding('utf-8');
+    child.stdout.on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+    child.stdin.on('error', () => { /* the child may exit before the write: nothing to report */ });
+    const writer = setTimeout(() => child.stdin.end(stdin), delayMs);
+    const killer = setTimeout(() => child.kill(), CLI_TIMEOUT_MS);
+    child.on('error', (error) => {
+      clearTimeout(writer);
+      clearTimeout(killer);
+      reject(error);
+    });
+    child.on('close', (status) => {
+      clearTimeout(writer);
+      clearTimeout(killer);
+      resolve({ status, stdout, stderr });
+    });
+  });
 }
 
 /** The JSON envelope is the last line the command prints. */
@@ -113,6 +146,48 @@ describe('omc team api standard input', () => {
       expect(existsSync(mailboxPath('leader-fixed'))).toBe(false);
     }
   });
+
+  it('stores a message given as a JSON object on standard input with --input -', () => {
+    const body = "  run `id`, $(id), it's \"done\"\n    indented second line   ";
+
+    const run = runTeamApi(
+      ['send-message', '--input', '-', '--json'],
+      JSON.stringify({ ...SENDER, body }),
+    );
+
+    expect(run.status).toBe(0);
+    expect(envelopeOf(run).ok).toBe(true);
+    const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
+    expect(mailbox.messages[0].body).toBe(body);
+  });
+
+  it('exits 1 with invalid_input and writes no mailbox for JSON on standard input that is malformed or empty', () => {
+    for (const stdin of ['{"team_name": ', '']) {
+      const run = runTeamApi(['send-message', '--input', '-', '--json'], stdin);
+
+      expect(run.status).toBe(1);
+      const envelope = envelopeOf(run);
+      expect(envelope.ok).toBe(false);
+      expect(envelope.error?.code).toBe('invalid_input');
+      expect(envelope.error?.message).toContain('Invalid --input JSON');
+      expect(existsSync(mailboxPath('leader-fixed'))).toBe(false);
+    }
+  });
+
+  it('reads text written to standard input only after the command has started', async () => {
+    const body = 'typed after the start';
+
+    const run = await runTeamApiWithLateStdin(
+      ['send-message', '--input', JSON.stringify(SENDER), '--text-stdin', 'body', '--json'],
+      `${body}\n`,
+      LATE_STDIN_DELAY_MS,
+    );
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(envelopeOf(run).ok).toBe(true);
+    const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
+    expect(mailbox.messages[0].body).toBe(body);
+  }, CLI_TIMEOUT_MS);
 
   it('stores a task result typed on standard input exactly', () => {
     const result = '  result line one\n    result line two   ';
