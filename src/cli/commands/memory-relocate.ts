@@ -320,6 +320,20 @@ function appendMissingLines(current: string, incoming: string): string {
   return `${base}${missing.join(eol)}${eol}`;
 }
 
+// Whether a source keeps Claude Code memory files that the settings of the project keep out of the copy. Such a source is not
+// settled, so the move is offered again until its memory is copied. An unreadable folder counts as having memory.
+function hasClaudeMemoryFiles(source: ProjectPlace): boolean {
+  const dir = source.memoryDir;
+  if (dir === null || !isDirAt(dir)) return false;
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some(
+      (entry) => entry.isFile() && entry.name.endsWith('.md') && !entry.name.startsWith('.'),
+    );
+  } catch {
+    return true;
+  }
+}
+
 // Claude Code's memory: the top-level *.md files. MEMORY.md is merged, unless the new one is a symbolic link; a different other
 // file is kept. One history row per source.
 function copyClaudeMemory(source: ProjectPlace, run: Run): void {
@@ -569,6 +583,7 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
   const located = locateNativeMemory(directory, env);
   const blocked = located.reason === 'project-settings';
   if (blocked) console.log(SETTINGS_NOT_COPIED);
+  const unsettled = blocked ? sources.filter(hasClaudeMemoryFiles) : [];
   const run: Run = {
     dryRun,
     history: memoryHistoryOn(env),
@@ -591,13 +606,25 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
   }
 
   if (!dryRun) {
-    // With --from only the named old path is settled; without it, every source of the proposal is.
-    const settled = namedPath === null ? {} : { from: sources[0].path };
+    // With --from only the named old path is settled; without it, every source of the proposal is, but not an unsettled one.
     try {
-      settleProjectMove(ctx.root, CLI_SESSION, 'relocated', { ...settled, env });
+      if (unsettled.length === 0) {
+        const settled = namedPath === null ? {} : { from: sources[0].path };
+        settleProjectMove(ctx.root, CLI_SESSION, 'relocated', { ...settled, env });
+      } else {
+        for (const source of sources) {
+          if (!unsettled.includes(source)) settleProjectMove(ctx.root, CLI_SESSION, 'relocated', { from: source.path, env });
+        }
+      }
     } catch (error) {
       return report(1, `could not record the move: ${errorMessage(error)}`);
     }
+  }
+  for (const source of unsettled) {
+    console.log(
+      `The memory under ${terminalText(source.path)} was not copied, so that move stays open. ` +
+        `Run omc memory relocate --from ${terminalText(source.path)} once the settings allow the copy.`,
+    );
   }
 
   const stateLeft = sources

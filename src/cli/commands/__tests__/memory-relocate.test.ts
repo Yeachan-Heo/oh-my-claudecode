@@ -336,6 +336,18 @@ describe('omc memory relocate', () => {
     expect(stderrText()).not.toContain('No memory found');
   });
 
+  it('does not settle a moved path whose Claude Code memory the settings keep out of the copy', async () => {
+    const { project } = await movedProject();
+    const oldPath = join(work, 'shop');
+    write(join(project, '.claude', 'settings.json'), JSON.stringify({ autoMemoryDirectory: join(work, 'elsewhere') }));
+    write(consentFile(), JSON.stringify({ [movedProjectName(oldPath)]: true }));
+
+    expect(await run({ project })).toBe(0);
+    expect(stdoutText()).toContain(`The memory under ${oldPath} was not copied, so that move stays open.`);
+    const record = JSON.parse(read(join(project, '.git', 'omc-project-path.json'))) as { sources: { path: string }[] };
+    expect(record.sources.map((source) => source.path)).toEqual([oldPath]);
+  });
+
   it('keeps consent off through a move when the new name was switched off', async () => {
     const project = gitProject('shop-api');
     const oldPath = join(work, 'shop');

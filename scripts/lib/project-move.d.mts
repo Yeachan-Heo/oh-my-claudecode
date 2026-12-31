@@ -32,8 +32,10 @@ export interface FolderStats {
 export function folderKey(stats: FolderStats): string | null;
 
 /**
- * The place a folder has now, which may not exist any more. `omcRoot` is required: the state root is resolved asynchronously by the
- * caller. `git` is the kind of the folder as the caller knows it; without it, the kind is read from the path.
+ * The place of an old path of the project, which may not exist yet or any more, or be a link to the new folder. Only its parent folder
+ * is resolved, so a link at the old path is still the old path. `omcRoot` is required: the state root is resolved asynchronously by the
+ * caller. `git` is the kind of the folder as the caller knows it (a renamed checkout has no .git folder at its old path); without it,
+ * the kind is read from the path. The memory folder comes from the text of the path, whatever the auto memory switches say.
  */
 export function placeOf(
   path: string,
