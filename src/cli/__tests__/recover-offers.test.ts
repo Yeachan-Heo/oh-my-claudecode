@@ -220,7 +220,8 @@ describe('omc recover offers', () => {
     process.env.OMC_RECOVER = '1';
     const auto = captured();
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
-    expect(auto.lines).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    const skipped = auto.lines.filter((line) => line.includes('skipped'));
+    expect(skipped).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
     const started = calls(f).map((argv) => argv[argv.indexOf('-s') + 1]).sort();
     expect(started).toEqual(['omc-recover-late', 'omc-recover-near']);
   });

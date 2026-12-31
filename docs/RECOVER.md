@@ -20,7 +20,7 @@ The global state root is `OMC_STATE_DIR` when set, otherwise `~/.omc`.
 
 ## What counts as interrupted
 
-A session is listed only when all three hold:
+A session is listed only when both hold:
 
 1. It has an open mode or an open turn. An open mode: its run ledger has a start edge with no end edge (the ledger records
    the watched modes only: `ralph`, `autopilot`, `team` and `ultragoal`, when they are started through the OMC state tools),
@@ -64,10 +64,7 @@ omc recover dismiss --all
   needs `OMC_RECOVER=1`. It leaves out, with a row on the output, a session whose last activity (the later of the transcript
   mtime and the `turn.json` mtime) is more than 24 h before the boot (`too old`), or more than 30 minutes older than the newest
   last activity of the same previous boot (`stopped before the restart`). A session that leads an active team (its `team-state.json`
-  is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`.
-- `dismiss <session-id...>` marks interrupted sessions as dismissed; `dismiss --all` marks every interrupted session. Each
-  prints `<session-id>: dismissed`. A dismissed session leaves `list` and `auto`, and `resume <session-id>` still resumes it.
-  An id that is not an interrupted session exits 2. Install it as a user service that runs at login:
+  is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`. Install it as a user service that runs at login:
 
 ```
 [Unit]
@@ -88,6 +85,10 @@ WantedBy=default.target
 main process, which has already exited. Without these two lines systemd stops the unit right after `auto` and kills every
 process in its cgroup, including the tmux server that `resume` started. `omc`, `tmux` and `claude` must be on the PATH of
 the user manager. A user unit may not inherit the shell PATH, so use absolute paths or set `Environment=PATH=...`.
+
+- `dismiss <session-id...>` marks interrupted sessions as dismissed; `dismiss --all` marks every interrupted session. Each
+  prints `<session-id>: dismissed`. A dismissed session leaves `list` and `auto`, and `resume <session-id>` still resumes it.
+  An id that is not an interrupted session exits 2.
 
 `OMC_RECOVER_BOOT_TIME` (seconds since the epoch) replaces the current boot time. It exists for tests.
 
