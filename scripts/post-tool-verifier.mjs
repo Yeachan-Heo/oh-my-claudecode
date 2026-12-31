@@ -1065,6 +1065,18 @@ function clipToolOutputForAnalysis(toolName, output) {
   };
 }
 
+// The text of a tool result that <remember> tags are read from: a string as it is; an object only through the text blocks of its
+// content, never its prompt or other fields.
+function agentResultText(response) {
+  if (typeof response === 'string') return response;
+  const blocks = isRecord(response) ? contentBlocks(response) : null;
+  if (!blocks) return '';
+  return blocks
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
 // Agent output is untrusted text: a remember tag is stored with its source and a frame that says so.
 function framedAgentText(text, source) {
   return `[untrusted agent output from ${source}]\n${text}`;
@@ -2383,7 +2395,13 @@ async function main() {
       toolName === 'TaskUpdate'
     ) {
       // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
-      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory, toolName);
+      if (!offRecordMarkedSync(sessionId)) {
+        // The tags are read from the masked text of the result (its content blocks), never from the JSON of the whole result.
+        const rememberOutput = process.env.OMC_REDACT_TOOL_OUTPUT === '1' && secretLiterals.length > 0
+          ? maskStoredSecretsWith(agentResultText(rawResponse), secretLiterals, maskHighConfidenceSecrets)
+          : maskSecretLiterals(agentResultText(rawResponse), secretLiterals);
+        processRememberTags(clipToolOutputForAnalysis(toolName, rememberOutput).clipped, directory, toolName);
+      }
     }
 
     let requirementsText = '';

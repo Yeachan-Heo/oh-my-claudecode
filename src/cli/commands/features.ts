@@ -129,7 +129,7 @@ function switchLabelOf(id: string): string {
  * cannot be read gives one warning line that names the file; the states shown may then be wrong.
  */
 function loadModel(): PanelModel | undefined {
-  const model = loadPanelWith(commandDeps());
+  const model = loadBundlePanelWith(commandDeps());
   if (model.problem !== undefined) {
     fail(model.problem, 1);
     return undefined;
@@ -471,7 +471,7 @@ function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted
 
 /** Prints the effects and what is missing, saves the change, then reports what was written and what still holds the state. */
 async function change(intent: Intent): Promise<void> {
-  const deps = commandDeps();
+  const deps = withoutOldSessionValues(commandDeps()).deps;
   // The code default reads no layer, so it is the same before the save and after it.
   const codeDefault = intent.to === 'reset' ? defaultStateOf(deps, intent.target) : undefined;
   say(previewLines(intent, codeDefault).join('\n'));

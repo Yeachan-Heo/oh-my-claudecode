@@ -74,21 +74,31 @@ function sourcesFor(from: MigrationSource, scope: MigrationScope, projectRoot: s
     : { prompts: null, skills: null };
 }
 
+/** Whether the path is a symbolic link. A path that does not exist, or cannot be read, is not one. */
+function isSymbolicLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /**
- * A conflict is a target file that already exists with different bytes. A target
- * with the same bytes is skipped; a target that is missing is added.
+ * The writes a target still needs. A file with the same bytes is not written. A file that is missing is added; a file with different
+ * bytes is a conflict. The action is 'conflict' when any file differs, 'add' when the rest are missing, and 'skip-identical' when none
+ * is left to write.
  */
-function compare(writes: MigrationFileWrite[]): 'add' | 'skip-identical' | 'conflict' {
-  let missing = false;
+function pendingWrites(writes: MigrationFileWrite[]): { action: 'add' | 'skip-identical' | 'conflict'; pending: MigrationFileWrite[] } {
+  const pending: MigrationFileWrite[] = [];
+  let differs = false;
   for (const write of writes) {
     const current = readBytesOrNull(write.path);
-    if (current === null) {
-      missing = true;
-    } else if (!current.equals(write.content)) {
-      return 'conflict';
-    }
+    if (current !== null && current.equals(write.content)) continue;
+    pending.push(write);
+    if (current !== null) differs = true;
   }
-  return missing ? 'add' : 'skip-identical';
+  if (pending.length === 0) return { action: 'skip-identical', pending };
+  return { action: differs ? 'conflict' : 'add', pending };
 }
 
 export function fileItem(
@@ -97,7 +107,11 @@ export function fileItem(
   target: string,
   writes: MigrationFileWrite[],
 ): MigrationItem {
-  const action = compare(writes);
+  // A rewrite would replace a symbolic link with a copy, so a link is left as it is, as for CLAUDE.md.
+  if (writes.some(write => isSymbolicLink(write.path))) {
+    return { ...base, name, target, action: 'skip-symlink', reason: 'the target is a symbolic link and is not rewritten' };
+  }
+  const { action, pending } = pendingWrites(writes);
   const reason = action === 'conflict' ? 'a file with this name exists and differs' : undefined;
   return {
     ...base,
@@ -105,7 +119,7 @@ export function fileItem(
     target,
     action,
     ...(reason ? { reason } : {}),
-    ...(action === 'skip-identical' ? {} : { writes }),
+    ...(action === 'skip-identical' ? {} : { writes: pending }),
   };
 }
 

@@ -1215,6 +1215,33 @@ describe('omc features', () => {
     });
   });
 
+  describe('a Claude Code session that holds an earlier value', () => {
+    it('a disable after the session started with the value of settings.json shows the new state in its result, list and show', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_TELEGRAM: '1' } }));
+      // The session started with the value of settings.json in its environment; the loader did not record it.
+      process.env.CLAUDECODE = '1';
+      process.env.OMC_TELEGRAM = '1';
+
+      await run('disable', 'telegram');
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '0' } });
+      const result = stdout.join('\n');
+      expect(result).toContain('telegram: saved to settings.json: OMC_TELEGRAM=0.');
+      expect(result).not.toContain('(the shell)');
+      expect(result).not.toContain('because of');
+
+      stdout = [];
+      await run('list');
+      expect(stdout.join('\n')).toMatch(/^telegram\s+off\s/m);
+
+      stdout = [];
+      await run('show', 'telegram');
+      expect(stdout.join('\n')).toContain('State: off, from settings.json');
+
+      expect(await stateNow('telegram')).toBe('off');
+    });
+  });
+
   describe('a mode that was asked for', () => {
     it('enable with a mode warns when the shell keeps another mode on, and names the source', async () => {
       const sample = modeSample();

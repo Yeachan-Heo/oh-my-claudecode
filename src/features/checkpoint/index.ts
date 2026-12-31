@@ -1065,8 +1065,9 @@ function pruneWorkEntries(repo: Repo, saved?: string): number {
 
 /**
  * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
- * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
- * under the label. The alias is set by the first call of the turn only. Returns the checkpoint id the turn points to.
+ * point, provided the next pruning keeps that point (see survivesPruning): the turn's alias names that point, which holds the
+ * state the turn started from. Otherwise the point is written under the label. The alias is set by the first call of the turn
+ * only. Returns the checkpoint id the turn points to.
  */
 export function recordTurnPoint(
   cwd: string,
@@ -1079,14 +1080,28 @@ export function recordTurnPoint(
     throw new CheckpointError(`invalid session "${session}" or turn ${turn}`);
   }
   const { repo, exclude, tree } = automaticTree(cwd, label, options);
-  const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
+  const listed = listRefs(repo);
+  const sessionPoints = listed.filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
   const newest = sessionPoints[sessionPoints.length - 1];
-  const point = newest?.tree === tree
+  const point = newest !== undefined && newest.tree === tree && survivesPruning(listed, newest)
     ? newest.sha
     : snapshotCommit(repo, label, { exclude, tree });
   const alias = `${TURN_PREFIX}${session}/${turn}`;
   if (!refExists(repo, alias)) git(repo, ["update-ref", alias, point]);
   return point.slice(0, 12);
+}
+
+/**
+ * Whether the next pruning keeps an automatic point: it lies in the newer half of the kept auto points and is younger than half the
+ * age limit, the bounds recordWorkPoint reuses by. A point outside them can be removed right after a turn names it, and the turn's
+ * alias would then point to nothing.
+ */
+function survivesPruning(listed: readonly RefEntry[], entry: RefEntry): boolean {
+  const { keep, maxAgeMs } = autoCheckpointLimits();
+  // The prefix pruneCheckpoints is called with by the automatic point hook.
+  const auto = listed.filter((candidate) => candidate.label.startsWith("auto "));
+  const newerHalf = auto.slice(Math.max(0, auto.length - Math.floor(keep / 2)));
+  return newerHalf.some((candidate) => candidate.ref === entry.ref) && Date.parse(entry.createdAt) > Date.now() - maxAgeMs / 2;
 }
 
 export interface CheckpointEntry {

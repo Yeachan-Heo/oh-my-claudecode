@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -228,6 +229,22 @@ describe('skill-router on-demand catalog', () => {
     const rejected = spawnSync(process.execPath, [ROUTER_SCRIPT, 'launch'], { encoding: 'utf8' });
     expect(rejected.status).toBe(1);
     expect(rejected.stderr).toContain('Unknown on-demand skill');
+  });
+
+  // Creating a symlink needs a privilege Windows runners do not grant by default.
+  it.skipIf(process.platform === 'win32')('resolves a skill when started through a symlink to resolve.mjs', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-skill-router-link-'));
+    try {
+      const link = join(dir, 'resolve.mjs');
+      symlinkSync(ROUTER_SCRIPT, link);
+
+      const result = spawnSync(process.execPath, [link, 'visual-verdict'], { encoding: 'utf8' });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe(join(SKILLS_DIR, 'visual-verdict', 'SKILL.md'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

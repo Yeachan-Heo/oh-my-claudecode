@@ -2785,13 +2785,19 @@ async function main() {
     // inject as before.
     // The rules the injectors already put into the context (the injected-rules state) are gone with the compaction too: clear it,
     // or Cursor and Copilot rules are never injected again in this session.
+    // The README and AGENTS files the directory injector put into the context are gone too: clear the main session's record.
+    // Subagent records (<session>.<agent>.json) stay, because compacting the main session does not clear a subagent's context.
     if (data.source === 'compact' && sessionId) {
       try {
         const { clearInstructionsLoaded, clearInjectedRules } = await import(
           pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'index.js')).href
         );
+        const { saveInjectedPaths } = await import(
+          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'directory-readme-injector', 'index.js')).href
+        );
         clearInstructionsLoaded(sessionId);
         clearInjectedRules(sessionId);
+        saveInjectedPaths(sessionId, new Set());
       } catch {
         // No dist build: the journal writer and the injectors need the same build, so there is nothing to clear.
       }

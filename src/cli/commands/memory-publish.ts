@@ -5,6 +5,7 @@
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { listPages, readPage } from '../../hooks/wiki/storage.js';
+import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
 import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
@@ -15,8 +16,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state. */
 function projectRootOf(project: string | undefined): string {
-  return resolve(project ?? process.cwd());
+  return resolveToWorktreeRoot(resolve(project ?? process.cwd()));
 }
 
 export interface MemoryPublishObsidianOptions {
@@ -38,9 +40,16 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
     const source = options.source;
     const projectName = project.split(/[\\/]/).filter(Boolean).pop() ?? project;
     const projectFolder = projectSegment(project);
-    const pagesOf = (names: string[]): ObsidianPage[] => names.flatMap(name => {
+    // skipUnreadable: a page without readable frontmatter is left out with a warning; otherwise it fails the call.
+    const pagesOf = (names: string[], skipUnreadable: boolean): ObsidianPage[] => names.flatMap(name => {
       const page = readPage(project, name);
-      if (page === null) throw new Error(`no readable wiki page ${name}`);
+      if (page === null) {
+        if (skipUnreadable) {
+          console.error(`skipped ${name}: it has no readable frontmatter`);
+          return [];
+        }
+        throw new Error(`no readable wiki page ${name}`);
+      }
       const note = outwardEntry(project, {
         key: page.filename,
         title: page.frontmatter.title,
@@ -58,8 +67,8 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
       return [note];
     });
     const result: ObsidianPublishResult = { created: [], skipped: [] };
-    const publish = (names: string[]): void => {
-      const pages = pagesOf(names);
+    const publish = (names: string[], skipUnreadable: boolean): void => {
+      const pages = pagesOf(names, skipUnreadable);
       if (pages.length === 0) return;
       const part = publishObsidianPages(vault, source, pages);
       result.created.push(...part.created);
@@ -69,13 +78,13 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
       // Without --pages every page of the project is published, in batches of the most one call takes.
       const names = listPages(project);
       if (names.length === 0) throw new Error('the project has no wiki pages to publish');
-      for (let start = 0; start < names.length; start += OBSIDIAN_MAX_PAGES) publish(names.slice(start, start + OBSIDIAN_MAX_PAGES));
+      for (let start = 0; start < names.length; start += OBSIDIAN_MAX_PAGES) publish(names.slice(start, start + OBSIDIAN_MAX_PAGES), true);
     } else {
       const names = options.pages.split(',').map(name => name.trim()).filter(Boolean);
       if (names.length < 1 || names.length > OBSIDIAN_MAX_PAGES) {
         throw new Error(`publish 1 to ${OBSIDIAN_MAX_PAGES} pages per call (got ${names.length})`);
       }
-      publish(names);
+      publish(names, false);
     }
     console.log(JSON.stringify(result));
     return 0;
