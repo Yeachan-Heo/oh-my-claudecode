@@ -442,6 +442,8 @@ export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, 
     const current = await readRevisionedTeamConfig(teamName, cwd);
     if (!current || Date.parse(current.config.all_dead_recovery?.deadline_at ?? '') !== deadlineAt
       || Date.now() < deadlineAt || current.config.lifecycle_state === 'shutting_down' || current.config.lifecycle_state === 'stopped') return false;
+    // The team may have started sleeping after the monitor read its evidence; its stopped workers are parked on purpose, not dead.
+    if (current.config.sleep !== undefined) return false;
     if (hasPendingRecoveryAdmissionBeforeDeadline(teamName, cwd, deadlineAt, normalized)
       || hasPendingRecoveryIntentBeforeDeadline(teamName, cwd, deadlineAt, normalized)) return false;
     const nextRevision = current.stateRevision + 1;

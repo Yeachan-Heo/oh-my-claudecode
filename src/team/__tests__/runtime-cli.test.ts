@@ -1016,6 +1016,22 @@ describe('runtime-cli recovery intent cleanup', () => {
     ] as never, true)).toBe('all_dead');
   });
 
+  it('does not let workers stopped on purpose vote in all-dead evidence', () => {
+    const refresh = { authoritativePaneIds: ['%worker-1', '%worker-2'], allWorkerPaneIdsKnown: true };
+    expect(classifyAllDeadRecoveryEvidence(refresh, [
+      { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },
+      { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },
+    ] as never, true)).toBe('clear');
+    expect(classifyAllDeadRecoveryEvidence(refresh, [
+      { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },
+      { liveness: 'dead', providerLiveness: 'dead' },
+    ] as never, true)).toBe('all_dead');
+    expect(classifyAllDeadRecoveryEvidence(refresh, [
+      { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },
+      { liveness: 'alive', providerLiveness: 'alive' },
+    ] as never, true)).toBe('alive');
+  });
+
   it('suspends expired all-dead terminalization for a valid predeadline recovery intent', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-grace-pending-intent-'));
     try {
@@ -1345,6 +1361,24 @@ describe('runtime-cli recovery intent cleanup', () => {
       expect(hasPendingRecoveryAdmissionBeforeDeadline('intent-team', cwd, deadline, INSTANCE_ID)).toBe(false);
       await expect(fenceAllDeadRecoveryExpiry('intent-team', cwd, deadline, INSTANCE_ID)).resolves.toBe(true);
       expect(JSON.parse(readFileSync(configPath, 'utf8')).lifecycle_state).toBe('shutting_down');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('does not expire all-dead recovery of a team that started sleeping after its monitor read', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-grace-sleeping-team-'));
+    try {
+      const deadline = Date.now() - 60_000;
+      const configPath = await seedExpiredAllDeadGrace(cwd, deadline);
+      const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      const stamp = new Date(deadline - 1_000).toISOString();
+      config.sleep = { phase: 'asleep', reason: 'user', owner: { pid: 4242, process_started_at: 'start-a' },
+        requested_at: stamp, updated_at: stamp };
+      writeFileSync(configPath, JSON.stringify(config));
+
+      await expect(fenceAllDeadRecoveryExpiry('intent-team', cwd, deadline, INSTANCE_ID)).resolves.toBe(false);
+      expect(JSON.parse(readFileSync(configPath, 'utf8')).lifecycle_state).toBe('active');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
