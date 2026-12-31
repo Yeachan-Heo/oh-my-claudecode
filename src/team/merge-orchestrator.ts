@@ -1043,17 +1043,21 @@ export async function startMergeOrchestrator(
   function droppedLeaderCommit(tips: WorkerTips): string | undefined {
     const { workerSha, leaderSha } = tips;
     const { repoRoot } = config;
-    return formerLeaderTips(tips).find((tip) => {
+    const formerTips = formerLeaderTips(tips);
+    return formerTips.find((tip) => {
       const bases = mergeBases(tip, leaderSha);
       if (bases.length === 0) return true;
       const missing = gitOutput(repoRoot, 'rev-list', '--parents', tip, `^${leaderSha}`).split('\n').filter(Boolean)
         .map((line) => line.split(' ') as [string, string?])
         .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
       const workerBases = mergeBases(workerSha, leaderSha);
+      const ownCommits = (): string[] => gitOutput(
+        repoRoot, 'rev-list', '--no-merges', '--min-parents=1', workerSha, `^${leaderSha}`, ...formerTips.map((sha) => `^${sha}`),
+      ).split('\n').filter(Boolean);
       // The worker can have kept what one commit removed although a later one restored it, which the result does not show.
       const keepsRemoval = (sha: string, parent: string): boolean => (
         (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha) === 'altered')
-          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha))
+          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha, ownCommits()))
       );
       if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
         // The leader has the result again. Text that one of these commits added and a later one removed is not in that
