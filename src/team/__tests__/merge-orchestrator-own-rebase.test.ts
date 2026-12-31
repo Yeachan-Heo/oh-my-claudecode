@@ -332,6 +332,29 @@ describe('worker rebases between two owners', () => {
     expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
+  it.each([
+    ['runs reset --hard HEAD', false, true],
+    ['stashes its edits', false, true],
+    ['runs reset --hard HEAD and then resets to a dropped leader commit', true, false],
+  ])('after amending an unmerged saved tip, handles a worker that %s', async (name, takesDropped, merges) => {
+    const { repoRoot, base, worker, config } = await setup(`amend-noop-${randomUUID().slice(0, 12)}`);
+    await fixture.commitFile(worker.name, 'worker.txt', 'saved\n');
+    await saveUnmergedTip(config, worker.name, base);
+    amendsWorkerTip(worker, 'amended');
+    if (name === 'stashes its edits') {
+      writeFileSync(join(worker.worktreePath, 'worker.txt'), 'unfinished\n');
+      git(worker.worktreePath, 'stash', '-q');
+    } else {
+      git(worker.worktreePath, 'reset', '-q', '--hard', 'HEAD');
+    }
+    if (takesDropped) takeDroppedCommit(repoRoot, base, worker.worktreePath, 'reset', '-q', '--hard');
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    const { unmerged } = await runSuccessor(config, worker.name, base);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(isAncestorOfLeader(tip)).toBe(merges);
+    expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it('merges a worker whose rebase ran reset --soft on its own commits', async () => {
     const { repoRoot, worker, config } = await setup(`exec-own-${randomUUID().slice(0, 12)}`);
     const saved = await integrate(config, worker);

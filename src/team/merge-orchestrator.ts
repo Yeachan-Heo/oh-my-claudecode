@@ -1779,9 +1779,9 @@ export async function startMergeOrchestrator(
 
   /**
    * Whether a reset, checkout or merge brought the worker branch a commit that is neither its own nor in the leader. It
-   * can be a leader commit that was dropped since. The target of a rebase
-   * is judged elsewhere, but its exec steps can move HEAD as well, and that counts for the worker branch once the rebase
-   * finishes there. A later return to an own or current commit discards it again.
+   * can be a leader commit that was dropped since. The target of a rebase is judged elsewhere, but its exec steps can
+   * move HEAD as well, and that counts for the worker branch once the rebase finishes there. A later return to an own or
+   * current commit discards it again.
    */
   function movedOntoUnknownCommit(entries: HeadReflogEntry[], originalSha: string, leaderSha: string, workerBranch: string): boolean {
     const own = [originalSha];
@@ -1856,8 +1856,8 @@ export async function startMergeOrchestrator(
     for (; index < entries.length; index += 1) {
       const entry = entries[index]!;
       if (entry.oldSha !== cursor) return false;
-      // `git stash` records a reset that leaves HEAD where it was.
-      if (rebasesChecked && entry.oldSha === entry.newSha) continue;
+      // `git stash` and `git reset --hard HEAD` record a reset that leaves HEAD where it was.
+      if (entry.oldSha === entry.newSha) continue;
       const rebased = rebasesChecked && !['none', 'ambiguous', 'reset'].includes(parseRebaseReflogPhase(entry.message));
       if (!rebased && !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
       if (entry.message.startsWith('commit (amend):') && isMergeCommit(entry.oldSha)) return false;
