@@ -840,6 +840,22 @@ const group: GroupFile = {
   settings: [
     {
       kind: 'option',
+      name: 'OMC_GIT_NO_PROMPTS',
+      feature: 'git-guardrails',
+      title: 'Git and ssh fail instead of asking',
+      summary: 'Git and ssh fail at once instead of asking for a password. Your own askpass program may still open.',
+      switch: { kind: 'env', env: 'OMC_GIT_NO_PROMPTS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'In the session shell and in team workers, git and ssh fail at once instead of asking for a password, except through your own askpass program. GPG signing is not covered, and OpenSSH older than 8.4 may still ask in the terminal.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
       title: 'Mask more keys in notifications',

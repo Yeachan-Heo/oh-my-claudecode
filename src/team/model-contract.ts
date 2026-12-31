@@ -17,12 +17,14 @@ import {
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
+import { NO_PROMPT_PAIRS, noPromptDefaults } from '../../scripts/lib/non-interactive-env.mjs';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
   buildContainerRemoveArgv,
   buildContainerRunArgv,
   containerNameFor,
+  containerNoPromptEnv,
   containerRuntimeOfBinary,
   containerRuntimeOfDescriptor,
   readContainerTeamConfig,
@@ -930,6 +932,7 @@ function buildContainerWorkerLaunchDescriptor(
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
+    env: containerNoPromptEnv(env, containerConfig.envNames),
     ...(containerConfig.network ? { network: containerConfig.network } : {}),
     uid,
     gid,
@@ -1003,6 +1006,9 @@ export function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunch
     .map((part) => `'${part.replace(/'/g, `'\"'\"'`)}'`)
     .join(' ');
 }
+
+// The git and ssh prompt settings the leader may hold (CLAUDE_ENV_FILE, see scripts/lib/non-interactive-env.mjs). Copied to the worker only with OMC_GIT_NO_PROMPTS=1.
+const NO_PROMPT_ENV_NAMES = NO_PROMPT_PAIRS.map(([name]) => name);
 
 const WORKER_MODEL_ENV_ALLOWLIST = [
   'OMC_STATE_DIR',
@@ -1103,6 +1109,19 @@ export function getWorkerEnv(
   }
   if (env.OMC_AUTO_CHECKPOINT === '0') {
     workerEnv.OMC_AUTO_CHECKPOINT = '0';
+  }
+  // With OMC_GIT_NO_PROMPTS=1 the worker's git and ssh do not wait for a person. The leader's own values are copied, even empty ones, and
+  // noPromptDefaults adds the rest. Without the flag the worker gets none of these names, as before.
+  if (env.OMC_GIT_NO_PROMPTS === '1') {
+    for (const key of NO_PROMPT_ENV_NAMES) {
+      const value = env[key];
+      if (typeof value === 'string') {
+        workerEnv[key] = value;
+      }
+    }
+    for (const [key, value] of noPromptDefaults(env)) {
+      workerEnv[key] = value;
+    }
   }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
