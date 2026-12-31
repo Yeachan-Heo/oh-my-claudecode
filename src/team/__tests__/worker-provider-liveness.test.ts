@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,8 @@ import * as processUtils from '../../platform/process-utils.js';
 
 const TEAM = 'liveness-team';
 const INSTANCE_ID = '44444444-4444-4444-8444-444444444444';
+const CURRENT_BOOT_ID = '11111111-1111-4111-8111-111111111111';
+const EARLIER_BOOT_ID = '22222222-2222-4222-8222-222222222222';
 
 let cwd = '';
 let restoreEnv: (() => void) | undefined;
@@ -120,14 +123,10 @@ describe('getWorkerProviderLiveness', () => {
       .resolves.toBe('unknown');
   });
 
-  it('proves a reused provider pid dead from an earlier boot before reporting liveness', async () => {
+  it('proves a reused provider pid dead from an earlier boot only with a changed boot id', async () => {
     const attempt = await acceptedAttempt();
     const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
-    const currentIdentity = await processUtils.getProcessStartIdentity(process.pid);
-    expect(currentIdentity).toBeTruthy();
-    const reusedIdentity = currentIdentity!.startsWith('ticks:')
-      ? `ticks:${BigInt(currentIdentity!.slice('ticks:'.length)) + 1n}`
-      : String(BigInt(currentIdentity!) + 1n);
+    const reusedIdentity = await reusedIdentityOfCurrentProcess();
     const nowBoot = hostBootNow();
     await writeFile(attempt.startedPath, JSON.stringify({
       ...expected, kind: 'worker_launch_provider_started', pid: process.pid,
@@ -137,25 +136,32 @@ describe('getWorkerProviderLiveness', () => {
 
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id)))
       .resolves.toBe('unknown');
+    // A pre-boot wall-clock reading without a launch-bound boot id is not reboot evidence.
+    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+      earlierBoot: true,
+    })).resolves.toBe('unknown');
+    await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+      .rejects.toMatchObject({ code: 'ENOENT' });
     if (process.platform === 'win32') {
       // Windows proves a restart only with boot ids on both sides; this start record has none, so nothing is proven.
-      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-        earlierBoot: { currentBootTime: nowBoot.boot_time },
-      }))
-        .resolves.toBe('unknown');
-      await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
-        .rejects.toMatchObject({ code: 'ENOENT' });
       return;
     }
-    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time },
-    }))
-      .resolves.toBe('dead');
-    await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
-      .resolves.toContain('"reason":"previous_boot"');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    try {
+      await writeFile(attempt.startedPath, JSON.stringify({
+        ...JSON.parse(await readFile(attempt.startedPath, 'utf8')), boot_id: EARLIER_BOOT_ID,
+      }));
+      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+        earlierBoot: true,
+      })).resolves.toBe('dead');
+      await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+        .resolves.toContain('"reason":"previous_boot"');
+    } finally {
+      bootSpy.mockRestore();
+    }
   });
 
-  it('never proves a live provider dead, even when it started before the boot time', async () => {
+  it('never proves a live provider dead, even when its boot id changed', async () => {
     const attempt = await acceptedAttempt();
     const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
     const currentIdentity = await processUtils.getProcessStartIdentity(process.pid);
@@ -164,13 +170,16 @@ describe('getWorkerProviderLiveness', () => {
     await writeFile(attempt.startedPath, JSON.stringify({
       ...expected, kind: 'worker_launch_provider_started', pid: process.pid,
       process_start_identity: currentIdentity, process_group_id: 999_999,
-      written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
+      boot_id: EARLIER_BOOT_ID, written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
     }));
-
-    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time },
-    }))
-      .resolves.toBe('alive');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    try {
+      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+        earlierBoot: true,
+      })).resolves.toBe('alive');
+    } finally {
+      bootSpy.mockRestore();
+    }
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
   });
@@ -191,7 +200,7 @@ describe('getWorkerProviderLiveness', () => {
     }));
 
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: shifted.boot_time },
+      earlierBoot: true,
     }))
       .resolves.toBe('alive');
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
@@ -201,26 +210,24 @@ describe('getWorkerProviderLiveness', () => {
   it('proves nothing from an earlier boot while the recorded identity is inconclusive', async () => {
     const attempt = await acceptedAttempt();
     const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
-    const currentIdentity = await processUtils.getProcessStartIdentity(process.pid);
-    expect(currentIdentity).toBeTruthy();
-    const reusedIdentity = currentIdentity!.startsWith('ticks:')
-      ? `ticks:${BigInt(currentIdentity!.slice('ticks:'.length)) + 1n}`
-      : String(BigInt(currentIdentity!) + 1n);
+    const usedIdentity = await reusedIdentityOfCurrentProcess();
     const nowBoot = hostBootNow();
     await writeFile(attempt.startedPath, JSON.stringify({
       ...expected, kind: 'worker_launch_provider_started', pid: process.pid,
-      process_start_identity: reusedIdentity, process_group_id: 999_999,
-      written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
+      process_start_identity: usedIdentity, process_group_id: 999_999,
+      boot_id: EARLIER_BOOT_ID, written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
     }));
 
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
     const identitySpy = vi.spyOn(processUtils, 'isProcessIdentityLive').mockResolvedValue('unknown');
     try {
       await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-        earlierBoot: { currentBootTime: nowBoot.boot_time },
+        earlierBoot: true,
       }))
         .resolves.toBe('unknown');
     } finally {
       identitySpy.mockRestore();
+      bootSpy.mockRestore();
     }
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
@@ -229,7 +236,7 @@ describe('getWorkerProviderLiveness', () => {
   it.runIf(process.platform !== 'win32').each([
     ['a dead provider', 999_999_999],
     ['a reused provider', process.pid],
-  ])('does not prove %s ended by an earlier boot when its start is after the boot time', async (_name, pid) => {
+  ])('does not prove %s ended by an earlier boot without a launch boot id', async (_name, pid) => {
     const attempt = await acceptedAttempt();
     const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
     const nowBoot = hostBootNow();
@@ -237,12 +244,16 @@ describe('getWorkerProviderLiveness', () => {
       ...expected, kind: 'worker_launch_provider_started', pid,
       process_start_identity: pid === process.pid ? await reusedIdentityOfCurrentProcess() : '1',
       process_group_id: 999_998,
-      written_at: new Date((nowBoot.boot_time + 600) * 1000).toISOString(),
+      written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
     }));
-
-    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time },
-    })).resolves.toBe(pid === process.pid ? 'unknown' : 'dead');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    try {
+      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+        earlierBoot: true,
+      })).resolves.toBe(pid === process.pid ? 'unknown' : 'dead');
+    } finally {
+      bootSpy.mockRestore();
+    }
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
     const cleanup = vi.fn(async () => true);
@@ -253,45 +264,64 @@ describe('getWorkerProviderLiveness', () => {
   });
 
   it.runIf(process.platform !== 'win32').each([
-    ['a dead provider with a missing start time', 999_999_999, undefined],
-    ['a dead provider with a malformed start time', 999_999_999, 'not-a-date'],
-    ['a reused provider with a missing start time', process.pid, undefined],
-    ['a reused provider with a malformed start time', process.pid, 'not-a-date'],
-  ])('does not prove %s ended by an earlier boot and keeps retirement refused', async (_name, pid, writtenAt) => {
+    ['the current boot id', CURRENT_BOOT_ID],
+    ['a malformed boot id', 'boot-earlier'],
+  ])('does not prove a dead provider ended by an earlier boot with %s', async (_name, bootId) => {
     const attempt = await acceptedAttempt();
     const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
     const nowBoot = hostBootNow();
     await writeFile(attempt.startedPath, JSON.stringify({
-      ...expected, kind: 'worker_launch_provider_started', pid,
-      process_start_identity: pid === process.pid ? await reusedIdentityOfCurrentProcess() : '1',
-      process_group_id: 999_998,
-      written_at: writtenAt,
+      ...expected, kind: 'worker_launch_provider_started', pid: 999_999_999, process_start_identity: '1',
+      process_group_id: 999_998, boot_id: bootId,
+      written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
     }));
-
-    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time },
-    })).resolves.toBe('unknown');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    try {
+      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+        earlierBoot: true,
+      })).resolves.toBe('dead');
+    } finally {
+      bootSpy.mockRestore();
+    }
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
     const cleanup = vi.fn(async () => true);
     await expect(retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'ended_by_reboot', cleanup))
       .resolves.toBe(false);
     expect(cleanup).not.toHaveBeenCalled();
-    expect(processUtils.isProcessAlive(pid)).toBe(pid === process.pid);
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses a start receipt bound to another launch during earlier-boot liveness', async () => {
+    const attempt = await acceptedAttempt();
+    const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    const nowBoot = hostBootNow();
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    try {
+      await writeFile(attempt.startedPath, JSON.stringify({
+        ...expected, nonce: randomUUID(), kind: 'worker_launch_provider_started', pid: process.pid,
+        process_start_identity: await reusedIdentityOfCurrentProcess(), process_group_id: 999_999,
+        boot_id: EARLIER_BOOT_ID, written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
+      }));
+      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+        earlierBoot: true,
+      })).resolves.toBe('unknown');
+      await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      bootSpy.mockRestore();
+    }
   });
 
   it.runIf(process.platform === 'linux').each([
-    ['the current boot id', '11111111-1111-4111-8111-111111111111'],
+    ['the current boot id', CURRENT_BOOT_ID],
     ['no boot id', undefined],
     ['a malformed boot id', 'boot-earlier'],
-  ])('does not let a forward clock step grant previous-boot cleanup to a launch with %s', async (_name, bootId) => {
+  ])('never grants previous-boot cleanup to a launch with %s', async (_name, bootId) => {
     const attempt = await acceptedAttempt();
     const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
     const groupId = await spawnGroupWithLiveChild();
-    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('11111111-1111-4111-8111-111111111111');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
     try {
-      // The provider launched now, then the wall clock stepped forward: its start looks pre-boot to the clock check.
-      const steppedBootTime = Math.floor(Date.now() / 1000) + 3_600;
       await writeFile(attempt.startedPath, JSON.stringify({
         ...expected, kind: 'worker_launch_provider_started', pid: groupId, process_start_identity: '1',
         process_group_id: groupId,
@@ -300,7 +330,7 @@ describe('getWorkerProviderLiveness', () => {
       }));
 
       await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-        earlierBoot: { currentBootTime: steppedBootTime },
+        earlierBoot: true,
       })).resolves.toBe('dead');
       await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
         .rejects.toMatchObject({ code: 'ENOENT' });

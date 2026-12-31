@@ -14,9 +14,8 @@ export type ProviderLivenessWorker = Pick<
 export interface WorkerProviderLivenessOptions {
   /**
    * The team's recorded host predates the current boot, so a recorded provider may have ended with that restart.
-   * `currentBootTime` is epoch seconds; a provider start recorded after it is not proven ended by that boot.
    */
-  earlierBoot?: { currentBootTime: number };
+  earlierBoot?: boolean;
 }
 
 /**
@@ -49,7 +48,7 @@ export async function getWorkerProviderLiveness(
     });
     if (!attempt) return 'unknown';
     if (options.earlierBoot) {
-      await recordWorkerLaunchEndedByReboot(attempt, { bootTime: options.earlierBoot.currentBootTime });
+      await recordWorkerLaunchEndedByReboot(attempt);
     }
     return await observeWorkerLaunchProvider(attempt);
   } catch {

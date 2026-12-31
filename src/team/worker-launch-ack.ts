@@ -1944,18 +1944,15 @@ function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string 
  * Records that the provider of this attempt ended with an earlier boot of the machine: its termination proof is written without any signal,
  * because the process of the record is gone or its pid may belong to another process now. Call it only after isTeamFromEarlierBoot has
  * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat.
- * The boot id in the provider start record decides first, and only when both it and the current boot id are known. Equal ids mean the
- * provider runs in this boot: nothing is written. Different ids prove the restart, so the clock and the process group are not checked, and
- * the identity alone decides: a live or inconclusive identity writes nothing.
- * Without both boot ids the clock decides: the start must predate `bootTime`, a live or inconclusive identity writes nothing, and on POSIX
- * the recorded process group must be absent, since a live child in it means cleanup is not verified and a group that cannot be checked is
- * not absence. On Windows the clock alone is not proof, so without both boot ids nothing is written.
- * Returns false when there is no start record or no process group in it, the boot ids are equal, the identity is live or inconclusive,
- * the process group is present or unverifiable, a Windows record lacks a boot id, or the proof cannot be written.
+ * Only a valid boot id stored with the provider start and a different valid boot id of this boot prove the restart: a clock reading is
+ * not boot evidence (it can be corrected, and a detached descendant outlives a recorded process group that appears absent). Equal ids,
+ * a missing or malformed id on either side, and a platform without boot ids write nothing. The identity decides the rest: a live or
+ * inconclusive identity writes nothing, only a dead or reused pid ended.
+ * Returns false when there is no start record or no process group in it, the boot ids do not prove a restart, the identity is live or
+ * inconclusive, or the proof cannot be written.
  */
 export async function recordWorkerLaunchEndedByReboot(
   attempt: WorkerLaunchAttempt,
-  options: { bootTime?: number } = {},
 ): Promise<boolean> {
   const currentBootId = readBootId();
   try {
@@ -1969,19 +1966,10 @@ export async function recordWorkerLaunchEndedByReboot(
         || !isValidProcessStartIdentity(record.process_start_identity)) return false;
       if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
       const recordedBootId = recordedBootIdOf(record);
-      if (recordedBootId !== undefined && recordedBootId === currentBootId) return false;
-      const restarted = recordedBootId !== undefined && currentBootId !== null;
-      if (process.platform === 'win32' && !restarted) return false;
-      if (!restarted && options.bootTime !== undefined) {
-        const writtenAt = typeof record.written_at === 'string' ? Date.parse(record.written_at) : NaN;
-        // A provider started after this boot cannot have been ended by it; only pre-boot starts are proven here.
-        if (!Number.isFinite(writtenAt) || writtenAt / 1000 > options.bootTime) return false;
-      }
-      // A live process with the recorded identity is still the provider, whatever the clock says; only a dead or reused pid ended.
+      if (recordedBootId === undefined || currentBootId === null || recordedBootId === currentBootId) return false;
+      // A live process with the recorded identity is still the provider, whatever the boot ids say; only a dead or reused pid ended.
       const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
       if (liveness !== 'dead' && liveness !== 'mismatch') return false;
-      // A dead or reused pid does not prove the provider tree is gone while a child still lives in its recorded process group.
-      if (process.platform !== 'win32' && !restarted && !isProcessGroupAbsent(record.process_group_id)) return false;
       return await publishWorkerLaunchTerminationComplete(
         `${attempt.startedPath}.termination-complete`,
         attempt,
