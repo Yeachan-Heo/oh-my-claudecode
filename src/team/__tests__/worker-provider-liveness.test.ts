@@ -8,6 +8,8 @@ import {
   type WorkerLaunchAttempt,
 } from '../worker-launch-ack.js';
 import { getWorkerProviderLiveness } from '../worker-provider-liveness.js';
+import { hostBootNow } from '../host-boot.js';
+import { getProcessStartIdentity } from '../../platform/process-utils.js';
 
 const TEAM = 'liveness-team';
 const INSTANCE_ID = '44444444-4444-4444-8444-444444444444';
@@ -91,6 +93,51 @@ describe('getWorkerProviderLiveness', () => {
 
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id)))
       .resolves.toBe('unknown');
+  });
+
+  it('proves a reused provider pid dead from an earlier boot before reporting liveness', async () => {
+    const attempt = await acceptedAttempt();
+    const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    const currentIdentity = await getProcessStartIdentity(process.pid);
+    expect(currentIdentity).toBeTruthy();
+    const reusedIdentity = currentIdentity!.startsWith('ticks:')
+      ? `ticks:${BigInt(currentIdentity!.slice('ticks:'.length)) + 1n}`
+      : String(BigInt(currentIdentity!) + 1n);
+    const nowBoot = hostBootNow();
+    await writeFile(attempt.startedPath, JSON.stringify({
+      ...expected, kind: 'worker_launch_provider_started', pid: process.pid,
+      process_start_identity: reusedIdentity, process_group_id: 999_999,
+      written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
+    }));
+
+    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id)))
+      .resolves.toBe('unknown');
+    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+      fromEarlierBoot: true, currentBootTime: nowBoot.boot_time,
+    }))
+      .resolves.toBe('dead');
+    await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+      .resolves.toContain('"reason":"previous_boot"');
+  });
+
+  it('never proves a live provider dead from an earlier boot', async () => {
+    const attempt = await acceptedAttempt();
+    const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    const currentIdentity = await getProcessStartIdentity(process.pid);
+    expect(currentIdentity).toBeTruthy();
+    const nowBoot = hostBootNow();
+    await writeFile(attempt.startedPath, JSON.stringify({
+      ...expected, kind: 'worker_launch_provider_started', pid: process.pid,
+      process_start_identity: currentIdentity, process_group_id: 999_999,
+      written_at: new Date().toISOString(),
+    }));
+
+    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+      fromEarlierBoot: true, currentBootTime: nowBoot.boot_time,
+    }))
+      .resolves.toBe('alive');
+    await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+      .rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it.each([

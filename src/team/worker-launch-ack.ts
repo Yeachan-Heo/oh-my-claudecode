@@ -1936,7 +1936,10 @@ export async function terminateWorkerLaunchProvider(
  * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat. Returns false when there is no start record, no process
  * group in it, or the proof cannot be written.
  */
-export async function recordWorkerLaunchEndedByReboot(attempt: WorkerLaunchAttempt): Promise<boolean> {
+export async function recordWorkerLaunchEndedByReboot(
+  attempt: WorkerLaunchAttempt,
+  options: { bootTime?: number } = {},
+): Promise<boolean> {
   try {
     return await withFileLock(lockPathFor(attempt.currentPath), async () => {
       const started = await readJson(attempt.startedPath);
@@ -1947,6 +1950,11 @@ export async function recordWorkerLaunchEndedByReboot(attempt: WorkerLaunchAttem
         || !isPositiveProcessId(record.pid)
         || !isValidProcessStartIdentity(record.process_start_identity)) return false;
       if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
+      if (options.bootTime !== undefined) {
+        const writtenAt = typeof record.written_at === 'string' ? Date.parse(record.written_at) : NaN;
+        // A provider started after this boot cannot have been ended by it; only pre-boot starts are proven here.
+        if (!Number.isFinite(writtenAt) || writtenAt / 1000 > options.bootTime) return false;
+      }
       return await publishWorkerLaunchTerminationComplete(
         `${attempt.startedPath}.termination-complete`,
         attempt,
