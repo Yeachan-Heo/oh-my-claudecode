@@ -1422,6 +1422,42 @@ describe("sendSlackBot ambiguous 2xx replies", () => {
   });
 });
 
+describe("retry hint of a non-2xx reply", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const senders: Array<[NotificationPlatform, () => Promise<unknown>]> = [
+    ["discord", () => sendDiscord({ enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" }, basePayload)],
+    ["discord-bot", () => sendDiscordBot({ enabled: true, botToken: "test-token", channelId: "123" }, basePayload)],
+    ["slack", () => sendSlack({ enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" }, basePayload)],
+    ["slack-bot", () => sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload)],
+  ];
+  const text = (body: string) => async () => body;
+  const unreadable = async (): Promise<string> => {
+    throw new Error("body read failed");
+  };
+
+  describe.each(senders)("%s", (platform, send) => {
+    it.each([
+      ["429 with a Retry-After header", 429, { "Retry-After": "7" }, text(""), { delivered: "no", afterMs: 7000 }],
+      ["429 with a wait in the body", 429, { "Retry-After": "7" }, text('{"retry_after":1.5}'), { delivered: "no", afterMs: 1500 }],
+      ["401", 401, {}, text(""), { delivered: "no", refusedKey: true }],
+      ["500", 500, {}, text(""), { delivered: "unknown" }],
+      ["429 whose body cannot be read", 429, { "Retry-After": "7" }, unreadable, { delivered: "no", afterMs: 7000 }],
+      ["502 whose body cannot be read", 502, {}, unreadable, { delivered: "unknown" }],
+      ["403", 403, { "Retry-After": "7" }, text(""), undefined],
+    ])("reports %s", async (_name, status, headers, body, retry) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({ ok: false, status, headers: new Headers(headers as Record<string, string>), text: body }),
+      );
+
+      expect(await send()).toStrictEqual({ platform, success: false, error: `HTTP ${status}`, ...(retry ? { retry } : {}) });
+    });
+  });
+});
+
 describe("sendSlack input sanitization", () => {
   beforeEach(() => {
     vi.stubGlobal(
