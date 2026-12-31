@@ -230,6 +230,36 @@ describe('team api cleanup', () => {
     expect(shutdownTeamV2Mock).not.toHaveBeenCalled();
   });
 
+  it('reports a legacy config as unsupported cleanup, not as an invalid state, when a leader session id is set', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-api-cleanup-legacy-session-'));
+    restoreFixtureEnv = isolateFixtureRoot(cwd);
+    const teamName = 'cleanup-legacy-session';
+    const teamRoot = teamStatePath(cwd, teamName);
+    await writeJson(join(teamRoot, 'config.json'), {
+      name: teamName,
+      agentTypes: ['codex'],
+      tmuxSession: `${teamName}:0`,
+      workers: [],
+    });
+    await writeFile(join(teamRoot, 'orphan.txt'), 'stale', 'utf-8');
+    const previousSessionId = process.env.CLAUDE_SESSION_ID;
+    process.env.CLAUDE_SESSION_ID = '22222222-2222-4222-8222-222222222229';
+    try {
+      const result = await executeTeamApiOperation('cleanup', { team_name: teamName }, cwd);
+
+      expect(result.ok).toBe(false);
+      if (result.ok) throw new Error('expected legacy cleanup to preserve state');
+      expect(result.error.code).toBe('operation_failed');
+      expect(result.error.message).toContain('team_shutdown_preserved:config_cleanup_unsupported');
+      expect(result.error.message).not.toContain('invalid_persisted_state');
+    } finally {
+      if (previousSessionId === undefined) delete process.env.CLAUDE_SESSION_ID;
+      else process.env.CLAUDE_SESSION_ID = previousSessionId;
+    }
+    await expect(readFile(join(teamRoot, 'orphan.txt'), 'utf-8')).resolves.toBe('stale');
+    expect(shutdownTeamV2Mock).not.toHaveBeenCalled();
+  });
+
   it('preserves V2-shaped state when its immutable instance identity is missing', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-api-cleanup-missing-instance-'));
     restoreFixtureEnv = isolateFixtureRoot(cwd);
@@ -471,7 +501,7 @@ describe('team api leader writes after a takeover', () => {
       max_workers: 20,
       workers: [],
       created_at: new Date().toISOString(),
-      tmux_session: '',
+      tmux_session: 'leader-gate:0',
       next_task_id: 2,
       leader_pane_id: null,
       hud_pane_id: null,

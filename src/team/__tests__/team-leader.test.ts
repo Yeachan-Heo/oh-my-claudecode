@@ -4,7 +4,7 @@ import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { describeTeamLeader, leaderProcessOf, observeTeamLeader } from '../team-leader.js';
 import type { TeamConfig } from '../types.js';
 
-// Strict start identities exist on Linux and macOS only; elsewhere the identity tests have nothing to compare.
+// Strict start identities exist on Linux, macOS and Windows; where the probe cannot read one, the identity tests have nothing to compare.
 const hasIdentity = currentStrictProcessStartIdentity() !== null;
 
 /** The same identity format with a different last field: another incarnation of the same pid. */

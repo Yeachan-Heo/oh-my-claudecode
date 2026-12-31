@@ -18,7 +18,7 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, keepTeamsAfterRestart, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
-import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
+import { currentProcessStartIdentity, isValidStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 import { readPendingTransitionMarker, readTransitionMarkerText, releaseHandedOverPredecessors, teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot } from './team-leader-transition.js';
 import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
@@ -943,17 +943,48 @@ async function waitForTransitionMarkerChange(markerPath: string, before: string 
 
 type LeaderProcessReader = () => TeamLeaderProcess | undefined;
 
+/** The start identity of the host process; null when the probe fails. */
+type HostStartReader = () => string | null;
+
+/**
+ * The start identity of the host process. The first call reads it, bounded by PROCESS_START_PROBE_TIMEOUT_MS on Windows; later calls
+ * return that read, so one SessionStart probes the host once.
+ */
+function hostStartReader(hostPid: number): HostStartReader {
+  let read = false;
+  let identity: string | null = null;
+  return () => {
+    if (!read) {
+      identity = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
+      read = true;
+    }
+    return identity;
+  };
+}
+
 /**
  * The leader process of this SessionStart. The first call reads it and later calls return that read, so a SessionStart reads it at
- * most once, and only for a team it has a record to write. On Windows the probe is bounded by PROCESS_START_PROBE_TIMEOUT_MS.
+ * most once, and only for a team it has a record to write. On Windows, when OMC_SESSION_OWNER_PID names the host, the leader is that
+ * host and takes the start identity the hand-over already read for the same pid, so the host is probed once. Otherwise the probe is
+ * bounded by PROCESS_START_PROBE_TIMEOUT_MS.
  */
-async function leaderProcessReader(): Promise<LeaderProcessReader> {
+async function leaderProcessReader(hostPid: number, hostStart: HostStartReader): Promise<LeaderProcessReader> {
   const { currentLeaderProcess } = await import('../../team/team-leader.js');
+  const { readBootId } = await import('../../team/host-boot.js');
+  const { pidNamespaceNow } = await import('../../../scripts/lib/session-recover.mjs');
+  const leaderIsConfiguredHost = process.platform === 'win32' && Number(process.env.OMC_SESSION_OWNER_PID) === hostPid;
   let read = false;
   let leaderProcess: TeamLeaderProcess | undefined;
   return () => {
     if (!read) {
-      leaderProcess = currentLeaderProcess(PROCESS_START_PROBE_TIMEOUT_MS);
+      if (leaderIsConfiguredHost) {
+        const start = hostStart();
+        leaderProcess = start !== null && isValidStrictProcessStartIdentity(start)
+          ? { pid: hostPid, start_identity: start, boot_id: readBootId(), pid_namespace: pidNamespaceNow() }
+          : undefined;
+      } else {
+        leaderProcess = currentLeaderProcess(PROCESS_START_PROBE_TIMEOUT_MS);
+      }
       read = true;
     }
     return leaderProcess;
@@ -984,12 +1015,13 @@ async function refreshLedTeamLeaderProcesses(root: string, sessionId: string, le
 export async function rebindSessionOwnedTeamsOnTransition(directory: string, sessionId: string, source: string): Promise<string[]> {
   if (source !== 'clear' && source !== 'resume') return [];
   const root = teamTransitionRoot(directory);
-  const leaderProcess = await leaderProcessReader();
-  if (source === 'resume') await refreshLedTeamLeaderProcesses(root, sessionId, leaderProcess);
   const hostPid = teamTransitionHostPid();
+  const hostStart = hostStartReader(hostPid);
+  const leaderProcess = await leaderProcessReader(hostPid, hostStart);
+  if (source === 'resume') await refreshLedTeamLeaderProcesses(root, sessionId, leaderProcess);
   const markerPath = teamTransitionMarkerPath(root, hostPid);
-  // The probe comes first: a probe that fails keeps the marker for a later SessionStart of this host.
-  const hostStartedAt = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
+  // A failed probe keeps the marker for a later SessionStart of this host.
+  const hostStartedAt = hostStart();
   if (!hostStartedAt) return [];
   const markerBefore = readTransitionMarkerText(markerPath);
   const namedLeaders = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt)?.sessions.map((end) => end.session_id) ?? [];

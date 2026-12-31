@@ -21,8 +21,8 @@ import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
-import { PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
-import { observeTeamLeader } from './team-leader.js';
+import { isValidStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
+import { describeTeamLeader } from './team-leader.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
@@ -920,11 +920,20 @@ export async function rebindTeamLeaderSession(
  * Replaces the leader process of a team that `sessionId` already leads, in one revision: a /resume keeps the session id and starts
  * a new process. The record stays while the process it names still runs, so a second process that resumes the same session does not
  * take the record from a live leader. The check runs on the config of every write attempt. Returns false when the team has another
- * leader or its recorded process still runs. Same lock, revision CAS and retries as rebindTeamLeaderSession.
+ * leader or its recorded process may still run. Same lock, revision CAS and retries as rebindTeamLeaderSession.
  */
 export async function refreshTeamLeaderProcess(teamName: string, cwd: string, sessionId: string, leaderProcess?: TeamLeaderProcess): Promise<boolean> {
-  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {}, (config) =>
-    observeTeamLeader(config, PROCESS_START_PROBE_TIMEOUT_MS) !== 'alive');
+  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {}, (config) => !leaderRecordMayStillRun(config));
+}
+
+/**
+ * Whether the leader process a config records may still run: it is alive, or its state is unreadable while its strict identity is well
+ * formed (a probe that failed says nothing about the process). A dead, foreign or absent record may not.
+ */
+function leaderRecordMayStillRun(config: TeamConfig): boolean {
+  const leader = describeTeamLeader(config, PROCESS_START_PROBE_TIMEOUT_MS);
+  if (leader.reason === 'same_process') return true;
+  return leader.reason === 'unreadable' && isValidStrictProcessStartIdentity(config.leader_process?.start_identity);
 }
 
 async function writeTeamLeaderRecord(
@@ -943,9 +952,10 @@ async function writeTeamLeaderRecord(
     if (current.config.leader_session_id !== fromSessionId) return false;
     if (!mayWrite(current.config)) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
-    // The process of the leader moves with the session, in this same revision. An undefined process drops the old record.
+    // The process of the leader moves with the session, in this same revision. Without a readable process the old record goes only
+    // when its process is gone: a failed probe never erases a record whose process may still run.
     if (leaderProcess) proposed.leader_process = leaderProcess;
-    else delete proposed.leader_process;
+    else if (!leaderRecordMayStillRun(current.config)) delete proposed.leader_process;
     if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
       ...authorization,
       lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },

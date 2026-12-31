@@ -1529,6 +1529,17 @@ function takeoverRefusalLines(team: string, result: TakeoverTeamResult): string[
   }
 }
 
+/**
+ * Printed after a `shutdown` next step. A plain shutdown refuses while tasks are unfinished; --force is the way on, once the user agrees to
+ * what it leaves behind.
+ */
+function shutdownGateNote(team: string): string[] {
+  return [
+    'Tasks that are pending, blocked, in progress or failed make that shutdown refuse with shutdown_gate_blocked.',
+    `Run omc team shutdown ${team} --force only after the user agrees: it skips the task-status gate and the graceful waits, so the workers are stopped without finishing their tasks, and those tasks stay as they are. Ownership and cleanup checks still apply.`,
+  ];
+}
+
 /** The step a takeover leaves to the user, as the text the output names. Null when there is none. */
 function takeoverNextStepText(team: string, next: TakeoverTeamResult['next_step']): string | null {
   switch (next) {
@@ -1566,6 +1577,7 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
       confirm_token: result.confirm_token ?? null,
       moved_panes: result.moved_panes,
       left_panes: result.left_panes ?? [],
+      former_window_kept: result.former_window_kept ?? null,
       messages: result.messages.map((message) => ({
         message_id: message.message_id,
         from_worker: message.from_worker,
@@ -1587,6 +1599,9 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
     }
     const next = takeoverNextStepText(parsed.team, result.next_step);
     if (next !== null) printSafe(`Next: ${next}`);
+    if (result.next_step === 'shutdown') for (const line of shutdownGateNote(parsed.team)) printSafe(line);
+    const kept = result.former_window_kept;
+    if (kept) printSafe(`Former leader window kept: ${kept.window} (${kept.reason})`);
   } else if (result.outcome === 'confirm_required') {
     const state = result.previous_leader?.state === 'alive' ? 'alive' : 'unknown';
     const session = result.previous_leader?.session_id?.slice(0, 8) ?? 'unknown';
