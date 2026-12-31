@@ -1522,7 +1522,7 @@ const teleportCmd = program
   .description("Create git worktree for isolated development (e.g., omc teleport '#123')")
   .option('--worktree', 'Create worktree (default behavior, flag kept for compatibility)')
   .option('-p, --path <path>', 'Custom worktree path (default: ~/Workspace/omc-worktrees/)')
-  .option('-b, --base <branch>', 'Base branch to create from (default: main)')
+  .option('-b, --base <branch>', 'Base branch (default: the default branch of the fork\'s source, else main). Use origin/<branch> to start from your fork')
   .option('--json', 'Output as JSON')
   .addHelpText('after', `
 Examples:
