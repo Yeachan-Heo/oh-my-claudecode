@@ -107,7 +107,7 @@ describe('collectRules', () => {
 
   it('masks a key with an underscore at an edge of its parts', () => {
     const hex = '0a'.repeat(12);
-    const texts = [`Use ${hex}.abcdefg_.`, `Use ${hex}.abcdefg_ only`, `Use api_key=${hex}.abcdefg_ only`, `Use api_key=${hex}._${'b'.repeat(14)} only`];
+    const texts = [`Use _${hex}.abcdefg__ only`, `See ...__${hex}.abcdefgh__`, `Use ${hex}.abcdefg_.`, `Use ${hex}.abcdefg_ only`, `Use api_key=${hex}.abcdefg_ only`, `Use api_key=${hex}._${'b'.repeat(14)} only`];
     for (const [i, text] of textsOf(texts).entries()) expect(text, texts[i]).not.toContain(hex);
     expect(textsOf([`Send Bearer eyJ${'a'.repeat(20)}.${'b'.repeat(20)}._${'c'.repeat(20)} here`])).toEqual(['Send Bearer **** here']);
   });

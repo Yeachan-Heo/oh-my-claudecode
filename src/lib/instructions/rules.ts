@@ -17,8 +17,8 @@ export interface InstructionRule {
   text: string;
 }
 
-// A GitHub installation token with a JWT, whose parts after the dots redactTokens leaves.
-const GITHUB_JWT = /(?<![A-Za-z0-9])ghs_(?:\d+_)?eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*[A-Za-z0-9-]/g;
+// A GitHub installation token with a JWT, whose parts after the dots redactTokens leaves. The limits keep the time linear.
+const GITHUB_JWT = /(?<![A-Za-z0-9])ghs_(?:\d{1,20}_)?eyJ[A-Za-z0-9_-]{1,1000}\.[A-Za-z0-9_-]{1,1000}\.[A-Za-z0-9_-]{0,1000}[A-Za-z0-9-]/g;
 // The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
 // end can be Markdown emphasis and stays.
 const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}[A-Za-z0-9_-]*[A-Za-z0-9-]/g;
@@ -32,7 +32,8 @@ const maskKeys = (text: string, keyShapes?: boolean): string => {
 };
 
 // The `_` of Markdown emphasis and the end of a sentence hide the edge of a key from the patterns.
-const RULE_EDGES = /(?<![A-Za-z0-9_.-])_+(?=[A-Za-z0-9])|(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;
+const OPENING_EDGE = /(?<![A-Za-z0-9_])_+(?=[A-Za-z0-9])/g;
+const CLOSING_EDGE = /(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -48,8 +49,11 @@ function sha1(text: string): string {
  */
 export function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
-  // The text as it is comes first, so the edges only add to what is masked. The names that OMC_REDACT_KEY_SHAPES=1 looks for are read there too.
-  return maskKeys(maskKeys(text.replaceAll('\0', ' ')).replace(RULE_EDGES, '$&\0'), false);
+  // An `_` can be emphasis or a part of a key. So the text is read as it is, then with both edges set apart, then with the opening
+  // edges only: each reading only adds to what is masked. The names that OMC_REDACT_KEY_SHAPES=1 looks for are read in the first.
+  const asWritten = maskKeys(text.replaceAll('\0', ' '));
+  const withoutEdges = maskKeys(asWritten.replace(OPENING_EDGE, '$&\0').replace(CLOSING_EDGE, '\0'), false);
+  return maskKeys(withoutEdges.replace(OPENING_EDGE, '$&\0'), false);
 }
 
 /**
