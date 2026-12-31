@@ -1022,6 +1022,16 @@ function replaceUnversionedListenerInBackground(pluginRoot) {
   }
 }
 
+// True when the OMC service program owns the reply listener (src/features/service/status.ts). Any failure answers false, so the hook starts it as before.
+async function replyListenerServiceOwned(pluginRoot) {
+  try {
+    const status = await import(pathToFileURL(join(pluginRoot, 'dist', 'features', 'service', 'status.js')).href);
+    return status.serviceOwns('reply-listener') === true;
+  } catch {
+    return false;
+  }
+}
+
 function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
   const workerModuleUrl = pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'worker.js')).href;
   const childSource = `import(${JSON.stringify(workerModuleUrl)})\n`
@@ -3658,7 +3668,8 @@ ${framed}
         try {
           const { startReplyListener, buildDaemonConfig } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'reply-listener.js')).href);
           const replyConfig = await buildDaemonConfig();
-          if (replyConfig) {
+          // A service that runs the reply listener owns it: the hook does not start a second one while the service is alive or between its children.
+          if (replyConfig && !(await replyListenerServiceOwned(pluginRoot))) {
             // A configured reply needs a visible reason when the listener does not start (no tmux or Herdr, the process could not be created).
             let startFailure = null;
             try {

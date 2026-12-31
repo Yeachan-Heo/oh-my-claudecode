@@ -1,0 +1,370 @@
+/**
+ * The program start scripts/service-launch.mjs: which code it runs, how it counts failures, how it restarts, and what its
+ * state file holds. Each child is a fixture bridge/cli.cjs that does what its plan file says, so no OMC install is needed.
+ * The waits between restarts are recorded through an injected sleep, so the tests do not wait for them.
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+const LAUNCHER = fileURLToPath(new URL('../../../../scripts/service-launch.mjs', import.meta.url));
+
+/** A code root's bridge/cli.cjs. It logs each run, reads its next step from the plan file and exits with that step's code. */
+const FIXTURE = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const log = process.env.LAUNCH_TEST_LOG;
+const args = process.argv.slice(2);
+if (args[0] === 'service' && args[1] === 'notify-gave-up') {
+  fs.appendFileSync(log, 'notify ' + args[2] + '\n');
+  process.exit(0);
+}
+fs.appendFileSync(log, JSON.stringify({
+  root: path.join(__dirname, '..'),
+  args,
+  example: process.env.LAUNCH_TEST_EXAMPLE ?? null,
+  service: process.env.OMC_SERVICE ?? null,
+  name: process.env.OMC_SERVICE_NAME ?? null,
+  launcher: process.env.OMC_SERVICE_LAUNCHER ?? null,
+}) + '\n');
+const planFile = process.env.LAUNCH_TEST_PLAN;
+const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+const step = plan.length > 0 ? plan.shift() : { exit: 0 };
+fs.writeFileSync(planFile, JSON.stringify(plan));
+if (step.bumpTo) {
+  const root = path.join(process.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', step.bumpTo);
+  fs.mkdirSync(path.join(root, 'bridge'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version: step.bumpTo }));
+  fs.copyFileSync(__filename, path.join(root, 'bridge', 'cli.cjs'));
+}
+if (step.wait) {
+  process.on('SIGTERM', () => { fs.appendFileSync(log, 'term\n'); process.exit(0); });
+  fs.appendFileSync(log, 'ready\n');
+  setInterval(() => {}, 1000);
+} else {
+  process.exit(step.exit);
+}
+`;
+
+interface LaunchDeps {
+  env: NodeJS.ProcessEnv;
+  sleep: (ms: number) => Promise<void>;
+  out: (text: string) => void;
+  err: (text: string) => void;
+}
+
+interface ChildRun {
+  root: string;
+  args: string[];
+  example: string | null;
+  service: string | null;
+  name: string | null;
+  launcher: string | null;
+}
+
+interface ServiceRecord {
+  pid: number | null;
+  start_identity: string | null;
+  started_at: string | null;
+  version: string | null;
+  failures: string[];
+  last_exit: number | null;
+  last_exit_at: string | null;
+  stopped_at: string | null;
+  gave_up_at: string | null;
+  reason: string | null;
+}
+
+type RunLaunch = (argv: string[], deps: LaunchDeps) => Promise<number>;
+
+let runLaunch: RunLaunch;
+
+beforeAll(async () => {
+  const launch = (await import(pathToFileURL(LAUNCHER).href)) as { runLaunch: RunLaunch };
+  runLaunch = launch.runLaunch;
+});
+
+let tmp: string;
+let env: NodeJS.ProcessEnv;
+let stateDir: string;
+let configDir: string;
+let planFile: string;
+let logFile: string;
+let sleeps: number[];
+let stdout: string;
+let stderr: string;
+
+beforeEach(() => {
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-service-launch-')));
+  stateDir = join(tmp, 'state');
+  configDir = join(tmp, 'claude');
+  planFile = join(tmp, 'plan.json');
+  logFile = join(tmp, 'runs.log');
+  sleeps = [];
+  stdout = '';
+  stderr = '';
+  env = {
+    ...process.env,
+    HOME: tmp,
+    USERPROFILE: tmp,
+    OMC_STATE_DIR: stateDir,
+    OMC_HOME: join(tmp, 'omc-home'),
+    CLAUDE_CONFIG_DIR: configDir,
+    LAUNCH_TEST_LOG: logFile,
+    LAUNCH_TEST_PLAN: planFile,
+  };
+  delete env.OMC_SERVICE;
+  delete env.OMC_SERVICE_NAME;
+  delete env.OMC_SERVICE_LAUNCHER;
+  delete env.OMC_CLAUDE_CONFIG_DIR;
+});
+
+afterEach(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+function deps(): LaunchDeps {
+  return {
+    env,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    out: (text) => {
+      stdout += text;
+    },
+    err: (text) => {
+      stderr += text;
+    },
+  };
+}
+
+/** Writes a usable code root: a package.json with the version and the fixture as bridge/cli.cjs. */
+function codeAt(root: string, version: string): string {
+  mkdirSync(join(root, 'bridge'), { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ version }));
+  writeFileSync(join(root, 'bridge', 'cli.cjs'), FIXTURE);
+  return root;
+}
+
+function pluginRoot(version: string): string {
+  return codeAt(join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', version), version);
+}
+
+/** Announces `root` in the daemon-code record, where the daemons keep it under the OMC state root. */
+function announce(root: string, version: string): void {
+  const file = join(tmp, 'omc-home', 'state', 'daemon-code.json');
+  mkdirSync(join(tmp, 'omc-home', 'state'), { recursive: true });
+  writeFileSync(file, JSON.stringify({ version, root, source: 'test', announcedAt: new Date().toISOString() }));
+}
+
+function recordNpm(root: string, name = 'wait'): void {
+  mkdirSync(join(stateDir, 'services'), { recursive: true });
+  writeFileSync(join(stateDir, 'services', `${name}.install.json`), JSON.stringify({ npmRoot: root }));
+}
+
+function setPlan(steps: object[]): void {
+  writeFileSync(planFile, JSON.stringify(steps));
+}
+
+function childRuns(): ChildRun[] {
+  if (!existsSync(logFile)) return [];
+  return readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter((line) => line.startsWith('{'))
+    .map((line) => JSON.parse(line) as ChildRun);
+}
+
+function notifications(): string[] {
+  if (!existsSync(logFile)) return [];
+  return readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter((line) => line.startsWith('notify '));
+}
+
+function statePath(name = 'wait'): string {
+  return join(stateDir, 'services', `${name}.json`);
+}
+
+function record(name = 'wait'): ServiceRecord {
+  return JSON.parse(readFileSync(statePath(name), 'utf8')) as ServiceRecord;
+}
+
+describe('which code the program start runs', () => {
+  it('runs the announced 5.32.0 code, and --which reports it without writing the state', async () => {
+    const plugin = pluginRoot('5.32.0');
+    recordNpm(codeAt(join(tmp, 'npm'), '5.31.1'));
+    announce(plugin, '5.32.0');
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['wait', '--which'], deps())).toBe(0);
+    expect(stdout).toBe(`${JSON.stringify({ version: '5.32.0', root: plugin })}\n`);
+    expect(existsSync(statePath())).toBe(false);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns().map((run) => run.root)).toEqual([plugin]);
+    expect(record().version).toBe('5.32.0');
+
+    const before = readFileSync(statePath(), 'utf8');
+    stdout = '';
+    expect(await runLaunch(['wait', '--which'], deps())).toBe(0);
+    expect(stdout).toBe(`${JSON.stringify({ version: '5.32.0', root: plugin })}\n`);
+    expect(readFileSync(statePath(), 'utf8')).toBe(before);
+  });
+
+  it('runs the npm code when nothing is announced, even with a newer plugin version present', async () => {
+    const npm = codeAt(join(tmp, 'npm'), '5.31.1');
+    pluginRoot('5.32.0');
+    recordNpm(npm);
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns().map((run) => run.root)).toEqual([npm]);
+    expect(record().version).toBe('5.31.1');
+  });
+
+  it('prints nothing and exits 1 with --which when there is no usable code', async () => {
+    expect(await runLaunch(['wait', '--which'], deps())).toBe(1);
+    expect(stdout).toBe('');
+    expect(existsSync(statePath())).toBe(false);
+  });
+});
+
+describe('failures, restarts and the give-up rule', () => {
+  it('counts an announced root that has no usable code: six starts, the sixth gives up with exit 0', async () => {
+    const broken = join(tmp, 'broken');
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, 'package.json'), JSON.stringify({ version: '5.32.0' }));
+    announce(broken, '5.32.0');
+
+    const codes: number[] = [];
+    for (let attempt = 0; attempt < 6; attempt += 1) codes.push(await runLaunch(['wait'], deps()));
+
+    expect(codes).toEqual([1, 1, 1, 1, 1, 0]);
+    expect(sleeps).toEqual([]);
+    const state = record();
+    expect(state.failures).toHaveLength(6);
+    expect(state.gave_up_at).not.toBeNull();
+    expect(state.reason).toBe('no usable code');
+    expect(childRuns()).toEqual([]);
+  });
+
+  it('starts the newer version at once after 75 ten times, and records no failure', async () => {
+    pluginRoot('5.32.0');
+    const steps: object[] = Array.from({ length: 10 }, (_, index) => ({ exit: 75, bumpTo: `5.32.${index + 1}` }));
+    setPlan([...steps, { exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns()).toHaveLength(11);
+    expect(record().failures).toEqual([]);
+    expect(record().version).toBe('5.32.10');
+    expect(sleeps).toEqual([]);
+  });
+
+  it('counts 75 with the same version as a failure, waits 10 s each time, and gives up at the sixth', async () => {
+    const plugin = pluginRoot('5.32.0');
+    setPlan(Array.from({ length: 6 }, () => ({ exit: 75 })));
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns()).toHaveLength(6);
+    expect(sleeps).toEqual([10_000, 10_000, 10_000, 10_000, 10_000]);
+    const state = record();
+    expect(state.failures).toHaveLength(6);
+    expect(state.gave_up_at).not.toBeNull();
+    expect(state.reason).toContain('5.32.0');
+    expect(notifications()).toEqual(['notify wait']);
+    expect(childRuns()[0].root).toBe(plugin);
+  });
+
+  it('waits 30 s on 76 and records no failure', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ exit: 76 }, { exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(sleeps).toEqual([30_000]);
+    expect(record().failures).toEqual([]);
+    expect(childRuns()).toHaveLength(2);
+  });
+
+  it('returns the child exit code after a failure, unless --restart-self keeps the program alive', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ exit: 2 }]);
+    expect(await runLaunch(['wait'], deps())).toBe(2);
+    expect(sleeps).toEqual([]);
+    expect(record().failures).toHaveLength(1);
+
+    setPlan([{ exit: 2 }, { exit: 0 }]);
+    expect(await runLaunch(['wait', '--restart-self'], deps())).toBe(0);
+    expect(sleeps).toEqual([10_000]);
+    expect(childRuns()).toHaveLength(3);
+    expect(record().last_exit).toBe(0);
+  });
+});
+
+describe('what the child gets', () => {
+  it('runs the service command with the service variables and the values of the environment file', async () => {
+    const plugin = pluginRoot('5.32.0');
+    mkdirSync(join(stateDir, 'services'), { recursive: true });
+    writeFileSync(join(stateDir, 'services', 'wait.env.json'), JSON.stringify({ LAUNCH_TEST_EXAMPLE: 'from-file' }));
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns()).toEqual([
+      {
+        root: plugin,
+        args: ['wait', 'daemon', 'start', '-f'],
+        example: 'from-file',
+        service: '1',
+        name: 'wait',
+        launcher: LAUNCHER,
+      },
+    ]);
+  });
+
+  it('passes the arguments given after event-watch to its foreground command', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['event-watch', '--rules-only'], deps())).toBe(0);
+    expect(childRuns()[0].args).toEqual(['event-watch', '--foreground', '--rules-only']);
+    expect(record('event-watch').version).toBe('5.32.0');
+  });
+
+  it('refuses an unknown service and arguments that a service does not take', async () => {
+    expect(await runLaunch(['nope'], deps())).toBe(2);
+    expect(stderr).toContain('usage');
+    expect(await runLaunch(['recover', 'extra'], deps())).toBe(2);
+    expect(childRuns()).toEqual([]);
+  });
+});
+
+describe('SIGTERM', () => {
+  const onPosix = process.platform === 'win32' ? it.skip : it;
+
+  onPosix('reaches the child, which stops, and the stop is recorded', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ wait: true }]);
+    const child = spawn(process.execPath, [LAUNCHER, 'wait'], { env, stdio: 'ignore' });
+    const exited = new Promise<number | null>((resolve) => {
+      child.once('exit', (code) => resolve(code));
+    });
+
+    await until(() => existsSync(logFile) && readFileSync(logFile, 'utf8').includes('ready'));
+    child.kill('SIGTERM');
+
+    expect(await exited).toBe(0);
+    expect(readFileSync(logFile, 'utf8')).toContain('term');
+    expect(record().stopped_at).not.toBeNull();
+  }, 30_000);
+});
+
+async function until(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('the condition was not reached in time');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}

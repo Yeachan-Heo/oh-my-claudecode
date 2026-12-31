@@ -27,6 +27,9 @@ export interface DaemonCode {
 /** Exit status of a service-run process that stops so the service starts the newer code. */
 export const SERVICE_RESTART_EXIT = 75;
 
+/** Exit status of a service-run foreground process that finds its daemon already running; the service waits and tries again. */
+export const SERVICE_BUSY_EXIT = 76;
+
 const UNKNOWN = 'unknown';
 const PLUGIN_PREFIX = 'plugin:';
 const PLUGIN_PACKAGE_KEY = 'oh-my-claudecode@omc';

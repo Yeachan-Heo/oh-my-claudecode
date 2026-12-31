@@ -46,6 +46,7 @@ import {
   nextDaemonCode,
   RUNNING_VERSION,
   rejectDaemonCode,
+  SERVICE_BUSY_EXIT,
   SERVICE_RESTART_EXIT,
   serviceUpdate,
   watchSuccessor,
@@ -5277,6 +5278,43 @@ function startReplyListenerLocked(): DaemonResponse {
       error: errorText(error),
     };
   }
+}
+
+/**
+ * Under the start lock, makes this process the listener when none runs: the saved state keeps its cursors and gets a new
+ * generation, and the PID record and the state name this process. Returns the refusal message, or null when claimed.
+ * @internal Exported for testing only.
+ */
+export function claimForegroundListener(): string | null {
+  const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
+  if (lock === null) return "Reply listener is being replaced";
+  try {
+    if (isDaemonRunning()) return "Reply listener daemon is already running";
+    const state = resumeDaemonState(readDaemonState());
+    state.generation = randomUUID();
+    state.processStartIdentity = undefined;
+    writePidFile({ pid: process.pid, generation: state.generation });
+    writeDaemonState(state);
+    return null;
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+/**
+ * Runs the listener in this process, as a service run or a foreground one. A refusal stops the run with SERVICE_BUSY_EXIT
+ * under OMC_SERVICE=1, which the service retries without counting a failure; otherwise the refusal is printed and the code
+ * is 1. Resolves 0 when the poll loop ends.
+ */
+export async function runReplyListenerForeground(): Promise<number> {
+  const refusal = claimForegroundListener();
+  if (refusal !== null) {
+    if (process.env.OMC_SERVICE === "1") return SERVICE_BUSY_EXIT;
+    console.error(refusal);
+    return 1;
+  }
+  await pollLoop();
+  return 0;
 }
 
 /**

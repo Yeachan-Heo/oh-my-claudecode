@@ -463,38 +463,24 @@ the watcher keeps running.
 
 ## Running as a service
 
-```ini
-# ~/.config/systemd/user/omc-event-watch.service
-[Unit]
-Description=oh-my-claudecode event watcher
-
-[Service]
-Environment=OMC_EVENT_WATCH=1
-Environment=OMC_TELEGRAM=1
-ExecStart=omc event-watch start --foreground --git %h/src/app --gh owner/app --gh-status
-Restart=on-failure
-RestartSec=60
-
-[Install]
-WantedBy=default.target
+```sh
+omc service install event-watch -- --git /home/you/src/app --gh owner/app --gh-status
 ```
 
-Then `systemctl --user enable --now omc-event-watch`.
+`omc service install event-watch` writes the user service (the systemd unit `omc-event-watch.service` on Linux, the launchd agent `com.oh-my-claudecode.event-watch` on macOS), starts it, and sets `OMC_EVENT_WATCH=1` in it. Words after `--` are the watcher options. Write each path in full: the unit runs without a shell, so `~` is not expanded. Repeat `--git` for each repository to watch.
 
-`RestartSec=60` makes a refused start wait a minute before the next try. Without it
-systemd retries after 100 milliseconds, and five tries within ten seconds leave the unit
-in the `failed` state for good.
+`omc service status` shows whether the service runs. `omc service uninstall event-watch` stops it and removes the unit. Restart rules and logs: see [Services](REFERENCE.md#services-omc-service).
 
 `enable` checks only whether a watcher is running. While the service runs, `enable`
 starts no second process. It cannot see whether the unit is installed. If the service
 is stopped when you enable a rule, `enable` starts a rules-only watcher; starting the
 service then replaces it with the full watcher. If a rule session is running at that
 moment, the service refuses to replace the watcher and exits with code 1; its message
-says so, and the service tries again a minute later.
+says so, and the service tries again 10 seconds later.
 
-A user service starts in `$HOME`, which is not a repository. Pass `--git` with each
-repository to watch: without it the watcher uses the current directory, and `start`
-refuses a directory that is not a git repository. The unit above watches `~/src/app`.
+The service does not start in a repository. Pass `--git` with each repository to watch:
+without it the watcher uses its working directory, and `start` refuses a directory that
+is not a git repository.
 
 ## Daemon log
 

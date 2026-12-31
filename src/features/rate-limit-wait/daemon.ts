@@ -54,6 +54,7 @@ import {
   nextDaemonCode,
   RUNNING_VERSION,
   rejectDaemonCode,
+  SERVICE_BUSY_EXIT,
   SERVICE_RESTART_EXIT,
   serviceUpdate,
   watchSuccessor,
@@ -885,6 +886,8 @@ export async function runDaemonForeground(config?: DaemonConfig): Promise<void> 
 
   // Check if already running
   if (isDaemonRunning(cfg)) {
+    // A service run is restarted by its service without counting a failure; it prints nothing.
+    if (process.env.OMC_SERVICE === '1') process.exit(SERVICE_BUSY_EXIT);
     console.error('Daemon is already running. Use "omc wait daemon stop" first.');
     process.exit(1);
   }

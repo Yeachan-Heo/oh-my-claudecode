@@ -7,6 +7,7 @@ import {
   nextDaemonCode,
   RUNNING_VERSION,
   rejectDaemonCode,
+  SERVICE_BUSY_EXIT,
   SERVICE_RESTART_EXIT,
   serviceUpdate,
   watchSuccessor,
@@ -495,6 +496,8 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
   const successor = takeFlag(SUCCESSOR_ENV);
   const existing = runningDaemon();
   if (existing !== null && existing.pid !== process.pid) {
+    // A service run is restarted by its service without counting a failure; it prints nothing.
+    if (process.env.OMC_SERVICE === '1') return SERVICE_BUSY_EXIT;
     console.error('event-watch is already running');
     return 1;
   }

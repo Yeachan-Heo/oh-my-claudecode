@@ -1174,6 +1174,14 @@ const internal: GroupFile['internal'] = [
     reason: 'Set by the service file that runs the daemon, not by the user; the daemon asks the service launcher which code it would start.',
   },
   {
+    name: 'OMC_SERVICE_NAME',
+    reason: 'Set by the service file together with OMC_SERVICE; the name of the service that runs the daemon. The user does not set it.',
+  },
+  {
+    name: 'OMC_SERVICE_LAUNCHER',
+    reason: 'Set by the service file together with OMC_SERVICE; the path of the program start the daemon asks for its code. The user does not set it.',
+  },
+  {
     name: 'OMC_CHECK_QUEUE_HELD',
     reason: 'Set by omc queue run on the command it starts, so a command inside it takes no second slot; the user does not set it.',
   },

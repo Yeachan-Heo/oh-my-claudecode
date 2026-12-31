@@ -1,0 +1,422 @@
+/**
+ * Program start of an OMC service. `omc service install` copies this file to <globalRoot>/services/launch.mjs and the service
+ * manager runs `node launch.mjs <name>`. It uses Node built-ins only, so it still starts when the OMC install is broken.
+ *
+ * Each start picks the newest usable code (chooseRoot), runs its bridge/cli.cjs in the foreground with the service variables
+ * set, forwards SIGTERM to it, and keeps its state in <globalRoot>/services/<name>.json. The exit status of the child decides
+ * what follows: 75 starts the newer code at once, and the same version again counts as a failure and waits 10 s; 76 waits
+ * 30 s; 0 ends the service; any other exit, or no usable code, is a failure. The sixth failure within 15 minutes gives up:
+ * the service then exits with 0, so the manager does not start it again.
+ *
+ * Options after the name: --which prints {"version","root"} of the code that would run and changes nothing; --restart-self
+ * keeps this process alive after a failure (it waits 10 s and runs the child again) on hosts whose manager does not restart
+ * it. Any other argument is passed to the child, and only event-watch takes one.
+ */
+
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const SERVICE_RESTART_EXIT = 75;
+const SERVICE_BUSY_EXIT = 76;
+const RESTART_DELAY_MS = 10_000;
+const BUSY_DELAY_MS = 30_000;
+const FAILURE_WINDOW_MS = 15 * 60_000;
+const FAILURE_LIMIT = 6;
+const PROBE_TIMEOUT_MS = 3000;
+const NOTIFY_TIMEOUT_MS = 60_000;
+
+/** The arguments of bridge/cli.cjs that each service runs, in front of the arguments given after the name. */
+const SERVICES = {
+  wait: ['wait', 'daemon', 'start', '-f'],
+  recover: ['recover', 'auto'],
+  'event-watch': ['event-watch', '--foreground'],
+  'reply-listener': ['service', 'run-reply-listener'],
+};
+
+const EMPTY_STATE = {
+  pid: null,
+  start_identity: null,
+  started_at: null,
+  version: null,
+  failures: [],
+  last_exit: null,
+  last_exit_at: null,
+  stopped_at: null,
+  gave_up_at: null,
+  reason: null,
+};
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function userHome(env) {
+  if (process.platform === 'win32') return env.USERPROFILE || env.HOME || homedir();
+  return env.HOME || homedir();
+}
+
+/** The machine-wide OMC state root that the hooks and `omc service status` use (OMC_STATE_DIR, else ~/.omc). */
+function globalRootOf(env) {
+  return env.OMC_STATE_DIR ? resolve(env.OMC_STATE_DIR) : join(userHome(env), '.omc');
+}
+
+function servicesDirOf(env) {
+  return join(globalRootOf(env), 'services');
+}
+
+/** The file where the daemons announce the code to run; it lives in the OMC state root of the config (src/lib/daemon-code.ts). */
+function daemonCodeFileOf(env) {
+  const explicit = env.OMC_HOME?.trim();
+  if (explicit) return join(explicit, 'state', 'daemon-code.json');
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return join(userHome(env), '.omc', 'state', 'daemon-code.json');
+  }
+  return join(env.XDG_STATE_HOME || join(userHome(env), '.local', 'state'), 'omc', 'daemon-code.json');
+}
+
+function configDirOf(env) {
+  return env.CLAUDE_CONFIG_DIR?.trim() || env.OMC_CLAUDE_CONFIG_DIR?.trim() || join(userHome(env), '.claude');
+}
+
+function pluginBaseOf(env) {
+  return join(configDirOf(env), 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function writeJsonAtomic(path, value) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`);
+  renameSync(temp, path);
+}
+
+function readState(path) {
+  const parsed = readJson(path);
+  const source = isRecord(parsed) ? parsed : {};
+  return {
+    ...EMPTY_STATE,
+    ...source,
+    failures: Array.isArray(source.failures) ? source.failures.filter((stamp) => typeof stamp === 'string') : [],
+  };
+}
+
+/** Environment values from <name>.env.json; the Windows task has no environment of its own, so its variables are kept here. */
+function readEnvFile(path) {
+  const parsed = readJson(path);
+  if (!isRecord(parsed)) return {};
+  return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'string'));
+}
+
+function childEnvOf(env, name, launcher) {
+  return {
+    ...env,
+    ...readEnvFile(join(servicesDirOf(env), `${name}.env.json`)),
+    OMC_SERVICE: '1',
+    OMC_SERVICE_NAME: name,
+    OMC_SERVICE_LAUNCHER: launcher,
+  };
+}
+
+const digitsOf = (text) => (text.match(/^\d+/)?.[0] ?? '0').replace(/^0+(?=\d)/, '');
+
+function compareDigits(a, b) {
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function comparePrereleaseIdentifier(a, b) {
+  const aNumeric = /^\d+$/.test(a);
+  const bNumeric = /^\d+$/.test(b);
+  if (aNumeric && bNumeric) return compareDigits(digitsOf(a), digitsOf(b));
+  if (aNumeric) return -1;
+  if (bNumeric) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Semver precedence: the numeric core, then a release above its prereleases; build metadata is ignored. */
+function compareVersions(a, b) {
+  const parse = (text) => {
+    const bare = text.replace(/^v/, '').split('+', 1)[0];
+    const hyphen = bare.indexOf('-');
+    return {
+      core: (hyphen === -1 ? bare : bare.slice(0, hyphen)).split('.'),
+      pre: hyphen === -1 ? [] : bare.slice(hyphen + 1).split('.'),
+    };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    const delta = compareDigits(digitsOf(x.core[i] ?? '0'), digitsOf(y.core[i] ?? '0'));
+    if (delta !== 0) return delta;
+  }
+  if (x.pre.length === 0 || y.pre.length === 0) {
+    if (x.pre.length === y.pre.length) return 0;
+    return x.pre.length === 0 ? 1 : -1;
+  }
+  for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i += 1) {
+    const delta = comparePrereleaseIdentifier(x.pre[i], y.pre[i]);
+    if (delta !== 0) return delta;
+  }
+  if (x.pre.length === y.pre.length) return 0;
+  return x.pre.length < y.pre.length ? -1 : 1;
+}
+
+/** The version of the code at `root` when it is usable (bridge/cli.cjs and a package.json with a version), else null. */
+function usableVersion(root) {
+  if (!existsSync(join(root, 'bridge', 'cli.cjs'))) return null;
+  const pkg = readJson(join(root, 'package.json'));
+  return typeof pkg?.version === 'string' && pkg.version !== '' ? pkg.version : null;
+}
+
+function listEntries(dir) {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The code the service runs now, as {version, root}, or null when there is no usable code. In order: the root announced in
+ * daemon-code.json when its package.json still has the announced version; the npm package recorded at install; the newest
+ * version in the plugin cache.
+ */
+function chooseRoot(name, env) {
+  const announced = readJson(daemonCodeFileOf(env));
+  if (
+    isRecord(announced) &&
+    typeof announced.root === 'string' &&
+    typeof announced.version === 'string' &&
+    isAbsolute(announced.root) &&
+    usableVersion(announced.root) === announced.version
+  ) {
+    return { version: announced.version, root: announced.root };
+  }
+  const install = readJson(join(servicesDirOf(env), `${name}.install.json`));
+  if (isRecord(install) && typeof install.npmRoot === 'string' && isAbsolute(install.npmRoot)) {
+    const version = usableVersion(install.npmRoot);
+    if (version !== null) return { version, root: install.npmRoot };
+  }
+  const base = pluginBaseOf(env);
+  let best = null;
+  for (const entry of listEntries(base)) {
+    const root = join(base, entry);
+    const version = usableVersion(root);
+    if (version !== null && (best === null || compareVersions(version, best.version) > 0)) best = { version, root };
+  }
+  return best;
+}
+
+/** Birth of a Darwin process from kern.proc.pid, the same token the team owner records; null when it cannot be read. */
+function darwinBirth(pid) {
+  try {
+    const raw = execFileSync('/usr/sbin/sysctl', ['-b', `kern.proc.pid.${pid}`], {
+      maxBuffer: 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: PROBE_TIMEOUT_MS,
+    });
+    if (raw.length < 16) return null;
+    const seconds = raw.readBigUInt64LE(0);
+    const micros = raw.readBigUInt64LE(8);
+    if (seconds < 946684800n || seconds > BigInt(Math.floor(Date.now() / 1000) + 86400) || micros >= 1000000n) return null;
+    return `${seconds}:${micros}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The start identity of a process, in the form that `omc service status` compares with the record: the same token as
+ * processStartIdentityForPlatform in src/team/team-owner-epoch.ts. Null when it cannot be read.
+ */
+function processStartIdentity(pid) {
+  try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19];
+      return ticks ? `linux:${ticks}` : null;
+    }
+    if (process.platform === 'win32') {
+      const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`;
+      const ticks = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+      }).trim();
+      return /^[1-9]\d*$/.test(ticks) ? `win32:${ticks}` : null;
+    }
+    if (process.platform === 'darwin') {
+      const birth = darwinBirth(pid);
+      if (birth !== null) return `darwin:${birth}`;
+    }
+    const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: PROBE_TIMEOUT_MS,
+    }).trim();
+    if (!started) return null;
+    if (process.platform !== 'darwin') return `${process.platform}:${started}`;
+    const startedAtMs = Date.parse(started);
+    return Number.isFinite(startedAtMs) ? `darwin:${Math.floor(startedAtMs / 1000)}:0` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Adds a failure and reports whether it is the sixth within the window. */
+function recordFailure(state, reason, at) {
+  const kept = state.failures.filter((stamp) => at - Date.parse(stamp) < FAILURE_WINDOW_MS);
+  state.failures = [...kept, new Date(at).toISOString()];
+  state.reason = reason;
+  return state.failures.length >= FAILURE_LIMIT;
+}
+
+/**
+ * Runs the service in the foreground and returns the exit status. `deps` carries env, sleep(ms) → Promise, out and err. With
+ * --which it prints the code that would run and returns 0, or returns 1 when there is none; nothing is started or written.
+ */
+export async function runLaunch(argv, deps) {
+  const { env, sleep, out, err } = deps;
+  const [name, ...rest] = argv;
+  if (!Object.hasOwn(SERVICES, name)) {
+    err(`usage: launch.mjs <${Object.keys(SERVICES).join('|')}> [--which] [--restart-self] [child arguments]\n`);
+    return 2;
+  }
+  const which = rest.includes('--which');
+  const restartSelf = rest.includes('--restart-self');
+  const childArgs = rest.filter((arg) => arg !== '--which' && arg !== '--restart-self');
+  if (which) {
+    const found = chooseRoot(name, env);
+    if (found === null) return 1;
+    out(`${JSON.stringify({ version: found.version, root: found.root })}\n`);
+    return 0;
+  }
+  if (childArgs.length > 0 && name !== 'event-watch') {
+    err(`${name} takes no arguments after its name\n`);
+    return 2;
+  }
+
+  const launcher = fileURLToPath(import.meta.url);
+  const statePath = join(servicesDirOf(env), `${name}.json`);
+  const state = readState(statePath);
+  Object.assign(state, {
+    pid: process.pid,
+    start_identity: processStartIdentity(process.pid),
+    started_at: nowIso(),
+    stopped_at: null,
+    gave_up_at: null,
+  });
+  writeJsonAtomic(statePath, state);
+
+  const fail = (reason) => {
+    const gaveUp = recordFailure(state, reason, Date.now());
+    writeJsonAtomic(statePath, state);
+    return gaveUp;
+  };
+  const giveUp = () => {
+    state.gave_up_at = nowIso();
+    writeJsonAtomic(statePath, state);
+    const notifier = chooseRoot(name, env);
+    if (notifier !== null) {
+      spawnSync(process.execPath, [join(notifier.root, 'bridge', 'cli.cjs'), 'service', 'notify-gave-up', name], {
+        env: childEnvOf(env, name, launcher),
+        stdio: 'ignore',
+        timeout: NOTIFY_TIMEOUT_MS,
+        windowsHide: true,
+      });
+    }
+    return 0;
+  };
+
+  let current = null;
+  let stopping = false;
+  let wake;
+  const stopped = new Promise((resolve) => {
+    wake = resolve;
+  });
+  const onTerm = () => {
+    if (stopping) return;
+    stopping = true;
+    state.stopped_at = nowIso();
+    writeJsonAtomic(statePath, state);
+    if (current !== null) current.kill('SIGTERM');
+    wake(false);
+  };
+  // Resolves true when the pause ends, false when the service is asked to stop during it.
+  const pause = (ms) => Promise.race([sleep(ms).then(() => !stopping), stopped]);
+
+  process.on('SIGTERM', onTerm);
+  try {
+    let last = null;
+    for (;;) {
+      if (stopping) return 0;
+      const found = chooseRoot(name, env);
+      if (found === null) {
+        if (fail('no usable code')) return giveUp();
+        if (!restartSelf) return 1;
+        if (!(await pause(RESTART_DELAY_MS))) return 0;
+        continue;
+      }
+      if (last !== null && last.code === SERVICE_RESTART_EXIT && found.version === last.version) {
+        if (fail(`version ${found.version} is still the newest code after a request for newer code`)) return giveUp();
+        if (!(await pause(RESTART_DELAY_MS))) return 0;
+      }
+
+      state.version = found.version;
+      writeJsonAtomic(statePath, state);
+      const child = spawn(process.execPath, [join(found.root, 'bridge', 'cli.cjs'), ...SERVICES[name], ...childArgs], {
+        env: childEnvOf(env, name, launcher),
+        stdio: 'inherit',
+        windowsHide: true,
+      });
+      current = child;
+      const exit = await new Promise((resolve) => {
+        child.once('error', () => resolve({ code: null, signal: null }));
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      });
+      current = null;
+      state.last_exit = exit.code;
+      state.last_exit_at = nowIso();
+      writeJsonAtomic(statePath, state);
+      if (stopping) return 0;
+
+      last = { code: exit.code, version: found.version };
+      if (exit.code === 0) return 0;
+      if (exit.code === SERVICE_RESTART_EXIT) continue;
+      if (exit.code === SERVICE_BUSY_EXIT) {
+        if (!(await pause(BUSY_DELAY_MS))) return 0;
+        continue;
+      }
+      const reason = exit.code === null ? `stopped by ${exit.signal ?? 'a start error'}` : `exited with code ${exit.code}`;
+      if (fail(reason)) return giveUp();
+      if (!restartSelf) return exit.code ?? 1;
+      if (!(await pause(RESTART_DELAY_MS))) return 0;
+    }
+  } finally {
+    process.off('SIGTERM', onTerm);
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  process.exitCode = await runLaunch(process.argv.slice(2), {
+    env: process.env,
+    sleep: (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+  });
+}

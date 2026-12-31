@@ -4,7 +4,9 @@ After a restart, a crash, or a shutdown, the Claude Code sessions that were runn
 OMC records where each session ran and which claude process ran it. `omc recover` lists the interrupted sessions and
 resumes them.
 
-The switch is off by default. With it off, no recovery file is written and no pending question is kept. A SessionStart with it off clears the host fields of an existing record, so that session is not listed; it writes no new file.
+The switch is off by default. With it off, no recovery file is written and no pending question is kept.
+
+`omc service install recover` turns the switch on in settings.json (`OMC_RECOVER=1`) and installs a user service that runs `omc recover auto` at each login. See [Services](REFERENCE.md#services-omc-service). Sessions that are already open are covered after you restart them. A SessionStart with it off clears the host fields of an existing record, so that session is not listed; it writes no new file.
 
 ## What gets recorded
 
