@@ -200,6 +200,8 @@ describe('omc team api standard input', () => {
     await expectRefusals([
       { name: 'empty standard input', args: ['send-message', '--input', JSON.stringify(SENDER), '--text-stdin', 'body', '--json'], stdin: '', message: 'standard input is empty' },
       { name: 'body given twice', args: ['send-message', '--input', JSON.stringify({ ...SENDER, body: 'typed' }), '--text-stdin', 'body', '--json'], stdin: 'text\n', message: 'body is given twice' },
+      // If the duplicate check happened after reading standard input, the terminal would be reported instead.
+      { name: 'body given twice on a terminal', args: ['send-message', '--input', JSON.stringify({ ...SENDER, body: 'typed' }), '--text-stdin', 'body', '--json'], stdin: 'text\n', stdinIsTerminal: true, message: 'body is given twice' },
       { name: 'field the operation lacks', args: ['send-message', '--input', JSON.stringify(SENDER), '--text-stdin', 'subject', '--json'], stdin: 'text\n', message: '--text-stdin subject is not supported for send-message' },
     ]);
   }, MULTI_RUN_TEST_TIMEOUT_MS);
