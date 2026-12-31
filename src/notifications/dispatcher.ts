@@ -1023,11 +1023,23 @@ async function uploadTelegramFile(
       finish(fail("Request timeout", transportRetry()));
     });
     // A response that ends before its body is complete never emits end: resolve on the abort instead.
-    const onResponseAborted = (): void => {
-      req.destroy();
-      finish(fail("Response aborted", transportRetry()));
-    };
     req.on("response", (res) => {
+      const onResponseAborted = (): void => {
+        req.destroy();
+        const status = res.statusCode;
+        // The status and headers arrived, so a non-2xx answer is classified by them without its body.
+        if (status !== undefined && (status < 200 || status >= 300)) {
+          const retryAfter = res.headers?.["retry-after"];
+          finish(
+            withRetry(
+              fail(`HTTP ${status}`),
+              httpRetry(status, { retryAfter: typeof retryAfter === "string" ? retryAfter : undefined }),
+            ),
+          );
+          return;
+        }
+        finish(fail("Response aborted", transportRetry()));
+      };
       res.on("aborted", onResponseAborted);
       res.on("error", onResponseAborted);
       res.on("close", () => {
