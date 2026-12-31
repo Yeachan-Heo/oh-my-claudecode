@@ -89,9 +89,9 @@ describe('auto-merge fan-out rebase without reflogs', () => {
   }, 30_000);
 
   it.each([
-    ['merges a commit made between owners', false],
-    ['holds a commit made between owners when the leader moved back meanwhile', true],
-  ])('%s when HEAD reflogs are disabled', async (_name, rewind) => {
+    ['', false],
+    [' while the leader moved back', true],
+  ])('holds a commit made between owners%s when HEAD reflogs are disabled', async (_name, rewind) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -125,14 +125,15 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     const drained = await successor.drainAndStop();
     active = undefined;
 
-    expect(isAncestor(repoRoot, sha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(!rewind);
-    expect(drained.unmerged.map(({ reason }) => reason)).toEqual(rewind ? ['worker-base-unknown'] : []);
+    expect(isAncestor(repoRoot, sha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(drained.unmerged.map(({ reason }) => reason)).toEqual(['worker-base-unknown']);
   }, 30_000);
 
   it.each([
-    ['', false],
-    [', and a reset on another commit overwrote ORIG_HEAD', true],
-  ])('holds a saved unmerged worker tip after the leader published and withdrew it between owners%s', async (_name, overwritten) => {
+    ['', 'rebase'],
+    [', and a reset on another commit overwrote ORIG_HEAD', 'overwritten'],
+    [', and the worker moved with git checkout -B, which leaves no ORIG_HEAD', 'checkout'],
+  ])('holds a saved unmerged worker tip after the leader published and withdrew it between owners%s', async (_name, move) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -161,8 +162,10 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     git(repoRoot, 'update-ref', leaderRef, original);
     const newer = commitWithFile(repoRoot, original, [original], { path: 'leader.txt', content: 'leader\n' }, 'leader after publish');
     git(repoRoot, 'update-ref', leaderRef, newer);
-    git(worker.worktreePath, 'rebase', '-q', newer);
-    if (overwritten) {
+    git(worker.worktreePath, ...(move === 'checkout' ? ['checkout', '-q', '-B', worker.branch, newer] : ['rebase', '-q', newer]));
+    if (move === 'checkout') {
+      expect(() => git(worker.worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD')).toThrow();
+    } else if (move === 'overwritten') {
       git(worker.worktreePath, 'checkout', '-q', '--detach', base);
       git(worker.worktreePath, 'reset', '-q', '--hard', 'HEAD');
       git(worker.worktreePath, 'checkout', '-q', worker.branch);
@@ -179,52 +182,6 @@ describe('auto-merge fan-out rebase without reflogs', () => {
 
     expect(isAncestor(repoRoot, original, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
     expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
-    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
-  }, 30_000);
-
-  it('holds a saved unmerged worker tip moved onto the leader by checkout -B without ORIG_HEAD', async () => {
-    vi.stubEnv('OMC_RUNTIME_V2', '1');
-    vi.stubEnv('OMC_STATE_DIR', undefined);
-    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
-    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
-    const teamName = `no-reflog-checkout-${randomUUID().slice(0, 12)}`;
-    fixture = await createGitFixture({ workerCount: 1, teamName });
-    const repoRoot = realpathSync(fixture.repoRoot);
-    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
-    disableHeadReflogs(repoRoot);
-    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
-    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
-    const leaderRef = `refs/heads/${fixture.leaderBranch}`;
-    const base = fixture.getBranchSha(fixture.leaderBranch);
-    const worker = fixture.workers[0]!;
-    const config = {
-      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
-      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
-    };
-    const original = await fixture.commitFile(worker.name, 'removed.txt', 'removed\n');
-    const first = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
-    active = first;
-    await first.registerWorker(worker.name, base);
-    await first.drainAndStop();
-    active = undefined;
-
-    git(repoRoot, 'update-ref', leaderRef, original);
-    const newer = commitWithFile(repoRoot, original, [original], { path: 'leader.txt', content: 'leader\n' }, 'leader after publish');
-    git(repoRoot, 'update-ref', leaderRef, newer);
-    git(worker.worktreePath, 'checkout', '-q', '-B', worker.branch, newer);
-    expect(() => git(worker.worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD')).toThrow();
-    git(repoRoot, 'update-ref', leaderRef, base);
-
-    const successor = await startMergeOrchestrator(config);
-    active = successor;
-    await successor.registerWorker(worker.name, base);
-    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
-    const drained = await successor.drainAndStop();
-    active = undefined;
-
-    expect(isAncestor(repoRoot, original, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
-    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
-    expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
     expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
@@ -292,7 +249,7 @@ describe('auto-merge fan-out rebase without reflogs', () => {
   it.each([
     ['holds an integrated worker level with the leader that took a leader commit removed before the next owner', true, true],
     ['holds an integrated worker behind the leader that took a leader commit removed before the next owner', true, false],
-    ['merges later work of an integrated worker that took nothing from the leader', false, false],
+    ['holds later work of an integrated worker, also when it took nothing from the leader', false, false],
   ])('%s when HEAD reflogs are disabled', async (_name, tookLeader, level) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
@@ -348,8 +305,8 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     active = undefined;
 
     expect(isAncestor(repoRoot, removed, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
-    expect(isAncestor(repoRoot, later, leaderSha(repoRoot, fixture.leaderBranch))).toBe(!tookLeader);
-    expect(drained.unmerged.map(({ reason }) => reason)).toEqual(tookLeader ? ['worker-base-unknown'] : []);
+    expect(isAncestor(repoRoot, later, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(drained.unmerged.map(({ reason }) => reason)).toEqual(['worker-base-unknown']);
   }, 30_000);
 
   // Without a reflog, Git's traces of these commands are the same as those of a rebase onto a leader commit that is gone.

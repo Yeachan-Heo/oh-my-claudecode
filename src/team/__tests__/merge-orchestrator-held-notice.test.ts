@@ -140,7 +140,7 @@ describe('notice about a held worker without reflogs', () => {
     expect(heldNoticeCount(leaderInbox(repoRoot, teamName))).toBe(1);
   }, 30_000);
 
-  it('merges a worker that took nothing without a held notice', async () => {
+  it('tells the leader once about a held worker that only committed, because nothing shows that it took nothing', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -173,8 +173,8 @@ describe('notice about a held worker without reflogs', () => {
     const drained = await successor.drainAndStop();
     active = undefined;
 
-    expect(drained.unmerged).toEqual([]);
-    expect(isAncestor(repoRoot, later, leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
-    expect(heldNoticeCount(leaderInbox(repoRoot, teamName))).toBe(0);
+    expect(drained.unmerged).toEqual([{ workerName: 'worker-1', reason: 'worker-base-unknown' }]);
+    expect(isAncestor(repoRoot, later, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(heldNoticeCount(leaderInbox(repoRoot, teamName))).toBe(1);
   }, 30_000);
 });

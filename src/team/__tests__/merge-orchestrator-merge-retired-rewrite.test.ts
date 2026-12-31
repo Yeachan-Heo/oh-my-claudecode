@@ -560,9 +560,9 @@ describe('retired merge base rewritten by the worker', () => {
     expect(persistedState(repoRoot, teamName).verified?.bases?.[worker.name]).toBeUndefined();
   }, 30_000);
 
-  it('merges plain new commits made during the scratch merge with reflogs off', async () => {
+  it('holds plain new commits made during the scratch merge with reflogs off, because nothing shows how the worker moved', async () => {
     const teamName = `merge-settle-plain-${randomUUID().slice(0, 12)}`;
-    const { repoRoot, worker, base, workerSha, handle } = await startScratchMergeFixture(teamName, true);
+    const { repoRoot, worker, workerSha, handle } = await startScratchMergeFixture(teamName, true);
     const marker = join(repoRoot, 'fixture-hooks', 'post-checkout.done');
     installPostCheckout(repoRoot, [
       `if test ! -f '${marker}'; then`,
@@ -583,19 +583,19 @@ describe('retired merge base rewritten by the worker', () => {
     const newerWorkerSha = fixture.getBranchSha(worker.branch);
     expect(newerWorkerSha).not.toBe(workerSha);
     expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(forwardLeader);
-    expect(persistedState(repoRoot, teamName).verified?.bases?.[worker.name]).toBe(base);
+    expect(persistedState(repoRoot, teamName).verified?.bases?.[worker.name]).toBeUndefined();
     await handle.pollOnce();
     const drained = await handle.drainAndStop();
     active = undefined;
-    expect(drained.unmerged).toEqual([]);
-    expect(isAncestor(newerWorkerSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(true);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(isAncestor(newerWorkerSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(false);
   }, 30_000);
 
   it.each([
-    ['holds', 'has no reflog', 'none', true],
-    ['holds', 'has only later commits in its reflog', 'truncated', true],
-    ['merges', 'only committed and has no reflog', 'none', false],
-  ])('%s a worker that %s after a retired merge whose publication was withdrawn and pruned (reflog: %s, moved: %s)', async (_verb, _name, reflog, moved) => {
+    ['has no reflog', 'none', true],
+    ['has only later commits in its reflog', 'truncated', true],
+    ['only committed and has no reflog', 'none', false],
+  ])('holds a worker that %s after a retired merge whose publication was withdrawn and pruned (reflog: %s, moved: %s)', async (_name, reflog, moved) => {
     const teamName = `merge-retired-withdrawn-${randomUUID().slice(0, 12)}`;
     const { repoRoot, worker } = await startRestartFixture(teamName);
     const base = fixture.getBranchSha(fixture.leaderBranch);
@@ -626,9 +626,9 @@ describe('retired merge base rewritten by the worker', () => {
     for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
     const drained = await handle.drainAndStop();
     active = undefined;
-    expect(drained.unmerged).toEqual(moved ? [{ workerName: worker.name, reason: 'worker-base-unknown' }] : []);
-    expect(isAncestor(later, fixture.getBranchSha(fixture.leaderBranch))).toBe(!moved);
-    expect(isAncestor(originalSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(!moved);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(isAncestor(later, fixture.getBranchSha(fixture.leaderBranch))).toBe(false);
+    expect(isAncestor(originalSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(false);
   }, 30_000);
 
   it('merges a worker that ran reset --hard HEAD before committing after a retired merge', async () => {

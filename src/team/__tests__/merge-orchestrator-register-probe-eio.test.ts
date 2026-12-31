@@ -370,8 +370,8 @@ describe('worker registration when the rebase-state probe fails', () => {
   }, 30_000);
 
   it.each([
-    ['merges a worker', 'rebase-state', false],
-    ['merges a worker', 'worker-tip', false],
+    ['holds a worker', 'rebase-state', false],
+    ['holds a worker', 'worker-tip', false],
     ['holds removed leader work', 'rebase-state', true],
     ['holds removed leader work', 'worker-tip', true],
   ])('%s without HEAD reflogs when the first %s read failed and the owner then exited (leader moved back: %s)', async (_name, failure, rewind) => {
@@ -425,8 +425,8 @@ describe('worker registration when the rebase-state probe fails', () => {
     const drained = await successor.drainAndStop();
     active = undefined;
 
-    expect(isAncestorOfLeader(workerSha)).toBe(!rewind);
+    expect(isAncestorOfLeader(workerSha)).toBe(false);
     expect(isAncestorOfLeader(leaderWork)).toBe(!rewind);
-    expect(drained.unmerged).toEqual(rewind ? [{ workerName: worker.name, reason: 'worker-base-unknown' }] : []);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 });

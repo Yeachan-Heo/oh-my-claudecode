@@ -162,7 +162,7 @@ describe('pending registration bases across reflog expiry and active rebases', (
     expect(unmerged).toEqual(expected ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
-  it('merges append-only commits when a partially expired reflog no longer reaches the saved tip', async () => {
+  it('holds append-only commits when a partially expired reflog no longer reaches the saved tip', async () => {
     const teamName = `pending-expired-${randomUUID().slice(0, 12)}`;
     const { base, worker, config } = await setup(teamName);
     await registerAndStop(config, worker.name, base);
@@ -182,8 +182,8 @@ describe('pending registration bases across reflog expiry and active rebases', (
     const drained = await successor.drainAndStop();
     active = undefined;
 
-    expect(isAncestorOfLeader(tip)).toBe(true);
-    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(false);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
   it('holds a worker that fast-forwarded to a dropped leader commit when only its later commit is left in the reflog', async () => {
