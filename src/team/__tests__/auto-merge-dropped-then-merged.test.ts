@@ -1,0 +1,161 @@
+// The leader drops commits that a worker still has. The worker must not bring them back, also after it merged the leader
+// again, but a worker that took them out itself must not stay held.
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
+import { createGitFixture, orchestratorEventLogPath, readEventLog, type GitFixture } from './helpers/git-fixture.js';
+
+describe('dropped leader commits that a worker still has', () => {
+  let fixture: GitFixture;
+  let config: OrchestratorConfig;
+  let active: OrchestratorHandle | undefined;
+
+  beforeEach(async () => {
+    process.env.OMC_RUNTIME_V2 = '1';
+    fixture = await createGitFixture({ workerCount: 2 });
+    config = {
+      teamName: fixture.teamName, repoRoot: fixture.repoRoot, leaderBranch: fixture.leaderBranch, cwd: fixture.repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 15_000,
+    };
+    git(config.repoRoot, 'checkout', config.leaderBranch);
+  });
+
+  afterEach(async () => {
+    await active?.drainAndStop();
+    active = undefined;
+    await fixture.cleanup();
+  });
+
+  const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
+
+  function commit(cwd: string, path: string, content: string): string {
+    writeFileSync(join(cwd, path), content);
+    git(cwd, 'add', '--', path);
+    git(cwd, 'commit', '-m', `Update ${path}`);
+    return git(cwd, 'rev-parse', 'HEAD');
+  }
+
+  const leaderFiles = (): string[] => git(config.repoRoot, 'ls-tree', '--name-only', config.leaderBranch).split('\n');
+
+  async function start(base: string): Promise<OrchestratorHandle> {
+    const handle = active = await startMergeOrchestrator(config);
+    for (const worker of fixture.workers) await handle.registerWorker(worker.name, base);
+    return handle;
+  }
+
+  async function poll(handle: OrchestratorHandle): Promise<void> {
+    for (let i = 0; i < 4; i += 1) await handle.pollOnce();
+  }
+
+  /** The worker has its merged commit, a later leader commit and new work. The leader drops the first two. */
+  async function dropAfterMerge() {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    const merged = commit(cwd, 'worker.txt', 'worker work\n');
+    await handle.pollOnce();
+    const dropped = commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    await handle.pollOnce();
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    return { cwd, base, handle, merged, dropped };
+  }
+
+  const mergeLeader = (cwd: string): string => git(cwd, 'merge', '--no-edit', config.leaderBranch);
+
+  it.each([
+    ['merges the leader before a poll', 'before', false],
+    ['merges the leader after a poll', 'after', false],
+    ['merges the leader before the owner restarts', 'before', true],
+  ])('keeps the dropped commit out when the worker commit is restored and the worker %s', async (_name, merge, restart) => {
+    const { cwd, base, handle: first, merged } = await dropAfterMerge();
+    let handle = first;
+    git(config.repoRoot, 'cherry-pick', merged);
+    if (merge === 'after') await handle.pollOnce();
+    mergeLeader(cwd);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+    }
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('leader-own.txt');
+    expect(leaderFiles()).not.toContain('newer.txt');
+    const reported = readEventLog(orchestratorEventLogPath(fixture.repoRoot, fixture.teamName));
+    expect(reported.some((event) => event.type === 'worker_base_rewritten' || event.type === 'worker_withdrawn')).toBe(true);
+    expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
+  });
+
+  it.each([
+    ['the leader restores both commits', true, undefined, true],
+    ['the worker reverts the dropped commit', false, undefined, true],
+    ['the worker reverts the dropped commit but keeps its line in another file', false, 'leader own work\n', false],
+  ])('after the worker merges the leader and %s, merges it only if nothing comes back', async (_name, both, moved, expected) => {
+    const { cwd, handle, merged, dropped } = await dropAfterMerge();
+    git(config.repoRoot, 'cherry-pick', merged, ...(both ? [dropped] : []));
+    mergeLeader(cwd);
+    if (!both) git(cwd, 'revert', '--no-edit', dropped);
+    if (moved) commit(cwd, 'moved.txt', moved);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect(leaderFiles().includes('leader-own.txt')).toBe(both);
+    expect(leaderFiles()).not.toContain('moved.txt');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it('merges a worker that took over the edited form in which the leader restored a commit', async () => {
+    const { cwd, handle, merged, dropped } = await dropAfterMerge();
+    git(config.repoRoot, 'cherry-pick', merged, dropped);
+    commit(config.repoRoot, 'leader-own.txt', 'edited by the leader\n');
+    git(cwd, 'merge', '--no-edit', '-X', 'theirs', config.leaderBranch);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('newer.txt');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:leader-own.txt`)).toBe('edited by the leader');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
+  it.each([
+    ['reverted the dropped work', false, true, false, false, undefined, true],
+    ['reverted the dropped work, after a restart', false, true, false, true, undefined, true],
+    ['did not revert the dropped work', false, false, false, false, undefined, false],
+    ['reverted the work but not the leader commit', true, true, false, false, undefined, false],
+    ['reverted the work and the leader commit', true, true, true, false, undefined, true],
+    ['reverted the work but keeps its line in another file', false, true, false, false, 'sender work\n', false],
+  ])('with an old leader merge commit, handles a worker that %s', async (_name, leaderOwn, revertWork, revertOwn, restart, moved, expected) => {
+    const [sender, receiver] = fixture.workers;
+    const cwd = receiver!.worktreePath;
+    const first = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(first);
+    const base = commit(config.repoRoot, 'leader-base.txt', 'stays\n');
+    const work = commit(sender!.worktreePath, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    expect(git(config.repoRoot, 'rev-list', '--parents', '-n', '1', config.leaderBranch).split(' ')).toHaveLength(3);
+    const own = leaderOwn ? commit(config.repoRoot, 'leader-own.txt', 'leader own work\n') : undefined;
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    await handle.pollOnce();
+    git(config.repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    if (own && revertOwn) git(cwd, 'revert', '--no-edit', own);
+    if (revertWork) git(cwd, 'revert', '--no-edit', work);
+    if (moved) commit(cwd, 'moved.txt', moved);
+    commit(cwd, 'receiver.txt', 'own work\n');
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(first);
+    }
+    await poll(handle);
+
+    expect(leaderFiles().includes('receiver.txt')).toBe(expected);
+    expect(leaderFiles()).not.toContain('sender.txt');
+    expect(leaderFiles()).not.toContain('leader-own.txt');
+    expect(leaderFiles()).not.toContain('moved.txt');
+    const { unmerged } = await handle.drainAndStop();
+    expect(unmerged.some(({ workerName }) => workerName === receiver!.name)).toBe(!expected);
+  });
+});

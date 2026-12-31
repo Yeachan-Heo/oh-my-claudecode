@@ -121,6 +121,30 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(existsSync(join(config.repoRoot, 'leader.txt'))).toBe(false);
   });
 
+  it.each([false, true])('keeps a later leader commit out that was dropped after the receiver replaced both sides with it (restart: %s)', async (restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const { sender, receiver, base, receiverSha } = await removeBothSidesAfterCrash();
+    let handle = await start();
+    await handle.registerWorker(receiver.name, base);
+    await handle.registerWorker(sender.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    writeFileSync(join(repoRoot, 'removed.txt'), 'removed leader work\n');
+    git(repoRoot, 'add', 'removed.txt');
+    git(repoRoot, 'commit', '-m', 'leader work that is removed later');
+    git(receiver.worktreePath, 'reset', '--hard', leaderBranch);
+    git(receiver.worktreePath, 'cherry-pick', receiverSha);
+    git(repoRoot, 'reset', '--hard', base);
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(receiver.name, base);
+    }
+    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
+
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(ancestryStatus(fixture.getBranchSha(receiver.branch))).toBe(1);
+  }, 30_000);
+
   it.each([false, true])('publishes receiver work after Git pruned the dropped sides (restart: %s)', async (restart) => {
     const { repoRoot } = config;
     const { sender, receiver, base, leaderSha, senderSha, receiverSha } = await removeBothSidesAfterCrash();

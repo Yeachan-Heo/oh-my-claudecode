@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { leaderHasChangesOf } from '../restored-changes.js';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 
@@ -43,6 +44,9 @@ describe('a leader commit that was dropped together with restored worker work', 
     active = await startMergeOrchestrator(config);
     return active;
   }
+
+  /** A file with edits at its two ends, far enough apart for Git to merge them separately. */
+  const lines = (first: string, last: string): string => [first, 'b', 'c', 'd', 'e', 'f', 'g', 'h', last, ''].join('\n');
 
   /** The worker has its merged work, a later leader commit and new work; the leader then drops the first two. */
   async function dropBoth(): Promise<{ handle: OrchestratorHandle; merged: string; dropped: string; base: string }> {
@@ -118,14 +122,127 @@ describe('a leader commit that was dropped together with restored worker work', 
     expect((await handle.drainAndStop()).unmerged).toContainEqual({ workerName: worker.name, reason: 'worker-base-unknown' });
   });
 
-  it.each(['worker commit', 'leader commit'])('merges the worker when the leader restores both commits between polls, the %s first', async (first) => {
-    const { handle, merged, dropped } = await dropBoth();
+  it.each([
+    ['worker commit', false], ['leader commit', false], ['worker commit', true], ['leader commit', true],
+  ])('merges the worker when the leader restores both commits between polls, the %s first (restart: %s)', async (first, restart) => {
+    const { handle: before, merged, dropped, base } = await dropBoth();
+    let handle = before;
     const order = first === 'worker commit' ? [merged, dropped] : [dropped, merged];
     git(config.repoRoot, 'cherry-pick', order[0]);
     await handle.pollOnce();
     await handle.pollOnce();
     expect(leaderHasFile('newer.txt')).toBe(false);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start();
+      await handle.registerWorker(fixture.workers[0].name, base);
+      await handle.pollOnce();
+      expect(leaderHasFile('newer.txt')).toBe(false);
+    }
     git(config.repoRoot, 'cherry-pick', order[1]);
+    await handle.pollOnce();
+
+    expect(leaderHasFile('newer.txt')).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
+
+  it.each([[false], [true]])('merges the worker when the leader takes back its original commit and restores the dropped one later (restart: %s)', async (restart) => {
+    const { handle: before, merged, dropped, base } = await dropBoth();
+    let handle = before;
+    git(config.repoRoot, 'merge', '--ff-only', merged);
+    await handle.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start();
+      await handle.registerWorker(fixture.workers[0].name, base);
+      await handle.pollOnce();
+      expect(leaderHasFile('newer.txt')).toBe(false);
+    }
+    git(config.repoRoot, 'cherry-pick', dropped);
+    await handle.pollOnce();
+
+    expect(leaderHasFile('newer.txt')).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
+
+  it('accepts restored text when only the leader changed the executable mode', () => {
+    const { repoRoot } = config;
+    const base = commit(repoRoot, 'tool.sh', 'first\nsecond\n');
+    const dropped = commit(repoRoot, 'tool.sh', 'first\nchanged\n');
+    git(repoRoot, 'reset', '--hard', base);
+    git(repoRoot, 'update-index', '--chmod=+x', 'tool.sh');
+    git(repoRoot, 'commit', '-m', 'Make the tool executable');
+    git(repoRoot, 'reset', '--hard');
+    const executable = git(repoRoot, 'rev-parse', 'HEAD');
+    git(repoRoot, 'cherry-pick', dropped);
+    const restored = git(repoRoot, 'rev-parse', 'HEAD');
+
+    expect(leaderHasChangesOf(repoRoot, dropped, [base], executable)).toBe(false);
+    expect(leaderHasChangesOf(repoRoot, dropped, [base], restored)).toBe(true);
+  });
+
+  it.each([[true, true], [false, false]])('compares a restored executable mode apart from the text (mode restored: %s)', (restored, expected) => {
+    const { repoRoot } = config;
+    const base = commit(repoRoot, 'tool.sh', 'first\nsecond\nthird\nfourth\n');
+    git(repoRoot, 'update-index', '--chmod=+x', 'tool.sh');
+    git(repoRoot, 'commit', '-m', 'Make the tool executable');
+    const dropped = git(repoRoot, 'rev-parse', 'HEAD');
+    git(repoRoot, 'reset', '--hard', base);
+    commit(repoRoot, 'tool.sh', 'first\nsecond\nthird\nleader edit\n');
+    if (restored) {
+      git(repoRoot, 'update-index', '--chmod=+x', 'tool.sh');
+      git(repoRoot, 'commit', '-m', 'Make the tool executable again');
+    }
+    const leader = git(repoRoot, 'rev-parse', 'HEAD');
+
+    expect(leaderHasChangesOf(repoRoot, dropped, [base], leader)).toBe(expected);
+  });
+
+  it('releases the worker after a restart between restoring the worker and leader commits', async () => {
+    const { handle: first, merged, dropped, base } = await dropBoth();
+    git(config.repoRoot, 'cherry-pick', merged);
+    await first.pollOnce();
+    await first.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+    await first.drainAndStop();
+
+    const handle = await start();
+    await handle.registerWorker(fixture.workers[0].name, base);
+    await handle.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+    git(config.repoRoot, 'cherry-pick', dropped);
+    await handle.pollOnce();
+
+    expect(leaderHasFile('newer.txt')).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
+
+  it('merges the worker when the leader restores a dropped executable mode and edits the file text', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'data.txt', lines('first', 'last'));
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const merged = commit(worker.worktreePath, 'worker.txt', 'worker work\n');
+    await handle.pollOnce();
+    expect(leaderHasFile('worker.txt')).toBe(true);
+    git(config.repoRoot, 'update-index', '--chmod=+x', 'data.txt');
+    git(config.repoRoot, 'commit', '-m', 'Make data.txt executable');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    await handle.pollOnce();
+    commit(worker.worktreePath, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+
+    git(config.repoRoot, 'cherry-pick', merged);
+    writeFileSync(join(config.repoRoot, 'data.txt'), lines('changed', 'leader edit'));
+    git(config.repoRoot, 'add', 'data.txt');
+    git(config.repoRoot, 'update-index', '--chmod=+x', 'data.txt');
+    git(config.repoRoot, 'commit', '-m', 'Restore executable mode and edit data');
+    await handle.pollOnce();
     await handle.pollOnce();
 
     expect(leaderHasFile('newer.txt')).toBe(true);
