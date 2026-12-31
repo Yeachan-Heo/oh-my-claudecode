@@ -25,16 +25,21 @@ interface Located {
   agent: 'claude' | 'codex';
   shell: boolean;
   rows: Cell[][];
+  hasFooter?: boolean;
 }
 
 const CLAUDE_PROMPT = /^\s*[❯>!](?:[\s\u00a0]|$)/u;
 const RULE = /^\s*[─━]{10,}/u;
 const CLAUDE_CHOICE_FOOTER = /Esc to cancel|Enter to select/iu;
-const CODEX_PROMPT = /^\s{0,2}›(?:\s|$)/u;
+// Codex draws continuation rows indented two columns, so only a flush marker
+// starts the composer.
+const CODEX_PROMPT = /^›(?:\s|$)/u;
 // Codex draws a status footer under the composer: the model and working
 // directory, then the key hints. A draft can hold blank rows and rows that look
-// like a footer, so only the footer rows at the bottom of the screen are cut off.
-const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
+// like a footer, so only a footer block confirmed by a known footer row at the
+// bottom of the screen is cut off, and trimming stops at the blank separator.
+const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
+const CODEX_FOOTER_ANCHOR = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|(?:GPT-|gpt-).*·)/u;
 const CODEX_MAX_LINES = 6;
 
 export function readPaneInputField(captured: string): PaneInputField {
@@ -46,6 +51,8 @@ export function readPaneInputField(captured: string): PaneInputField {
     .join('\n')
     .trim();
   const { agent, shell } = located;
+  // A bare › row with no footer is as likely a shell prompt as a live composer.
+  if (text === '' && agent === 'codex' && !located.hasFooter) return { kind: 'unknown' };
   if (text === '') return { kind: 'empty', agent, shell };
   return { kind: 'text', agent, shell, text, styled: captured.includes('\x1b') };
 }
@@ -173,14 +180,39 @@ function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
   if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
   const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
   if (prompt < 0) return undefined;
-  let end = rows.length;
-  while (end > prompt + 1 && (lines[end - 1].trim() === '' || CODEX_FOOTER.test(lines[end - 1]))) end -= 1;
-  if (end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
+  const boundary = codexContentEnd(lines, prompt);
+  if (boundary === 'unknown') return 'unknown';
+  if (boundary.end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
   return {
     agent: 'codex',
     shell: false,
-    rows: [afterMarker(rows[prompt], markerIndex(rows[prompt])), ...rows.slice(prompt + 1, end)],
+    hasFooter: boundary.footer,
+    rows: [afterMarker(rows[prompt], markerIndex(rows[prompt])), ...rows.slice(prompt + 1, boundary.end)],
   };
+}
+
+/** Index where the Codex draft ends, after cutting a confirmed footer block. */
+function codexContentEnd(lines: string[], prompt: number): { end: number; footer: boolean } | 'unknown' {
+  let bottom = lines.length - 1;
+  while (bottom > prompt && lines[bottom].trim() === '') bottom -= 1;
+  if (bottom <= prompt) return { end: prompt + 1, footer: false };
+  if (!CODEX_FOOTER.test(lines[bottom])) return { end: bottom + 1, footer: false };
+  let top = bottom;
+  let anchored = false;
+  while (top > prompt && CODEX_FOOTER.test(lines[top])) {
+    if (CODEX_FOOTER_ANCHOR.test(lines[top])) anchored = true;
+    top -= 1;
+  }
+  // A footer-shaped row without a known footer row may be draft text.
+  if (!anchored) return 'unknown';
+  const footerStart = top + 1;
+  // Without a blank separator, a generic top row could be the last draft row.
+  if (!CODEX_FOOTER_ANCHOR.test(lines[footerStart]) && footerStart > prompt && lines[footerStart - 1].trim() !== '') {
+    return 'unknown';
+  }
+  let end = footerStart;
+  while (end > prompt + 1 && lines[end - 1].trim() === '') end -= 1;
+  return { end, footer: true };
 }
 
 /** Index of the first non-blank cell, which is the prompt marker of a matched row. */

@@ -73,6 +73,17 @@ describe('readPaneInputField', () => {
     expect(inputFieldHolds(field, 'firstsecond')).toBe(true);
   });
 
+  it('reads an empty Codex composer only with a footer on screen', () => {
+    const captured = [
+      '› ',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured)).toEqual({ kind: 'empty', agent: 'codex', shell: false });
+    expect(readPaneInputField('› ')).toEqual({ kind: 'unknown' });
+  });
+
   it('reads a Codex draft whose leading rows are blank as text', () => {
     expect(readPaneInputField('› \n  \n  second'))
       .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'second', styled: false });
@@ -96,6 +107,55 @@ describe('readPaneInputField', () => {
     const field = readPaneInputField('› look here\n  build · ~/work\n  second\n\n  GPT-6-Astra medium · /private/tmp/work');
     expect(field).toMatchObject({ kind: 'text', agent: 'codex', text: 'look here\n  build · ~/work\n  second' });
     expect(inputFieldIsExactly(field, 'look here')).toBe(false);
+  });
+
+  it('does not take an indented continuation chevron as the Codex composer start', () => {
+    const captured = [
+      '› first',
+      '  › quoted',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    const field = readPaneInputField(captured);
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  › quoted', styled: false });
+    expect(inputFieldIsExactly(field, 'quoted')).toBe(false);
+  });
+
+  it('keeps a footer-shaped final Codex draft row before the footer separator', () => {
+    const lines = [
+      '› look here',
+      '  build · ~/work',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ];
+    const plain = readPaneInputField(lines.join('\n'));
+    expect(plain).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'look here\n  build · ~/work', styled: false });
+    expect(inputFieldIsExactly(plain, 'look here')).toBe(false);
+
+    const styledFooter = [
+      ...lines.slice(0, 3),
+      `\x1b[2m${lines[3]}\x1b[0m`,
+      `\x1b[2m${lines[4]}\x1b[0m`,
+    ].join('\n');
+    expect(readPaneInputField(styledFooter))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'look here\n  build · ~/work', styled: true });
+  });
+
+  it('reports a Codex draft ending in an unconfirmed footer-shaped row as unknown', () => {
+    expect(readPaneInputField('› look here\n  build · ~/work')).toEqual({ kind: 'unknown' });
+  });
+
+  it('cuts the reconnect footer that ends with the quit hint', () => {
+    const field = readPaneInputField(frame('codex', '0.167.0', 'done-reconnecting.txt'));
+    expect(field).toMatchObject({ kind: 'text', agent: 'codex', shell: false });
+    expect(inputFieldHolds(field, 'Reply with OK')).toBe(false);
+  });
+
+  it('reports the Codex shell prompt after exit as unknown instead of an empty composer', () => {
+    expect(readPaneInputField(frame('codex', 'synthetic', 'shell-prompt-after-exit-single-angle.txt')))
+      .toEqual({ kind: 'unknown' });
   });
 
   it('keeps the text below a divider row in a Claude draft', () => {
