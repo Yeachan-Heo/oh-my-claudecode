@@ -108,6 +108,8 @@ describe('collectRules', () => {
   it('masks an emphasized key that starts with an underscore after its prefix, and a long JWT', () => {
     expect(textsOf([`__sk-proj-_${'a'.repeat(40)}__`])).toEqual(['__sk-proj-[REDACTED]__']);
     expect(textsOf([`Use ghs_123456_eyJ${'a'.repeat(20)}.${'b'.repeat(5000)}.${'c'.repeat(40)} here`])).toEqual(['Use ghs_**** here']);
+    // Behind a name the patterns find no token, so the text stays as it was written.
+    expect(textsOf([`prefix_${jwtToken}`])).toEqual([`prefix_${jwtToken}`]);
   });
 
   it('masks the value of a name that starts like a GitHub token with OMC_REDACT_KEY_SHAPES=1', () => {

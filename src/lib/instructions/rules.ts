@@ -20,7 +20,7 @@ export interface InstructionRule {
 // A GitHub installation token with a JWT. redactTokens stops at its first dot, so maskKeys joins the parts to one word. A name such as
 // `TOKEN` at its end stays readable for redactTokens. Without the dots the first part is consumed all the same, so no text is searched again
 // from the middle and the time stays linear.
-const GITHUB_JWT = /(?<![A-Za-z0-9])ghs_(?:\d+_)?eyJ(?:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*[A-Za-z0-9-]|[A-Za-z0-9_-]*[A-Za-z0-9-])/g;
+const GITHUB_JWT = /\bghs_(?:\d+_)?eyJ(?:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*[A-Za-z0-9-]|[A-Za-z0-9_-]*[A-Za-z0-9-])/g;
 // The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
 // end can be Markdown emphasis and stays.
 const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}[A-Za-z0-9_-]*[A-Za-z0-9-]/g;
