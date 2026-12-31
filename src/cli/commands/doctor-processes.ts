@@ -1,5 +1,5 @@
 /**
- * `omc doctor processes`: lists the child processes OMC recorded (council seats, language servers) and their state.
+ * `omc doctor processes`: lists the child processes OMC recorded (council seats, language servers, and omc ask and omc infer model run calls under a Claude session) and their state.
  *
  * `--stop <pid>` signals one record, and only when all of these hold at the moment of stopping:
  *   - exactly one record that is not gone has that pid (a gone record names no live process);
@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import {
   groupAlive,
   listOwned,
+  processRegistryEnabled,
   unregisterOwned,
   type OwnedProcess,
 } from '../../../scripts/lib/owned-processes.mjs';
@@ -193,6 +194,6 @@ export async function doctorProcessesCommand(options: DoctorProcessesOptions = {
     return result.outcome === 'refused' ? 1 : 0;
   }
   const { processes, notes } = listOwned();
-  printList(process.env.OMC_PROCESS_REGISTRY === '1', processes, notes, json);
+  printList(processRegistryEnabled(process.env), processes, notes, json);
   return 0;
 }

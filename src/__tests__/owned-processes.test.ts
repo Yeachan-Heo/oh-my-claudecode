@@ -5,7 +5,7 @@ import { once } from 'events';
 import { randomUUID } from 'crypto';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
-import { groupAlive, listOwned, registerOwned, unregisterOwned } from '../../scripts/lib/owned-processes.mjs';
+import { groupAlive, listOwned, processRegistryEnabled, registerOwned, unregisterOwned } from '../../scripts/lib/owned-processes.mjs';
 import { dispatch } from '../../scripts/lib/council/runner.mjs';
 // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
@@ -332,6 +332,66 @@ describe('owned process registry', () => {
 
     rmSync(registryDir(), { recursive: true, force: true });
     expect(registerOwned({ pid, kind: 'test', group: false })).toBeNull();
+    expect(existsSync(registryDir())).toBe(false);
+  });
+
+  it('turns recording on only for OMC_PROCESS_REGISTRY=1, on every platform', () => {
+    expect(processRegistryEnabled({})).toBe(false);
+    expect(processRegistryEnabled({ OMC_PROCESS_REGISTRY: '0' })).toBe(false);
+    expect(processRegistryEnabled({ OMC_PROCESS_REGISTRY: '1' })).toBe(true);
+  });
+
+  it.skipIf(process.platform !== 'linux')('writes the strict start identity, with the boot id, of a new record', () => {
+    const child = sleeper();
+    const pid = child.pid as number;
+    expect(registerOwned({ pid, kind: 'test', group: false })).not.toBeNull();
+
+    const entry = listOwned().processes.find((p: { pid: number }) => p.pid === pid);
+    expect(entry).toMatchObject({ state: 'running', strictStart: expect.stringMatching(/^linux:[^:]+:[1-9]\d*$/), parentStrictStart: expect.any(String), deadlineAt: null });
+  });
+
+  it.skipIf(process.platform !== 'darwin')('writes the strict start identity, with the microseconds, of a new record on macOS', () => {
+    const child = sleeper();
+    const pid = child.pid as number;
+    expect(registerOwned({ pid, kind: 'test', group: false })).not.toBeNull();
+
+    const entry = listOwned().processes.find((p: { pid: number }) => p.pid === pid);
+    expect(entry).toMatchObject({ state: 'running', strictStart: expect.stringMatching(/^darwin:[1-9]\d*:[1-9]\d*$/) });
+  });
+
+  it('writes nothing when the switch is unset', () => {
+    delete process.env.OMC_PROCESS_REGISTRY;
+    expect(registerOwned({ pid: sleeper().pid as number, kind: 'test', group: false })).toBeNull();
+    expect(existsSync(registryDir())).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'linux')('marks a live record with a foreign boot id as gone', () => {
+    const child = sleeper();
+    const pid = child.pid as number;
+    writeRecord({ pid, processStart: processStartIdentity(pid), bootId: 'a-boot-that-is-not-this-one', parentPid: process.pid, parentStart: processStartIdentity(process.pid) });
+
+    expect(child.exitCode).toBeNull();
+    expect(listOwned().processes).toEqual([expect.objectContaining({ pid, state: 'gone' })]);
+  });
+
+  it('returns null and writes no record when the registering process cannot be read', async () => {
+    const child = sleeper();
+    const parentPid = await deadPid();
+    expect(registerOwned({ pid: child.pid as number, kind: 'ask', group: false, parent: { pid: parentPid } })).toBeNull();
+    expect(existsSync(registryDir())).toBe(false);
+  });
+
+  it('names the given process as the registering process and keeps the ISO deadline', () => {
+    const child = sleeper();
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+    expect(registerOwned({ pid: child.pid as number, kind: 'ask', group: false, deadlineAt, parent: { pid: process.pid } })).not.toBeNull();
+
+    expect(listOwned().processes).toEqual([expect.objectContaining({ parentPid: process.pid, kind: 'ask', deadlineAt, state: 'running' })]);
+  });
+
+  it('returns null and writes no record when the deadline is not an ISO string', () => {
+    const child = sleeper();
+    expect(registerOwned({ pid: child.pid as number, kind: 'ask', group: false, deadlineAt: 'soon' })).toBeNull();
     expect(existsSync(registryDir())).toBe(false);
   });
 

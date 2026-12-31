@@ -18,6 +18,8 @@ import {
 } from './lib/provider-args.mjs';
 import { CLAUDE_EMPTY_MCP_CONFIG, readOnlyRestriction, restrictedSurfaceEnabled } from './lib/restricted-surface.mjs';
 import { commandInvocation, findWindowsCommand } from './lib/windows-shim.mjs';
+import { hostProcess } from './lib/session-recover.mjs';
+import { processRegistryEnabled, registerOwned, unregisterOwned } from './lib/owned-processes.mjs';
 
 hardenWindowsExeSearch();
 
@@ -141,6 +143,31 @@ const BOUNDED_TIMEOUT_MS = {
   blackbox: parseTimeoutMs('blackbox', 'OMC_BLACKBOX_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
   openhands: parseTimeoutMs('openhands', 'OMC_OPENHANDS_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
 };
+
+// A run of a provider that has no limit above is recorded with a deadline this far after it starts.
+const UNBOUNDED_RUN_MS = 24 * 60 * 60 * 1000;
+
+// Records this run in the process registry as a child of the Claude session that started it, so the registry shows it as orphan once
+// that session ends first. Nothing is searched while the registry is off, and nothing on Windows: finding the session there reads the
+// process table through PowerShell. Null when no session is above the run, or when the search fails.
+function registerRun(provider) {
+  if (process.platform === 'win32' || !processRegistryEnabled(process.env)) return null;
+  let host;
+  try {
+    host = hostProcess(process.ppid);
+  } catch {
+    return null;
+  }
+  if (host === null) return null;
+  const limitMs = provider === 'antigravity' ? ANTIGRAVITY_TIMEOUT_MS : provider === 'muse' ? MUSE_TIMEOUT_MS : BOUNDED_TIMEOUT_MS[provider];
+  return registerOwned({
+    pid: process.pid,
+    kind: 'ask',
+    group: false,
+    deadlineAt: new Date(Date.now() + (limitMs ?? UNBOUNDED_RUN_MS)).toISOString(),
+    parent: { pid: host.pid },
+  });
+}
 
 const ASK_ORIGINAL_TASK_ENV = 'OMC_ASK_ORIGINAL_TASK';
 const ASK_ORIGINAL_TASK_ENV_ALIAS = 'OMX_ASK_ORIGINAL_TASK';
@@ -448,6 +475,7 @@ async function main() {
   // A shell spawn joins argv unquoted, so the Claude read-only configuration travels as a quoted file path there.
   const mcpDir = readOnly && provider === 'claude' && SHOULD_USE_WINDOWS_SHELL && restrictedSurfaceEnabled() ? mkdtempSync(join(tmpdir(), 'omc-ask-mcp-')) : null;
   let run;
+  let registration = null;
   try {
     let promptFile;
     if (promptDir) {
@@ -476,6 +504,7 @@ async function main() {
     const target = provider === 'blackbox'
       ? runUnderTerminal(binary, providerArgs, join(pidDir, 'pid'))
       : { command: invocation.file, args: invocation.args, env: buildProviderEnv(provider) };
+    registration = registerRun(provider);
     run = spawnSync(target.command, target.args, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
@@ -495,6 +524,7 @@ async function main() {
       killProcessGroup(join(pidDir, 'pid'));
     }
   } finally {
+    unregisterOwned(registration);
     if (promptDir) {
       rmSync(promptDir, { recursive: true, force: true });
     }
