@@ -2805,7 +2805,7 @@ export async function scaleDownOwned(
         const deadline = Date.now() + drainTimeoutMs;
         while (Date.now() < deadline) {
           // A worker that is drained goes on running until it reports done or its pane dies: what it starts meanwhile is read here.
-          if (treeKillSwitch)
+          if (paneTreeKillEnabled())
             await Promise.all(targetWorkers.map(captureEarlyPaneTree));
           const allDrained = await Promise.all(
             targetWorkers.map(async (w) => {

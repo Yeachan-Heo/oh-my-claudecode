@@ -902,6 +902,22 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
     });
   }, 60_000);
 
+  it('closes a team without force through the wait for the worker to answer, with the switch off, and closes its pane', async () => {
+    delete process.env.OMC_TEAM_KILL_PANE_TREE;
+    await withAcceptedProvider('pane-tree-wait-team', async (teamRoot) => {
+      const workerDir = join(teamRoot, 'workers', 'worker-1');
+      const requestFile = join(workerDir, 'shutdown-request.json');
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      // a timeout above zero makes the shutdown wait for the worker; the worker answers once its request to exit is on disk
+      const shutdown = shutdownTeamV2('pane-tree-wait-team', cwd, { timeoutMs: 30_000 });
+      await vi.waitFor(async () => expect(await exists(requestFile)).toBe(true), { timeout: 15_000, interval: 20 });
+      await writeJson(cwd, join(workerDir, 'shutdown-ack.json'), { status: 'accept', reason: 'ok', updated_at: new Date().toISOString() });
+      await expect(shutdown).resolves.toMatchObject({ outcome: 'cleaned' });
+      expect(tmuxSessionMocks.capturePaneProcessTree).not.toHaveBeenCalled();
+      expect(paneState.events).toContain('kill-pane');
+    });
+  }, 60_000);
+
   it('carries a tree read during the wait whose write failed to the fence when the worker exits first, and signals it', async () => {
     process.env.OMC_TEAM_KILL_PANE_TREE = '1';
     const startedLater = { panePid: 4_000_000, pids: [4_000_001, 4_000_002], startIdentities: new Map([[4_000_001, 'start-4000001'], [4_000_002, 'start-4000002']]) };

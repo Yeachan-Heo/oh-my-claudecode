@@ -13360,7 +13360,7 @@ async function shutdownTeamState(
 
   while (Date.now() < deadline) {
     // A worker that is waited for keeps running until it exits: what it starts meanwhile is read here, while its pane is live.
-    if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
+    if (paneTreeKillEnabled()) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
     const unanswered = await readPendingAcks();
     await stopOnRejection();
     // Only workers without an ack are probed, all at once and only until the deadline, so a slow probe neither adds up per worker nor
