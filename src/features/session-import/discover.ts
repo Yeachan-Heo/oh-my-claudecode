@@ -16,6 +16,8 @@ export interface DiscoveredSession {
   sessionId: string;
   cwd: string;
   modified: string;
+  /** Codex only: when the session started, from its session_meta record (ISO 8601). */
+  startedAt?: string;
 }
 
 /** The Codex home: `CODEX_HOME`, else `~/.codex` (as the MCP registry resolves it). */
@@ -46,15 +48,20 @@ function readFirstLine(fd: number): string | undefined {
 }
 
 /** The session_meta record of a rollout: its first line. */
-function readSessionMeta(path: string): { id: string; cwd: string } | undefined {
+function readSessionMeta(path: string): { id: string; cwd: string; startedAt?: string } | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
     const firstLine = readFirstLine(fd);
     if (firstLine === undefined) return undefined;
-    const record = JSON.parse(firstLine) as { type?: unknown; payload?: { id?: unknown; cwd?: unknown } };
+    const record = JSON.parse(firstLine) as { type?: unknown; payload?: { id?: unknown; cwd?: unknown; timestamp?: unknown } };
     if (record.type !== 'session_meta' || typeof record.payload?.cwd !== 'string') return undefined;
-    return { id: typeof record.payload.id === 'string' ? record.payload.id : parse(path).name, cwd: record.payload.cwd };
+    const startedAt = typeof record.payload.timestamp === 'string' ? record.payload.timestamp : undefined;
+    return {
+      id: typeof record.payload.id === 'string' ? record.payload.id : parse(path).name,
+      cwd: record.payload.cwd,
+      ...(startedAt !== undefined ? { startedAt } : {}),
+    };
   } catch {
     return undefined;
   } finally {
@@ -78,15 +85,41 @@ function rolloutFiles(directory: string): string[] {
   return files;
 }
 
+export interface CodexDiscoveryOptions {
+  /** Rollouts modified before this time (ms since epoch) are skipped without reading them. */
+  modifiedAfterMs?: number;
+}
+
+/** Whether a file was modified at or after `timeMs`; a file that cannot be stat'ed is not. */
+function modifiedAtOrAfter(path: string, timeMs: number): boolean {
+  try {
+    return statSync(path).mtimeMs >= timeMs;
+  } catch {
+    return false;
+  }
+}
+
 /** Codex rollouts under `<codexHome>/sessions` whose session cwd is `cwd`, newest first. */
-export function discoverCodexSessions(cwd: string, codexHome: string = codexHomeDirectory()): DiscoveredSession[] {
+export function discoverCodexSessions(
+  cwd: string,
+  codexHome: string = codexHomeDirectory(),
+  options: CodexDiscoveryOptions = {},
+): DiscoveredSession[] {
   const current = resolve(cwd);
   const found: Array<DiscoveredSession & { mtime: number }> = [];
   for (const path of rolloutFiles(join(codexHome, 'sessions'))) {
+    if (options.modifiedAfterMs !== undefined && !modifiedAtOrAfter(path, options.modifiedAfterMs)) continue;
     const meta = readSessionMeta(path);
     if (!meta || resolve(meta.cwd) !== current) continue;
     const mtime = statSync(path).mtimeMs;
-    found.push({ path, sessionId: meta.id, cwd: meta.cwd, modified: new Date(mtime).toISOString(), mtime });
+    found.push({
+      path,
+      sessionId: meta.id,
+      cwd: meta.cwd,
+      modified: new Date(mtime).toISOString(),
+      ...(meta.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
+      mtime,
+    });
   }
   return found.sort((a, b) => b.mtime - a.mtime).map(({ mtime: _mtime, ...entry }) => entry);
 }
