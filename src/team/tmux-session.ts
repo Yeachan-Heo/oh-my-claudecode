@@ -1882,9 +1882,23 @@ export function paneCurrentCommandLooksReady(command: string): boolean {
   const normalized = basename(command.replace(/\\/g, "/"))
     .replace(/\.(exe|cmd|bat)$/i, "")
     .toLowerCase();
+  // Any shell missing here is taken for a running provider by paneProviderRunning,
+  // so keep the common POSIX and tcsh-family shells in this list.
   return (
     SUPPORTED_POSIX_SHELLS.has(normalized) ||
-    ["cmd", "powershell", "pwsh", "nu", "elvish"].includes(normalized)
+    [
+      "cmd",
+      "powershell",
+      "pwsh",
+      "nu",
+      "elvish",
+      "dash",
+      "ash",
+      "mksh",
+      "yash",
+      "csh",
+      "tcsh",
+    ].includes(normalized)
   );
 }
 
