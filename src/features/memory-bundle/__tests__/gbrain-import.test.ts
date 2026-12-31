@@ -307,7 +307,7 @@ describe('importGbrainPages', () => {
       pageFile('people-ana', 'Open part. <private>Hidden body.</private>', '', '<private>Ana</private>');
       listing([{ slug: 'people-ana', updated: '2026-12-05T10:00:00.000Z', title: '<private>Ana</private>' }]);
       await importGbrainPages({ ...base(), apply: true });
-      expect(wikiTitles()).toHaveLength(1);
+      expect(wikiTitles()).toEqual([resolvePageFilename(project, 'people-ana')]);
       expect(readPage(project, wikiTitles()[0])).toMatchObject({ frontmatter: { title: 'people-ana' }, content: expect.stringContaining('Open part.') });
       expect(wikiText()).not.toMatch(/hidden|private>/i);
 
@@ -326,7 +326,37 @@ describe('importGbrainPages', () => {
       pageFile('people-ana', '<private>Hidden body.</private>', '', 'Ana');
       listing([{ slug: 'people-ana', updated: '2026-12-05T10:00:00.000Z', title: 'Ana' }]);
       await importGbrainPages({ ...base(), apply: true });
-      expect(wikiTitles()).toEqual([resolvePageFilename(project, 'Ana (people-ana)')]);
+      expect(wikiTitles()).toEqual([resolvePageFilename(project, 'Ana')]);
+      expect(wikiText()).not.toMatch(/hidden/i);
+    });
+
+    it('are cleared from every earlier page, also when only the listing title or text past the length limit is private', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      const importAs = async (minute: number, title: string, listed: string, text: string): Promise<void> => {
+        pageFile('people-ana', text, '', title);
+        listing([{ slug: 'people-ana', updated: at(minute), title: listed }]);
+        expect(await importGbrainPages({ ...base(), apply: true })).toMatchObject({ wikiPagesWritten: 1 });
+      };
+      await importAs(1, 'First', 'First', 'Hidden body.');
+      await importAs(2, 'Second', 'Second', 'Hidden body.');
+      expect(wikiTitles()).toHaveLength(2);
+      await importAs(3, '', 'Third <private>name</private>', 'Open.');
+      expect(wikiTitles()).toEqual([resolvePageFilename(project, 'Third')]);
+      await importAs(4, 'Fourth', 'Fourth', `${'long '.repeat(4000)}<private>end</private>`);
+      expect(wikiTitles()).toEqual([resolvePageFilename(project, 'Fourth')]);
+      expect(wikiText()).not.toMatch(/hidden/i);
+    });
+
+    it('are not kept for a local update when the gbrain page holds an update heading itself', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      const text = 'Open.\n\n---\n\n## Update (2026-01-01)\n\nHidden update.';
+      onePage(text);
+      await importGbrainPages({ ...base(), apply: true });
+      ingestKnowledge(project, { title: 'Ana', content: 'A local update.', tags: [], category: 'reference', sources: [] });
+      pageFile('people-ana', `<private>${text}</private>`, '', 'Ana');
+      listing([{ slug: 'people-ana', updated: at(9000), title: 'Ana' }]);
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiText()).toContain('A local update.');
       expect(wikiText()).not.toMatch(/hidden/i);
     });
 
