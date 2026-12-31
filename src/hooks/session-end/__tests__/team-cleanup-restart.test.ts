@@ -315,6 +315,21 @@ describe('team cleanup after a restart', () => {
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
   });
 
+  // The clock went back at the restart, so the start of the old session reads as later than the start of this boot.
+  it('keeps the team of a job nobody refreshed when its session start only looks later than this boot', async () => {
+    const sessionId = 'restart-clock-went-back';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    markSessionStarted(sessionId, new Date((bootStartSeconds() + 60) * 1000));
+    seedTeam(sessionId);
+    endSession(sessionId);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
   it('shuts the team down for a job without a boot field created a minute after this boot began', async () => {
     const sessionId = 'restart-older-build-60s-after';
     process.env[BOOT_ENV] = BEFORE_RESTART;
