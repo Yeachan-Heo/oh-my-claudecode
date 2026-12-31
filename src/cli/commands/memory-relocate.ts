@@ -125,10 +125,17 @@ function report(code: number, message: string): number {
   return code;
 }
 
-/** A path as one shell word to paste: plain when it needs no quotes, else quoted for the shell of the platform. */
-function shellWordOf(path: string): string {
+/**
+ * A path as one shell word to paste: plain when it needs no quotes, else quoted for the shell of the platform. On Windows a path
+ * with `$` or a backtick goes in single quotes, where PowerShell expands neither, with each `'` doubled. Other paths go in double
+ * quotes, where a trailing backslash would escape the closing quote, so each trailing backslash is doubled.
+ */
+export function shellWordOf(path: string, platform: NodeJS.Platform = process.platform): string {
   const text = terminalText(path);
-  if (process.platform === 'win32') return `"${text}"`;
+  if (platform === 'win32') {
+    if (/[$`]/.test(text)) return `'${text.replace(/'/g, "''")}'`;
+    return `"${text.replace(/\\+$/, (run) => run + run)}"`;
+  }
   if (/^[A-Za-z0-9_./:@+,=-]+$/.test(text)) return text;
   return `'${text.replace(/'/g, `'\\''`)}'`;
 }
@@ -629,10 +636,12 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
       return report(1, `could not record the move: ${errorMessage(error)}`);
     }
   }
+  // With --project the hint names that project too; without it the rerun would copy into the project of the current folder.
+  const projectOption = scope.project === undefined ? '' : ` --project ${shellWordOf(directory)}`;
   for (const source of unsettled) {
     console.log(
       `The memory under ${terminalText(source.path)} was not copied, so that move stays open. ` +
-        `Run omc memory relocate --from ${shellWordOf(source.path)} once the settings allow the copy.`,
+        `Run omc memory relocate --from ${shellWordOf(source.path)}${projectOption} once the settings allow the copy.`,
     );
   }
 

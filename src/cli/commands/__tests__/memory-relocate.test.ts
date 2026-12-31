@@ -21,7 +21,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import { dirname, join } from 'node:path';
-import { memoryRelocateCommand } from '../memory-relocate.js';
+import { memoryRelocateCommand, shellWordOf } from '../memory-relocate.js';
 import { memoryChangesListCommand, memoryChangesUndoCommand } from '../memory-changes.js';
 import { getMemoryPath } from '../../../hooks/project-memory/storage.js';
 import {
@@ -348,7 +348,7 @@ describe('omc memory relocate', () => {
     expect(record.sources.map((source) => source.path)).toEqual([oldPath]);
   });
 
-  it('quotes the old path in the --from command, and says nothing else is to copy while the move stays open', async () => {
+  it('quotes the old path in the --from command and names the project, and says nothing else is to copy while the move stays open', async () => {
     setEnv('OMC_STATE_DIR', state);
     const project = gitProject('shop-api');
     withOrigin(project);
@@ -366,7 +366,9 @@ describe('omc memory relocate', () => {
     expect(await run({ project, from: oldPath })).toBe(0);
     expect(stdoutText()).toContain(`The memory under ${oldPath} was not copied, so that move stays open.`);
     const quoted = process.platform === 'win32' ? `"${oldPath}"` : `'${oldPath}'`;
-    expect(stdoutText()).toContain(`Run omc memory relocate --from ${quoted} once the settings allow the copy.`);
+    expect(stdoutText()).toContain(
+      `Run omc memory relocate --from ${quoted} --project ${shellWordOf(project)} once the settings allow the copy.`,
+    );
     expect(stdoutText()).toContain('Nothing else to copy.');
     expect(stdoutText()).not.toContain('already here');
   });
@@ -760,5 +762,24 @@ describe('omc memory relocate', () => {
 
     expect(await run({ project, from: oldPath })).toBe(0);
     expect(readdirSync(ccMemoryOf(project))).toEqual(['x.md']);
+  });
+});
+
+// The platform is passed in, so the Windows quoting is checked on every system.
+describe('shellWordOf', () => {
+  it('doubles the trailing backslash of a Windows path, so the closing quote is not escaped', () => {
+    expect(shellWordOf('E:\\', 'win32')).toBe('"E:\\\\"');
+    expect(shellWordOf('C:\\work\\shop', 'win32')).toBe('"C:\\work\\shop"');
+  });
+
+  it('single-quotes a Windows path with $ or a backtick, doubling each single quote', () => {
+    expect(shellWordOf('C:\\$Recycle\\a`b', 'win32')).toBe("'C:\\$Recycle\\a`b'");
+    expect(shellWordOf("C:\\it's $x\\", 'win32')).toBe("'C:\\it''s $x\\'");
+  });
+
+  it('quotes a POSIX path with a single quote for the POSIX shell, and leaves a plain path bare', () => {
+    expect(shellWordOf("/tmp/it's", 'linux')).toBe("'/tmp/it'\\''s'");
+    expect(shellWordOf('/tmp/$x', 'linux')).toBe("'/tmp/$x'");
+    expect(shellWordOf('/tmp/shop', 'linux')).toBe('/tmp/shop');
   });
 });
