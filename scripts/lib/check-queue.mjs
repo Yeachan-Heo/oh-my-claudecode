@@ -33,6 +33,8 @@ const DEFAULT_MAX_WAIT_MS = 600_000;
 const LOCK_WAIT_MS = 3000;
 // A waiting run whose queue lock stays busy this long in a row gives up its ticket and starts without a slot.
 const BROKEN_LOCK_MS = 30_000;
+// A start time from ps etime is whole seconds, so a start up to this long before a grant still counts as after it.
+const CLOCK_TOLERANCE_MS = 1000;
 
 // A pid names a process only in the PID namespace it was read in, so a ticket from another namespace is not checked by pid.
 const PID_NAMESPACE = currentPidNamespace();
@@ -109,12 +111,12 @@ function readTicket(path, name) {
   return null;
 }
 
-// Whether a ticket still holds its place (or waits for one) at time `now`. Under the lock only. A tool holder ends with its session, and
-// in any case after UNKNOWN_LIFE_MS.
+// Whether a ticket still holds its place (or waits for one) at time `now`. Under the lock only. A holding tool ticket ends after
+// UNKNOWN_LIFE_MS, also when a background command holds it now. A tool holder also ends with its session.
 function ticketLive(ticket, now) {
   const holding = ticket.state === 'holding';
   const bounded = now - (holding ? ticket.granted_at : ticket.created_at) < UNKNOWN_LIFE_MS;
-  if (holding && ticket.holder.kind === 'tool' && !bounded) return false;
+  if (holding && ticket.tool_use_id !== null && !bounded) return false;
   if (ticket.pid_namespace !== PID_NAMESPACE) return bounded;
   const who = holding ? ticket.holder : ticket.owner;
   if (processStartIdentity(who.pid) === 'absent') return false;
@@ -192,14 +194,32 @@ function parentPidOf(pid) {
   return ps.status === 0 ? Number(ps.stdout.trim()) : null;
 }
 
-// True when a process holder belongs to a process above this one: a command started by a run that holds a slot does not wait for it. A tool
-// holder is the session process, an ancestor of every command the session runs, so it does not count here.
+// The start of a process in ms, from ps etime. Null when ps cannot read it.
+function processStartedAt(pid) {
+  const ps = spawnSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 });
+  const seconds = ps.status === 0 ? elapsedSeconds(ps.stdout.trim()) : null;
+  return seconds === null ? null : Date.now() - seconds * 1000;
+}
+
+// Whether a holding ticket holds a slot for a process above this one. A process holder is such a process. A tool holder is the session process
+// of a Bash or Monitor call: the shell of that call is its child and starts after the grant, so a command run by that shell is the call's
+// own command and does not wait. A child that started before the grant belongs to another call and waits.
+function holdsAbove(ticket, ancestors) {
+  const index = ancestors.indexOf(ticket.holder.pid);
+  if (index < 0 || compareStartIdentity(ticket.holder.pid, ticket.holder.start) !== 'same') return false;
+  if (ticket.holder.kind === 'process') return true;
+  // Index 0: the session process is this process's parent, so this process is the call's own command (its shell exec'd it).
+  const child = index === 0 ? process.pid : ancestors[index - 1];
+  const started = processStartedAt(child);
+  return started !== null && started >= ticket.granted_at - CLOCK_TOLERANCE_MS;
+}
+
+// True when a holding ticket above this process holds the slot this command would wait for. See holdsAbove.
 function heldByAncestor() {
   const ancestors = ancestorPids();
   if (ancestors.length === 0) return false;
   const dir = queueDir();
-  const locked = withQueueLock(() => readLiveTickets(dir, Date.now()).some((t) =>
-    t.state === 'holding' && t.holder.kind === 'process' && ancestors.includes(t.holder.pid) && compareStartIdentity(t.holder.pid, t.holder.start) === 'same'));
+  const locked = withQueueLock(() => readLiveTickets(dir, Date.now()).some((t) => t.state === 'holding' && holdsAbove(t, ancestors)));
   if (!locked.acquired) throw new QueueBusyError('The check queue is busy.');
   return locked.value;
 }
@@ -419,7 +439,7 @@ function soleCommandChild(sessionPid, since, text) {
     const match = PS_ROW.exec(row);
     if (match === null || Number(match[2]) !== sessionPid || !match[4].includes(text)) continue;
     const seconds = elapsedSeconds(match[3]);
-    if (seconds !== null && now - seconds * 1000 >= since) found.push(Number(match[1]));
+    if (seconds !== null && now - seconds * 1000 >= since - CLOCK_TOLERANCE_MS) found.push(Number(match[1]));
   }
   return found.length === 1 ? found[0] : null;
 }

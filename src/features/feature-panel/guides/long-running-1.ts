@@ -46,7 +46,7 @@ export const guide: GuideFile = {
       does: 'Commands that you start with omc queue run wait for a free check slot on this computer, then run. Every session shares the slots, so full test suites started at once take turns. With OMC_CHECK_QUEUE=1, heavy test, build and type-check commands Claude runs wait too.',
       when: 'Several Claude sessions or terminals run test suites or builds on the same computer at the same time, and the machine slows down or runs out of memory.',
       example: 'omc queue run -- npx vitest run waits for a slot, prints its place in line, then runs the tests. omc queue lists the slots in use and the commands that wait.',
-      after: 'Only omc queue run commands wait; OMC_CHECK_QUEUE=1 makes Claude\'s heavy commands wait, up to 9 minutes. A command waiting over 10 minutes starts without a slot. OMC_CHECK_QUEUE_SLOTS sets how many run at once; unset, one per 4 cores or 4 GiB, whichever is less. With 0, on Windows or with CI set, they start at once.',
+      after: 'Unless OMC_CHECK_QUEUE=1, only omc queue run commands wait; at 1, Claude\'s heavy ones too, up to 9 minutes. A command waiting over 10 minutes starts without a slot. OMC_CHECK_QUEUE_SLOTS sets how many run at once; unset, one per 4 cores or 4 GiB, whichever is less. With 0, on Windows or with CI set, they start at once.',
       with: [],
     },
     'ultragoal-inspect': {

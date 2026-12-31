@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -36,7 +36,7 @@ describe('check-queue HUD element', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    omcHome = mkdtempSync(join(tmpdir(), 'hud-check-queue-'));
+    omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'hud-check-queue-')));
     process.env.OMC_HOME = omcHome;
   });
 
@@ -46,12 +46,18 @@ describe('check-queue HUD element', () => {
     rmSync(omcHome, { recursive: true, force: true });
   });
 
-  function createQueueFolder(): void {
-    mkdirSync(join(omcHome, 'state', 'check-queue'), { recursive: true });
+  function queueFolder(): string {
+    return join(omcHome, 'state', 'check-queue');
+  }
+
+  // The file of a Bash or Monitor check: the element reads the queue only when one of these exists.
+  function createToolTicket(): void {
+    mkdirSync(queueFolder(), { recursive: true });
+    writeFileSync(join(queueFolder(), `tool-${'a'.repeat(32)}.json`), '{}\n');
   }
 
   it('shows the second of three waiting tickets as queue 2/3', async () => {
-    createQueueFolder();
+    createToolTicket();
     mockListCheckTickets.mockReturnValue({
       slots: 1,
       holding: [ticket('h', 'other-session', 'holding')],
@@ -65,7 +71,7 @@ describe('check-queue HUD element', () => {
   });
 
   it('shows nothing when the session has no waiting ticket', async () => {
-    createQueueFolder();
+    createToolTicket();
     mockListCheckTickets.mockReturnValue({
       slots: 1,
       holding: [ticket('h', 'sess-1', 'holding')],
@@ -86,8 +92,16 @@ describe('check-queue HUD element', () => {
     expect(mockListCheckTickets).not.toHaveBeenCalled();
   });
 
+  it('reads nothing while the folder holds only omc queue run tickets', async () => {
+    mkdirSync(queueFolder(), { recursive: true });
+    writeFileSync(join(queueFolder(), '6f1c2a9e-0000-4000-8000-000000000001.json'), '{}\n');
+
+    expect(await readCheckQueueWait('sess-1')).toBeNull();
+    expect(mockListCheckTickets).not.toHaveBeenCalled();
+  });
+
   it('shows nothing when the queue is busy', async () => {
-    createQueueFolder();
+    createToolTicket();
     mockListCheckTickets.mockImplementation(() => {
       throw new Error('The check queue is busy.');
     });

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { acquireCheckSlot, checkQueueSlots, listCheckTickets } from '../../scripts/lib/check-queue.mjs';
+import { acquireCheckSlot, checkQueueSlots, listCheckTickets, toolTicketId } from '../../scripts/lib/check-queue.mjs';
 
 // While `broken` is set, every queue lock attempt reports busy, as a lock left behind by a stuck process does.
 const queueLock = vi.hoisted(() => ({ broken: false }));
 
 vi.mock('../../scripts/lib/state-lock.mjs', async (importOriginal) => {
+  // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
   const actual = await importOriginal<typeof import('../../scripts/lib/state-lock.mjs')>();
   return {
     ...actual,
@@ -84,6 +85,30 @@ function writeHoldingTicket(pid: number, start: string | null): void {
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(ticket));
 }
 
+// A tool ticket of call t1 of session s1 that holds its slot through the session process `pid`, as the PreToolUse hook leaves it.
+function writeToolHoldingTicket(pid: number, start: string | null): void {
+  const dir = join(home, 'state', 'check-queue');
+  mkdirSync(dir, { recursive: true });
+  const id = toolTicketId('s1', 't1');
+  const now = Date.now();
+  const ticket = {
+    version: 1,
+    id,
+    state: 'holding',
+    label: 'npm',
+    cwd: home,
+    pid_namespace: pidNamespace(),
+    session_id: 's1',
+    agent_id: null,
+    tool_use_id: 't1',
+    owner: { pid: process.pid, start: linuxStart(process.pid) },
+    holder: { kind: 'tool', pid, start },
+    created_at: now,
+    granted_at: now,
+  };
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify(ticket));
+}
+
 // A process that acquires the only slot, prints its status and waits until it is killed.
 async function startHolder(): Promise<ChildProcess> {
   const script = [
@@ -145,6 +170,29 @@ describe('acquireCheckSlot', () => {
     const slot = await acquireCheckSlot({ command: ['check'], maxWaitMs: 60_000 });
     expect(slot).toMatchObject({ status: 'bypassed', reason: 'held by this session' });
     expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it.skipIf(process.platform !== 'linux')('runs at once for a command that a shell of the holder of a tool slot starts', () => {
+    writeToolHoldingTicket(process.pid, linuxStart(process.pid));
+    // The session process starts a shell after the grant, and the shell runs `omc queue run`. That command must not wait for the slot its call holds.
+    const command = [
+      `const { acquireCheckSlot } = await import(${JSON.stringify(LIB_URL)});`,
+      `const slot = await acquireCheckSlot({ command: ['omc-queue-run'], maxWaitMs: 3000 });`,
+      `process.stdout.write(JSON.stringify({ status: slot.status, reason: slot.reason }));`,
+    ].join('\n');
+    const shell = [
+      `const { spawnSync } = await import('node:child_process');`,
+      `const run = spawnSync(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(command)}], { encoding: 'utf8' });`,
+      `process.stdout.write(run.stdout);`,
+    ].join('\n');
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', shell], { encoding: 'utf8' });
+    expect(JSON.parse(result.stdout)).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('a command that the holder of a tool slot did not start still waits for the slot', async () => {
+    writeToolHoldingTicket(process.pid, linuxStart(process.pid));
+    const slot = await acquireCheckSlot({ command: ['check'], maxWaitMs: 1000 });
+    expect(slot).toMatchObject({ status: 'bypassed', reason: 'wait limit reached' });
   });
 
   it.skipIf(process.platform === 'win32')('lets waiters in the order they came, and never two at once', async () => {

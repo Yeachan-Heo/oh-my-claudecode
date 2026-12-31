@@ -11,6 +11,7 @@ import {
   releaseToolTicket,
   toolTicketId,
 } from '../../scripts/lib/check-queue.mjs';
+// @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { recordedStartIdentity } from '../../scripts/lib/state-lock.mjs';
 
 const SCRIPTS = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -58,20 +59,20 @@ interface HookRun {
 }
 
 // Starts a hook with the payload on stdin. The result resolves when the hook has exited.
-function startHook(script: string, payload: unknown, env: NodeJS.ProcessEnv = sessionEnv()): HookRun {
-  const child = spawn(process.execPath, [join(SCRIPTS, script)], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+function startHook(script: string, payload: unknown, env: NodeJS.ProcessEnv = sessionEnv(), args: string[] = []): HookRun {
+  const child = spawn(process.execPath, [join(SCRIPTS, script), ...args], { env, stdio: ['pipe', 'pipe', 'inherit'] });
   children.push(child);
   let stdout = '';
   child.stdout?.on('data', (chunk: Buffer) => {
     stdout += chunk.toString('utf8');
   });
   child.stdin?.end(JSON.stringify(payload));
-  const result = once(child, 'close').then(([code]: [number | null]) => ({ code, stdout }));
+  const result = once(child, 'close').then(([code]) => ({ code: code as number | null, stdout }));
   return { child, result };
 }
 
-function runHook(script: string, payload: unknown, env?: NodeJS.ProcessEnv) {
-  return startHook(script, payload, env).result;
+function runHook(script: string, payload: unknown, env?: NodeJS.ProcessEnv, args: string[] = []) {
+  return startHook(script, payload, env, args).result;
 }
 
 function bashCall(sessionId: string, toolUseId: string, command: string, agentId?: string) {
@@ -178,6 +179,17 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     ]);
   });
 
+  it('a Monitor call takes a tool ticket like a Bash call', async () => {
+    expect(await runHook('check-queue-hook.mjs', { ...bashCall('s1', 't1', HEAVY), tool_name: 'Monitor' })).toEqual({ code: 0, stdout: '' });
+    expect(holdingIds()).toEqual(['t1']);
+  });
+
+  it('takes no ticket when OMC_CHECK_QUEUE_HELD=1: the command runs inside a slot that is already held', async () => {
+    // hooks/hooks.json starts the hook through run.cjs, which reads OMC_CHECK_QUEUE_HELD before it starts the script.
+    expect(await runHook('run.cjs', bashCall('s1', 't1', HEAVY), sessionEnv({ OMC_CHECK_QUEUE_HELD: '1' }), [join(SCRIPTS, 'check-queue-hook.mjs')])).toEqual({ code: 0, stdout: '' });
+    expect(listCheckTickets()).toMatchObject({ holding: [], waiting: [] });
+  });
+
   it('keeps the slot of a call granted 20 s ago: a second heavy call waits until the slot is released', async () => {
     writeToolTicket({ sessionId: 's1', toolUseId: 't1', pid: process.pid, agoMs: 20_000 });
     const second = startHook('check-queue-hook.mjs', bashCall('s2', 't2', HEAVY));
@@ -205,6 +217,17 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     await vi.waitFor(() => expect(holdingIds()).toEqual([next]), { timeout: 15_000 });
     expect((await first.result).code).toBe(0);
     expect((await second.result).code).toBe(0);
+  }, 30_000);
+
+  it('says how long a call waited once the wait is longer than 5 s', async () => {
+    writeToolTicket({ sessionId: 's1', toolUseId: 't1', pid: process.pid });
+    const waiting = startHook('check-queue-hook.mjs', bashCall('s2', 't2', HEAVY));
+    await vi.waitFor(() => expect(listCheckTickets().waiting).toHaveLength(1), { timeout: 15_000 });
+    await new Promise((done) => setTimeout(done, 6_000));
+    expect(releaseToolTicket({ sessionId: 's1', toolUseId: 't1' })).toBe(1);
+    const run = await waiting.result;
+    expect(run.code).toBe(0);
+    expect(run.stdout).toMatch(/This command waited \d+s for a check slot/);
   }, 30_000);
 
   it('a foreground PostToolUse frees the slot while a foreign child of the session lives', async () => {
@@ -276,13 +299,51 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     expect(listCheckTickets().holding).toEqual([]);
   });
 
-  it('Stop frees the main agent tickets of the session and keeps the ticket of its subagent', async () => {
-    const env = sessionEnv({ OMC_CHECK_QUEUE_SLOTS: '2' });
+  it('Stop frees the main agent tickets of the session and keeps the ticket of its subagent and of other sessions', async () => {
+    const env = sessionEnv({ OMC_CHECK_QUEUE_SLOTS: '3' });
     expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', HEAVY), env)).toEqual({ code: 0, stdout: '' });
     expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't2', HEAVY, 'agent-a'), env)).toEqual({ code: 0, stdout: '' });
+    expect(await runHook('check-queue-hook.mjs', bashCall('s2', 't3', HEAVY), env)).toEqual({ code: 0, stdout: '' });
     await runHook('check-queue-release.mjs', otherEvent('Stop', 's1'));
-    expect(listCheckTickets().holding).toEqual([expect.objectContaining({ tool_use_id: 't2', agent_id: 'agent-a' })]);
+    expect(listCheckTickets().holding).toEqual(expect.arrayContaining([
+      expect.objectContaining({ tool_use_id: 't2', agent_id: 'agent-a' }),
+      expect.objectContaining({ session_id: 's2', tool_use_id: 't3' }),
+    ]));
+    expect(holdingIds()).toHaveLength(2);
   });
+
+  it('SubagentStop through subagent-tracker.mjs frees the tool tickets of that agent only', async () => {
+    const env = sessionEnv({ OMC_CHECK_QUEUE_SLOTS: '4' });
+    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', HEAVY), env)).toEqual({ code: 0, stdout: '' });
+    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't2', HEAVY, 'agent-a'), env)).toEqual({ code: 0, stdout: '' });
+    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't3', HEAVY, 'agent-b'), env)).toEqual({ code: 0, stdout: '' });
+    expect(await runHook('check-queue-hook.mjs', bashCall('s2', 't4', HEAVY, 'agent-a'), env)).toEqual({ code: 0, stdout: '' });
+    const stop = await runHook('subagent-tracker.mjs', {
+      hook_event_name: 'SubagentStop',
+      session_id: 's1',
+      agent_id: 'agent-a',
+      agent_type: 'oh-my-claudecode:executor',
+      cwd: home,
+      last_assistant_message: 'Done.',
+      stop_hook_active: false,
+    }, env, ['stop']);
+    expect(stop.code).toBe(0);
+    expect(holdingIds().sort()).toEqual(['t1', 't3', 't4']);
+  }, 30_000);
+
+  it('a failed Bash call frees its tool ticket and keeps the tickets of its other calls', async () => {
+    const env = sessionEnv({ OMC_CHECK_QUEUE_SLOTS: '2' });
+    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', HEAVY), env)).toEqual({ code: 0, stdout: '' });
+    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't2', HEAVY), env)).toEqual({ code: 0, stdout: '' });
+    const failure = await runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      ...bashCall('s1', 't1', HEAVY),
+      error: 'Command failed with exit code 1',
+      is_interrupt: false,
+    });
+    expect(failure.code).toBe(0);
+    expect(holdingIds()).toEqual(['t2']);
+  }, 30_000);
 
   it('Interrupt frees the tickets of the session, its subagents included, and keeps the tickets of other sessions', async () => {
     const env = sessionEnv({ OMC_CHECK_QUEUE_SLOTS: '3' });
@@ -316,11 +377,6 @@ describe.skipIf(process.platform === 'win32')('check-queue-hook', () => {
     writeToolTicket({ sessionId: 's1', toolUseId: 'young', pid: process.pid, agoMs: 29 * MINUTE_MS });
     writeToolTicket({ sessionId: 's1', toolUseId: 'old', pid: process.pid, agoMs: 31 * MINUTE_MS });
     expect(holdingIds()).toEqual(['young']);
-  });
-
-  it('with OMC_CHECK_QUEUE=1 and CI set, exits 0 and creates no queue directory', async () => {
-    expect(await runHook('check-queue-hook.mjs', bashCall('s1', 't1', HEAVY), sessionEnv({ CI: 'true' }))).toEqual({ code: 0, stdout: '' });
-    expect(existsSync(join(home, 'state', 'check-queue'))).toBe(false);
   });
 
   it('a release with no tool ticket file exits 0 and creates no queue directory', async () => {

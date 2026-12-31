@@ -193,11 +193,12 @@ Any value other than `0` keeps `omc queue run` on the queue; only `1` turns on t
 
 ### `check-queue-hook.mjs` (PreToolUse)
 
-Registered on `PreToolUse` for the matcher `Bash|Monitor`, with a 600 s timeout. With `OMC_CHECK_QUEUE=1`, a call whose command is heavy (see [What counts as heavy](#what-counts-as-heavy)) takes a waiting ticket and waits for a slot before it runs.
+Plugin only. The hook is registered in `hooks/hooks.json` on `PreToolUse` for the matcher `Bash|Monitor`, with a 600 s timeout. The standalone templates (`templates/hooks`) do not register it, so there `OMC_CHECK_QUEUE=1` does not make Claude's commands wait. With `OMC_CHECK_QUEUE=1`, a call whose command is heavy (see [What counts as heavy](#what-counts-as-heavy)) takes a waiting ticket and waits for a slot before it runs.
 
 - The wait lasts at most 9 minutes. Then the call starts without a slot, and the context says `[OMC] The check queue was full for 9 minutes, so this command starts without a slot.`
 - A wait longer than 5 seconds adds `[OMC] This command waited <n>s for a check slot (started at position <p>).` to the context.
 - The hook never denies the call and never changes its input. A failure at any step lets the call start without a slot.
+- A call that runs inside a slot already held (`OMC_CHECK_QUEUE_HELD=1` in its environment, as `omc queue run` gives its command) takes no ticket and starts at once.
 - The ticket is `tool-<id>.json` in `check-queue/` under the OMC state root. `<id>` is the first 32 hex digits of the SHA-256 of `session_id:tool_use_id`.
 - Once granted, the session process holds the slot until the call settles (see below).
 
@@ -210,7 +211,7 @@ Registered for `PermissionDenied` (matcher `Bash|Monitor`), `PostToolBatch`, `St
 - `Stop`: the tool tickets of the main agent. A subagent's tickets stay.
 - `Interrupt`: every tool ticket of the session, its subagents included. Tickets of other sessions stay.
 
-These events free only tool tickets. A command that became a background process keeps its slot until that process ends. `PostToolBatch` is registered without a useful matcher, so each batch starts one short node process even with `OMC_CHECK_QUEUE` unset. The hook exits at once when the queue holds no tool ticket file.
+These events free only tool tickets. A command that became a background process keeps its slot until that process ends, at most 30 minutes after the slot was granted. `PostToolBatch` is registered without a useful matcher, so each batch starts one short node process even with `OMC_CHECK_QUEUE` unset. The hook exits at once when the queue holds no tool ticket file.
 
 A subagent's tool tickets are freed by `subagent-tracker.mjs stop` after the tracker has settled the subagent's background records. A stop that the tracker blocks keeps them. With `OMC_SKIP_HOOKS=subagent-tracker` the tracker does not run, and those tickets end by the rules in the next section.
 
@@ -218,7 +219,7 @@ A subagent's tool tickets are freed by `subagent-tracker.mjs stop` after the tra
 
 `post-tool-verifier.mjs` frees the ticket of a `Bash` or `Monitor` call when the call returns. A background call (`run_in_background: true`, a `backgroundTaskId` in the result, or any `Monitor` call) keeps the slot for the one command it started: the only child process of the session that started after the slot was granted and whose command line contains the first 80 characters of the command's first line. Zero or several matches free the slot. The command line is read with `ps` and never stored. A failed call (`post-tool-use-failure.mjs`) frees its ticket outright, without that check.
 
-A holding tool ticket ends when its session process ends, and 30 minutes after the slot was granted. A waiting one ends 30 minutes after it was created. The slot of a background command ends with that command's process.
+A holding tool ticket ends when its session process ends, and 30 minutes after the slot was granted. A waiting one ends 30 minutes after it was created. The slot of a background command ends with that command's process, and in any case 30 minutes after the slot was granted.
 
 ### What counts as heavy
 
@@ -226,19 +227,19 @@ A holding tool ticket ends when its session process ends, and 30 minutes after t
 
 | Heavy | Light |
 |-------|-------|
-| `vitest`, `jest`, `pytest`, `phpunit`, `rspec` without a test file, also with only a directory: `pytest tests/`, `vitest run src/` | with a test file or a `::` test id |
+| `vitest`, `jest`, `pytest`, `phpunit`, `rspec` without a test file, also with only a directory: `pytest tests/`, `vitest run src/` | with a test file (a location after it is ignored: `:12` or an RSpec `[1:2]`, as in `x_spec.rb:12`) or a `::` test id |
 | scripts `test`, `build`, `typecheck`, `type-check`, `tsc`, `test:*`, `build:*` of `npm`, `pnpm`, `yarn` and `bun`, with or without `run` | a script with a member `watch`, `dev`, `serve`, `ui` or `start`; a test script with a test file |
 | `tsc`, `vue-tsc` | `tsc --version`, `tsc --init`, `-w` |
 | `go test ./...`, `go build ./...` | `go test ./pkg/a`, `go test` (no `...` argument) |
 | `cargo test`, `cargo build`, `cargo check`, `cargo clippy` | `cargo test <name>`, `-p <crate>` |
-| `make` without a target, `make test`, `make build`; `mvn` and `gradle` with `test`, `build`, `package` or `verify` | other `make` targets; other Maven or Gradle goals |
+| `make` without a target (`-j N` is no target), `make test`, `make build`; `mvn` and `gradle` with `test`, `build`, `package` or `verify` | other `make` targets; other Maven or Gradle goals |
 
 Rules:
 
 - A test file is a word that does not start with `-` and ends in `.test.<ext>`, `.spec.<ext>`, `_test.<ext>`, `_spec.rb` or `Test.php` (`.py` as well for pytest), or a word containing `::`. The value after `--config`, `-c`, `--root`, `--dir`, `--project`, `--reporter`, `--outputFile`, `-k`, `-m`, `-t` or `-o` is not a test file.
-- `--help`, `--version`, `--watch`, `--ui` and `--list` make a command light wherever they stand, and so does `watch` or `dev` as the first argument. `-w` makes `tsc`, `vue-tsc`, `vitest` and `jest` light.
-- Skipped before the program name: a leading `NAME=value` assignment, the redirections, `timeout N` (one duration word only), `poetry run`, `bundle exec`, `uv run`, `pnpm exec`, `npx` and `bunx`.
-- For `npm`, `pnpm`, `yarn` and `bun`, the options before the script name are skipped: `--prefix X`, `-C X`, `-w X`, `--workspace X`, `--filter X`, `-r` and `--recursive`.
+- `--help`, `--version`, `--watch`, `--watchAll`, `--ui` and `--list` make a command light wherever they stand, and so does `watch` or `dev` as the first argument. `-w` makes `tsc`, `vue-tsc`, `vitest` and `jest` light.
+- Skipped before the program name: a leading `NAME=value` assignment, the redirections, `timeout` with its options and its duration (`timeout -k 5 600 npm test`), `poetry run`, `bundle exec`, `uv run`, `pnpm exec`, `npx` and `bunx`.
+- For `npm`, `pnpm`, `yarn` and `bun`, the options before the script name are skipped, whether they stand before or after `run`: `--prefix X`, `-C X`, `-w X`, `--workspace X`, `--filter X`, `-r` and `--recursive`.
 - `python -m pytest` and `python3 -m pytest` count as `pytest`, `./gradlew` as `gradle`, and `./mvnw` as `mvn`. A program given by path is read by its name.
 
 Not read, so the command starts at once:

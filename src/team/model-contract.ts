@@ -1213,12 +1213,14 @@ export function getWorkerEnv(
   return workerEnv;
 }
 
-/** The passthrough list, the work point switches and the team worker reports switch: a recorded setting reaches a recovered worker as it reached the started one. */
+/** The passthrough list, the work point switches, the team worker reports switch and the check queue switch and slot count: a recorded setting reaches a recovered worker as it reached the started one. */
 const LAUNCH_SWITCH_ENV_ALLOWLIST = [
   'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
   'OMC_PRESERVE_DIRTY',
   'OMC_AUTO_CHECKPOINT',
   'OMC_TEAM_WORKER_REPORTS',
+  'OMC_CHECK_QUEUE',
+  'OMC_CHECK_QUEUE_SLOTS',
 ] as const;
 
 /** Variables that a launch never records, even when a list above would carry them. */

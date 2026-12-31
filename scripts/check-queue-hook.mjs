@@ -2,7 +2,8 @@
 /**
  * PreToolUse hook for Bash and Monitor calls. A heavy check (scripts/lib/heavy-check.mjs) waits for a slot of the check queue (omc queue)
  * and keeps it until the call settles (scripts/post-tool-verifier.mjs, scripts/check-queue-release.mjs). Off unless OMC_CHECK_QUEUE=1, and
- * never in CI or on Windows. The hook only waits: it never denies the call or changes its input, and any failure lets the call start.
+ * never in CI, on Windows, or under a command that already holds a slot (OMC_CHECK_QUEUE_HELD=1). The hook only waits: it never denies the
+ * call or changes its input, and any failure lets the call start.
  */
 
 import { enqueueToolTicket, holdToolTicket, waitForCheckSlot } from './lib/check-queue.mjs';
@@ -15,7 +16,7 @@ const MAX_WAIT_MS = 9 * 60 * 1000;
 const NOTICE_AFTER_MS = 5000;
 
 function enabled(env, platform) {
-  return env.OMC_CHECK_QUEUE === '1' && (env.CI ?? '') === '' && platform !== 'win32';
+  return env.OMC_CHECK_QUEUE === '1' && env.OMC_CHECK_QUEUE_HELD !== '1' && (env.CI ?? '') === '' && platform !== 'win32';
 }
 
 function say(text) {

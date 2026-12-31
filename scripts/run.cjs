@@ -1160,11 +1160,12 @@ function observationsPreCheck(targetPath, env = process.env) {
   return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
 }
 
-// check-queue-hook.mjs waits for a check-queue slot only with OMC_CHECK_QUEUE=1, outside CI and off Windows (the same tests the script makes).
+// check-queue-hook.mjs waits for a check-queue slot only with OMC_CHECK_QUEUE=1, outside CI, off Windows and not under a command that holds
+// a slot (the same tests the script makes).
 // Returns 0 to exit without starting it, or null to run it.
 function checkQueuePreCheck(targetPath, env = process.env, platform = process.platform) {
   if (basename(targetPath) !== 'check-queue-hook.mjs') return null;
-  const enabled = env.OMC_CHECK_QUEUE === '1' && (env.CI ?? '') === '' && platform !== 'win32';
+  const enabled = env.OMC_CHECK_QUEUE === '1' && env.OMC_CHECK_QUEUE_HELD !== '1' && (env.CI ?? '') === '' && platform !== 'win32';
   return enabled ? null : 0;
 }
 

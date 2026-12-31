@@ -6,12 +6,14 @@
 
 import { splitSimpleCommands } from './bash-segments.mjs';
 
-// A wrapper runs the command that follows it. '*' matches any one word. The words of a wrapper are dropped from the front of a command.
-const WRAPPERS = [['timeout', '*'], ['poetry', 'run'], ['bundle', 'exec'], ['uv', 'run'], ['pnpm', 'exec'], ['npx'], ['bunx']];
+// A wrapper runs the command that follows it. The words of a wrapper are dropped from the front of a command. timeout is read by timeoutPrefixLength.
+const WRAPPERS = [['poetry', 'run'], ['bundle', 'exec'], ['uv', 'run'], ['pnpm', 'exec'], ['npx'], ['bunx']];
+// The options of timeout that take a value. The duration after the options is not the command either.
+const TIMEOUT_VALUE_OPTIONS = new Set(['-k', '-s']);
 const PROGRAM_ALIASES = new Map([['gradlew', 'gradle'], ['mvnw', 'mvn']]);
 const PYTHON = /^python3?$/;
 // Options that make a command light whatever the program.
-const LIGHT_OPTIONS = new Set(['--help', '--version', '--watch', '--ui', '--list']);
+const LIGHT_OPTIONS = new Set(['--help', '--version', '--watch', '--watchAll', '--ui', '--list']);
 // The first word of the arguments that makes a command light.
 const LIGHT_SUBCOMMANDS = new Set(['watch', 'dev']);
 // Programs where -w starts watch mode.
@@ -19,6 +21,8 @@ const WATCH_SHORT_OPTION = new Set(['tsc', 'vue-tsc', 'vitest', 'jest']);
 // Options whose value is not a test file.
 const TEST_VALUE_OPTIONS = new Set(['--config', '-c', '--root', '--dir', '--project', '--reporter', '--outputFile', '-k', '-m', '-t', '-o']);
 const TEST_FILE = [/\.(?:test|spec)\.[^./]+$/, /_test\.[^./]+$/, /_spec\.rb$/, /Test\.php$/];
+// The location after a test file: `:12` (a line) or `[1:2]` (an RSpec example).
+const TEST_LOCATION = /(?::\d+|\[[^\]]*\])$/;
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 // Options before the script name of npm, pnpm, yarn and bun. The value options take the next word too; the others stand alone.
@@ -29,24 +33,34 @@ const GO_SUBCOMMANDS = new Set(['test', 'build']);
 const CARGO_SUBCOMMANDS = new Set(['test', 'build', 'check', 'clippy']);
 // Cargo options that take a value; the value is not the name of a test or a target.
 const CARGO_VALUE_OPTIONS = new Set(['--features', '-F', '--manifest-path', '--target', '-j', '--jobs', '--bin', '--example', '--test', '--bench', '--profile', '--target-dir', '--color', '--message-format']);
-const MAKE_VALUE_OPTIONS = new Set(['-C', '-f', '-I', '-o', '-W']);
+const MAKE_VALUE_OPTIONS = new Set(['-C', '-f', '-I', '-j', '-o', '-W']);
 const MAKE_HEAVY_TARGETS = new Set(['test', 'build']);
 const JVM_HEAVY_GOALS = new Set(['test', 'build', 'package', 'verify']);
 const JVM_VALUE_OPTIONS = new Set(['-pl', '--projects', '-f', '--file', '-P', '-s', '--settings', '-x', '--exclude-task', '-p', '--project-dir']);
 
 function startsWithWrapper(words, wrapper) {
-  return wrapper.length <= words.length && wrapper.every((part, i) => part === '*' || words[i] === part);
+  return wrapper.length <= words.length && wrapper.every((part, i) => words[i] === part);
+}
+
+// The number of words of a timeout call before its command: timeout, its options and its duration.
+function timeoutPrefixLength(words) {
+  let i = 1;
+  while (i < words.length && words[i].startsWith('-')) i += TIMEOUT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
+  return i + 1;
 }
 
 // The words after the wrappers at the front of a command.
 function unwrap(words) {
   let rest = words;
-  let wrapper = WRAPPERS.find((w) => startsWithWrapper(rest, w));
-  while (wrapper !== undefined) {
+  for (;;) {
+    if (rest[0] === 'timeout') {
+      rest = rest.slice(timeoutPrefixLength(rest));
+      continue;
+    }
+    const wrapper = WRAPPERS.find((w) => startsWithWrapper(rest, w));
+    if (wrapper === undefined) return rest;
     rest = rest.slice(wrapper.length);
-    wrapper = WRAPPERS.find((w) => startsWithWrapper(rest, w));
   }
-  return rest;
 }
 
 // The name of a program: its basename without a Windows extension; ./gradlew and ./mvnw name the tool they run.
@@ -64,7 +78,8 @@ function namesTest(args, pytest) {
       continue;
     }
     if (arg.startsWith('-')) continue;
-    if (arg.includes('::') || (pytest && arg.endsWith('.py')) || TEST_FILE.some((re) => re.test(arg))) return true;
+    const file = arg.replace(TEST_LOCATION, '');
+    if (arg.includes('::') || (pytest && file.endsWith('.py')) || TEST_FILE.some((re) => re.test(file))) return true;
   }
   return false;
 }
@@ -81,11 +96,17 @@ function operands(args, valueOptions) {
   return found;
 }
 
+// The index of the first word from i that is not an option. The value options take the next word too.
+function skipPackageOptions(args, i) {
+  let next = i;
+  while (next < args.length && args[next].startsWith('-')) next += PACKAGE_MANAGER_VALUE_OPTIONS.has(args[next]) ? 2 : 1;
+  return next;
+}
+
 // npm, pnpm, yarn and bun: the label of the script they run, or null when the script is light.
 function packageScriptLabel(program, args) {
-  let i = 0;
-  while (i < args.length && args[i].startsWith('-')) i += PACKAGE_MANAGER_VALUE_OPTIONS.has(args[i]) ? 2 : 1;
-  if (args[i] === 'run') i++;
+  let i = skipPackageOptions(args, 0);
+  if (args[i] === 'run') i = skipPackageOptions(args, i + 1);
   const script = args[i];
   if (script === undefined || script.split(':').some((member) => LIGHT_SCRIPT_MEMBERS.has(member))) return null;
   const isTest = script === 'test' || script.startsWith('test:');

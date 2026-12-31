@@ -223,7 +223,6 @@
             "type": "command",
             "command": "node",
             "timeout": 600,
-            "statusMessage": "Checking the queue for heavy commands (omc queue)",
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/check-queue-hook.mjs"

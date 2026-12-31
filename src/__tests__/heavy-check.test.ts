@@ -68,6 +68,7 @@ describe('heavyCheckLabel: light column of the table', () => {
     'pytest tests/test_a.py',
     'pytest tests/test_a.py::test_x',
     'rspec spec/a_spec.rb',
+    'rspec x_spec.rb:12',
     'phpunit tests/FooTest.php',
     'vitest run src/a_test.ts',
   ])('%s is light', (command) => {
@@ -131,6 +132,10 @@ describe('heavyCheckLabel: forms in the description', () => {
     ['npm test 2>&1 | tail -20', 'npm test'],
     ['npm run lint && npm test', 'npm test'],
     ['/usr/bin/pytest tests/', 'pytest'],
+    ['make -j 8', 'make'],
+    ['npm run -s build', 'npm build'],
+    ['npm run -w app test', 'npm test'],
+    ['timeout -k 5 600 npm test', 'npm test'],
   ])('%s is heavy with label %s', (command, label) => {
     expect(heavyCheckLabel(command)).toBe(label);
   });
@@ -167,6 +172,9 @@ describe('heavyCheckLabel: forms in the description', () => {
 
   it.each([
     'vitest --watch',
+    'vitest watch',
+    'vitest dev',
+    'jest --watchAll',
     'vitest --ui',
     'vitest --list',
     'pytest --help',
