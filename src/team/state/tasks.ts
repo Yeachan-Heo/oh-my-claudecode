@@ -4,6 +4,7 @@ import { lstat, readFile, readdir } from 'fs/promises';
 import { TASK_ID_SAFE_PATTERN } from '../contracts.js';
 import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
 import { taskRecoveryClaimTokenHash } from '../task-recovery-checkpoint.js';
+import { recordTaskFailure } from './task-failures.js';
 import type { Dirent } from 'fs';
 import type { TeamTaskStatus } from '../contracts.js';
 import type {
@@ -404,6 +405,16 @@ export async function transitionTaskStatus(
       completed_at: to === 'completed' ? new Date().toISOString() : v.completed_at,
       result: to === 'completed' ? normalizedResult : undefined,
       error: to === 'failed' ? normalizedError : undefined,
+      ...(to === 'failed'
+        ? {
+            failure_record: recordTaskFailure(v, {
+              at: new Date().toISOString(),
+              worker: v.owner,
+              reason: normalizedError ?? '',
+              source: terminalData?.metadata?.verdict_source === 'cli_worker_output_contract' ? 'verdict' : 'worker',
+            }),
+          }
+        : {}),
       delegation_compliance: to === 'completed' ? delegationCompliance ?? v.delegation_compliance : v.delegation_compliance,
       ...(escalation !== undefined ? { escalation: escalation ?? undefined } : {}),
       claim: undefined,

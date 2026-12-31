@@ -1529,6 +1529,27 @@ const settings: SettingEntry[] = [
     ],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_TASK_FAILURE_LIMIT',
+    feature: 'team-runtime',
+    title: 'Record failures of team tasks',
+    summary: 'OMC counts each failed team task and writes the limit to the team files. It does not refuse retries yet.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_TEAM_TASK_FAILURE_LIMIT',
+      off: '0',
+      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 0 to 100 in your shell before omc team starts. 0 turns it off; unset or any other value uses 3.',
+    },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each failed task adds its failure to its task file, and the limit is written to config.json and manifest.json at team start.',
+      },
+    ],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_TASK_LEASE_MS',
     feature: 'team-runtime',

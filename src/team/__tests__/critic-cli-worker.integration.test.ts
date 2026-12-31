@@ -22,7 +22,7 @@ import { processCliWorkerVerdicts } from '../runtime-v2.js';
  * handler to confirm the task transitions correctly + verdict metadata persists.
  */
 describe('critic CLI worker integration (AC-7)', () => {
-  it('verdict.json from codex critic worker drives task to completed', async () => {
+  async function runCriticVerdict(verdict: 'approve' | 'reject') {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-critic-integration-'));
     vi.stubEnv('HOME', cwd);
     vi.stubEnv('USERPROFILE', cwd);
@@ -106,9 +106,9 @@ describe('critic CLI worker integration (AC-7)', () => {
         JSON.stringify({
           role: 'critic',
           task_id: '1',
-          verdict: 'approve',
-          summary: 'integration smoke ok',
-          findings: [],
+          verdict,
+          summary: verdict === 'approve' ? 'integration smoke ok' : 'integration smoke rejected',
+          findings: verdict === 'approve' ? [] : [{ severity: 'major', message: 'integration smoke fails' }],
         }),
         'utf-8',
       );
@@ -119,18 +119,33 @@ describe('critic CLI worker integration (AC-7)', () => {
       const { readTeamConfig } = await import('../monitor.js');
       expect((await readTeamConfig(teamName, cwd))?.workers[0]?.output_file).toBe(outputFile);
       const results = await processCliWorkerVerdicts(teamName, cwd, instance.instance_id);
-      expect(results).toHaveLength(1);
-      expect(results[0].status).toBe('completed');
-
       const finalTask = JSON.parse(readFileSync(taskPath, 'utf-8'));
-      expect(finalTask.status).toBe('completed');
-      expect(finalTask.version).toBe(2);
-      expect(finalTask.metadata?.verdict).toBe('approve');
-      expect(finalTask.metadata?.verdict_role).toBe('critic');
-      expect(existsSync(outputFile + '.processed')).toBe(true);
+      return { results, finalTask, processed: existsSync(outputFile + '.processed') };
     } finally {
       vi.unstubAllEnvs();
       rmSync(cwd, { recursive: true, force: true });
     }
+  }
+
+  it('verdict.json from codex critic worker drives task to completed', async () => {
+    const { results, finalTask, processed } = await runCriticVerdict('approve');
+    expect(results).toHaveLength(1);
+    expect(results[0].status).toBe('completed');
+
+    expect(finalTask.status).toBe('completed');
+    expect(finalTask.version).toBe(2);
+    expect(finalTask.metadata?.verdict).toBe('approve');
+    expect(finalTask.metadata?.verdict_role).toBe('critic');
+    expect(processed).toBe(true);
+  });
+
+  it('reject verdict from codex critic worker records one verdict failure on the task', async () => {
+    const { results, finalTask } = await runCriticVerdict('reject');
+    expect(results).toHaveLength(1);
+    expect(results[0].status).toBe('failed');
+
+    expect(finalTask.status).toBe('failed');
+    expect(finalTask.failure_record.count).toBe(1);
+    expect(finalTask.failure_record.failures[0].source).toBe('verdict');
   });
 });
