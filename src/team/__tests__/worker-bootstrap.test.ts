@@ -502,6 +502,20 @@ describe('worker-bootstrap', () => {
     });
   });
 
+  describe('workspace repository names', () => {
+    it('lists each repository folder before the mandatory workflow', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, workspaceRepoNames: ['api', 'web'] });
+      expect(overlay).toContain('one copy of each repository of the team: api/, web/.');
+      expect(overlay.indexOf('api/, web/')).toBeLessThan(overlay.indexOf('## MANDATORY WORKFLOW'));
+    });
+
+    it('leaves the overlay unchanged when the field is absent', () => {
+      const overlay = generateWorkerOverlay(baseParams);
+      expect(overlay).not.toContain('## Repositories');
+      expect(generateWorkerOverlay({ ...baseParams, workspaceRepoNames: [] })).toBe(overlay);
+    });
+  });
+
   describe('getWorkerEnv', () => {
     it('returns correct env vars', () => {
       const env = getWorkerEnv('my-team', 'worker-2', 'gemini');

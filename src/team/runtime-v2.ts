@@ -48,7 +48,14 @@ import {
   teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
-import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import {
+  findWorkspaceRoot,
+  getGitTopLevel,
+  getOmcRoot,
+  readWorkspaceMarkerConfig,
+  validateSessionId,
+} from "../lib/worktree-paths.js";
+import { resolveWorkspaceRepos, type WorkspaceRepo } from "../lib/workspace-copies.js";
 import { replanStateAnchor } from "../features/replan-hints/config.js";
 import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
@@ -248,6 +255,7 @@ import {
   workerWorktreeBaseCommit,
   inspectTeamWorktreeCleanupSafety,
   ensureWorkerWorktree,
+  ensureWorkerWorkspaceCopies,
   installWorktreeRootAgents,
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
@@ -2172,6 +2180,11 @@ export interface StartTeamV2Config {
   /** Per-role overlay prompts. Mixed-role launches look up by worker role. */
   rolePromptByRole?: Record<string, string>;
   /**
+   * Repositories of a multi-repository team, by folder name under the `.omc-workspace` folder. Each worker folder gets one
+   * copy of each. Absent: a worker folder is one worktree, unless worker copies are on outside git and the marker lists `repos`.
+   */
+  repos?: string[];
+  /**
    * Optional pre-loaded plugin config. When omitted, `loadConfig()` is called
    * at startup. Exposed so callers (tests, bridges) can inject a config.
    * The resolved routing snapshot derived from this config is persisted to
@@ -2317,6 +2330,8 @@ interface SpawnV2WorkerOptions {
   verdictAssignmentId?: string;
   /** CLI home of the account the role names; set only for that role's worker. */
   cliHome?: CliHome;
+  /** Multi-repository team: the push guard refuses in every repository, not only in the one that holds the worker folder. */
+  refuseEverywhere?: boolean;
 }
 
 interface SpawnV2WorkerResult {
@@ -3194,6 +3209,7 @@ async function spawnV2Worker(
       worktree: opts.workerCwd ?? opts.cwd,
       prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
       inherited: envVars,
+      refuseEverywhere: opts.refuseEverywhere === true,
     }),
   );
   const launchDescriptor = opts.launchDescriptor;
@@ -4679,6 +4695,7 @@ export async function buildRecoveryPaneContext(
       worktree: workerCwd,
       prFlow: providerEnv.OMC_TEAM_PR_FLOW === "1",
       inherited: providerEnv,
+      refuseEverywhere: recoveryConfig?.workspace_repos !== undefined,
     }),
   );
   const conversation =
@@ -9528,6 +9545,8 @@ export interface TeamStartupPlan {
   autoMergeLeaderBranch: string | undefined;
   /** Base branch of the worker PRs; set only with OMC_TEAM_PR_FLOW=1. */
   prFlowBaseBranch: string | undefined;
+  /** Repositories each worker folder copies; undefined for a team that copies none. */
+  workspaceRepos: WorkspaceRepo[] | undefined;
   workspaceMode: "single" | "worktree";
   workerNames: string[];
   dependencyByIndex: Map<number, string[]>;
@@ -9542,6 +9561,60 @@ export interface TeamStartupPlan {
 
 function readWorktreeModeEnv(env: NodeJS.ProcessEnv): string | undefined {
   return env.OMC_TEAM_WORKTREE_MODE;
+}
+
+/**
+ * The repositories a team copies into each worker folder. `repos` names them; without it, the marker's `repos` list does, but only
+ * when worker copies are on and the leader folder is outside git. Throws before any state is written. Copies need named or detached
+ * mode, so `repos` turns a disabled mode into named.
+ */
+function resolveTeamWorkspaceRepos(
+  config: Pick<StartTeamV2Config, "repos" | "autoMerge">,
+  leaderCwd: string,
+  env: NodeJS.ProcessEnv,
+  worktreeMode: TeamWorktreeMode,
+): { worktreeMode: TeamWorktreeMode; workspaceRepos: WorkspaceRepo[] | undefined } {
+  const workspaceRoot = findWorkspaceRoot(leaderCwd, env);
+  const copiesOn = worktreeMode !== "disabled";
+  if (
+    config.repos === undefined &&
+    !(copiesOn && workspaceRoot !== null && getGitTopLevel(leaderCwd) === null)
+  ) {
+    return { worktreeMode, workspaceRepos: undefined };
+  }
+  if (workspaceRoot === null) {
+    throw new Error(
+      "workspace_marker_required: --repos needs a parent folder with an .omc-workspace file",
+    );
+  }
+  const names =
+    config.repos ?? readWorkspaceMarkerConfig(workspaceRoot).repos;
+  if (names === undefined) {
+    throw new Error(
+      'workspace_repos_required: use --repos backend,frontend or add "repos" to .omc-workspace',
+    );
+  }
+  // A copy per repository cannot carry the leader's auto-merge, the PR flow, a resumed branch, the stacked bases or a container.
+  const conflict = config.autoMerge
+    ? "auto-merge"
+    : env.OMC_TEAM_PR_FLOW === "1"
+      ? "OMC_TEAM_PR_FLOW=1"
+      : env.OMC_TEAM_RESUME_BRANCH
+        ? "OMC_TEAM_RESUME_BRANCH"
+        : env.OMC_TEAM_STACK_BASE === "1"
+          ? "OMC_TEAM_STACK_BASE=1"
+          : resolveExecutionBackend(env) !== "host"
+            ? "a container backend"
+            : undefined;
+  if (conflict !== undefined) {
+    throw new Error(
+      `workspace_repos_unsupported: --repos cannot be combined with ${conflict}`,
+    );
+  }
+  return {
+    worktreeMode: copiesOn ? worktreeMode : "named",
+    workspaceRepos: resolveWorkspaceRepos(workspaceRoot, names),
+  };
 }
 
 /**
@@ -9616,6 +9689,14 @@ export function resolveTeamStartupPlan(
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
     readWorktreeModeEnv(deps.env) ?? pluginCfg.team?.ops?.worktreeMode,
   );
+  const workspace = resolveTeamWorkspaceRepos(
+    config,
+    leaderCwd,
+    deps.env,
+    worktreeMode,
+  );
+  worktreeMode = workspace.worktreeMode;
+  const workspaceRepos = workspace.workspaceRepos;
 
   // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
   // against the leader branch. Auto-merge would merge those branches itself, so the two are exclusive.
@@ -9868,6 +9949,7 @@ export function resolveTeamStartupPlan(
     worktreeMode,
     autoMergeLeaderBranch,
     prFlowBaseBranch,
+    workspaceRepos,
     workspaceMode,
     workerNames,
     dependencyByIndex,
@@ -9933,6 +10015,7 @@ export async function startTeamV2(
     worktreeMode,
     autoMergeLeaderBranch,
     prFlowBaseBranch,
+    workspaceRepos,
     workspaceMode,
     workerNames,
     dependencyByIndex,
@@ -10090,17 +10173,28 @@ export async function startTeamV2(
           const linkPackages =
             pluginCfg.team?.ops?.linkNodeModules === true && resolveExecutionBackend(process.env) === "host";
           for (const workerName of workerNames) {
-            const worktree = ensureWorkerWorktree(
-              sanitized,
-              workerName,
-              leaderCwd,
-              {
-                mode: worktreeMode,
-                requireCleanLeader: true,
-                ...(resumeBranch ? { resumeBranch } : {}),
-                ...(linkPackages ? { linkNodeModules: true } : {}),
-              },
-            );
+            const worktree = workspaceRepos !== undefined
+              ? ensureWorkerWorkspaceCopies(
+                  sanitized,
+                  workerName,
+                  leaderCwd,
+                  workspaceRepos,
+                  {
+                    mode: worktreeMode,
+                    ...(linkPackages ? { linkNodeModules: true } : {}),
+                  },
+                )
+              : ensureWorkerWorktree(
+                  sanitized,
+                  workerName,
+                  leaderCwd,
+                  {
+                    mode: worktreeMode,
+                    requireCleanLeader: true,
+                    ...(resumeBranch ? { resumeBranch } : {}),
+                    ...(linkPackages ? { linkNodeModules: true } : {}),
+                  },
+                );
             if (worktree) workerWorktrees.set(workerName, worktree);
           }
         }
@@ -10232,6 +10326,7 @@ export async function startTeamV2(
           readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole),
           // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
           ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
+          ...(workspaceRepos !== undefined ? { workspaceRepoNames: workspaceRepos.map((repo) => repo.name) } : {}),
         });
         if (worktree) {
           const overlayContent = await readFile(overlayPath, "utf-8");
@@ -10346,6 +10441,9 @@ export async function startTeamV2(
       external_models_defaults: externalModelsDefaults,
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
+      ...(workspaceRepos !== undefined
+        ? { workspace_repos: workspaceRepos.map((repo) => ({ name: repo.name, repo_root: repo.repoRoot })) }
+        : {}),
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
       track_record_enabled: trackRecordEnabled,
       ...(taskFailureLimit !== undefined ? { task_failure_limit: taskFailureLimit } : {}),
@@ -10433,6 +10531,7 @@ export async function startTeamV2(
       team_state_root: teamConfig.team_state_root,
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
+      ...(teamConfig.workspace_repos !== undefined ? { workspace_repos: teamConfig.workspace_repos } : {}),
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
       track_record_enabled: teamConfig.track_record_enabled,
       ...(teamConfig.task_failure_limit !== undefined ? { task_failure_limit: teamConfig.task_failure_limit } : {}),
@@ -10545,6 +10644,7 @@ export async function startTeamV2(
           descriptor: prepared.descriptor,
         });
         const workerLaunch = await spawnV2Worker({
+          refuseEverywhere: workspaceRepos !== undefined,
           sessionName,
           ...(session.tmuxServerIdentity
             ? { tmuxServerIdentity: session.tmuxServerIdentity }
