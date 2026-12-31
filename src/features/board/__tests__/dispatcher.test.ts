@@ -193,7 +193,11 @@ while (!fs.existsSync(beat)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4
 const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
 const task = JSON.parse(fs.readFileSync(file, 'utf8'));
 task.claim.token = 'stolen';
-fs.writeFileSync(file, JSON.stringify(task));
+// Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
+// The temp name does not match the board's task pattern, so the board never reads it as a task.
+const tmp = file + '.' + process.pid + '.tmp';
+fs.writeFileSync(tmp, JSON.stringify(task));
+fs.renameSync(tmp, file);
 setInterval(() => {}, 1000);
 `);
     const board = openBoard(dir);
@@ -512,7 +516,11 @@ out = '';
 const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
 const task = JSON.parse(fs.readFileSync(file, 'utf8'));
 task.claim.token = 'stolen';
-fs.writeFileSync(file, JSON.stringify(task));
+// Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
+// The temp name does not match the board's task pattern, so the board never reads it as a task.
+const tmp = file + '.' + process.pid + '.tmp';
+fs.writeFileSync(tmp, JSON.stringify(task));
+fs.renameSync(tmp, file);
 setInterval(() => {}, 1000);
 `);
     await openBoard(dir).addTask({ subject: 'lost lease', description: '' });
