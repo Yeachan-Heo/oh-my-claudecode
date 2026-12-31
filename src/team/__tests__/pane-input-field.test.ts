@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import type { PaneInputField } from '../pane-input-field.js';
 import { inputFieldHolds, inputFieldIsExactly, readPaneInputField } from '../pane-input-field.js';
 
 const FRAMES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
@@ -296,6 +297,29 @@ describe('readPaneInputField', () => {
     expect(inputFieldHolds(field, 'stale')).toBe(false);
   });
 
+  it('keeps a divider in the live Codex draft from closing a Claude example above it', () => {
+    const captured = [
+      RULE,
+      '❯ stale',
+      RULE,
+      '› first',
+      `  ${RULE}`,
+      '  second',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    const field = readPaneInputField(captured);
+    expect(field).toEqual({
+      kind: 'text',
+      agent: 'codex',
+      shell: false,
+      text: `first\n  ${RULE}\n  second`,
+      styled: false,
+    });
+    expect(inputFieldHolds(field, 'stale')).toBe(false);
+  });
+
   it('reads a Claude field below a Codex-shaped transcript row that sits above a footer', () => {
     const captured = [
       '› old question',
@@ -368,6 +392,18 @@ describe('inputFieldHolds and inputFieldIsExactly', () => {
     const field = readPaneInputField(`${RULE}\n❯ hello\n${RULE}`);
     expect(inputFieldHolds(field, message)).toBe(false);
     expect(inputFieldIsExactly(field, message)).toBe(false);
+  });
+
+  it('rejects an empty field for a nonempty message', () => {
+    const field: PaneInputField = { kind: 'empty', agent: 'claude', shell: false };
+    expect(inputFieldHolds(field, 'hello')).toBe(false);
+    expect(inputFieldIsExactly(field, 'hello')).toBe(false);
+  });
+
+  it('rejects an unknown field for a nonempty message', () => {
+    const field: PaneInputField = { kind: 'unknown' };
+    expect(inputFieldHolds(field, 'hello')).toBe(false);
+    expect(inputFieldIsExactly(field, 'hello')).toBe(false);
   });
 });
 

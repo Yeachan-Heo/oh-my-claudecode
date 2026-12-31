@@ -168,13 +168,14 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
   const lines = rows.map(plainText);
   for (let prompt = lines.length - 1; prompt >= 1; prompt -= 1) {
     if (!CLAUDE_PROMPT.test(lines[prompt]) || !RULE.test(lines[prompt - 1])) continue;
-    // A draft can hold divider rows too: the field ends at the last one on the screen.
-    const bottom = lines.findLastIndex(line => RULE.test(line));
-    if (bottom <= prompt) continue;
     // This row may itself be a quoted line below a divider in the draft of a prompt further up.
     if (lines.slice(1, prompt).some((line, index) => CLAUDE_PROMPT.test(line) && RULE.test(lines[index]))) return 'unknown';
-    if (lines.slice(bottom + 1).some(line => CLAUDE_CHOICE_FOOTER.test(line))) return 'unknown';
     if (isInCodexDraft(lines, prompt - 1)) return 'unknown';
+    // A draft can hold divider rows too: the field ends at the last one on the screen
+    // that is not a row of a lower Codex draft.
+    const bottom = lastRuleRow(rows);
+    if (bottom <= prompt) continue;
+    if (lines.slice(bottom + 1).some(line => CLAUDE_CHOICE_FOOTER.test(line))) return 'unknown';
     const marker = markerIndex(rows[prompt]);
     return {
       agent: 'claude',
@@ -217,9 +218,10 @@ function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Loc
   };
 }
 
-/** Index of the last divider row, which is the bottom line of a Claude field. */
+/** Index of the last divider row outside a Codex draft, which is the bottom line of a Claude field. */
 function lastRuleRow(rows: Cell[][]): number {
-  return rows.findLastIndex(row => RULE.test(plainText(row)));
+  const lines = rows.map(plainText);
+  return lines.findLastIndex((line, index) => RULE.test(line) && !isInCodexDraft(lines, index));
 }
 
 /** Index where the Codex draft ends, after cutting a confirmed footer block. */
