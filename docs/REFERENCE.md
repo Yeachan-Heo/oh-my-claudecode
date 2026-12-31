@@ -3195,6 +3195,8 @@ omc hud                              # Render the current HUD statusline
 OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
 omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]   # Block until the team needs you; run in the background, then end your turn
+omc team sleep <team-name> [--json]   # Stop every worker; tasks, reports and worktrees are kept and the conversations stay resumable (exit 0 asleep, 2 refused, 4 partly asleep)
+omc team wake <team-name> [--wait <seconds>] [--report] [--json]   # Return the stopped workers to their conversations, one at a time; waits up to 100 s for the report (exit 0 all back, 2 refused, 4 some not back or still waking); `--report` only reads the last saved wake report and starts no wake
 omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]   # What a worker did, from its conversation or its panel; the last line gives the cursor for the next read
 omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
 omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team

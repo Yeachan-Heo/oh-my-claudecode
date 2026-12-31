@@ -1067,6 +1067,10 @@ export async function cleanupSessionOwnedTeams(
         return;
       }
 
+      // A team asleep or partly asleep keeps its state and workers for omc team wake: the leader's session end leaves it alone.
+      const sleepPhase = (config as { sleep?: { phase?: unknown } }).sleep?.phase;
+      if (sleepPhase === 'asleep' || sleepPhase === 'partial') return;
+
       // Legacy configs and unclassified state are readable evidence only. A
       // session-end name hint never authorizes destructive cleanup by itself.
       if (Array.isArray((config as { agentTypes?: unknown[] }).agentTypes)

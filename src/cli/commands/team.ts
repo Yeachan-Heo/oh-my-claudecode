@@ -18,17 +18,19 @@ import { teamApiNextStep } from '../../team/api-next-step.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
 import type { CliAgentType } from '../../team/model-contract.js';
 import type { PreflightFinding, PreflightWorker } from '../../team/start-preflight.js';
+import type { WakeReport, WakeReportWorker, WakeWorkerOutcome } from '../../team/team-wake.js';
 import type { TeamWaitResult } from '../../team/team-wait.js';
 import type { WorkerReadEntry, WorkerReadResult } from '../../team/worker-read.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
-import { existsSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { closeSync, existsSync, openSync, readFileSync, statSync } from 'node:fs';
 import { isatty } from 'node:tty';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { canonicalTeamOmcRoot, teamOmcRoot } from '../../team/state-paths.js';
+import { canonicalTeamOmcRoot, teamOmcRoot, teamStateRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
@@ -64,6 +66,8 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team status <team-name>
        omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]
        omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
+       omc team sleep <team-name> [--json]
+       omc team wake <team-name> [--wait <seconds>] [--report] [--json]
        omc team shutdown <team-name> [--force]
        omc team list|ls [--all] [--json]
        omc team show <team-name|instance-id> [--json]
@@ -89,6 +93,13 @@ Examples:
 Without a worker spec, quote a multi-word positional task as one shell argument. Use --task for single-word tasks.
 
 omc team wait without --timeout ends after 90 minutes with reason timeout; run it again while tasks remain open.
+
+Sleep: omc team sleep <team-name> stops every worker and keeps tasks, reports and worktrees; the workers' conversations stay resumable.
+  Exit 0 asleep, 2 refused, 4 partly asleep.
+
+Wake: omc team wake <team-name> returns each stopped worker to its conversation, one at a time, and waits up to 100 seconds for the report.
+  The wake goes on when this command ends. --report only reads the last report; --wait <seconds> (0-100) sets the wait.
+  Exit 0 all workers back, 2 refused, 4 some workers not back or still waking.
 
 Worktrees (opt-in): set team.ops.worktreeMode or OMC_TEAM_WORKTREE_MODE=detached|branch to launch workers from .omc/team/<team>/worktrees/<worker>. Status includes workspace/worktree metadata.
 
@@ -396,7 +407,7 @@ export async function assertTeamSpawnAllowed(cwd: string, env: NodeJS.ProcessEnv
   const activeTeams = await findActiveTeamsV2(cwd);
   for (const activeTeam of activeTeams) {
     const config = await teamReadConfig(activeTeam, cwd);
-    if (!isTeamStateLive(config)) continue;
+    if (!isTeamStateLive(config) || config?.sleep?.phase === 'asleep') continue;
     const manifest = await teamReadManifest(activeTeam, cwd);
     const governance = normalizeTeamGovernance(manifest?.governance, manifest?.policy);
     if (governance.one_team_per_leader_session ?? DEFAULT_TEAM_GOVERNANCE.one_team_per_leader_session) {
@@ -1160,12 +1171,13 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     const { readTeamConfig } = await import('../../team/monitor.js');
     const config = await readTeamConfig(teamName, cwd);
     console.log(`team=${snapshot.teamName} instance_id=${config?.instance_id ?? 'n/a'} phase=${snapshot.phase}`);
+    if (config?.sleep) console.log(`sleep=${config.sleep.phase}`);
     console.log(`workspace_mode=${config?.workspace_mode ?? 'single'} worktree_mode=${config?.worktree_mode ?? 'disabled'} team_state_root=${config?.team_state_root ?? 'n/a'}`);
     console.log(`workers: total=${snapshot.workers.length}`);
     const autoMerge = describeAutoMergeService(teamName, cwd);
     if (autoMerge) console.log(autoMerge);
     for (const worker of config?.workers ?? []) {
-      console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}`);
+      console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}${worker.parked === undefined ? '' : ' parked=true'}`);
       const providerState = snapshot.workers.find((entry) => entry.name === worker.name)?.providerState;
       if (providerState) {
         console.log(`provider_state worker=${worker.name} state=${providerState.state} source=${providerState.source} reason=${providerState.reason ?? 'n/a'} updated_at=${providerState.updated_at}`);
@@ -1382,6 +1394,408 @@ async function handleTeamWait(args: string[], cwd: string): Promise<void> {
     console.log(`tasks: total=${counts.total} pending=${counts.pending} blocked=${counts.blocked} in_progress=${counts.in_progress} completed=${counts.completed} failed=${counts.failed}`);
   }
   console.log(`next: ${result.next}`);
+}
+
+// ---------------------------------------------------------------------------
+// Team sleep
+// ---------------------------------------------------------------------------
+
+const TEAM_SLEEP_USAGE = 'Usage: omc team sleep <team-name> [--json]';
+
+function parseTeamSleepArgs(args: string[]): { team: string; json: boolean } {
+  let team: string | undefined;
+  let json = false;
+  for (const arg of args) {
+    if (arg === '--json') json = true;
+    else if (team === undefined && !arg.startsWith('--')) team = arg;
+    else throw new Error(TEAM_SLEEP_USAGE);
+  }
+  if (team === undefined) throw new Error(TEAM_SLEEP_USAGE);
+  return { team, json };
+}
+
+/** One line per worker: its state, the task it is in the middle of, and whether its conversation can be resumed. */
+function sleepWorkerLine(worker: { name: string; stopped: boolean; resumable: boolean }, inProgress: string | undefined): string {
+  const state = worker.stopped ? 'stopped' : 'unproven';
+  const doing = inProgress ?? 'idle';
+  const resume = worker.resumable ? 'conversation can be resumed' : 'starts fresh from its last checkpoint';
+  return `${worker.name.padEnd(8)}  ${state}  ${doing.padEnd(18)}  ${resume}`;
+}
+
+/** `omc team sleep`: stops the workers of a team and keeps its tasks, reports and worktrees. Exit 0 asleep, 2 refused, 4 partly asleep. */
+async function handleTeamSleep(args: string[], cwd: string): Promise<void> {
+  const parsed = parseTeamSleepArgs(args);
+  try {
+    await sleepTeamCommand(parsed, cwd);
+  } catch (error) {
+    // An unexpected error is reported like `omc team wait --json` reports one: a JSON error object on stdout with --json.
+    const message = error instanceof Error ? error.message : String(error);
+    if (parsed.json) console.log(JSON.stringify(safeJson({ schema_version: '1.0', ok: false, error: { code: 'sleep_failed', message } })));
+    else console.error(message);
+    process.exitCode = 1;
+  }
+}
+
+async function sleepTeamCommand(parsed: { team: string; json: boolean }, cwd: string): Promise<void> {
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const { teamListTasks } = await import('../../team/team-ops.js');
+  const { sleepTeam } = await import('../../team/team-sleep.js');
+
+  const config = await readTeamConfig(parsed.team, cwd);
+  const instanceId = config?.instance_id;
+  const result = config && instanceId && isValidTeamInstanceId(instanceId)
+    ? await sleepTeam(parsed.team, cwd, { instanceId, reason: 'user' })
+    : { outcome: 'refused' as const, reason: config ? 'instance_identity_missing' : 'team_not_found', workers: [] };
+
+  if (parsed.json) {
+    console.log(JSON.stringify(safeJson({
+      schema_version: '1.0',
+      team: parsed.team,
+      instance_id: instanceId ?? null,
+      outcome: result.outcome,
+      reason: result.reason ?? null,
+      workers: result.workers,
+    })));
+  } else if (result.outcome === 'refused') {
+    console.error(`Team "${parsed.team}" was not put to sleep: ${result.reason ?? 'unknown'}.`);
+    if (result.reason === 'earlier_boot') console.error(`Run omc team wake ${parsed.team} first.`);
+  } else {
+    const tasks = await teamListTasks(parsed.team, cwd);
+    if (result.outcome === 'asleep') {
+      printSafe(`Team "${parsed.team}" is asleep. Tasks, reports and worktrees are kept.`);
+    } else {
+      const unproven = result.workers.filter((worker) => !worker.stopped).map((worker) => worker.name);
+      printSafe(`Team "${parsed.team}" is only partly asleep. ${unproven.join(', ')} could not be proven stopped. Run omc team sleep ${parsed.team} again, or omc team wake ${parsed.team}.`);
+    }
+    for (const worker of result.workers) {
+      const task = tasks.find((entry) => entry.owner === worker.name && entry.status === 'in_progress');
+      printSafe(sleepWorkerLine(worker, task ? `task ${task.id} in progress` : undefined));
+    }
+    if (result.outcome === 'asleep') printSafe(`Wake it with: omc team wake ${parsed.team}`);
+  }
+  if (result.outcome === 'refused') process.exitCode = 2;
+  else if (result.outcome === 'partial') process.exitCode = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Team wake
+// ---------------------------------------------------------------------------
+
+const TEAM_WAKE_USAGE = 'Usage: omc team wake <team-name> [--wait <seconds>] [--report] [--json]';
+const TEAM_WAKE_RUN_USAGE = 'Usage: omc team wake-run <team-name> [--host-pane <id>]';
+/** Longest wait for the report, and the default wait. */
+const TEAM_WAKE_MAX_WAIT_SECONDS = 100;
+const TEAM_WAKE_POLL_MS = 500;
+/** Exit code of a wake-run that found a wake already running; the waiting caller joins that wake's report. */
+const WAKE_IN_PROGRESS_CODE = 4;
+const TEAM_WAKE_LOG_FILE = 'wake.log';
+const TMUX_PANE_PATTERN = /^%\d+$/;
+
+const WAKE_OUTCOME_LABEL: Record<WakeWorkerOutcome, string> = {
+  resumed: 'resumed',
+  fresh: 'fresh start',
+  not_returned: 'NOT BACK',
+  not_attempted: 'not attempted',
+};
+
+interface TeamWakeArgs {
+  team: string;
+  waitSeconds: number;
+  report: boolean;
+  json: boolean;
+}
+
+function parseTeamWakeArgs(args: string[]): TeamWakeArgs {
+  let team: string | undefined;
+  let waitSeconds = TEAM_WAKE_MAX_WAIT_SECONDS;
+  let report = false;
+  let json = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--json') json = true;
+    else if (arg === '--report') report = true;
+    else if (arg === '--wait') {
+      const value = args[++index];
+      waitSeconds = value !== undefined && /^\d+$/.test(value) ? Number(value) : Number.NaN;
+      if (!(waitSeconds >= 0 && waitSeconds <= TEAM_WAKE_MAX_WAIT_SECONDS)) throw new Error(TEAM_WAKE_USAGE);
+    } else if (team === undefined && !arg.startsWith('--')) team = arg;
+    else throw new Error(TEAM_WAKE_USAGE);
+  }
+  if (team === undefined) throw new Error(TEAM_WAKE_USAGE);
+  return { team, waitSeconds, report, json };
+}
+
+function parseTeamWakeRunArgs(args: string[]): { team: string; hostPane: string | undefined } {
+  let team: string | undefined;
+  let hostPane: string | undefined;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--host-pane') {
+      const value = args[++index];
+      if (value === undefined || !TMUX_PANE_PATTERN.test(value)) throw new Error(TEAM_WAKE_RUN_USAGE);
+      hostPane = value;
+    } else if (team === undefined && !arg.startsWith('--')) team = arg;
+    else throw new Error(TEAM_WAKE_RUN_USAGE);
+  }
+  if (team === undefined) throw new Error(TEAM_WAKE_RUN_USAGE);
+  return { team, hostPane };
+}
+
+/** A session started in a borrowed pane or window carries `CLAUDE_JOB_DIR`. */
+function isBorrowedSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDE_JOB_DIR ?? '').trim() !== '';
+}
+
+/**
+ * The tmux pane this session owns. A session in a borrowed pane has none: `CLAUDE_JOB_DIR` marks one, and in doubt the pane counts
+ * as borrowed. The borrowed-pane helper is not in this tree yet, so no other evidence is read.
+ */
+function ownTmuxPane(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (isBorrowedSession(env)) return undefined;
+  const pane = (env.TMUX_PANE ?? '').trim();
+  return TMUX_PANE_PATTERN.test(pane) ? pane : undefined;
+}
+
+/**
+ * Without its own pane, wake-run gets no tmux variables, so it cannot take a borrowed pane or window as the leader's. The cmux surface
+ * stays for a cmux team that is not borrowed: its helpers are driven through that surface, and cmux is detected from it.
+ */
+function wakeRunEnv(hostPane: string | undefined, cmuxTeam: boolean): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (hostPane === undefined) {
+    delete env.TMUX;
+    delete env.TMUX_PANE;
+    if (!(cmuxTeam && !isBorrowedSession())) delete env.CMUX_SURFACE_ID;
+  }
+  return env;
+}
+
+/** The owner of the wake the team is recorded as running: 'live' or 'dead'; null when no wake is recorded. */
+async function wakeOwnerState(cwd: string, team: string): Promise<'live' | 'dead' | null> {
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const { isProcessIdentityDead } = await import('../../team/team-owner-epoch.js');
+  const sleep = (await readTeamConfig(team, cwd))?.sleep;
+  if (sleep?.phase !== 'waking') return null;
+  return isProcessIdentityDead(sleep.owner) ? 'dead' : 'live';
+}
+
+type WakeWait =
+  | { kind: 'finished'; report: WakeReport }
+  /** The wake ended before it finished: its owner died, or the wake-run that started it exited. The report is the unfinished one. */
+  | { kind: 'stopped'; report: WakeReport | null }
+  | { kind: 'exited'; code: number; report: null }
+  | { kind: 'timed_out'; report: WakeReport | null };
+
+/**
+ * Whether a report belongs to the wait that reads it. A finished one must have finished at or after `since`. A running one is the
+ * joined wake's, or must have started at or after `since`; a report an earlier wake left is not awaited.
+ */
+function isAwaitedReport(report: WakeReport, since: number, joined: boolean): boolean {
+  if (report.finished_at !== null) return Date.parse(report.finished_at) >= since;
+  return joined || Date.parse(report.started_at) >= since;
+}
+
+/**
+ * Polls the wake report until the wake finished, stopped without finishing, a wake-run exited with a code other than "already in
+ * progress", or `waitMs` is over. `joined` is a wait on a wake already running; a wake-run that answers "already in progress" makes
+ * the wait joined too, since the report to await is then the running wake's.
+ */
+async function waitForWake(
+  cwd: string,
+  team: string,
+  since: number,
+  joined: boolean,
+  waitMs: number,
+  exitCode: () => number | null,
+): Promise<WakeWait> {
+  const { readWakeReport } = await import('../../team/team-wake.js');
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const code = exitCode();
+    const awaitingRunning = joined || code === WAKE_IN_PROGRESS_CODE;
+    const ownerDead = awaitingRunning && (await wakeOwnerState(cwd, team)) === 'dead';
+    const read = readWakeReport(cwd, team);
+    const report = read !== null && isAwaitedReport(read, since, awaitingRunning) ? read : null;
+    if (report !== null && report.finished_at !== null) return { kind: 'finished', report };
+    if (ownerDead) return { kind: 'stopped', report };
+    if (code !== null && code !== WAKE_IN_PROGRESS_CODE) {
+      return report === null ? { kind: 'exited', code, report: null } : { kind: 'stopped', report };
+    }
+    if (Date.now() >= deadline) return { kind: 'timed_out', report };
+    await new Promise((resolve) => setTimeout(resolve, TEAM_WAKE_POLL_MS));
+  }
+}
+
+/** Starts `omc team wake-run` detached, with its output appended to the team's wake log. */
+function spawnWakeRun(
+  cwd: string,
+  team: string,
+  cmuxTeam: boolean,
+  onExit: (code: number) => void,
+): { logPath: string; offset: number } {
+  const logPath = join(teamStateRoot(cwd, team), TEAM_WAKE_LOG_FILE);
+  const offset = existsSync(logPath) ? statSync(logPath).size : 0;
+  const hostPane = ownTmuxPane();
+  const args = [process.argv[1], 'team', 'wake-run', team, ...(hostPane === undefined ? [] : ['--host-pane', hostPane])];
+  const log = openSync(logPath, 'a');
+  try {
+    const child: ChildProcess = spawn(process.execPath, args, {
+      cwd,
+      env: wakeRunEnv(hostPane, cmuxTeam),
+      detached: true,
+      stdio: ['ignore', log, log],
+      windowsHide: true,
+    });
+    child.once('exit', (code) => onExit(code ?? 2));
+    child.once('error', () => onExit(2));
+    child.unref();
+  } finally {
+    closeSync(log);
+  }
+  return { logPath, offset };
+}
+
+function logLinesSince(logPath: string, offset: number): string[] {
+  if (!existsSync(logPath)) return [];
+  return readFileSync(logPath).subarray(offset).toString('utf8').split('\n').map((line) => line.trimEnd()).filter((line) => line.length > 0);
+}
+
+function isBackOutcome(outcome: WakeWorkerOutcome): boolean {
+  return outcome === 'resumed' || outcome === 'fresh';
+}
+
+/** One line per helper: its outcome, the task it was in, and why it is not back or what it last saved. */
+function wakeWorkerLine(worker: WakeReportWorker): string {
+  const task = worker.task_id === null
+    ? 'no task'
+    : `task ${worker.task_id}${worker.task_subject === null ? '' : ` "${worker.task_subject}"`}`;
+  const saved = worker.last_saved === null
+    ? null
+    : `last saved: ${worker.last_saved}${worker.last_saved_at === null ? '' : ` (${clockOf(worker.last_saved_at)})`}`;
+  const detail = [worker.reason, saved].filter((part): part is string => part !== null).join('  ');
+  return `${worker.name.padEnd(8)}  ${WAKE_OUTCOME_LABEL[worker.outcome].padEnd(14)}  ${task.padEnd(22)}  ${detail}`.trimEnd();
+}
+
+function wakeReportLines(report: WakeReport): string[] {
+  const back = report.workers.filter((worker) => isBackOutcome(worker.outcome)).length;
+  const lines = [
+    `Team "${report.team}": ${back} of ${report.workers.length} workers are back.`,
+    ...report.workers.map(wakeWorkerLine),
+  ];
+  if (back < report.workers.length) lines.push(`Retry the missing workers with: omc team wake ${report.team}`);
+  if (report.error !== null) lines.push(`Error: ${report.error}`);
+  if (report.leader === 'waiting' || report.leader === 'unknown') lines.push('The leader may be waiting for an answer.');
+  if (report.attach !== null) lines.push(report.attach);
+  return lines;
+}
+
+interface WakeOutput {
+  code: 0 | 2 | 4;
+  report: WakeReport | null;
+  lines: string[];
+}
+
+function reportOutput(report: WakeReport): WakeOutput {
+  const allBack = report.workers.every((worker) => isBackOutcome(worker.outcome));
+  const someBack = report.workers.some((worker) => isBackOutcome(worker.outcome));
+  // A failed wake that brought a helper back is partly done (4), as the wake-run exits; one that brought none is refused (2).
+  const code: WakeOutput['code'] = report.error !== null ? (someBack ? 4 : 2) : allBack ? 0 : 4;
+  return { code, report, lines: wakeReportLines(report) };
+}
+
+function stillWakingLine(team: string, report: WakeReport | null): string {
+  const done = report === null ? null : report.workers.filter((worker) => worker.outcome !== 'not_attempted').length;
+  const progress = report === null || done === null ? 'Still waking' : `Still waking: ${done} of ${report.workers.length} workers done`;
+  return `${progress}. Run: omc team wake ${team} --report --wait ${TEAM_WAKE_MAX_WAIT_SECONDS}`;
+}
+
+/** A wake that stopped before it finished: the report it left, and where to continue. Exit 4. */
+function stoppedOutput(team: string, report: WakeReport | null): WakeOutput {
+  const lines = report === null ? [] : wakeReportLines(report);
+  return { code: 4, report, lines: [...lines, `The wake stopped before it finished. Run omc team wake ${team} to continue.`] };
+}
+
+function emitWake(parsed: TeamWakeArgs, output: WakeOutput): void {
+  if (parsed.json) {
+    console.log(JSON.stringify(safeJson({
+      schema_version: '1.0',
+      team: parsed.team,
+      code: output.code,
+      report: output.report,
+      message: output.lines.join('\n'),
+    })));
+  } else {
+    for (const line of output.lines) printSafe(line);
+  }
+  process.exitCode = output.code;
+}
+
+/**
+ * `omc team wake <team-name>`: starts a detached `wake-run` and waits for its report. A wake already running is joined instead of
+ * started again. `--report` only reads the last report. Exit 0 all back, 2 refused, 4 some not back or still waking.
+ */
+async function handleTeamWake(args: string[], cwd: string): Promise<void> {
+  const parsed = parseTeamWakeArgs(args);
+  try {
+    await wakeTeamCommand(parsed, cwd);
+  } catch (error) {
+    // An unexpected error is reported like `omc team sleep --json` reports one: a JSON error object on stdout with --json.
+    const message = error instanceof Error ? error.message : String(error);
+    if (parsed.json) console.log(JSON.stringify(safeJson({ schema_version: '1.0', ok: false, error: { code: 'wake_failed', message } })));
+    else console.error(message);
+    process.exitCode = 1;
+  }
+}
+
+async function wakeTeamCommand(parsed: TeamWakeArgs, cwd: string): Promise<void> {
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const config = await readTeamConfig(parsed.team, cwd);
+  if (!config) {
+    emitWake(parsed, { code: 2, report: null, lines: [`Team "${parsed.team}" is not active.`] });
+    return;
+  }
+
+  const waiting = (await wakeOwnerState(cwd, parsed.team)) === 'live';
+  const waitMs = parsed.waitSeconds * 1000;
+  if (parsed.report) {
+    // While a wake runs, only the report it writes counts; an earlier wake's report is not the one awaited.
+    const wait = await waitForWake(cwd, parsed.team, waiting ? Date.now() : 0, waiting, waiting ? waitMs : 0, () => null);
+    if (wait.kind === 'finished') emitWake(parsed, reportOutput(wait.report));
+    else if (wait.kind === 'stopped') emitWake(parsed, stoppedOutput(parsed.team, wait.report));
+    else if (waiting) emitWake(parsed, { code: 4, report: wait.report, lines: [stillWakingLine(parsed.team, wait.report)] });
+    else if (wait.report === null) emitWake(parsed, { code: 2, report: null, lines: [`No wake has run for team "${parsed.team}".`] });
+    else emitWake(parsed, stoppedOutput(parsed.team, wait.report));
+    return;
+  }
+
+  const since = Date.now();
+  let exitCode: number | null = null;
+  let spawned: { logPath: string; offset: number } | null = null;
+  if (!waiting) {
+    spawned = spawnWakeRun(cwd, parsed.team, config.tmux_session.startsWith('cmux:'), (code) => { exitCode = code; });
+  }
+  const wait = await waitForWake(cwd, parsed.team, since, waiting, waitMs, () => exitCode);
+  if (wait.kind === 'finished') {
+    emitWake(parsed, reportOutput(wait.report));
+  } else if (wait.kind === 'stopped') {
+    emitWake(parsed, stoppedOutput(parsed.team, wait.report));
+  } else if (wait.kind === 'exited') {
+    // Nothing was written: the wake-run refused, or the team was already awake. Its message is in the wake log.
+    const logged = spawned === null ? [] : logLinesSince(spawned.logPath, spawned.offset);
+    const fallback = wait.code === 0 ? `Team "${parsed.team}" is already awake.` : `Team "${parsed.team}" could not be woken.`;
+    emitWake(parsed, { code: wait.code === 0 ? 0 : 2, report: null, lines: logged.length > 0 ? logged : [fallback] });
+  } else {
+    emitWake(parsed, { code: 4, report: wait.report, lines: [stillWakingLine(parsed.team, wait.report)] });
+  }
+}
+
+/** `omc team wake-run <team-name> [--host-pane <id>]`: the hidden detached process `omc team wake` starts; it runs the wake. */
+async function handleTeamWakeRun(args: string[], cwd: string): Promise<void> {
+  const parsed = parseTeamWakeRunArgs(args);
+  const { wakeTeam } = await import('../../team/team-wake.js');
+  const result = await wakeTeam(parsed.team, cwd, parsed.hostPane === undefined ? {} : { host: { paneId: parsed.hostPane } });
+  printSafe(result.message);
+  process.exitCode = result.code;
 }
 
 // ---------------------------------------------------------------------------
@@ -1747,6 +2161,39 @@ export async function teamCommand(args: string[]): Promise<void> {
   // omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
   if (subcommand === 'wait') {
     await handleTeamWait(args.slice(1), cwd);
+    return;
+  }
+
+  // omc team sleep <team-name> [--json]
+  if (subcommand === 'sleep') {
+    try {
+      await handleTeamSleep(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // omc team wake <team-name> [--wait <seconds>] [--report] [--json]: `wake` is reserved, so `omc team wake api` never starts a team
+  if (subcommand === 'wake') {
+    try {
+      await handleTeamWake(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // omc team wake-run <team-name> [--host-pane <id>]: hidden, started detached by `omc team wake`
+  if (subcommand === 'wake-run') {
+    try {
+      await handleTeamWakeRun(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
     return;
   }
 

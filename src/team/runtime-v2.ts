@@ -1889,7 +1889,7 @@ function readFencedWorkerPaneTree(
  * readWorkerPaneProcessTree) and, when `proved` is given, that it also proves to be the pane of the team in that way; what is not read is
  * not signalled.
  */
-function paneTreeFence(
+export function paneTreeFence(
   ownership: WorkerPaneOwnership | null | undefined,
   proved?: () => Promise<boolean>,
 ): {
@@ -1958,6 +1958,17 @@ function recordedPaneId(
 export function teamSleepBlocksRecovery(config: TeamConfig): boolean {
   const phase = config.sleep?.phase;
   return phase === "stopping" || phase === "partial" || phase === "asleep";
+}
+
+/**
+ * Whether a sleep holds its workers stopped on purpose. A stopping or waking sleep whose owner is dead holds nothing: its workers are
+ * not stopped on purpose, so the wait reports the interrupted sleep instead of reading them as dead workers to reassign.
+ */
+export function sleepStopsWorkers(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  if (sleep === undefined) return false;
+  if (sleep.phase === "stopping" || sleep.phase === "waking") return !isProcessIdentityDead(sleep.owner);
+  return true;
 }
 
 /**
@@ -12154,7 +12165,7 @@ export async function monitorTeamV2(
     const turnsWithoutProgress = turnProgress.turnsWithoutProgress;
 
     // A sleeping team, or a parked worker, has no provider running on purpose: a dead provider there is not a dead worker to reassign.
-    const stoppedOnPurpose = config.sleep !== undefined || w.parked !== undefined;
+    const stoppedOnPurpose = sleepStopsWorkers(config) || w.parked !== undefined;
     const entry: TeamSnapshotV2["workers"][number] = {
       name: w.name,
       alive,
