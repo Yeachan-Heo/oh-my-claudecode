@@ -64,7 +64,8 @@ export function findWorkRefs(filter?: { number?: number; repo?: string }): WorkR
 
 /**
  * Keeps a session live at a prompt that names no number. Writes its record only when its pid or directory changed, or a newer record
- * of the same host process exists. Returns true when it wrote; a session without a record writes nothing.
+ * of the same host process exists. A session without a record of its own gets an empty one when another session record of its host
+ * process exists; otherwise it writes nothing. Returns true when it wrote.
  */
 export function touchWorkSession(args: { sessionId: string; cwd: string; pid: number }): boolean;
 
