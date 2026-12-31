@@ -4,11 +4,11 @@
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { readSession, saveSession } from '../registry.js';
-import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
+import { deadPid, projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 vi.mock('../../platform/process-utils.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../platform/process-utils.js')>()),
@@ -32,10 +32,14 @@ function crashedRun(claim: string | undefined, now: string | null, resumed = fal
   return cwd;
 }
 
-const claimOf = (startedAt: string | null): string => JSON.stringify({ pid: process.pid, startedAt });
+const claimOf = (startedAt: string | null, pid = process.pid): string => JSON.stringify({ pid, startedAt });
 
 describe('omc acp close and the owner of a run', () => {
   useAcpEnv();
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it.each([['one-shot', false], ['resumed', true]])('closes a %s run when its pid belongs to another process', async (_name, resumed) => {
     const cwd = crashedRun(claimOf('first'), 'second', resumed);
@@ -48,6 +52,7 @@ describe('omc acp close and the owner of a run', () => {
     ['the start of the pid cannot be read', claimOf('first'), null],
     ['the claim holds no start', claimOf(null), 'second'],
     ['there is no claim', undefined, 'second'],
+    ['the claim is empty', '', 'second'],
   ])('keeps the run open and asks to check the pid when %s', async (_name, claim, now) => {
     const cwd = crashedRun(claim, now);
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -55,5 +60,22 @@ describe('omc acp close and the owner of a run', () => {
     expect(process.exitCode).toBe(1);
     expect(error.mock.calls.flat().join('\n')).toContain('check first that the pid still belongs to omc');
     expect(readSession(cwd, ID)?.status).toBe('running');
+  });
+
+  it('keeps the run open when the claim names another pid, also one that is gone', async () => {
+    const cwd = crashedRun(claimOf('first', await deadPid()), 'second');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await runAcp(['close', '--cwd', cwd]);
+    expect(process.exitCode).toBe(1);
+    expect(readSession(cwd, ID)?.status).toBe('running');
+  });
+
+  it('closes a resumed run whose live owner does not take the cancel, and says so', async () => {
+    const cwd = crashedRun(claimOf('first'), 'first', true);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await runAcp(['close', '--cwd', cwd]);
+    expect(process.exitCode).toBe(1);
+    expect(error.mock.calls.flat().join('\n')).toContain('did not take the cancel');
+    expect(readSession(cwd, ID)?.status).toBe('closed');
   });
 });
