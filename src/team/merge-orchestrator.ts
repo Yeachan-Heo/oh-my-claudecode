@@ -1037,15 +1037,8 @@ export async function startMergeOrchestrator(
     }
   }
 
-  /** True when a leader reflog tip is no longer on the leader and the leader still lacks its change. */
-  function isDroppedLeaderCommit(sha: string, leaderSha: string): boolean {
-    if (!OBJECT_SHA.test(sha) || sha === leaderSha) return false;
-    try {
-      if (isAncestor(sha, leaderSha)) return false;
-    } catch (err) {
-      if (isMissingObject(sha)) return false;
-      throw err;
-    }
+  /** True when the leader lacks the change of a commit that is not reachable from it. */
+  function lacksLeaderCommitChange(sha: string, leaderSha: string): boolean {
     let parent: string;
     try {
       parent = gitOutput(config.repoRoot, 'rev-parse', '--verify', '--quiet', `${sha}^`).trim();
@@ -1055,6 +1048,51 @@ export async function startMergeOrchestrator(
     }
     if (!OBJECT_SHA.test(parent)) return false;
     return remerge(config.repoRoot, parent, sha, leaderSha) !== 'same';
+  }
+
+  /** True when a leader reflog tip is no longer on the leader and the leader still lacks its change. */
+  function isDroppedLeaderCommit(sha: string, leaderSha: string): boolean {
+    if (!OBJECT_SHA.test(sha) || sha === leaderSha) return false;
+    try {
+      if (isAncestor(sha, leaderSha)) return false;
+    } catch (err) {
+      if (isMissingObject(sha)) return false;
+      throw err;
+    }
+    return lacksLeaderCommitChange(sha, leaderSha);
+  }
+
+  /**
+   * Reflog tips the leader does not contain. One `rev-list` call checks every tip, rather than one
+   * `merge-base --is-ancestor` process per tip. Missing objects are filtered out first so a pruned tip cannot fail
+   * the batch.
+   */
+  function unreachableLeaderTips(tips: string[], leaderSha: string): Set<string> {
+    if (tips.length === 0) return new Set<string>();
+    const checked = execFileSync('git', ['cat-file', '--batch-check'], {
+      cwd: config.repoRoot,
+      input: `${tips.join('\n')}\n`,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+      maxBuffer: PATCH_BUFFER_SIZE,
+    });
+    const existing = new Set<string>();
+    for (const line of checked.split('\n')) {
+      const [sha, type] = line.trim().split(/\s+/);
+      if (sha && type === 'commit' && OBJECT_SHA.test(sha)) existing.add(sha);
+    }
+    const commits = tips.filter((sha) => existing.has(sha));
+    if (commits.length === 0) return new Set<string>();
+    const out = execFileSync('git', ['rev-list', '--no-walk', '--stdin', '--not', leaderSha], {
+      cwd: config.repoRoot,
+      input: `${commits.join('\n')}\n`,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+      maxBuffer: PATCH_BUFFER_SIZE,
+    });
+    return new Set(out.split('\n').map((line) => line.trim()).filter((line) => OBJECT_SHA.test(line)));
   }
 
   /**
@@ -1071,13 +1109,18 @@ export async function startMergeOrchestrator(
     }
     const key = `${leaderSha}\n${reflog}`;
     if (droppedLeaderCache?.key === key) return droppedLeaderCache.commits;
-    const commits: string[] = [];
+    const candidates: string[] = [];
     const seen = new Set<string>();
     for (const line of reflog.split('\n')) {
       const sha = line.trim();
       if (!OBJECT_SHA.test(sha) || sha === leaderSha || seen.has(sha)) continue;
       seen.add(sha);
-      if (!isDroppedLeaderCommit(sha, leaderSha)) continue;
+      candidates.push(sha);
+    }
+    const unreachable = unreachableLeaderTips(candidates, leaderSha);
+    const commits: string[] = [];
+    for (const sha of candidates) {
+      if (!unreachable.has(sha) || !lacksLeaderCommitChange(sha, leaderSha)) continue;
       commits.push(sha);
     }
     droppedLeaderCache = { key, commits };
