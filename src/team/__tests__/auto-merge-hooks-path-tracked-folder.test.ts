@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { commitTrackedHooks, withFailingWorktreeList, writeUntrackedHook } from './helpers/hooks-path-fixture.js';
@@ -284,5 +284,38 @@ describe('auto-merge leader hooksPath', () => {
     expect(existsSync(log)).toBe(false);
     expect(ancestryStatus(sha)).toBe(0);
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    ['runs the leader hook with its untracked helper when a merge driver keeps that hook', 'true', true],
+    ['blocks when a merge driver takes a worker hook that needs an untracked helper', 'cp %B %A', false],
+  ])('%s', async (_name, driver, merges) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const hook = '.husky/pre-merge-commit';
+    const log = join(repoRoot, '..', `driver-hook-${merges}.log`);
+    const hookText = (author: string): string => `#!/bin/sh\n. "$(dirname "$0")/_/husky.sh"\necho ${author} >> ${JSON.stringify(log)}\n`;
+    const base = commitTrackedHooks(repoRoot, {
+      '.gitattributes': { content: `${hook} merge=choose\n` },
+      [hook]: { content: hookText('base'), mode: 0o755 },
+    });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    writeFileSync(join(worker.worktreePath, hook), hookText('worker'), { mode: 0o755 });
+    git(worker.worktreePath, 'commit', '-am', 'worker hook');
+    const sha = fixture.getBranchSha(worker.branch);
+    commitTrackedHooks(repoRoot, { [hook]: { content: hookText('leader'), mode: 0o755 } });
+    mkdirSync(join(repoRoot, '.husky', '_'), { recursive: true });
+    writeFileSync(join(repoRoot, '.husky', '_', '.gitignore'), '*\n');
+    writeFileSync(join(repoRoot, '.husky', '_', 'husky.sh'), ':\n');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', `${repoRoot.replace(/\\/g, '/')}/.husky`);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'merge.choose.driver', driver);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(merges ? 0 : 1);
+    expect(existsSync(log) ? readFileSync(log, 'utf8') : '').toBe(merges ? 'leader\n' : '');
+    expect(git(repoRoot, 'show', `${leaderBranch}:${hook}`)).toContain('echo leader');
   });
 });

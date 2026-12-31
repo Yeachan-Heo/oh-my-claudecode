@@ -741,8 +741,8 @@ function absoluteLeaderRelativePath(cwd: string, path: string): string | undefin
 /** Output of the placeholder that stands in for a merge driver, so a file that a driver decides counts as changed. */
 const PLACEHOLDER_MERGE_DRIVER = 'echo omc-merge-driver > %A';
 
-/** The settings of a trial merge that must not run any command of the checkout. */
-function trialMergeSettings(cwd: string): GitConfigSetting[] {
+/** The settings of a trial merge, with `driver` in place of each configured merge driver. It never runs filters. */
+function trialMergeSettings(cwd: string, driver: (command: string) => string): GitConfigSetting[] {
   const settings: GitConfigSetting[] = [{ key: 'merge.renormalize', value: 'false' }]; // Renormalizing runs filter commands.
   let output = '';
   try {
@@ -752,7 +752,7 @@ function trialMergeSettings(cwd: string): GitConfigSetting[] {
   }
   for (const setting of parseGitConfigSettings(output)) {
     if (setting.key.toLowerCase() !== 'core.attributesfile') {
-      settings.push({ key: setting.key, value: PLACEHOLDER_MERGE_DRIVER });
+      settings.push({ key: setting.key, value: setting.value ? driver(setting.value) : setting.value });
     } else if (setting.value && !isAbsolute(setting.value) && !gitExpandsConfigPath(setting.value)) {
       settings.push({ key: setting.key, value: cleanCheckoutPath(cwd, setting.value).absolute });
     }
@@ -767,16 +767,23 @@ function trialMergeSettings(cwd: string): GitConfigSetting[] {
 function mergedResultTree(cwd: string, incomingTree: string): string | undefined {
   const scratch = mkdtempSync(join(tmpdir(), 'omc-trial-merge-'));
   try {
-    const config = configSettingsOverrides(trialMergeSettings(cwd));
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...config.env,
-      GIT_DIR: gitOutput(cwd, 'rev-parse', '--absolute-git-dir'),
-      GIT_WORK_TREE: scratch,
-    };
-    // Command-line settings follow inherited GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT, so the placeholders win.
-    const output = execFileSync('git', [...config.args, 'merge-tree', '--write-tree', '--no-messages', 'HEAD', incomingTree], {
-      cwd: scratch, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
+    const gitDir = gitOutput(cwd, 'rev-parse', '--absolute-git-dir');
+    return trialMergeTree(scratch, gitDir, 'HEAD', incomingTree, trialMergeSettings(cwd, () => PLACEHOLDER_MERGE_DRIVER));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** The tree that `git merge-tree` writes for two commits, also with conflicts, or undefined when it cannot write one. */
+function trialMergeTree(
+  worktree: string, gitDir: string, head: string, incomingTree: string, settings: GitConfigSetting[],
+): string | undefined {
+  // Command-line settings follow inherited GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT, so these settings win.
+  const config = configSettingsOverrides(settings);
+  try {
+    const output = execFileSync('git', [...config.args, 'merge-tree', '--write-tree', '--no-messages', head, incomingTree], {
+      cwd: worktree, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
+      env: { ...process.env, ...config.env, GIT_DIR: gitDir, GIT_WORK_TREE: worktree },
     });
     return output.split('\n')[0]?.trim() || undefined;
   } catch (err) {
@@ -784,9 +791,32 @@ function mergedResultTree(cwd: string, incomingTree: string): string | undefined
     if (failure.status !== 1 || !failure.stdout) return undefined;
     const tree = String(failure.stdout).split('\n')[0]?.trim();
     return tree && OBJECT_SHA.test(tree) ? tree : undefined;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** The last result of drivenResultTree(). The settings are read several times for one merge. */
+let lastDrivenResult: { key: string; tree: string } | undefined;
+
+/**
+ * The tree of the merge result with the configured merge drivers, which run in the merger checkout as in the real merge.
+ * Undefined when no driver is configured or Git cannot compute it.
+ */
+function drivenResultTree(
+  cwd: string, mergerRoot: string, incomingTree: string, commandDirectory: AutoMergeCommandDirectory,
+): string | undefined {
+  let drivers = false;
+  const settings = trialMergeSettings(cwd, (command) => {
+    drivers = true;
+    return leaderConfigPath(cwd, 'merge-driver', command, mergerRoot, incomingTree, commandDirectory) ?? command;
+  });
+  if (!drivers || !existsSync(mergerRoot)) return undefined;
+  const head = gitOutput(cwd, 'rev-parse', 'HEAD');
+  // A tracked driver program comes from the commit that the merger has checked out.
+  const key = JSON.stringify([mergerRoot, gitOutput(mergerRoot, 'rev-parse', 'HEAD'), head, incomingTree, settings]);
+  if (lastDrivenResult?.key === key) return lastDrivenResult.tree;
+  const tree = trialMergeTree(mergerRoot, gitOutput(mergerRoot, 'rev-parse', '--absolute-git-dir'), head, incomingTree, settings);
+  if (tree !== undefined) lastDrivenResult = { key, tree };
+  return tree;
 }
 
 /** What a checkout of `tree` has at `path`, following tracked links when the checkout honors them. */
@@ -811,6 +841,8 @@ function versionedHooksFolderChanged(
   relativePath: string,
   incomingTree: string | undefined,
   symlinksEnabled: boolean,
+  mergerRoot: string,
+  commandDirectory: AutoMergeCommandDirectory,
 ): boolean {
   if (!incomingTree) return false;
   const differs = (left: string, right: string): boolean => {
@@ -822,7 +854,12 @@ function versionedHooksFolderChanged(
     });
   };
   const mergedTree = mergedResultTree(cwd, incomingTree);
-  if (mergedTree !== undefined) return differs('HEAD', mergedTree);
+  if (mergedTree !== undefined) {
+    if (!differs('HEAD', mergedTree)) return false;
+    // The change can come from the placeholder alone: a driver can keep the leader's hooks.
+    const driven = drivenResultTree(cwd, mergerRoot, incomingTree, commandDirectory);
+    return driven === undefined || differs('HEAD', driven);
+  }
   // Git before 2.38 cannot write the merged tree. The merge keeps the leader's hooks when the incoming side did not change them.
   if (!differs('HEAD', incomingTree)) return false;
   let base: string;
@@ -1161,7 +1198,7 @@ function leaderConfigPath(
       // that version needs an untracked helper the merge checkout lacks, the hook fails and the merge
       // stays blocked, which is intended (fail closed).
       const relative = absoluteLeaderRelativePath(cwd, path);
-      if (relative !== undefined && !versionedHooksFolderChanged(cwd, relative, incomingTree, symlinksEnabled)) {
+      if (relative !== undefined && !versionedHooksFolderChanged(cwd, relative, incomingTree, symlinksEnabled, mergerRoot, commandDirectory)) {
         return undefined;
       }
     }
