@@ -139,6 +139,40 @@ describe('dropped leader commits that a worker still has', () => {
     });
   });
 
+  describe('after the leader added a whitespace-only line to a literal block and removed it again', () => {
+    it.each([
+      ['changes its indentation next to an edit', '    ', '  line2 edited', false],
+      ['changes its indentation', '    ', '  line2', false],
+      ['keeps its indentation', '  ', '  line2 edited', false],
+      ['takes the line out', undefined, '  line2 edited', true],
+    ] as Array<[string, string | undefined, string, boolean]>)('holds a worker that %s', async (_name, whitespace, neighbor, expected) => {
+      const cwd = fixture.workers[0]!.worktreePath;
+      const body = (line?: string, next = '  line2'): string => (
+        `${['key: |', '  line1', ...(line !== undefined ? [line] : []), next, '  line3'].join('\n')}\n`
+      );
+      commit(config.repoRoot, 'config.yaml', body());
+      git(cwd, 'reset', '--hard', config.leaderBranch);
+      const base = fixture.getBranchSha(config.leaderBranch);
+      const handle = await start(base);
+      commit(config.repoRoot, 'config.yaml', body('  '));
+      git(cwd, 'merge', '--ff-only', config.leaderBranch);
+      commit(cwd, 'config.yaml', body(whitespace, neighbor));
+      commit(config.repoRoot, 'config.yaml', body());
+      if (spawnSync('git', ['merge', '--no-edit', config.leaderBranch], { cwd }).status !== 0) {
+        writeFileSync(join(cwd, 'config.yaml'), body(whitespace, neighbor));
+        git(cwd, 'commit', '--no-edit', '-a');
+      }
+      commit(cwd, 'worker.txt', 'worker work\n');
+      git(config.repoRoot, 'reset', '--hard', base);
+      await poll(handle);
+
+      expect(git(config.repoRoot, 'show', `${config.leaderBranch}:config.yaml`))
+        .toBe((expected ? body(whitespace, neighbor) : body()).trim());
+      expect(leaderFiles().includes('worker.txt')).toBe(expected);
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+    });
+  });
+
   describe.each([false, true])('after the leader added a line, the worker edited it and the leader removed it again, with a restart: %s', (restart) => {
     it.each([
       ['keeps the edited line', false, []],

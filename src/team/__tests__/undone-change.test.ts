@@ -246,6 +246,26 @@ describe('remerge', () => {
     expect(editsPlaceOf(repo, dropped, git('rev-parse', 'lead'), base, tip)).toBe(expected);
   });
 
+  it.each([
+    ['next to it', '    ', 'line2', true],
+    ['away from it', '    ', 'line3', true],
+    ['with its whitespace unchanged', '  ', 'line2', false],
+    ['taken out', undefined, 'line2', false],
+  ])('judges a dropped whitespace-only line the worker changed %s', (_name, blank, edited, expected) => {
+    const yaml = (line?: string, edit?: string): string => {
+      const lines = ['  line1', ...(line !== undefined ? [line] : []), '  line2', '  line3'];
+      if (edit === 'line2') lines.splice(lines.indexOf('  line2'), 1, '  line2 edited');
+      if (edit === 'line3') lines.splice(lines.indexOf('  line3'), 1, '  line3 edited');
+      return ['key: |', ...lines].join('\n') + '\n';
+    };
+    base = commit({ 'config.yaml': yaml() });
+    const dropped = commit({ 'config.yaml': yaml('  ') });
+    const removed = commit({ 'config.yaml': yaml() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const tip = commit({ 'config.yaml': yaml(blank, edited) });
+    expect(editsPlaceOf(repo, dropped, removed, base, tip)).toBe(expected);
+  });
+
   it('scopes inherited blank-line provenance to the file of the dropped commit', () => {
     base = commit({ 'x.txt': 'alpha\nbeta\n', 'y.txt': 'gamma\ndelta\n' });
     const dropped = commit({ 'x.txt': 'alpha\n\nbeta\n', 'y.txt': 'gamma\n\ndelta\n' });

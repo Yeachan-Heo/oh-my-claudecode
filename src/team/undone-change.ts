@@ -476,10 +476,18 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
 
 /** Whether both add binary content, or both only signs such as `=====`, but not the same: it has no words to compare. */
 function editsWordless(mine: Place, theirs: Place): boolean {
-  const added = ({ text }: Place): string => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim()).join('\n').trim();
-  const [own, dropped] = [added(mine), added(theirs)];
-  if (own === dropped) return false;
-  return [own, dropped].every((text) => text.includes('\0')) || [own, dropped].every((text) => text !== '' && wordsOf(text).size === 0);
+  const linesOf = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!);
+  const [own, dropped] = [linesOf(mine), linesOf(theirs)];
+  // Trimming turns every whitespace-only line into the same empty text, so compare those as written.
+  const whitespaceOf = (lines: string[]): string[] => lines.filter((line) => line.trim() === '');
+  const [ownWhitespace, droppedWhitespace] = [whitespaceOf(own), whitespaceOf(dropped)];
+  if (ownWhitespace.length > 0 && droppedWhitespace.length > 0
+    && ownWhitespace.join('\n') !== droppedWhitespace.join('\n')) return true;
+  const added = (lines: string[]): string => lines.map((line) => line.trim()).join('\n').trim();
+  const [ownText, droppedText] = [added(own), added(dropped)];
+  if (ownText === droppedText) return false;
+  return [ownText, droppedText].every((text) => text.includes('\0'))
+    || [ownText, droppedText].every((text) => text !== '' && wordsOf(text).size === 0);
 }
 
 /** Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. */
