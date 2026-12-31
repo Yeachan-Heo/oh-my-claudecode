@@ -437,6 +437,7 @@ import {
   readWorkerProviderError,
   type WorkerProviderError,
 } from "./worker-provider-error.js";
+import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
 import { isProcessIdentityLive } from "../platform/process-utils.js";
 import {
   activateTeamInstanceUnderLock,
@@ -12063,6 +12064,21 @@ function startCodexConversationLookup(cwd: string, teamName: string, worker: Wor
 }
 
 /**
+ * The usage limit of a Codex worker's current conversation, read only once that conversation is recorded for the worker's
+ * current launch attempt. Before that, the limit read would search the rollouts again on every poll, outside the lookup's
+ * interval. Its failure is no limit: it must not fail the snapshot.
+ */
+async function readRecordedCodexLimit(
+  config: Pick<TeamConfig, "name" | "instance_id">,
+  cwd: string,
+  worker: WorkerInfo,
+): Promise<CodexUsageLimit | null> {
+  const recorded = await readWorkerConversation(config.name, worker.name, cwd);
+  if (!recorded || recorded.launch_attempt_id !== worker.launch_attempt_id) return null;
+  return readCodexWorkerLimit(config, worker, cwd, Date.now());
+}
+
+/**
  * Take a single monitor snapshot of team state.
  * Caller drives the loop (e.g., runtime-cli poll interval or event trigger).
  */
@@ -12152,6 +12168,15 @@ export async function monitorTeamV2(
         readProviderState(sanitized, worker.name, cwd, worker.launch_attempt_id),
         readWorkerProviderError(sanitized, cwd, worker),
       ]);
+      // A Codex worker stopped at its limit records nothing; its rollout does. Read it only where a busy pane cannot mean the work resumed.
+      const providerName = worker.launch_descriptor?.provider ?? worker.worker_cli;
+      const codexLimit =
+        providerName === "codex" &&
+        !providerFailure &&
+        inProgressByOwner.has(worker.name) &&
+        (!observePane(paneCapture, providerName).busy || providerLiveness === "dead")
+          ? await readRecordedCodexLimit(config, cwd, worker).catch(() => null)
+          : null;
       return {
         worker,
         alive: paneAlive,
@@ -12162,6 +12187,7 @@ export async function monitorTeamV2(
         paneCapture,
         providerRecord,
         providerFailure,
+        codexLimit,
       };
     }),
   );
@@ -12177,6 +12203,7 @@ export async function monitorTeamV2(
     paneCapture,
     providerRecord,
     providerFailure,
+    codexLimit,
   } of workerSignals) {
     const currentTask = status.current_task_id
       ? (taskById.get(status.current_task_id) ?? null)
@@ -12258,6 +12285,14 @@ export async function monitorTeamV2(
     );
     // A busy pane means the work has resumed, so the recorded error no longer describes the worker.
     if (providerFailure && !paneSignals.busy) entry.providerFailure = providerFailure;
+    else if (codexLimit?.limited && codexLimit.at !== undefined && (!paneSignals.busy || providerLiveness === "dead")) {
+      entry.providerFailure = {
+        error: "rate_limit",
+        at: codexLimit.at,
+        launch_attempt_id: w.launch_attempt_id ?? null,
+        resetsAt: codexLimit.resetsAt ?? null,
+      };
+    }
     const paneState = classifyPane(paneSignals);
     const paneWaitsAtTrust = paneState.kind === "trust" && !paneSignals.busy;
     // The provider's own state decides over the screen for a worker that is alive and not dead.

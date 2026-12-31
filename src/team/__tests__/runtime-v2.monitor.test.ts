@@ -31,6 +31,15 @@ vi.mock('../worker-provider-liveness.js', async (importOriginal) => {
   };
 });
 
+// Replaces the Codex limit read; the module is stubbed here, so the real reader is not loaded.
+const codexLimit = vi.hoisted(() => ({
+  read: vi.fn(async (..._args: unknown[]): Promise<{ limited: boolean; at?: string; resetsAt?: string }> => ({ limited: false })),
+}));
+
+vi.mock('../codex-usage-limit.js', () => ({
+  readCodexWorkerLimit: codexLimit.read,
+}));
+
 describe('monitorTeamV2 pane-based stall inference', () => {
   let cwd: string;
   const fixture = createMonitorFixture(() => cwd);
@@ -38,6 +47,8 @@ describe('monitorTeamV2 pane-based stall inference', () => {
 
   beforeEach(() => {
     providerLiveness.override = null;
+    codexLimit.read.mockClear();
+    codexLimit.read.mockResolvedValue({ limited: false });
   });
   beforeEach(fixture.beforeEach);
   afterEach(fixture.afterEach);
@@ -134,6 +145,21 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     await writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
   };
 
+  const writeConversation = async (attemptId: string): Promise<void> => {
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await writeFile(join(workerDir, 'provider-session.json'), JSON.stringify({
+      schema_version: 1,
+      provider: 'codex',
+      session_id: '0198a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b',
+      transcript_path: null,
+      cwd,
+      launch_attempt_id: attemptId,
+      host_pid: null,
+      source: 'hook',
+      recorded_at: '2026-12-31T09:00:00.000Z',
+    }), 'utf-8');
+  };
+
   it('reports the provider error recorded for an idle worker', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-error-'));
     isolateFixtureRoot(cwd);
@@ -169,6 +195,120 @@ describe('monitorTeamV2 pane-based stall inference', () => {
 
     expect(snapshot?.workers[0]?.paneState).toBe('busy');
     expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it('reports a Codex usage limit with its reset time for an idle worker', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-codex-limit-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'codex');
+    await setWorkerLaunchAttempt('attempt-a');
+    await writeConversation('attempt-a');
+    codexLimit.read.mockResolvedValue({
+      limited: true,
+      at: '2026-12-31T10:00:00.000Z',
+      resetsAt: '2026-12-31T12:00:00.000Z',
+    });
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerFailure).toEqual({
+      error: 'rate_limit',
+      at: '2026-12-31T10:00:00.000Z',
+      launch_attempt_id: 'attempt-a',
+      resetsAt: '2026-12-31T12:00:00.000Z',
+    });
+  });
+
+  it('reports a Codex usage limit with a null reset time when the reset time is unknown', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-codex-limit-unknown-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'codex');
+    await setWorkerLaunchAttempt('attempt-a');
+    await writeConversation('attempt-a');
+    codexLimit.read.mockResolvedValue({ limited: true, at: '2026-12-31T10:00:00.000Z' });
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerFailure).toEqual({
+      error: 'rate_limit',
+      at: '2026-12-31T10:00:00.000Z',
+      launch_attempt_id: 'attempt-a',
+      resetsAt: null,
+    });
+  });
+
+  it.each([
+    ['no conversation recorded', null],
+    ['a conversation of an earlier launch attempt', 'attempt-earlier'],
+  ])('does not read the Codex limit with %s', async (_label, recordedAttempt) => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-codex-limit-unrecorded-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'codex');
+    await setWorkerLaunchAttempt('attempt-a');
+    if (recordedAttempt !== null) await writeConversation(recordedAttempt);
+    codexLimit.read.mockResolvedValue({ limited: true, at: '2026-12-31T10:00:00.000Z' });
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(codexLimit.read).not.toHaveBeenCalled();
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it('keeps the snapshot when the Codex limit read fails', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-codex-limit-failed-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'codex');
+    await setWorkerLaunchAttempt('attempt-a');
+    await writeConversation('attempt-a');
+    codexLimit.read.mockRejectedValue(new Error('rollout unreadable'));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(codexLimit.read).toHaveBeenCalledTimes(1);
+    expect(snapshot?.workers[0]).toMatchObject({ name: 'worker-1' });
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it('does not read the Codex limit while the pane shows the worker busy', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-codex-limit-busy-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'codex');
+    codexLimit.read.mockResolvedValue({
+      limited: true,
+      at: '2026-12-31T10:00:00.000Z',
+      resetsAt: '2026-12-31T12:00:00.000Z',
+    });
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
+      { stdout: args[0] === 'capture-pane' ? '· Thinking…\n> \n' : '', stderr: '' }
+    ));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.paneState).toBe('busy');
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+    expect(codexLimit.read).not.toHaveBeenCalled();
+  });
+
+  it('does not read the Codex limit for a Claude worker', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-codex-limit-claude-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'claude');
+    codexLimit.read.mockResolvedValue({
+      limited: true,
+      at: '2026-12-31T10:00:00.000Z',
+      resetsAt: '2026-12-31T12:00:00.000Z',
+    });
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+    expect(codexLimit.read).not.toHaveBeenCalled();
   });
 
   it.each([
