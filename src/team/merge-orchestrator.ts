@@ -5029,7 +5029,13 @@ export async function startMergeOrchestrator(
           if (status === 'unreadable' && !withdrawnTips.has(workerName)) entry.baseSha ??= freshWorktreeBaseSha;
           // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
           if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
-          if (status === 'unknown') entry.reportBaseSha = freshWorktreeBaseSha;
+          if (status === 'unknown' && freshWorktreeBaseSha) {
+            // A base that both still have is judged again on every poll, so the worker is released when the leader has the dropped
+            // commits again.
+            const shared = [entry.lastObservedSha, leaderSha].every((tip) => isAncestor(freshWorktreeBaseSha, tip));
+            if (shared) entry.baseSha = freshWorktreeBaseSha;
+            else entry.reportBaseSha = freshWorktreeBaseSha;
+          }
           await applyWithdrawnStatus(entry, status, tips);
         }
       } catch {

@@ -285,6 +285,8 @@ describe('dropped leader commits that a worker still has', () => {
       ['keeps an edited form of an added line and squashes its work', 'added', true, false],
       ['keeps the removal of a blank line and edits the next line', 'blank', false, false],
       ['keeps an edited form of a replaced line', 'replaced', false, false],
+      ['keeps an edited form of an added line with one name', 'pair', false, false],
+      ['has a line with another name where the added one was', 'other', false, true],
       ['takes the line out and edits a line far from it', 'none', false, true],
       ['takes a replaced line back and edits the next line', 'next', false, true],
       ['has a new function where the dropped one was', 'function', false, true],
@@ -296,6 +298,8 @@ describe('dropped leader commits that a worker still has', () => {
         added: [body({ 3: ['const limit = 100;', lines[3]!] }), body({ 3: ['const limit = 250;', lines[3]!] })],
         blank: [body({ 5: [] }), body({ 5: [], 6: ['const line6 = 60;'] })],
         replaced: [body({ 3: ['const line3 = 30;'] }), body({ 3: ['const line3 = 33;'] })],
+        pair: [body({ 3: ['timeout: 100', lines[3]!] }), body({ 3: ['timeout: 250', lines[3]!] })],
+        other: [body({ 3: ['timeout: 100', lines[3]!] }), body({ 3: ['retries: 250', lines[3]!] })],
         none: [body({ 3: ['const limit = 100;', lines[3]!] }), body({ 9: ['const line9 = 90;'] })],
         function: [
           body({ 11: [lines[11]!, 'function draft() {', '  const draftLimit = 5;', '  return null;', '}'] }),
@@ -367,6 +371,29 @@ describe('dropped leader commits that a worker still has', () => {
     expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe((expected ? mine : body()).trim());
     expect(leaderFiles().includes('newer.txt')).toBe(expected);
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it.each([false, true])('releases a held worker when the leader has a copy of the dropped commit, with a restart before: %s', async (restart) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(base);
+    const dropped = commit(config.repoRoot, 'dropped.txt', 'dropped\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'own.txt', 'own work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+      await poll(handle);
+    }
+    expect(leaderFiles()).not.toContain('own.txt');
+
+    commit(config.repoRoot, 'newer.txt', 'newer\n');
+    git(config.repoRoot, 'cherry-pick', dropped);
+    await poll(handle);
+    expect(leaderFiles()).toContain('own.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
   it.each([
