@@ -6,7 +6,7 @@ import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { AcpConnection } from '../client.js';
 import { reapOrphans } from '../doctor.js';
-import { listSessions, resolveSessionTarget, saveSession } from '../registry.js';
+import { listSessions, readSession, resolveSessionTarget, saveSession } from '../registry.js';
 import { STUB, deadPid, projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 /** Polls until the stub has logged the line: the adapter has the prompt (or has asked for permission), not merely a running record. */
@@ -20,6 +20,23 @@ async function waitForLog(log: string, line: string): Promise<void> {
 }
 
 const OLD = '2000-01-01T00:00:00.000Z';
+
+/** A record that the project at `cwd` lists, whose cwd field names `other`: a record moved from another project, or hand-edited. */
+function listedRecordNaming(cwd: string, other: string, id: string, agentSessionId?: string): void {
+  const dir = join(getOmcRoot(cwd), 'state', 'acp', 'sessions');
+  mkdirSync(dir, { recursive: true });
+  const record = {
+    id,
+    alias: 'stub',
+    cwd: other,
+    mode: 'session',
+    status: 'idle',
+    ...(agentSessionId ? { agentSessionId } : {}),
+    createdAt: OLD,
+    updatedAt: OLD,
+  };
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify(record));
+}
 
 describe('omc acp spawn, sessions, steer and cancel (end to end through the stub agent)', () => {
   useAcpEnv();
@@ -106,6 +123,26 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     await expect(runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', 'demo'])).rejects.toThrow(
       'ACP_SESSION_CLOSED',
     );
+  });
+
+  it('closes a record the project lists even when its cwd field names another project, and saves it in this project', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    listedRecordNaming(cwd, other, 'acp-moved');
+    await runAcp(['close', 'acp-moved', '--cwd', cwd]);
+
+    expect(readSession(cwd, 'acp-moved')).toMatchObject({ status: 'closed', cwd });
+    expect(existsSync(join(getOmcRoot(other), 'state', 'acp', 'sessions', 'acp-moved.json'))).toBe(false);
+  });
+
+  it('resumes a record the project lists even when its cwd field names another project, and saves it in this project', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    listedRecordNaming(cwd, other, 'acp-moved', 'agent-s1');
+
+    expect(await runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', 'acp-moved'])).toEqual(['pong']);
+    expect(readSession(cwd, 'acp-moved')).toMatchObject({ cwd });
+    expect(existsSync(join(getOmcRoot(other), 'state', 'acp', 'sessions', 'acp-moved.json'))).toBe(false);
   });
 
   it('resumes a record whose owner process is gone instead of refusing it as busy', async () => {

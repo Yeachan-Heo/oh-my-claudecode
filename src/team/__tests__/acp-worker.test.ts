@@ -30,6 +30,8 @@ interface StartOptions {
   rawModeError?: boolean;
   /** The width of the pane. */
   columns?: number;
+  /** The pane fails to take a write that contains this text, as a pane that has gone away does. */
+  failWriteWhen?: string;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -112,7 +114,12 @@ function start(options: StartOptions): Run {
   let raw = '';
   const output = new Writable({
     write(chunk, _encoding, callback) {
-      raw += String(chunk);
+      const text = String(chunk);
+      if (options.failWriteWhen !== undefined && text.includes(options.failWriteWhen)) {
+        callback(new Error('EIO: i/o error'));
+        return;
+      }
+      raw += text;
       callback();
     },
   });
@@ -200,6 +207,15 @@ const prompt = async (params) => {
   const text = (params.prompt || []).map((block) => block.text || '').join('');
   if (text === 'tool') {
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'git log --oneline --all --graph --decorate -n 50', status: 'pending' } } });
+  } else if (text === 'full') {
+    update(params.sessionId, 'abcdefghijklmnopqr');
+    update(params.sessionId, '\\nstuv');
+  } else if (text === 'wrap') {
+    update(params.sessionId, 'abcdefghijklmnopqrstuv');
+  } else if (text === 'slow') {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const answer = await ask(params.sessionId, 'slow file');
+    update(params.sessionId, 'answered ' + answer.result.outcome.optionId);
   } else if (text === 'two') {
     const answers = await Promise.all([ask(params.sessionId, 'first file'), ask(params.sessionId, 'second file')]);
     update(params.sessionId, 'answers ' + JSON.stringify(answers.map((message) => message.result.outcome)));
@@ -257,7 +273,7 @@ describe('runAcpWorker', () => {
     await waitFor(() => count(run.states(), 'idle') >= 3, 'the second turn to end');
     run.input.end();
     expect(await run.done).toBe(0);
-    expect(run.states()).toEqual(['idle', 'working', 'idle', 'working', 'idle']);
+    expect(run.states()).toEqual(['idle', 'working', 'idle', 'working', 'idle', 'failed:worker_stopped']);
     const log = logText(run);
     expect(log.match(/^pid /gm)).toHaveLength(1);
     expect(log.match(/^session cwd /gm)).toHaveLength(1);
@@ -302,6 +318,7 @@ describe('runAcpWorker', () => {
       'waiting:permission',
       'working',
       'idle',
+      'failed:worker_stopped',
     ]);
     expect(logText(run).match(/^permission \{"outcome":"selected","optionId":"allow"\}$/gm)).toHaveLength(2);
     expect(logText(run)).toMatch(/^prompt Continue working$/m);
@@ -316,7 +333,7 @@ describe('runAcpWorker', () => {
     await waitFor(() => count(run.states(), 'idle') >= 2, 'the next turn to end');
     run.input.end();
     expect(await run.done).toBe(0);
-    expect(run.states()).toEqual(['idle', 'working', 'failed:provider_error', 'working', 'idle']);
+    expect(run.states()).toEqual(['idle', 'working', 'failed:provider_error', 'working', 'idle', 'failed:worker_stopped']);
     expect(logText(run)).toMatch(/^prompt ok$/m);
   }, 20_000);
 
@@ -326,9 +343,11 @@ describe('runAcpWorker', () => {
     await waitFor(() => run.raw().includes('Working (esc to interrupt)'), 'the turn to show as working');
     run.input.write('\x03');
     expect(await run.done).toBe(1);
-    expect(run.states().at(-1)).toBe('failed:cancel_timeout');
+    // cancel_timeout is the only reason written: closing the adapter afterwards writes nothing, and no exit is reported.
+    expect(run.states()).toEqual(['idle', 'working', 'failed:cancel_timeout']);
     expect(run.screen()).toContain('Stopping...');
     expect(run.screen()).toContain('The agent did not stop; closing it.');
+    expect(run.screen()).not.toContain('The agent exited.');
     expect(isAlive(adapterPid(run.log))).toBe(false);
   }, 20_000);
 
@@ -339,17 +358,26 @@ describe('runAcpWorker', () => {
     expect(run.states().at(-1)).toBe('failed:acp_adapter_exited');
   }, 20_000);
 
+  it('ends the worker and closes the adapter when the pane fails to take a write during a turn', async () => {
+    const run = start({ provider: 'gemini', stub: ['--delay-ms', '600'], failWriteWhen: 'Working (esc to interrupt)' });
+    run.input.write('hi\n');
+    expect(await run.done).toBe(1);
+    expect(run.states()).toEqual(['idle', 'working', 'failed:terminal_error']);
+    expect(isAlive(adapterPid(run.log))).toBe(false);
+  }, 20_000);
+
   it('writes the agent text behind "| " so a line that looks like a prompt or a busy marker is not read as one', async () => {
     const run = start({ provider: 'gemini', stub: ['--mode', 'markdown'] });
     run.input.write('hi\n');
     await waitFor(() => count(run.states(), 'idle') >= 2, 'the turn to end');
-    run.input.end();
-    expect(await run.done).toBe(0);
+    // Read while the pane still shows its prompt: the end of the worker clears the tail.
     const screen = run.screen();
     expect(screen.split('\n')).toContain('| * Running the tests...');
     expect(screen.split('\n')).toContain('| > quote');
     expect(paneHasActiveTask(screen, 'gemini')).toBe(false);
     expect(paneLooksReady(screen, 'gemini')).toBe(true);
+    run.input.end();
+    expect(await run.done).toBe(0);
   }, 20_000);
 
   it('removes control characters from the agent text', async () => {
@@ -400,7 +428,7 @@ describe('runAcpWorker', () => {
   }, 20_000);
 
   it('shows the text typed into the input line in the bottom row, before Enter', async () => {
-    const run = start({ provider: 'gemini', tty: true });
+    const run = start({ provider: 'gemini', tty: true, script: SCRIPT });
     await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
     run.input.write('abc');
     await waitFor(() => run.screen().split('\n').at(-1) === '› abc', 'the typed text');
@@ -440,6 +468,25 @@ describe('runAcpWorker', () => {
     expect(await run.done).toBe(0);
   }, 20_000);
 
+  it('sets the unfinished input aside while a question waits, and puts it back after the answer', async () => {
+    const run = start({ provider: 'opencode', script: SCRIPT, tty: true, columns: 40 });
+    await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
+    run.input.write('slow\n');
+    await waitFor(() => run.screen().split('\n').at(-1) === 'Working (esc to interrupt)', 'the status row');
+    run.input.write('draft');
+    await waitFor(() => run.screen().split('\n').at(-1) === 'Working (esc to interrupt) draft', 'the draft on the status row');
+    await waitFor(() => run.raw().includes('Permission needed: slow file.'), 'the question');
+    expect(run.screen().split('\n').at(-1)).toBe('answer:');
+    run.input.write('y\n');
+    await waitFor(() => (run.screen().split('\n').at(-1) ?? '').endsWith('draft'), 'the draft back on the input line');
+    run.input.write('\n');
+    await waitFor(() => count(run.states(), 'idle') >= 3, 'the draft turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    expect(run.screen()).toContain('| answered allow');
+    expect(run.screen()).toContain('| draft');
+  }, 20_000);
+
   it('cuts the typed text to the width of a narrow pane, so the bottom row stays one row', async () => {
     const run = start({ provider: 'gemini', tty: true, columns: 20 });
     await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
@@ -472,15 +519,40 @@ describe('runAcpWorker', () => {
     expect(lines.every((line) => stringWidth(line) <= 20)).toBe(true);
   }, 20_000);
 
-  it('writes an agent row that exactly fills the pane once, with no empty row after it', async () => {
+  it('writes a full row once and the text after it with no empty row between, whether a line feed or the wrap ends the row', async () => {
     const run = start({ provider: 'gemini', script: SCRIPT, columns: 20 });
-    run.input.write('abcdefghijklmnopqr\n');
-    await waitFor(() => count(run.states(), 'idle') >= 2, 'the turn to end');
+    run.input.write('full\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the first turn to end');
+    run.input.write('wrap\n');
+    await waitFor(() => count(run.states(), 'idle') >= 3, 'the second turn to end');
     run.input.end();
     expect(await run.done).toBe(0);
     const lines = run.screen().split('\n');
-    expect(lines.filter((line) => line === '| abcdefghijklmnopqr')).toHaveLength(1);
+    expect(lines.filter((line) => line === '| abcdefghijklmnopqr')).toHaveLength(2);
+    expect(lines.filter((line) => line === '| stuv')).toHaveLength(2);
     expect(lines).not.toContain('|');
+    expect(lines.every((line) => stringWidth(line) <= 20)).toBe(true);
+  }, 20_000);
+
+  it('shows the end of a long typed text in the bottom row, where the cursor is', async () => {
+    const run = start({ provider: 'gemini', tty: true, columns: 20 });
+    await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
+    run.input.write('0123456789abcdefghijklmnopqrstuvwxyz');
+    await waitFor(() => run.screen().split('\n').at(-1) === '› jklmnopqrstuvwxyz', 'the end of the typed text');
+    run.input.end();
+    expect(await run.done).toBe(0);
+  }, 20_000);
+
+  it('shows the typed text on the start row, with no prompt, while the adapter starts', async () => {
+    const run = start({ provider: 'gemini', stub: ['--mode', 'silent'], tty: true, startTimeoutMs: 10_000 });
+    await waitFor(() => /^pid \d+/m.test(logText(run)), 'the adapter to start');
+    run.input.write('abc');
+    await waitFor(() => run.screen().split('\n').at(-1) === 'Starting... abc', 'the typed text on the start row');
+    expect(paneLooksReady(run.screen(), 'gemini')).toBe(false);
+    run.input.write('\x03');
+    expect(await run.done).toBe(0);
+    expect(run.states()).toEqual(['failed:worker_stopped']);
+    expect(isAlive(adapterPid(run.log))).toBe(false);
   }, 20_000);
 
   it('ends with acp_start_failed when the adapter never answers the start, and closes it', async () => {

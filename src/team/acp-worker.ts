@@ -15,7 +15,7 @@ import { processStartedAt } from '../acp/process-identity.js';
 import type { SessionRecord } from '../acp/registry.js';
 import { beatSession, recordTurnEnd, recordTurnStart } from '../acp/session-record.js';
 import { eventsPathFor, newRunId } from '../acp/turn.js';
-import { characterAt, getCharWidth, truncateToWidth } from '../utils/string-width.js';
+import { characterAt, getCharWidth, sliceByWidth, stringWidth, truncateToWidth } from '../utils/string-width.js';
 import { writeProviderStateSync, type ProviderStateKind, type ProviderStateRecord } from './provider-state.js';
 import { absPath, TeamPaths } from './state-paths.js';
 
@@ -74,19 +74,25 @@ interface Question {
 }
 
 type TurnEnd = { ok: true; stopReason: string } | { ok: false; error: unknown };
-type Tail = 'none' | 'status' | 'prompt' | 'answer';
+type Tail = 'none' | 'start' | 'status' | 'prompt' | 'answer';
 type DrawnTail = Exclude<Tail, 'none'>;
-const TAIL_LABEL: Record<DrawnTail, string> = { status: STATUS_LINE, prompt: PROMPT_LINE, answer: ANSWER_LINE };
+const TAIL_LABEL: Record<DrawnTail, string> = {
+  start: 'Starting... ',
+  status: `${STATUS_LINE} `,
+  prompt: PROMPT_LINE,
+  answer: ANSWER_LINE,
+};
 
 /**
- * What the pane shows: whole rows, and below them the tail: the status, the prompt or the answer prompt, with the text typed into the
- * input line, redrawn after each change. A row that is written is never moved back to, so the rows keep their text whatever the width
+ * What the pane shows: whole rows, and below them the tail: the start, the status, the prompt or the answer prompt, with the text typed
+ * into the input line, redrawn after each change. A row that is written is never moved back to, so the rows keep their text whatever the width
  * of the pane.
  */
 class Screen {
   private tail: Tail = 'none';
   private wanted: Tail = 'none';
   private typed = '';
+  private cursor = 0;
 
   constructor(private readonly output: Writable) {}
 
@@ -102,9 +108,10 @@ class Screen {
     this.redraw();
   }
 
-  /** Shows the text of the input line in the tail. */
-  setTyped(typed: string): void {
-    this.typed = clean(typed).replace(/\t/g, ' ');
+  /** Shows the input line in the tail: its text, and the cursor, which the tail keeps in view. */
+  setInput(typed: string, cursor: number): void {
+    this.typed = typed;
+    this.cursor = cursor;
     this.redraw();
   }
 
@@ -121,16 +128,23 @@ class Screen {
 
   private drawTail(): void {
     if (this.wanted === 'none') return;
-    this.output.write(tailText(this.wanted, this.typed, columnsOf(this.output)));
+    this.output.write(tailText(this.wanted, this.typed, this.cursor, columnsOf(this.output)));
     this.tail = this.wanted;
   }
 }
 
-/** The tail row: its label and the typed text, cut to the width so that it stays one row. */
-function tailText(tail: DrawnTail, typed: string, columns: number | undefined): string {
+/**
+ * The tail row: its label, then the typed text as it ends at the cursor. The part that does not fit is cut at its start, so the newest
+ * text stays visible and the row stays one row. Tabs are drawn as spaces.
+ */
+function tailText(tail: DrawnTail, typed: string, cursor: number, columns: number | undefined): string {
   const label = TAIL_LABEL[tail];
-  const text = tail === 'status' && typed !== '' ? `${label} ${typed}` : `${label}${typed}`;
-  return columns === undefined ? text : truncateToWidth(text, columns - 1, '');
+  const shown = clean(typed).replace(/\t/g, ' ');
+  if (columns === undefined) return `${label}${shown}`;
+  const room = Math.max(0, columns - 1 - stringWidth(label));
+  const atCursor = stringWidth(clean(typed.slice(0, cursor)).replace(/\t/g, ' '));
+  const from = Math.max(0, atCursor - room);
+  return truncateToWidth(`${label}${sliceByWidth(shown, from, from + room)}`, columns - 1, '');
 }
 
 /**
@@ -230,7 +244,7 @@ function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
 
 /**
  * Runs the worker until its input ends, a stop signal arrives or Ctrl+C is pressed at rest. Returns the process exit code: 0 for a
- * stop, 1 when the agent could not start, stopped, or exited.
+ * stop by the input, a signal or Ctrl+C; 1 when the agent could not start, stopped or exited, or the terminal failed.
  */
 export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   const { provider, spec, model, env, input, output } = options;
@@ -275,17 +289,12 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   const questions: Question[] = [];
   const seenTools = new Set<string>();
 
+  /** Set by endWorker, the one end of the worker: nothing is written after it. */
   let finished = false;
-  let adapterExited = false;
   let stopRun: (code: number) => void = () => undefined;
   const stopped = new Promise<number>((resolveStop) => {
     stopRun = resolveStop;
   });
-  const finish = (code: number): void => {
-    if (finished) return;
-    finished = true;
-    stopRun(code);
-  };
 
   const writeState = (state: ProviderStateKind, reason?: string): void => {
     if (finished) return;
@@ -337,7 +346,22 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
 
   const agentText = (raw: string): void => agentRow.add(clean(raw));
 
+  /**
+   * The one end of the worker. A terminal or adapter failure, a failed start, cancel_timeout and the stop signals all end here. The first
+   * call writes the provider state and the exit code; later calls change nothing, so the order in which the events arrive cannot change
+   * the result. The message, if any, replaces the tail: a pane that has stopped does not read as ready or busy.
+   */
+  const endWorker = (code: number, state: ProviderStateKind, reason: string, message?: string): void => {
+    if (finished) return;
+    writeState(state, reason);
+    finished = true;
+    screen.setTail('none');
+    if (message !== undefined) say(message);
+    stopRun(code);
+  };
+
   const onUpdate = (params: unknown): void => {
+    if (finished) return;
     appendFileSync(eventsPath, `${JSON.stringify({ method: 'session/update', params })}\n`);
     const update = (params as { update?: SessionUpdate } | undefined)?.update;
     if (!update) return;
@@ -353,9 +377,28 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     if (turnActive && questions.length === 0) markWorking(false);
   };
 
+  // The unfinished input is set aside while a question waits: the answer is typed on an empty line, and the text comes back after it.
+  // Only a terminal's line can be emptied with readline's keys; a line from a pipe is left as it is.
+  let parked: string | undefined;
+  const parkInput = (): void => {
+    if (parked !== undefined || rl.line === '' || !isTerminal(input)) return;
+    parked = rl.line;
+    rl.write('', { ctrl: true, name: 'e' });
+    rl.write('', { ctrl: true, name: 'u' });
+    screen.setInput(rl.line, rl.cursor);
+  };
+  const restoreInput = (): void => {
+    if (finished || questions.length > 0 || parked === undefined) return;
+    const held = parked;
+    parked = undefined;
+    rl.write(held);
+    screen.setInput(rl.line, rl.cursor);
+  };
+
   /** Shows the question at the head of the queue: one question is on the pane at a time. */
   const showQuestion = (question: Question): void => {
     screen.setTail('none');
+    parkInput();
     say(`Permission needed: ${question.title}. Type y or n and press Enter.`);
     screen.setTail('answer');
     writeState('waiting', 'permission');
@@ -364,13 +407,14 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   /** Answers every question still open: the turn that asked them has ended or is being cancelled. */
   const settleQuestions = (answer: PermissionAnswer): void => {
     for (const question of questions.splice(0)) question.answer(answer);
+    restoreInput();
   };
 
   // The question of a permission request: the answer comes from the next line typed into the pane. A request that arrives when no
-  // turn is running, or while the turn is being cancelled, is answered as cancelled without a question.
+  // turn is running, while the turn is being cancelled, or after the worker has ended, is answered as cancelled without a question.
   const ask = (params: PermissionParams): Promise<PermissionAnswer> =>
     new Promise((resolveAnswer) => {
-      if (!turnActive || cancelling) {
+      if (finished || !turnActive || cancelling) {
         resolveAnswer('cancel');
         return;
       }
@@ -392,6 +436,7 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   const cancelTurn = (): void => {
     if (!turnActive || cancelling) return;
     cancelling = true;
+    screen.setTail('status');
     settleQuestions('cancel');
     fireCancel?.();
   };
@@ -412,6 +457,7 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
         } else {
           markWorking(true);
           screen.setTail('status');
+          restoreInput();
         }
         return;
       }
@@ -432,18 +478,18 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
       cancelTurn();
     } else if (key?.ctrl && key.name === 'c') {
       if (turnActive) cancelTurn();
-      else finish(0);
+      else endWorker(0, 'failed', 'worker_stopped');
     }
-    screen.setTyped(rl.line);
+    screen.setInput(rl.line, rl.cursor);
   };
-  const onSignal = (): void => finish(0);
+  const onSignal = (): void => endWorker(0, 'failed', 'worker_stopped');
   // A failing terminal or pane ends the worker; the adapter is closed in the finally block.
-  const onStreamError = (): void => finish(0);
+  const onStreamError = (): void => endWorker(1, 'failed', 'terminal_error');
 
   emitKeypressEvents(input);
   const rl = createInterface({ input, terminal: isTerminal(input) });
   rl.on('line', onLine);
-  rl.on('close', () => finish(0));
+  rl.on('close', () => endWorker(0, 'failed', 'worker_stopped'));
   rl.on('error', onStreamError);
   output.on('error', onStreamError);
   // Ctrl+C reaches the keypress listener; without a listener here readline would pause the input on it.
@@ -451,13 +497,11 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   input.on('keypress', onKeypress);
   for (const signal of STOP_SIGNALS) process.on(signal, onSignal);
 
-  const failStart = (error: unknown): number => {
-    writeState('failed', 'acp_start_failed');
-    say(`The agent did not start: ${singleLine(messageOf(error))}`);
-    return 1;
+  const failStart = (error: unknown): void => {
+    endWorker(1, 'failed', 'acp_start_failed', `The agent did not start: ${singleLine(messageOf(error))}`);
   };
 
-  const runPrompt = async (connection: AcpConnection, session: string, text: string): Promise<number | undefined> => {
+  const runPrompt = async (connection: AcpConnection, session: string, text: string): Promise<void> => {
     turnNumber += 1;
     turnId = `${session}:${turnNumber}`;
     turnActive = true;
@@ -479,27 +523,24 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
       if (end === undefined) {
         turnActive = false;
         fireCancel = undefined;
-        screen.setTail('none');
-        writeState('failed', 'cancel_timeout');
-        say('The agent did not stop; closing it.');
-        return 1;
+        endWorker(1, 'failed', 'cancel_timeout', 'The agent did not stop; closing it.');
+        return;
       }
     }
     turnActive = false;
     fireCancel = undefined;
     settleQuestions('cancel');
-    if (finished) return 0;
+    if (finished) return;
     screen.setTail('none');
     endRow();
     if (!end.ok) {
       if (end.error instanceof AcpError && end.error.code === 'ACP_RPC_ERROR') {
         writeState('failed', 'provider_error');
         say(`Agent error: ${singleLine(messageOf(end.error))}`);
-        return undefined;
+        return;
       }
-      writeState('failed', 'acp_adapter_exited');
-      say('The agent exited.');
-      return 1;
+      endWorker(1, 'failed', 'acp_adapter_exited', 'The agent exited.');
+      return;
     }
     lastStop = end.stopReason;
     if (end.stopReason === 'refusal' || end.stopReason === 'max_tokens' || end.stopReason === 'max_turn_requests') {
@@ -509,10 +550,9 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     } else {
       writeState('idle');
     }
-    return undefined;
   };
 
-  const serve = async (): Promise<number> => {
+  const serve = async (): Promise<void> => {
     const opening = AcpConnection.open({
       spec,
       cwd,
@@ -528,18 +568,22 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     try {
       connection = await opening;
     } catch (error) {
-      return finished ? 0 : failStart(error);
+      failStart(error);
+      return;
     }
     live.connection = connection;
-    if (finished) return 0;
+    // The adapter's exit ends the worker, in a turn or not. A turn's request fails too; whichever comes first gives the same reason.
+    void connection.exited.then(() => endWorker(1, 'failed', 'acp_adapter_exited', 'The agent exited.'));
+    if (finished) return;
     let session: string;
     try {
       session = await withDeadline(connection.newSession(cwd), startTimeoutMs, 'session/new');
       if (model !== undefined) await withDeadline(connection.setModel(session, model), startTimeoutMs, 'the model selection');
     } catch (error) {
-      return finished ? 0 : failStart(error);
+      failStart(error);
+      return;
     }
-    if (finished) return 0;
+    if (finished) return;
     sessionId = session;
     const startedAt = connection.pid !== undefined ? processStartedAt(connection.pid) : undefined;
     // A worker listens on no control socket: its turns are not steered, so there is no control endpoint.
@@ -553,46 +597,34 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     heartbeat.unref();
     live.heartbeat = heartbeat;
     writeState('idle');
-    // An adapter that exits while no turn runs ends the worker here. During a turn its request fails; when the exit came before the
-    // reply was read, the loop below sees the flag once the turn has ended.
-    void connection.exited.then(() => {
-      adapterExited = true;
-      if (turnActive || finished) return;
-      writeState('failed', 'acp_adapter_exited');
-      say('The agent exited.');
-      finish(1);
-    });
 
     for (;;) {
-      if (finished) return 0;
-      if (adapterExited) {
-        writeState('failed', 'acp_adapter_exited');
-        say('The agent exited.');
-        return 1;
-      }
+      if (finished) return;
       if (queue.length === 0) {
         screen.setTail('prompt');
         await new Promise<void>((resolveWake) => {
           wake = resolveWake;
         });
-        if (finished) return 0;
         continue;
       }
       const text = queue.shift() as string;
-      const exit = await runPrompt(connection, session, text);
-      if (exit !== undefined) return exit;
+      await runPrompt(connection, session, text);
     }
   };
 
   try {
+    screen.setTail('start');
     say(`omc acp worker: ${provider}`);
-    return await Promise.race([serve(), stopped]);
+    // A failure that escapes serve ends the worker as well, with its own reason; every other end is in endWorker.
+    void serve().catch((error: unknown) =>
+      endWorker(1, 'failed', 'worker_error', `The worker failed: ${singleLine(messageOf(error))}`),
+    );
+    return await stopped;
   } finally {
     if (live.heartbeat) clearInterval(live.heartbeat);
     input.off('keypress', onKeypress);
-    output.off('error', onStreamError);
     // A start still in progress is cancelled; the adapter is closed once it is up or stopped, so none is left running. It is closed
-    // before the input, so a failing terminal cannot leave it running.
+    // before the input, so a failing terminal cannot leave it running. The provider state is not written here: endWorker wrote it.
     if (live.connection) {
       await live.connection.close();
     } else if (live.opening) {
