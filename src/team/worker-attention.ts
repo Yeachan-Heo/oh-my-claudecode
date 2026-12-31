@@ -158,9 +158,9 @@ function stripTerminalControls(text: string): string {
 
 /** One line for `omc team status` and `wait`. */
 export function formatWorkerAttention(entry: WorkerAttention, now: number = Date.now()): string {
-  const rawSince = entry.since === null ? '' : stripTerminalControls(entry.since).replace(/\s/g, '');
-  const sinceMs = Date.parse(rawSince);
-  const since = Number.isFinite(sinceMs) ? rawSince : 'unknown';
+  // The time comes from the worker's file and Date.parse() ignores some extra text, so the parsed time is printed.
+  const sinceMs = Date.parse(stripTerminalControls(entry.since ?? '').trim());
+  const since = Number.isFinite(sinceMs) ? new Date(sinceMs).toISOString() : 'unknown';
   const parts = [
     'attention',
     `worker=${entry.worker}`,
