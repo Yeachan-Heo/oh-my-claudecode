@@ -668,18 +668,38 @@ describe('monitorTeamV2 pane-based stall inference', () => {
         launchEnv?: Record<string, string>;
         /** Event payloads of a rollout the worker's conversation lives in; the monitor records it in the background. */
         rollout?: Array<Record<string, unknown>>;
+        /** The task is completed, the worker still assigned to it. */
+        taskCompleted?: boolean;
+        /** The team is asleep, so the worker is stopped on purpose. */
+        sleeping?: boolean;
       } = {},
     ) {
       cwd = await mkdtemp(join(tmpdir(), prefix));
       isolateFixtureRoot(cwd);
       await writeConfigAndTask(options.taskStatus ?? 'in_progress', TEAM_INSTANCE_ID, true, 'codex');
+      if (options.taskCompleted) {
+        await writeFile(join(teamStateRoot(cwd, 'demo-team'), 'tasks', '1.json'), JSON.stringify({
+          id: '1',
+          subject: 'Demo task',
+          description: 'Finished',
+          status: 'completed',
+          owner: 'worker-1',
+          created_at: new Date().toISOString(),
+        }), 'utf-8');
+      }
       const configPath = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
-      const config = JSON.parse(await readFile(configPath, 'utf8')) as { workers: Array<Record<string, unknown>> };
+      const config = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown> & { workers: Array<Record<string, unknown>> };
       const worker: Record<string, unknown> = { ...config.workers[0], launch_attempt_id: PROVIDER_ATTEMPT_ID };
       if (options.assignedTasks) worker.assigned_tasks = options.assignedTasks;
       if (options.withoutPane) delete worker.pane_id;
       if (options.launchEnv) worker.launch_env = options.launchEnv;
       config.workers[0] = worker;
+      if (options.sleeping) {
+        const now = new Date().toISOString();
+        config.sleep = {
+          phase: 'asleep', reason: 'user', owner: { pid: 4242, process_started_at: 'start-a' }, requested_at: now, updated_at: now,
+        };
+      }
       await writeFile(configPath, JSON.stringify(config), 'utf8');
       if (options.state) {
         await writeFile(absPath(cwd, TeamPaths.providerState('demo-team', 'worker-1')), JSON.stringify(options.state), 'utf8');
@@ -787,6 +807,38 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       expect(snapshot?.recommendations).toContain(
         'Investigate worker-1: the last codex turn failed (usage_limit_exceeded)',
       );
+    });
+
+    it('does not name a failed turn that worker_stopped records while the task is open', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-stopped-', '› \n', {
+        state: providerRecord('failed', { reason: 'worker_stopped' }),
+      });
+      const attention = snapshot ? deriveWorkerAttention(snapshot) : null;
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'failed', reason: 'worker_stopped' });
+      expect(snapshot?.recommendations.some((line) => line.includes('turn failed'))).toBe(false);
+      expect(attention?.map((entry) => entry.kind) ?? []).not.toContain('provider_error');
+    });
+
+    it('does not name a failed turn that worker_stopped records once the task is completed', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-stopped-done-', '› \n', {
+        state: providerRecord('failed', { reason: 'worker_stopped' }),
+        taskCompleted: true,
+      });
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'failed', reason: 'worker_stopped' });
+      expect(snapshot?.recommendations.some((line) => line.includes('turn failed'))).toBe(false);
+    });
+
+    it('does not name a failed turn that worker_stopped records for a worker stopped on purpose', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-stopped-sleep-', '› \n', {
+        state: providerRecord('failed', { reason: 'worker_stopped' }),
+        sleeping: true,
+      });
+
+      expect(snapshot?.workers[0]?.stoppedOnPurpose).toBe(true);
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'failed', reason: 'worker_stopped' });
+      expect(snapshot?.recommendations.some((line) => line.includes('turn failed'))).toBe(false);
     });
 
     it('does not name a failed turn for a worker with no task', async () => {
