@@ -99,8 +99,10 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 
 `<global state root>/recover/offers.json` holds what the operator dismissed and what `resume` reserved or failed. It is changed
 under a file lock. Each entry is one session: `session_id`, `interruption`, `state` (`dismissed`, `reserved` or `failed`), `at`,
-`owner_pid`, `owner_start`, `reason`. The `interruption` is the sha256 of the session record's host pid, host start and boot
-time, so a later interruption, which writes a new record, is a new offer and is listed again.
+`owner_pid`, `owner_start`, `reason`. The `interruption` is the sha256 of the session record's host pid, host start, boot time and
+`hostUnreadable` (`true` or `false`; a record without the field counts as `false`), so a later interruption, which writes a new
+record, is a new offer and is listed again. A record whose unreadable host was cleared after the scan has a new `interruption`, so
+`resume` does not start it a second time.
 
 - A reservation is taken before tmux starts. While the process that took it is alive and the reservation is under ten minutes
   old, the same interruption cannot be resumed by another process. A reservation whose owner died before tmux started is

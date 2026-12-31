@@ -126,8 +126,8 @@ function writeReservation(f: Fixture, target: OfferTarget, at: number): void {
   }));
 }
 
-function savedOffers(f: Fixture): Array<{ session_id: string; state: string }> {
-  return (JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as { offers: Array<{ session_id: string; state: string }> }).offers;
+function savedOffers(f: Fixture): Array<{ session_id: string; state: string; interruption: string }> {
+  return (JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as { offers: Array<{ session_id: string; state: string; interruption: string }> }).offers;
 }
 
 /** A team leader: its team state of the session, `active` as given. */
@@ -376,6 +376,28 @@ describe('omc recover offers', () => {
     expect(savedOffers(f).map((offer) => offer.session_id)).toEqual(['first']);
   });
 
+  it('a record with an unreadable host after a restart, cleared after the scan, is not resumed again: no tmux, exit 2', async () => {
+    const f = fixture();
+    sessionRow(f, 'first');
+    sessionRow(f, 'second', { hostPid: null, hostStart: null, hostUnreadable: true });
+    useFake(f);
+    // Cleared the way forgetHostOfRecord clears it: the host is not unreadable any more, the boot time stays as it was.
+    const window = afterScan(() => sessionRow(f, 'second', {
+      hostPid: null,
+      hostStart: null,
+      hostUnreadable: false,
+      machineId: null,
+      hostname: null,
+      pidNamespace: null,
+    }));
+    const io = captured();
+    expect(await recoverResumeCommand(['first', 'second'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: window.lookup }, io.out)).toBe(2);
+    expect(window.ran()).toBe(true);
+    expect(io.lines.filter((line) => line.startsWith('second:'))).toEqual(['second: session record changed after the scan; not resumed']);
+    expect(startedSessions(f)).toEqual(['omc-recover-first']);
+    expect(savedOffers(f).map((offer) => offer.session_id)).toEqual(['first']);
+  });
+
   it('control: a record that did not change after the scan resumes both sessions as before', async () => {
     const f = fixture();
     sessionRow(f, 'first');
@@ -407,14 +429,21 @@ describe('omc recover offers', () => {
     sessionRow(f, 'held');
     sessionRow(f, 'second');
     writeReservation(f, { sessionId: 'held', interruption: interruptionOf(f.omcRoot, 'held') }, Date.now());
-    // The owner of the reservation of `held` is read while `second` is dismissed: the record of `second` changes at that read.
+    const scanned = interruptionOf(f.omcRoot, 'second');
+    // The scan reads the record of `second` and then its host (pid 4242, the second read of that pid; `held` is read first). The record
+    // changes right after that read: the scan has judged the old one, and the dismissal must keep that interruption.
+    let hostReads = 0;
     let moved = false;
     const lookup: ProcessLookup = (pid) => {
-      if (pid !== 777) return null;
-      if (!moved) {
-        moved = true;
-        sessionRow(f, 'second', { hostPid: 4343, hostStart: 'OTHER' });
+      if (pid === 4242) {
+        hostReads += 1;
+        if (hostReads === 2) {
+          moved = true;
+          sessionRow(f, 'second', { hostPid: 4343, hostStart: 'OTHER' });
+        }
+        return null;
       }
+      if (pid !== 777) return null;
       return { ppid: 1, start: 'OWNER', args: 'node worker.js' };
     };
     const dismiss = captured();
@@ -422,6 +451,7 @@ describe('omc recover offers', () => {
     expect(moved).toBe(true);
     expect(dismiss.lines).toEqual(['held: another process is resuming it; not dismissed', 'second: dismissed']);
     expect(savedOffers(f).map((offer) => [offer.session_id, offer.state]).sort()).toEqual([['held', 'reserved'], ['second', 'dismissed']]);
+    expect(savedOffers(f).find((offer) => offer.session_id === 'second')?.interruption).toBe(scanned);
     const list = captured();
     expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: lookup }, list.out)).toBe(0);
     expect(list.lines.join('\n')).toContain('second  interrupted_turn  boot-changed');

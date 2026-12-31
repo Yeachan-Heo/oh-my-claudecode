@@ -1,7 +1,7 @@
 /**
  * Offers of `omc recover`: the interrupted sessions an operator dismissed, and the resumes reserved or failed. They are kept in
  * <globalRoot>/recover/offers.json and changed under a file lock. An offer belongs to one interruption, the hash of the host pid,
- * host start and boot time of the session record: a later interruption (a new record) is a new offer.
+ * host start, boot time and unreadable-host flag of the session record: a later interruption (a new record) is a new offer.
  */
 
 import { createHash } from 'node:crypto';
@@ -44,9 +44,12 @@ export function offersUnreadableMessage(globalRoot: string): string {
   return `${offersPath(globalRoot)} is unreadable; fix or remove it`;
 }
 
-/** The interruption a session record names: sha256 of its host pid, host start and boot time. */
+/**
+ * The interruption a session record names: sha256 of its host pid, host start, boot time and `hostUnreadable` (true or false; a record
+ * without the field is false). The flag is part of it: clearing an unreadable host leaves the other three fields as they were.
+ */
 export function interruptionOfRecord(record: RecoverRecord | null): string {
-  const fields = [record?.hostPid, record?.hostStart, record?.bootTime].map(String).join('|');
+  const fields = [record?.hostPid, record?.hostStart, record?.bootTime, record?.hostUnreadable === true].map(String).join('|');
   return createHash('sha256').update(fields).digest('hex');
 }
 
