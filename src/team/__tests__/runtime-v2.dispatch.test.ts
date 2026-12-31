@@ -2529,7 +2529,7 @@ describe('runtime v2 startup inbox dispatch', () => {
 
     const inboxPath = absPath(cwd, TeamPaths.inbox('dispatch-team', 'worker-1'));
     const inbox = await readFile(inboxPath, 'utf-8');
-    expect(inbox).toContain('"result"');
+    expect(inbox).toContain("--text-stdin result --json <<'OMC_TEXT'");
     expect(inbox).toContain('Subagent skip reason:');
     expect(inbox).not.toContain('Subagent spawn evidence:');
     expect(inbox).not.toContain('only when explicitly allowed by the leader');

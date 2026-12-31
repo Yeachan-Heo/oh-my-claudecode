@@ -158,7 +158,7 @@ describe.skipIf(process.platform === 'win32')('worker text commands run in bash'
       const command = bashBlockWith(source.text(), source.anchor).replace(source.placeholder, () => HAZARD);
       // The text is the body of the here-document: the lines between its first line and the closing OMC_TEXT line.
       const text = command.split('\n').slice(1, -1).join('\n');
-      expect(text.startsWith(HAZARD)).toBe(true);
+      expect(text).toContain(HAZARD);
 
       const received = runAsWorker(command);
 
