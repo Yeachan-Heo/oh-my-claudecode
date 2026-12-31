@@ -7,7 +7,7 @@
 // It writes NDJSON events to stdout. The caller keeps stdin open while the run lasts; closing stdin stops the run.
 // Event names and limits follow docs/design/2026-12-02-cross-instance-sub-sessions.md of qwen-code (Apache-2.0).
 
-import { execFile, spawn } from 'child_process';
+import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join } from 'path';
@@ -106,9 +106,8 @@ function cancel() {
     return;
   }
   signalChild('SIGTERM');
-  killTimer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) signalChild('SIGKILL');
-  }, KILL_GRACE_MS);
+  // The group is signalled even after the leader exited: a process it started may still hold the output open.
+  killTimer = setTimeout(() => signalChild('SIGKILL'), KILL_GRACE_MS);
 }
 
 function parseRequest(request) {
@@ -240,42 +239,64 @@ function startRun(request) {
 
 /**
  * The attention overview of this host, from the OMC CLI that sits beside scripts/. It runs in the home directory and keeps
- * no run slot. Its output goes out in parts like a completion, then `settled`.
+ * no run slot. It leads its own process group, so a timeout, an oversized output or a closed connection stops the CLI and
+ * what it started. Its output goes out in parts like a completion, then `settled`.
  */
 function sendOverview() {
   const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bridge', 'cli.cjs');
-  child = execFile(
-    process.execPath,
-    [cli, 'attention', '--agents', '--json', '--exclude-off-record'],
-    {
-      cwd: homedir(),
-      timeout: OVERVIEW_TIMEOUT_MS,
-      maxBuffer: OVERVIEW_MAX_BYTES,
-      detached: process.platform !== 'win32',
-      windowsHide: true,
-    },
-    (error, stdout) => {
-      if (cancelled) {
-        finish();
-        return;
-      }
-      if (error) {
-        fail('overview_failed', error.message.slice(0, 200));
-        return;
-      }
-      const parts = Math.max(1, Math.ceil(stdout.length / COMPLETION_PART_CHARS));
-      for (let part = 0; part < parts; part += 1) {
-        emit({
-          event: 'overview',
-          part,
-          parts,
-          text: stdout.slice(part * COMPLETION_PART_CHARS, (part + 1) * COMPLETION_PART_CHARS),
-        });
-      }
-      emit({ event: 'settled' });
+  const chunks = [];
+  let bytes = 0;
+  let failure;
+  const stop = (reason) => {
+    failure ??= reason;
+    signalChild('SIGKILL');
+    child.stdout.destroy();
+  };
+  child = spawn(process.execPath, [cli, 'attention', '--agents', '--json', '--exclude-off-record'], {
+    cwd: homedir(),
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  const timer = setTimeout(() => stop(`the attention command did not end within ${OVERVIEW_TIMEOUT_MS / 1000} s`), OVERVIEW_TIMEOUT_MS);
+  child.stdout.on('data', (chunk) => {
+    bytes += chunk.length;
+    if (bytes > OVERVIEW_MAX_BYTES) stop(`the attention output is larger than ${OVERVIEW_MAX_BYTES / (1024 * 1024)} MB`);
+    else chunks.push(chunk);
+  });
+  child.on('error', (error) => {
+    clearTimeout(timer);
+    fail('overview_failed', error.message);
+  });
+  // 'close' comes after the CLI has exited and its output is closed, so the whole output is in chunks by then.
+  child.on('close', (code, signal) => {
+    clearTimeout(timer);
+    clearTimeout(killTimer);
+    if (cancelled) {
       finish();
-    },
-  );
+      return;
+    }
+    if (failure !== undefined) {
+      fail('overview_failed', failure);
+      return;
+    }
+    if (code !== 0) {
+      fail('overview_failed', `the attention command ended with ${code === null ? `signal ${signal}` : `exit ${code}`}`);
+      return;
+    }
+    const stdout = Buffer.concat(chunks).toString('utf8');
+    const parts = Math.max(1, Math.ceil(stdout.length / COMPLETION_PART_CHARS));
+    for (let part = 0; part < parts; part += 1) {
+      emit({
+        event: 'overview',
+        part,
+        parts,
+        text: stdout.slice(part * COMPLETION_PART_CHARS, (part + 1) * COMPLETION_PART_CHARS),
+      });
+    }
+    emit({ event: 'settled' });
+    finish();
+  });
 }
 
 function handleRequest(line) {

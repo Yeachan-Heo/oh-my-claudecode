@@ -8,7 +8,7 @@ import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, re
 import { homedir } from 'os';
 import { isAbsolute, join, relative, sep } from 'path';
 import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
-import { atomicWriteFileSync } from './atomic-write.mjs';
+import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 
 /** Run slots per grant. A run holds one slot until it settles. */
 export const REMOTE_SLOT_LIMIT = 16;
@@ -109,13 +109,27 @@ export function allowedOps(grant) {
   return explicitGrantOps(grant) ?? ['task'];
 }
 
+/**
+ * Runs `change` on remote-grants.json under the lock of that file, so a read-modify-write of two commands cannot overwrite each
+ * other. Throws when the lock is not taken: nothing is written over a change that holds the lock.
+ */
+function changeGrants(change) {
+  mkdirSync(remoteRoot(), { recursive: true });
+  const locked = withStateFileLockSync(join(remoteRoot(), 'remote-grants.json'), change);
+  if (locked.acquired) return locked.value;
+  if (locked.callbackRan) throw new RemoteError('grants_locked', 'remote-grants.json was changed, but its lock could not be released; check the file');
+  throw new RemoteError('grants_locked', 'remote-grants.json is locked by another change; nothing was changed, run the command again');
+}
+
 /** Allows or denies one operation of a grant. The entry is the full list, so it is written as a whole. Returns that list. */
 export function setGrantOp(grant, op, allowed) {
-  const grants = readGrants();
-  const current = Object.hasOwn(grants, grant) ? grants[grant].ops : ['task'];
-  const ops = REMOTE_OPS.filter((name) => (name === op ? allowed : current.includes(name)));
-  writeGrants({ ...grants, [grant]: { ops } });
-  return ops;
+  return changeGrants(() => {
+    const grants = readGrants();
+    const current = Object.hasOwn(grants, grant) ? grants[grant].ops : ['task'];
+    const ops = REMOTE_OPS.filter((name) => (name === op ? allowed : current.includes(name)));
+    writeGrants({ ...grants, [grant]: { ops } });
+    return ops;
+  });
 }
 
 /**
@@ -123,14 +137,16 @@ export function setGrantOp(grant, op, allowed) {
  * an entry left with nothing is kept as an empty list, so the grant may not run task either. Returns whether it changed.
  */
 export function dropGrantOps(grant) {
-  const grants = readGrants();
-  if (!Object.hasOwn(grants, grant)) return false;
-  const ops = grants[grant].ops;
-  const kept = ops.filter((name) => name === 'task');
-  if (kept.length === ops.length) return false;
-  if (kept.length === 0) writeGrants({ ...grants, [grant]: { ops: [] } });
-  else writeGrants(Object.fromEntries(Object.entries(grants).filter(([name]) => name !== grant)));
-  return true;
+  return changeGrants(() => {
+    const grants = readGrants();
+    if (!Object.hasOwn(grants, grant)) return false;
+    const ops = grants[grant].ops;
+    const kept = ops.filter((name) => name === 'task');
+    if (kept.length === ops.length) return false;
+    if (kept.length === 0) writeGrants({ ...grants, [grant]: { ops: [] } });
+    else writeGrants(Object.fromEntries(Object.entries(grants).filter(([name]) => name !== grant)));
+    return true;
+  });
 }
 
 /** Whether `path` is `root` or lies inside it. Both paths are real paths. */

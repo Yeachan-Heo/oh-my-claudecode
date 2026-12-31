@@ -10,6 +10,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { once } from 'events';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
+import { pathToFileURL } from 'url';
 import { buildOptInTools } from '../tools/opt-in-tools.js';
 import { addReplyPart, remoteTools, type ReplyParts } from '../tools/remote-tools.js';
 import { remoteCommand } from '../cli/commands/remote.js';
@@ -198,7 +199,7 @@ async function serveRaw(stdin: string): Promise<string> {
   });
   serve.stdin?.on('error', () => {});
   serve.stdin?.end(stdin);
-  await once(serve, 'exit');
+  await once(serve, 'close');
   return stdout;
 }
 
@@ -718,7 +719,7 @@ async function serveRequest(request: unknown, grant: string, script = REMOTE_SER
   });
   serve.stdin?.on('error', () => {});
   serve.stdin?.write(`${JSON.stringify(request)}\n`);
-  await once(serve, 'exit');
+  await once(serve, 'close');
   return stdout
     .split('\n')
     .filter((line) => line.length > 0)
@@ -736,6 +737,44 @@ function overviewPackage(output: string): { script: string; log: string } {
     `require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.stdout.write(${JSON.stringify(output)});\n`,
   );
   return { script: join(pkg, 'scripts', 'remote-serve.mjs'), log };
+}
+
+/** Waits until `condition` holds, checking every 20 ms; fails when it does not hold within `ms`. */
+async function waitUntil(condition: () => boolean, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('the condition did not hold in time');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Whether a process has ended. On Linux a process that its parent did not reap stays a zombie, which counts as ended. */
+function processEnded(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.charAt(stat.lastIndexOf(')') + 2) === 'Z';
+  } catch {
+    return false;
+  }
+}
+
+/** Runs one grant change in its own process, as a second `omc remote` command would. Fails when the process does not exit with 0. */
+async function runGrantChange(call: string): Promise<void> {
+  const modulePath = pathToFileURL(join(import.meta.dirname, '../../scripts/lib/remote-runs.mjs')).href;
+  const code = `const { setGrantOp, dropGrantOps } = await import(${JSON.stringify(modulePath)});\n${call}`;
+  const change = spawn(process.execPath, ['--input-type=module', '-e', code], { env: process.env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  change.stderr?.setEncoding('utf8');
+  change.stderr?.on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  const [exitCode] = await once(change, 'close');
+  if (exitCode !== 0) throw new Error(stderr);
 }
 
 describe.skipIf(!posix)('remote runner operations', () => {
@@ -810,6 +849,46 @@ describe.skipIf(!posix)('remote runner operations', () => {
     expect(task).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
     expect(existsSync(claudeLog)).toBe(false);
   });
+
+  it('an allow and a revoke that run at the same time both keep the revoke', async () => {
+    for (let round = 0; round < 5; round += 1) {
+      writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+      await Promise.all([runGrantChange("setGrantOp('ci', 'overview', true);"), runGrantChange("dropGrantOps('laptop');")]);
+      // Either order ends here. A lost update of the revoke would leave laptop with overview again.
+      expect(JSON.parse(readFileSync(join(home, 'remote-grants.json'), 'utf8'))).toEqual({ ci: { ops: ['task', 'overview'] } });
+    }
+  }, 30_000);
+
+  it('a closed connection stops the overview CLI and the process it started', async () => {
+    const pkg = join(root, 'pkg');
+    cpSync(join(import.meta.dirname, '../../scripts'), join(pkg, 'scripts'), { recursive: true });
+    mkdirSync(join(pkg, 'bridge'));
+    const childPidFile = join(root, 'child.pid');
+    // The stub starts a process of its own, as `claude agents` would, records its pid and keeps running.
+    writeFileSync(
+      join(pkg, 'bridge', 'cli.cjs'),
+      `const child = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\nrequire('fs').writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));\nsetInterval(() => {}, 1000);\n`,
+    );
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+    const serve = spawn(process.execPath, [join(pkg, 'scripts', 'remote-serve.mjs'), '--grant', 'laptop'], {
+      env: process.env,
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const closed = once(serve, 'close');
+    serve.stdin?.on('error', () => {});
+    serve.stdin?.write(`${JSON.stringify({ op: 'overview' })}\n`);
+    const childPid = (): number | undefined => {
+      if (!existsSync(childPidFile)) return undefined;
+      const text = readFileSync(childPidFile, 'utf8').trim();
+      return /^\d+$/.test(text) ? Number(text) : undefined;
+    };
+    await waitUntil(() => childPid() !== undefined);
+    const pid = childPid() as number;
+    // The caller goes away while the CLI still runs.
+    serve.stdin?.end();
+    await closed;
+    await waitUntil(() => processEnded(pid));
+  }, 30_000);
 });
 
 describe('remote runner source', () => {
