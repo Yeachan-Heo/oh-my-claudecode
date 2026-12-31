@@ -1119,6 +1119,7 @@ assert_equals "fork HEAD dev: HEAD is the commit of upstream dev" \
     "$(git -C "${case_dir}/github/example/demo.git" rev-parse dev)" \
     "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
 assert_equals "fork HEAD dev: the metadata base is dev" "dev" "$(jq -r '.base' "${home}/.psm/worktrees/demo/issue-1/.psm-session.json")"
+assert_equals "fork HEAD dev: psmBase of the fix branch is dev" "dev" "$(git -C "$repo" config --get "branch.$(jq -r '.branch' "${home}/.psm/worktrees/demo/issue-1/.psm-session.json").psmBase")"
 BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-fix-send "$case_dir" "$home" "$repo"
 assert_equals "fork HEAD dev: fix send succeeds" "0" "$BLOCK_RC"
 assert_equals "fork HEAD dev: the session is registered with base dev" "dev" "$(jq -r '.sessions["demo:issue-1"].base' "${home}/.psm/sessions.json")"
@@ -1229,6 +1230,10 @@ case_dir="$(new_case "push-target-named-remote")"
 repo="$(make_fork_fixture "$case_dir" main)"
 git -C "$repo" remote rename origin alice
 git -C "$repo" remote rename upstream origin
+# alice has no insteadOf route here: her remote keeps only a pushurl, the SSH address. The HTTPS origin's fallback would differ from it.
+git -C "$repo" config --unset "url.${case_dir}/github/alice/demo.git.insteadOf"
+git -C "$repo" config remote.alice.pushurl git@github.com:alice/demo.git
+git -C "$repo" config "url.${case_dir}/github/alice/demo.git.pushInsteadOf" git@github.com:alice/demo.git
 make_permission_stub "${case_dir}/perm-bin"
 git -C "$repo" checkout -q -b psm-pr-1-review
 pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName":"pr","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}'
@@ -1236,7 +1241,7 @@ pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName
     export PATH="${case_dir}/perm-bin:${PATH}" PSM_TEST_PUSH_REPOS="alice/demo"
     psm_set_pr_push_target "$repo" 1 psm-pr-1-review "$pr_json"
 ) 2>"${case_dir}/stderr" >/dev/null
-assert_equals "named remote: the push target is the address, not the remote name" "https://github.com/alice/demo.git" "$(git -C "$repo" config --get remote.omc-pr-1.url)"
+assert_equals "named remote: the push target is the pushurl address, not the remote name" "git@github.com:alice/demo.git" "$(git -C "$repo" config --get remote.omc-pr-1.url)"
 assert_contains "named remote: the target is reported" "git push from this worktree goes to alice/demo, branch pr." "$(cat "${case_dir}/stderr")"
 dry="$(git -C "$repo" push --dry-run --porcelain 2>&1)"
 assert_contains "named remote: dry-run pushes the review branch to the PR branch" "refs/heads/psm-pr-1-review:refs/heads/pr" "$dry"
@@ -1281,13 +1286,14 @@ echo "=== push target: a PR branch named with a command substitution is data, ne
 case_dir="$(new_case "push-target-hostile-branch")"
 repo="$(make_fork_fixture "$case_dir" main)"
 make_permission_stub "${case_dir}/perm-bin"
-pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName":"$(touch PWN)","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}'
+# git refuses a space in a ref name, so the name uses ${IFS} where a space would be.
+pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName":"$(touch${IFS}PWN)","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}'
 (
     export PATH="${case_dir}/perm-bin:${PATH}" PSM_TEST_PUSH_REPOS="alice/demo"
     cd "$case_dir" && psm_set_pr_push_target "$repo" 1 psm-pr-1-review "$pr_json"
 ) >/dev/null 2>&1
 assert_equals "hostile PR branch: no PWN file is created" "0" "$(find "$case_dir" -name PWN | wc -l | tr -d ' ')"
-assert_equals "hostile PR branch: the push refspec keeps the name as text" 'refs/heads/psm-pr-1-review:refs/heads/$(touch PWN)' "$(git -C "$repo" config --get remote.omc-pr-1.push || true)"
+assert_equals "hostile PR branch: the push refspec keeps the name as text" 'refs/heads/psm-pr-1-review:refs/heads/$(touch${IFS}PWN)' "$(git -C "$repo" config --get remote.omc-pr-1.push || true)"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

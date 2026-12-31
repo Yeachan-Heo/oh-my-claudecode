@@ -1006,7 +1006,7 @@ cmd_feature() {
         log_warn "Worktree already exists at $worktree_path"
         return 0
     elif [[ "$worktree_status" == "error" ]]; then
-        log_error "Failed to create worktree"
+        log_error "Failed to create worktree: $worktree_path"
         return 1
     fi
 

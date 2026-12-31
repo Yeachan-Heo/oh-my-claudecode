@@ -338,7 +338,7 @@ Parse `{{ARGUMENTS}}` to determine:
    exit "$rc"
    ```
 
-   On exit code 0 the block also sets the push target of the review worktree with `psm_set_pr_push_target`: `git push` there goes to the repository of the PR head when the author allows maintainer edits and the account can write to it. It pushes nothing; the target, or the reason none was set, goes to stderr, and a refusal does not stop the review. Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch, from the precheck head check or from add means the worktree was not created; exit code 1 from turning off the hooks means it was discarded. Exit code 1 from the write, after `git worktree add` succeeded, means the worktree exists without its metadata: the block keeps it, so tell the user to delete `$worktree_path` by hand (a retry would stop at 'Worktree already exists'). Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
+   On exit code 0 the block also sets the push target of the review worktree with `psm_set_pr_push_target`: `git push` there goes to the repository of the PR head when the account can write to that repository, or, for a PR from a fork, when the author allows maintainer edits and the account can write to the repository the PR was opened in. It pushes nothing; the target, or the reason none was set, goes to stderr, and a refusal does not stop the review. Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch, from the precheck head check or from add means the worktree was not created; exit code 1 from turning off the hooks means it was discarded. Exit code 1 from the write, after `git worktree add` succeeded, means the worktree exists without its metadata: the block keeps it, so tell the user to delete `$worktree_path` by hand (a retry would stop at 'Worktree already exists'). Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
 
 6. **Update sessions registry**:
    ```bash
@@ -459,6 +459,11 @@ Parse `{{ARGUMENTS}}` to determine:
      psm_exclude_psm_files "$local_path" || return 1
      # -b creates the branch at that commit in the new worktree and leaves the local checkout alone.
      git worktree add -b "$branch_name" "$worktree_path" "$source_sha" || return 1
+     # psm.sh fix reads this base back when it registers the session.
+     git config "branch.${branch_name}.psmBase" "$source_base" || {
+       echo "error|Could not record the base of ${branch_name}; delete $worktree_path by hand"
+       return 1
+     }
      # The issue title and URL are stored as data in the metadata; the prompt in step 4 never repeats them.
      psm_write_worktree_file "$worktree_path" .psm-session.json \
        jq -n \
