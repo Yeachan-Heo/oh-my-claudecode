@@ -776,12 +776,12 @@ function mergedResultTree(cwd: string, incomingTree: string): string | undefined
 
 /** The tree that `git merge-tree` writes for two commits, also with conflicts, or undefined when it cannot write one. */
 function trialMergeTree(
-  worktree: string, gitDir: string, head: string, incomingTree: string, settings: GitConfigSetting[],
+  worktree: string, gitDir: string, head: string, incomingTree: string, settings: GitConfigSetting[], strategyOptions: string[] = [],
 ): string | undefined {
   // Command-line settings follow inherited GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT, so these settings win.
   const config = configSettingsOverrides(settings);
   try {
-    const output = execFileSync('git', [...config.args, 'merge-tree', '--write-tree', '--no-messages', head, incomingTree], {
+    const output = execFileSync('git', [...config.args, 'merge-tree', '--write-tree', '--no-messages', ...strategyOptions.flatMap(option => ['-X', option]), head, incomingTree], {
       cwd: worktree, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
       env: { ...process.env, ...config.env, GIT_DIR: gitDir, GIT_WORK_TREE: worktree },
     });
@@ -794,12 +794,27 @@ function trialMergeTree(
   }
 }
 
+/** The strategies and strategy options of the merge options that the branch checked out at `cwd` has. */
+function leaderMergeStrategy(cwd: string): { names: string[]; options: string[] } {
+  const strategy = { names: [] as string[], options: [] as string[] };
+  const branch = gitOutput(cwd, 'branch', '--show-current');
+  const words = branch ? splitGitCommandLine(gitConfigValue(cwd, `branch.${branch}.mergeOptions`)) : undefined;
+  if (!words) return strategy;
+  const parsed = parseMergeOptions(words, (name, negated, value) => {
+    const list = name === 's' || name === 'strategy' ? 'names' : name === 'X' || name === 'strategy-option' ? 'options' : undefined;
+    if (!list) return;
+    if (negated) strategy[list] = [];
+    else if (value) strategy[list].push(value.text);
+  });
+  return parsed ? strategy : { names: [], options: [] };
+}
+
 /**
  * The settings of a merge that renormalizes files, with the filter commands where the real merge runs them. None when
- * merge.renormalize is off.
+ * renormalizing is off, by merge.renormalize or a strategy option.
  */
 function renormalizeSettings(
-  cwd: string, mergerRoot: string, incomingTree: string, commandDirectory: AutoMergeCommandDirectory,
+  cwd: string, mergerRoot: string, incomingTree: string, commandDirectory: AutoMergeCommandDirectory, strategyOptions: string[],
 ): GitConfigSetting[] {
   let settings: GitConfigSetting[];
   try {
@@ -810,7 +825,8 @@ function renormalizeSettings(
     throw err;
   }
   const renormalize = settings.filter(({ key }) => canonicalConfigKey(key) === 'merge.renormalize').at(-1);
-  if (!renormalize || !gitConfigBoolean(renormalize.value ?? undefined)) return [];
+  const option = strategyOptions.filter(name => /^(?:no-)?renormalize$/.test(name)).at(-1);
+  if (option ? option !== 'renormalize' : !renormalize || !gitConfigBoolean(renormalize.value ?? undefined)) return [];
   return settings.map((setting) => {
     const kind = setting.value ? leaderPathKind(canonicalConfigKey(setting.key), 'openpgp') : undefined;
     const value = kind && leaderConfigPath(cwd, kind, setting.value!, mergerRoot, incomingTree, commandDirectory);
@@ -822,25 +838,25 @@ function renormalizeSettings(
 let lastDrivenResult: { key: string; tree: string } | undefined;
 
 /**
- * The tree of the merge result with the configured merge drivers and, with merge.renormalize, the filters. They run in the
- * merger checkout as in the real merge. Undefined when neither is configured or Git cannot compute it.
+ * The tree of the merge result with the configured merge drivers, the strategy options and, where the merge renormalizes, the
+ * filters. They run in the merger checkout as in the real merge. Undefined when none is configured or Git cannot compute it.
  */
 function drivenResultTree(
-  cwd: string, mergerRoot: string, incomingTree: string, commandDirectory: AutoMergeCommandDirectory,
+  cwd: string, mergerRoot: string, incomingTree: string, commandDirectory: AutoMergeCommandDirectory, strategyOptions: string[],
 ): string | undefined {
   let drivers = false;
   const settings = trialMergeSettings(cwd, (command) => {
     drivers = true;
     return leaderConfigPath(cwd, 'merge-driver', command, mergerRoot, incomingTree, commandDirectory) ?? command;
   });
-  const renormalize = renormalizeSettings(cwd, mergerRoot, incomingTree, commandDirectory);
-  if ((!drivers && renormalize.length === 0) || !existsSync(mergerRoot)) return undefined;
+  const renormalize = renormalizeSettings(cwd, mergerRoot, incomingTree, commandDirectory, strategyOptions);
+  if ((!drivers && renormalize.length === 0 && strategyOptions.length === 0) || !existsSync(mergerRoot)) return undefined;
   settings.push(...renormalize);
   const head = gitOutput(cwd, 'rev-parse', 'HEAD');
   // A tracked driver program comes from the commit that the merger has checked out.
-  const key = JSON.stringify([mergerRoot, gitOutput(mergerRoot, 'rev-parse', 'HEAD'), head, incomingTree, settings]);
+  const key = JSON.stringify([mergerRoot, gitOutput(mergerRoot, 'rev-parse', 'HEAD'), head, incomingTree, settings, strategyOptions]);
   if (lastDrivenResult?.key === key) return lastDrivenResult.tree;
-  const tree = trialMergeTree(mergerRoot, gitOutput(mergerRoot, 'rev-parse', '--absolute-git-dir'), head, incomingTree, settings);
+  const tree = trialMergeTree(mergerRoot, gitOutput(mergerRoot, 'rev-parse', '--absolute-git-dir'), head, incomingTree, settings, strategyOptions);
   if (tree !== undefined) lastDrivenResult = { key, tree };
   return tree;
 }
@@ -871,6 +887,10 @@ function versionedHooksFolderChanged(
   commandDirectory: AutoMergeCommandDirectory,
 ): boolean {
   if (!incomingTree) return false;
+  const strategy = leaderMergeStrategy(cwd);
+  // This strategy keeps all files of the leader. A trial merge cannot run another one than the default.
+  if (strategy.names.length === 1 && strategy.names[0] === 'ours') return false;
+  const isDefault = strategy.names.every(name => name === 'ort' || name === 'recursive');
   const differs = (left: string, right: string): boolean => {
     const paths = symlinksEnabled ? [relativePath, ...trackedLinksBelow(cwd, left, relativePath)] : [relativePath];
     return paths.some((path) => {
@@ -883,7 +903,7 @@ function versionedHooksFolderChanged(
   if (mergedTree !== undefined) {
     if (!differs('HEAD', mergedTree)) return false;
     // The change can come from the settings of the trial alone: a driver or a filter can keep the leader's hooks.
-    const driven = drivenResultTree(cwd, mergerRoot, incomingTree, commandDirectory);
+    const driven = drivenResultTree(cwd, mergerRoot, incomingTree, commandDirectory, isDefault ? strategy.options : []);
     return driven === undefined || differs('HEAD', driven);
   }
   // Git before 2.38 cannot write the merged tree. The merge keeps the leader's hooks when the incoming side did not change them.
@@ -2459,23 +2479,23 @@ function fastForwardLeaderWorktree(
   revalidateSource?: () => LeaderAdvance | undefined,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
-  let mergeEnv: NodeJS.ProcessEnv | undefined;
   let before: string | undefined;
   try {
     const lock = resolveGitReportedPath(leaderWt, gitOutput(leaderWt, 'rev-parse', '--git-path', `refs/heads/${leaderBranch}.lock`));
     if (existsSync(lock)) return { status: 'blocked', worktreePath: leaderWt, detail: `Leader ref is locked: ${lock}` };
-    const hookArgs: string[] = [];
+    // The merge commit exists already. The leader's merge options would apply a second time: --squash would only stage it, and
+    // -s ours would add another merge.
+    const { args, env } = configSettingsOverrides([{ key: `branch.${leaderBranch}.mergeOptions`, value: '' }]);
+    const mergeEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
     if (suppressHooks) {
       suppressedHooks = createPostMergeSuppressedHookDir();
       // Config-defined hooks (hook.<name>.event) ignore core.hooksPath.
       // Remove only their post-merge event so other events still run.
       const hookOverrides = postMergeHookConfigOverrides(leaderWt);
-      hookArgs.push(...hookOverrides.args);
-      if (Object.keys(hookOverrides.env).length > 0) {
-        mergeEnv = { ...process.env, ...hookOverrides.env };
-      }
+      args.push(...hookOverrides.args);
+      Object.assign(mergeEnv, hookOverrides.env);
       // Keep our own override last so the hook wrapper can drop only it.
-      hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
+      args.push('-c', `core.hooksPath=${suppressedHooks}`);
     }
     before = leaderCheckoutState(leaderWt);
     // `git status` can run filters and an fsmonitor hook, and the signature check runs a configured
@@ -2484,11 +2504,7 @@ function fastForwardLeaderWorktree(
     if (refused) return refused;
     const rechecked = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
     if (rechecked) return rechecked;
-    if (mergeEnv) {
-      gitOutputWithEnv(leaderWt, mergeEnv, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
-    } else {
-      gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
-    }
+    gitOutputWithEnv(leaderWt, mergeEnv, ...args, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
   } catch (err) {
     const mergeError = gitErrorText(err);
     const after = leaderCheckoutState(leaderWt);

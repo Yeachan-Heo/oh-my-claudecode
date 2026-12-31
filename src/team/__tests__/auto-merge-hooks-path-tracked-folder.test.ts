@@ -320,9 +320,10 @@ describe('auto-merge leader hooksPath', () => {
   });
 
   it.skipIf(process.platform === 'win32').each([
-    ['runs the leader hook with its untracked helper when renormalizing undoes the worker edit of that hook', 'sed s/from-worker/from-base/', true],
-    ['blocks when renormalizing keeps a worker hook that needs an untracked helper', 'cat', false],
-  ])('%s', async (_name, clean, merges) => {
+    ['runs the leader hook with its untracked helper when renormalizing undoes the worker edit of that hook', 'sed s/from-worker/from-base/', true, 'merge.renormalize', 'true'],
+    ['does so when only a strategy option turns renormalizing on', 'sed s/from-worker/from-base/', true, 'mergeOptions', '-Xrenormalize'],
+    ['blocks when renormalizing keeps a worker hook that needs an untracked helper', 'cat', false, 'merge.renormalize', 'true'],
+  ])('%s', async (_name, clean, merges, setting, value) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const hook = '.husky/pre-merge-commit';
@@ -347,7 +348,7 @@ describe('auto-merge leader hooksPath', () => {
     writeFileSync(join(repoRoot, '.husky', '_', 'husky.sh'), ':\n');
     git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', `${repoRoot.replace(/\\/g, '/')}/.husky`);
     git(repoRoot, 'config', '--file', leaderPolicy(), 'filter.spell.clean', clean);
-    git(repoRoot, 'config', '--file', leaderPolicy(), 'merge.renormalize', 'true');
+    git(repoRoot, 'config', '--file', leaderPolicy(), setting === 'mergeOptions' ? `branch.${leaderBranch}.mergeOptions` : setting, value);
     const handle = await start();
     await handle.registerWorker(worker.name, base);
 
@@ -356,5 +357,34 @@ describe('auto-merge leader hooksPath', () => {
     expect(ancestryStatus(sha)).toBe(merges ? 0 : 1);
     expect(existsSync(log) ? readFileSync(log, 'utf8') : '').toBe(merges ? 'from-base\n' : '');
     expect(git(repoRoot, 'show', `${leaderBranch}:${hook}`)).toContain('echo from-base');
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    ['runs the leader hook with its untracked helper when the merge strategy keeps all leader files', '-s ours', true],
+    ['blocks when the default strategy takes a worker hook that needs an untracked helper', '-s ort', false],
+  ])('%s', async (_name, options, merges) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const hook = '.husky/pre-merge-commit';
+    const log = join(repoRoot, '..', `strategy-hook-${merges}.log`);
+    const hookText = (author: string): string => `#!/bin/sh\n. "$(dirname "$0")/_/husky.sh"\necho ${author} >> ${JSON.stringify(log)}\n`;
+    const base = commitTrackedHooks(repoRoot, { [hook]: { content: hookText('leader'), mode: 0o755 } });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    writeFileSync(join(worker.worktreePath, hook), hookText('worker'), { mode: 0o755 });
+    git(worker.worktreePath, 'commit', '-am', 'worker hook');
+    const sha = fixture.getBranchSha(worker.branch);
+    mkdirSync(join(repoRoot, '.husky', '_'), { recursive: true });
+    writeFileSync(join(repoRoot, '.husky', '_', '.gitignore'), '*\n');
+    writeFileSync(join(repoRoot, '.husky', '_', 'husky.sh'), ':\n');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', `${repoRoot.replace(/\\/g, '/')}/.husky`);
+    git(repoRoot, 'config', '--file', leaderPolicy(), `branch.${leaderBranch}.mergeOptions`, options);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(merges ? 0 : 1);
+    expect(existsSync(log) ? readFileSync(log, 'utf8') : '').toBe(merges ? 'leader\n' : '');
+    expect(git(repoRoot, 'show', `${leaderBranch}:${hook}`)).toContain('echo leader');
   });
 });

@@ -322,6 +322,18 @@ describe('auto-merge publication', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('publishes a real merge when the leader branch has --squash in its merge options', async () => {
+    const { repoRoot, leaderBranch } = config;
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '--squash');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'rev-list', '--parents', '-n', '1', leaderBranch).split(' ')).toHaveLength(3);
+  });
+
   it('rejects an unsigned worker under leader branch verification even when merge commits are signed', async () => {
     const { repoRoot, leaderBranch } = config;
     configureSigning();
