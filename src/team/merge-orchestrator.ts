@@ -82,8 +82,9 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import {
-  loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinDroppedLeaderCommits,
-  pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
+  loadCarriedCommits, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
+  pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinCarriedCommits, unpinHeldWorker,
+  unpinMergedTip,
 } from './merge-tip-refs.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
@@ -750,6 +751,8 @@ export async function startMergeOrchestrator(
   const withdrawnCommits = new Set<string>(loadWithdrawnCommits(config.repoRoot, config.teamName));
   // Dropped leader commits recorded when a worker was held for carrying them, so the hold outlives the leader reflog.
   const recordedDroppedCommits = new Set<string>(loadDroppedLeaderCommits(config.repoRoot, config.teamName));
+  // The recorded dropped commits that each held worker branch had, so the hold outlives the worker reflog.
+  const carriedByBranch = loadCarriedCommits(config.repoRoot, config.teamName);
   // Workers held for withdrawn work until they are released, by sanitized name, and whether that is saved as a ref.
   const heldWorkers = new Map<string, boolean>(loadHeldWorkers(config.repoRoot, config.teamName).map((name) => [name, true]));
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
@@ -889,6 +892,11 @@ export async function startMergeOrchestrator(
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
+      const hadCommits = carriedByBranch.get(entry.workerBranch);
+      if (status !== 'unknown' && hadCommits) {
+        carriedByBranch.delete(entry.workerBranch);
+        unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, Array.from(hadCommits));
+      }
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
@@ -909,12 +917,15 @@ export async function startMergeOrchestrator(
       heldWorkers.set(heldName, saved);
       if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
     }
+    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
     const carriedDropped = carriedDroppedLeaderCommits(entry.workerBranch, tips)
-      .filter((sha) => !recordedDroppedCommits.has(sha));
+      .filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
     if (carriedDropped.length > 0) {
       try {
         pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
         for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
+        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
+        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
       } catch {
         entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
       }
@@ -1152,8 +1163,9 @@ export async function startMergeOrchestrator(
     });
   }
 
-  /** Whether a tip in the worker branch's reflog contained this commit. */
+  /** Whether the worker was held for this commit, or a tip in its branch's reflog contained it. */
   function workerOnceHad(workerBranch: string, sha: string): boolean {
+    if (carriedByBranch.get(workerBranch)?.has(sha)) return true;
     const tips = gitOutput(config.repoRoot, 'log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--').split('\n');
     return Array.from(new Set(tips)).some((tip) => OBJECT_SHA.test(tip) && isAncestor(sha, tip));
   }

@@ -82,4 +82,53 @@ describe('dropped leader work that the worker edited', () => {
     expect(back.stdout).toBe('');
     expect(unmerged).toHaveLength(expectMerged ? 0 : 1);
   }, 60_000);
+
+  // The reflogs of both branches expire while the worker is held.
+  it.each([
+    { name: 'edited before the poll', editFirst: true, restart: false, takeOut: false },
+    { name: 'edited before the poll, restart', editFirst: true, restart: true, takeOut: false },
+    { name: 'edited after the reflogs expired', editFirst: false, restart: false, takeOut: false },
+    { name: 'edited after the reflogs expired, restart', editFirst: false, restart: true, takeOut: false },
+    { name: 'control: taken out later', editFirst: true, restart: true, takeOut: true },
+  ])('without reflogs: $name', async ({ editFirst, restart, takeOut }) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0]!;
+    const wt = worker.worktreePath;
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = active = await startMergeOrchestrator(config);
+    await handle.registerWorker(worker.name, base);
+    writeFileSync(join(repoRoot, 'removed.txt'), text(LINES));
+    commit(repoRoot);
+    git(wt, 'reset', '-q', '--hard', leaderBranch);
+    git(wt, 'reset', '-q', '--soft', base);
+    git(wt, 'commit', '-qm', 'squashed');
+    const edit = (): void => {
+      writeFileSync(join(wt, 'removed.txt'), text([LINES[0]!, 'worker line', LINES[2]!, LINES[3]!]));
+      commit(wt);
+    };
+    if (editFirst) edit();
+    git(repoRoot, 'reset', '-q', '--hard', base);
+    await handle.pollOnce();
+    const carried = (): string => git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/').split('\n').filter((ref) => ref.includes('/carried/')).join();
+    expect(carried()).toContain(`/carried/${worker.branch}/`);
+
+    if (restart) await handle.drainAndStop({ handOff: true });
+    git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    if (restart) {
+      handle = active = await startMergeOrchestrator(config);
+      await handle.registerWorker(worker.name, base);
+    }
+    if (!editFirst) edit();
+    if (takeOut) rmSync(join(wt, 'removed.txt'));
+    writeFileSync(join(wt, 'last.txt'), 'last\n');
+    commit(wt);
+    for (let i = 0; i < 4; i += 1) await handle.pollOnce();
+    const files = git(repoRoot, 'ls-tree', '--name-only', leaderBranch).split('\n');
+    const records = carried();
+    const { unmerged } = await handle.drainAndStop();
+    expect(files).not.toContain('removed.txt');
+    expect(files.includes('last.txt')).toBe(takeOut);
+    expect(records === '').toBe(takeOut);
+    expect(unmerged).toHaveLength(takeOut ? 0 : 1);
+  }, 60_000);
 });

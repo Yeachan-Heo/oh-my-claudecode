@@ -19,6 +19,8 @@
 //
 // <team>/dropped/<sha> records a leader commit whose work the leader dropped and that a worker was held for carrying,
 // so the hold survives the leader reflog expiring.
+//
+// <team>/carried/<worker branch>/<sha> records that this branch had the dropped commit, so the hold survives the worker reflog expiring.
 
 import { execFileSync } from 'node:child_process';
 
@@ -187,6 +189,43 @@ export function pinDroppedLeaderCommits(cwd: string, teamName: string, shas: str
     stdio: 'pipe',
     windowsHide: true,
   });
+}
+
+function carriedCommitRefPrefix(cwd: string, teamName: string): string {
+  return `${mergedTipRefPrefix(cwd, teamName)}carried/`;
+}
+
+/** The dropped commits that each held worker branch had. Throws when Git cannot list them. */
+export function loadCarriedCommits(cwd: string, teamName: string): Map<string, Set<string>> {
+  const prefix = carriedCommitRefPrefix(cwd, teamName);
+  const carried = new Map<string, Set<string>>();
+  for (const line of gitOutput(cwd, 'for-each-ref', '--format=%(refname)', prefix).split('\n')) {
+    const name = line.trim().slice(prefix.length);
+    const slash = name.lastIndexOf('/');
+    const sha = name.slice(slash + 1);
+    if (slash <= 0 || !MERGED_TIP_SHA.test(sha)) continue;
+    const branch = name.slice(0, slash);
+    carried.set(branch, (carried.get(branch) ?? new Set()).add(sha));
+  }
+  return carried;
+}
+
+/** Records that a held worker branch had these dropped commits. Throws when Git refuses. */
+export function pinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[]): void {
+  updateCarriedCommits(cwd, shas.map((sha) => `update ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha} ${sha}\n`));
+}
+
+/** Best effort: a record that stays can only hold a branch of the same name that adds lines of these commits. */
+export function unpinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[]): void {
+  try {
+    updateCarriedCommits(cwd, shas.map((sha) => `delete ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha}\n`));
+  } catch {
+    // Left in place.
+  }
+}
+
+function updateCarriedCommits(cwd: string, commands: string[]): void {
+  execFileSync('git', ['update-ref', '--stdin'], { cwd, input: commands.join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true });
 }
 
 /** Records that a worker is held. Returns false when Git refuses the ref, so the caller can try again. */
