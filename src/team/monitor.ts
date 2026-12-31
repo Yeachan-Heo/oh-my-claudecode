@@ -35,7 +35,7 @@ import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { resolveTaskFailureLimit } from './state/task-failures.js';
 import { assertTeamInstanceUnderLock } from './team-instance.js';
-import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
+import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity, isValidWorkerLaunchEnv } from './types.js';
 import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 
 // ---------------------------------------------------------------------------
@@ -189,7 +189,8 @@ function isWorkerInfo(value: unknown): boolean {
     && (value.launch_attempt_id === undefined || isNonEmptyString(value.launch_attempt_id))
     && (value.proven_unspawned_pane === undefined || typeof value.proven_unspawned_pane === 'boolean')
     && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor))
-    && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)));
+    && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)))
+    && isValidWorkerLaunchEnv(value);
 }
 
 /** A CLI home names the account directory under the variable that its provider reads its home from. */

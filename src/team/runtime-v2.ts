@@ -126,6 +126,7 @@ import {
   withPrFlowEnv,
   isPromptModeAgent,
   getPromptModeArgs,
+  recordableLaunchEnv,
   removeWorkerContainer,
   hostLaunchBinary,
   resolveContainerRuntimeBinary,
@@ -4143,12 +4144,17 @@ export async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
+  // The start-time environment recorded on the worker fills only the variables this process lacks: a current value wins.
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, value] of Object.entries(worker.launch_env ?? {})) {
+    if (env[key] === undefined) env[key] = value;
+  }
   const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
       sagaInput.workerName,
       agentType,
-      withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
+      withPrFlowEnv(env, recoveryConfig?.pr_flow_base_branch),
       worker.permission_role,
       worker.read_guard ?? isReadOnlyTeamWorker(agentType, worker.permission_role),
     ),
@@ -4158,7 +4164,7 @@ export async function buildRecoveryPaneContext(
     ...(worker.worktree_path
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
-    ...containerForwardedEnv(process.env),
+    ...containerForwardedEnv(env),
   };
   Object.assign(
     providerEnv,
@@ -9406,6 +9412,10 @@ export async function startTeamV2(
     // Build workers info for config
     const workersInfo: WorkerInfo[] = workerNames.map((wName, i) => {
       const worktree = workerWorktrees.get(wName);
+      const recordedLaunchEnv = recordableLaunchEnv(
+        preparedLaunches.get(wName)!.descriptor.provider,
+        process.env,
+      );
       return {
         name: wName,
         index: i + 1,
@@ -9416,6 +9426,10 @@ export async function startTeamV2(
         ),
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
+        launch_env: recordedLaunchEnv.stored,
+        ...(recordedLaunchEnv.namesOnly.length > 0
+          ? { launch_env_missing_names: recordedLaunchEnv.namesOnly }
+          : {}),
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
         ...(preparedLaunches.get(wName)?.permissionRole ? { permission_role: preparedLaunches.get(wName)!.permissionRole } : {}),
         ...(preparedLaunches.get(wName)?.permissionRole ? { read_guard: preparedLaunches.get(wName)!.readGuard } : {}),

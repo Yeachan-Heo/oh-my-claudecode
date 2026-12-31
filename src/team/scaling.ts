@@ -23,6 +23,7 @@ import {
   withPrFlowEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
+  recordableLaunchEnv,
   removeWorkerContainer,
   resolveValidatedBinaryPath,
   validateWorkerLaunchDescriptor,
@@ -1608,6 +1609,7 @@ export async function scaleUpOwned(
               ? workerTaskRoles[0]!
               : agentType;
           const readGuard = readGuardDecision(workerAgentType, permissionRole, env);
+          const recordedLaunchEnv = recordableLaunchEnv(launchDescriptor.provider, env);
           const reservedWorker: WorkerInfo = {
             name: workerName,
             index: workerIndex,
@@ -1615,6 +1617,10 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            launch_env: recordedLaunchEnv.stored,
+            ...(recordedLaunchEnv.namesOnly.length > 0
+              ? { launch_env_missing_names: recordedLaunchEnv.namesOnly }
+              : {}),
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
             operational_state: "starting",
@@ -1841,6 +1847,10 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            launch_env: recordedLaunchEnv.stored,
+            ...(recordedLaunchEnv.namesOnly.length > 0
+              ? { launch_env_missing_names: recordedLaunchEnv.namesOnly }
+              : {}),
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
             operational_state: "active",
