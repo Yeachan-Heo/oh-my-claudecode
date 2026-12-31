@@ -143,7 +143,10 @@ const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
 const STABILIZE_TOOL_FAILURE_CLEANUP_FLAG = '--stabilize-legacy-tool-failure-state';
 const TOOL_FAILURE_CLEANUP_STABILIZATION_MS = 30_000;
 const TOOL_FAILURE_CLEANUP_RESCAN_MS = 250;
-const TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS = 5000;
+// The occupancy probe starts powershell.exe on Windows (~0.8 s CPU each), so an
+// active older root is rescanned once a minute; an inactive one is only probed
+// again when the quiet period ends.
+const TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS = 60_000;
 const TOOL_FAILURE_CLEANUP_LIFETIME_WINDOWS = 10;
 const TOOL_FAILURE_CLEANUP_MIN_LIFETIME_MS = 60_000;
 let postToolFailureStateLockModule;
@@ -248,6 +251,14 @@ function toolFailureCleanupStabilizationMs() {
     if (Number.isFinite(testWindow) && testWindow > 0) return Math.min(testWindow, 5000);
   }
   return TOOL_FAILURE_CLEANUP_STABILIZATION_MS;
+}
+
+function toolFailurePluginRootRescanMs() {
+  if (process.env.NODE_ENV === 'test') {
+    const testInterval = Number(process.env.OMC_TEST_TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS);
+    if (Number.isFinite(testInterval) && testInterval > 0) return Math.min(testInterval, TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS);
+  }
+  return TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
 }
 
 // Hard lifetime of the detached stabilization helper. Sessions on another plugin
@@ -396,7 +407,7 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
   const lifetimeDeadline = Date.now() + maxLifetimeMs;
   let olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
   let quietUntil = Date.now() + stabilizationMs;
-  let nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+  let nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
   while (true) {
     const now = Date.now();
     if (now >= lifetimeDeadline) return;
@@ -407,13 +418,15 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
       if (error?.code !== 'ENOENT') return;
     }
 
-    if (now >= nextPluginRootCheck) {
+    let pluginRootChecked = false;
+    if (now >= nextPluginRootCheck && olderPluginActive) {
       olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-      nextPluginRootCheck = now + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+      nextPluginRootCheck = now + toolFailurePluginRootRescanMs();
+      pluginRootChecked = true;
     }
     if (now >= quietUntil && !olderPluginActive) {
-      olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-      nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+      if (!pluginRootChecked) olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+      nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
       if (!olderPluginActive) return;
     }
     const remainingQuietMs = quietUntil - Date.now();
@@ -438,13 +451,15 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
     let artifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
     await waitForTestArtifactScanRelease('INITIAL');
     olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-    nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+    nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
     while (true) {
       const now = Date.now();
       if (now >= lifetimeDeadline) return;
-      if (now >= nextPluginRootCheck) {
+      let pluginRootChecked = false;
+      if (now >= nextPluginRootCheck && olderPluginActive) {
         olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-        nextPluginRootCheck = now + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+        nextPluginRootCheck = now + toolFailurePluginRootRescanMs();
+        pluginRootChecked = true;
       }
       const currentArtifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
       if (currentArtifactSnapshot !== artifactSnapshot) {
@@ -456,8 +471,8 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
         if (cleanupPending) quietUntil = Date.now() + stabilizationMs;
       }
       if (Date.now() >= quietUntil && !olderPluginActive) {
-        olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-        nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+        if (!pluginRootChecked) olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+        nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
         if (!olderPluginActive) {
           await waitForTestArtifactScanRelease('FINAL');
           const finalArtifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
