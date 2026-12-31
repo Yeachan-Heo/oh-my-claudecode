@@ -125,7 +125,7 @@ import {
 } from './commands/backup.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
-import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
+import { recoverAutoCommand, recoverDismissCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
@@ -1906,7 +1906,7 @@ sessionCmd
  */
 const recoverCmd = program
   .command('recover')
-  .description('List and resume sessions with an active mode that a restart or a crash interrupted');
+  .description('List, resume and dismiss sessions with an active mode that a restart or a crash interrupted');
 
 recoverCmd
   .command('list')
@@ -1930,6 +1930,19 @@ recoverCmd
       allowBypass: options.allowBypass,
       dryRun: options.dryRun,
     });
+  });
+
+recoverCmd
+  .command('dismiss [sessionIds...]')
+  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works)')
+  .option('--all', 'Dismiss every interrupted session')
+  .action(async (sessionIds: string[] = [], options: { all?: boolean }) => {
+    if (sessionIds.length === 0 && !options.all) {
+      console.error(chalk.red('Error: give session ids to dismiss, or --all'));
+      process.exitCode = 2;
+      return;
+    }
+    process.exitCode = await recoverDismissCommand(sessionIds, { all: options.all });
   });
 
 recoverCmd

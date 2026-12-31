@@ -156,6 +156,16 @@ function calls(f: Fixture, name = 'tmux', sub = 'new-session'): string[][] {
     .filter((argv) => argv[0] === name && argv.includes(sub));
 }
 
+/**
+ * A new launch of the session writes a new host into its record. That changes the interruption, so the reservation of the earlier
+ * resume no longer holds it.
+ */
+function relaunch(f: Fixture, sid: string, hostPid: number): void {
+  const path = join(f.omcRoot, 'state', 'sessions', sid, 'recover.json');
+  const record = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
+  writeFileSync(path, JSON.stringify({ ...record, hostPid, hostStart: `HOST-${hostPid}` }));
+}
+
 /** A plain session (no OMC mode): a recover record with the host gone, and the state of its turn. */
 function plainSession(f: Fixture, sid: string, turn: 'started' | 'ended'): void {
   const dir = join(f.omcRoot, 'state', 'sessions', sid);
@@ -344,6 +354,7 @@ describe('omc recover', () => {
     useFake(f);
     const codes: number[] = [];
     for (let i = 0; i < 4; i += 1) {
+      if (i > 0) relaunch(f, 'abc', 4242 + i);
       codes.push(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out));
     }
     expect(codes).toEqual([0, 0, 0, 3]);
