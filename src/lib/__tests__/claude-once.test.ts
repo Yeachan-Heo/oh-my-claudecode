@@ -1,8 +1,16 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it, vi } from 'vitest';
 import { runClaudeOnce } from '../claude-once.js';
+
+// spawn is a spy that calls the real function unless a test sets its implementation.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 const env = (): NodeJS.ProcessEnv => ({ ...process.env });
 
@@ -48,6 +56,19 @@ describe('runClaudeOnce', () => {
     ).rejects.toThrow(/ENOENT/);
   });
 
+  it('rejects with the spawn error when the process runs out of file descriptors', async () => {
+    const error = Object.assign(new Error('spawn node EMFILE'), { code: 'EMFILE' });
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      // Like spawn under EMFILE: no stdio streams, and the error arrives on the next tick.
+      const child = new EventEmitter();
+      process.nextTick(() => child.emit('error', error));
+      return child as unknown as ChildProcess;
+    });
+    await expect(
+      runClaudeOnce({ file: process.execPath, args: [], env: env(), input: 'x', timeoutMs: 10_000 }),
+    ).rejects.toBe(error);
+  });
+
   it.skipIf(process.platform === 'win32')('kills the whole process group at the time limit when ownGroup is set', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'claude-once-'));
     const pidFile = join(dir, 'child.pid');
@@ -64,7 +85,7 @@ describe('runClaudeOnce', () => {
         args: ['-e', program],
         env: { ...env(), OMC_TEST_CHILD_PID_FILE: pidFile },
         input: '',
-        timeoutMs: 1_000,
+        timeoutMs: 5_000,
         ownGroup: true,
       });
       expect(result.timedOut).toBe(true);

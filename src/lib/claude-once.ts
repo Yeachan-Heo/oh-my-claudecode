@@ -53,16 +53,20 @@ export function runClaudeOnce(run: ClaudeOnce): Promise<ClaudeOnceResult> {
       windowsHide: true,
       detached: run.ownGroup === true && process.platform !== 'win32',
     });
+    // EMFILE and ENFILE make spawn skip the stdio streams and report the failure later as 'error', so the listeners come first
+    // and the streams are read through `?.`.
+    child.on('error', (error) => settle(() => reject(error)));
+    child.on('close', (code, signal) => settle(() => resolve({ code, signal, timedOut: false, stdout, stderr })));
     run.onSpawn?.(child);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
       stdout += chunk;
     });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
       stderr += chunk;
     });
-    child.stdin.on('error', () => {
+    child.stdin?.on('error', () => {
       // EPIPE when the child exits before it reads its input: the exit code decides the outcome.
     });
     timer = setTimeout(() => {
@@ -70,8 +74,6 @@ export function runClaudeOnce(run: ClaudeOnce): Promise<ClaudeOnceResult> {
       else child.kill('SIGKILL');
       settle(() => resolve({ code: null, signal: null, timedOut: true, stdout, stderr }));
     }, run.timeoutMs);
-    child.on('error', (error) => settle(() => reject(error)));
-    child.on('close', (code, signal) => settle(() => resolve({ code, signal, timedOut: false, stdout, stderr })));
-    child.stdin.end(run.input);
+    child.stdin?.end(run.input);
   });
 }
