@@ -170,7 +170,8 @@ describe('teamCommand help output', () => {
   it('prints team help for --help', async () => {
     const logs = await captureLog(() => teamCommand(['--help']));
     expect(logs[0]).toContain('omc team api <operation>');
-    expect(logs[0]).toContain('--force skips the task-status gate and graceful waits');
+    expect(logs[0]).toContain('--force skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; the other cleanup verification still applies.');
+    expect(logs[0]).toContain('After a successful shutdown the team\'s state is removed, tasks and messages included, unless the result is preserved.');
     expect(logs[0]).toContain('Unverified worker/provider cleanup preserves worktrees and team state');
     expect(logs[0]).toContain('Errors report the outcome and reason/detail');
     expect(logs[0]).toContain('preserved outcomes name affected workers');
