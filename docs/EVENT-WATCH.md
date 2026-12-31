@@ -87,6 +87,136 @@ are reported, and the answer to GitHub does not wait for the notification. A
 The polling observer takes `updatedAt` at its poll, so the two ids can differ
 when a comment lands between them; that gives two notifications, not none.
 
+## Rules that start an agent
+
+`omc event-rules` saves rules that match GitHub events and previews the recent
+events each rule would match. Rules are stored in `rules.json` in the `event-watch/`
+folder of the global OMC state directory.
+
+This version only stores rules and shows previews. An enabled rule does not start
+anything yet: no session is opened, no copy is made and no command runs.
+
+`add`, `test` and `enable` need `OMC_EVENT_WATCH=1` (exactly `1`). `list`, `disable`
+and `remove` work without it.
+
+```sh
+OMC_EVENT_WATCH=1 omc event-rules add fix-ci --repo acme/shop --on ci-failed \
+  --prompt "CI failed on acme/shop. Find the cause and write it down." --new --max-usd 2
+OMC_EVENT_WATCH=1 omc event-rules test fix-ci
+OMC_EVENT_WATCH=1 omc event-rules enable fix-ci
+omc event-rules list
+```
+
+`add` saves the rule off. `test` lists the recent events the rule matches and saves
+nothing. `enable` turns the rule on and prints `rule fix-ci is on. This version only
+stores and shows rules: none of them runs yet.`
+
+| Command | Needs `OMC_EVENT_WATCH=1` | Does |
+| --- | --- | --- |
+| `add <name>` | yes | saves a rule, always off |
+| `test <name>` | yes | prints the recent events with `would run` or `skipped`; saves nothing |
+| `enable <name>` | yes | turns the rule on and stores `enabledAt` |
+| `list` | no | lists the saved rules; an unreadable entry is shown by name, with the reason |
+| `disable <name>` | no | turns the rule off and clears `enabledAt` |
+| `remove <name>` | no | deletes the rule, an unreadable one too |
+
+A rule name is lowercase letters, digits and dashes, starts with a letter and is at
+most 40 characters long.
+
+### Events and filters
+
+`--on` takes one of these events. `add` refuses a filter that does not apply to the
+event.
+
+| Event | Matches | Filters that apply |
+| --- | --- | --- |
+| `pr-merged` | a pull request that was merged | `--pr`, `--author`, `--label`, `--branch`, `--title` |
+| `ci-passed` | a commit and branch whose combined check result is `SUCCESS` | `--author`, `--branch`, `--title` |
+| `ci-failed` | a commit and branch whose combined check result is `FAILURE` or `ERROR` | `--author`, `--branch`, `--title` |
+| `issue-opened` | an issue that was opened; pull requests are not issues | `--author`, `--label`, `--title` |
+
+- `--pr <n>`: a positive whole number, the pull request number.
+- `--author <login>`: the author of the pull request or issue. For CI, the login of
+  the run's actor.
+- `--label <name>`: a label on the pull request or issue. CI events have no labels.
+- `--branch <name>`: for `pr-merged`, the branch the pull request was merged into. For
+  CI, the branch of the run; a run with no branch never matches.
+- `--title <text>`: a part of the title. For CI, the display title of the run.
+
+Logins, labels and title text ignore case. Branch names do not.
+
+### Targets
+
+Exactly one of `--session` or `--new` is required.
+
+- `--session <id>` stores a session to resume. `--session current` reads
+  `CLAUDE_CODE_SESSION_ID`, which Claude Code sets. A session rule refuses `--cwd`,
+  `--access`, `--max-usd`, `--model` and `--allow-command`.
+- `--new` stores a target for a new session: the directory from `--cwd` (default: the
+  current directory, stored as an absolute path), the spending limit per run from
+  `--max-usd` (required, a positive number), an optional `--model`, and the claude
+  binary found at `add` time. `add` fails when no usable claude binary is found
+  (`OMC_PROVIDER_CLAUDE_BIN` or `profile.claudeBinary`).
+- `--access read|edit` (`--new` only; default `read`). With `edit`, the directory must
+  have a git remote whose address is `--repo`; `origin` wins when several match, and
+  `add` fails without one. `edit` on `issue-opened` also needs `--author`, since anyone
+  can open an issue.
+- `--allow-command <cmd>` (`--access edit` only; repeatable), for example
+  `--allow-command 'npm ci' --allow-command 'npm test'`. At most 10 commands, each at
+  most 120 characters, made only of letters, digits, spaces and `_ . : / = % @ -`,
+  and starting with a letter. Quotes, `;`, `|`, `&`, `$`, `,` and parentheses are
+  refused. With `edit`, `add` prints a notice of what the agent may do, with the
+  commands listed. When commands are allowed, the notice also says the agent is not
+  allowed to push or comment, unless one of them starts with `git push` or `gh `.
+
+### Limits
+
+`add` checks these:
+
+- `--prompt <text>` or `--prompt-file <file>`, exactly one. At most 8000 characters
+  with `--new`, 4000 with `--session`.
+- `--max-runs-per-day <n>`: 1 to 100, default 10.
+- `--max-usd <n>`: a positive number, required with `--new`.
+
+Nothing enforces these limits, or the notice, in this version, because no rule runs.
+
+### What `test` reads
+
+`test` needs `gh` installed and logged in, the same check as `omc event-watch --gh`.
+It reads one page of 100 items per kind:
+
+- `pr-merged`: the 100 most recently updated closed pull requests. The merged ones
+  are shown.
+- `issue-opened`: the 100 most recently created issues, open or closed. Pull requests
+  are skipped.
+- `ci-passed` and `ci-failed`: the 100 most recent workflow runs of the repository.
+  From them, the 20 newest commit and branch groups whose runs have all completed.
+  The combined check result of each group is read from GitHub. A group that GitHub
+  still reports as pending is not shown, so fewer than 20 may appear.
+
+CI covers only commits that have a GitHub Actions run in this repository. Runs from
+forks are skipped, since they belong to another repository.
+
+There is no time bound: an event is shown whatever its age, as long as it is on that
+page. `enabledAt` is not used. `test` does not say when older events exist beyond the
+page. The verdict does not depend on whether the rule is enabled.
+
+Events are listed newest first. Times are in the local zone, to the minute. Each line
+has `would run` or `skipped`, the time, the subject (`#<number> <title>` for pull
+requests and issues, the title for CI), the author (`none` when unknown) and, for a
+skipped event, the reason, for example `PR is #12, not #7`. The last line is
+`N of M recent events match.` or `No recent event matches.`
+
+### Rules file
+
+- `rules.json` is in the `event-watch/` folder of the global OMC state directory
+  (`$OMC_HOME/state` when `OMC_HOME` is set). It is written atomically under a lock,
+  with mode 0600 where the platform supports it.
+- A file that is not valid JSON, or has no `rules` list, makes every rules command fail
+  and names the file. Nothing is written over it.
+- An entry that fails validation is listed by name with the reason. `remove <name>`
+  deletes it.
+
 ## Configuration
 
 Settings live in the `eventWatch` section of `.omc-config.json`
