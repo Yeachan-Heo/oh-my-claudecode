@@ -184,6 +184,20 @@ describe('team leader handover on /clear and /resume', () => {
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 
+  it('resume skips a team that only the mode state names and that has no config, without a message on stderr', async () => {
+    fs.mkdirSync(path.join(dir, '.omc', 'state', 'team', 'bare-team'), { recursive: true });
+    const teamStatePath = resolveSessionStatePaths('team', NEW_SESSION, dir).sessionScoped;
+    fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
+    fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: NEW_SESSION, team_name: 'bare-team', current_phase: 'team-exec' }));
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it('the successor session can close the team that was moved to it', async () => {
     writeTeam(OLD_SESSION);
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');

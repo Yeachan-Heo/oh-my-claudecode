@@ -947,10 +947,13 @@ async function waitForTransitionMarkerChange(markerPath: string, before: string 
 async function refreshLedTeamLeaderProcesses(root: string, sessionId: string): Promise<void> {
   const { teamNames } = await scanSessionOwnedTeams(root, sessionId);
   if (teamNames.length === 0) return;
+  const stateTeamName = sessionStateTeamName(root, sessionId);
   const { refreshTeamLeaderProcess } = await import('../../team/monitor.js');
   const { currentLeaderProcess } = await import('../../team/team-leader.js');
   const leaderProcess = currentLeaderProcess();
   for (const teamName of teamNames) {
+    // A team that only the mode state names has no leader record to refresh while it has no config: it is skipped without a message.
+    if (teamName === stateTeamName && !fs.existsSync(path.join(getOmcRoot(root), 'state', 'team', teamName, 'config.json'))) continue;
     try {
       await refreshTeamLeaderProcess(teamName, root, sessionId, leaderProcess);
     } catch (error) {
