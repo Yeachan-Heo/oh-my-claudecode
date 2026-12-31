@@ -473,8 +473,12 @@ function forgetHostOfRecord(omcRoot, sid) {
   writeRecoverRecord(omcRoot, sid, { ...record, hostPid: null, hostStart: null, hostUnreadable: false, machineId: null, hostname: null, pidNamespace: null });
 }
 
-/** SessionStart: index the project and write where this session runs and which claude host runs it. Without OMC_RECOVER=1 it only forgets the host of an existing record. */
+/**
+ * SessionStart: index the project and write where this session runs and which claude host runs it. Without OMC_RECOVER=1 it only forgets the host of an existing record.
+ * A team worker (OMC_TEAM_WORKER set) writes nothing: its team's leader is the session to resume, and a worker recorded here would be opened a second time.
+ */
 export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env, lookup }) {
+  if (env.OMC_TEAM_WORKER) return;
   if (!isSafeSessionId(sessionId)) return;
   if (!recoverEnabled(env)) {
     forgetHostOfRecord(omcRoot, sessionId);

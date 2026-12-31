@@ -1,0 +1,280 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  recoverAutoCommand,
+  recoverDismissCommand,
+  recoverListCommand,
+  recoverResumeCommand,
+} from '../commands/recover.js';
+import { interruptionOf, offersPath } from '../../features/session-recovery/offers.js';
+import type { ProcessLookup } from '../../features/session-recovery/scan.js';
+import { hostnameNow, machineIdNow, recordSessionForRecovery } from '../../../scripts/lib/session-recover.mjs';
+
+const roots: string[] = [];
+const savedEnv = { PATH: process.env.PATH, OMC_FAKE_LOG: process.env.OMC_FAKE_LOG, OMC_RECOVER: process.env.OMC_RECOVER };
+
+afterAll(() => {
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  process.env.OMC_RECOVER = '';
+});
+
+afterEach(() => {
+  process.env.PATH = savedEnv.PATH;
+  process.env.OMC_FAKE_LOG = savedEnv.OMC_FAKE_LOG;
+  process.env.OMC_RECOVER = savedEnv.OMC_RECOVER;
+});
+
+interface Fixture {
+  globalRoot: string;
+  project: string;
+  omcRoot: string;
+  bin: string;
+  failBin: string;
+  log: string;
+}
+
+/** A fake command: appends its argv, tab-separated, to the log; it exits 1 when the argv holds `failOn`, else 0. */
+function tool(failOn?: string): string {
+  const refuse = failOn ? [`for a in "$@"; do if [ "$a" = ${failOn} ]; then exit 1; fi; done`] : [];
+  return [
+    '#!/bin/sh',
+    '{ printf "%s" "$(basename "$0")"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\n"; } >> "$OMC_FAKE_LOG"',
+    ...refuse,
+    'exit 0',
+    '',
+  ].join('\n');
+}
+
+function fixture(): Fixture {
+  const base = mkdtempSync(join(tmpdir(), 'omc-recover-offers-'));
+  roots.push(base);
+  const globalRoot = join(base, 'global');
+  const project = join(base, 'project');
+  const omcRoot = join(project, '.omc');
+  const bin = join(base, 'bin');
+  const failBin = join(base, 'fail-bin');
+  mkdirSync(join(globalRoot, 'recover'), { recursive: true });
+  mkdirSync(join(omcRoot, 'state', 'runs'), { recursive: true });
+  for (const dir of [bin, failBin]) {
+    mkdirSync(dir, { recursive: true });
+    for (const name of ['tmux', 'claude']) {
+      const file = join(dir, name);
+      writeFileSync(file, tool(dir === failBin && name === 'tmux' ? 'new-session' : undefined));
+      chmodSync(file, 0o755);
+    }
+  }
+  writeFileSync(join(globalRoot, 'recover', 'projects.jsonl'), `${JSON.stringify({ projectRoot: project, omcRoot, ts: '2026-12-16T08:00:00Z' })}\n`);
+  return { globalRoot, project, omcRoot, bin, failBin, log: join(base, 'calls.log') };
+}
+
+function useFake(f: Fixture, bin = f.bin): void {
+  process.env.PATH = `${bin}:${savedEnv.PATH ?? ''}`;
+  process.env.OMC_FAKE_LOG = f.log;
+}
+
+// The host process of the sessions: pid 4242 with start 'HOST', gone. Any other pid is a live process of start 'OWNER'.
+const GONE: ProcessLookup = () => null;
+const OWNER_ALIVE: ProcessLookup = (pid) => (pid === 4242 ? null : { ppid: 1, start: 'OWNER', args: 'node worker.js' });
+const BOOT = 5000;
+
+/** One session with an open ralph mode, a recover record (boot 1000, host 4242) and a transcript; returns the transcript path. */
+function sessionRow(f: Fixture, sid: string, record: Record<string, unknown> = {}, mtimeSec?: number): string {
+  const runs = join(f.omcRoot, 'state', 'runs', 'ledger.jsonl');
+  const start = { ts: '2026-12-16T08:00:00Z', run: 'ralph', sessionId: sid, event: 'start' };
+  writeFileSync(runs, `${existsSync(runs) ? readFileSync(runs, 'utf-8') : ''}${JSON.stringify(start)}\n`);
+  const dir = join(f.omcRoot, 'state', 'sessions', sid);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ralph-state.json'), JSON.stringify({ active: true, current_phase: 'execution' }));
+  const transcript = join(f.project, `${sid}.jsonl`);
+  writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'done' } })}\n`);
+  if (mtimeSec !== undefined) utimesSync(transcript, mtimeSec, mtimeSec);
+  writeFileSync(join(dir, 'recover.json'), JSON.stringify({
+    cwd: f.project,
+    transcript_path: transcript,
+    bootTime: 1000,
+    permission_mode: 'default',
+    pluginRoot: null,
+    hostPid: 4242,
+    hostStart: 'HOST',
+    machineId: machineIdNow(),
+    hostname: hostnameNow(),
+    ...record,
+  }));
+  return transcript;
+}
+
+// tmuxExec prepends its global flags, so the subcommand is searched for in the argv.
+function calls(f: Fixture): string[][] {
+  if (!existsSync(f.log)) return [];
+  return readFileSync(f.log, 'utf-8')
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => line.split('\t'))
+    .filter((argv) => argv[0] === 'tmux' && argv.includes('new-session'));
+}
+
+function captured(): { lines: string[]; out: (line: string) => void } {
+  const lines: string[] = [];
+  return { lines, out: (line: string) => lines.push(line) };
+}
+
+describe('omc recover offers', () => {
+  it('a dismissed session leaves list and auto, and comes back when its host record changes', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const dismissed = captured();
+    expect(await recoverDismissCommand(['abc'], settings, dismissed.out)).toBe(0);
+    expect(dismissed.lines).toEqual(['abc: dismissed']);
+    const list = captured();
+    expect(await recoverListCommand(settings, list.out)).toBe(0);
+    expect(list.lines).toEqual(['no interrupted sessions']);
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(0);
+
+    sessionRow(f, 'abc', { hostPid: 4343 });
+    const again = captured();
+    expect(await recoverListCommand(settings, again.out)).toBe(0);
+    expect(again.lines.join('\n')).toContain('abc  interrupted_turn  boot-changed');
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it('resume with the id given still resumes a dismissed session', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    await recoverDismissCommand(['abc'], settings, captured().out);
+    expect(await recoverResumeCommand(['abc'], settings, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it('two resumes of one interruption start one tmux session; the second is refused while the first holds it', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    expect(await recoverResumeCommand(['abc'], settings, captured().out)).toBe(0);
+    const second = captured();
+    expect(await recoverResumeCommand(['abc'], settings, second.out)).toBe(2);
+    expect(second.lines).toEqual(['abc: another process is resuming it; not resumed']);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it('a live reservation holds the resume, a reservation older than ten minutes does not', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    const interruption = interruptionOf(f.omcRoot, 'abc');
+    const reservation = (at: number): string => JSON.stringify({
+      schema_version: 1,
+      offers: [{ session_id: 'abc', interruption, state: 'reserved', at: new Date(at).toISOString(), owner_pid: 777, owner_start: 'OWNER', reason: null }],
+    });
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT };
+    writeFileSync(offersPath(f.globalRoot), reservation(Date.now()));
+    const held = captured();
+    expect(await recoverResumeCommand(['abc'], { ...settings, processInfo: OWNER_ALIVE }, held.out)).toBe(2);
+    expect(held.lines).toEqual(['abc: another process is resuming it; not resumed']);
+    expect(calls(f)).toHaveLength(0);
+
+    // The owner is gone before tmux started: the reservation is free at once.
+    expect(await recoverResumeCommand(['abc'], { ...settings, processInfo: GONE }, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+
+    writeFileSync(offersPath(f.globalRoot), reservation(Date.now() - 11 * 60_000));
+    expect(await recoverResumeCommand(['abc'], { ...settings, processInfo: OWNER_ALIVE }, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(2);
+  });
+
+  it('auto leaves out a session whose last activity is more than 24 h before the boot; list still shows it', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'old', {}, boot - 25 * 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE };
+    const auto = captured();
+    expect(await recoverAutoCommand(settings, auto.out)).toBe(0);
+    expect(auto.lines).toEqual([`old: skipped, too old (last activity ${new Date((boot - 25 * 3600) * 1000).toISOString()})`]);
+    expect(calls(f)).toHaveLength(0);
+    const list = captured();
+    expect(await recoverListCommand(settings, list.out)).toBe(0);
+    expect(list.lines.join('\n')).toContain('old  interrupted_turn  boot-changed');
+  });
+
+  it('auto leaves out a session more than 30 minutes older than the newest of its boot, and keeps a nearer one', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'near', {}, boot - 3600 - 29 * 60);
+    sessionRow(f, 'early', {}, boot - 3600 - 31 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    const started = calls(f).map((argv) => argv[argv.indexOf('-s') + 1]).sort();
+    expect(started).toEqual(['omc-recover-late', 'omc-recover-near']);
+  });
+
+  it('a failed tmux start is recorded as failed with its reason, and auto does not try it again', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f, f.failBin);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const first = captured();
+    expect(await recoverAutoCommand(settings, first.out)).toBe(1);
+    expect(first.lines.join('\n')).toContain('tmux did not start the session');
+    const saved = JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as { offers: Array<{ session_id: string; state: string; reason: string }> };
+    expect(saved.offers).toMatchObject([{ session_id: 'abc', state: 'failed' }]);
+    expect(saved.offers[0].reason).toContain('tmux did not start the session');
+    const list = captured();
+    expect(await recoverListCommand(settings, list.out)).toBe(0);
+    expect(list.lines.join('\n')).toContain('failed: tmux did not start the session');
+    expect(calls(f)).toHaveLength(1);
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it('an unreadable offers file: list still works, auto and resume exit 1 and launch nothing', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeFileSync(offersPath(f.globalRoot), '{ not json');
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const list = captured();
+    expect(await recoverListCommand(settings, list.out)).toBe(0);
+    expect(list.lines[0]).toContain('dismissed and failed offers are not applied');
+    expect(list.lines.join('\n')).toContain('abc  interrupted_turn');
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(1);
+    expect(await recoverResumeCommand(['abc'], settings, captured().out)).toBe(1);
+    expect(calls(f)).toHaveLength(0);
+  });
+
+  it('dismiss refuses an id that is not an interrupted session', async () => {
+    const f = fixture();
+    const io = captured();
+    expect(await recoverDismissCommand(['nope'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, io.out)).toBe(2);
+    expect(io.lines).toEqual(['nope: not an interrupted session']);
+    expect(existsSync(offersPath(f.globalRoot))).toBe(false);
+  });
+
+  it('a team worker writes no recovery record, while an ordinary session with the same switch does', () => {
+    const f = fixture();
+    const base = { omcRoot: f.omcRoot, directory: f.project, data: {}, lookup: GONE };
+    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, OMC_TEAM_WORKER: 'team/worker-1' } });
+    expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'worker', 'recover.json'))).toBe(false);
+    recordSessionForRecovery({ ...base, sessionId: 'lead', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot } });
+    expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'lead', 'recover.json'))).toBe(true);
+  });
+});

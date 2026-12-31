@@ -1,0 +1,168 @@
+/**
+ * Offers of `omc recover`: the interrupted sessions an operator dismissed, and the resumes reserved or failed. They are kept in
+ * <globalRoot>/recover/offers.json and changed under a file lock. An offer belongs to one interruption, the hash of the host pid,
+ * host start and boot time of the session record: a later interruption (a new record) is a new offer.
+ */
+
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { withFileLockSync } from '../../lib/file-lock.js';
+import { readRecoverRecord } from '../../../scripts/lib/session-recover.mjs';
+import type { ProcessLookup } from './scan.js';
+
+export type OfferState = 'dismissed' | 'reserved' | 'failed';
+
+export interface Offer {
+  session_id: string;
+  interruption: string;
+  state: OfferState;
+  at: string;
+  owner_pid: number | null;
+  owner_start: string | null;
+  reason: string | null;
+}
+
+export interface OfferTarget {
+  sessionId: string;
+  interruption: string;
+}
+
+/** A reservation holds this long after it was taken, unless its owner is gone first. */
+export const RESERVATION_MS = 10 * 60_000;
+/** Offers older than this are dropped on the next write. */
+const RETENTION_MS = 30 * 24 * 60 * 60_000;
+const LOCK_OPTIONS = { timeoutMs: 5_000, retryDelayMs: 25 };
+const STATES: readonly unknown[] = ['dismissed', 'reserved', 'failed'];
+
+export function offersPath(globalRoot: string): string {
+  return join(globalRoot, 'recover', 'offers.json');
+}
+
+export function offersUnreadableMessage(globalRoot: string): string {
+  return `${offersPath(globalRoot)} is unreadable; fix or remove it`;
+}
+
+/** The interruption of a session: sha256 of its record's host pid, host start and boot time. */
+export function interruptionOf(omcRoot: string, sessionId: string): string {
+  const record = readRecoverRecord(omcRoot, sessionId);
+  const fields = [record?.hostPid, record?.hostStart, record?.bootTime].map(String).join('|');
+  return createHash('sha256').update(fields).digest('hex');
+}
+
+function isOffer(value: unknown): value is Offer {
+  if (typeof value !== 'object' || value === null) return false;
+  const offer = value as Record<string, unknown>;
+  return typeof offer.session_id === 'string'
+    && typeof offer.interruption === 'string'
+    && STATES.includes(offer.state)
+    && typeof offer.at === 'string'
+    && (typeof offer.owner_pid === 'number' || offer.owner_pid === null)
+    && (typeof offer.owner_start === 'string' || offer.owner_start === null)
+    && (typeof offer.reason === 'string' || offer.reason === null);
+}
+
+export type OffersRead = { ok: true; offers: Offer[] } | { ok: false };
+
+/** The offers of the state root; none when the file is missing. `ok: false` when the file exists but is not a valid offers file. */
+export function readOffers(globalRoot: string): OffersRead {
+  const path = offersPath(globalRoot);
+  if (!existsSync(path)) return { ok: true, offers: [] };
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { schema_version?: unknown; offers?: unknown };
+    if (parsed.schema_version === 1 && Array.isArray(parsed.offers) && parsed.offers.every(isOffer)) {
+      return { ok: true, offers: parsed.offers as Offer[] };
+    }
+  } catch {
+    // Not JSON: reported as unreadable below.
+  }
+  return { ok: false };
+}
+
+/** The offer of this interruption of the session, if there is one. */
+export function offerOfInterruption(offers: Offer[], target: OfferTarget): Offer | undefined {
+  return offers.find((offer) => offer.session_id === target.sessionId && offer.interruption === target.interruption);
+}
+
+function locked<T>(globalRoot: string, change: () => T): T {
+  mkdirSync(dirname(offersPath(globalRoot)), { recursive: true });
+  return withFileLockSync(`${offersPath(globalRoot)}.lock`, change, LOCK_OPTIONS);
+}
+
+/** The offers as they are now, read under the lock. Throws when the file is unreadable: a change never overwrites it. */
+function current(globalRoot: string): Offer[] {
+  const read = readOffers(globalRoot);
+  if (!read.ok) throw new Error(offersUnreadableMessage(globalRoot));
+  return read.offers;
+}
+
+function save(globalRoot: string, offers: Offer[], nowMs: number): void {
+  const kept = offers.filter((offer) => nowMs - Date.parse(offer.at) < RETENTION_MS);
+  atomicWriteFileSync(offersPath(globalRoot), `${JSON.stringify({ schema_version: 1, offers: kept }, null, 2)}\n`);
+}
+
+/** The offers with `offer` in place of the offer of the same session. */
+function withOffer(offers: Offer[], offer: Offer): Offer[] {
+  return [...offers.filter((other) => other.session_id !== offer.session_id), offer];
+}
+
+function offerOf(
+  target: OfferTarget,
+  state: OfferState,
+  nowMs: number,
+  owner: Pick<Offer, 'owner_pid' | 'owner_start' | 'reason'>,
+): Offer {
+  return { session_id: target.sessionId, interruption: target.interruption, state, at: new Date(nowMs).toISOString(), ...owner };
+}
+
+/** A reservation of the same interruption still holds: it is reserved, young, and its owner is alive (or the resume has started). */
+function isHeld(offer: Offer, nowMs: number, lookup: ProcessLookup): boolean {
+  if (offer.state !== 'reserved' || nowMs - Date.parse(offer.at) >= RESERVATION_MS) return false;
+  // A started resume has no owner left to check: it holds until the record changes or the reservation expires.
+  if (offer.owner_pid === null) return true;
+  try {
+    const info = lookup(offer.owner_pid);
+    return info !== null && (offer.owner_start === null || info.start === offer.owner_start);
+  } catch {
+    return true;
+  }
+}
+
+function ownStart(lookup: ProcessLookup): string | null {
+  try {
+    return lookup(process.pid)?.start ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reserves the resume of one interruption for this process. False when a live reservation of it is held by another process. */
+export function reserveOffer(globalRoot: string, target: OfferTarget, lookup: ProcessLookup, nowMs: number): boolean {
+  return locked(globalRoot, () => {
+    const offers = current(globalRoot);
+    const existing = offers.find((offer) => offer.session_id === target.sessionId);
+    if (existing?.interruption === target.interruption && isHeld(existing, nowMs, lookup)) return false;
+    const owner = { owner_pid: process.pid, owner_start: ownStart(lookup), reason: null };
+    save(globalRoot, withOffer(offers, offerOf(target, 'reserved', nowMs, owner)), nowMs);
+    return true;
+  });
+}
+
+/** Ends a reservation: a started resume (`failure` null) keeps it until the record changes or the time runs out; a failed one is recorded with its reason. */
+export function settleOffer(globalRoot: string, target: OfferTarget, failure: string | null, nowMs: number): void {
+  locked(globalRoot, () => {
+    const owner = { owner_pid: null, owner_start: null, reason: failure };
+    const state: OfferState = failure === null ? 'reserved' : 'failed';
+    save(globalRoot, withOffer(current(globalRoot), offerOf(target, state, nowMs, owner)), nowMs);
+  });
+}
+
+/** Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. */
+export function dismissOffers(globalRoot: string, targets: OfferTarget[], nowMs: number): void {
+  locked(globalRoot, () => {
+    const owner = { owner_pid: null, owner_start: null, reason: null };
+    const offers = targets.reduce((all, target) => withOffer(all, offerOf(target, 'dismissed', nowMs, owner)), current(globalRoot));
+    save(globalRoot, offers, nowMs);
+  });
+}
