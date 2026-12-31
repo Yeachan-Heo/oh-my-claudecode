@@ -111,7 +111,7 @@ interface Consumed {
 }
 
 /** The conversation a read follows: the recorded one, or the one a parked worker was parked with. */
-type ReadConversation = Pick<WorkerConversation, 'provider' | 'session_id' | 'transcript_path' | 'cwd'>;
+export type ReadConversation = Pick<WorkerConversation, 'provider' | 'session_id' | 'transcript_path' | 'cwd'>;
 
 function encodeCursor(cursor: Cursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString('base64url');
@@ -470,7 +470,7 @@ function parkedConversationOf(worker: WorkerInfo, cwd: string): ReadConversation
  * launch recorded the current one. Otherwise it is the recorded conversation of the worker's launch attempt. Discover never
  * applies to a parked worker; without discover nothing is looked up or written.
  */
-async function conversationOf(
+export async function conversationOf(
   config: TeamConfig,
   worker: WorkerInfo,
   cwd: string,

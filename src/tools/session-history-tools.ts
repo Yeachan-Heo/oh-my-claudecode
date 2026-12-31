@@ -21,7 +21,7 @@ function buildToolJson(report: object): string {
  * credential masking (it reads a whole PEM block, also one under a field name), then the session-text redaction. It runs on
  * the whole text before an excerpt is cut, so no window can cut a secret in two.
  */
-function maskSessionText(text: string): string {
+export function maskSessionText(text: string): string {
   const visible = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text) : text;
   return redactSessionText(maskHighConfidenceSecrets(visible));
 }

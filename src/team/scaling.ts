@@ -106,7 +106,7 @@ import {
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
-import { writeWorkerOverlay } from "./worker-bootstrap.js";
+import { packagesNeedInstallNote, writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
   prFlowPublishBase,
   shouldInjectContract,
@@ -139,7 +139,7 @@ import {
 } from "./team-instance.js";
 import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
 import { customProviderFingerprint } from "./custom-providers.js";
-import { registerTeamCustomProviders } from "../config/loader.js";
+import { loadConfig, registerTeamCustomProviders } from "../config/loader.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
@@ -868,6 +868,19 @@ export async function scaleUpOwned(
       const teamStateRoot =
         config.team_state_root ?? resolveTeamStateRoot(leaderCwd, sanitized);
       const worktreeMode: TeamWorktreeMode = config.worktree_mode ?? "disabled";
+      // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
+      // The config is read only when both hold, so a disabled or container scale-up never depends on it.
+      let linkPackages = false;
+      if (worktreeMode !== "disabled" && resolveExecutionBackend(env) === "host") {
+        try {
+          linkPackages = loadConfig(leaderCwd).team?.ops?.linkNodeModules === true;
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          process.stderr.write(
+            `[omc] node_modules not linked: the config cannot be read (${reason}).\n`,
+          );
+        }
+      }
 
       // Resolve the monotonic worker index counter
       let nextIndex = config.next_worker_index ?? currentCount + 1;
@@ -1510,6 +1523,7 @@ export async function scaleUpOwned(
             worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
               mode: worktreeMode,
               requireCleanLeader: true,
+              ...(linkPackages ? { linkNodeModules: true } : {}),
             });
             if (worktree) {
               pending.created = worktree.created;
@@ -1723,6 +1737,8 @@ export async function scaleUpOwned(
                 ? { reviewerRole: true }
                 : {}),
               readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
+              // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
+              ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
             };
             // The overlay and the read role's protocol files are written with or without a worktree, as at team start.
             const overlayPath = await writeWorkerOverlay(workerOverlayParams);

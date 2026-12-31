@@ -253,6 +253,8 @@ export interface InstallOptions {
   skipHooks?: boolean;
   refreshHooksInPlugin?: boolean;
   skipHud?: boolean;
+  /** Update refresh: do not add a statusLine when settings.json has none. */
+  keepMissingStatusLine?: boolean;
   noPlugin?: boolean;
   /** Skip payload repair only when update reconciliation already copied it. */
   skipPluginPayloadSync?: boolean;
@@ -283,6 +285,23 @@ export function isHudEnabledInConfig(): boolean {
     return config.hudEnabled !== false;
   } catch {
     return true; // default: enabled on parse error
+  }
+}
+
+/**
+ * True only when .omc-config.json explicitly sets hudEnabled to true.
+ * A missing file or a read/parse error counts as not enabled.
+ */
+function isHudExplicitlyEnabled(): boolean {
+  const configPath = join(CLAUDE_CONFIG_DIR, OMC_CONFIG_FILE_REL);
+  if (!existsSync(configPath)) {
+    return false;
+  }
+  try {
+    const config = JSON.parse(readFileSync(configPath, 'utf-8'));
+    return config.hudEnabled === true;
+  } catch {
+    return false;
   }
 }
 
@@ -936,7 +955,9 @@ function configureInstallerSettings(
 
     const needsMigration = typeof settings.statusLine === 'string'
       && isOmcStatusLine(settings.statusLine);
-    if (!settings.statusLine || needsMigration) {
+    if (!settings.statusLine && context.options.keepMissingStatusLine && !isHudExplicitlyEnabled()) {
+      context.log('  statusLine is not set; left unset (run /oh-my-claudecode:hud setup to enable the HUD)');
+    } else if (!settings.statusLine || needsMigration) {
       settings.statusLine = {
         type: 'command',
         command: statusLineCommand
@@ -2622,6 +2643,7 @@ const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
   'jev-key-check.mjs',
   'jev-mask.mjs',
   'jev-private-paths.mjs',
+  'off-record-gate.mjs',
   'patch-targets.mjs',
   'pr-protected-paths.mjs',
   'project-registers.mjs',

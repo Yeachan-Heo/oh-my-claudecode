@@ -41,7 +41,7 @@ beforeAll(() => {
     mkdirSync(dir, { recursive: true });
   }
   writeFileSync(join(projectDir, 'big.log'), 'a'.repeat(LARGE));
-  writeFileSync(join(projectDir, 'big.password'), 'a'.repeat(LARGE));
+  writeFileSync(join(projectDir, '.password'), 'a'.repeat(LARGE));
   writeFileSync(join(projectDir, 'small.log'), 'a'.repeat(1024));
   writeFileSync(join(projectDir, 'edge.log'), 'a'.repeat(THRESHOLD_BYTES));
   writeFileSync(join(projectDir, 'under.log'), 'a'.repeat(THRESHOLD_BYTES - 1));
@@ -143,11 +143,11 @@ describe('large-output hint of the Bash tool (sandbox-run group)', () => {
 
   it('gives no hint to a call that a later guard refuses, and keeps the session hint for the next call', () => {
     // The injection scan denies a password-file read in bypassPermissions; the same call without the scan would be hinted.
-    const control = callTool('Bash', { command: 'cat big.password' }, { sessionId: 'ses-hint-refused-control' });
+    const control = callTool('Bash', { command: 'cat .password' }, { sessionId: 'ses-hint-refused-control' });
     expect(hintOf(control)).not.toBeNull();
 
     const session = 'ses-hint-refused';
-    const refused = callTool('Bash', { command: 'cat big.password' }, { sessionId: session, permissionMode: 'bypassPermissions', env: { OMC_INJECTION_SCAN: 'on' } });
+    const refused = callTool('Bash', { command: 'cat .password' }, { sessionId: session, permissionMode: 'bypassPermissions', env: { OMC_INJECTION_SCAN: 'on' } });
     expect(decisionOf(refused)).toBe('deny');
     expect(hintOf(refused)).toBeNull();
     expect(hintOf(callTool('Bash', { command: 'cat big.log' }, { sessionId: session }))).not.toBeNull();

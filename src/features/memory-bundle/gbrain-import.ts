@@ -28,7 +28,7 @@ import {
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type GbrainCommandResult, type GbrainCommandRunner, runGbrainCommand } from '../memory-publish/gbrain.js';
 import { GBRAIN_IMPORT_SOURCE_PREFIX } from '../memory-publish/queue.js';
-import { normalizedDigest } from './imported.js';
+import { importText, normalizedDigest } from './imported.js';
 
 /** Pages taken per run when `--limit` is not given. */
 export const GBRAIN_IMPORT_DEFAULT_LIMIT = 50;
@@ -210,13 +210,14 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
     return { error: 'gbrain get did not print JSON' };
   }
   if (!isRecord(json)) return { error: 'gbrain get did not print a page' };
+  // Private blocks go before the page is cut to GBRAIN_IMPORT_MAX_CHARS (see pageText): a block is removed whole, so a cut never leaves part of one.
   return {
     page: {
-      title: typeof json.title === 'string' ? json.title : '',
+      title: importText(typeof json.title === 'string' ? json.title : ''),
       type: typeof json.type === 'string' ? json.type : page.type,
-      tags: Array.isArray(json.tags) ? json.tags.filter((tag): tag is string => typeof tag === 'string') : [],
-      compiledTruth: typeof json.compiled_truth === 'string' ? json.compiled_truth : '',
-      timeline: typeof json.timeline === 'string' ? json.timeline : '',
+      tags: Array.isArray(json.tags) ? json.tags.filter((tag): tag is string => typeof tag === 'string').map((tag) => importText(tag)) : [],
+      compiledTruth: importText(typeof json.compiled_truth === 'string' ? json.compiled_truth : ''),
+      timeline: importText(typeof json.timeline === 'string' ? json.timeline : ''),
     },
   };
 }
@@ -342,7 +343,8 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     if (fetched.page.compiledTruth.trim() === '' && fetched.page.timeline.trim() === '') {
       report.skippedEmpty += 1;
     } else {
-      const title = fetched.page.title || page.title || page.slug;
+      // The listing's title is gbrain text as well: it passes importText too, and a title that is only a private block falls back to the slug.
+      const title = fetched.page.title || importText(page.title) || page.slug;
       const body = pageText(fetched.page, page.slug);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {

@@ -36,6 +36,7 @@ vi.mock('../../../notifications/config.js', async () => {
 
 vi.mock('../../../notifications/index.js', () => ({
   notify: vi.fn(async () => undefined),
+  teamWorkerQuiet: () => false,
 }));
 
 vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({
@@ -52,7 +53,11 @@ const workerMocks = vi.hoisted(() => ({
   spawnSessionEndWorker: vi.fn(),
 }));
 
-vi.mock('../worker.js', () => workerMocks);
+vi.mock('../worker.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../worker.js')>()),
+  processSessionEndWorker: workerMocks.processSessionEndWorker,
+  spawnSessionEndWorker: workerMocks.spawnSessionEndWorker,
+}));
 vi.mock('../../../lib/worktree-paths.js', async () => {
   const actual = await vi.importActual<typeof import('../../../lib/worktree-paths.js')>(
     '../../../lib/worktree-paths.js',

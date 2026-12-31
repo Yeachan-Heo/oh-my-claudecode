@@ -1049,6 +1049,7 @@ export function reconcileUpdateRuntime(options?: {
       force: true,
       verbose: options?.verbose ?? false,
       skipClaudeCheck: true,
+      keepMissingStatusLine: true,
       forceHooks: shouldRefreshPluginHooks,
       refreshHooksInPlugin: shouldRefreshPluginHooks,
       ...(pluginCacheAlreadySynced ? { skipPluginPayloadSync: true } : {}),

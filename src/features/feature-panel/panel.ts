@@ -674,16 +674,13 @@ const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new
       return /^[1-9]\d*$/.test(value) && Number(value) <= BACKGROUND_LIMIT_MAX ? 'on' : 'custom';
     },
   ],
-  // runtime-v2.ts startTeamV2 and task-failures.ts resolveTaskFailureLimit: the trimmed text goes through Number; an empty value is unset, so
-  // the default (on) applies; 0 turns the limit off; an integer from 1 to 100 is on; any other value is ignored (custom).
+  // runtime-v2.ts explicitTaskFailureLimit: the trimmed text goes through Number; only an integer from 1 to 100 is stored and refuses a
+  // claim, so it is on. Empty, 0 and any other value store no limit, so claim-task is never refused: off.
   [
     'OMC_TEAM_TASK_FAILURE_LIMIT',
     (value) => {
-      const trimmed = value.trim();
-      if (trimmed === '') return 'on';
-      const limit = Number(trimmed);
-      if (!Number.isInteger(limit) || limit < 0 || limit > 100) return 'custom';
-      return limit === 0 ? 'off' : 'on';
+      const limit = Number(value.trim());
+      return Number.isInteger(limit) && limit >= 1 && limit <= 100 ? 'on' : 'off';
     },
   ],
   // bash-intercept.mjs bashInterceptRules: a list with at least one rule name turns the intercept on; a name that is not a rule is ignored.

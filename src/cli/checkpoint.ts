@@ -44,7 +44,7 @@ function turnOf(label: string): string {
 /** Names the untracked files a rollback left in place: the checkpoint leaves them out, so the rollback never removes them. */
 function printKept(kept: readonly string[]): void {
   if (kept.length === 0) return;
-  console.log('Left in place (the checkpoint leaves them out for their size, so the rollback does not remove them). In a git repository, one that was staged or committed is no longer in the index; run git add to track it again:');
+  console.log('Left in place (the checkpoint leaves them out for their size or because they look like credentials, so the rollback does not remove them). In a git repository, one that was staged or committed is no longer in the index; run git add to track it again:');
   for (const path of kept) console.log(`  ${path}`);
 }
 

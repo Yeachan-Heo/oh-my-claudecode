@@ -338,6 +338,7 @@ describe('auto-update reconciliation', () => {
       skipClaudeCheck: true,
       forceHooks: false,
       refreshHooksInPlugin: false,
+      keepMissingStatusLine: true,
     });
   });
 
@@ -354,6 +355,7 @@ describe('auto-update reconciliation', () => {
       skipClaudeCheck: true,
       forceHooks: false,
       refreshHooksInPlugin: false,
+      keepMissingStatusLine: true,
     });
   });
 
@@ -369,6 +371,7 @@ describe('auto-update reconciliation', () => {
       skipClaudeCheck: true,
       forceHooks: false,
       refreshHooksInPlugin: false,
+      keepMissingStatusLine: true,
     });
     expect(mockedInstall).toHaveBeenNthCalledWith(2, {
       force: true,
@@ -376,6 +379,7 @@ describe('auto-update reconciliation', () => {
       skipClaudeCheck: true,
       forceHooks: false,
       refreshHooksInPlugin: false,
+      keepMissingStatusLine: true,
     });
   });
 
@@ -1577,6 +1581,7 @@ describe('auto-update reconciliation', () => {
       skipClaudeCheck: true,
       forceHooks: false,
       refreshHooksInPlugin: false,
+      keepMissingStatusLine: true,
     });
 
     delete process.env.OMC_UPDATE_RECONCILE;
@@ -2279,6 +2284,7 @@ describe('auto-update reconciliation', () => {
       skipClaudeCheck: true,
       forceHooks: false,
       refreshHooksInPlugin: false,
+      keepMissingStatusLine: true,
     });
   });
 

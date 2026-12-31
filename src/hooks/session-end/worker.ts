@@ -19,7 +19,7 @@ const RELEASE_RETRY_BUDGET_MS = 6_000;
 const RELEASE_LOCK_WAIT_MS = 5_000;
 export interface SessionEndWorkerPayload { directory: string; sessionId: string; }
 
-/** Durable OpenClaw routing is supplied from the manifest to the action runner, never from worker ambient state. */
+/** Durable OpenClaw routing and team worker switches are supplied from the manifest to the action runner, never from worker ambient state. */
 export function workerEnvironment(): NodeJS.ProcessEnv {
   // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
   // (hosts.yml lives in %AppData%\GitHub CLI); without them every
@@ -44,7 +44,7 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
  * A session that started again after its job was created or last refreshed is live: its state, teams, Python bridge, replies and session summary belong to it
  * now, so the cleanups and the summary of that job must not touch them. Read right before each destructive call, since a resume can land during a run.
  */
-function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
+export function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
   const job = readSessionEndJob(directory, sessionId);
   return job !== null && sessionStartedAfterJob(directory, sessionId, job);
 }

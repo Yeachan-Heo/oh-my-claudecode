@@ -15,7 +15,7 @@ import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
-import { clearMainSessionMarks } from './lib/advisory-marks.mjs';
+import { advisoryMarkClaimed, claimAdvisoryMark, clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
@@ -943,6 +943,30 @@ function dispatchSessionStartNotificationInBackground(pluginRoot, payload) {
     child.unref();
   } catch {
     // Notification dispatch is best-effort and must never affect hook output.
+  }
+}
+
+// Detached one-time replacement of a reply listener from before the update (see replaceUnversionedListener in reply-listener.ts).
+// The hook does not wait for it. A replacement that fails before the old listener is stopped leaves it running, to be tried again at the next start;
+// once it is stopped, a successor that does not start is tried once more, and the next start then takes over the cursors left on disk.
+// The child exits only after replaceUnversionedListener returns, which waits for the successor's start identity to be recorded.
+function replaceUnversionedListenerInBackground(pluginRoot) {
+  const moduleUrl = pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'reply-listener.js')).href;
+  const childSource = `import(${JSON.stringify(moduleUrl)})\n`
+    + `  .then(({ replaceUnversionedListener }) => replaceUnversionedListener())\n`
+    + `  .then(() => process.exit(0), () => process.exit(1));`;
+
+  try {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The replacement is best-effort: the listener keeps running its old code until the next start.
   }
 }
 
@@ -2034,6 +2058,36 @@ async function policyDriftAtSessionStart(directory) {
 }
 
 /**
+ * Notice for a remote memory key variable name that the ingest refuses (OMC_MEMORY_REMOTE_KEY_ENV, the bridge's refusedKeyNameNotice).
+ * Loaded only with OMC_MEMORY_REMOTE_INGEST=1. It goes to the user (systemMessage) once per session. Returns { notice, commit }, or null:
+ * the mark is claimed only by commit, which the caller runs after the output that carries the notice is written, so a start that fails
+ * before its output shows the notice again. A compact or clear clears the mark (clearSessionAdvisories), so the notice comes back after
+ * them. A session without an id shows it with no mark. Any failure leaves session start unchanged.
+ */
+function remoteKeyNameNoticeAtSessionStart(sessionId) {
+  if (String(process.env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() !== '1') return null;
+  try {
+    const bridge = loadRecallBridge();
+    const notice = bridge ? bridge.refusedKeyNameNotice(process.env) : null;
+    if (notice === null) return null;
+    if (sessionId === '') return { notice, commit() {} };
+    if (advisoryMarkClaimed(configDir, sessionId, '', 'remote-key-name')) return null;
+    return {
+      notice,
+      commit() {
+        try {
+          claimAdvisoryMark(configDir, sessionId, '', 'remote-key-name');
+        } catch {
+          // A mark that cannot be written: the notice shows again at the next start.
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true; records the session's baseline and returns a message when the pre-tool-enforcer timeout is
  * too short for Jev. Any failure leaves session start unchanged.
@@ -2043,6 +2097,30 @@ async function jevDeliveryGuardAtSessionStart(data) {
   try {
     const { startSession } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-delivery-guard.mjs')).href);
     return startSession(data);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Moved project notice (OMC_PROJECT_MOVE=1, scripts/lib/project-move.mjs). The module is loaded only with the switch on. A startup or
+ * resume of the top-level session gets the notice when the project folder was renamed and its memory is still under the old path.
+ * Any failure leaves session start unchanged.
+ */
+async function projectMoveNotice(data, directory) {
+  if (process.env.OMC_PROJECT_MOVE !== '1') return null;
+  if (!['startup', 'resume'].includes(data.source) || !isTopLevelSession(data)) return null;
+  try {
+    const { checkProjectMove } = await import(pathToFileURL(join(__dirname, 'lib', 'project-move.mjs')).href);
+    const move = checkProjectMove({ directory, omcRoot: await resolveOmcStateRoot(directory), env: process.env });
+    if (move === null) return null;
+    const from = cleanHost(move.sources[move.sources.length - 1].path, 500);
+    const earlier = move.sources.length - 1;
+    const fromText = earlier > 0 ? `${from} (and ${earlier} earlier paths)` : from;
+    const left = move.memoryFiles > 0
+      ? `Claude Code files its memory by path, so ${move.memoryFiles} memory files are still under the old path.`
+      : 'The OMC state of the project is still under the old name.';
+    return `OMC: this project moved from ${fromText} to ${cleanHost(move.to.path, 500)}. ${left} To copy them here, run: omc memory relocate. To stop this notice, run: omc memory relocate --dismiss`;
   } catch {
     return null;
   }
@@ -2744,7 +2822,9 @@ async function main() {
       await recordMemoryHistoryAtStart(rawDirectory, noWorkspaceSessionId);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
-      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired].filter(Boolean).join('\n'));
+      const noWorkspaceRemoteKey = remoteKeyNameNoticeAtSessionStart(noWorkspaceSessionId);
+      const moveNotice = await projectMoveNotice(data, rawDirectory);
+      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired, noWorkspaceRemoteKey?.notice, moveNotice].filter(Boolean).join('\n'));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
@@ -2771,6 +2851,7 @@ async function main() {
           ...(noWorkspaceMessage ? { systemMessage: noWorkspaceMessage } : {}),
           ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
         }));
+        if (noWorkspaceRemoteKey && noWorkspaceMessage.includes(noWorkspaceRemoteKey.notice)) noWorkspaceRemoteKey.commit();
         return;
       }
       console.log(JSON.stringify({ continue: true }));
@@ -2838,6 +2919,10 @@ async function main() {
     if (!offRecord) await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
+    if (!leanStart) {
+      const moveNotice = await projectMoveNotice(data, directory);
+      if (moveNotice) userMessages.push(moveNotice);
+    }
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
@@ -2955,6 +3040,10 @@ async function main() {
     // Policy drift notice (OMC_POLICY_SESSION_CHECK=1): the configuration differs from the accepted policy state.
     const policyDrift = await policyDriftAtSessionStart(directory);
     if (policyDrift) userMessages.push(policyDrift);
+
+    // A refused remote memory key name is named once per session (see remoteKeyNameNoticeAtSessionStart); a lean worker start shows none.
+    const remoteKey = leanStart ? null : remoteKeyNameNoticeAtSessionStart(sessionId);
+    if (remoteKey) userMessages.push(remoteKey.notice);
 
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
@@ -3464,6 +3553,11 @@ ${framed}
             try {
               const started = startReplyListener(replyConfig);
               if (started?.success === false) startFailure = [started.message, started.error].filter(Boolean).join(': ');
+              // With OMC_DAEMON_HANDOFF=1, a listener that runs as the code from before the update (its state records no version) is
+              // replaced once. The replacement runs detached, and the hook does not wait for it.
+              if (process.env.OMC_DAEMON_HANDOFF === '1' && started?.state?.isRunning && !started.state.version) {
+                replaceUnversionedListenerInBackground(pluginRoot);
+              }
             } catch (err) {
               startFailure = err instanceof Error ? err.message : String(err);
             }
@@ -3747,6 +3841,8 @@ ${framed}
         };
       }
       console.log(JSON.stringify(output));
+      // The mark is claimed only now, with the output that carries the notice.
+      if (remoteKey && output.systemMessage?.includes(remoteKey.notice) === true) remoteKey.commit();
       if (presenceLine && additionalContext.includes(presenceLine)) commitPresenceLine();
       if (pendingImport && additionalContext.includes(pendingImport.pointer)) clearPendingImport(pendingImport.pendingPath, pendingImport.markerSha256);
       if (hudReminder && additionalContext.includes(hudReminder)) {

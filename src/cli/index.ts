@@ -132,6 +132,7 @@ import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { registerMemoryChangesCommand } from './commands/memory-changes.js';
+import { registerMemoryRelocateCommand } from './commands/memory-relocate.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
@@ -2205,6 +2206,7 @@ registerMemoryBundleCommands(memoryCmd);
 registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 registerMemoryChangesCommand(memoryCmd);
+registerMemoryRelocateCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd
@@ -3822,15 +3824,19 @@ prCmd
 
 const attention = program
   .command('attention')
-  .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
+  .description('List the sessions and OMC items that wait for you (replies need OMC_ATTENTION=1)')
   .option('--json', 'Print the queue as JSON')
   .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
+  .option('--agents', 'Show every Claude session and team worker by directory, with its state')
+  .addOption(new Option('--exclude-off-record', 'With --agents: leave out the sessions switched off-record and count them').hideHelp())
   .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
   .action(async (options) => {
     const { attentionCommand } = await import('./commands/attention.js');
     const result = await attentionCommand({
       json: options.json ?? false,
       all: options.all ?? false,
+      agents: options.agents ?? false,
+      excludeOffRecord: options.excludeOffRecord ?? false,
       refreshCache: options.refreshCache ?? false,
     });
     console.log(result.stdout);

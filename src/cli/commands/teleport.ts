@@ -587,12 +587,16 @@ function namesTarget(repoRoot: string, address: string, target: string): boolean
   return namesGitHubRepository(withoutCredentials(resolved.trim()), target);
 }
 
+/** Where a push to a GitHub repository goes: an address, or the name of a remote whose pushurl does not name it. */
+type PushAddress = { address: string } | { badPushUrlRemote: string };
+
 /**
  * The address of a GitHub repository. A remote that already fetches from it gives an address read from its
- * config, so the result is an address and never a remote name. git push uses the pushurl values when there are
- * any, so they are tried first. Each raw address is kept as written, so insteadOf still applies to the new remote.
+ * config, so the result is an address and never a remote name. git push goes only to the pushurl values when there
+ * are any, so the url values are not tried then, and a pushurl that does not name the repository leaves no target.
+ * Each raw address is kept as written, so insteadOf still applies to the new remote.
  */
-function githubRemoteUrl(repoRoot: string, target: string): string {
+function githubRemoteUrl(repoRoot: string, target: string): PushAddress {
   const remotes = execFileSync('git', ['remote', '-v'], {
     cwd: repoRoot,
     encoding: 'utf-8',
@@ -600,13 +604,14 @@ function githubRemoteUrl(repoRoot: string, target: string): string {
     windowsHide: true,
   });
   const remote = matchingGitHubRemote(target, remotes);
-  if (remote === null) return githubRepositoryUrl(target, remotes);
+  if (remote === null) return { address: githubRepositoryUrl(target, remotes) };
 
-  for (const key of [`remote.${remote}.pushurl`, `remote.${remote}.url`]) {
-    const address = gitConfigValues(repoRoot, key).find(value => namesTarget(repoRoot, value, target));
-    if (address !== undefined) return address;
-  }
-  return githubRepositoryUrl(target, remotes);
+  const pushUrls = gitConfigValues(repoRoot, `remote.${remote}.pushurl`);
+  const addresses = pushUrls.length > 0 ? pushUrls : gitConfigValues(repoRoot, `remote.${remote}.url`);
+  const address = addresses.find(value => namesTarget(repoRoot, value, target));
+  if (address !== undefined) return { address };
+  if (pushUrls.length > 0) return { badPushUrlRemote: remote };
+  return { address: githubRepositoryUrl(target, remotes) };
 }
 
 /** Whether an address names the GitHub repository `target`. */
@@ -674,7 +679,11 @@ function configurePrPush(request: {
     execFileSync('git', ['check-ref-format', `refs/heads/${headBranch}`], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
     if (!REPOSITORY_PATTERN.test(repository)) throw new Error(`${repository} is not a repository name`);
 
-    const url = withoutCredentials(githubRemoteUrl(repoRoot, repository));
+    const pushAddress = githubRemoteUrl(repoRoot, repository);
+    if ('badPushUrlRemote' in pushAddress) {
+      return refused(`Remote ${pushAddress.badPushUrlRemote} has a pushurl that does not point to ${repository}. No push target was set.`);
+    }
+    const url = withoutCredentials(pushAddress.address);
     const existing = gitConfigValue(repoRoot, `remote.${remote}.url`);
     if (existing !== null && existing !== url) {
       return refused(`Remote ${remote} already points to another address. It was not changed, and no push target was set.`);

@@ -27,15 +27,8 @@ import {
   withFileLockSync,
   type FileLockHandle,
 } from "../lib/file-lock.js";
-import {
-  ChannelApiError,
-  defaultChannelHttp,
-  discordDestination,
-  slackDestination,
-  telegramDestination,
-  type ChannelDestination,
-} from "./channel-transports.js";
-import { chatConfigFor, chatTarget, type ChatPlatformConfig } from "./chat-delivery.js";
+import { ChannelApiError } from "./channel-transports.js";
+import { chatConfigFor, chatTarget, replyDestination, type ChatPlatformConfig } from "./chat-delivery.js";
 import { deliverySessionIds, maskedQueueBody, outboxEnabled, outboxRoot, spawnOutboxFlush } from "./outbox.js";
 import {
   getEffectivePlatformConfig,
@@ -46,6 +39,7 @@ import {
   sendSlackBot,
   sendTelegram,
 } from "./dispatcher.js";
+import { addAlertMessages, isAlertOpen, noteSettled, type OpenMessage } from "./open-alerts.js";
 import { registerMessage } from "./session-registry.js";
 import { partsToRepeat, SendNetworkError, type RetryHint } from "./send-failure.js";
 import { replyMappingOf, type ReplyMapping } from "./reply-mapping.js";
@@ -455,6 +449,36 @@ export function chatQueueStatus(): { queued: number; expired: number } {
 }
 
 /**
+ * The messages of a notification that the chat platforms sent, for the open question's record (open-alerts.ts): the last
+ * message of each platform that took it, with the text it was sent with. Only Telegram, Discord bot and Slack bot messages
+ * can be edited later, so the others are left out, as are sends that failed and chats without a target.
+ */
+export function openMessagesOf(
+  config: NotificationConfig,
+  event: NotificationEvent,
+  payload: NotificationPayload,
+  platformMessages: Map<NotificationPlatform, string> | undefined,
+  results: NotificationResult[],
+): OpenMessage[] {
+  const messages: OpenMessage[] = [];
+  for (const result of results) {
+    if (!result.success || !isChatPlatform(result.platform) || !REPLY_PLATFORMS.has(result.platform)) continue;
+    const messageId = replyMessageIds(result).at(-1);
+    const chat = getEffectivePlatformConfig<ChatPlatformConfig>(result.platform, config, event);
+    const target = chat === undefined ? undefined : chatTarget(result.platform, chat);
+    if (messageId === undefined || target === undefined) continue;
+    messages.push({
+      platform: result.platform,
+      target,
+      event,
+      messageId,
+      text: result.lastText ?? platformMessages?.get(result.platform) ?? payload.message,
+    });
+  }
+  return messages;
+}
+
+/**
  * Removes the questions and idle notices a session queued, when the session ends. Returns how many were removed.
  * The removal holds the entry's lock, as rewriteEntry does, so a write in progress cannot bring the file back. A removed
  * entry that is being sent is not written back: its file is gone.
@@ -484,7 +508,12 @@ interface ChatMessage {
   /** Absent: the whole message is queued. */
   parts?: string[];
   failed?: RetryHint;
+  /** The open question the message belongs to; the worker sends it only while the question is still open. */
+  alert?: AlertRef;
 }
+
+/** The open question a queued message answers: its subject and the record id of this question (open-alerts.ts). */
+export type AlertRef = { subject: string; id: string };
 
 /**
  * The queue entry for one chat platform's message of a notification, or undefined when the configuration has no chat
@@ -510,6 +539,7 @@ function chatInput(
     sessionIds: deliverySessionIds(payload.sessionId),
     parts: message.parts ?? [platformMessages?.get(platform) ?? payload.message],
     failed: message.failed,
+    alert: message.alert,
     mapping: replyMappingOf(payload),
     tmuxPaneId: payload.tmuxPaneId,
   };
@@ -527,11 +557,12 @@ export function queueChatNow(
   payload: NotificationPayload,
   platformMessages: Map<NotificationPlatform, string> | undefined,
   platforms: ReadonlySet<NotificationPlatform>,
+  alert?: AlertRef,
 ): NotificationResult[] {
   const stored: NotificationResult[] = [];
   for (const platform of platforms) {
     if (!isChatPlatform(platform)) continue;
-    const input = chatInput(platform, config, event, payload, platformMessages);
+    const input = chatInput(platform, config, event, payload, platformMessages, { alert });
     if (input !== undefined && enqueueChat(input)) stored.push({ platform, success: false, queued: true });
   }
   return stored;
@@ -550,39 +581,19 @@ export function queueFailedChats(
   payload: NotificationPayload,
   platformMessages: Map<NotificationPlatform, string> | undefined,
   results: NotificationResult[],
+  alert?: AlertRef,
 ): void {
   for (const result of results) {
     if (result.retry === undefined || !isChatPlatform(result.platform)) continue;
     const input = chatInput(result.platform, config, event, payload, platformMessages, {
       parts: partsToRepeat(result.retry),
       failed: result.retry,
+      alert,
     });
     if (input === undefined || !enqueueChat(input)) continue;
     result.queued = true;
     if (refusedNow(groupEntries(input.platform, input.target))) result.retry = { ...result.retry, refusedKey: true };
   }
-}
-
-function replyDestination(platform: ChatPlatform, config: ChatPlatformConfig): ChannelDestination | undefined {
-  if (platform === "telegram") {
-    const telegram = config as TelegramNotificationConfig;
-    return telegram.botToken && telegram.chatId
-      ? telegramDestination({ botToken: telegram.botToken, chatId: telegram.chatId }, defaultChannelHttp)
-      : undefined;
-  }
-  if (platform === "discord-bot") {
-    const discord = config as DiscordBotNotificationConfig;
-    return discord.botToken && discord.channelId
-      ? discordDestination({ botToken: discord.botToken, channelId: discord.channelId }, defaultChannelHttp)
-      : undefined;
-  }
-  if (platform === "slack-bot") {
-    const slack = config as SlackBotNotificationConfig;
-    return slack.botToken && slack.channelId
-      ? slackDestination({ botToken: slack.botToken, channelId: slack.channelId }, defaultChannelHttp)
-      : undefined;
-  }
-  return undefined;
 }
 
 /**
@@ -696,6 +707,8 @@ interface Context {
   now: () => number;
   log: Log;
   report: ChatDrainReport;
+  /** Messages of questions closed while their alert was sent; noted closed after the pass that sent them (noteClosed). */
+  closed: OpenMessage[];
 }
 
 /** The reply listener log, which the worker shares with the daemon. Loaded before the first lock is taken. */
@@ -714,6 +727,8 @@ interface PartResult {
   messageIds: string[];
   /** Set on a failure that may be repeated. Absent: the chat refused the message for good. */
   retry?: RetryHint;
+  /** The text of the last message the part sent, when the platform reports it (see NotificationResult.lastText). */
+  lastText?: string;
 }
 
 function retryOf(error: unknown): RetryHint | undefined {
@@ -723,7 +738,7 @@ function retryOf(error: unknown): RetryHint | undefined {
 }
 
 function partOf(result: NotificationResult): PartResult {
-  return { success: result.success, messageIds: replyMessageIds(result), retry: result.retry };
+  return { success: result.success, messageIds: replyMessageIds(result), retry: result.retry, lastText: result.lastText };
 }
 
 function localClock(time: string): string {
@@ -731,12 +746,15 @@ function localClock(time: string): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+/** The text an alert part is sent with: the stored text, behind a note when the send is late. */
+function alertText(entry: ChatEntry, at: number): string {
+  const message = entry.parts[0] ?? "";
+  return at - Date.parse(entry.queuedAt) > LATE_AFTER_MS ? `Delayed message, first tried at ${localClock(entry.queuedAt)}.\n${message}` : message;
+}
+
 /** Sends an alert part through the platform's own sender, which adds the mention and the task label. */
 async function sendAlert(entry: ChatEntry, config: ChatPlatformConfig, at: number): Promise<NotificationResult> {
-  let message = entry.parts[0] ?? "";
-  if (at - Date.parse(entry.queuedAt) > LATE_AFTER_MS) {
-    message = `Delayed message, first tried at ${localClock(entry.queuedAt)}.\n${message}`;
-  }
+  const message = alertText(entry, at);
   const payload: NotificationPayload = {
     // The sender reads the event for the session-end tags only; a channel block carries none.
     event: entry.event === "channel-block" ? "script-message" : entry.event,
@@ -771,6 +789,23 @@ async function sendPart(entry: ChatEntry, config: ChatPlatformConfig, at: number
     return { success: true, messageIds: [messageId] };
   } catch (error) {
     return { success: false, messageIds: [], retry: retryOf(error) };
+  }
+}
+
+/**
+ * Records a sent alert part under its open question, so a later answer can edit it. The message is recorded with the text it
+ * was sent with: the last message of a split part is the one an edit reaches. A question that was closed while the part was
+ * on its way is queued for the note, which noteClosed sends after the pass. Best effort: the part is sent either way.
+ */
+function recordAlertPart(entry: ChatEntry, alert: AlertRef, part: PartResult, at: number, ctx: Context): void {
+  const messageId = part.messageIds.at(-1);
+  if (messageId === undefined || !REPLY_PLATFORMS.has(entry.platform)) return;
+  const text = part.lastText ?? alertText(entry, at);
+  const message: OpenMessage = { platform: entry.platform, target: entry.target, event: entry.event, messageId, text };
+  try {
+    if (!addAlertMessages(alert.subject, alert.id, [message])) ctx.closed.push(message);
+  } catch {
+    // The question is not recorded; the message is sent all the same.
   }
 }
 
@@ -855,17 +890,18 @@ function settleFailure(
 }
 
 /** Settles the outcome of one send: success advances the entry, a permanent refusal drops it, a failure sets its term. */
-function settlePart(
+async function settlePart(
   file: string,
   entry: ChatEntry,
   part: PartResult,
   config: ChatPlatformConfig,
   at: number,
   ctx: Context,
-): "again" | "next" | "stop" {
+): Promise<"again" | "next" | "stop"> {
   registerParts(entry, part.messageIds, at);
   if (part.success) {
     ctx.report.sent += 1;
+    if (entry.alert !== undefined) recordAlertPart(entry, entry.alert, part, at, ctx);
     const retries = entry.attempts + entry.unknownTries;
     if (retries > 0) ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} sent after ${retries} retries`);
     return advance(file, entry, entry.parts.slice(1), at);
@@ -919,6 +955,12 @@ async function sendEntry(stored: Stored, group: HeldGroup, ctx: Context): Promis
   }
   const config = sendableConfig(entry);
   if (config === undefined || !holdsGroupLock(group)) return "stop";
+  // A question answered or closed since it was queued is not sent: its record is gone, or holds another question's id.
+  if (entry.alert !== undefined && !isAlertOpen(entry.alert.subject, entry.alert.id)) {
+    ctx.report.dropped += 1;
+    removeFile(file);
+    return "next";
+  }
   // Written before the request: a worker that dies during it leaves the part marked as unknown. A write that fails throws,
   // so nothing is sent; a file removed meanwhile is not sent either.
   entry.inFlight = true;
@@ -1053,19 +1095,35 @@ async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<Pass
 }
 
 /**
+ * Notes the questions closed since the last call, taking them out of the list first, so each question is noted once. A
+ * failure is logged and does not stop the queue.
+ */
+async function noteClosed(ctx: Context): Promise<void> {
+  const closed = ctx.closed.splice(0);
+  if (closed.length === 0) return;
+  try {
+    await noteSettled(closed, "closed");
+  } catch {
+    ctx.log("notify: the notes of closed open questions could not be sent");
+  }
+}
+
+/**
  * Sends the queued chat messages. Takes one lock per chat target that has sendable entries, sleeps until the next one
  * is due (at most five seconds) and returns once it holds no lock. With `once`, one pass only; the locks are released
- * and the entries stay queued. Releases its locks before it rejects on an unexpected error.
+ * and the entries stay queued. The questions a pass closed are noted before the worker sleeps. Releases its locks before
+ * it rejects on an unexpected error.
  */
 export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<ChatDrainReport> {
   const report: ChatDrainReport = { sent: 0, dropped: 0, pending: 0, busy: false };
   if (!chatOutboxEnabled()) return { ...report, pending: listChatFiles().length };
-  const ctx: Context = { now: options.now ?? Date.now, log: await loadLog(), report };
+  const ctx: Context = { now: options.now ?? Date.now, log: await loadLog(), report, closed: [] };
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const held = new Map<string, HeldGroup>();
   try {
     for (;;) {
       const pass = await runPass(held, ctx);
+      await noteClosed(ctx);
       if (options.once) {
         report.busy = held.size === 0 && pass.busy;
         break;
@@ -1082,6 +1140,8 @@ export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<Ch
     for (const group of held.values()) releaseGroupLock(group);
     held.clear();
     report.pending = listChatFiles().length;
+    // Questions closed by a pass that threw before its note: the locks are released, so the notes go out now.
+    await noteClosed(ctx);
   }
   return report;
 }

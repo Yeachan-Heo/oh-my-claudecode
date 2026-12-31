@@ -491,6 +491,7 @@ With `OMC_NOTIFY_OUTBOX=1`, a notice that cannot be sent now is kept and sent ag
 **What is queued**
 
 - Chat messages to Telegram, Discord (link or bot) and Slack (link or bot) when the platform answers with a failure that may be repeated: a rate limit (HTTP 429 or Slack `ratelimited`), an outage (503, Slack `service_unavailable`), a timeout or 5xx answer, a lost connection, or a refused key (HTTP 401, Slack `invalid_auth`, `token_revoked`, `account_inactive`). Parts that were not sent are kept.
+- Text blocks of the channel stream (`OMC_CHANNEL_STREAM`) to Telegram, Discord and Slack. A part the chat refused in a way that may be repeated is kept with the parts after it, and waits the wait the chat gave. After an unknown outcome only the parts after the uncertain one are kept, and they are sent at once. A block that goes out while a queued reply to the same chat is waiting is queued whole, behind that reply. With the queue on, a session that turns off the record during a send has the rest of its block dropped, not queued.
 - Session-end messages to these chat platforms are queued at once, whether or not the send would fail. The hook does not wait for the network; the queue sends them. A platform the queue does not take is sent directly, as before.
 - Webhook deliveries that fail with a network error, HTTP 401, 403, 408, 429 or 5xx. A webhook with custom headers (they may hold credentials) or with `retry: false` is not queued.
 - Relay messages the connector did not accept, except HTTP 400, which is the connector refusing the send.
@@ -546,6 +547,20 @@ A queued entry that is not accepted stays in the queue, so a later try can still
 **Question notices**
 
 The question notice for `AskUserQuestion` is sent by a detached child process. The `PreToolUse` hook waits at most 500 ms for the child to take the message, never for the network, whether or not `OMC_NOTIFY_OUTBOX` is set. If the send then fails with the switch on, the rules above apply.
+
+With `OMC_NOTIFY_OUTBOX=1` the open question is recorded under its session, and its chat messages get a note when the question is settled. The note is added below the question text after a blank line:
+
+| Settled by | Note |
+|------------|------|
+| the answer to the `AskUserQuestion` (`post-tool-verifier.mjs`) | `✅ Answered. No reply is needed.` |
+| a failed `AskUserQuestion` call (`post-tool-use-failure.mjs`), an interrupt (`pending-ask.mjs`), or the end of the session | `Closed. No reply is needed.` |
+
+- Telegram edits carry no formatting, so `**` and backticks are removed from the question text first. A text longer than the platform's limit is cut before the note, so the note always stays.
+- An edit that fails is tried three times, two and five seconds apart. A message that still fails is logged as one line without its text.
+- The edits run in a detached child process, so no hook and no session end waits for the chat. A record older than a day is removed when the next question is sent.
+- A new prompt of the session removes the `session-idle` notices the session still has queued, and nothing else (`keyword-detector.mjs`). A queued notice whose lock is held is skipped at once and stays queued. A lock left behind by a dead process is not taken over, so that notice stays queued too.
+
+Without `OMC_NOTIFY_OUTBOX=1` nothing is recorded and no note is added: the question stays as it was sent.
 
 ## Other adapters
 

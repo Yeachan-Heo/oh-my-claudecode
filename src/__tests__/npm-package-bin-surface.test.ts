@@ -367,6 +367,7 @@ describe("npm package bin surface regression", () => {
     expect(apiHelp).toContain("recover-worker");
     expect(apiHelp).toContain("write-task-checkpoint");
     expect(apiHelp).toContain("read-recovery-result");
+    expect(apiHelp).toContain("retry-task");
 
     const resultHelp = execFileSync(
       process.execPath,

@@ -23,15 +23,19 @@ let base;
 let savedHome;
 let repo;
 
-function git(args) {
-  return execFileSync('git', args, { cwd: repo, env: { ...process.env, ...GIT_ENV, HOME: base }, stdio: 'pipe' });
+function gitIn(dir, args) {
+  return execFileSync('git', args, { cwd: dir, env: { ...process.env, ...GIT_ENV, HOME: base }, stdio: 'pipe' });
 }
 
-function denial(toolName, command) {
+function git(args) {
+  return gitIn(repo, args);
+}
+
+function denial(toolName, command, dir = repo) {
   return publicBoundaryDenial({
     toolName,
     toolInput: { command },
-    cwd: repo,
+    cwd: dir,
     configPath: join(base, 'no-config.json'),
     env: { OMC_PUBLIC_BOUNDARY: '1' },
   });
@@ -93,5 +97,74 @@ describe('a body file that the same command overwrites', () => {
     writeFileSync(join(repo, 'body.md'), 'czysta tresc\n');
     const command = `cat > body.md <<'EOF'\nzgloszenie ${TOKEN}\nEOF\ngh pr create --title x --body-file body.md`;
     expect(denial('Bash', command)).not.toBeNull();
+  });
+});
+
+describe('a push that carries a merge', () => {
+  // A repository whose main holds a local path and is pushed to its own remote, so that path is already public.
+  function mergeRepo(name) {
+    const dir = join(base, name);
+    mkdirSync(dir);
+    gitIn(base, ['init', '-q', '--bare', join(base, `${name}.git`)]);
+    gitIn(dir, ['init', '-q', '-b', 'main']);
+    gitIn(dir, ['remote', 'add', 'origin', join(base, `${name}.git`)]);
+    writeFileSync(join(dir, 'config.txt'), 'valor=a\n');
+    gitIn(dir, ['add', 'config.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'init']);
+    return dir;
+  }
+
+  it('a merge of main whose path line is already on the remote is not sent again', () => {
+    const dir = mergeRepo('clean');
+    writeFileSync(join(dir, 'skrypt.txt'), 'uruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'skrypt.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'add script']);
+    gitIn(dir, ['push', '-q', 'origin', 'main']);
+    gitIn(dir, ['checkout', '-q', '-b', 'feature', 'HEAD~1']);
+    writeFileSync(join(dir, 'praca.txt'), 'praca\n');
+    gitIn(dir, ['add', 'praca.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'feature work']);
+    gitIn(dir, ['merge', '-q', '--no-edit', 'main']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).toBeNull();
+  });
+
+  it('a path line written by hand in the resolution of a conflict is read', () => {
+    const dir = mergeRepo('conflict');
+    gitIn(dir, ['checkout', '-q', '-b', 'feature']);
+    writeFileSync(join(dir, 'config.txt'), 'valor=b\n');
+    gitIn(dir, ['commit', '-q', '-am', 'feature value']);
+    gitIn(dir, ['checkout', '-q', 'main']);
+    writeFileSync(join(dir, 'config.txt'), 'valor=c\n');
+    gitIn(dir, ['commit', '-q', '-am', 'main value']);
+    gitIn(dir, ['push', '-q', 'origin', 'main']);
+    gitIn(dir, ['checkout', '-q', 'feature']);
+    expect(() => gitIn(dir, ['merge', '-q', '--no-edit', 'main'])).toThrow();
+    writeFileSync(join(dir, 'config.txt'), 'valor=c\nuruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'config.txt']);
+    gitIn(dir, ['commit', '-q', '--no-edit']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).not.toBeNull();
+  });
+
+  it('a three-parent merge that writes a path line by hand is read', () => {
+    const dir = mergeRepo('octopus');
+    for (const name of ['uno', 'dos']) {
+      gitIn(dir, ['checkout', '-q', '-b', name, 'main']);
+      writeFileSync(join(dir, `${name}.txt`), `${name}\n`);
+      gitIn(dir, ['add', `${name}.txt`]);
+      gitIn(dir, ['commit', '-q', '-m', name]);
+    }
+    gitIn(dir, ['checkout', '-q', '-b', 'feature', 'main']);
+    writeFileSync(join(dir, 'praca.txt'), 'praca\n');
+    gitIn(dir, ['add', 'praca.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'feature work']);
+    gitIn(dir, ['merge', '-q', '--no-edit', 'uno', 'dos']);
+    // The line is written into the octopus merge itself, so the merge commit keeps its three parents.
+    writeFileSync(join(dir, 'skrypt.txt'), 'uruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'skrypt.txt']);
+    gitIn(dir, ['commit', '-q', '--amend', '--no-edit']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).not.toBeNull();
   });
 });

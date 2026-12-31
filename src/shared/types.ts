@@ -557,6 +557,11 @@ export interface TeamOpsConfig {
   /** Opt-in native team worker worktrees. Disabled unless explicitly set. */
   worktreeMode?: 'disabled' | 'off' | 'detached' | 'branch' | 'named';
   /**
+   * Link the leader's node_modules packages into new worker worktrees. Host execution only.
+   * Default: false.
+   */
+  linkNodeModules?: boolean;
+  /**
    * Multiplexer backend for team worker panes. Default (and unset) is tmux.
    * 'herdr' runs workers as tabs/agents inside a Herdr workspace instead.
    * 'herdr-core' runs workers through the headless hc CLI.

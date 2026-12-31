@@ -48,6 +48,24 @@ const memory: GroupFile = {
       docs: 'docs/REFERENCE.md#omc-memory-changes-omc_memory_history1',
     },
     {
+      id: 'project-move',
+      group: 'memory',
+      title: 'Notice a moved project folder',
+      summary: 'After you rename or move a project, offer to copy its memory to the new place.',
+      switch: { kind: 'env', env: 'OMC_PROJECT_MOVE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The last path of the project is kept in its .git folder, or in the OMC state directory without git.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'memory-capture',
       group: 'memory',
       title: 'Collect notes from your messages',
