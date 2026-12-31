@@ -3,7 +3,7 @@
  *
  *   omc cron add --name <name> --cron <expr> --script .omc/cron-scripts/<file>
  *       [--prompt-file .omc/cron-scripts/<file.md> --until <iso> --max-usd <n> --max-total-usd <n>
- *        [--tools Read,Grep,Glob] [--max-turns 5]]
+ *        [--tools Read,Grep,Glob] [--max-turns 5] [--allow-silence]]
  *   omc cron list [--json]
  *   omc cron remove <name>
  *   omc cron run <name>          (what the crontab entry calls)
@@ -29,10 +29,12 @@ import {
   appendWakeRow,
   callWake,
   checkWake,
+  isQuietReply,
   overBudget,
   resolveWakeClaude,
   takeWakeLock,
   WAKE_DEFAULT_MAX_TURNS,
+  WAKE_QUIET_REPLY,
   WAKE_TOOLS,
   wakeInput,
   wakeSpentUsd,
@@ -104,6 +106,8 @@ export interface AddCronOptions {
   maxTotalUsd?: number;
   tools?: string[];
   maxTurns?: number;
+  /** With promptFile: a model answer of exactly the quiet marker is not sent. Absent means every answer is sent. */
+  allowSilence?: boolean;
 }
 
 const JOB_NAME = /^[a-z][a-z0-9-]{0,39}$/;
@@ -133,7 +137,14 @@ const PLATFORM_TARGETS: Record<CronPlatform, readonly string[]> = {
 };
 
 /** Wake flag -> the option that carries it, for the messages. */
-const WAKE_FLAGS = { until: '--until', maxUsd: '--max-usd', maxTotalUsd: '--max-total-usd', tools: '--tools', maxTurns: '--max-turns' } as const;
+const WAKE_FLAGS = {
+  until: '--until',
+  maxUsd: '--max-usd',
+  maxTotalUsd: '--max-total-usd',
+  tools: '--tools',
+  maxTurns: '--max-turns',
+  allowSilence: '--allow-silence',
+} as const;
 const PROMPT_EXTENSIONS = ['.md', '.txt'];
 
 type ScriptCheck = { ok: true; relPath: string; interpreter: string } | { ok: false; reason: string };
@@ -502,6 +513,7 @@ function planWake(cwd: string, options: AddCronOptions): { ok: true; wake?: Cron
     tools: options.tools ?? [...WAKE_TOOLS],
     maxTurns: options.maxTurns ?? WAKE_DEFAULT_MAX_TURNS,
     claude,
+    ...(options.allowSilence === true ? { quiet: true } : {}),
   });
   return checked.ok ? { ok: true, wake: checked.wake } : { ok: false, reason: checked.reason };
 }
@@ -727,7 +739,8 @@ async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<Ru
 
 /**
  * One model call, booked in the cost ledger: `started` (reserving maxUsd) before the call, `done` with the reported cost after it.
- * A failed call is sent as an alert and recorded as failed.
+ * A failed call is sent as an alert and recorded as failed. A quiet job's answer of exactly the quiet marker is sent to nobody and
+ * recorded as quiet.
  */
 async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: string, prompt: string, output: string): Promise<RunOutcome> {
   const run = randomBytes(8).toString('hex');
@@ -738,7 +751,7 @@ async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: 
     return refusedRun(`job ${job.name} not run: cannot write the cost ledger ${ledger}: ${(error as Error).message}`);
   }
 
-  const reply = await callWake(wake, wakeInput(prompt, output), cwd);
+  const reply = await callWake(wake, wakeInput(prompt, output, wake.quiet === true), cwd);
   const done: WakeLedgerRow = {
     event: 'done',
     job: wake.id,
@@ -753,7 +766,10 @@ async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: 
     ledgerError = (error as Error).message;
   }
 
-  const delivery = await deliverOutcome(job, cwd, reply.ok ? reply.text : `cron ${job.name} failed (${reply.reason})`);
+  const silent = reply.ok && wake.quiet === true && isQuietReply(reply.text);
+  const delivery: RunOutcome = silent
+    ? { exitCode: 0, message: '', status: 'quiet', detail: 'the model had nothing to report' }
+    : await deliverOutcome(job, cwd, reply.ok ? reply.text : `cron ${job.name} failed (${reply.reason})`);
   const outcome: RunOutcome = reply.ok ? delivery : { ...delivery, status: 'failed', detail: reply.reason };
   if (ledgerError === undefined) return outcome;
   const note = `cron ${job.name}: cost ledger not updated (${ledgerError}); this run stays counted at $${wake.maxUsd}`;
@@ -796,6 +812,7 @@ export function cronCommand(): Command {
     .option('--max-total-usd <n>', 'with --prompt-file: budget of all model calls of the job, in USD')
     .option('--tools <list>', `with --prompt-file: comma-separated subset of ${WAKE_TOOLS.join(', ')} (default all)`)
     .option('--max-turns <n>', `with --prompt-file: turns of one model call (default ${WAKE_DEFAULT_MAX_TURNS})`)
+    .option('--allow-silence', `with --prompt-file: send nothing when the model answers ${WAKE_QUIET_REPLY} (default: every answer is sent; not for security watches)`)
     .option('--cwd <dir>', 'project directory (defaults to the working directory)')
     .action((options: {
       name: string;
@@ -810,6 +827,7 @@ export function cronCommand(): Command {
       maxTotalUsd?: string;
       tools?: string;
       maxTurns?: string;
+      allowSilence?: boolean;
       cwd?: string;
     }) => {
       report(addCronJob({
@@ -826,6 +844,7 @@ export function cronCommand(): Command {
         maxTotalUsd: optionalNumber(options.maxTotalUsd),
         tools: options.tools?.split(',').map((tool) => tool.trim()),
         maxTurns: optionalNumber(options.maxTurns),
+        allowSilence: options.allowSilence,
       }));
     });
 

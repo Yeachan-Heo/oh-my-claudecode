@@ -85,6 +85,20 @@ function lastStdin(): string {
   return readFileSync(join(fake, 'stdin.txt'), 'utf8');
 }
 
+/** The `finished` rows of a job's run history, oldest first. */
+function finishedRows(name: string): Array<{ status: string; detail?: string }> {
+  const file = join(cwd, '.omc', 'cron', `${name}.history.jsonl`);
+  return readFileSync(file, 'utf8').split('\n').filter(Boolean)
+    .map((line) => JSON.parse(line) as { event: string; status: string; detail?: string })
+    .filter((row) => row.event === 'finished')
+    .map((row) => ({ status: row.status, detail: row.detail }));
+}
+
+/** The event of each row of a job's cost ledger, in order. */
+function ledgerEvents(name: string): string[] {
+  return readFileSync(ledgerFile(name), 'utf8').trim().split('\n').map((line) => (JSON.parse(line) as { event: string }).event);
+}
+
 function writeScript(relPath: string, body: string): string {
   const abs = join(cwd, relPath);
   mkdirSync(join(abs, '..'), { recursive: true });
@@ -141,6 +155,7 @@ interface WakeOptions {
   until?: string;
   tools?: string[];
   maxTurns?: number;
+  allowSilence?: boolean;
 }
 
 /** Registers a wake job whose script prints `body`; the prompt file says "Summarise the output for the owner." */
@@ -264,6 +279,30 @@ describe('cron wake: registration', () => {
     expect(addWakeJob('w', 'true\n', { maxUsd: 1, maxTotalUsd: 0.5 }).exitCode).toBe(1);
     expect(addWakeJob('x', 'true\n', { maxUsd: Number.NaN }).exitCode).toBe(1);
     expect(addWakeJob('y', 'true\n', { maxTotalUsd: 0 }).exitCode).toBe(1);
+  });
+
+  it('--allow-silence without --prompt-file is refused before the crontab is touched', () => {
+    const host = fakeHost();
+    writeScript('.omc/cron-scripts/w.sh', 'true\n');
+
+    const result = cron.addCronJob(
+      { cwd, name: 'w', cron: '*/5 * * * *', script: '.omc/cron-scripts/w.sh', platforms: ['telegram'], allowSilence: true },
+      unixEnv(host.runner),
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.message).toContain('--allow-silence need --prompt-file');
+    expect(host.calls).toEqual([]);
+  });
+
+  it('the wake object carries quiet: true only when --allow-silence is given', () => {
+    addWakeJob('loud', 'true\n');
+    addWakeJob('silent', 'true\n', { allowSilence: true });
+
+    const loud = readJobs().find((job) => job.name === 'loud')!;
+    const silent = readJobs().find((job) => job.name === 'silent')!;
+    expect(loud.wake).not.toHaveProperty('quiet');
+    expect(silent.wake!.quiet).toBe(true);
   });
 
   it('add stores the wake object: a random id, the claude binary found at add, and the normalized until', () => {
@@ -500,6 +539,66 @@ describe('cron wake: run', () => {
     expect(modelCalls()).toBe(2);
   });
 
+  it('with --allow-silence a model answer of NOTHING_TO_REPORT sends nothing, books the call and records status quiet', async () => {
+    addWakeJob('silent', "printf 'disk 91%%\\n'\n", { allowSilence: true });
+    setReply({ is_error: false, result: 'NOTHING_TO_REPORT', total_cost_usd: 0.2 });
+
+    const code = await runCli(['run', 'silent', '--cwd', cwd]);
+
+    expect(code).toBe(0);
+    expect(modelCalls()).toBe(1);
+    expect(lastStdin()).toContain('answer with exactly NOTHING_TO_REPORT and nothing else');
+    expect(sentMessages()).toHaveLength(0);
+    expect(ledgerEvents('silent')).toEqual(['started', 'done']);
+    expect(finishedRows('silent')).toEqual([{ status: 'quiet', detail: 'the model had nothing to report' }]);
+  });
+
+  it('a marker inside a longer answer is sent as plain text', async () => {
+    addWakeJob('partly', "printf 'x\\n'\n", { allowSilence: true });
+    setReply({ is_error: false, result: 'Disk is full. NOTHING_TO_REPORT', total_cost_usd: 0.2 });
+
+    await runCli(['run', 'partly', '--cwd', cwd]);
+
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('Disk is full. NOTHING_TO_REPORT');
+    expect(finishedRows('partly')).toEqual([{ status: 'sent', detail: undefined }]);
+  });
+
+  it('without --allow-silence the marker is sent and the model is not told it may stay silent', async () => {
+    addWakeJob('loud', "printf 'x\\n'\n");
+    setReply({ is_error: false, result: 'NOTHING_TO_REPORT', total_cost_usd: 0.2 });
+
+    await runCli(['run', 'loud', '--cwd', cwd]);
+
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('NOTHING_TO_REPORT');
+    expect(lastStdin()).not.toContain('NOTHING_TO_REPORT');
+    expect(finishedRows('loud')[0].status).toBe('sent');
+  });
+
+  it('a job whose registry entry loses quiet by hand sends its answers again', async () => {
+    addWakeJob('edited', "printf 'x\\n'\n", { allowSilence: true });
+    editJob('edited', (job) => {
+      delete job.wake!.quiet;
+    });
+    setReply({ is_error: false, result: 'NOTHING_TO_REPORT', total_cost_usd: 0.2 });
+
+    await runCli(['run', 'edited', '--cwd', cwd]);
+
+    expect(sentMessages()).toHaveLength(1);
+  });
+
+  it('an empty answer stays a failure with --allow-silence', async () => {
+    addWakeJob('blank', "printf 'x\\n'\n", { allowSilence: true });
+    setReply({ is_error: false, result: '   ', total_cost_usd: 0.2 });
+
+    await runCli(['run', 'blank', '--cwd', cwd]);
+
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('returned no text');
+    expect(finishedRows('blank')).toEqual([{ status: 'failed', detail: 'returned no text' }]);
+  });
+
   it('a job without wake never calls the model', async () => {
     writeScript('.omc/cron-scripts/plain.sh', "printf 'disk 91%%\\n'\n");
     cron.addCronJob({ cwd, name: 'plain', cron: '*/5 * * * *', script: '.omc/cron-scripts/plain.sh', platforms: ['telegram'] }, unixEnv(fakeHost().runner));
@@ -576,5 +675,22 @@ describe('cron wake: helpers', () => {
     expect(wake.checkWake({ ...shape, tools: ['Read', 'Bash'] }).ok).toBe(false);
     expect(wake.checkWake({ ...shape, tools: ['Write'] }).ok).toBe(false);
     expect(wake.checkWake({ ...shape, maxTurns: 0 }).ok).toBe(false);
+  });
+
+  it('checkWake takes quiet only as a boolean, and keeps it only when it is given', () => {
+    const shape = sampleWake('/bin/claude');
+    expect(wake.checkWake({ ...shape, quiet: 'yes' }).ok).toBe(false);
+    const flagged = wake.checkWake({ ...shape, quiet: true });
+    expect(flagged.ok && flagged.wake.quiet).toBe(true);
+    const plain = wake.checkWake(shape);
+    expect(plain.ok && 'quiet' in plain.wake).toBe(false);
+  });
+
+  it('isQuietReply accepts the marker alone, with quotes, emphasis or a period, and nothing longer', () => {
+    expect(wake.isQuietReply(' NOTHING_TO_REPORT \n')).toBe(true);
+    expect(wake.isQuietReply('`NOTHING_TO_REPORT`.')).toBe(true);
+    expect(wake.isQuietReply('**NOTHING_TO_REPORT**')).toBe(true);
+    expect(wake.isQuietReply('Disk is full. NOTHING_TO_REPORT')).toBe(false);
+    expect(wake.isQuietReply('NOTHING_TO_REPORT, disk is full')).toBe(false);
   });
 });
