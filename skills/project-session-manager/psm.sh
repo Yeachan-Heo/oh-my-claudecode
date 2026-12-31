@@ -43,7 +43,7 @@ psm_pr_text() {
 # Whether owner/name and a PR number name a pull request that a consent command may print: the repository format of a consent.
 # Usage: _psm_pr_target_valid <repo> <pr_number>
 _psm_pr_target_valid() {
-    local re_repo='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+    local re_repo='^[A-Za-z0-9][A-Za-z0-9-]*/\.?[A-Za-z0-9_][A-Za-z0-9_.-]*$'
     [[ "$1" =~ $re_repo && "$2" =~ ^[1-9][0-9]*$ ]]
 }
 

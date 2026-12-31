@@ -22,7 +22,7 @@ import { computerFailureNote } from './computer-observe.mjs';
 import { documentReadNote } from './lib/document-read-hint.mjs';
 import { reportStuckHint } from './lib/report-stuck-hint.mjs';
 import { loadSecretLiterals, maskedCallData, withheldCallData } from './lib/secret-literals.mjs';
-import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
+import { commandAsWritten } from './lib/secret-substitute.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -445,8 +445,8 @@ async function main() {
     // its mapping until its TaskOutput result is recorded. A user interrupt is neither.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        // Under `omc secret proxy ... -- bash -c '<command>'` (the secrets group runs a command with a marker through it) the writes and the test are the inner command's, as in post-tool-verifier.mjs.
-        const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
+        // A command with secret markers runs under `omc secret proxy` or after its secret reads: commandAsWritten takes both off, so the writes and the test are the command the model wrote, as in post-tool-verifier.mjs.
+        const command = commandAsWritten(typeof toolInput?.command === 'string' ? toolInput.command : '');
         const edit = toolName === 'Bash' ? tddFieldsOfBashWrite(command, directory, readTddRules(await resolveTddRulesRoot(directory)).rules) : [];
         const fields = toolName === 'Bash' && isBashTestExecutionFailure(realError, command) ? tddFieldsOfBash(command, { failed: true, output: realError }) : [];
         if (edit.length > 0 || fields.length > 0) {

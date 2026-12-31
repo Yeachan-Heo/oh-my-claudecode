@@ -33,8 +33,23 @@ const REVIEWS_MAX_PAGES = 30;
 const THREADS_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) '
   + '{ pullRequest(number: $number) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } } } } }';
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-// The omc command of this plugin, run by the node binary that runs the gate: no PATH lookup and no .cmd shim on Windows.
-const OMC_CLI = join(PLUGIN_ROOT, 'bin', 'oh-my-claudecode.js');
+// Written by the standalone installer beside the copied helpers: { "packageRoot": "<the installed OMC package>" }.
+const PACKAGE_ROOT_RECORD = fileURLToPath(new URL('../../../scripts/lib/omc-package-root.json', import.meta.url));
+
+/** The package root the installer recorded, when its built gate modules are there; null otherwise. */
+function recordedPackageRoot() {
+  try {
+    const root = JSON.parse(readFileSync(PACKAGE_ROOT_RECORD, 'utf8')).packageRoot;
+    return typeof root === 'string' && existsSync(join(root, 'dist', 'lib', 'worktree-paths.js')) ? root : null;
+  } catch {
+    return null;
+  }
+}
+
+// The built package this gate runs from: the plugin itself, or in a standalone install the package the installer recorded.
+const PACKAGE_ROOT = existsSync(join(PLUGIN_ROOT, 'dist')) ? PLUGIN_ROOT : (recordedPackageRoot() ?? PLUGIN_ROOT);
+// The omc command of this package, run by the node binary that runs the gate: no PATH lookup and no .cmd shim on Windows.
+const OMC_CLI = join(PACKAGE_ROOT, 'bin', 'oh-my-claudecode.js');
 
 function parseJson(reply, what) {
   if (reply.code !== 0) throw new Error(`${what} failed (exit ${reply.code}): ${reply.stderr ?? ''}`.trim());
@@ -272,7 +287,7 @@ function repoRoot(run) {
 // .omc/merge-gate.json of the repository root: optional protectedPaths (glob list), mergeMethod and requireChecks (boolean).
 // The project's own .omc directory (getProjectOmcDir in the built plugin), not the state root.
 async function loadConfig(root) {
-  const api = await import(pathToFileURL(join(PLUGIN_ROOT, 'dist/lib/worktree-paths.js')).href);
+  const api = await import(pathToFileURL(join(PACKAGE_ROOT, 'dist/lib/worktree-paths.js')).href);
   const path = join(api.getProjectOmcDir(root), 'merge-gate.json');
   if (!existsSync(path)) return {};
   const config = JSON.parse(readFileSync(path, 'utf8'));
@@ -289,9 +304,9 @@ async function loadConfig(root) {
   return config;
 }
 
-// The verification ledger of this project, read from the built plugin. Only the rows are needed by decide().
+// The verification ledger of this project, read from the built package. Only the rows are needed by decide().
 async function loadLedger() {
-  const api = await import(pathToFileURL(join(PLUGIN_ROOT, 'dist/features/verification-ledger/index.js')).href);
+  const api = await import(pathToFileURL(join(PACKAGE_ROOT, 'dist/features/verification-ledger/index.js')).href);
   return api.readLedger(api.defaultLedgerPath());
 }
 

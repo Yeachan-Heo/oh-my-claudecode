@@ -11,7 +11,7 @@ import { randomBytes } from "node:crypto";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { PlatformAdapter } from "./registry.js";
-import { hmacSha256Hex, safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
+import { hmacSha256Hex, pairRefusedSender, safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
 
 export const NEXTCLOUD_TALK_PATH = "/nextcloud-talk-webhook";
 const DEFAULT_PORT = 8647;
@@ -134,6 +134,7 @@ export const nextcloudTalkAdapter: PlatformAdapter = {
         host: settings.host,
         port: settings.port,
         allowed: (message) => senderAllowed("nextcloud-talk", message.senderId),
+        refused: pairRefusedSender(nextcloudTalkAdapter, log),
         onMessage,
         log,
       },

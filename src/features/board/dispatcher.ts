@@ -22,11 +22,14 @@ import {
   runFeedbackCommand,
 } from '../../cli/commands/ralph.js';
 import { claudeCmdInvocation, parseSessionTimeoutMs } from '../../cli/commands/ralph-loop.js';
+import { absoluteDirRule } from '../../lib/absolute-dir-rule.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { killProcessTree } from '../../platform/process-utils.js';
 import { withProcessIdentityFileLock } from '../../team/process-identity-lock.js';
 import type { TeamTaskV2 } from '../../team/types.js';
 import { openBoard, type Board, type BoardLease } from './store.js';
+
+export { absoluteDirRule };
 
 /** The name the dispatcher claims tasks under. */
 const WORKER = 'dispatcher';
@@ -374,21 +377,6 @@ async function runSession(
     clearInterval(timer);
     ctx.state.active = undefined;
   }
-}
-
-/**
- * A permission rule for every file under `dir`. Claude Code reads a leading `//` as an absolute path and matches Windows paths
- * in their POSIX form: a POSIX path already starts with `/`, while a drive path becomes `//c/...` (lowercase letter, no colon).
- * @internal Exported for testing.
- */
-export function absoluteDirRule(tool: string, dir: string): string {
-  const slashed = dir
-    .replace(/\\/g, '/')
-    .replace(/^\/\/\?\/UNC\//i, '//')
-    .replace(/^\/\/\?\//, '')
-    .replace(/^([A-Za-z]):/, (_match, drive: string) => `/${drive.toLowerCase()}`);
-  const rooted = slashed.startsWith('/') ? slashed : `/${slashed}`;
-  return `${tool}(/${rooted.replace(/\/+$/, '')}/**)`;
 }
 
 /**

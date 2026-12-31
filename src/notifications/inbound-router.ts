@@ -447,6 +447,35 @@ function withContext(
   }
 }
 
+/** The text of messages as one injection: their texts in order, joined by " / ". */
+function joinTexts(messages: readonly InboundMessage[]): string {
+  return messages.map((message) => message.text).join(" / ");
+}
+
+/**
+ * An "always" batch as injections, in order. A message joins the open injection while the encoded text still fits
+ * maxChars; otherwise it starts the next injection, so every injection carries only its own messages. Only a message that
+ * fits no injection on its own is cut, as a mention is. A message the budget cuts to nothing is released.
+ */
+function packAlways(messages: readonly InboundMessage[], maxChars: number, encode: (text: string) => string): Consideration {
+  const groups: InboundMessage[][] = [];
+  for (const message of messages) {
+    const open = groups[groups.length - 1];
+    if (open !== undefined && encode(joinTexts([...open, message])).length <= maxChars) open.push(message);
+    else groups.push([message]);
+  }
+  const injections: Injection[] = [];
+  const released: InboundMessage[] = [];
+  for (const group of groups) {
+    // A group takes a message only while it fits, so only a single message can be longer than maxChars.
+    const joined = joinTexts(group);
+    const text = group.length === 1 ? fitToBudget(joined, maxChars, encode) : joined;
+    if (text === "") released.push(...group);
+    else injections.push({ text, messages: group });
+  }
+  return { injections, released };
+}
+
 /** A text typed into a pane, with the messages it carries: their queue rows settle once the text is typed in. */
 export interface Injection {
   text: string;
@@ -460,7 +489,8 @@ export interface Consideration {
 }
 
 /**
- * Decides, per conversation, what of a delivered batch is injected. An "always" conversation injects every batch. A
+ * Decides, per conversation, what of a delivered batch is injected. An "always" conversation injects every batch, split
+ * into injections that each fit maxInjectChars. A
  * "mention" conversation injects only the messages that mention the bot (or reply to its message) and keeps the rest
  * as context, which is cleared after each injection. The owner (first allowFrom id) changes the mode with
  * "/activation mention" or "/activation always"; the change lasts until the daemon restarts.
@@ -489,11 +519,7 @@ export class ChatActivation {
     }
 
     const mode = this.modes.get(key) ?? route.activation;
-    if (mode === "always") {
-      const text = fitToBudget(messages.map((message) => message.text).join(" / "), route.maxInjectChars, encode);
-      if (text === "") return { injections: [], released: [...messages] };
-      return { injections: [{ text, messages: [...messages] }], released: [] };
-    }
+    if (mode === "always") return packAlways(messages, route.maxInjectChars, encode);
 
     const history = this.history.get(key) ?? [];
     const injections: Injection[] = [];

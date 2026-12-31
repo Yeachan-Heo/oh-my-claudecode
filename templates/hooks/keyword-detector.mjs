@@ -1426,6 +1426,45 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   return hasInformationalIntent;
 }
 
+// A keyword in a question asks about the mode; it does not start it. The question is the keyword's clause ending in "?"
+// or a sentence that opens with "should I", "how do I" or "do I". "can/could/would/will you ..." is a request, as in the
+// autopilot grammar, and an explicit slash or "force:" prefix still counts.
+const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
+// The text before the keyword in its sentence is only an imperative opener: a list marker, quotes, and "use", "run" or "start".
+const IMPERATIVE_KEYWORD_HEAD = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:(?:use|run|start)\s+)?$/i;
+// "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
+const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
+// A question sentence opens with a question word or an auxiliary: "what is ...", "is ...", "does ...", "can ...".
+const KEYWORD_QUESTION_FORM = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:what|how|why|when|where|which|who|is|are|was|were|do|does|did|can|could|would|will|should|shall|may|might|must|has|have|had)\b/i;
+// An emergency stop that opens its line is never disabled by a question about it. Mid-sentence it is an ordinary keyword:
+// "what does cancelomc do?" asks about it.
+const EMERGENCY_STOP_KEYWORD_PATTERN = /^(?:cancelomc|stopomc)$/i;
+function isLeadingEmergencyStop(text, position, keywordLength) {
+  const { start } = getLineBounds(text, position);
+  return EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength)) &&
+    /^\s*(?:[-*+>#]+\s+)?["'(*_`]*$/.test(text.slice(start, position));
+}
+// Opt-in: only OMC_KEYWORD_QUESTION_GATE=1 turns the question gate on. Otherwise a keyword in a question starts its mode as on dev.
+function isQuestionAboutKeyword(text, position, keywordLength) {
+  if (process.env.OMC_KEYWORD_QUESTION_GATE !== '1') return false;
+  if (isLeadingEmergencyStop(text, position, keywordLength)) return false;
+  const { start, end } = getLineBounds(text, position);
+  const head = text.slice(start, position);
+  if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
+  const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
+  if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
+  // A '?' later on the line asks about the keyword. A comma or semicolon before it keeps the keyword a request, unless the
+  // sentence before the keyword is a question: "does ralph fix the bug, or is that too big?" is a question, while
+  // "ralph fix the bug, ok?" is a request. A command verb right after an imperative keyword is a request without a comma:
+  // "ralph fix the bug ok?"; "does ralph handle merge conflicts?" is a question.
+  const rest = text.slice(position + keywordLength, end);
+  const commandVerbRequest = hasLeadingCommandVerb(text, position, keywordLength) && IMPERATIVE_KEYWORD_HEAD.test(sentenceHead);
+  const questionBeforeComma = /^[^.!?,;]*\?/.test(rest);
+  const questionWithComma = KEYWORD_QUESTION_FORM.test(sentenceHead) && /^[^.!?]*\?/.test(rest);
+  const endsWithQuestion = (questionBeforeComma || questionWithComma) && !commandVerbRequest;
+  return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
+}
+
 function hasActionableKeyword(text, pattern) {
   // Strip system-generated echo blocks (hook outputs, Stop-hook wrappers)
   // before searching for keywords. Otherwise pasting a previous
@@ -1443,7 +1482,13 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+    // With the question gate on, a line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
+    if (!(process.env.OMC_KEYWORD_QUESTION_GATE === '1' && isLeadingEmergencyStop(searchText, match.index, match[0].length)) &&
+        isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1482,6 +1527,10 @@ function hasExplicitActionableKeyword(text, pattern) {
       continue;
     }
 
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
+      continue;
+    }
+
     if (!hasExplicitWorkflowInvocationContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
@@ -1511,6 +1560,10 @@ function hasActionableRalphKeyword(text, pattern) {
       /[а-яё]/iu.test(searchText[match.index + match[0].length])) continue;
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1787,6 +1840,10 @@ function hasActionableRalplanKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 

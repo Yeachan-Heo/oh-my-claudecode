@@ -39,7 +39,14 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
-import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
+import {
+  buildTmuxShellCommandWithEnv,
+  isClaudeAvailable,
+  isNativeWindowsShell,
+  isTmuxAvailable,
+  tmuxExec,
+  wrapWithLoginShell,
+} from '../tmux-utils.js';
 import { takeLoadedSwitches } from '../settings-env.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
@@ -332,6 +339,20 @@ function settleSafely(
   }
 }
 
+/**
+ * The command a resumed session runs in its tmux pane. On native Windows the command starts with
+ * `set "NoDefaultCurrentDirectoryInExePath=1" && `, as `omc launch` does, so cmd does not find claude in the working directory.
+ * The unset of a saved-config variable is joined with `&`: `set "X="` reports an error in cmd when X is not set, and `&&` would
+ * stop the chain before claude starts. The whole command then goes through the cmd wrapper, because the pane shell may be
+ * PowerShell. POSIX is unchanged.
+ */
+function buildResumeCommand(argv: string[], env: Record<string, string>, unsetNames: string[]): string {
+  if (!isNativeWindowsShell()) return buildTmuxShellCommandWithEnv('claude', argv, env, unsetNames);
+  const securityPrefix = 'set "NoDefaultCurrentDirectoryInExePath=1" && ';
+  const unsetPrefix = unsetNames.map((name) => `set "${name}=" & `).join('');
+  return wrapWithLoginShell(`${securityPrefix}${unsetPrefix}${buildTmuxShellCommandWithEnv('claude', argv, env)}`);
+}
+
 function resumeOne(
   sid: string,
   candidate: RecoverCandidate | undefined,
@@ -366,7 +387,7 @@ function resumeOne(
   const tmuxEnv: Record<string, string> = { OMC_RECOVER: '1' };
   if (candidate.configDir) tmuxEnv.CLAUDE_CONFIG_DIR = candidate.configDir;
   // Without a saved config dir the session uses ~/.claude: a CLAUDE_CONFIG_DIR inherited from the tmux server or from omc is removed.
-  const command = buildTmuxShellCommandWithEnv('claude', argv, tmuxEnv, candidate.configDir ? [] : ['CLAUDE_CONFIG_DIR']);
+  const command = buildResumeCommand(argv, tmuxEnv, candidate.configDir ? [] : ['CLAUDE_CONFIG_DIR']);
   if (options.dryRun) {
     out(`${sid}: ${command}`);
     return 0;

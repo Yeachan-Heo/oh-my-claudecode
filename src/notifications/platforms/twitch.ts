@@ -10,12 +10,17 @@ import type { Socket } from "node:net";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
-import { splitForIrc } from "./irc.js";
+import { IRC_MAX_PRIVMSG_BYTES, IRC_MAX_PRIVMSG_LINES, splitForIrc, type IrcIdleTimings } from "./irc.js";
 
 const DEFAULT_HOST = "irc.chat.twitch.tv";
 const DEFAULT_PORT = 6697;
 const RETRY_MS = 5000;
 const REQUEST_TIMEOUT_MS = 10_000;
+/** Silence on a chat connection before the client asks the server with its own PING, and the further silence that drops it. */
+const TWITCH_IDLE_TIMINGS: IrcIdleTimings = { pingMs: 120_000, deadMs: 30_000 };
+const TWITCH_IDLE_PING_TOKEN = "omc-idle";
+/** NOTICE texts with which Twitch refuses the OAuth token. A retry cannot succeed, so the listener stops. */
+const TWITCH_AUTH_NOTICES = new Set(["Login authentication failed", "Improperly formatted auth"]);
 
 export interface TwitchSettings {
   token?: string;
@@ -88,17 +93,56 @@ export interface TwitchInboundOptions {
   log: (message: string) => void;
   senderAllowed: (senderId: string) => boolean;
   connect?: TwitchConnect;
+  idle?: IrcIdleTimings;
 }
 
-/** Keeps one chat session open until the signal aborts; a closed session is opened again after RETRY_MS. */
+/** The reason Twitch gives for refusing the OAuth token, or undefined for any other line. */
+function twitchAuthRefusal(line: string): string | undefined {
+  const text = /^(?:@\S+\s+)?:\S+\s+NOTICE\s+\S+\s+:(.*)$/.exec(line)?.[1].trim();
+  return text !== undefined && TWITCH_AUTH_NOTICES.has(text) ? text : undefined;
+}
+
+/**
+ * Keeps one chat session open until the signal aborts; a closed session is opened again after RETRY_MS. A silent session is
+ * probed with PING and dropped; a refused login stops the listener.
+ */
 export async function runTwitchInbound(options: TwitchInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log, senderAllowed } = options;
   const connect = options.connect ?? defaultConnect;
+  const idle = options.idle ?? TWITCH_IDLE_TIMINGS;
+  let rejected = false;
   while (!signal.aborted) {
     await new Promise<void>((resolve) => {
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let pingSent = false;
+      // Silence on an open socket raises no event: this timer is the only sign of a connection that died quietly (laptop
+      // asleep, network changed). After pingMs without data the client asks the server; deadMs more without data drops it.
+      const armIdle = (ms: number): void => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(onIdle, ms);
+      };
+      const onIdle = (): void => {
+        if (!pingSent) {
+          pingSent = true;
+          session.write(`PING :${TWITCH_IDLE_PING_TOKEN}`);
+          armIdle(idle.deadMs);
+          return;
+        }
+        log("WARN: Twitch connection went silent; reconnecting");
+        session.socket.destroy();
+      };
       const session = openSession(settings, connect, (line) => {
+        pingSent = false;
+        armIdle(idle.pingMs);
         if (line.startsWith("PING")) {
           session.write(`PONG${line.slice(4)}`);
+          return;
+        }
+        const refusal = twitchAuthRefusal(line);
+        if (refusal !== undefined) {
+          rejected = true;
+          log(`ERROR: Twitch refused the login (${refusal}); the listener stopped. Check OMC_TWITCH_TOKEN.`);
+          session.socket.destroy();
           return;
         }
         const privmsg = twitchPrivmsg(line, settings.channel);
@@ -114,17 +158,25 @@ export async function runTwitchInbound(options: TwitchInboundOptions): Promise<v
         };
         void onMessage(message);
       });
+      armIdle(idle.pingMs);
       session.socket.on("error", (error) => log(`WARN: Twitch connection failed: ${String(error)}`));
-      session.socket.on("close", () => resolve());
-      signal.addEventListener("abort", () => session.socket.destroy(), { once: true });
-    });
-    if (signal.aborted) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, RETRY_MS);
-      signal.addEventListener("abort", () => {
-        clearTimeout(timer);
+      const destroy = (): void => session.socket.destroy();
+      session.socket.on("close", () => {
+        clearTimeout(idleTimer);
+        signal.removeEventListener("abort", destroy);
         resolve();
-      }, { once: true });
+      });
+      signal.addEventListener("abort", destroy, { once: true });
+    });
+    if (rejected || signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, RETRY_MS);
+      signal.addEventListener("abort", wake, { once: true });
     });
   }
 }
@@ -135,8 +187,24 @@ function isOwnJoin(line: string, nick: string, channel: string): boolean {
 }
 
 /**
- * Sends the notification to the channel on a short session: login, join, wait for the JOIN echo, one PRIVMSG per part,
- * then QUIT. The session is bounded by REQUEST_TIMEOUT_MS.
+ * The PRIVMSG texts of a notification. Only when the text has more parts than IRC_MAX_PRIVMSG_LINES are consecutive parts
+ * joined while they fit one line; a text that still does not fit ends in the marker line, as the IRC adapter does.
+ */
+function twitchLines(text: string): string[] {
+  const parts = splitForIrc(text);
+  if (parts.length <= IRC_MAX_PRIVMSG_LINES) return parts;
+  const lines: string[] = [];
+  for (const part of parts) {
+    const last = lines.length - 1;
+    if (last >= 0 && Buffer.byteLength(`${lines[last]} ${part}`) <= IRC_MAX_PRIVMSG_BYTES) lines[last] += ` ${part}`;
+    else lines.push(part);
+  }
+  return lines.length > IRC_MAX_PRIVMSG_LINES ? [...lines.slice(0, IRC_MAX_PRIVMSG_LINES - 1), "[message truncated]"] : lines;
+}
+
+/**
+ * Sends the notification to the channel on a short session: login, join, wait for the JOIN echo, one PRIVMSG per line of
+ * twitchLines, then QUIT. The session is bounded by REQUEST_TIMEOUT_MS.
  */
 export function sendTwitch(
   payload: NotificationPayload,
@@ -178,7 +246,7 @@ export function sendTwitch(
     const sendParts = (): void => {
       if (sent) return;
       sent = true;
-      for (const part of splitForIrc(payload.message)) session.write(`PRIVMSG #${channel} :${part}`);
+      for (const part of twitchLines(payload.message)) session.write(`PRIVMSG #${channel} :${part}`);
       session.write("QUIT");
       finish({ platform: "twitch", success: true });
     };
@@ -189,6 +257,8 @@ export function sendTwitch(
 
 export const twitchAdapter: PlatformAdapter = {
   id: "twitch",
+  // The notification goes to the public chat that every viewer reads: a pairing code there would be shown to all of them.
+  allowsPairing: false,
   send: (payload) => sendTwitch(payload),
   async startInbound(onMessage, signal, log) {
     const settings = twitchSettings();

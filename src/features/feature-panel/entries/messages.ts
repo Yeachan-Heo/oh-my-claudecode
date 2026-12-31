@@ -57,7 +57,14 @@ const group: GroupFile = {
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Slack channel or webhook you configured.' }],
       surface: 'both',
       needs: [
-        { kind: 'env', anyOf: ['OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_BOT_TOKEN'] },
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_BOT_TOKEN'] },
+            { kind: 'config', file: 'omc-config', path: 'notifications.slack.webhookUrl' },
+            { kind: 'config', file: 'omc-config', path: 'notifications.slack-bot' },
+          ],
+        },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/EVENT-WATCH.md',
@@ -114,8 +121,8 @@ const group: GroupFile = {
         { kind: 'feature', anyOf: ['channel'] },
         { kind: 'command', run: 'omc channel launch --sources email' },
         { kind: 'env', anyOf: ['OMC_EMAIL_ADDRESS'] },
-        { kind: 'env', anyOf: ['OMC_CHANNEL_MESSAGE_TOOL'] },
-        { kind: 'env', anyOf: ['OMC_EMAIL_AUTHSERV_ID', 'OMC_EMAIL_TRUST_FROM'] },
+        { kind: 'env', anyOf: ['OMC_CHANNEL_MESSAGE_TOOL'], values: { OMC_CHANNEL_MESSAGE_TOOL: '1' } },
+        { kind: 'env', anyOf: ['OMC_EMAIL_AUTHSERV_ID', 'OMC_EMAIL_TRUST_FROM'], values: { OMC_EMAIL_TRUST_FROM: '1' } },
         { kind: 'env', anyOf: ['OMC_CHANNEL_ALLOWED_SENDERS'] },
         { kind: 'program', anyOf: ['himalaya'] },
       ],

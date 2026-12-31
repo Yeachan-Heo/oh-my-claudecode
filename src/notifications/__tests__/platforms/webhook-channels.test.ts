@@ -209,7 +209,7 @@ describe("zalo bot webhook", () => {
     const calls: Array<{ url: string; body: string }> = [];
     const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), body: String(init?.body) });
-      return new Response("{}", { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
     }) as typeof fetch;
     const env = { OMC_ZALO_BOT_TOKEN: "123:abc", OMC_ZALO_BOT_HOME_CHANNEL: "c-5" };
     const result = await sendZaloBot({ platform: "x", event: "e", message: "pong", sessionId: "s" } as never, env, fakeFetch);

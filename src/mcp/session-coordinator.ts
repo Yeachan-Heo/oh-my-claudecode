@@ -3,7 +3,8 @@
  * the MCP requests to them. It is a separate server: it is not in the plugin's .mcp.json and not in the MCP registry,
  * so an ordinary session does not pay for its tools.
  *
- * Run it as `omc session-coordinator serve` or as the bundle bridge/session-coordinator-mcp.cjs.
+ * Run it as `omc session-coordinator serve` or as the bundle bridge/session-coordinator-mcp.cjs. The bundle's entry file
+ * (session-coordinator-entry.ts) starts the server; importing this module starts nothing.
  */
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -71,13 +72,4 @@ export async function runSessionCoordinatorServer(): Promise<void> {
  */
 export function isEntryPoint(entryPath: string | undefined, moduleUrl: string): boolean {
   return !!entryPath && isSameEntryRealpath(pathToFileURL(entryPath).href, moduleUrl);
-}
-
-// The bundle runs the server when it is the entry point (argv[1]); importing the module (the CLI, the tests) does not.
-const entryPoint = process.argv[1];
-if (isEntryPoint(entryPoint, import.meta.url) && process.env.NODE_ENV !== 'test') {
-  runSessionCoordinatorServer().catch((error) => {
-    console.error('Failed to start session coordinator:', error);
-    process.exit(1);
-  });
 }

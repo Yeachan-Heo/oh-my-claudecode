@@ -155,7 +155,8 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     connectMode: 'tcp',
     fileTypes: ['.go'],
     rootMarkers: ['go.mod', 'go.sum', 'go.work'],
-    launchDefaults: { mode: 'debug', stopOnEntry: true },
+    // Delve writes program output to its own stdio unless outputMode is remote; the client never reads that stdio.
+    launchDefaults: { mode: 'debug', stopOnEntry: true, outputMode: 'remote' },
     attachDefaults: { mode: 'local' },
     acceptsDirectoryProgram: true,
     skipAttachRequest: false,

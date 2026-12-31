@@ -53,7 +53,7 @@ import {
 } from '../channel-lease.js';
 import {
   authenticationResult,
-  bodyText,
+  bodyTextOf,
   decodeHeaderWords,
   dropReason,
   type EmailEnvelope,
@@ -61,7 +61,7 @@ import {
   messageIdOf,
   parseEnvelopeList,
   parseItemErrors,
-  parseMessage,
+  parseRawMessage,
   replyMessage,
   replySubject,
   senderAddress,
@@ -155,13 +155,20 @@ export class HimalayaPartial extends Error {
   }
 }
 
-/** Runs himalaya with the arguments as a list, without a shell, and writes `stdin` to it when given. */
-export function runHimalaya(args: readonly string[], stdin?: string): Promise<string> {
+/**
+ * Runs himalaya with the arguments as a list, without a shell, and writes `stdin` to it when given. Its output is decoded
+ * as `encoding`: utf8 for text, latin1 for a raw mail, where each byte stays one char.
+ */
+export function runHimalaya(
+  args: readonly string[],
+  stdin?: string,
+  encoding: BufferEncoding = 'utf8',
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       'himalaya',
       [...args],
-      { encoding: 'utf8', maxBuffer: HIMALAYA_MAX_BYTES, timeout: HIMALAYA_TIMEOUT_MS },
+      { encoding, maxBuffer: HIMALAYA_MAX_BYTES, timeout: HIMALAYA_TIMEOUT_MS },
       (error, stdout, stderr) => {
         if (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -187,7 +194,7 @@ export function runHimalaya(args: readonly string[], stdin?: string): Promise<st
   });
 }
 
-export type HimalayaRunner = (args: readonly string[], stdin?: string) => Promise<string>;
+export type HimalayaRunner = (args: readonly string[], stdin?: string, encoding?: BufferEncoding) => Promise<string>;
 
 export interface MailboxPoll {
   config: EmailConfig;
@@ -395,7 +402,7 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, l
  * sent by the first poll. A failed read throws ReadFailed.
  */
 async function headerDateMs(poll: MailboxPoll, id: number): Promise<number | undefined> {
-  const value = headerValue(parseMessage(await readMessage(poll, id)).headers, 'date');
+  const value = headerValue(parseRawMessage(await readMessage(poll, id)).headers, 'date');
   const ms = value === undefined ? Number.NaN : Date.parse(value);
   if (Number.isNaN(ms)) {
     poll.log(`email ${id} not sent by the first poll: no readable Date header`);
@@ -533,8 +540,7 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
     log(`email ${envelope.id} dropped: sent by the agent itself`);
     return;
   }
-  const raw = await readMessage(poll, envelope.id);
-  const message = parseMessage(raw);
+  const message = parseRawMessage(await readMessage(poll, envelope.id));
   const sender = senderAddress(message.headers);
   const reason = dropReason(message.headers, config.address);
   if (sender === undefined || reason !== undefined) {
@@ -580,7 +586,7 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
     content: (attachments) => {
       const lines = [`From: ${sender}`, `Subject: ${subject}`];
       if (attachments !== undefined) lines.push(`Attachments: ${attachments}`);
-      return `${lines.join('\n')}\n\n${bodyText(raw)}`;
+      return `${lines.join('\n')}\n\n${bodyTextOf(message)}`;
     },
   });
   if (accepted && handledKey !== undefined) recordHandled(handledPath, handledKey);
@@ -637,7 +643,8 @@ async function sendToSession(deps: SessionDeps, mail: SessionMail): Promise<bool
 
 async function readMessage(poll: MailboxPoll, id: number): Promise<string> {
   try {
-    return await poll.run(['message', 'read', String(id), '--raw']);
+    // Latin1: the raw bytes of the mail survive, and the charset of each part decides its text.
+    return await poll.run(['message', 'read', String(id), '--raw'], undefined, 'latin1');
   } catch (error) {
     throw new ReadFailed(errorMessage(error));
   }

@@ -128,8 +128,10 @@ export function readConnectorPlatforms(file: string): ConnectorPlatforms {
     throw new Error(`${file} must be readable only by its owner (mode 0600)`);
   }
   const raw = JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
+  const telegram = raw.telegram as ConnectorPlatforms["telegram"];
   return {
-    telegram: raw.telegram as ConnectorPlatforms["telegram"],
+    // A chat id written without quotes is a JSON number; the reply filters compare text, so it is read as text.
+    telegram: telegram && typeof telegram.chatId === "number" ? { ...telegram, chatId: String(telegram.chatId) } : telegram,
     discord: raw["discord-bot"] as ConnectorPlatforms["discord"],
     slack: raw["slack-bot"] as ConnectorPlatforms["slack"],
   };

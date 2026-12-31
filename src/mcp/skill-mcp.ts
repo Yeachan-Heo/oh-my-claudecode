@@ -14,7 +14,7 @@ import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
@@ -328,8 +328,9 @@ function dropConnection(key: string, client: Client): void {
 }
 
 /**
- * Runs a request on a skill server. A 401 that the SDK could not answer with tokens drops the connection and returns the
- * authorization address, so the user can authorize and the next call starts a fresh connection.
+ * Runs a request on a skill server. A 404 from a streamable HTTP server means its session is gone (the server restarted or
+ * expired it), and a 401 that the SDK could not answer with tokens returns the authorization address. Both drop the
+ * connection, so the next call starts a fresh one.
  */
 async function withServer<T>(skill: string, server: string, request: (client: Client) => Promise<T>): Promise<T> {
   const key = `${skill}:${server}`;
@@ -337,6 +338,10 @@ async function withServer<T>(skill: string, server: string, request: (client: Cl
   try {
     return await request(client);
   } catch (error) {
+    if (error instanceof StreamableHTTPError && error.code === 404) {
+      dropConnection(key, client);
+      throw error;
+    }
     if (!(error instanceof UnauthorizedError)) throw error;
     dropConnection(key, client);
     const config = resolveServer(skill, server);

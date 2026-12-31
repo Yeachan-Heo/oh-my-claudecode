@@ -22,7 +22,7 @@ import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRo
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
-import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
+import { commandAsWritten, unwrapSecretProxy } from './lib/secret-substitute.mjs';
 import { resolveAutoCompactAnchor, resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -2483,8 +2483,9 @@ async function main() {
         let backgroundResult = null;
         let backgroundRead = null;
         if (isBashTool) {
-          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the writes and the test are the inner command's.
-          const command = unwrapSecretProxy(typeof toolInput.command === 'string' ? toolInput.command : '');
+          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`, and a secret read runs before it (`OMC_SECRET_X="$(omc secret get ...)" && {`).
+          // commandAsWritten takes both off, so the writes and the test are the command the model wrote, with its secret markers.
+          const command = commandAsWritten(typeof toolInput.command === 'string' ? toolInput.command : '');
           edit = tddFieldsOfBashWrite(command, directory, await rules());
           if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
             const launchText = tddResponseText(rawResponse, clippedToolOutput);
@@ -2563,13 +2564,16 @@ async function main() {
         const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
         discipline.recordDisciplineEvent(writePath, {
           toolName,
-          command: toolInput?.command,
+          // The command as written, so a rewritten secret read and wrapper do not hide the check (see the TDD guard above).
+          command: commandAsWritten(toolInput?.command),
           filePath: toolInput?.file_path ?? toolInput?.notebook_path,
-          // A Bash check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
-          failed: toolName === 'Bash'
+          input: toolInput?.input,
+          // A Bash or PowerShell check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
+          failed: toolName === 'Bash' || toolName === 'PowerShell'
             ? isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput)
             : structuredWriteFailure === true,
-          background: isBackgroundToolInvocation(toolInput),
+          // A check moved to the background (run_in_background, or a backgroundTaskId in the response) has not passed yet.
+          background: isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string',
         });
       }
     } catch { /* never breaks the hook */ }

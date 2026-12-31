@@ -634,6 +634,14 @@ const RALPH_SESSION_MAX_SECONDS = 2147483;
 const BACKGROUND_LIMIT_MAX = 50;
 
 /**
+ * The other variables that also set a manual switch, after its own. When its own variable is absent or blank, the first of these that is set
+ * to a non-blank value decides the state: spend-admission.mjs spendPolicy takes a USD ceiling when no token ceiling is set.
+ */
+const MANUAL_ALSO_ENV: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
+  ['OMC_SPEND_CEILING_TOKENS', ['OMC_SPEND_CEILING_USD']],
+]);
+
+/**
  * The manual switches whose value decides the state: each rule copies the test its reader makes of the value. A value the reader uses
  * is `on`, one it reads as turned off is `off`, and one it rejects is `custom`. A variable not in this map is on for any value.
  */
@@ -700,13 +708,33 @@ const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new
       return /^[0-9]{1,15}$/.test(trimmed) && Number(trimmed) > 0 ? 'on' : 'custom';
     },
   ],
+  // spend-admission.mjs positiveNumber: trimmed digits with an optional fraction; a number above 0 is the ceiling; any other value is rejected.
+  [
+    'OMC_SPEND_CEILING_USD',
+    (value) => (/^[0-9]+(\.[0-9]+)?$/.test(value.trim()) && Number(value.trim()) > 0 ? 'on' : 'custom'),
+  ],
 ]);
+
+/**
+ * The variable that decides a manual switch: its own when it is set to a non-blank value or to a value that is not text, else the first
+ * of MANUAL_ALSO_ENV that is set to a non-blank value, else its own (absent, or blank, which its rule or the unset default reads).
+ */
+function decidingVariable(env: string, ctx: Ctx): { name: string; found: Lookup } | undefined {
+  const own = ctx.layers.lookup(env);
+  if (own !== undefined && (typeof own.value !== 'string' || own.value.trim() !== '')) return { name: env, found: own };
+  for (const name of MANUAL_ALSO_ENV.get(env) ?? []) {
+    const found = ctx.layers.lookup(name);
+    if (found !== undefined && typeof found.value === 'string' && found.value.trim() !== '') return { name, found };
+  }
+  return own === undefined ? undefined : { name: env, found: own };
+}
 
 function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
   const revision = revisionOf(sw.env === undefined ? undefined : ctx.layers.user(sw.env));
   if (sw.env !== undefined) {
-    const found = ctx.layers.lookup(sw.env);
-    if (found !== undefined) {
+    const deciding = decidingVariable(sw.env, ctx);
+    if (deciding !== undefined) {
+      const { name, found } = deciding;
       if (sw.off !== undefined && found.value === sw.off) {
         return { state: 'off', source: found.source, canToggle: false, howTo: sw.howTo, revision };
       }
@@ -714,7 +742,7 @@ function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
         return { state: 'depends', source: found.source, note: MANUAL_UNREADABLE, canToggle: false, howTo: sw.howTo, revision };
       }
       // A variable of MANUAL_VALUES is read by its value; any other value that is set turns the switch on.
-      const rule = MANUAL_VALUES.get(sw.env);
+      const rule = MANUAL_VALUES.get(name);
       if (rule !== undefined) {
         const verdict = rule(found.value);
         if (verdict === 'depends') {

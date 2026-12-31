@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
 import type { EffectState } from '../features/effect-journal/types.js';
+import { buildAuthHeaders } from './auth.js';
 import { A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
 import type { A2aAgentEntry } from './registry.js';
 import { a2aVersionHeader, rpcMethods, type RpcMethods } from './rpc.js';
@@ -135,16 +136,21 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   };
   const storedTaskId = begun.record.receipt?.receipt_id;
   if (storedTaskId) return readStoredTask(delivery, storedTaskId);
+  // A key that has left intent and may not be sent again answers from the record, before any credential is read.
+  if (begun.record.state !== 'intent' && !declaresMessageIdIdempotency(target.card)) return { status: 'outcome_unknown' };
+  // The credential is built before the claim and before any send. A failure here sends nothing and leaves the intent
+  // record, so the same key sends once the credential works. It is then sent on the first attempt, so a successful send
+  // builds it once.
+  const auth = await buildAuthHeaders(input.agent, delivery.endpoint, env);
   // Scoped to this state dir: two instances that send one key send two messages.
   const messageId = sha256Hex(JSON.stringify([instanceId(input.stateDir), input.idempotencyKey]));
   if (begun.record.state === 'intent') {
     // Nothing has left for the remote agent under an intent record: it is written before the send. This call claims it,
     // and a call that loses the claim does not send.
     if (!claimIntent(delivery)) return { status: 'outcome_unknown' };
-    return sendMessage(delivery, messageId, input.message, input.contextId, true);
+    return sendMessage(delivery, messageId, input.message, input.contextId, true, auth);
   }
-  if (begun.status === 'existing' && !declaresMessageIdIdempotency(target.card)) return { status: 'outcome_unknown' };
-  return sendMessage(delivery, messageId, input.message, input.contextId, false);
+  return sendMessage(delivery, messageId, input.message, input.contextId, false, auth);
 }
 
 /** The status of the task stored under a key, read from the remote agent. Never sends the message. */
@@ -181,6 +187,8 @@ async function storedTask(input: StoredDeliveryInput): Promise<StoredTask> {
   const record = readEffectRecord(input.stateDir, scope, input.idempotencyKey);
   if (!record) return { status: 'not_found' };
   if (record.state === 'rejected') return { status: 'failed' };
+  // An intent record is written before the claim: nothing has been sent under it.
+  if (record.state === 'intent') return { status: 'not_found' };
   const taskId = record.receipt?.receipt_id;
   if (!taskId) return { status: 'outcome_unknown' };
   const delivery: Delivery = {
@@ -252,7 +260,7 @@ function jsonRpcInterface(card: Record<string, unknown>): Record<string, unknown
 
 /**
  * One send. `fresh` is true when this call holds the record in intent, so no earlier call has dispatched the key; only a
- * fresh send may settle the key as rejected.
+ * fresh send may settle the key as rejected. `auth` is the credential built for this send, sent on its first attempt.
  */
 async function sendMessage(
   delivery: Delivery,
@@ -260,10 +268,11 @@ async function sendMessage(
   text: string,
   contextId: string | undefined,
   fresh: boolean,
+  auth: Record<string, string>,
 ): Promise<DeliverResult> {
   let envelope: RpcEnvelope;
   try {
-    envelope = await rpcCall(delivery, delivery.methods.send, messageParams(delivery.methods, text, messageId, contextId));
+    envelope = await rpcCall(delivery, delivery.methods.send, messageParams(delivery.methods, text, messageId, contextId), auth);
   } catch (error) {
     if (error instanceof A2aRefusal) return { status: error.code };
     markOutcomeUnknown(delivery);
@@ -366,8 +375,16 @@ function advance(delivery: Delivery, from: EffectState, to: EffectState): void {
   }
 }
 
-/** One JSON-RPC call through the authenticated send. Throws on transport errors and non-2xx answers. */
-async function rpcCall(delivery: Delivery, method: string, params: Record<string, unknown>): Promise<RpcEnvelope> {
+/**
+ * One JSON-RPC call through the authenticated send. `prebuiltAuth` is the credential built for this call, if any. Throws on
+ * transport errors and non-2xx answers.
+ */
+async function rpcCall(
+  delivery: Delivery,
+  method: string,
+  params: Record<string, unknown>,
+  prebuiltAuth?: Record<string, string>,
+): Promise<RpcEnvelope> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (delivery.a2aVersion !== undefined) headers['A2A-Version'] = delivery.a2aVersion;
   const response = await fetchWithAuthRetry(
@@ -379,6 +396,8 @@ async function rpcCall(delivery: Delivery, method: string, params: Record<string
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     },
     delivery.env,
+    true,
+    prebuiltAuth,
   );
   if (!response.ok) {
     await response.body?.cancel();

@@ -4,7 +4,7 @@
  * From domain. The Authentication-Results header of the pinned authserv-id gives asserted. Anything else is unverified.
  * Reply-To, the display name and a header written by the sender never count.
  */
-import { addressOf, authenticationResult, headerValue, parseMessage, type EmailHeader } from '../mcp/sources/email-message.js';
+import { addressOf, authenticationResult, headerValue, parseRawMessage, type EmailHeader } from '../mcp/sources/email-message.js';
 
 export type TrustLevel = 'unverified' | 'asserted' | 'verified';
 
@@ -55,12 +55,12 @@ export type AdmitResult =
   | { admitted: false; reason: AdmitRejection; level?: TrustLevel };
 
 /**
- * Decides whether one raw message may start a run. Checks run from the cheap ones to the network one: a message that
- * fails the sender gate never reaches mailauth.
+ * Decides whether one raw message may start a run. `raw` is the mail as bytes, one char per byte, so mailauth gets the bytes
+ * that arrived. Checks run from the cheap ones to the network one: a message that fails the sender gate never reaches mailauth.
  */
 export async function admitMail(raw: string, cfg: AdmitConfig, nowMs: number): Promise<AdmitResult> {
   if (cfg.allowedSenders.length === 0) return { admitted: false, reason: 'account-disabled' };
-  const message = parseMessage(raw);
+  const message = parseRawMessage(raw);
   const from = message.headers.filter((header) => header.name === 'from');
   const sender = from.length === 1 ? singleAddress(from[0].value) : undefined;
   if (sender === undefined) return { admitted: false, reason: 'invalid-from' };
@@ -148,7 +148,7 @@ async function dmarcResult(raw: string, load: MailauthLoader): Promise<'pass' | 
     if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return 'missing';
     throw error;
   }
-  const result = await mailauth.authenticate(raw, { disableArc: true, disableBimi: true });
+  const result = await mailauth.authenticate(Buffer.from(raw, 'latin1'), { disableArc: true, disableBimi: true });
   if (result.dmarc !== false && result.dmarc.status.result === 'pass') return 'pass';
   const dmarcTemporary = result.dmarc !== false && result.dmarc.status.result === 'temperror';
   if (dmarcTemporary || dkimStatuses(result).includes('temperror')) return 'temperror';
