@@ -250,6 +250,13 @@ export const guide: GuideFile = {
       after: 'The problem\'s text goes to chat apps set up for notifications and switched on in that session, for example with OMC_TELEGRAM=1; otherwise it stays in the project. OMC sends a reminder only when a session starts, and at most twice per problem. omc escalate itself also works while this is off.',
       with: [],
     },
+    resources: {
+      does: 'Adds the command omc resources. It prints one row for each Claude Code session and team worker on this computer, with its memory, CPU use, process count and folder, the largest first. It only reads the process table, so no program is stopped.',
+      when: 'A session or a team worker feels slow, and you want to see which one uses the memory or the CPU before you stop anything.',
+      example: 'omc resources prints the table. omc resources --json prints the whole report as JSON for a script; both need OMC_RESOURCES=1 in the shell.',
+      after: 'Read-only, and a detached program is not listed. It runs on Linux and macOS only; on Windows it says so and exits with code 2. CPU is measured over half a second, so it is a snapshot. A worker whose process cannot be confirmed is listed with unknown values.',
+      with: [],
+    },
   },
   options: {
     OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS: 'Without it a session is ended after two hours (7200 seconds), and the whole loop stops with an error. Raise it if one round of your task takes longer, or lower it to limit the cost. 0 means no limit.',

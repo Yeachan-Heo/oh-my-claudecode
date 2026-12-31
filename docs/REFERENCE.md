@@ -406,6 +406,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_MAX_SIBLING_SESSIONS` | `8` | Maximum concurrent OMC sessions; checked only when this variable is set, and it then also counts the directories of ended sessions. Setting it alone selects `warn`. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_SKILL_STRICT_FUZZY`   | _(unset)_            | Set to `1` to make learned-skill fuzzy triggers (`matching: fuzzy`) stricter: a prompt word counts as a fragment of a trigger only when it has 4+ characters (bridge) or 3+ characters, is not a common word such as `the` or `for`, and is a prefix of the trigger or at least half its length (matcher). Off by default, so `a` or `the` can still match inside a longer trigger. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
+| `OMC_RESOURCES` | _(unset)_ | Set to `1` to register `omc resources`, which lists the memory and CPU of the Claude sessions and team workers on this computer. Unset, the command does not exist. See [Resource use](#resource-use-omc-resources). |
 | `OMC_MEMORY_MODE` | _(unset)_ | Memory mode of the observer and of the autonomous memory, for example `code--pl` (`code`, `knowledge`, the `--chill` variant, and a language code as a suffix). Unset keeps the observer as it is. A project file `.omc/memory-mode.json` (`{"mode": "..."}`) wins over it. `omc memory mode` shows the active mode and `omc memory mode list` lists the modes; a broken choice is logged to `memory/modes.log` under the OMC state root. |
 | `OMC_ONBOARDING` | _(unset)_ | Set to `1` to show the first-run onboarding checklist at the start of a top-level session (startup only; not in team workers, subagents or headless runs). The checklist is `onboarding.md` in `<config>/.omc`, where `<config>` is the Claude config folder; it is removed and `onboarding.done` is written there once every item is marked. |
 | `OMC_TEAM_STRICT_MANIFEST_READ` | _(unset)_ | Set to `1` to make team config reads reject a corrupt or unreadable `manifest.json` even when `config.json` is revisioned. Unset: a revisioned config is returned and the manifest is ignored. |
@@ -3163,6 +3164,7 @@ OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command 
 omc team status <team-name>          # Inspect a running team job
 omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
 omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team
+OMC_RESOURCES=1 omc resources [--json]   # Memory and CPU of the Claude sessions and team workers on this computer (read-only)
 omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)
 OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: that DISPLAY is set; the X server is not probed)
 tail -20 .omc/state/agent-replay-*.jsonl
@@ -3178,6 +3180,30 @@ OMC_TEAM_HISTORY=1 omc team shutdown fix-login   # the shutdown writes the recor
 omc team list --all                               # open teams, then every closed team of this project
 omc team show fix-login --json                    # one team as JSON
 ```
+
+### Resource use (`omc resources`)
+
+`omc resources` lists the memory and CPU of the Claude Code sessions and team workers on this computer. It is registered only when `OMC_RESOURCES=1` is set; otherwise the command does not exist. It is read-only: nothing is signalled, and detached programs are not listed.
+
+```bash
+OMC_RESOURCES=1 omc resources           # table, largest memory first
+OMC_RESOURCES=1 omc resources --json    # the whole report as JSON
+```
+
+The table has one row per Claude session or team worker. Its columns:
+
+- `MEMORY`: resident size of the process tree in MB (1 MB is 1024 kB), rounded; `unknown` when not confirmed.
+- `CPU`: percent of one core over a 0.5 second sample; `unknown` when it cannot be measured.
+- `PROCESSES`: number of processes in the tree; `unknown` when not confirmed.
+- `AGENT`: `session <name or session id>` for a Claude session, or `<team>/<worker> (<provider>)` for a team worker. A worker whose launch process cannot be confirmed (none recorded, or its start identity no longer matches) shows `[process not confirmed]` and no memory.
+- `TASK`: subject of the in-progress task the worker owns; `-` when there is none, and always `-` for a session.
+- `DIRECTORY`: worktree, working directory or team directory of a worker; working directory of a session; `-` when there is none.
+
+Rows are sorted by memory, then CPU; unconfirmed rows come last. A session that runs under a worker's process is counted in that worker's row and is not listed again. Control characters in names, paths and task subjects are printed as spaces. The table ends with `note: Claude sessions could not be listed` when the sessions cannot be listed, then a footer about how memory and CPU are counted. With no agents it prints `no Claude sessions or team workers found`.
+
+`--json` prints the report: `rows` (each with `pid`, `agent`, `task`, `directory`, `processes`, `rssKb` in kB, `cpuPercent` and, for an unconfirmed worker, `reason`), `sessionsError` (`null` when the sessions were listed) and `processTableAvailable`. An unconfirmed row has `null` for `pid`, `processes`, `rssKb` and `cpuPercent`.
+
+Exit codes: 0 when the report is printed; 1 when the process table cannot be read (the text form prints `omc resources: cannot read the process table`; `--json` still prints the report, with `processTableAvailable: false` and no rows); 2 on Windows, which prints `omc resources needs Linux or macOS` and reads nothing, with or without `--json`.
 
 ### Grade Sessions
 

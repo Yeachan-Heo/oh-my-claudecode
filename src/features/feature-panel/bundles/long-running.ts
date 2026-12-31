@@ -351,4 +351,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'Needs only your own script when the output stays in a file; for messages, connect a chat.',
   },
+  {
+    feature: 'resources',
+    kind: 'ONE_COMMAND',
+    reason: 'One command that prints the memory and CPU of each session and worker; it changes nothing.',
+  },
 ];

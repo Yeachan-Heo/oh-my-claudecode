@@ -2098,6 +2098,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_REVIEW_APPROACH_ROUNDS",
       "class": "internal"
     },

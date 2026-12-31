@@ -297,6 +297,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'FINALIZE',
     'CHANGE_WINDOW',
     'CRON',
+    'RESOURCES',
     'KEEP_AWAKE',
     'REPORT_STUCK',
     'REPORT_METRIC',
