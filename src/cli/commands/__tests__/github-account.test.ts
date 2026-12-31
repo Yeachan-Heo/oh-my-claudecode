@@ -5,11 +5,18 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { teamOmcRoot } from '../../../team/state-paths.js';
 import { githubAccountClearCommand, githubAccountSetCommand, githubAccountShowCommand } from '../github-account.js';
+
+// homedir() is replaced only when a test sets it: on POSIX it equals $HOME by default, so a test needs another value to tell them apart.
+const osMock = vi.hoisted(() => ({ homedir: undefined as string | undefined }));
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  return { ...actual, homedir: () => osMock.homedir ?? actual.homedir() };
+});
 
 const FAKE_GH = `#!/bin/sh
 if [ -n "\${FAKE_GH_LOG:-}" ]; then echo "$*" >> "\${FAKE_GH_LOG}"; fi
@@ -22,10 +29,15 @@ if { [ "$user" = "work" ] || [ "$user" = "alice" ]; } && [ -z "$FAKE_GH_REFUSE" 
 exit 1
 `;
 
-// Stands in for git: a probe of the omc keys (--get-regexp) fails while FAKE_GIT_FAIL is set; every other call runs the real git.
+// Stands in for git: a probe of the omc keys (--get-regexp) fails while FAKE_GIT_FAIL is set, and an --unset-all of the key named in
+// FAKE_GIT_FAIL_UNSET fails; every other call runs the real git.
 const fakeGit = (realGit: string): string => `#!/bin/sh
 case " $* " in
   *" --get-regexp "*) if [ -n "$FAKE_GIT_FAIL" ]; then echo 'fatal: simulated failure' >&2; exit 2; fi ;;
+  *" --unset-all "*)
+    if [ -n "\${FAKE_GIT_FAIL_UNSET:-}" ]; then
+      case "$*" in *"\${FAKE_GIT_FAIL_UNSET}"*) echo 'fatal: simulated failure' >&2; exit 2 ;; esac
+    fi ;;
 esac
 exec '${realGit}' "$@"
 `;
@@ -52,6 +64,7 @@ const ENV_NAMES = [
   'FAKE_GH_VERSION',
   'FAKE_GH_LOG',
   'FAKE_GIT_FAIL',
+  'FAKE_GIT_FAIL_UNSET',
   'NETRC',
 ];
 
@@ -139,7 +152,9 @@ beforeEach(() => {
   delete process.env.FAKE_GH_VERSION;
   delete process.env.FAKE_GH_LOG;
   delete process.env.FAKE_GIT_FAIL;
+  delete process.env.FAKE_GIT_FAIL_UNSET;
   delete process.env.NETRC;
+  osMock.homedir = undefined;
 
   repo = join(root, 'repo');
   mkdirSync(repo);
@@ -158,6 +173,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  osMock.homedir = undefined;
   for (const name of ENV_NAMES) {
     if (saved[name] === undefined) delete process.env[name];
     else process.env[name] = saved[name];
@@ -544,6 +560,49 @@ describe.skipIf(WINDOWS)('a netrc entry or an Authorization header that bypasses
     expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
   });
 
+  it('ignores a netrc line that is commented out', async () => {
+    writeNetrc('# machine github.com login alice password tok-netrc\n  # default login alice password tok-netrc\n');
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+  });
+
+  it.each([
+    ['upper-case keywords', 'Machine GitHub.com Login alice Password tok-netrc\n'],
+    ['a quoted machine name', 'machine "github.com" login alice password tok-netrc\n'],
+    ['an upper-case default entry', 'DEFAULT login alice password tok-netrc\n'],
+  ])('refuses a netrc entry written with %s, without printing its password', async (_name, text) => {
+    const file = writeNetrc(text);
+    const before = localConfig();
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(file);
+    expect(err.join('\n')).not.toContain('tok-netrc');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('reads the netrc in the OS home directory when $HOME is another directory', async () => {
+    const osHome = join(root, 'os-home');
+    mkdirSync(osHome);
+    const file = join(osHome, '.netrc');
+    writeFileSync(file, 'machine github.com login alice password tok-netrc\n');
+    osMock.homedir = osHome;
+    const before = localConfig();
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(`${file} has a login for github.com`);
+    expect(err.join('\n')).not.toContain('tok-netrc');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('reads $HOME/.netrc when the OS home directory is another directory', async () => {
+    const file = writeNetrc('machine github.com login alice password tok-netrc\n');
+    osMock.homedir = join(root, 'os-home');
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(`${file} has a login for github.com`);
+    expect(err.join('\n')).not.toContain('tok-netrc');
+  });
+
   it('refuses set for an Authorization http.extraheader of the host, naming the origin and no value', async () => {
     gitIn(repo, ['config', '--local', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
     const before = localConfig();
@@ -567,6 +626,46 @@ describe.skipIf(WINDOWS)('a netrc entry or an Authorization header that bypasses
     gitIn(repo, ['config', '--local', 'http.https://gitlab.com/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
 
     expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+  });
+
+  it.each([
+    ['an unscoped', 'http.extraheader'],
+    ['a host-scoped', 'http.https://github.com/.extraheader'],
+  ])('accepts set when %s empty http.extraheader after an unscoped Authorization header clears it', async (_name, key) => {
+    writeFileSync(globalConfig, '[http]\n\textraheader = AUTHORIZATION: basic c2VjcmV0\n');
+    gitIn(repo, ['config', '--local', key, '']);
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+  });
+
+  it.each([
+    ['an unscoped empty http.extraheader', 'http.extraheader'],
+    ['an empty http.extraheader of another host', 'http.https://gitlab.com/.extraheader'],
+  ])('refuses set when %s comes after a host-scoped Authorization header', async (_name, key) => {
+    gitIn(repo, ['config', '--local', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
+    gitIn(repo, ['config', '--local', key, '']);
+    const before = localConfig();
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain('file:.git/config sets an Authorization http.extraheader that git sends to github.com');
+    expect(err.join('\n')).not.toContain('c2VjcmV0');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('refuses set for an Authorization http.extraheader scoped with a wildcard host that covers the host', async () => {
+    gitIn(repo, ['config', '--local', 'http.https://*.firma.example/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
+    const before = localConfig();
+
+    expect(await githubAccountSetCommand('work', 'git.firma.example', repo)).toBe(1);
+    expect(err.join('\n')).toContain('sets an Authorization http.extraheader that git sends to git.firma.example');
+    expect(err.join('\n')).not.toContain('c2VjcmV0');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('accepts an Authorization http.extraheader scoped with a wildcard host of another domain', async () => {
+    gitIn(repo, ['config', '--local', 'http.https://*.other.example/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
+
+    expect(await githubAccountSetCommand('work', 'git.firma.example', repo)).toBe(0);
   });
 
   it('refuses show for a netrc login of the host written after set, without printing it', async () => {
@@ -624,6 +723,38 @@ describe.skipIf(WINDOWS)('the git settings that show checks', () => {
 
     expect(await githubAccountShowCommand({ json: false }, repo)).toBe(1);
     expect(err.join('\n')).toContain('omc github-account set work --host github.com');
+  });
+
+  it('refuses show when an empty value comes after the OMC helper, since git would clear the helper', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '']);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '!mine']);
+    out = [];
+
+    expect(await githubAccountShowCommand({ json: false }, repo)).toBe(1);
+    expect(err.join('\n')).toContain('omc github-account set work --host github.com');
+    expect(out).toEqual([]);
+  });
+});
+
+describe.skipIf(WINDOWS)('a failed undo keeps the earlier values out of the messages', () => {
+  it('names the keys and a 0600 file in the git directory, and prints no value', async () => {
+    gitIn(repo, ['config', '--local', '--add', 'url.https://github.com/.pushInsteadOf', 'https://user:tok-secret@example.com/']);
+    setRemote('origin', 'https://user@github.com/o/r.git');
+    process.env.FAKE_GIT_FAIL_UNSET = 'url.https://github.com/.pushInsteadOf';
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    const message = err.join('\n');
+    expect(message).toContain('These keys are not restored: url.https://github.com/.pushInsteadOf.');
+    expect(message).not.toContain('tok-secret');
+
+    const files = readdirSync(join(repo, '.git')).filter((name) => /^omc-github-account-.*\.json$/.test(name));
+    expect(files).toHaveLength(1);
+    expect(message).toContain(files[0]);
+    expect(statSync(join(repo, '.git', files[0])).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(join(repo, '.git', files[0]), 'utf8'))).toEqual({
+      'url.https://github.com/.pushInsteadOf': ['https://user:tok-secret@example.com/'],
+    });
   });
 });
 

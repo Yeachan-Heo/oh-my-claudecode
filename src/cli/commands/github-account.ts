@@ -4,7 +4,8 @@
  * start (scripts/lib/github-account.mjs); a credential helper and pushInsteadOf rules send git push over HTTPS with it.
  * Each write is undone when a later check fails, and only values this command wrote are ever removed.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -106,10 +107,10 @@ function ownedHelperFlags(values: string[]): boolean[] {
   return values.map((value, i) => isOmcHelper(value) || (value === '' && i + 1 < values.length && isOmcHelper(values[i + 1])));
 }
 
-/** The key holds the empty reset directly followed by this account's helper, the way set writes it. */
+/** The key holds the empty reset directly followed by this account's helper, the way set writes it, and no empty value after the helper: that would clear it. */
 function helperSet(values: string[], account: GithubAccount): boolean {
   const index = values.indexOf(helperValue(account));
-  return index > 0 && values[index - 1] === '';
+  return index > 0 && values[index - 1] === '' && !values.slice(index + 1).includes('');
 }
 
 function git(cwd: string, args: string[]): Promise<BoundedResult> {
@@ -193,16 +194,37 @@ async function restore(cwd: string, before: Snapshot): Promise<Unrestored[]> {
   return unrestored;
 }
 
-/** Restores the snapshot after a failed command. When some keys cannot be restored, the message gives their earlier values, one per line. */
+/**
+ * Writes the earlier values of keys that could not be restored to a new file in the git directory, readable by its owner only.
+ * Returns the path, or null when the file cannot be written.
+ */
+async function saveOldValues(cwd: string, unrestored: Unrestored[]): Promise<string | null> {
+  try {
+    const gitDir = (await gitOk(cwd, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
+    const file = join(gitDir, `omc-github-account-${randomUUID()}.json`);
+    const values = Object.fromEntries(unrestored.map(({ key, values: earlier }) => [key, earlier]));
+    writeFileSync(file, `${JSON.stringify(values, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    chmodSync(file, 0o600);
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Restores the snapshot after a failed command. When some keys cannot be restored, their earlier values go to a file in the git directory.
+ * The message names the keys and that file; it never prints a value.
+ */
 async function rollback(cwd: string, before: Snapshot, reason: string): Promise<number> {
   const unrestored = await restore(cwd, before);
   if (unrestored.length === 0) return fail(`${reason} Nothing was changed.`);
-  const lines = unrestored.flatMap(({ key, values }) =>
-    values.length === 0 ? [`  ${key}: not set`] : values.map((value) => `  ${key}: ${value}`),
-  );
-  return fail(
-    `${reason} Restoring the config also failed (${unrestored[0].error}). These keys are not restored; their earlier values are:\n${lines.join('\n')}`,
-  );
+  const keys = unrestored.map(({ key }) => key).join(', ');
+  const file = await saveOldValues(cwd, unrestored);
+  const where =
+    file === null
+      ? 'Their earlier values could not be saved to a file either.'
+      : `Their earlier values are in ${file} (mode 0600 where the system supports it). Restore them from there and delete the file.`;
+  return fail(`${reason} Restoring the config also failed (${unrestored[0].error}). These keys are not restored: ${keys}. ${where}`);
 }
 
 /** Whether a team config.json has a pr_flow_base_branch. A file that cannot be read as JSON is named in the error. */
@@ -251,16 +273,24 @@ async function tokenProblem(account: GithubAccount): Promise<string | null> {
   return null;
 }
 
-/** The netrc files git can read through curl: $NETRC, ~/.netrc, and ~/_netrc on Windows. A file that cannot be read has no entries. */
-function netrcFiles(): string[] {
-  const home = homedir();
-  const files = [join(home, '.netrc')];
-  if (process.platform === 'win32') files.push(join(home, '_netrc'));
-  if (process.env.NETRC) files.push(process.env.NETRC);
-  return files;
+/** The home directories git may read netrc files from: $HOME, on Windows also %HOMEDRIVE%%HOMEPATH%, and the OS home directory. */
+function netrcHomes(): string[] {
+  const homes = [process.env.HOME];
+  const { HOMEDRIVE, HOMEPATH } = process.env;
+  if (process.platform === 'win32' && HOMEDRIVE && HOMEPATH) homes.push(HOMEDRIVE + HOMEPATH);
+  homes.push(homedir());
+  return homes.filter((home): home is string => home !== undefined && home !== '');
 }
 
-/** The machine names of a netrc text in lower case, and 'default' for a default entry. Logins, passwords and macro bodies are skipped. */
+/** The netrc files git can read through curl: $NETRC, and .netrc (and _netrc on Windows) in each netrc home. A file that cannot be read has no entries. */
+function netrcFiles(): string[] {
+  const names = process.platform === 'win32' ? ['.netrc', '_netrc'] : ['.netrc'];
+  const files = netrcHomes().flatMap((home) => names.map((name) => join(home, name)));
+  if (process.env.NETRC) files.push(process.env.NETRC);
+  return [...new Set(files)];
+}
+
+/** The machine names of a netrc text in lower case, and 'default' for a default entry. Comments, logins, passwords and macro bodies are skipped. Keywords and names are read as curl reads them. */
 function netrcNames(text: string): string[] {
   const tokens: string[] = [];
   let inMacro = false;
@@ -270,19 +300,22 @@ function netrcNames(text: string): string[] {
       if (line.trim() === '') inMacro = false;
       continue;
     }
+    // A line whose first non-blank character is '#' is a comment.
+    if (line.trimStart().startsWith('#')) continue;
     const words = line.split(/\s+/).filter((word) => word !== '');
-    const macro = words.indexOf('macdef');
+    const macro = words.findIndex((word) => word.toLowerCase() === 'macdef');
     tokens.push(...(macro === -1 ? words : words.slice(0, macro)));
     if (macro !== -1) inMacro = true;
   }
   const names: string[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
-    if (tokens[i] === 'default') {
+    const keyword = tokens[i].toLowerCase();
+    if (keyword === 'default') {
       names.push('default');
-    } else if (tokens[i] === 'machine' && i + 1 < tokens.length) {
+    } else if (keyword === 'machine' && i + 1 < tokens.length) {
       i += 1;
-      names.push(tokens[i].toLowerCase());
-    } else if (tokens[i] === 'login' || tokens[i] === 'password' || tokens[i] === 'account') {
+      names.push(tokens[i].replace(/^"(.*)"$/, '$1').toLowerCase());
+    } else if (keyword === 'login' || keyword === 'password' || keyword === 'account') {
       i += 1;
     }
   }
@@ -308,19 +341,27 @@ function netrcProblem(host: string): string | null {
   return null;
 }
 
-/** An http.<url> scope may reach the host when it is unscoped, or its URL names the host. A scope that is not a URL counts as reaching it. */
+/**
+ * An http.<url> scope may reach the host when it is unscoped, or its URL names the host; a '*' label matches one label, as in git's urlmatch.
+ * A scope that is not a URL counts as reaching it.
+ */
 function headerReaches(scope: string, host: string): boolean {
   if (scope === '') return true;
+  let scopeHost: string;
   try {
-    return new URL(scope).hostname.toLowerCase() === host;
+    scopeHost = new URL(scope).hostname.toLowerCase();
   } catch {
     return true;
   }
+  const labels = host.split('.');
+  const pattern = scopeHost.split('.');
+  return pattern.length === labels.length && pattern.every((label, i) => label === '*' || label === labels[i]);
 }
 
 /**
  * Why git may send an Authorization header of another account to the host, or null. The origin of the entry is named; its value never is.
- * git sends every matching http.extraheader, so each entry is checked, not only the most specific one.
+ * git reads the entries in order. An empty value clears the headers of its own scope and of the unscoped ones, so only the Authorization
+ * headers still set after such a reset count. Each entry is checked, not only the most specific one.
  */
 async function extraHeaderProblem(cwd: string, host: string): Promise<string | null> {
   const result = await git(cwd, ['config', '--show-origin', '--null', '--get-regexp', '^http\\.(.+\\.)?extraheader$']);
@@ -328,18 +369,24 @@ async function extraHeaderProblem(cwd: string, host: string): Promise<string | n
   if (result.timedOut || result.code !== 0) throw new Error(`git config --get-regexp http.extraheader failed: ${result.stderr.trim()}`);
   // Each entry is origin NUL key NL value NUL.
   const parts = result.stdout.split('\0');
+  let live: { origin: string; scope: string }[] = [];
   for (let i = 0; i + 1 < parts.length; i += 2) {
+    const origin = parts[i];
     const entry = parts[i + 1];
     const eol = entry.indexOf('\n');
     if (eol === -1) continue;
     const key = entry.slice(0, eol);
     const value = entry.slice(eol + 1);
     const scope = key.slice('http.'.length, -'.extraheader'.length);
-    if (AUTH_HEADER.test(value) && headerReaches(scope, host)) {
-      return `${parts[i]} sets an Authorization http.extraheader that git sends to ${host}, so git may use another account there. Remove it, or leave this project on its own account.`;
+    if (!headerReaches(scope, host)) continue;
+    if (value === '') {
+      live = live.filter((header) => header.scope !== '' && header.scope !== scope);
+    } else if (AUTH_HEADER.test(value)) {
+      live.push({ origin, scope });
     }
   }
-  return null;
+  if (live.length === 0) return null;
+  return `${live[0].origin} sets an Authorization http.extraheader that git sends to ${host}, so git may use another account there. Remove it, or leave this project on its own account.`;
 }
 
 /** Why git may send another account's credentials to the host without the helper: a netrc entry or an Authorization header; null when neither. */
