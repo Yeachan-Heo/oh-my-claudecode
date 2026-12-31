@@ -338,18 +338,28 @@ function restartNote(record: Record<string, unknown> | null, daemon: string, res
 }
 
 /**
+ * The restart line for event-watch. The switch OMC_EVENT_WATCH=1 is part of each command, in the syntax of `platform`: a
+ * command without it stops with "is off", so a copied restart would fail. `rules` is the record's mode: 'only' restarts a
+ * rules-only watcher with its own flag.
+ */
+function eventWatchRestart(rules: unknown, platform: NodeJS.Platform): string {
+  const start = rules === 'only' ? 'start --rules-only' : 'start with the same options';
+  if (platform !== 'win32') {
+    return `OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch ${start}`;
+  }
+  return `in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, then set "OMC_EVENT_WATCH=1" && omc event-watch ${start}; in PowerShell: $env:OMC_EVENT_WATCH='1'; omc event-watch stop, then $env:OMC_EVENT_WATCH='1'; omc event-watch ${start}`;
+}
+
+/**
  * One sentence per live background daemon whose record has no version field, so it still runs code from before the handoff
- * and needs a manual restart; empty when none does. Both callers (the CLI update and session start) call this only with
- * OMC_DAEMON_HANDOFF=1.
+ * and needs a manual restart; empty when none does. Empty unless OMC_DAEMON_HANDOFF=1.
  */
 export function unversionedDaemons(): string[] {
+  if (!handoffOn(process.env)) return [];
+  const eventWatchRecord = jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json'));
   return [
     restartNote(jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')), 'omc wait', 'omc wait --stop, then omc wait --start'),
-    restartNote(
-      jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json')),
-      'omc event-watch',
-      'omc event-watch stop, then omc event-watch start with the same options',
-    ),
+    restartNote(eventWatchRecord, 'omc event-watch', eventWatchRestart(eventWatchRecord?.rules, process.platform)),
     restartNote(
       jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')),
       'omc pr-watch daemon',

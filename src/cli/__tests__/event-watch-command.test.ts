@@ -1,13 +1,21 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ruleRunsFile } from '../../features/event-rules/journal.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from '../../features/event-watch/paths.js';
 import { startSubscription } from '../../features/event-watch/websocket.js';
+import { isProcessAlive, stopBackground } from '../../features/event-watch/daemon.js';
 import { runEventWatch, type EventWatchOptions } from '../commands/event-watch.js';
 import type { NotificationConfig } from '../../notifications/types.js';
+
+// A stop whose write fails is simulated by the test; the other functions of the daemon run as they are.
+vi.mock('../../features/event-watch/daemon.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../features/event-watch/daemon.js')>();
+  return { ...actual, stopBackground: vi.fn(actual.stopBackground), isProcessAlive: vi.fn(actual.isProcessAlive) };
+});
 
 // The notification config is read from .omc-config.json at import time; the tests choose it here.
 let notificationConfig: NotificationConfig | null = null;
@@ -39,6 +47,31 @@ function startUnsupportedSubscription(name: string): void {
   );
 }
 
+/** A live rules-only daemon: a child process that the daemon record names, with `rules: 'only'`. */
+function startRulesOnlyDaemon(startedAt: string): ChildProcess {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  if (child.pid === undefined) throw new Error('the rules-only stand-in did not start');
+  mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
+  writeFileSync(eventWatchDaemonFile(), JSON.stringify({ pid: child.pid, startedAt, rules: 'only' }));
+  return child;
+}
+
+/** Writes rule-runs.jsonl with exactly these rows. */
+function writeRuleRuns(rows: object[]): void {
+  mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+  writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+}
+
+/** A `started` row of a rule session at `at`, for the watcher that started at the record's time. */
+function startedRow(run: string, at: string): object {
+  return { type: 'started', at, run, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}`, title: 'Change', sessionId: `s-${run}`, cwd: '/repo', worktree: null, pid: null, start: null };
+}
+
+/** A `copying` row of a rule session at `at`: the copy of its repository is in progress, no process is started yet. */
+function copyingRow(run: string, at: string): object {
+  return { type: 'copying', at, run, watcher: { pid: process.pid, start: null }, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}` };
+}
+
 /** What `omc event-watch status` prints, one entry per console line. */
 async function statusLines(): Promise<string[]> {
   const lines: string[] = [];
@@ -60,12 +93,15 @@ beforeEach(() => {
   execFileSync('git', ['init', '-q', repo]);
   previous = {
     OMC_HOME: process.env.OMC_HOME,
+    CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
     OMC_EVENT_WATCH: process.env.OMC_EVENT_WATCH,
     OMC_TELEGRAM: process.env.OMC_TELEGRAM,
     OMC_WEBHOOK: process.env.OMC_WEBHOOK,
     OMC_NOTIFY: process.env.OMC_NOTIFY,
   };
   process.env.OMC_HOME = join(root, 'omc-home');
+  // start reads the eventWatch section of .omc-config.json from the Claude config dir: keep the user's own file out.
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'claude-config');
   process.env.OMC_TELEGRAM = '1';
   notificationConfig = { enabled: true, telegram: { enabled: true, botToken: 'token', chatId: 'chat' } };
   delete process.env.OMC_EVENT_WATCH;
@@ -117,6 +153,52 @@ describe('omc event-watch command', () => {
       expect(existsSync(eventWatchDaemonFile())).toBe(false);
     } finally {
       child.kill('SIGKILL');
+    }
+  });
+
+  it('stop reports a SIGTERM the system refuses, and keeps the record of the watcher', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date().toISOString());
+    const realKill = process.kill.bind(process);
+    const kill = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
+      if (signal === 'SIGTERM') throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      return realKill(pid, signal);
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('stop', baseOptions())).toBe(1);
+      expect(errors).toHaveBeenCalledWith('kill EPERM');
+      expect(JSON.parse(readFileSync(eventWatchDaemonFile(), 'utf8')).pid).toBe(child.pid);
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      kill.mockRestore();
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a stop whose write fails after the watcher died does not block the start of the full watcher', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 2 * 60 * 60_000).toISOString());
+    writeRuleRuns([startedRow('old', new Date(Date.now() - 90 * 60_000).toISOString())]);
+    // The watcher is killed and its record removed, then the write of its stop fails; the process is gone by then.
+    vi.mocked(stopBackground).mockImplementationOnce(() => {
+      rmSync(eventWatchDaemonFile(), { force: true });
+      throw new Error('event-watch has stopped (pid 1), but could not write the stop of rule run old');
+    });
+    vi.mocked(isProcessAlive).mockReturnValueOnce(false);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(0);
+      expect(errors).toHaveBeenCalledWith('event-watch has stopped (pid 1), but could not write the stop of rule run old');
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
     }
   });
 
@@ -267,5 +349,149 @@ describe('omc event-watch command', () => {
     expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(0);
     expect(spawnFn).toHaveBeenCalledTimes(1);
     rmSync(eventWatchDaemonFile(), { force: true });
+  });
+
+  it('a full watcher replaces a rules-only one: the rules-only process is stopped and the detached start is the only spawn', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date().toISOString());
+    const exited = once(child, 'exit');
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(0);
+      await exited;
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+      expect(spawnFn.mock.calls[0][0]).not.toContain('--rules-only');
+      expect(JSON.parse(readFileSync(eventWatchDaemonFile(), 'utf8')).rules).toBe('with-watch');
+    } finally {
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('refuses to replace a rules-only watcher while its rule session runs: exit 1, no spawn, the watcher keeps running', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    writeRuleRuns([startedRow('r1', new Date(Date.now() - 60_000).toISOString())]);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('A rule session is running'));
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('refuses to replace a rules-only watcher while a rule session is still copying its repository: exit 1, no spawn, the watcher keeps running', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    writeRuleRuns([copyingRow('c1', new Date(Date.now() - 60_000).toISOString())]);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('A rule session is running'));
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a rule session that an earlier watcher left open blocks the replacement while it is within the session limit', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    writeRuleRuns([startedRow('old', new Date(Date.now() - 20 * 60_000).toISOString())]);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('A rule session is running'));
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a rule session that an earlier watcher left open past the session limit does not block the replacement', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    const exited = once(child, 'exit');
+    writeRuleRuns([startedRow('old', new Date(Date.now() - 62 * 60_000).toISOString())]);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(0);
+      await exited;
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+    } finally {
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('the foreground run refuses to replace a rules-only watcher while its rule session runs', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    writeRuleRuns([startedRow('r2', new Date(Date.now() - 60_000).toISOString())]);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch(undefined, baseOptions())).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('A rule session is running'));
+      expect(errors).not.toHaveBeenCalledWith('event-watch is already running');
+      expect(child.exitCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a foreground watcher replaces a rules-only one and runs in this process until its signal handler stops it', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date().toISOString());
+    const exited = once(child, 'exit');
+    const listenersBefore = new Set(process.listeners('SIGTERM'));
+    const run = runEventWatch(undefined, baseOptions());
+    try {
+      await exited;
+      // The watcher runs until a signal. Call only the listeners it added, so the test runner's own listeners stay out of it.
+      await vi.waitFor(() => {
+        expect(JSON.parse(readFileSync(eventWatchDaemonFile(), 'utf8')).rules).toBe('with-watch');
+      });
+      for (const listener of process.listeners('SIGTERM')) {
+        if (!listenersBefore.has(listener)) listener('SIGTERM');
+      }
+      expect(await run).toBe(0);
+      expect(existsSync(eventWatchDaemonFile())).toBe(false);
+    } finally {
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a rules-only start needs no git repository, no tmux and no notification: it runs with --rules-only and only gh is checked', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    delete process.env.OMC_TELEGRAM;
+    notificationConfig = null;
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    try {
+      expect(await runEventWatch('start', baseOptions({ git: [], rulesOnly: true }), { spawn: spawnFn, checkGh: () => undefined })).toBe(0);
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+      expect(spawnFn.mock.calls[0][0]).toContain('--rules-only');
+      expect(spawnFn.mock.calls[0][0]).not.toContain('--git');
+    } finally {
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
   });
 });

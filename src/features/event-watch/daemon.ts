@@ -11,8 +11,20 @@ import {
   serviceUpdate,
   watchSuccessor,
 } from '../../lib/daemon-code.js';
-import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { getProcessStartIdentitySync, killProcessTreeSync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
+import {
+  createJournal,
+  openRuns,
+  RUN_OPEN_LIMIT_MS,
+  type RuleRow,
+  type RuleRun,
+  ruleRunsFile,
+  type RunEnd,
+  settleRun,
+} from '../event-rules/journal.js';
+import { ruleNotice } from '../event-rules/notice.js';
 import { discardGithubHandoff, saveGithubHandoff } from './github.js';
 import { createWatcher, type Watcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
@@ -21,6 +33,10 @@ import { FatalWatchError } from './types.js';
 import type { SubscriptionState } from './websocket.js';
 
 const FOREGROUND_POLL_MS = 1000;
+/** Waits for another `event-watch start` to finish writing its record. */
+const START_LOCK_TIMEOUT_MS = 5000;
+/** How long a stopped daemon may take to exit on Windows; past it the stop is reported as failed. */
+const EXIT_WAIT_MS = 2000;
 /** A background process checks for newer installed code at most this often. */
 const CODE_CHECK_MS = 30_000;
 /** Set on the background process by spawnDetached; runForeground reads it once and removes it from the environment. */
@@ -37,6 +53,8 @@ export interface DaemonRecord {
   processStartIdentity?: string;
   /** omc version the daemon runs; recorded only while OMC_DAEMON_HANDOFF=1. */
   version?: string;
+  /** 'only': the process runs the event rules alone (`--rules-only`); 'with-watch': it also runs the watchers. */
+  rules?: 'only' | 'with-watch';
 }
 
 /** Starts a detached child from argv and returns its pid. */
@@ -48,6 +66,8 @@ interface Observer {
   open: boolean;
   /** Set when this run ends: a stop signal, or a successor that took over. No successor starts after it is set. */
   stopping: boolean;
+  /** The mode this process runs in. A successor is started with the same arguments, and the records keep the mode. */
+  rules: NonNullable<DaemonRecord['rules']>;
 }
 
 /** The detached daemon's stdout and stderr. */
@@ -69,6 +89,7 @@ function readDaemonRecord(): DaemonRecord | null {
     const record: DaemonRecord = { pid: parsed.pid, startedAt: parsed.startedAt };
     if (typeof parsed.processStartIdentity === 'string') record.processStartIdentity = parsed.processStartIdentity;
     if (typeof parsed.version === 'string') record.version = parsed.version;
+    if (parsed.rules === 'only' || parsed.rules === 'with-watch') record.rules = parsed.rules;
     return record;
   } catch {
     return null;
@@ -159,38 +180,86 @@ const defaultSpawn: SpawnFn = (argv) => {
   return pid;
 };
 
-/** Starts the watcher in the background unless a live daemon exists. */
-export function startBackground(argv: string[], spawnFn: SpawnFn = defaultSpawn): { status: 'started' | 'already-running'; pid: number } {
-  const running = runningDaemon();
-  if (running !== null) return { status: 'already-running', pid: running.pid };
-  // A new daemon starts with no subscription states; the states of an earlier run are dropped.
-  rmSync(subscriptionStateFile(), { force: true });
-  const pid = spawnFn(argv);
-  writeDaemonRecord(recordFor(pid));
-  return { status: 'started', pid };
+/**
+ * Starts the watcher in the background unless a live daemon exists. `fields` are added to the record of the new
+ * process. The check and the spawn run under a lock, so two starts at once spawn one process. A new daemon starts with
+ * no subscription states; the states of an earlier run are dropped.
+ */
+export function startBackground(
+  argv: string[],
+  spawnFn: SpawnFn = defaultSpawn,
+  fields: Pick<DaemonRecord, 'rules'> = {},
+): { status: 'started' | 'already-running'; pid: number } {
+  mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
+  return withFileLockSync(
+    lockPathFor(eventWatchDaemonFile()),
+    (): { status: 'started' | 'already-running'; pid: number } => {
+      const running = runningDaemon();
+      if (running !== null) return { status: 'already-running', pid: running.pid };
+      rmSync(subscriptionStateFile(), { force: true });
+      const pid = spawnFn(argv);
+      writeDaemonRecord({ ...recordFor(pid), ...fields });
+      return { status: 'started', pid };
+    },
+    { timeoutMs: START_LOCK_TIMEOUT_MS, retryDelayMs: 10 },
+  );
+}
+
+/** Where the rule journal reports a write it cannot make: the watcher's stderr, which the event-watch log keeps. */
+const journalLog = (line: string): void => console.error(line);
+
+/**
+ * True while a rule session is open and its last row is younger than RUN_OPEN_LIMIT_MS. A session counts from its first row
+ * (`copying`, `spawning` or `started`), so a copy in progress blocks as a running session does. A session left open by a
+ * watcher that crashed counts until the limit passes, as it does for the watcher that takes it over. A copy this process
+ * makes writes its copying row before the copy starts, so it is counted here too. Throws when the runs file cannot be read.
+ */
+export function ruleSessionRunning(): boolean {
+  const now = Date.now();
+  return openRuns(createJournal({ log: journalLog }).read()).some((run) => now - run.lastAt < RUN_OPEN_LIMIT_MS);
 }
 
 /**
- * SIGTERM to the live daemon and removal of its record. The stop time is written first: a handoff that judges its
- * successor may see that successor end with an error (on Windows a terminated process does), and then it must not resume.
+ * Closes the rule runs of a watcher that was killed on Windows, where its own close() does not run. Each run of that watcher
+ * gets the outcome settleRun gives a dead watcher, and its row is written before its notice. Throws when the rows are not
+ * written; the next watcher then settles the runs as it finds them.
  */
-export function stopBackground(): 'stopped' | 'not-running' {
-  const record = readDaemonRecord();
-  if (record === null) return 'not-running';
-  // Only a record with a version belongs to a daemon that can hand off, and only a handoff reads the stop time.
-  if (record.version !== undefined) markStopped();
-  let alive = isDaemonAlive(record);
-  if (alive) {
-    try {
-      process.kill(record.pid, 'SIGTERM');
-    } catch (error) {
-      // The daemon exited after the check; the stop is done all the same.
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-      alive = false;
+function settleStoppedRuns(pid: number): void {
+  const now = Date.now();
+  const journal = createJournal({ log: journalLog });
+  const settled: { run: RuleRun; end: RunEnd; reason: string }[] = [];
+  try {
+    const rows: RuleRow[] = [];
+    for (const run of openRuns(journal.read())) {
+      if (run.watcher?.pid !== pid) continue;
+      // Both the watcher and claude are reported dead, so no settlement asks for a kill.
+      const settlement = settleRun(run, 'dead', () => 'dead', now);
+      if (settlement.kind !== 'end') continue;
+      rows.push({ type: 'done', at: new Date(now).toISOString(), run: run.run, end: settlement.end, reason: settlement.reason });
+      settled.push({ run, end: settlement.end, reason: settlement.reason });
     }
+    journal.write(rows);
+    if (!journal.flush()) throw new Error('its rows are still pending');
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`event-watch has stopped (pid ${pid}), but could not write the stop of the rule runs to ${ruleRunsFile()}: ${detail}`);
   }
-  rmSync(eventWatchDaemonFile(), { force: true });
-  return alive ? 'stopped' : 'not-running';
+  for (const { run, end, reason } of settled) {
+    if (end === 'unknown') void ruleNotice(`Rule ${run.rule} failed for ${run.subject}: ${reason}. Details: omc event-rules runs`);
+  }
+}
+
+/** A small sleep the synchronous stop can wait in. */
+const SLEEP_CELL = new Int32Array(new SharedArrayBuffer(4));
+
+/** Waits up to `ms` for the process to exit; true when it has. */
+function exitedWithin(pid: number, ms: number): boolean {
+  const deadline = Date.now() + ms;
+  while (isProcessAlive(pid)) {
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(SLEEP_CELL, 0, 0, 50);
+  }
+  return true;
 }
 
 /** Records the stop time for a handoff. A write that fails is reported, and the stop goes on. */
@@ -214,6 +283,41 @@ function stoppedSince(sinceMs: number): boolean {
   }
 }
 
+/**
+ * SIGTERM to the live daemon and removal of its record. The stop time is written first: a handoff that judges its
+ * successor may see that successor end with an error (on Windows a terminated process does), and then it must not resume.
+ * Only a record with a version belongs to a daemon that can hand off, and only a handoff reads the stop time. On Windows
+ * SIGTERM ends the process at once, without its close(), so its process tree is killed here, the kill is checked, and its
+ * open rule sessions get their `done` rows. Throws when a Windows daemon is still alive after the kill: its record stays,
+ * so the next stop tries again.
+ */
+export function stopBackground(): 'stopped' | 'not-running' {
+  const record = readDaemonRecord();
+  if (record === null) return 'not-running';
+  if (record.version !== undefined) markStopped();
+  if (!isDaemonAlive(record)) {
+    rmSync(eventWatchDaemonFile(), { force: true });
+    return 'not-running';
+  }
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(record.pid, 'SIGTERM');
+    } catch (error) {
+      // The daemon exited after the check; the stop is done all the same.
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+    rmSync(eventWatchDaemonFile(), { force: true });
+    return 'stopped';
+  }
+  killProcessTreeSync(record.pid, 'SIGKILL');
+  if (!exitedWithin(record.pid, EXIT_WAIT_MS)) {
+    throw new Error(`event-watch did not stop: pid ${record.pid} is still running; its record is kept`);
+  }
+  rmSync(eventWatchDaemonFile(), { force: true });
+  settleStoppedRuns(record.pid);
+  return 'stopped';
+}
+
 /** The entry point of an omc install's background code: `bridge/cli.cjs` under the install root. */
 function bridgeCli(root: string): string {
   return join(root, 'bridge', 'cli.cjs');
@@ -230,12 +334,31 @@ function takeFlag(name: string): boolean {
   return set;
 }
 
-/** Saves the GitHub and status states for a successor and closes the websocket subscriptions, which it opens again. */
-async function closeObserver(observer: Observer): Promise<void> {
+/**
+ * Whether a rule run is open, in this process or another: closing the observer would end its claude session. An unreadable
+ * runs file counts as open, so the code update waits for a readable one; the wait is logged once per check.
+ */
+function ruleRunOpen(): boolean {
+  try {
+    return ruleSessionRunning();
+  } catch (error) {
+    console.error(`[event-watch] the rule runs cannot be read, so the code update waits: ${errorText(error)}`);
+    return true;
+  }
+}
+
+/**
+ * Saves the GitHub and status states for a successor and closes the websocket subscriptions, which it opens again. Returns
+ * false, and closes nothing, while a rule run is open. The check and the close run in one step with no await before the
+ * rule runner is closed, so no rule run can start between them.
+ */
+async function closeObserver(observer: Observer): Promise<boolean> {
+  if (ruleRunOpen()) return false;
   saveGithubHandoff();
   saveStatusHandoff();
   observer.open = false;
   await observer.watcher.close();
+  return true;
 }
 
 /** Removes the states saved for a successor. A handoff that failed or was stopped leaves none for a later successor. */
@@ -247,15 +370,15 @@ function discardHandoffs(): void {
 /** Service run: exits with SERVICE_RESTART_EXIT when the service would start newer code that loads. */
 async function takeServiceCode(observer: Observer): Promise<boolean> {
   const update = await serviceUpdate();
-  if (update === null) return false;
+  if (update === null || ruleRunOpen()) return false;
   if (!(await loadsInChild(bridgeCli(update.root)))) {
     console.error(`[event-watch] OMC ${update.version} does not load; staying on ${RUNNING_VERSION}`);
     rejectDaemonCode(update.version);
     return false;
   }
   if (observer.stopping) return true;
+  if (!(await closeObserver(observer))) return false;
   console.error(`[event-watch] OMC ${update.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
-  await closeObserver(observer);
   // A stop that came while the observer closed ends the service run; it must not exit with the restart code.
   if (observer.stopping) {
     discardHandoffs();
@@ -269,13 +392,14 @@ async function takeServiceCode(observer: Observer): Promise<boolean> {
  * Starts the newer installed code as this process's successor and waits for it. 'up' and 'stopped' end this process
  * (returns true). 'failed' takes this process's record back and resumes the watch with its own collectors, and the code
  * is rejected for a while (returns false). If this process cannot take its record back, it ends (returns true), so no
- * daemon runs without a record. A stop during the handoff ends this process instead, so none resumes, and
- * it ends a successor that came up meanwhile, with its record and the handoff files, so no daemon is left behind.
+ * daemon runs without a record. A stop during the handoff ends this process instead, so none resumes, and it ends a
+ * successor that came up meanwhile, with its record and the handoff files, so no daemon is left behind. While a rule run
+ * is open the handoff does not start and returns false: the check is made again at the next code check.
  */
 async function handOff(observer: Observer, next: { version: string; root: string }): Promise<boolean> {
   const startedAt = Date.now();
   if (observer.stopping) return true;
-  await closeObserver(observer);
+  if (!(await closeObserver(observer))) return false;
   if (observer.stopping) {
     discardHandoffs();
     return true;
@@ -286,7 +410,7 @@ async function handOff(observer: Observer, next: { version: string; root: string
     child = spawnDetached([bridgeCli(next.root), ...process.argv.slice(2)], true);
     // The successor adds its own start identity when it starts; until then this record names it by pid and version.
     if (child.pid !== undefined) {
-      writeDaemonRecord({ pid: child.pid, startedAt: new Date().toISOString(), version: next.version });
+      writeDaemonRecord({ pid: child.pid, startedAt: new Date().toISOString(), version: next.version, rules: observer.rules });
     }
     outcome = await watchSuccessor(child);
   } catch (error) {
@@ -296,7 +420,7 @@ async function handOff(observer: Observer, next: { version: string; root: string
   }
   if (outcome === 'failed') {
     try {
-      writeDaemonRecord(recordFor(process.pid));
+      writeDaemonRecord({ ...recordFor(process.pid), rules: observer.rules });
     } catch (error) {
       // Without a record that names this process nothing can find the daemon, so it ends here rather than run on unrecorded.
       console.error(`[event-watch] could not take back its record: ${errorText(error)}`);
@@ -342,7 +466,7 @@ async function takeNewerCode(observer: Observer, detached: boolean): Promise<boo
     if (process.env.OMC_SERVICE === '1') return await takeServiceCode(observer);
     if (!detached) return false;
     const next = nextDaemonCode();
-    if (next === null) return false;
+    if (next === null || ruleRunOpen()) return false;
     if (!(await loadsInChild(bridgeCli(next.root)))) {
       console.error(`[event-watch] OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`);
       rejectDaemonCode(next.version);
@@ -377,23 +501,34 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
   // A new run starts with no subscription states; the states of an earlier run are dropped. A handoff successor keeps the
   // states its predecessor left: a handoff is not a new run.
   if (!successor) rmSync(subscriptionStateFile(), { force: true });
-  writeDaemonRecord(recordFor(process.pid));
-  const observer: Observer = { watcher: createWatcher(options, deps), open: true, stopping: false };
+  const rules = options.rulesOnly === true ? 'only' : 'with-watch';
+  writeDaemonRecord({ ...recordFor(process.pid), rules });
+  const observer: Observer = { watcher: createWatcher(options, deps), open: true, stopping: false, rules };
+  let failure: unknown = null;
+  // A step still running when the run ends is awaited before the run completes; no successor starts after that.
+  let inFlight: Promise<void> = Promise.resolve();
+  // The subscriptions close as soon as the run is told to stop, while a step in progress still finishes.
+  let subscriptionsClosed: Promise<void> = Promise.resolve();
+  let resolveStop: () => void = () => undefined;
+  const stop = new Promise<void>((resolve) => {
+    resolveStop = (): void => resolve();
+  });
+  // The signal handlers are set before the first tick and stay until close() ends: a stop during the first tick waits
+  // for that tick, and a second signal during close() does not end the process.
+  const requestStop = (): void => {
+    observer.stopping = true;
+    resolveStop();
+  };
   try {
+    process.on('SIGINT', requestStop);
+    process.on('SIGTERM', requestStop);
     await observer.watcher.tick();
-    let failure: unknown = null;
-    // A step still running when the run ends is awaited before the observer closes; no successor starts after that.
-    let inFlight: Promise<void> = Promise.resolve();
-    // The subscriptions close as soon as the run is told to stop, while a step in progress still finishes.
-    let subscriptionsClosed: Promise<void> = Promise.resolve();
     await new Promise<void>((resolve) => {
       let busy = false;
       let lastCodeCheck = 0;
       const finish = (): void => {
         observer.stopping = true;
         clearInterval(timer);
-        process.off('SIGINT', finish);
-        process.off('SIGTERM', finish);
         if (observer.open) {
           observer.open = false;
           subscriptionsClosed = observer.watcher.close();
@@ -426,8 +561,7 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
             busy = false;
           });
       }, FOREGROUND_POLL_MS);
-      process.once('SIGINT', finish);
-      process.once('SIGTERM', finish);
+      void stop.then(finish);
     });
     await inFlight;
     await subscriptionsClosed;
@@ -441,6 +575,8 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
     throw error;
   } finally {
     if (observer.open) await observer.watcher.close();
+    process.off('SIGINT', requestStop);
+    process.off('SIGTERM', requestStop);
     if (readDaemonRecord()?.pid === process.pid) rmSync(eventWatchDaemonFile(), { force: true });
   }
 }

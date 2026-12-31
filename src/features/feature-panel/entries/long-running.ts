@@ -869,7 +869,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'omc event-watch start runs a detached daemon that keeps watching.',
+        text: 'omc event-watch start and omc event-rules enable run a detached daemon, and an enabled rule starts claude as a background program.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'An enabled rule that starts a new session spends model money on each run, up to its --max-usd limit, and at most --max-runs-per-day runs a day.',
       },
       {
         kind: 'sends-data',
@@ -879,7 +884,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'It reads the git repositories and, with --gh, the pull requests and runs of GitHub.',
+        text: 'It reads the git repositories and, with --gh, the pull requests and runs of GitHub; an enabled rule reads GitHub events with gh even without --gh.',
       },
     ],
     surface: 'cli',

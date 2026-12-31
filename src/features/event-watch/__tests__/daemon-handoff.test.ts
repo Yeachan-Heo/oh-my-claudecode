@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { announceDaemonCode } from '../../../lib/daemon-code.js';
+import { createJournal, ruleRunsFile } from '../../event-rules/journal.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 import { isProcessAlive, runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
 import { createGithubState, observeGithub, saveGithubHandoff, type GhExec } from '../github.js';
@@ -69,7 +70,7 @@ function collect(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise
 }
 
 beforeEach(() => {
-  home = mkdtempSync(join(tmpdir(), 'omc-event-watch-handoff-'));
+  home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-event-watch-handoff-')));
   process.env.OMC_HOME = home;
 });
 
@@ -192,6 +193,44 @@ const OPTIONS: WatchOptions = { gitRepos: [], intervalMs: 60_000, staleMs: 60_00
 const DEPS: WatchDeps = { panes: () => null };
 const WAIT_MS = 15_000;
 const TEST_MS = 30_000;
+/** The code check runs every 30 s and the rules collector every 60 s; the frozen clock is moved past both at once. */
+const CODE_CHECK_LAPSE_MS = 31_000;
+const RULES_LAPSE_MS = 61_000;
+
+/** A rule runner that counts its calls and starts nothing: the handoff tests read the runs file, not the runner. */
+function countingRules() {
+  return { tick: vi.fn(() => Promise.resolve()), close: vi.fn(() => Promise.resolve()) };
+}
+
+/** Writes the copying row of a rule run, which leaves the run open until its done row is written. */
+function openRuleRun(run: string): void {
+  createJournal({ log: () => undefined }).write([
+    {
+      type: 'copying',
+      at: new Date().toISOString(),
+      run,
+      watcher: { pid: process.ppid, start: null },
+      ruleId: 'rule-1',
+      rule: 'rule',
+      key: `pr:${run}`,
+      subject: '#7',
+    },
+  ]);
+}
+
+/** Writes the done row of a rule run, which closes it. */
+function closeRuleRun(run: string): void {
+  createJournal({ log: () => undefined }).write([{ type: 'done', at: new Date().toISOString(), run, end: 'ok', reason: null }]);
+}
+
+/** Freezes the clock at the real time, so the due checks of the daemon wait for advanceClock instead of real seconds. */
+function freezeClock(): void {
+  vi.useFakeTimers({ toFake: ['Date'] });
+}
+
+function advanceClock(ms: number): void {
+  vi.setSystemTime(Date.now() + ms);
+}
 
 describe('background daemon handoff to newer installed code', () => {
   let newRoot: string;
@@ -212,7 +251,7 @@ describe('background daemon handoff to newer installed code', () => {
 
   beforeEach(() => {
     // realpath: the daemon compares the root it announces with the root it reads back.
-    newRoot = realpathSync(mkdtempSync(join(tmpdir(), 'omc-event-watch-new-')));
+    newRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-event-watch-new-')));
     savedEnv = {
       OMC_DAEMON_HANDOFF: process.env.OMC_DAEMON_HANDOFF,
       OMC_DAEMON_DETACHED: process.env.OMC_DAEMON_DETACHED,
@@ -242,6 +281,7 @@ describe('background daemon handoff to newer installed code', () => {
       }
     }
     process.argv = savedArgv;
+    vi.useRealTimers();
     recordWrites.failAt = 0;
     for (const [name, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[name];
@@ -501,5 +541,103 @@ describe('background daemon handoff to newer installed code', () => {
     await vi.waitFor(() => {
       expect(JSON.parse(readFileSync(join(newRoot, 'env.json'), 'utf8'))).toMatchObject({ successor: null });
     }, { timeout: WAIT_MS });
+  }, TEST_MS);
+
+  it('does not start the newer code while a rule run is open, and starts it once the run has ended', async () => {
+    writeNewerRoot('999.0.12');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+    freezeClock();
+    openRuleRun('run-open');
+
+    const run = runForeground(OPTIONS, { panes: () => null, rules: countingRules() });
+    // The first code check finds the run open: no load check and no successor while it is open.
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(startedPid()).toBeNull();
+    expect(existsSync(join(newRoot, 'loading'))).toBe(false);
+
+    closeRuleRun('run-open');
+    advanceClock(CODE_CHECK_LAPSE_MS);
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    expect(await run).toBe(0);
+  }, TEST_MS);
+
+  it('starts a rules-only successor with the same arguments and records the rules mode', async () => {
+    process.argv = [process.execPath, 'omc-entry.cjs', 'event-watch', '--rules-only'];
+    writeNewerRoot('999.0.13');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    expect(await runForeground({ ...OPTIONS, rulesOnly: true }, DEPS)).toBe(0);
+    const started = JSON.parse(readFileSync(join(newRoot, 'started.json'), 'utf8')) as { argv: string[] };
+    expect(started.argv).toEqual(['event-watch', '--rules-only']);
+    expect(runningDaemon()).toMatchObject({ pid: startedPid(), rules: 'only' });
+  }, TEST_MS);
+
+  it('takes back its record with the rules mode when the successor fails', async () => {
+    process.argv = [process.execPath, 'omc-entry.cjs', 'event-watch', '--rules-only'];
+    writeNewerRoot('999.0.14');
+    writeFileSync(join(newRoot, 'fail'), '');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    const run = runForeground({ ...OPTIONS, rulesOnly: true }, DEPS);
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    await vi.waitFor(() => expect(runningDaemon()?.pid).toBe(process.pid), { timeout: WAIT_MS });
+    expect(runningDaemon()?.rules).toBe('only');
+
+    process.emit('SIGINT');
+    expect(await run).toBe(0);
+  }, TEST_MS);
+
+  it('keeps the event rules running after a successor that failed to start', async () => {
+    writeNewerRoot('999.0.15');
+    writeFileSync(join(newRoot, 'fail'), '');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+    freezeClock();
+    const rules = countingRules();
+
+    const run = runForeground(OPTIONS, { panes: () => null, rules });
+    await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+    await vi.waitFor(() => expect(runningDaemon()?.pid).toBe(process.pid), { timeout: WAIT_MS });
+    // The handoff closed the runner, and the watcher opened it again with the same dependencies.
+    expect(rules.close).toHaveBeenCalledTimes(1);
+    advanceClock(RULES_LAPSE_MS);
+    await vi.waitFor(() => expect(rules.tick).toHaveBeenCalledTimes(2), { timeout: WAIT_MS });
+
+    process.emit('SIGINT');
+    expect(await run).toBe(0);
+  }, TEST_MS);
+
+  it('waits while the rule runs file cannot be read, and logs the wait once per check', async () => {
+    writeNewerRoot('999.0.16');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+    freezeClock();
+    // A directory where the runs file is: reading it fails.
+    mkdirSync(ruleRunsFile(), { recursive: true });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let ended = false;
+    const run = runForeground(OPTIONS, { panes: () => null, rules: countingRules() }).finally(() => {
+      ended = true;
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(startedPid()).toBeNull();
+      const waits = errors.mock.calls.filter(([line]) => String(line).includes('the code update waits'));
+      expect(waits).toHaveLength(1);
+
+      rmSync(ruleRunsFile(), { recursive: true, force: true });
+      advanceClock(CODE_CHECK_LAPSE_MS);
+      await vi.waitFor(() => expect(startedPid()).not.toBeNull(), { timeout: WAIT_MS });
+      expect(await run).toBe(0);
+    } finally {
+      errors.mockRestore();
+      rmSync(ruleRunsFile(), { recursive: true, force: true });
+      // Only when the run did not end: a stop ends it, so a failed assertion does not leak a running watch.
+      if (!ended) process.emit('SIGINT');
+    }
   }, TEST_MS);
 });
