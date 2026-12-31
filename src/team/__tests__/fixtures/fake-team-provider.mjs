@@ -91,13 +91,14 @@ function shellQuote(value) {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-// A recovery inbox carries only the owner-adopted claim, inside each
-// checkpoint command; completion reuses that command's omc prefix.
+// A recovery inbox carries only the owner-adopted claim, inside the checkpoint
+// command: a here-document whose JSON names the team, task and claim.
+// Completion reuses that command's omc prefix.
 function parseRecoveryContinuations(inbox) {
   return inbox.split('## Recovery Continuation').slice(1).map(section => {
     const owned = /You own adopted task (\S+) at checkpoint sequence (\d+)\./.exec(section);
-    const checkpoint = /publish the next authenticated checkpoint: `([^`]+)`/.exec(section);
-    const field = name => new RegExp(`\\\\"${name}\\\\":\\\\"([^\\\\"]+)\\\\"`).exec(checkpoint?.[1] ?? '')?.[1];
+    const checkpoint = /publish the next authenticated checkpoint with this command:\n```bash\n([\s\S]*?)\n```/.exec(section);
+    const field = name => new RegExp(`"${name}":"([^"]+)"`).exec(checkpoint?.[1] ?? '')?.[1];
     if (!owned || !checkpoint || !field('team_name') || !field('claim_token')) throw new Error('recovery_continuation_unparseable');
     const prefix = checkpoint[1].slice(0, checkpoint[1].indexOf('team api write-task-checkpoint'));
     return {
@@ -133,16 +134,40 @@ const awaitStartupTrigger = {
     }
   },
 };
+// The command that starts on a line. A here-document command runs through
+// its closing OMC_TEXT line; a one-line command is the line itself.
+function commandAt(lines, index) {
+  const first = lines[index].trim();
+  if (!first.endsWith(`<<'OMC_TEXT'`)) return first;
+  const end = lines.indexOf('OMC_TEXT', index + 1);
+  if (end < 0) throw new Error('inbox_command_unterminated');
+  return [first, ...lines.slice(index + 1, end + 1)].join('\n');
+}
+
+// Every team API command of an inbox, each read whole. The body of a
+// here-document is data, so the lines inside it are skipped.
+function inboxCommands(lines) {
+  const commands = [];
+  for (let index = 0; index < lines.length; index++) {
+    if (!/\bteam api \S/.test(lines[index])) continue;
+    const command = commandAt(lines, index);
+    commands.push(command);
+    index += command.split('\n').length - 1;
+  }
+  return commands;
+}
+
 const readInbox = {
   name: 'read-inbox',
   run: ({ inboxPath }) => {
-    const lines = readFileSync(inboxPath, 'utf8').split('\n').map(line => line.trim());
-    const claimCommand = lines.find(line => /\bteam api claim-task\b/.test(line));
-    const completeCommand = lines.find(line => /\bteam api transition-task-status\b/.test(line) && line.includes('"to":"completed"'));
+    const lines = readFileSync(inboxPath, 'utf8').split('\n');
+    const commands = inboxCommands(lines);
+    const claimCommand = commands.find(command => /\bteam api claim-task\b/.test(command));
+    const completeCommand = commands.find(command => /\bteam api transition-task-status\b/.test(command) && command.includes('"to":"completed"'));
     if (!claimCommand || !completeCommand) {
       // A recovered worker that owned no task gets only this note; a real
       // worker reads it, does nothing, and answers every later trigger.
-      if (!lines.some(line => line.startsWith('Recovery completed for this idle worker.'))) throw new Error('inbox_lifecycle_commands_missing');
+      if (!lines.some(line => line.trim().startsWith('Recovery completed for this idle worker.'))) throw new Error('inbox_lifecycle_commands_missing');
       stdin.on('line', line => { if (/Read \S+\/inbox\.md, execute now/.test(line)) trace('trigger-while-idle'); });
       return { idle: true };
     }

@@ -1,18 +1,19 @@
 // Stop reports of a team worker, run through the persistent-mode script and through its template. Every run has its own team
 // fixture under the system temp dir; the team name, ids and tokens are invented.
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
+import { evaluateRoleBash } from '../../scripts/lib/role-bash-guard.mjs';
 import { copyHookLibDir } from './helpers/hook-lib.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE = process.execPath;
 const SCRIPT_PATH = join(root, 'scripts', 'persistent-mode.mjs');
-const lane = mkdtempSync(join(tmpdir(), 'team-worker-stop-'));
+const lane = realpathSync.native(mkdtempSync(join(tmpdir(), 'team-worker-stop-')));
 const TEMPLATE_ROOT = join(lane, 'template');
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'persistent-mode.mjs');
 copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
@@ -149,6 +150,22 @@ function runStop(
 
 const stopReportExists = (fixture: Fixture) => existsSync(join(fixture.workerDir, 'stop-report.json'));
 
+// The --text-stdin field of a command block, or null for a command that takes no free text.
+const textFieldOf = (block: string): string | null => /--text-stdin ([a-z_]+)/.exec(block)?.[1] ?? null;
+
+// The command blocks of a Stop reason, one per command, each without its bash fence.
+const bashBlocks = (reason: string | undefined): string[] =>
+  [...(reason ?? '').matchAll(/```bash\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+
+// A command block with its here-document body replaced by the given text. The first and last lines are the command and OMC_TEXT.
+const withText = (block: string, text: string): string => {
+  const lines = block.split('\n');
+  return [lines[0], ...text.split('\n'), lines[lines.length - 1]].join('\n');
+};
+
+// Free text that no shell may run: a command substitution, backticks, an apostrophe, a word-boundary escape and a second line.
+const HOSTILE = "  $(touch pwned) `id` it's \\bfoo\nsecond line: $HOME \"quoted\"";
+
 describe.each(HOOKS)('%s as a team worker stop', (_name, hook) => {
   it('blocks a claimed task in progress when the leader has only the ACK', () => {
     const fixture = teamFixture('live');
@@ -164,6 +181,52 @@ describe.each(HOOKS)('%s as a team worker stop', (_name, hook) => {
     expect(decision.decision).toBe('block');
     expect(decision.reason).toContain('send-message');
     expect(decision.reason).not.toContain('transition-task-status');
+  }, TIMEOUT);
+
+  it('sends the free text of an active claim on standard input, one command per option', () => {
+    const fixture = teamFixture('text-active');
+    const blocks = bashBlocks(runStop(hook, fixture, workerEnv(fixture)).decision.reason);
+    expect(blocks.map(textFieldOf)).toEqual(['result', 'error', 'body']);
+    expect(blocks[0].split('\n')[0]).toMatch(/ --text-stdin result --json <<'OMC_TEXT'$/);
+    expect(blocks[0]).toContain(`"claim_token":"${TOKEN}"`);
+    expect(blocks[0]).not.toContain('"result"');
+    expect(blocks[0]).toContain('Summary: <what changed>\nVerification: <checks run>\nSubagent skip reason: ');
+  }, TIMEOUT);
+
+  it('sends the report of an expired claim on standard input, as a report', () => {
+    const fixture = teamFixture('text-expired', { leasedUntil: isoAgo(1) });
+    const blocks = bashBlocks(runStop(hook, fixture, workerEnv(fixture)).decision.reason);
+    expect(blocks.map(textFieldOf)).toEqual(['body']);
+    expect(blocks[0].split('\n')[0]).toMatch(/ send-message --input '\{.*"kind":"report"\}' --text-stdin body --json <<'OMC_TEXT'$/);
+  }, TIMEOUT);
+
+  it.skipIf(process.platform === 'win32')('runs every command of the reasons in bash and passes the free text through unread', () => {
+    const active = teamFixture('run-active');
+    const expired = teamFixture('run-expired', { leasedUntil: isoAgo(1) });
+    const blocks = [
+      ...bashBlocks(runStop(hook, active, workerEnv(active)).decision.reason),
+      ...bashBlocks(runStop(hook, expired, workerEnv(expired)).decision.reason),
+    ];
+    expect(blocks).toHaveLength(4);
+    // A fake omc that records its arguments and its standard input.
+    const bin = join(lane, 'fake-bin');
+    const seen = join(lane, 'fake-seen');
+    const cwd = join(lane, 'fake-cwd');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(seen, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(bin, 'omc'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${seen}/argv'\ncat > '${seen}/stdin'\n`, { mode: 0o755 });
+    const env = { PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, HOME: lane };
+    for (const block of blocks) {
+      const command = withText(block, HOSTILE);
+      expect(evaluateRoleBash(command, 'readonly', { teamApi: true }).ok).toBe(true);
+      const run = spawnSync('bash', ['-c', command], { cwd, env, encoding: 'utf8', timeout: TIMEOUT });
+      expect(run.status, run.stderr).toBe(0);
+      expect(readFileSync(join(seen, 'stdin'), 'utf8')).toBe(`${HOSTILE}\n`);
+      const argv = readFileSync(join(seen, 'argv'), 'utf8').split('\n');
+      expect(argv[argv.indexOf('--text-stdin') + 1]).toBe(textFieldOf(block));
+    }
+    expect(existsSync(join(cwd, 'pwned'))).toBe(false);
   }, TIMEOUT);
 
   it('blocks a claim once: a repeat Stop is released, and a new claim token is blocked again', () => {

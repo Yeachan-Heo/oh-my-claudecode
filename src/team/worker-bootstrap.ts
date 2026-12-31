@@ -2,6 +2,7 @@ import { mkdir, writeFile, appendFile } from 'fs/promises';
 import { join, dirname } from 'path';
 import { sanitizePromptContent } from '../agents/prompt-helpers.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
 import type { CliAgentType } from './model-contract.js';
 import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
@@ -131,6 +132,69 @@ export function generateLeaderMailboxTriggerMessage(
   return `${normalizedCount} new msg(s): run ${readCommand}.`;
 }
 
+/** Free text and JSON reach `omc team api` through a quoted here-document, which the shell never expands. */
+function teamApiPrefix(): string {
+  return formatOmcCliInvocation('team api').replace(/ team api$/, '');
+}
+
+/**
+ * A Windows worker whose agent is not Claude keeps the one-line form, because its shell may not know a here-document.
+ * Every other worker gets the here-document.
+ */
+function usesHeredocForm(agentType: CliAgentType): boolean {
+  return !(process.platform === 'win32' && agentType !== 'claude');
+}
+
+/** A command block for the worker to copy: the command starts at the first column, so a closing OMC_TEXT line stays unindented. */
+function bashBlock(command: string): string {
+  return ['```bash', command, '```'].join('\n');
+}
+
+export interface TeamApiTextCommand {
+  operation: string;
+  input: Record<string, unknown>;
+  /** The input field that takes the free text: `body`, `result` or `error`. */
+  field: string;
+  /** The placeholder the worker replaces with its own text. */
+  text: string;
+}
+
+/**
+ * A team API command that carries free text, rendered as a here-document (see scripts/lib/team-api-text-command.mjs).
+ * `oneLine` is the command a Windows worker whose agent is not Claude gets instead.
+ */
+export function renderTeamApiTextCommand(agentType: CliAgentType, command: TeamApiTextCommand, oneLine: string): string {
+  if (!usesHeredocForm(agentType)) return oneLine;
+  return renderTeamApiText({ prefix: teamApiPrefix(), ...command, jsonOutput: true });
+}
+
+// The placeholders of a checkpoint stand for a number or a JSON object, so the quotes around them go once the JSON is rendered.
+const CHECKPOINT_PLACEHOLDER = /"(<current_task_version>|<next_sequence>|<safe_boundary_json>)"/g;
+
+/** The write-task-checkpoint command, with its JSON on standard input. */
+function renderCheckpointCommand(agentType: CliAgentType, json: Record<string, unknown>, oneLine: string): string {
+  if (!usesHeredocForm(agentType)) return oneLine;
+  return renderTeamApiJsonStdin({ prefix: teamApiPrefix(), operation: 'write-task-checkpoint', json }).replace(CHECKPOINT_PLACEHOLDER, '$1');
+}
+
+/**
+ * The message protocol of a worker: how it reports to the leader. Free text goes between the OMC_TEXT lines, which the
+ * shell does not expand. A Windows worker whose agent is not Claude gets the one-line command and no here-document rule.
+ */
+export function renderWorkerMessageProtocol(params: { teamName: string; workerName: string; agentType: CliAgentType }): string {
+  const { teamName, workerName, agentType } = params;
+  const report = renderTeamApiTextCommand(agentType, {
+    operation: 'send-message',
+    input: { team_name: teamName, from_worker: workerName, to_worker: 'leader-fixed', kind: 'report' },
+    field: 'body',
+    text: '<message>',
+  }, formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"report\\",\\"body\\":\\"<message>\\"}" --json`));
+  const ruleLines = usesHeredocForm(agentType)
+    ? ["Put free text and code only between the OMC_TEXT lines, exactly as it is; do not escape it. Keep 'OMC_TEXT' quoted, and never write a line that is only OMC_TEXT inside the text."]
+    : [];
+  return ['## Message Protocol', 'Send messages via CLI API.', ...ruleLines, '', 'To the leader, run:', bashBlock(report)].join('\n');
+}
+
 export interface RecoveryContinuationInstruction {
   teamName: string;
   workerName: string;
@@ -139,18 +203,30 @@ export interface RecoveryContinuationInstruction {
   taskVersion: number;
   sequence: number;
   resumePayload: unknown;
+  /** The worker's agent; without it the worker is taken as Claude, whose shell reads a here-document. */
+  agentType?: CliAgentType;
 }
 
 /** Render owner-adopted continuation data only after the activation gate opens. */
 export function renderRecoveryContinuationInstruction(instruction: RecoveryContinuationInstruction): string {
-  const checkpoint = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${instruction.teamName}\\",\\"task_id\\":\\"${instruction.taskId}\\",\\"worker\\":\\"${instruction.workerName}\\",\\"claim_token\\":\\"${instruction.claimToken}\\",\\"task_version\\":${instruction.taskVersion},\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
+  const agentType = instruction.agentType ?? 'claude';
+  const checkpoint = renderCheckpointCommand(agentType, {
+    team_name: instruction.teamName,
+    task_id: instruction.taskId,
+    worker: instruction.workerName,
+    claim_token: instruction.claimToken,
+    task_version: instruction.taskVersion,
+    sequence: '<next_sequence>',
+    resume_payload: '<safe_boundary_json>',
+  }, formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${instruction.teamName}\\",\\"task_id\\":\\"${instruction.taskId}\\",\\"worker\\":\\"${instruction.workerName}\\",\\"claim_token\\":\\"${instruction.claimToken}\\",\\"task_version\\":${instruction.taskVersion},\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`));
   const renew = formatOmcCliInvocation(`team api renew-task-claim --input "{\\"team_name\\":\\"${instruction.teamName}\\",\\"task_id\\":\\"${instruction.taskId}\\",\\"claim_token\\":\\"${instruction.claimToken}\\",\\"worker\\":\\"${instruction.workerName}\\"}" --json`);
   return [
     '## Recovery Continuation',
     `You own adopted task ${instruction.taskId} at checkpoint sequence ${instruction.sequence}.`,
     'Resume only from this owner-provided safe boundary; do not claim the task again or alter its lifecycle ownership.',
     `Checkpoint payload: \`${JSON.stringify(instruction.resumePayload)}\``,
-    `Before a risky boundary and before yielding, publish the next authenticated checkpoint: \`${checkpoint}\`.`,
+    'Before a risky boundary and before yielding, publish the next authenticated checkpoint with this command:',
+    bashBlock(checkpoint),
     `Renew the lease before it expires, at least every 10 minutes: \`${renew}\`.`,
   ].join('\n');
 }
@@ -270,16 +346,49 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const quotedSentinelPath = shellPath(sentinelPath);
   const claimTaskCommand = formatOmcCliInvocation(`team api claim-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const sendAckCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"ack\\",\\"body\\":\\"ACK: ${workerName} initialized\\"}" --json`);
-  const sendHelpCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"report\\",\\"body\\":\\"HELP: gh pr create failed: <stderr>\\"}" --json`);
+  const sendHelpOneLine = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"report\\",\\"body\\":\\"HELP: gh pr create failed: <stderr>\\"}" --json`);
   const prResultLine = prFlowBaseBranch === undefined ? '' : '\\\\nPR: <url>';
-  const completeTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}\\"}" --json`);
-  const failTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\",\\"error\\":\\"<why it failed, what you tried>\\"}" --json`);
+  const completeTaskOneLine = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}\\"}" --json`);
+  const failTaskOneLine = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\",\\"error\\":\\"<why it failed, what you tried>\\"}" --json`);
+  const sendHelpCommand = renderTeamApiTextCommand(agentType, {
+    operation: 'send-message',
+    input: { team_name: teamName, from_worker: workerName, to_worker: 'leader-fixed', kind: 'report' },
+    field: 'body',
+    text: 'HELP: gh pr create failed: <stderr>',
+  }, sendHelpOneLine);
+  // The PR line is a line of the result text. The one-line form escapes its newline instead, as it always did.
+  const resultText = [
+    'Summary: <what changed>',
+    'Verification: <tests/checks run>',
+    `Subagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prFlowBaseBranch === undefined ? '' : '\nPR: <url>'}`,
+  ].join('\n');
+  const completeTaskCommand = renderTeamApiTextCommand(agentType, {
+    operation: 'transition-task-status',
+    input: { team_name: teamName, task_id: '<id>', from: 'in_progress', to: 'completed', claim_token: '<claim_token>' },
+    field: 'result',
+    text: resultText,
+  }, completeTaskOneLine);
+  const failTaskCommand = renderTeamApiTextCommand(agentType, {
+    operation: 'transition-task-status',
+    input: { team_name: teamName, task_id: '<id>', from: 'in_progress', to: 'failed', claim_token: '<claim_token>' },
+    field: 'error',
+    text: '<why it failed, what you tried>',
+  }, failTaskOneLine);
   const readTaskCommand = formatOmcCliInvocation(`team api read-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\"}" --json`);
   const releaseClaimCommand = formatOmcCliInvocation(`team api release-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const renewClaimCommand = formatOmcCliInvocation(`team api renew-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const mailboxListCommand = formatOmcCliInvocation(`team api mailbox-list --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const mailboxDeliveredCommand = formatOmcCliInvocation(`team api mailbox-mark-delivered --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\",\\"message_id\\":\\"<id>\\"}" --json`);
-  const checkpointTaskCommand = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\",\\"claim_token\\":\\"<claim_token>\\",\\"task_version\\":<current_task_version>,\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
+  const checkpointOneLine = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\",\\"claim_token\\":\\"<claim_token>\\",\\"task_version\\":<current_task_version>,\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
+  const checkpointTaskCommand = renderCheckpointCommand(agentType, {
+    team_name: teamName,
+    task_id: '<id>',
+    worker: workerName,
+    claim_token: '<claim_token>',
+    task_version: '<current_task_version>',
+    sequence: '<next_sequence>',
+    resume_payload: '<safe_boundary_json>',
+  }, checkpointOneLine);
   const teamApiCommand = formatOmcCliInvocation('team api');
   const teamCommand = formatOmcCliInvocation('team');
   // With the check queue on (OMC_CHECK_QUEUE set to any value but 0), heavy checks take a shared slot through `omc queue run`, which waits inside the Bash call.
@@ -328,7 +437,8 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
     `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
     '   - Put the PR URL on its own line in the completion result as `PR: <url>`.',
     '   - Never run `gh pr merge` and never push to the base branch; the leader merges.',
-    `   - If \`gh\` fails, send its stderr to leader-fixed with \`${sendHelpCommand}\` and transition the task to failed.`,
+    '   - If `gh` fails, send its stderr to leader-fixed with this command, then transition the task to failed:',
+    bashBlock(sendHelpCommand),
   ];
   const transitionStep = prFlowBaseBranch === undefined ? 4 : 5;
   const mandatoryWorkflow = cursorReviewer
@@ -365,8 +475,10 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
       persistentCursor
         ? `${transitionStep}. **Transition** the task status when that task is done:`
         : `${transitionStep}. **Transition** the task status (REQUIRED before exit):`,
-      `   - On success: \`${completeTaskCommand}\``,
-      `   - On failure: \`${failTaskCommand}\``,
+      '   - On success:',
+      bashBlock(completeTaskCommand),
+      '   - On failure:',
+      bashBlock(failTaskCommand),
       persistentCursor
         ? `${transitionStep + 1}. **Stay in the session**: ${renderWorkerExitContract(agentType, false)}`
         : `${transitionStep + 1}. **Keep going after replies**: ACK/progress messages are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
@@ -383,7 +495,8 @@ ${packagesNotLinked === true ? `${PACKAGES_NOT_LINKED_NOTE}\n\n` : ''}## MANDATO
 ${mandatoryWorkflow}
 
 ## Recovery-safe Boundaries
-- While a task is claimed, publish an authenticated checkpoint before a risky operation, before handoff, and before stopping: \`${checkpointTaskCommand}\`.
+- While a task is claimed, publish an authenticated checkpoint before a risky operation, before handoff, and before stopping, with this command:
+${bashBlock(checkpointTaskCommand)}
 - The resume payload must describe a completed safe boundary and the exact next action; never include credentials or future recovery IDs.
 - Checkpoint publication is worker guidance only. Recovery activation is enforced by the runtime wrapper, not by prompt compliance.
 
@@ -405,7 +518,7 @@ Use the CLI API for all task lifecycle operations. Do NOT directly edit task fil
 - Claim task: \`${claimTaskCommand}\`
 ${cursorReviewer
     ? '- Reviewer task transition: the leader completes or fails this task after consuming the structured verdict; do not transition it directly.'
-    : `- Complete task: \`${completeTaskCommand}\`\n- Fail task: \`${failTaskCommand}\``}
+    : `- Complete task:\n${bashBlock(completeTaskCommand)}\n- Fail task:\n${bashBlock(failTaskCommand)}`}
 - Release claim (rollback): \`${releaseClaimCommand}\`
 - Delegation compliance evidence (required for broad delegated tasks):
   - The completion command MUST include a \`result\` string with summary and verification evidence.
@@ -432,9 +545,7 @@ ${cursorReviewer
   If your current task has been running for more than 10 minutes, renew its claim before the 15-minute lease lapses; otherwise dead-worker recovery may requeue it while you are still working:
   \`${renewClaimCommand}\`
 
-## Message Protocol
-Send messages via CLI API:
-- To leader: \`${formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"report\\",\\"body\\":\\"<message>\\"}" --json`)}\`
+${renderWorkerMessageProtocol({ teamName, workerName, agentType })}
 - Check mailbox: \`${mailboxListCommand}\`
 - Mark delivered: \`${mailboxDeliveredCommand}\`
 

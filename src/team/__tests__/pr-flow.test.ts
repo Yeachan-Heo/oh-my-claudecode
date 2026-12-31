@@ -64,7 +64,7 @@ describe('PR flow: task instruction', () => {
     expect(text).toContain('git push --no-follow-tags --no-recurse-submodules -u origin HEAD');
     expect(text).toContain('gh pr create --fill --base main');
     expect(text).toContain('Never run `gh pr merge`');
-    expect(text).toContain('\\nPR: <url>');
+    expect(text).toMatch(/^PR: <url>$/m);
     expect(text).toContain('5. On completion');
     expect(text).toContain('6. On failure');
   });

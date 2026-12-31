@@ -1708,13 +1708,18 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(lifecycle).toContain('Only after a successful claim');
     expect(lifecycle).toContain('If the claim fails, do not send the startup ACK or begin work');
     expect(lifecycle).toContain('exactly once before work; do not resend it if already sent');
-    expect(lifecycle).not.toContain('team api send-message --input');
+    // The report command is the here-document form: free text goes between the OMC_TEXT lines, not in a double-quoted --input.
+    expect(lifecycle).not.toContain('team api send-message --input "');
+    expect(lifecycle).toContain("team api send-message --input '");
+    expect(lifecycle).toContain("--text-stdin body --json <<'OMC_TEXT'");
+    expect(lifecycle.split('never write a line that is only OMC_TEXT inside the text')).toHaveLength(2);
     expect(lifecycle.indexOf(role ? '4. Write the structured verdict' : '4. On completion')).toBeGreaterThan(work);
     if (role) {
       expect(lifecycle).not.toContain('team api transition-task-status --input');
       expect(inbox).toContain('review completion report');
     } else {
       expect(lifecycle).toContain('team api transition-task-status --input');
+      expect(lifecycle).toContain("--text-stdin error --json <<'OMC_TEXT'");
     }
   });
 

@@ -238,6 +238,8 @@ import {
   generatePromptModeStartupPrompt,
   renderRecoveryContinuationInstruction,
   renderCursorWorkerGuidance,
+  renderTeamApiTextCommand,
+  renderWorkerMessageProtocol,
   renderWorkerExitContract,
   shellWord,
 } from "./worker-bootstrap.js";
@@ -2212,11 +2214,31 @@ export function buildV2TaskInstruction(
   // Under the team PR flow the API refuses completion without a `PR: <url>` line, so the completion command carries one. The newline
   // is a real one here: JSON.stringify writes it as the \n escape the worker sends, and the API matches the PR line at its start.
   const prResultLine = prFlowBaseBranch === undefined ? "" : "\nPR: <url>";
-  const completeTaskCommand = formatOmcCliInvocation(
+  const completeTaskOneLine = formatOmcCliInvocation(
     `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: `Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}` })}' --json`,
   );
-  const failTaskCommand = formatOmcCliInvocation(
+  const completeTaskCommand = renderTeamApiTextCommand(
+    agentType,
+    {
+      operation: "transition-task-status",
+      input: { team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>" },
+      field: "result",
+      text: `Summary: <what changed>\nVerification: <tests/checks run>\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}`,
+    },
+    completeTaskOneLine,
+  );
+  const failTaskOneLine = formatOmcCliInvocation(
     `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>", error: "<why it failed, what you tried>" })}' --json`,
+  );
+  const failTaskCommand = renderTeamApiTextCommand(
+    agentType,
+    {
+      operation: "transition-task-status",
+      input: { team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>" },
+      field: "error",
+      text: "<why it failed, what you tried>",
+    },
+    failTaskOneLine,
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
@@ -2241,10 +2263,10 @@ export function buildV2TaskInstruction(
     : [
         ...publishLines,
         `${completionStep}. On completion (use claim_token from step 1):`,
-        `   ${completeTaskCommand}`,
+        `\`\`\`bash\n${completeTaskCommand}\n\`\`\``,
         `   The result field is required for completion evidence. For broad delegated tasks, include "Subagent skip reason: <why no nested worker was needed/allowed>".`,
         `${completionStep + 1}. On failure (use claim_token from step 1):`,
-        `   ${failTaskCommand}`,
+        `\`\`\`bash\n${failTaskCommand}\n\`\`\``,
         persistentCursor
           ? `${completionStep + 2}. ${renderWorkerExitContract(agentType, false)}`
           : `${completionStep + 2}. ACK/progress replies are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
@@ -2260,6 +2282,8 @@ export function buildV2TaskInstruction(
     `2. Send the startup ACK from the worker overlay exactly once before work; do not resend it if already sent.`,
     `3. Do the work described below.`,
     ...lifecycleInstructions,
+    ``,
+    renderWorkerMessageProtocol({ teamName, workerName, agentType }),
     ``,
     `## Task Assignment`,
     `Task ID: ${taskId}`,
@@ -8546,10 +8570,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             resubmit,
             probeActivity,
           );
+        const messageProtocol = renderWorkerMessageProtocol({
+          teamName: input.teamName,
+          workerName: sagaInput.workerName,
+          agentType: pending.agentType,
+        });
         const instruction =
           continuations.length > 0
-            ? continuations
-                .map((continuation) => {
+            ? [
+                ...continuations.map((continuation) => {
                   const continuationInstruction =
                     renderRecoveryContinuationInstruction({
                       teamName: input.teamName,
@@ -8559,6 +8588,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                       claimToken: continuation.claimToken,
                       sequence: continuation.sequence,
                       resumePayload: continuation.payload,
+                      agentType: pending.agentType,
                     });
                   const recoveryRole = normalizeDelegationRole(
                     pending.worker.role,
@@ -8585,10 +8615,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                         )
                       : "";
                   return `${continuationInstruction}${recoveryContract ? `\n${recoveryContract}` : ""}`;
-                })
-                .join("\n\n")
+                }),
+                messageProtocol,
+              ].join("\n\n")
             : (ownedTaskInstruction ??
-              "Recovery completed for this idle worker. Wait for a real team task assignment and do not create or claim fake work.");
+              ["Recovery completed for this idle worker. Wait for a real team task assignment and do not create or claim fake work.", messageProtocol].join("\n\n"));
         const inboxPublished = await withWorkerLaunchAttemptFence(
           startupContext.attempt,
           async () => {
