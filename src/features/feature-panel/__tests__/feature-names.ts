@@ -417,6 +417,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'INTEGRATION_BRANCH',
     'PR_WATCH',
     'SESSION_PR',
+    'WORK_REFS',
     'PR_AUTHORITY_GATE',
     'ENABLE_REVIEW_SUBMIT',
     'ENABLE_VERIFY_PR',

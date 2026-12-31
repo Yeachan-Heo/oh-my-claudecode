@@ -9,7 +9,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
@@ -25,7 +25,7 @@ const MAX_REFS = 10;
 const PROMPT_LIMIT = 4000;
 /** A work word counts only when it starts within this many characters before the number. */
 const INTENT_WINDOW = 40;
-/** A dead record last written longer ago than this (by file time) is removed on the next write. */
+/** A record that is not live and was last written longer ago than this (by its written_at) is removed on the next write. */
 const STALE_MS = 7 * 24 * 60 * 60 * 1000;
 /** Limit of the git call that reads the origin remote. */
 const GIT_TIMEOUT_MS = 500;
@@ -186,6 +186,8 @@ function readRecord(path) {
   if (value.schema_version !== SCHEMA_VERSION || typeof value.cwd !== 'string') return null;
   if (value.session_id !== null && typeof value.session_id !== 'string') return null;
   if (!Array.isArray(value.refs)) return null;
+  if (typeof value.written_at !== 'string' || !Number.isFinite(Date.parse(value.written_at))) return null;
+  if (value.session_id !== null && !(Number.isSafeInteger(value.pid) && value.pid > 0)) return null;
   return {
     ...value,
     refs: value.refs.filter(isStoredRef),
@@ -193,8 +195,18 @@ function readRecord(path) {
   };
 }
 
+/** Writes exactly the fields of the schema, so no value read from disk is copied into the file by accident. */
 function writeRecord(path, record) {
-  atomicWriteFileSync(path, `${JSON.stringify({ schema_version: SCHEMA_VERSION, ...record }, null, 2)}\n`);
+  const { session_id, cwd, pid, pid_start, written_at, refs, notified } = record;
+  const fields = { schema_version: SCHEMA_VERSION, session_id, cwd, pid, pid_start, written_at, refs, notified };
+  atomicWriteFileSync(path, `${JSON.stringify(fields, null, 2)}\n`);
+}
+
+/** Writes a session record for host process `pid` now. Its start identity is read here, and its write time is later than every sibling. */
+function writeSessionRecord(path, { sessionId, cwd, pid, refs, notified }) {
+  const pidStart = recordedStartIdentity(pid);
+  const written_at = nextWrittenAt(readAllRecords(), `${pid}:${pidStart ?? ''}`);
+  writeRecord(path, { session_id: sessionId, cwd: resolve(cwd), pid, pid_start: pidStart, written_at, refs, notified });
 }
 
 function recordPaths() {
@@ -207,14 +219,48 @@ function recordPaths() {
   return names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).map((name) => join(workRefsDir(), name));
 }
 
+/** Every readable record, each with its file `path`. */
 function readAllRecords() {
-  return recordPaths().map((path) => readRecord(path)).filter((record) => record !== null);
+  return recordPaths().flatMap((path) => {
+    const record = readRecord(path);
+    return record === null ? [] : [{ ...record, path }];
+  });
 }
 
-/** A session lives while its host pid is alive and is not another process now. A worktree record lives while its directory exists. */
+/**
+ * A record is live when it is current (see currentRecords) and its host process is alive and is not another process now.
+ * A worktree record lives while its directory exists. Reads process state: call it only for records that matter.
+ */
 function isLive(record) {
   if (record.session_id === null) return existsSync(record.cwd);
-  return typeof record.pid === 'number' && pidAlive(record.pid) && compareStartIdentity(record.pid, record.pid_start) !== 'other';
+  return pidAlive(record.pid) && compareStartIdentity(record.pid, record.pid_start) !== 'other';
+}
+
+/** The key of a session record's host process: a process that starts again gets another key. */
+const processKey = (record) => `${record.pid}:${record.pid_start ?? ''}`;
+
+/**
+ * The records that are not superseded. Several session records of one host process (a /clear or a /resume in the same process)
+ * all name that process; only the one written last is current. Worktree records are always current. Reads no process state.
+ */
+function currentRecords(records) {
+  const newest = new Map();
+  for (const record of records) {
+    if (record.session_id === null) continue;
+    const key = processKey(record);
+    const seen = newest.get(key);
+    if (seen === undefined || Date.parse(record.written_at) > Date.parse(seen.written_at)) newest.set(key, record);
+  }
+  return new Set(records.filter((record) => record.session_id === null || newest.get(processKey(record)) === record));
+}
+
+/** The write time of a new record: now, but later than every session record of the same host process, so the newest is never a tie. */
+function nextWrittenAt(records, key) {
+  let at = Date.now();
+  for (const record of records) {
+    if (record.session_id !== null && processKey(record) === key) at = Math.max(at, Date.parse(record.written_at) + 1);
+  }
+  return new Date(at).toISOString();
 }
 
 const refKey = (ref) => `${ref.repo}#${ref.number}`;
@@ -226,21 +272,16 @@ function mergeRef(refs, ref) {
   return [...refs.filter((item) => refKey(item) !== refKey(ref)), ref].slice(-MAX_REFS);
 }
 
-/** Removes dead records last written more than STALE_MS ago. An unreadable file is left alone. */
+/** Removes records that are not live and were last written more than STALE_MS ago. An unreadable file is left alone. */
 function removeStaleRecords() {
   const cutoff = Date.now() - STALE_MS;
-  for (const path of recordPaths()) {
-    let mtime;
+  const records = readAllRecords();
+  const current = currentRecords(records);
+  for (const record of records) {
+    if (Date.parse(record.written_at) >= cutoff) continue;
+    if (current.has(record) && isLive(record)) continue;
     try {
-      mtime = statSync(path).mtimeMs;
-    } catch {
-      continue;
-    }
-    if (mtime >= cutoff) continue;
-    const record = readRecord(path);
-    if (record === null || isLive(record)) continue;
-    try {
-      unlinkSync(path);
+      unlinkSync(record.path);
     } catch {
       // Already gone: another writer removed it first.
     }
@@ -264,16 +305,29 @@ export function recordWorkRef({ sessionId, cwd, pid, ref }) {
     at: new Date().toISOString(),
   };
   const refs = mergeRef(current?.refs ?? [], stored);
-  writeRecord(path, {
-    session_id: sessionId,
-    cwd: resolve(cwd),
-    pid,
-    pid_start: recordedStartIdentity(pid),
-    refs,
-    notified: current?.notified ?? [],
-  });
+  writeSessionRecord(path, { sessionId, cwd, pid, refs, notified: current?.notified ?? [] });
   removeStaleRecords();
   return refs.find((item) => refKey(item) === refKey(stored));
+}
+
+/**
+ * Keeps a session live at a prompt that names no number. Its record is written again only when its host pid or directory changed,
+ * or when a newer record of the same host process exists (a return to this session by /resume). Returns true when it wrote.
+ * A session without a record writes nothing.
+ */
+export function touchWorkSession({ sessionId, cwd, pid }) {
+  if (!isSafeSessionId(sessionId) || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  const path = sessionFile(sessionId);
+  const own = readRecord(path);
+  if (own === null) return false;
+  const dir = resolve(cwd);
+  const key = processKey(own);
+  const newerSibling = readAllRecords().some((record) => record.session_id !== null && record.session_id !== sessionId
+    && processKey(record) === key && Date.parse(record.written_at) > Date.parse(own.written_at));
+  if (own.pid === pid && own.cwd === dir && !newerSibling) return false;
+  writeSessionRecord(path, { sessionId, cwd: dir, pid, refs: own.refs, notified: own.notified });
+  removeStaleRecords();
+  return true;
 }
 
 /**
@@ -285,7 +339,8 @@ export function recordWorktreeRef({ cwd, number, repo }) {
   const path = worktreeFile(cwd);
   const stored = { number, repo: repo ?? repoName(cwd), intent: 'work', source: 'teleport', at: new Date().toISOString() };
   const refs = mergeRef(readRecord(path)?.refs ?? [], stored);
-  writeRecord(path, { session_id: null, cwd: resolve(cwd), pid: null, pid_start: null, refs, notified: [] });
+  const written_at = new Date().toISOString();
+  writeRecord(path, { session_id: null, cwd: resolve(cwd), pid: null, pid_start: null, written_at, refs, notified: [] });
   removeStaleRecords();
   return refs.find((item) => refKey(item) === refKey(stored));
 }
@@ -298,21 +353,16 @@ export function recordWorktreeRef({ cwd, number, repo }) {
 export function findWorkRefs({ number, repo } = {}) {
   const wantNumber = number === undefined ? null : Number(number);
   const wantRepo = repo === undefined ? null : String(repo).toLowerCase();
+  const records = readAllRecords();
+  const current = currentRecords(records);
   const found = [];
-  for (const record of readAllRecords()) {
-    if (!isLive(record)) continue;
-    for (const ref of record.refs) {
-      if (wantNumber !== null && ref.number !== wantNumber) continue;
-      if (wantRepo !== null && ref.repo !== wantRepo) continue;
-      found.push({
-        sessionId: record.session_id,
-        cwd: record.cwd,
-        number: ref.number,
-        repo: ref.repo,
-        intent: ref.intent,
-        source: ref.source,
-        at: ref.at,
-      });
+  for (const record of records) {
+    if (!current.has(record)) continue;
+    // Filter by number and repository first: a liveness check can start a process, so it runs only for a record that matches.
+    const refs = record.refs.filter((ref) => (wantNumber === null || ref.number === wantNumber) && (wantRepo === null || ref.repo === wantRepo));
+    if (refs.length === 0 || !isLive(record)) continue;
+    for (const ref of refs) {
+      found.push({ sessionId: record.session_id, cwd: record.cwd, number: ref.number, repo: ref.repo, intent: ref.intent, source: ref.source, at: ref.at });
     }
   }
   return found.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
@@ -329,14 +379,18 @@ export function claimConflicts({ sessionId, refs }) {
   const own = readRecord(path);
   if (own === null) return [];
   const notified = new Set(own.notified);
-  const others = readAllRecords().filter((record) => record.session_id !== null && record.session_id !== sessionId && isLive(record));
+  const records = readAllRecords();
+  const current = currentRecords(records);
+  const others = records.filter((record) => record.session_id !== null && record.session_id !== sessionId && current.has(record));
   const conflicts = [];
   for (const ref of refs) {
     if (!isStoredRef(ref)) continue;
     for (const record of others) {
-      for (const theirs of record.refs) {
-        if (theirs.number !== ref.number || theirs.repo !== ref.repo) continue;
-        if (ref.intent !== 'work' && theirs.intent !== 'work') continue;
+      // Match first; a liveness check runs only for a record that holds the number, as in findWorkRefs.
+      const matches = record.refs.filter((theirs) => theirs.number === ref.number && theirs.repo === ref.repo
+        && (ref.intent === 'work' || theirs.intent === 'work'));
+      if (matches.length === 0 || !isLive(record)) continue;
+      for (const theirs of matches) {
         const key = JSON.stringify([ref.repo, ref.number, record.session_id]);
         if (notified.has(key)) continue;
         notified.add(key);

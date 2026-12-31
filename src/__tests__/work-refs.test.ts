@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { getGlobalOmcStatePath } from '../../scripts/lib/global-state-root.mjs';
@@ -12,6 +12,7 @@ import {
   refFromBranch,
   refFromPrompt,
   repoName,
+  touchWorkSession,
   workRefsOn,
   type StoredWorkRef,
   type WorkIntent,
@@ -31,6 +32,23 @@ function deadPid(): number {
   return spawnSync(process.execPath, ['-e', '']).pid;
 }
 
+const peers: ChildProcess[] = [];
+
+/** The pid of a process that stays up for the test run. A session is live only while its host pid is, so each host gets its own. */
+function livePid(): number {
+  const peer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  peers.push(peer);
+  return peer.pid as number;
+}
+
+/** Sets the write time of the record of `sessionId` to `at`, as if it was written then. */
+function ageRecord(sessionId: string, at: number): void {
+  const path = recordFile(sessionId);
+  const value = JSON.parse(readFileSync(path, 'utf8'));
+  value.written_at = new Date(at).toISOString();
+  writeFileSync(path, JSON.stringify(value));
+}
+
 function recordRef(sessionId: string, pid: number, number: number, intent: WorkIntent, repo = 'shop'): StoredWorkRef {
   const stored = recordWorkRef({
     sessionId,
@@ -46,6 +64,10 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'omc-work-refs-'));
   savedOmcHome = process.env.OMC_HOME;
   process.env.OMC_HOME = home;
+});
+
+afterAll(() => {
+  for (const peer of peers) peer.kill();
 });
 
 afterEach(() => {
@@ -122,57 +144,57 @@ describe('repoName', () => {
 
 describe('claimConflicts', () => {
   it('warns a second live session that works on the same number', () => {
-    recordRef('alpha', process.pid, 123, 'work');
-    const stored = recordRef('beta', process.pid, 123, 'work');
+    recordRef('alpha', livePid(), 123, 'work');
+    const stored = recordRef('beta', livePid(), 123, 'work');
     expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([
       { sessionId: 'alpha', cwd: resolve(home, 'alpha'), number: 123, repo: 'shop', theirIntent: 'work' },
     ]);
   });
 
   it('reports a mention from the other session when this session works on the number', () => {
-    recordRef('alpha', process.pid, 123, 'mention');
-    const stored = recordRef('beta', process.pid, 123, 'work');
+    recordRef('alpha', livePid(), 123, 'mention');
+    const stored = recordRef('beta', livePid(), 123, 'work');
     expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([
       { sessionId: 'alpha', cwd: resolve(home, 'alpha'), number: 123, repo: 'shop', theirIntent: 'mention' },
     ]);
   });
 
   it('stays silent when both sessions only mention the number', () => {
-    recordRef('alpha', process.pid, 123, 'mention');
-    const stored = recordRef('beta', process.pid, 123, 'mention');
+    recordRef('alpha', livePid(), 123, 'mention');
+    const stored = recordRef('beta', livePid(), 123, 'mention');
     expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
   });
 
   it('reports a pair once, so the same command a second time is silent', () => {
-    recordRef('alpha', process.pid, 123, 'work');
-    const stored = recordRef('beta', process.pid, 123, 'work');
+    recordRef('alpha', livePid(), 123, 'work');
+    const stored = recordRef('beta', livePid(), 123, 'work');
     expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toHaveLength(1);
     expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
   });
 
   it('stays silent when the other session is dead', () => {
     recordRef('alpha', deadPid(), 123, 'work');
-    const stored = recordRef('beta', process.pid, 123, 'work');
+    const stored = recordRef('beta', livePid(), 123, 'work');
     expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
   });
 
   it('stays silent for the same number in another repository', () => {
-    recordRef('alpha', process.pid, 123, 'work', 'other');
-    const stored = recordRef('beta', process.pid, 123, 'work', 'shop');
+    recordRef('alpha', livePid(), 123, 'work', 'other');
+    const stored = recordRef('beta', livePid(), 123, 'work', 'shop');
     expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
   });
 });
 
 describe('recordWorkRef', () => {
   it('keeps the newest ten numbers of a session', () => {
-    for (let number = 101; number <= 112; number += 1) recordRef('alpha', process.pid, number, 'mention');
+    for (let number = 101; number <= 112; number += 1) recordRef('alpha', livePid(), number, 'mention');
     const numbers = findWorkRefs().map((ref) => ref.number).sort((a, b) => a - b);
     expect(numbers).toEqual(Array.from({ length: 10 }, (_, index) => 103 + index));
   });
 
   it('keeps a work intent when a mention of the same number follows', () => {
-    recordRef('alpha', process.pid, 123, 'work');
-    recordRef('alpha', process.pid, 123, 'mention');
+    recordRef('alpha', livePid(), 123, 'work');
+    recordRef('alpha', livePid(), 123, 'mention');
     expect(findWorkRefs({ number: 123 }).map((ref) => ref.intent)).toEqual(['work']);
   });
 });
@@ -180,7 +202,7 @@ describe('recordWorkRef', () => {
 describe('findWorkRefs and worktrees', () => {
   it('lists only live sessions', () => {
     recordRef('alpha', deadPid(), 123, 'work');
-    recordRef('beta', process.pid, 123, 'work');
+    recordRef('beta', livePid(), 123, 'work');
     expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['beta']);
   });
 
@@ -199,18 +221,74 @@ describe('findWorkRefs and worktrees', () => {
 describe('cleanup', () => {
   it('removes dead records last written more than seven days ago on the next write, and keeps the rest', () => {
     recordRef('dead-old', deadPid(), 5, 'work');
-    recordRef('live-old', process.pid, 6, 'work');
+    recordRef('live-old', livePid(), 6, 'work');
     recordRef('dead-new', deadPid(), 7, 'work');
     const garbage = getGlobalOmcStatePath('work-refs', 'session-garbage.json');
     writeFileSync(garbage, '{not json');
-    const old = (Date.now() - 8 * DAY_MS) / 1000;
-    for (const path of [recordFile('dead-old'), recordFile('live-old'), garbage]) utimesSync(path, old, old);
+    const old = Date.now() - 8 * DAY_MS;
+    ageRecord('dead-old', old);
+    ageRecord('live-old', old);
 
-    recordRef('writer', process.pid, 8, 'mention');
+    recordRef('writer', livePid(), 8, 'mention');
 
     expect(existsSync(recordFile('dead-old'))).toBe(false);
     expect(existsSync(recordFile('live-old'))).toBe(true);
     expect(existsSync(recordFile('dead-new'))).toBe(true);
     expect(existsSync(garbage)).toBe(true);
+  });
+});
+
+// Why these fail on the code before this change: every record of one host process counts as live, the newer one is not preferred,
+// and no touch function exists.
+describe('records of one host process', () => {
+  it('reports only the record written last for one host process', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    recordRef('beta', host, 123, 'work');
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['beta']);
+  });
+
+  it('gives no conflict to a session that replaced the record of its process', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    const stored = recordRef('beta', host, 123, 'work');
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
+  });
+
+  it('makes an older session live again when it is touched after another record of its process was written', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    recordRef('beta', host, 124, 'work');
+    expect(touchWorkSession({ sessionId: 'alpha', cwd: join(home, 'alpha'), pid: host })).toBe(true);
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['alpha']);
+    expect(findWorkRefs({ number: 124 })).toEqual([]);
+  });
+
+  it('leaves the record alone when its pid and directory did not change and no newer record exists', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    const before = readFileSync(recordFile('alpha'), 'utf8');
+    expect(touchWorkSession({ sessionId: 'alpha', cwd: join(home, 'alpha'), pid: host })).toBe(false);
+    expect(readFileSync(recordFile('alpha'), 'utf8')).toBe(before);
+  });
+
+  it('writes nothing when touched for a session without a record', () => {
+    expect(touchWorkSession({ sessionId: 'nobody', cwd: home, pid: livePid() })).toBe(false);
+    expect(existsSync(recordFile('nobody'))).toBe(false);
+  });
+
+  it('writes the new pid of a session that runs in a new process', () => {
+    recordRef('alpha', deadPid(), 123, 'work');
+    const host = livePid();
+    expect(touchWorkSession({ sessionId: 'alpha', cwd: join(home, 'alpha'), pid: host })).toBe(true);
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['alpha']);
+  });
+
+  it('ignores a record whose write time is not a valid date', () => {
+    recordRef('alpha', livePid(), 123, 'work');
+    const value = JSON.parse(readFileSync(recordFile('alpha'), 'utf8'));
+    value.written_at = 'yesterday';
+    writeFileSync(recordFile('alpha'), JSON.stringify(value));
+    expect(findWorkRefs({ number: 123 })).toEqual([]);
   });
 });

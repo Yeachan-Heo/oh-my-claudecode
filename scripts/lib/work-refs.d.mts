@@ -62,4 +62,10 @@ export function recordWorktreeRef(args: { cwd: string; number: number; repo?: st
 
 export function findWorkRefs(filter?: { number?: number; repo?: string }): WorkRefFound[];
 
+/**
+ * Keeps a session live at a prompt that names no number. Writes its record only when its pid or directory changed, or a newer record
+ * of the same host process exists. Returns true when it wrote; a session without a record writes nothing.
+ */
+export function touchWorkSession(args: { sessionId: string; cwd: string; pid: number }): boolean;
+
 export function claimConflicts(args: { sessionId: string; refs: StoredWorkRef[] }): WorkConflict[];

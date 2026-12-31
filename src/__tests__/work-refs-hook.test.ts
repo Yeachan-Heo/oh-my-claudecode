@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -21,7 +21,7 @@ interface HookRun {
 interface RunOptions {
   /** The value of OMC_WORK_REFS. Undefined leaves the variable unset. */
   workRefs?: string;
-  /** The host pid of the session (OMC_SESSION_OWNER_PID). Defaults to this test process, which is alive. */
+  /** The host pid of the session (OMC_SESSION_OWNER_PID). Defaults to a live peer process of the session id; two sessions share a pid only when a test says so. */
   owner?: number;
   /** The global state root (OMC_HOME). Defaults to the shared test root. */
   home?: string;
@@ -33,6 +33,17 @@ let bin: string;
 let callLog: string;
 let dirA: string;
 let dirB: string;
+const peers = new Map<string, ChildProcess>();
+
+/** The pid of a live process that stays up for the test run, one per name. A session is live only while its host pid is. */
+function peerPid(name: string): number {
+  let peer = peers.get(name);
+  if (peer === undefined) {
+    peer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    peers.set(name, peer);
+  }
+  return peer.pid as number;
+}
 
 function git(dir: string, args: string[]): void {
   execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
@@ -68,7 +79,7 @@ function runHook(dir: string, session: string, prompt: string, options: RunOptio
     OMC_JEV_LOG_DIR: join(base, 'jev'),
     OMC_AUTO_CHECKPOINT: '0',
     CLAUDE_CONFIG_DIR: join(base, 'claude-config'),
-    OMC_SESSION_OWNER_PID: String(options.owner ?? process.pid),
+    OMC_SESSION_OWNER_PID: String(options.owner ?? peerPid(session)),
     PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
   };
   delete env.OMC_WORK_REFS;
@@ -92,7 +103,7 @@ function systemMessage(run: HookRun): string {
   return String(JSON.parse(run.stdout).systemMessage ?? '');
 }
 
-function recordOf(session: string, stateHome = home): { refs: Array<Record<string, unknown>>; notified: string[] } {
+function recordOf(session: string, stateHome = home): { pid: number; refs: Array<Record<string, unknown>>; notified: string[] } {
   return JSON.parse(readFileSync(join(stateHome, 'state', 'work-refs', `session-${session}.json`), 'utf8'));
 }
 
@@ -108,6 +119,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+  for (const peer of peers.values()) peer.kill();
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -197,5 +209,59 @@ describe.skipIf(process.platform === 'win32')('keyword detector: work refs', () 
     expect(runHook(branchDir, 'work-refs-branch', 'hello', { workRefs: '1' }).status).toBe(0);
 
     expect(recordOf('work-refs-branch').refs).toEqual([expect.objectContaining({ number: 123, repo: 'other', intent: 'work', source: 'branch' })]);
+  });
+
+  // Why this fails on the code before this change: the record of the session before /clear keeps its live pid, so the new session
+  // is told about itself, and the third session is told about both records.
+  it('gives no notice of the record before /clear in the same process, and a third session sees only the newer one', () => {
+    const host = peerPid('host-clear');
+    const dirOld = repo('clear-old', ORIGIN);
+    const dirNew = repo('clear-new', ORIGIN);
+    const dirWatch = repo('clear-watch', ORIGIN);
+    expect(runHook(dirOld, 'work-refs-clear-old', 'fix issue #111', { workRefs: '1', owner: host }).status).toBe(0);
+
+    const cleared = runHook(dirNew, 'work-refs-clear-new', 'fix issue #111', { workRefs: '1', owner: host });
+    expect(systemMessage(cleared)).toBe('');
+
+    const watcher = runHook(dirWatch, 'work-refs-clear-watch', 'work on issue 111', { workRefs: '1', owner: peerPid('clear-watch') });
+    const message = systemMessage(watcher);
+    expect(message).toContain(`(${dirNew})`);
+    expect(message).not.toContain(dirOld);
+  });
+
+  // Why this fails on the code before this change: no prompt without a number writes the record, so the old session never becomes
+  // the newest record of its host process again, and the session replaced by /clear stays the one that is live.
+  it('makes an older session live again when it returns in the same process', () => {
+    const host = peerPid('host-return');
+    const dirOld = repo('return-old', ORIGIN);
+    const dirNew = repo('return-new', ORIGIN);
+    const dirWatch = repo('return-watch', ORIGIN);
+    expect(runHook(dirOld, 'work-refs-return-old', 'fix issue #222', { workRefs: '1', owner: host }).status).toBe(0);
+    expect(runHook(dirNew, 'work-refs-return-new', 'fix issue #222', { workRefs: '1', owner: host }).status).toBe(0);
+
+    const back = runHook(dirOld, 'work-refs-return-old', 'hello', { workRefs: '1', owner: host });
+    expect(back.status).toBe(0);
+    expect(systemMessage(back)).toBe('');
+
+    const watcher = runHook(dirWatch, 'work-refs-return-watch', 'fix issue #222', { workRefs: '1', owner: peerPid('return-watch') });
+    const message = systemMessage(watcher);
+    expect(message).toContain(`(${dirOld})`);
+    expect(message).not.toContain(dirNew);
+  });
+
+  // Why this fails on the code before this change: a prompt without a number leaves the record with the dead pid of the first run,
+  // so the watcher finds no live session for the number.
+  it('refreshes the host pid of a session resumed in a new process, at a prompt that names no number', () => {
+    const dirResume = repo('resume-shop', ORIGIN);
+    const dirWatch = repo('resume-watch', ORIGIN);
+    const ended = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8' });
+    expect(runHook(dirResume, 'work-refs-resume', 'fix issue #333', { workRefs: '1', owner: ended.pid }).status).toBe(0);
+
+    const resumedPid = peerPid('resume-host');
+    expect(runHook(dirResume, 'work-refs-resume', 'hello', { workRefs: '1', owner: resumedPid }).status).toBe(0);
+    expect(recordOf('work-refs-resume').pid).toBe(resumedPid);
+
+    const watcher = runHook(dirWatch, 'work-refs-resume-watch', 'fix issue #333', { workRefs: '1', owner: peerPid('resume-watch') });
+    expect(systemMessage(watcher)).toContain(`(${dirResume})`);
   });
 });

@@ -2834,6 +2834,11 @@ async function attachAliasWarning(prompt, sessionId, directory) {
   } catch { /* the warning never breaks the hook */ }
 }
 
+/** A value for a message: control characters become spaces and the ends are trimmed. */
+function plainText(value) {
+  return String(value).replace(/\p{Cc}+/gu, ' ').trim();
+}
+
 /**
  * Work refs (opt-in: OMC_WORK_REFS=1). Records the issue or PR number that the prompt names and the one of the checked-out branch
  * for this session. When another live session holds the same number, the user gets one system message per pair; nothing is blocked.
@@ -2855,13 +2860,17 @@ async function attachWorkRefNotice(prompt, sessionId, directory) {
       fromPrompt && { ...fromPrompt, source: 'prompt' },
       fromBranch && { ...fromBranch, source: 'branch' },
     ].filter(Boolean);
+    if (asked.length === 0) {
+      work.touchWorkSession({ sessionId, cwd: directory, pid });
+      return;
+    }
     const stored = asked.map((ref) => work.recordWorkRef({ sessionId, cwd: directory, pid, ref })).filter(Boolean);
     const conflicts = stored.length === 0 ? [] : work.claimConflicts({ sessionId, refs: stored });
     if (conflicts.length === 0) return;
     const names = await otherSessionNames(new Set(conflicts.map((conflict) => conflict.sessionId)));
     for (const conflict of conflicts) {
-      const name = names.get(conflict.sessionId) ?? conflict.sessionId.slice(0, 8);
-      const place = `session "${name}" (${conflict.cwd})`;
+      const name = plainText(names.get(conflict.sessionId) ?? conflict.sessionId.slice(0, 8));
+      const place = `session "${name}" (${plainText(conflict.cwd)})`;
       attachSystemMessage(conflict.theirIntent === 'work'
         ? `OMC: #${conflict.number} is already being worked on in ${place}. Nothing is blocked.`
         : `OMC: #${conflict.number} also came up in ${place}. Nothing is blocked.`);

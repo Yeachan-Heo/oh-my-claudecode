@@ -102,6 +102,15 @@ export const guide: GuideFile = {
       after: 'Links do not appear by themselves: you or Claude must run omc pr bind in each session, and older sessions stay unlinked. Run it inside Claude Code; from a plain terminal add --session <id>. The pull request is looked up on GitHub, so gh must be signed in. The note stays in the .omc folder of the project.',
       with: [],
     },
+    'work-refs': {
+      does: 'You find out when two Claude sessions are on the same issue or pull request. OMC notes the number in your message, or in a branch name such as fix/123-login. If another open session on this computer has the same number, a message names that session and its folder.',
+      when: 'Several Claude sessions are open on one project, and you may give the same issue to two of them without noticing.',
+      example: 'You type "fix #123" in one session, then "review #123" in another. The second shows: OMC: #123 is already being worked on in session "checkout-fix" (/path). Nothing is blocked.',
+      after: 'Nothing is blocked, and a session hears about the same match only once. Both sessions need this on. If both only mention the number, without a word such as fix or review, you see nothing. Repositories are compared by name only. Team workers are not checked. OMC must be installed as a Claude Code plugin.',
+      with: [
+        { feature: 'session-pr', why: 'It links a session to its pull request, so that you can find the session later.' },
+      ],
+    },
     'pr-reviewers': {
       does: 'You get a ranked list of people who could review your change, with the reasons for each. OMC reads the CODEOWNERS file, which names who is responsible for which files, and the git history. After your yes it asks one of them on GitHub.',
       when: 'Your pull request is ready in a large project, and you do not know whom to ask for a review.',
