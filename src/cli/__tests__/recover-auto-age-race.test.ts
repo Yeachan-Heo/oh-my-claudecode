@@ -70,6 +70,22 @@ describe('omc recover auto while another window resumes the newest session', () 
   });
 
   it.each([
+    ['right after its activity was read', BOOT + 60],
+    ['but does nothing in it yet', BOOT - 3600],
+  ])('still counts what the newest session did before the restart when the other window resumes it %s', async (_name, activity) => {
+    const f = lateResumesAt('recover');
+    race.resume = () => sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: BOOT }, activity);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive };
+    for (let run = 0; run < 2; run += 1) {
+      const auto = captured();
+      await recoverAutoCommand(settings, auto.out);
+      expect(race.resume).toBeNull();
+      expect(auto.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
+    }
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it.each([
     ['cannot be read', (path: string) => {
       rmSync(path);
       mkdirSync(path);
