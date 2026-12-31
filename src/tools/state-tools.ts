@@ -220,7 +220,7 @@ async function writeTeamState(
   statePath: string,
   sessionId: string | undefined,
   patch: Record<string, unknown>,
-  phaseGuard?: { verifyEntry: boolean; tasks: PhaseGuardTask[] },
+  phaseGuard?: { tasks: PhaseGuardTask[] },
 ): Promise<TeamStateMutationOutcome> {
   return withProcessIdentityFileLock(teamStateLockPath(statePath), () => {
     if (!recoverEmergencyStateFile(statePath)) {
@@ -244,7 +244,7 @@ async function writeTeamState(
       let next = patch;
       let notice: string | undefined;
       if (phaseGuard) {
-        const verdict = guardTeamPhase(current, patch, phaseGuard.tasks, { verifyEntry: phaseGuard.verifyEntry });
+        const verdict = guardTeamPhase(current, patch, phaseGuard.tasks);
         if (verdict.action === 'refuse') return { result: 'refused' as const, reason: verdict.reason };
         next = verdict.patch;
         notice = verdict.notice;
@@ -1559,15 +1559,10 @@ export const stateWriteTool: ToolDefinition<{
       let namedPauseCommitted = false;
       let teamPhaseNotice: string | undefined;
       if (mode === 'team') {
-        // The phase guard runs unless OMC_TEAM_PHASE_GUARD=0. The open-task check on team-verify needs OMC_TEAM_PHASE_GUARD=1, so the task list is read only then.
-        const guardSwitch = process.env.OMC_TEAM_PHASE_GUARD?.trim();
-        const verifyEntry = guardSwitch === '1';
-        const phaseGuard = guardSwitch === '0'
-          ? undefined
-          : {
-              verifyEntry,
-              tasks: verifyEntry && builtState.current_phase === 'team-verify' && sessionId ? readSessionTasks(sessionId) : [],
-            };
+        // The phase guard is opt-in; the task list is read only for a move into team-verify, the one rule that needs it.
+        const phaseGuard = process.env.OMC_TEAM_PHASE_GUARD === '1'
+          ? { tasks: builtState.current_phase === 'team-verify' && sessionId ? readSessionTasks(sessionId) : [] }
+          : undefined;
         const teamMutation = await writeTeamState(statePath, sessionId, omitUndefinedFields(stateWithMeta), phaseGuard);
         if (teamMutation.result !== 'written') {
           const message = teamMutation.result === 'refused'

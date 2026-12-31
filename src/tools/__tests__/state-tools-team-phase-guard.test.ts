@@ -109,8 +109,8 @@ describe('state_write team phase guard', () => {
     expect(readState().current_phase).toBe('team-exec');
   });
 
-  it.each<[string, string | undefined]>([['unset', undefined], ['1', '1']])('fails the fix loop on the fourth entry into team-fix (OMC_TEAM_PHASE_GUARD: %s)', async (_label, guard) => {
-    if (guard !== undefined) process.env.OMC_TEAM_PHASE_GUARD = guard;
+  it('fails the fix loop on the fourth entry into team-fix with OMC_TEAM_PHASE_GUARD=1', async () => {
+    process.env.OMC_TEAM_PHASE_GUARD = '1';
 
     expect((await writePhase('team-exec')).isError).not.toBe(true);
     const counters: unknown[] = [];
@@ -133,6 +133,24 @@ describe('state_write team phase guard', () => {
     expect(state.last_failure_reason).toBe('fix-loop-max-attempts-exceeded');
   });
 
+  it('leaves the fourth team-fix entry in team-fix without a limit when OMC_TEAM_PHASE_GUARD is unset', async () => {
+    await enterFixLoops(4);
+
+    expect(readState().current_phase).toBe('team-fix');
+    expect(readState().fix_loop_count).toBeUndefined();
+  });
+
+  it('keeps max_fix_loops as written and adds no notice when OMC_TEAM_PHASE_GUARD is unset', async () => {
+    expect((await writePhase('team-exec')).isError).not.toBe(true);
+
+    const result = await writePhase('team-fix', { max_fix_loops: 10 });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.content[0].text).not.toContain('NOTICE');
+    expect(readState().max_fix_loops).toBe(10);
+    expect(readState().fix_loop_count).toBeUndefined();
+  });
+
   it('leaves the fourth team-fix entry in team-fix when OMC_TEAM_PHASE_GUARD is 0', async () => {
     process.env.OMC_TEAM_PHASE_GUARD = '0';
 
@@ -143,6 +161,7 @@ describe('state_write team phase guard', () => {
   });
 
   it('keeps the limit at 3 and reports a notice when a write raises max_fix_loops without a reason', async () => {
+    process.env.OMC_TEAM_PHASE_GUARD = '1';
     expect((await writePhase('team-exec')).isError).not.toBe(true);
 
     const result = await writePhase('team-fix', { max_fix_loops: 10 });
@@ -154,6 +173,7 @@ describe('state_write team phase guard', () => {
   });
 
   it('writes a limit equal to the stored one without a notice', async () => {
+    process.env.OMC_TEAM_PHASE_GUARD = '1';
     expect((await writePhase('team-exec', { max_fix_loops: 3 })).isError).not.toBe(true);
 
     const result = await writePhase('team-fix', { max_fix_loops: '3' });
@@ -163,6 +183,7 @@ describe('state_write team phase guard', () => {
   });
 
   it('starts a new run at zero fix loops when the stored run is inactive', async () => {
+    process.env.OMC_TEAM_PHASE_GUARD = '1';
     expect((await stateWriteTool.handler({
       mode: 'team',
       active: false,
@@ -180,6 +201,7 @@ describe('state_write team phase guard', () => {
   });
 
   it('enters team-fix past the default limit with a raised limit and a reason from the user or lead', async () => {
+    process.env.OMC_TEAM_PHASE_GUARD = '1';
     await enterFixLoops(4);
     expect(readState().current_phase).toBe('failed');
 

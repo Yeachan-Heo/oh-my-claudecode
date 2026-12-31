@@ -171,7 +171,6 @@ export function guardTeamPhase(
   current: Record<string, unknown>,
   patch: Record<string, unknown>,
   tasks: PhaseGuardTask[],
-  options: { verifyEntry: boolean } = { verifyEntry: true },
 ): PhaseGuardVerdict {
   const from = currentPhaseOf(current);
   const to = targetPhaseOf(patch);
@@ -186,9 +185,7 @@ export function guardTeamPhase(
     : keepFixLoopLimits(current, patch);
   let verdict: PhaseGuardVerdict;
   if (to === 'team-verify' && from !== 'team-verify') {
-    verdict = options.verifyEntry
-      ? guardVerifyEntry(current, kept.patch, tasks)
-      : { action: 'write', patch: { ...kept.patch } };
+    verdict = guardVerifyEntry(current, kept.patch, tasks);
   } else if (to === 'team-fix') {
     verdict = guardFixEntry(current, kept.patch, from);
   } else {
