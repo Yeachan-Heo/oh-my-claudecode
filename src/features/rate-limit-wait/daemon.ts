@@ -206,6 +206,9 @@ export function readDaemonState(config?: DaemonConfig): DaemonState | null {
     if (state.rateLimitStatus?.weeklyResetsAt) {
       state.rateLimitStatus.weeklyResetsAt = new Date(state.rateLimitStatus.weeklyResetsAt);
     }
+    if (state.rateLimitStatus?.monthlyResetsAt) {
+      state.rateLimitStatus.monthlyResetsAt = new Date(state.rateLimitStatus.monthlyResetsAt);
+    }
     if (state.rateLimitStatus?.nextResetAt) {
       state.rateLimitStatus.nextResetAt = new Date(state.rateLimitStatus.nextResetAt);
     }

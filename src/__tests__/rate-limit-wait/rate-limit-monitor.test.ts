@@ -97,7 +97,7 @@ describe('rate-limit-monitor', () => {
       expect(result!.nextResetAt).toEqual(resetTime);
     });
 
-    it('should detect both limits and return earliest reset', async () => {
+    it('should return the latest reset when both limits are exhausted', async () => {
       const fiveHourReset = new Date(Date.now() + 3600000); // 1 hour
       const weeklyReset = new Date(Date.now() + 86400000); // 1 day
       vi.mocked(getUsage).mockResolvedValue({
@@ -117,7 +117,50 @@ describe('rate-limit-monitor', () => {
       expect(result!.fiveHourLimited).toBe(true);
       expect(result!.weeklyLimited).toBe(true);
       expect(result!.isLimited).toBe(true);
-      expect(result!.nextResetAt).toEqual(fiveHourReset); // Earlier reset
+      expect(result!.nextResetAt).toEqual(weeklyReset); // Both windows must reset
+    });
+
+    it('should return no reset time when an exhausted limit has no known reset', async () => {
+      const fiveHourReset = new Date(Date.now() + 3600000); // 1 hour
+      vi.mocked(getUsage).mockResolvedValue({
+        rateLimits: {
+          fiveHourPercent: 100,
+          weeklyPercent: 100,
+          fiveHourResetsAt: fiveHourReset,
+          weeklyResetsAt: null,
+          monthlyPercent: 0,
+          monthlyResetsAt: null,
+        },
+      });
+
+      const result = await checkRateLimitStatus();
+
+      expect(result).not.toBeNull();
+      expect(result!.isLimited).toBe(true);
+      expect(result!.nextResetAt).toBeNull();
+      expect(result!.timeUntilResetMs).toBeNull();
+      expect(formatRateLimitStatus(result!)).toBe('5-hour limit reached and Weekly limit reached');
+    });
+
+    it('should ignore an unexhausted limit without a reset time', async () => {
+      const weeklyReset = new Date(Date.now() + 86400000); // 1 day
+      vi.mocked(getUsage).mockResolvedValue({
+        rateLimits: {
+          fiveHourPercent: 50,
+          weeklyPercent: 100,
+          fiveHourResetsAt: null,
+          weeklyResetsAt: weeklyReset,
+          monthlyPercent: 0,
+          monthlyResetsAt: null,
+        },
+      });
+
+      const result = await checkRateLimitStatus();
+
+      expect(result).not.toBeNull();
+      expect(result!.fiveHourLimited).toBe(false);
+      expect(result!.isLimited).toBe(true);
+      expect(result!.nextResetAt).toEqual(weeklyReset);
     });
 
     it('should return not limited when under thresholds', async () => {
