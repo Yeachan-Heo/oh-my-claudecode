@@ -3183,7 +3183,7 @@ omc team show fix-login --json                    # one team as JSON
 
 ### Resource use (`omc resources`)
 
-`omc resources` lists the memory and CPU of the Claude Code sessions and team workers on this computer. It is registered only when `OMC_RESOURCES=1` is set; otherwise the command does not exist. It is read-only: nothing is signalled, and detached programs are not listed.
+`omc resources` lists the memory and CPU of the Claude Code sessions and team workers on this computer. It is registered only when `OMC_RESOURCES=1` is set; otherwise the command does not exist. It is read-only: nothing is signalled, and detached programs are not listed. Sessions come from `claude agents --json`; workers come from the team files.
 
 ```bash
 OMC_RESOURCES=1 omc resources           # table, largest memory first

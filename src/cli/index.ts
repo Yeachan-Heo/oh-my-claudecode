@@ -367,8 +367,8 @@ async function defaultAction() {
     return;
   }
 
-  // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
-  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
+  // `refine`, `gate`, `board` and `resources` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1, OMC_RESOURCES=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
+  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board' || args[0] === 'resources') {
     console.error(`error: unknown command '${args[0]}'`);
     process.exit(1);
   }
