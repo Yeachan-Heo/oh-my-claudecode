@@ -232,6 +232,25 @@ describe('team cleanup after a restart', () => {
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
   });
 
+  // An older build that refreshed the manifest after a restart moves sessionStartedAt to the new session start but leaves createdAt on the
+  // previous boot. The later of the two dates the job, so the team is shut down in the boot that refreshed it.
+  it('shuts the team down for a job without a boot field refreshed in this boot', async () => {
+    const sessionId = 'restart-older-build-refreshed';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    resignJob(sessionId, (job) => {
+      delete job.boot;
+      job.createdAt = new Date((bootStartSeconds() - 3600) * 1000).toISOString();
+      job.sessionStartedAt = new Date(Date.now()).toISOString();
+    });
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
   // Created a minute after this boot began, the job is from this boot: the team is shut down. This case also passes on the old cutoff.
   it('shuts the team down for a job without a boot field created a minute after this boot began', async () => {
     const sessionId = 'restart-older-build-60s-after';

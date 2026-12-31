@@ -327,12 +327,19 @@ const BOOT_TIME_TOLERANCE_SECONDS = 5;
 
 /**
  * Whether the job was recorded before the last restart. A job without the boot field is from an older build: it counts as an earlier boot
- * when it was created before this boot began plus BOOT_TIME_TOLERANCE_SECONDS. The boot start is estimated, so a job created within that
+ * when the latest of its createdAt and sessionStartedAt is before this boot began plus BOOT_TIME_TOLERANCE_SECONDS. The session start is
+ * the later time when an older build refreshed an unfinished manifest after a restart, since that refresh updates sessionStartedAt but
+ * leaves createdAt on the previous boot. The boot start is estimated, so a job recorded within that
  * tolerance after it is kept as an earlier boot too: the team is left alone, which is the safer error.
  */
 export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
   const current = currentBootIdentity();
-  if (!job.boot) return Date.parse(job.createdAt) < (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
+  if (!job.boot) {
+    const created = Date.parse(job.createdAt);
+    const started = job.sessionStartedAt === undefined ? NaN : Date.parse(job.sessionStartedAt);
+    const recordedAt = Number.isNaN(started) ? created : Math.max(created, started);
+    return recordedAt < (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
+  }
   if (job.boot.id !== null && current.id !== null) return job.boot.id !== current.id;
   return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
 }
