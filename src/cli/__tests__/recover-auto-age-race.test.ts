@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 
@@ -83,6 +83,22 @@ describe('omc recover auto while another window resumes the newest session', () 
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive }, auto.out)).toBe(1);
     expect(race.resume).toBeNull();
     expect(auto.lines).toContainEqual(expect.stringMatching(/^age cutoffs not available: .*; nothing resumed$/));
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it.each(['transcript', 'turn state'])('resumes nothing when the time of the %s of the newest session cannot be read', async (which) => {
+    const f = lateResumesAt('turn');
+    // A link to itself exists but cannot be followed (ELOOP).
+    race.resume = (turnState) => {
+      const transcript = join(f.project, 'late.jsonl');
+      const path = which === 'transcript' ? transcript : turnState;
+      rmSync(transcript);
+      symlinkSync(path, path);
+    };
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive }, auto.out)).toBe(1);
+    expect(race.resume).toBeNull();
+    expect(auto.lines).toContainEqual(expect.stringMatching(/^age cutoffs not available: ELOOP.*; nothing resumed$/));
     expect(startedSessions(f)).toEqual([]);
   });
 

@@ -111,14 +111,18 @@ function turnStateFileOf(candidate: RecoverCandidate): string | undefined {
   }
 }
 
-/** The newer mtime of the transcript and the turn state, in ms; undefined when neither can be read. */
+/**
+ * The newer mtime of the transcript and the turn state, in ms; undefined when neither exists. Any other failure throws: an
+ * activity that only cannot be read now must not drop out of its start.
+ */
 function lastActivityMs(candidate: RecoverCandidate): number | undefined {
   const times = [candidate.transcriptPath, turnStateFileOf(candidate)].flatMap((path) => {
     if (!path) return [];
     try {
       return [statSync(path).mtimeMs];
-    } catch {
-      return [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
     }
   });
   return times.length > 0 ? Math.max(...times) : undefined;
@@ -284,7 +288,7 @@ function ageVerdicts(
 /**
  * Age verdicts whose saved cutoff snapshot and cutoff save happen under the age-cutoffs lock. A concurrent `auto` that saves a cutoff
  * cannot then resume the newest session and have SessionStart rewrite its record while this run judges from an older snapshot.
- * Throws when the lock cannot be taken, a session record or the saved cutoffs cannot be read, or they cannot be saved: without them, a later run could resume what this one leaves out.
+ * Throws when the lock cannot be taken, a session record, its activity or the saved cutoffs cannot be read, or they cannot be saved: without them, a later run could resume what this one leaves out.
  */
 function ageVerdictsLocked(
   globalRoot: string,
