@@ -1563,7 +1563,7 @@
     },
     {
       "name": "OMC_NOTIFY_OUTBOX",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_NOTIFY_PROFILE",

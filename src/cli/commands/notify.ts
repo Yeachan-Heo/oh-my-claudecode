@@ -9,6 +9,7 @@ import { platformAdapter, platformAdapters, platformSwitchName } from '../../not
 import { getEnabledPlatforms, getNotificationConfig, replyAccessSources } from '../../notifications/config.js';
 import { dispatchNotifications } from '../../notifications/dispatcher.js';
 import { redactTokens } from '../../notifications/redact.js';
+import { outboxEnabled } from '../../notifications/outbox.js';
 import { projectFile } from '../../notifications/channel-actions.js';
 import type { NotificationConfig, NotificationPayload, NotificationResult } from '../../notifications/types.js';
 
@@ -111,6 +112,13 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
     timestamp: new Date().toISOString(),
   };
   const dispatch = await dispatchNotifications(deps.config, SEND_EVENT, payload, undefined, targets);
+  if (outboxEnabled()) {
+    // A failed chat send that may be repeated is queued for a later try, and the chat worker is started for it.
+    // Loaded here, not at import, so the queue stays out of the command while the switch is off.
+    const chatQueue = await import('../../notifications/chat-outbox.js');
+    chatQueue.queueFailedChats(deps.config, SEND_EVENT, payload, undefined, dispatch.results);
+    chatQueue.ensureChatWorker();
+  }
   // A target without a result was held by its handoff gate or did not run: it is reported as failed, never as sent.
   const answered = new Set(dispatch.results.map((result) => result.platform));
   const unanswered: NotificationResult[] = targets
@@ -121,27 +129,44 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
       error: 'no result: the handoff gate held the send or the platform did not run',
     }));
   const results = [...dispatch.results, ...unanswered];
+  // Loaded here, not at import, so the notification index stays out of the CLI's startup.
+  const { willRetryByItself } = await import('../../notifications/index.js');
 
   const stdout: string[] = [];
   const stderr: string[] = [];
   for (const result of results) {
     if (result.success) {
       stdout.push(`${result.platform}: sent`);
+    } else if (willRetryByItself(result)) {
+      stdout.push(`${result.platform}: queued for retry`);
     } else {
-      stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}`);
+      stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}${waitNote(result)}`);
     }
   }
-  const sent = results.length > 0 && results.every((result) => result.success);
+  // Only a message that went out, or that the chat queue repeats by itself, is accepted: any other failure fails the command.
+  const sent = results.length > 0 && results.every((result) => result.success || willRetryByItself(result));
   if (options.json) {
     const jsonResults = results.map((result) => ({
       platform: result.platform,
       success: result.success,
       ...(result.messageId !== undefined && { messageId: result.messageId }),
+      ...(result.queued === true && { queued: true }),
       ...(result.error !== undefined && { error: redactTokens(result.error) }),
     }));
     return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results: jsonResults })], stderr };
   }
   return { code: sent ? 0 : 1, stdout: options.quiet ? [] : stdout, stderr };
+}
+
+/**
+ * What a failed message kept in the queue waits for: a refused key waits for a new key; a webhook or relay message waits for
+ * the next notification or for `omc relay flush`. Empty when the queue did not keep the message.
+ */
+function waitNote(result: NotificationResult): string {
+  if (!result.queued) return '';
+  return result.retry?.refusedKey === true
+    ? '; the message waits for a new key'
+    : '; the message goes out at the next notification or with omc relay flush';
 }
 
 /** The --file path to read: checked against the project only when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1, else read as given. */

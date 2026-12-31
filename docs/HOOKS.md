@@ -350,7 +350,7 @@ Fires when a permission request arises during Bash tool execution.
 
 Fires when Claude Code sends a notification.
 
-With `OMC_NOTIFY_OUTBOX=1` a failed webhook delivery waits in the queue until a drain sends it, and a queued delivery whose session is off-record by then is removed unsent (`omc relay flush` refuses in an off-record session with exit code 2).
+With `OMC_NOTIFY_OUTBOX=1` a chat, webhook or relay message that cannot be sent now waits in the queue and is sent again (see [Outbox](NOTIFICATIONS.md#outbox)), and a queued message whose session is off-record by then is removed unsent (`omc relay flush` refuses in an off-record session with exit code 2).
 
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|

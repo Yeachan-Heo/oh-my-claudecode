@@ -1106,6 +1106,6 @@ By default the body is the standard OMC JSON. To send another JSON shape, set `b
 - Variables: `event`, `message`, `projectName`, `projectPath`, `sessionId`, `timestamp`, `duration`, `reason`, `question`, `questionOptions`, `contextSummary`, `lastAssistantMessage`, `agentsSpawned`, `agentsCompleted`, `activeMode`. The full list is `KNOWN_VARIABLES` in `src/notifications/template-engine.ts`.
 - `{{duration}}` without a time gives `unknown`, so `{{#if duration}}` is always true.
 - `{{#if name}}...{{/if}}` keeps its content only when the variable is not empty. It works inside one string, does not nest and has no `else`.
-- With `OMC_NOTIFY_OUTBOX=1`, the body from a template gets no `created_at` or `sent_at` field.
+- A webhook body template is sent as written, with or without `OMC_NOTIFY_OUTBOX=1`: no `created_at` or `sent_at` field is added to it.
 
 For OpenClaw, the gateway is configured separately in `${CLAUDE_CONFIG_DIR:-~/.claude}/omc_config.openclaw.json`; see [OpenClaw Integration](../../README.md#openclaw-integration) in README.md for the file format.

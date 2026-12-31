@@ -22,7 +22,9 @@ import {
   routeEscalation,
   type EscalationRecord,
   type EscalationSeverity,
+  type ReescalationChange,
 } from "../../notifications/escalation.js";
+import { willRetryByItself } from "../../notifications/index.js";
 import type { DispatchResult, NotificationPlatform } from "../../notifications/types.js";
 
 interface CreateOptions {
@@ -52,13 +54,43 @@ function parseSeverity(raw: string | undefined): EscalationSeverity | null {
   return (ESCALATION_SEVERITIES as readonly string[]).includes(upper) ? (upper as EscalationSeverity) : null;
 }
 
-// What happened to a new entry, in words: a stored entry is not a sent message.
+// What happened to an entry, in words: a stored entry is not a sent message.
 function deliveryLine(routePlatforms: NotificationPlatform[], result: DispatchResult | null): string {
   if (routePlatforms.length === 0) return "Not sent: the route has no platform; the entry shows only in the inbox view.";
   if (result === null) return "Not sent: notifications are off, not configured, or the escalation event is disabled.";
-  if (result.anySuccess) return `Sent to ${result.results.filter((r) => r.success).map((r) => r.platform).join(", ")}.`;
-  const failed = result.results.map((r) => (r.error ? `${r.platform} (${r.error})` : r.platform)).join(", ");
-  return `Not sent${failed ? `: ${failed}` : ""}.`;
+  const sent = result.results.filter((r) => r.success).map((r) => r.platform);
+  if (sent.length > 0) return `Sent to ${sent.join(", ")}.`;
+  // Only a message the chat queue repeats by itself is accepted for a later try. Anything else, such as a refused key or a
+  // webhook or relay entry, is named as not sent, even when another platform is queued.
+  const queued = result.results.filter((r) => willRetryByItself(r)).map((r) => r.platform);
+  const failed = result.results
+    .filter((r) => !willRetryByItself(r))
+    .map((r) => (r.error ? `${r.platform} (${r.error})` : r.platform));
+  const parts: string[] = [];
+  if (queued.length > 0) parts.push(`Queued for retry on ${queued.join(", ")}.`);
+  if (failed.length > 0) parts.push(`Not sent: ${failed.join(", ")}.`);
+  return parts.length > 0 ? parts.join(" ") : "Not sent.";
+}
+
+// A platform sent the raise directly. A dispatch with no results is a ledger hit: the message went out earlier.
+function sentDirectly(dispatch: DispatchResult): boolean {
+  return dispatch.results.some((r) => r.success);
+}
+
+// The chat queue took the raise and will repeat it, and no platform sent it directly.
+function queuedOnly(dispatch: DispatchResult | null): boolean {
+  return dispatch !== null && !sentDirectly(dispatch) && dispatch.results.some((r) => willRetryByItself(r));
+}
+
+// The JSON of a stale change: its platform answer stays out, and `queued` appears only when the queue took the raise alone.
+function staleChangeJson(change: ReescalationChange): Record<string, unknown> {
+  return {
+    record: change.record,
+    from: change.from,
+    to: change.to,
+    delivered: change.delivered,
+    ...(queuedOnly(change.dispatch) ? { queued: true } : {}),
+  };
 }
 
 function formatLine(record: EscalationRecord): string {
@@ -154,12 +186,18 @@ Examples:
     .action(async (options: { dryRun?: boolean } & JsonFlag) => {
       try {
         const changes = await reescalateStale(escalationStorePath(), { dryRun: options.dryRun });
-        if (options.json) return printJson(changes);
+        if (options.json) return printJson(changes.map(staleChangeJson));
         if (changes.length === 0) return console.log("No stale escalations.");
         const prefix = options.dryRun ? "Would raise" : "Raised";
         for (const change of changes) {
           if (change.delivered === false) {
             console.log(`${change.record.id}: ${change.from} -> ${change.to} raised, not delivered; kept at ${change.from}`);
+            continue;
+          }
+          // The level is raised and stays so, but when no platform sent it, the line says what the platforms answered.
+          if (change.dispatch !== null && change.dispatch.results.length > 0 && !sentDirectly(change.dispatch)) {
+            const line = deliveryLine(escalationPlatforms(getEscalationSettings().routes[change.to]), change.dispatch);
+            console.log(`${change.record.id}: ${change.from} -> ${change.to} (re-escalation ${change.record.reescalation_count}). ${line}`);
             continue;
           }
           console.log(`${prefix} ${change.record.id}: ${change.from} -> ${change.to} (re-escalation ${change.record.reescalation_count})`);

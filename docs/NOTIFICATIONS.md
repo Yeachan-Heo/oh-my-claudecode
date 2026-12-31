@@ -476,12 +476,75 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
 
    Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
 
-10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; then a send that fails on the way is kept, and `omc relay flush` sends it again. An HTTP 400 refusal, a missing `url` and a missing enrollment are not queued.
+10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; the rules are in [Outbox](#outbox). A send with a missing `url` or without enrollment is not queued.
 
 ### Limits
 
 - A reply also needs its sender in `OMC_RELAY_ALLOWED_USERS` (the sender id on the connector's platform) or an approved pairing, a session in tmux or Herdr, and `OMC_REPLY_ENABLED` not set to `false`.
 - The connector sends to its own chat only. A `target` in the agent's config that is not the connector's configured chat is refused.
+
+## Outbox
+
+With `OMC_NOTIFY_OUTBOX=1`, a notice that cannot be sent now is kept and sent again later. Without it nothing is queued: a failed send is reported as failed, as before. Entries are files in the `notify-outbox` folder of the OMC state folder; chat entries are in its `chat/` folder.
+
+**What is queued**
+
+- Chat messages to Telegram, Discord (link or bot) and Slack (link or bot) when the platform answers with a failure that may be repeated: a rate limit (HTTP 429 or Slack `ratelimited`), an outage (503, Slack `service_unavailable`), a timeout or 5xx answer, a lost connection, or a refused key (HTTP 401, Slack `invalid_auth`, `token_revoked`, `account_inactive`). Parts that were not sent are kept.
+- Session-end messages to these chat platforms are queued at once, whether or not the send would fail. The hook does not wait for the network; the queue sends them. A platform the queue does not take is sent directly, as before.
+- Webhook deliveries that fail with a network error, HTTP 401, 403, 408, 429 or 5xx. A webhook with custom headers (they may hold credentials) or with `retry: false` is not queued.
+- Relay messages the connector did not accept, except HTTP 400, which is the connector refusing the send.
+
+**What is not queued**
+
+- Feishu, ntfy, IRC, Mattermost, Matrix and the other adapters. Their failures are reported as before.
+- Other chat answers that a repeat cannot fix, such as HTTP 400, 403 or 404.
+
+**When a queued chat message is sent again**
+
+A background worker sends the due messages, holding one lock per chat target. Each notification starts it when the queue is not empty, so messages left from before a restart are sent too.
+
+- A repeatable failure (rate limit, outage, lost connection): after 5 s, 15 s, 1 min, 5 min and 15 min, then every 30 min. A longer wait given by the platform (`Retry-After`) is used instead, at most one hour.
+- An unknown outcome (timeout, 5xx, connection lost after sending): the part is tried again after 15 s, 1 min, 5 min and 15 min. The fifth try with an unknown outcome drops the part, so the chat does not get it repeatedly.
+- A refused key: not repeated with that key. The message waits until the chat has a new key in the configuration. The queue keeps only a hash of the refused key.
+- A message older than 24 hours is moved to `expired/` without its text, and that copy is removed after seven days.
+- The queue holds at most 200 messages. When it is full, a message is sent directly, as before.
+
+**When a queued webhook or relay delivery is sent again**
+
+There is no timer and no backoff. A drain (a detached process) sends every queued delivery once, and a delivery it does not get through stays queued. A drain starts when a delivery is queued, after a successful webhook send (at most one a minute, while the queue is not empty), and with `omc relay flush`.
+
+- A 2xx answer removes the delivery. A 400, 413 or 422 answer moves it to `corrupt/`, and it is not sent again.
+- A delivery older than seven days is moved to `expired/` without a request.
+- Every attempt carries the same `X-Request-ID`, so a receiver can drop a repeat.
+- `omc relay flush` also sends the chat queue once.
+
+**What the commands report**
+
+With `OMC_NOTIFY_OUTBOX=1`, `omc notify send` queues a failed send by the rules above: a chat send goes to the chat queue, and a webhook or relay send is queued by its own adapter.
+
+A message counts as accepted only when the queue sends it again by itself, with no new command. That is a chat message (Telegram, Discord or Slack, link or bot) that the queue took and whose key was not refused. Three cases are not accepted, and the command reports them as failed:
+
+- A webhook or relay entry. The queue has no timer for these: the entry is sent only at the next notice or `omc relay flush`.
+- A chat entry with a refused key. It waits for a new key in the configuration.
+- Any other failed send, which was not queued.
+
+A queued entry that is not accepted stays in the queue, so a later try can still send it. The command reports it as failed all the same.
+
+- `omc notify send` prints `<platform>: queued for retry` on stdout for an accepted chat message, and exits 0 only when every platform sent or was accepted. Any other platform makes it exit 1. `--quiet` prints no text line.
+- `--json` gives an accepted chat message `"success": false` with `"queued": true`. The exit code follows the same rule.
+
+`omc cron` counts a job's notify delivery as done only when every platform sent it or the queue accepted it. Otherwise the job saves its output, exits 1 and prints `cron <job>: not delivered to <platforms>; output saved to <file>`. A run is not retried, so platforms that did confirm are not sent again.
+
+`omc escalate` says `Queued for retry on <platforms>.` for an accepted chat message. If a platform sent it directly, the line says `Sent to <platforms>.` and names only the platforms that sent. Any other failure is named as `Not sent: <platform> (<error>).`, also when another platform is queued.
+
+**Off the record and stored data**
+
+- `OMC_NOTIFY=0` and an off-record session send nothing, so nothing is queued for them. A queued message whose session goes off the record before it is due is removed unsent.
+- Chat entries hold the masked text and the chat target, never the bot token or the webhook URL; the send reads the chat's current configuration. Webhook and relay entries hold the URL and the masked body. Secrets are read when sending, not stored.
+
+**Question notices**
+
+The question notice for `AskUserQuestion` is sent by a detached child process. The `PreToolUse` hook waits at most 500 ms for the child to take the message, never for the network, whether or not `OMC_NOTIFY_OUTBOX` is set. If the send then fails with the switch on, the rules above apply.
 
 ## Other adapters
 

@@ -261,6 +261,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_NEXTCLOUD_TALK_SECRET` | _(unset)_ | Secret that signs the inbound and outbound Talk messages. |
 | `OMC_NOSTR_HOME_CHANNEL` | _(unset)_ | Nostr public key (x-only, hex) that receives the notifications. |
 | `OMC_NOSTR_RELAYS` | _(unset)_ | Comma-separated `ws://` or `wss://` relay URLs. |
+| `OMC_NOTIFY_OUTBOX` | `0` | Set to `1` to keep chat (Telegram, Discord, Slack), webhook and relay messages that could not be sent and send them again later. Entries are files in the `notify-outbox` folder of the OMC state folder. Without it nothing is queued. See [Outbox](NOTIFICATIONS.md#outbox). |
 | `OMC_NOTIFY_TMUX_TAIL_LINES` | `15` | Lines of the tmux pane tail included in notifications. Positive integer; this variable beats `tmuxTailLines` in the config. |
 | `OMC_OBSERVER_SLACK_CHANNELS` | _(unset)_ | Comma-separated Slack channel IDs read by `scripts/observe-live-probe.mjs`. |
 | `OMC_OBS_REMOTE` | `0` | Set to `1` to queue captured observations for the relay. |

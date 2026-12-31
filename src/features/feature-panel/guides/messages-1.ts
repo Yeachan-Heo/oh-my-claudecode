@@ -53,7 +53,7 @@ export const guide: GuideFile = {
       does: 'Your own server or automation tool gets every notice and decides what to do with it. A webhook is a web address that accepts messages. OMC sends the notice there as JSON, a text format that programs read easily, and you can define its fields yourself.',
       when: 'The end of a session should switch on a lamp, add a row to a table or reach a chat app that OMC does not support.',
       example: 'Run /oh-my-claudecode:configure-notifications webhook and set the address. When a session ends, your server gets event, message, project_name and duration_ms.',
-      after: 'OMC\'s standard data includes the session id and the full path of the project folder. The address must use https. In ~/.claude/.omc-config.json both notifications and its webhook part need enabled: true. A failed send is lost unless Retry failed webhook sends is on. You cannot answer a notice this way.',
+      after: 'OMC\'s standard data includes the session id and the full path of the project folder. The address must use https. In ~/.claude/.omc-config.json both notifications and its webhook part need enabled: true. A failed send is lost unless Retry failed notifications is on. You cannot answer a notice this way.',
       with: [
         { feature: 'notify-outbox', why: 'Keeps a notice while your server is down and sends it again.' },
       ],
