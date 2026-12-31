@@ -100,6 +100,43 @@ const group: GroupFile = {
       hooks: ['git-guardrails'],
     },
     {
+      id: 'shared-checkout-guard',
+      group: 'safety',
+      title: 'Guard a folder other sessions work in',
+      summary: 'Refuse once when Claude switches the branch or removes a worktree where another live session works.',
+      switch: { kind: 'env', env: 'OMC_SHARED_CHECKOUT_GUARD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'A branch change (git switch, git checkout, gh pr checkout) or git worktree remove is refused once when another live session or a team worker works in that folder. The same command run again goes through.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs claude agents --json, for at most 3 seconds, before such a change to see which sessions are live.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Records in .omc/session-checkouts of the Claude config folder which project folder each session works in, and in the session state which sessions a refusal has named.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'off',
+          text: 'Claude can switch the branch or remove a worktree under another live session without a refusal.',
+        },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'program', anyOf: ['git'] },
+        { kind: 'program', anyOf: ['claude'] },
+      ],
+      docs: 'docs/HOOKS.md#git-guardrails-git-guardrailsmjs',
+      hooks: ['git-guardrails', 'pre-tool-use'],
+    },
+    {
       id: 'preserve-dirty',
       group: 'safety',
       title: 'Copy uncommitted work before programs',

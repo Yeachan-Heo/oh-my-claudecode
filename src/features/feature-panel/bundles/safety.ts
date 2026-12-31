@@ -182,6 +182,11 @@ export const bundles: readonly BundleEntry[] = [
         without: 'Claude\'s changes stay uncommitted until you or Claude commit them.',
         startsOff: 'It commits to your current branch after every turn, including changes you made yourself.',
       },
+      {
+        feature: 'shared-checkout-guard',
+        without: 'Claude can switch the branch or remove a worktree while another session works in it.',
+        startsOff: 'It matters only when several sessions share a folder, and it then refuses the first branch switch.',
+      },
     ],
     uses: [],
     skills: [
