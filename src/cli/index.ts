@@ -126,6 +126,7 @@ import {
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { recoverAutoCommand, recoverDismissCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
+import { queueRunCommand, queueStatusCommand } from './commands/queue.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
@@ -1989,6 +1990,27 @@ recoverCmd
   .description('Resume every session a boot change interrupted (needs OMC_RECOVER=1)')
   .action(async () => {
     process.exitCode = await recoverAutoCommand({});
+  });
+
+/**
+ * Queue command - the shared pool of check slots; `queue run -- <command...>` waits for a free slot
+ */
+const queueCmd = program
+  .command('queue')
+  .description('Show the shared pool of check slots and the runs waiting for one');
+
+queueCmd.action(() => {
+  process.exitCode = queueStatusCommand();
+});
+
+queueCmd
+  .command('run [command...]')
+  .description('Wait for a check slot, then run a command without a shell and return its exit status')
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own options must stay.
+  .passThroughOptions()
+  .action(async (command: string[] = []) => {
+    process.exitCode = await queueRunCommand(command);
   });
 
 /**

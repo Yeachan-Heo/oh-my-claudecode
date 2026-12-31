@@ -351,4 +351,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'Needs only your own script when the output stays in a file; for messages, connect a chat.',
   },
+  {
+    feature: 'check-queue',
+    kind: 'ONE_COMMAND',
+    reason: 'One terminal command, omc queue run: it waits for a free check slot, then runs your command.',
+  },
 ];

@@ -255,6 +255,34 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md',
   },
   {
+    id: 'check-queue',
+    group: 'long-running',
+    title: 'Take turns on heavy checks',
+    summary: 'Commands run with omc queue run wait for a free check slot, so test runs on one computer take turns.',
+    switch: { kind: 'env', env: 'OMC_CHECK_QUEUE', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A command run with omc queue run waits for a free check slot, up to 10 minutes, before it starts.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each waiting or running command gets a small record under the OMC state root, in a check-queue folder.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'off',
+        text: 'Off, a command run with omc queue run starts at once, so full test runs of several sessions can overlap.',
+      },
+    ],
+    surface: 'session',
+    needs: [{ kind: 'platform', os: ['linux', 'darwin'] }],
+    docs: 'docs/REFERENCE.md#check-queue',
+  },
+  {
     id: 'report-stuck',
     group: 'long-running',
     title: 'Let an agent report that it is stuck',
@@ -1000,6 +1028,7 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'omc-jsonc:finalize.requireReview', feature: 'finalize' },
   { kind: 'value', name: 'OMC_KEEP_AWAKE_POLL_MS', feature: 'keep-awake' },
   { kind: 'value', name: 'OMC_KEEP_AWAKE_TTL_SEC', feature: 'keep-awake' },
+  { kind: 'value', name: 'OMC_CHECK_QUEUE_SLOTS', feature: 'check-queue' },
   {
     kind: 'option',
     name: 'OMC_GRAPH_REPAIR_TORN_WAL',
@@ -1084,6 +1113,10 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_SERVICE',
     reason: 'Set by the service file that runs the daemon, not by the user; the daemon asks the service launcher which code it would start.',
+  },
+  {
+    name: 'OMC_CHECK_QUEUE_HELD',
+    reason: 'Set by omc queue run on the command it starts, so a command inside it takes no second slot; the user does not set it.',
   },
 ];
 

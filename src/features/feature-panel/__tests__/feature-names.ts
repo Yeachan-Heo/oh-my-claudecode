@@ -342,6 +342,9 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'PRE_TOOL_ADVISORY_COOLDOWN_MS',
     'DAEMON_HANDOFF',
     'SERVICE',
+    'CHECK_QUEUE',
+    'CHECK_QUEUE_SLOTS',
+    'CHECK_QUEUE_HELD',
   ],
   safety: [
     'GIT_GUARDRAILS',
