@@ -476,18 +476,22 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
 
 /** Whether both add binary content, or both only signs such as `=====`, but not the same: it has no words to compare. */
 function editsWordless(mine: Place, theirs: Place): boolean {
-  const linesOf = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!);
-  const [own, dropped] = [linesOf(mine), linesOf(theirs)];
-  // Trimming turns every whitespace-only line into the same empty text, so compare those as written.
-  const whitespaceOf = (lines: string[]): string[] => lines.filter((line) => line.trim() === '');
-  const [ownWhitespace, droppedWhitespace] = [whitespaceOf(own), whitespaceOf(dropped)];
-  if (ownWhitespace.length > 0 && droppedWhitespace.length > 0
-    && ownWhitespace.join('\n') !== droppedWhitespace.join('\n')) return true;
-  const added = (lines: string[]): string => lines.map((line) => line.trim()).join('\n').trim();
-  const [ownText, droppedText] = [added(own), added(dropped)];
-  if (ownText === droppedText) return false;
-  return [ownText, droppedText].every((text) => text.includes('\0'))
-    || [ownText, droppedText].every((text) => text !== '' && wordsOf(text).size === 0);
+  const added = ({ text }: Place): string => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim()).join('\n').trim();
+  const [own, dropped] = [added(mine), added(theirs)];
+  if (own === dropped) return false;
+  return [own, dropped].every((text) => text.includes('\0')) || [own, dropped].every((text) => text !== '' && wordsOf(text).size === 0);
+}
+
+/**
+ * Whether `theirs` adds only blank lines, and `mine` has one with other spaces: they are content in a YAML block, for example. A
+ * line without any space does not count on either side, because the worker's own blank lines look the same.
+ */
+function editsSpaces(mine: Place, theirs: Place): boolean {
+  const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!);
+  const [own, dropped] = [added(mine), added(theirs)];
+  const spaces = (line: string): boolean => /^\s+$/.test(line);
+  return dropped.every((line) => line.trim() === '') && dropped.some(spaces)
+    && own.some((line) => spaces(line) && !dropped.includes(line));
 }
 
 /** Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. */
@@ -499,7 +503,8 @@ function editsHunksOf(
   const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
-  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known) || editsWordless(own, theirs));
+  return pairs.some(([own, theirs]) => theirs.start < theirs.end
+    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
