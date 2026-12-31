@@ -47,8 +47,11 @@ export interface TeamStartupPreview {
     worktree_mode: string;
     ok: boolean;
   };
-  /** Local start checks run on this host; `not_run` names checks the dry run could not perform. */
-  preflight: {
+  /**
+   * Local start checks run on this host; `not_run` names checks the dry run could not perform.
+   * Present only when OMC_TEAM_PREFLIGHT is on.
+   */
+  preflight?: {
     findings: PreflightFinding[];
     not_run: string[];
   };
@@ -61,7 +64,8 @@ export function buildTeamStartupPreview(
   plan: TeamStartupPlan,
   host: PreflightHost = {},
 ): TeamStartupPreview {
-  const findings = preflightEnabled(host.env ?? process.env) ? localFindings(preflightInput(plan), host) : [];
+  const preflightOn = preflightEnabled(host.env ?? process.env);
+  const findings = preflightOn ? localFindings(preflightInput(plan), host) : [];
   const hasProblem = findings.some((finding) => finding.level === 'problem');
   const configuredAgents = plan.workerNames.map((worker, index) => {
     const agentType = plan.startupAssignments.get(worker)!.agentType;
@@ -124,7 +128,7 @@ export function buildTeamStartupPreview(
       worktree_mode: plan.worktreeMode,
       ok: plan.missingBinaryReasons.length === 0 && !hasProblem,
     },
-    preflight: { findings, not_run: [] },
+    ...(preflightOn ? { preflight: { findings, not_run: [] } } : {}),
     future_gates: [
       'cli_binary_preflight',
       'worker_binary_attestation',

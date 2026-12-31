@@ -38,7 +38,7 @@ export interface PreflightHost {
   uid?: number;
 }
 
-/** Codes an operator may list in OMC_TEAM_PREFLIGHT_SKIP. Every other check always blocks. */
+/** Codes an operator may list in OMC_TEAM_PREFLIGHT_SKIP. While the check is on, every other check blocks the start. */
 const SKIPPABLE_CODES: readonly string[] = ['claude_root_bypass'];
 
 /** Variables that tell Claude Code it runs inside a sandbox, where it accepts the bypass flag as root. */
@@ -47,8 +47,12 @@ const SANDBOX_VARIABLES = ['IS_SANDBOX', 'CLAUDE_CODE_BUBBLEWRAP'] as const;
 const CLAUDE_ROOT_FIX =
   'Start omc team as a regular user, or set OMC_TEAM_WORKER_PERMISSIONS=guarded (calls outside the profile are refused; allow more with team.workerAllow). If your claude command already handles root, set OMC_TEAM_PREFLIGHT_SKIP=claude_root_bypass.';
 
+/**
+ * The start check runs only when OMC_TEAM_PREFLIGHT is exactly '1'. Unset, '0', or any other value leaves the start
+ * as it was before the check existed.
+ */
 export function preflightEnabled(env: NodeJS.ProcessEnv): boolean {
-  return env.OMC_TEAM_PREFLIGHT !== '0';
+  return env.OMC_TEAM_PREFLIGHT === '1';
 }
 
 export function preflightInput(plan: TeamStartupPlan): PreflightInput {
@@ -66,7 +70,10 @@ export function preflightInput(plan: TeamStartupPlan): PreflightInput {
   };
 }
 
-/** Findings of the checks that run on this host. Codes listed in OMC_TEAM_PREFLIGHT_SKIP are removed. */
+/**
+ * Findings of the checks that run on this host. Codes listed in OMC_TEAM_PREFLIGHT_SKIP are removed.
+ * Callers run this only when preflightEnabled is true.
+ */
 export function localFindings(input: PreflightInput, host: PreflightHost = {}): PreflightFinding[] {
   const env = host.env ?? process.env;
   const platform = host.platform ?? process.platform;

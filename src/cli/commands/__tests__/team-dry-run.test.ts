@@ -127,13 +127,38 @@ describe('omc team --dry-run start check', () => {
 
     const preview = JSON.parse(logs.join('\n'));
     expect(preview.status_projection.ok).toBe(false);
+    expect(preview).toHaveProperty('preflight');
     expect(preview.preflight.findings).toEqual([
       expect.objectContaining({ level: 'problem', code: 'claude_root_bypass' }),
     ]);
     expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
   });
 
-  it('reports no findings and an ok status when the check is off, even on a root host', async () => {
+  it.skipIf(process.platform === 'win32')('does not refuse a Claude worker on a root host when OMC_TEAM_PREFLIGHT is unset', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-unset-'));
+    // vitest.config.ts pins OMC_TEAM_PREFLIGHT=0 for the whole run. Stub it first so unstubAllEnvs restores that value,
+    // then remove it so the start runs with the variable unset.
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
+    delete process.env.OMC_TEAM_PREFLIGHT;
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('IS_SANDBOX', '');
+    vi.stubEnv('CLAUDE_CODE_BUBBLEWRAP', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(true);
+    expect(preview).not.toHaveProperty('preflight');
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it('omits the preflight field and keeps an ok status when the check is off, even on a root host', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-off-'));
     vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
     vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
@@ -145,7 +170,7 @@ describe('omc team --dry-run start check', () => {
 
     const preview = JSON.parse(logs.join('\n'));
     expect(preview.status_projection.ok).toBe(true);
-    expect(preview.preflight).toEqual({ findings: [], not_run: [] });
+    expect(preview).not.toHaveProperty('preflight');
     expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
   });
 
