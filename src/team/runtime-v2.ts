@@ -11377,7 +11377,10 @@ export async function monitorTeamV2(
     // A dead provider leaves its shell prompt behind; that is not an idle worker.
     // A worker stopped at a trust dialog is not working either, and nothing
     // nudges it. A busy pane is not reported, whatever else is on screen.
-    const paneSignals = observePane(paneCapture);
+    const paneSignals = observePane(
+      paneCapture,
+      w.launch_descriptor?.provider ?? w.worker_cli,
+    );
     const paneState = classifyPane(paneSignals);
     const paneWaitsAtTrust = paneState.kind === "trust" && !paneSignals.busy;
     const paneSuggestsIdle =

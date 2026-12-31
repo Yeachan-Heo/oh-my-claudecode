@@ -22,7 +22,7 @@ export interface RateLimitStatus {
   weeklyResetsAt: Date | null;
   /** When monthly limit resets (if available from API) */
   monthlyResetsAt: Date | null;
-  /** Earliest reset time */
+  /** When every exhausted window has reset; null when one of them has no known reset time */
   nextResetAt: Date | null;
   /** Time until reset in milliseconds */
   timeUntilResetMs: number | null;

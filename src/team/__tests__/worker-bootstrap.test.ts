@@ -429,6 +429,16 @@ describe('worker-bootstrap', () => {
       expect(recovery).not.toContain('<current_task_version>');
     });
 
+    it('gives adopted workers a renew command with the adopted token and worker', () => {
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
+      expect(recovery).toContain('Renew the lease before it expires, at least every 10 minutes:');
+      expect(recovery).toContain('team api renew-task-claim --input');
+      expect(recovery).toContain('\\"claim_token\\":\\"claim-token\\"');
+      expect(recovery).toContain('\\"worker\\":\\"worker-1\\"');
+      expect(recovery).not.toContain('<claim_token>');
+    });
+
     it('renders plugin-safe CLI lifecycle examples when omc is unavailable in plugin installs', () => {
       process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
       process.env.PATH = '';

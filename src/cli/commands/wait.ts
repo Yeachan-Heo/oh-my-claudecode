@@ -168,6 +168,9 @@ export async function waitStatusCommand(options: WaitStatusOptions): Promise<voi
       if (rateLimitStatus.weeklyLimited && rateLimitStatus.weeklyResetsAt) {
         console.log(chalk.gray(`    Weekly resets: ${rateLimitStatus.weeklyResetsAt.toLocaleString()}`));
       }
+      if (rateLimitStatus.monthlyLimited && rateLimitStatus.monthlyResetsAt) {
+        console.log(chalk.gray(`    Monthly resets: ${rateLimitStatus.monthlyResetsAt.toLocaleString()}`));
+      }
     } else if (isRateLimitStatusDegraded(rateLimitStatus)) {
       console.log(chalk.yellow(`  ⚠ ${formatRateLimitStatus(rateLimitStatus)}`));
     } else {
