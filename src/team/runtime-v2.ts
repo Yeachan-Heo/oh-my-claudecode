@@ -2731,6 +2731,7 @@ const CLAIM_ERROR_CODES = new Set([
   "invalid_input",
   "operation_failed",
   "stack_base_unavailable",
+  "task_blocked_after_failures",
   "task_not_found",
   "worker_not_found",
 ]);
@@ -9840,6 +9841,17 @@ export function resolveTeamStartupPlan(
 }
 
 /**
+ * The failure limit a team stores at start: only an explicitly set, valid OMC_TEAM_TASK_FAILURE_LIMIT.
+ * Unset, empty, or invalid returns undefined, so the team stores no field and claims without a limit check.
+ */
+function explicitTaskFailureLimit(rawValue: string | undefined): number | undefined {
+  const trimmed = rawValue?.trim();
+  if (!trimmed) return undefined;
+  const limit = Number(trimmed);
+  return resolveTaskFailureLimit(limit) === limit ? limit : undefined;
+}
+
+/**
  * Start a team with the v2 event-driven runtime.
  * Creates state directories, writes config + task files, spawns workers via
  * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
@@ -9853,8 +9865,7 @@ export async function startTeamV2(
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
   const trackRecordEnabled = isTeamRoutingEnabled();
-  const rawLimit = process.env.OMC_TEAM_TASK_FAILURE_LIMIT?.trim();
-  const taskFailureLimit = resolveTaskFailureLimit(rawLimit ? Number(rawLimit) : undefined);
+  const taskFailureLimit = explicitTaskFailureLimit(process.env.OMC_TEAM_TASK_FAILURE_LIMIT);
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: pluginCfg,
     env: process.env,
@@ -10291,7 +10302,7 @@ export async function startTeamV2(
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
       track_record_enabled: trackRecordEnabled,
-      task_failure_limit: taskFailureLimit,
+      ...(taskFailureLimit !== undefined ? { task_failure_limit: taskFailureLimit } : {}),
       ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
@@ -10378,7 +10389,7 @@ export async function startTeamV2(
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
       track_record_enabled: teamConfig.track_record_enabled,
-      task_failure_limit: teamConfig.task_failure_limit,
+      ...(teamConfig.task_failure_limit !== undefined ? { task_failure_limit: teamConfig.task_failure_limit } : {}),
       ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,

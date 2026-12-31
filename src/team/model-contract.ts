@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as 
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
+import { REASONING_EFFORT_BY_PROVIDER } from '../config/loader.js';
 import { isAllowedLoopbackProxyUrl } from '../utils/ssrf-guard.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
@@ -304,7 +305,17 @@ export const _testInternals = {
   UNTRUSTED_PATH_PATTERNS,
   getTrustedPrefixes,
   isTrustedPrefix,
+  contracts: (): Record<BuiltinAgentType, CliAgentContract> => CONTRACTS,
 };
+
+/**
+ * The model name Claude Code receives. Provider-specific model IDs (Bedrock, Vertex) must be passed as-is.
+ * Normalizing them to aliases like "sonnet" causes Claude Code to expand them to Anthropic API names
+ * (claude-sonnet-5) which are invalid on these providers. (issue #1695)
+ */
+function claudeModelArg(model: string): string {
+  return isProviderSpecificModelId(model) ? model : normalizeToCcAlias(model);
+}
 
 const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
@@ -315,12 +326,7 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
       const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
       const args = profile ? [...profile.flags] : ['--dangerously-skip-permissions'];
       if (model) {
-        // Provider-specific model IDs (Bedrock, Vertex) must be passed as-is.
-        // Normalizing them to aliases like "sonnet" causes Claude Code to expand
-        // them to Anthropic API names (claude-sonnet-5) which are invalid on
-        // these providers. (issue #1695)
-        const resolved = isProviderSpecificModelId(model) ? model : normalizeToCcAlias(model);
-        args.push('--model', resolved);
+        args.push('--model', claudeModelArg(model));
       }
       if (reasoningEffort) {
         args.push('--effort', reasoningEffort);
@@ -1035,6 +1041,148 @@ export function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunch
   return buildWorkerArgv(agentType, config)
     .map((part) => `'${part.replace(/'/g, `'\"'\"'`)}'`)
     .join(' ');
+}
+
+/** One option of a launch: `flag` followed by its value. An option already in the launch is found by `flag` and the start of its value. */
+interface LaunchOption {
+  readonly flag: string;
+  readonly valuePrefix: string;
+  readonly value: string;
+}
+
+/** The reasoning-effort option of a program: its flag, and the value it carries for an effort. */
+interface EffortOption {
+  readonly flag: string;
+  readonly valuePrefix: string;
+  readonly valueOf: (effort: string) => string;
+}
+
+/**
+ * How a built-in program takes the model and the reasoning effort OMC sets for a launch. `model` maps a model name to the
+ * value the program receives, or null when the program takes no model from OMC. `effort` is null when it takes no effort.
+ */
+interface LaunchSettingsSupport {
+  readonly model: ((model: string) => string) | null;
+  readonly effort: EffortOption | null;
+}
+
+const sameModel = (model: string): string => model;
+const sameEffort = (effort: string): string => effort;
+
+const LAUNCH_SETTINGS: Record<BuiltinAgentType, LaunchSettingsSupport> = {
+  claude: { model: claudeModelArg, effort: { flag: '--effort', valuePrefix: '', valueOf: sameEffort } },
+  codex: {
+    model: sameModel,
+    effort: { flag: '-c', valuePrefix: 'model_reasoning_effort=', valueOf: effort => `model_reasoning_effort="${effort}"` },
+  },
+  gemini: { model: sameModel, effort: null },
+  grok: { model: sameModel, effort: { flag: '--reasoning-effort', valuePrefix: '', valueOf: sameEffort } },
+  cursor: { model: sameModel, effort: null },
+  antigravity: { model: sameModel, effort: { flag: '--effort', valuePrefix: '', valueOf: sameEffort } },
+  opencode: { model: sameModel, effort: null },
+  blackbox: { model: null, effort: null },
+  openhands: { model: null, effort: null },
+};
+
+export type LaunchSettingsErrorCode = 'invalid_model' | 'invalid_effort' | 'model_unsupported' | 'effort_unsupported';
+
+/**
+ * A model or reasoning effort that a launch refuses. `value` is the rejected setting and `provider` the program it was
+ * refused for. `allowed` lists the efforts the program takes, set for invalid_effort only.
+ */
+export class LaunchSettingsError extends Error {
+  constructor(
+    readonly code: LaunchSettingsErrorCode,
+    readonly value: string,
+    readonly provider: CliAgentType,
+    message: string,
+    readonly allowed?: string,
+  ) {
+    super(message);
+    this.name = 'LaunchSettingsError';
+  }
+}
+
+/**
+ * The index in descriptor.args where the program's own arguments start. On the host that is 0. In a container the
+ * arguments read `run ... -w <dir> ... <image> <program> ...`, so they start after the program name that follows the
+ * workdir pair. A network named like the program is the value of --network, not the program. An image named like the
+ * program puts the name twice; the second one is the program.
+ */
+function programArgsStart(descriptor: WorkerLaunchDescriptor): number {
+  if (containerRuntimeOfBinary(descriptor.binary) === undefined) return 0;
+  const { args } = descriptor;
+  const binary = getContract(descriptor.provider).binary;
+  const workdirAt = args.indexOf('-w');
+  let at = workdirAt < 0 ? -1 : args.indexOf(binary, workdirAt + 2);
+  while (at > 0 && args[at - 1] === '--network') at = args.indexOf(binary, at + 1);
+  if (at < 0) throw new Error(`Container launch of ${descriptor.provider} has no ${binary} argument`);
+  if (args[at + 1] === binary) at += 1;
+  return at + 1;
+}
+
+/**
+ * The arguments with `option` set among the program's arguments from `start` on, before the prompt flag. An existing
+ * option gets the new value; a missing one is inserted at `start`. Arguments after the prompt flag are never read or changed.
+ */
+function setLaunchOption(args: readonly string[], start: number, promptFlag: string | undefined, option: LaunchOption): string[] {
+  const promptAt = promptFlag === undefined ? -1 : args.indexOf(promptFlag, start);
+  const end = promptAt < 0 ? args.length : promptAt;
+  for (let i = start; i + 1 < end; i++) {
+    if (args[i] === option.flag && (args[i + 1] ?? '').startsWith(option.valuePrefix)) {
+      return args.map((arg, j) => (j === i + 1 ? option.value : arg));
+    }
+  }
+  return [...args.slice(0, start), option.flag, option.value, ...args.slice(start)];
+}
+
+/**
+ * The descriptor with the model and reasoning effort of its launch set. Only the program's own arguments change, so a
+ * container's run arguments up to the image and the arguments after the prompt flag keep their text. Refused settings
+ * throw a LaunchSettingsError before anything is changed.
+ */
+export function withLaunchSettings(
+  descriptor: WorkerLaunchDescriptor,
+  settings: { model?: string; reasoningEffort?: string },
+): WorkerLaunchDescriptor {
+  const { provider } = descriptor;
+  const support = isBuiltinAgentType(provider) ? LAUNCH_SETTINGS[provider] : undefined;
+  let modelOption: LaunchOption | undefined;
+  if (settings.model !== undefined) {
+    const modelOf = support?.model;
+    if (!modelOf) {
+      throw new LaunchSettingsError('model_unsupported', settings.model, provider, `${provider} takes no model from OMC`);
+    }
+    if (settings.model.length === 0 || /[\s\0]/.test(settings.model) || settings.model.startsWith('-')) {
+      throw new LaunchSettingsError('invalid_model', settings.model, provider, `"${settings.model}" is not a valid model id`);
+    }
+    modelOption = { flag: '--model', valuePrefix: '', value: modelOf(settings.model) };
+  }
+  let effortOption: LaunchOption | undefined;
+  if (settings.reasoningEffort !== undefined) {
+    const effort = support?.effort;
+    if (!effort) {
+      throw new LaunchSettingsError('effort_unsupported', settings.reasoningEffort, provider, `${provider} takes no reasoning effort from OMC`);
+    }
+    const allowed = [...(REASONING_EFFORT_BY_PROVIDER[provider] ?? [])].join(', ');
+    if (!REASONING_EFFORT_BY_PROVIDER[provider]?.has(settings.reasoningEffort)) {
+      throw new LaunchSettingsError(
+        'invalid_effort',
+        settings.reasoningEffort,
+        provider,
+        `"${settings.reasoningEffort}" is not a reasoning effort of ${provider}. Allowed: ${allowed}`,
+        allowed,
+      );
+    }
+    effortOption = { flag: effort.flag, valuePrefix: effort.valuePrefix, value: effort.valueOf(settings.reasoningEffort) };
+  }
+  const start = programArgsStart(descriptor);
+  const promptFlag = getContract(provider).promptModeFlag;
+  let args = [...descriptor.args];
+  // The effort goes first, so that an inserted model ends up before it, as buildLaunchArgs orders them.
+  if (effortOption) args = setLaunchOption(args, start, promptFlag, effortOption);
+  if (modelOption) args = setLaunchOption(args, start, promptFlag, modelOption);
+  return { ...descriptor, model: settings.model ?? descriptor.model, args };
 }
 
 // The git and ssh prompt settings the leader may hold (CLAUDE_ENV_FILE, see scripts/lib/non-interactive-env.mjs). Copied to the worker only with OMC_GIT_NO_PROMPTS=1.
