@@ -14,11 +14,12 @@ import { providerOfHost } from '../../providers/index.js';
 export const GLAB_TIMEOUT_MS = 30_000;
 const PROCESS_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const PROJECT_PATTERN = /^[\w.-]+(\/[\w.-]+)+$/;
+const PROJECT_ID_PATTERN = /^[1-9]\d*$/;
 const HOST_PATTERN = /^\w[\w.-]*$/;
 const TOKEN_VARIABLES = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN'] as const;
 const HOST_VARIABLES = ['GITLAB_HOST', 'GITLAB_URI', 'GITLAB_URL', 'GL_HOST'] as const;
 
-/** Where a request goes: `project` is group/.../name, and `host` is the one host of the request, given to glab each time. */
+/** Where a request goes: `project` is group/.../name (or a numeric project id, where resolveTarget allows one), and `host` is the one host of the request, given to glab each time. */
 export interface GitlabTarget {
   project: string;
   host: string;
@@ -117,6 +118,11 @@ export function listIncomplete(what: string): string {
 /** A project path: group segments and a name, none of them `.` or `..` (a worktree path is built from it). */
 export function isProjectPath(value: string): boolean {
   return PROJECT_PATTERN.test(value) && value.split('/').every((segment) => !/^\.+$/.test(segment));
+}
+
+/** A numeric project id: a positive number, as GitLab's API takes it (projects/42). */
+export function isProjectId(value: string): boolean {
+  return PROJECT_ID_PATTERN.test(value);
 }
 
 /** The endpoint path of a project: the path with every slash encoded, as the GitLab API wants it. */
@@ -263,14 +269,21 @@ export function credentialParts(): string[] | undefined {
 
 /**
  * Checks the project and host of a request and resolves what is missing from the origin remote. `needProject` false lets
- * a request without any project through (a search over all projects); its project is then empty.
+ * a request without any project through (a search over all projects); its project is then empty. `projectId` lets the
+ * project be a positive numeric id, as GitLab's API takes it (projects/42); it is off for writes, which need a path.
  */
 export async function resolveTarget(
   input: { project?: string; host?: string },
-  options: { needProject?: boolean } = {},
+  options: { needProject?: boolean; projectId?: boolean } = {},
 ): Promise<GitlabTarget> {
-  if (input.project !== undefined && !isProjectPath(input.project)) {
-    throw new Error('project must be a group path with at least one slash, for example group/project');
+  const idAllowed = options.projectId === true;
+  const isId = idAllowed && isProjectId(input.project ?? '');
+  if (input.project !== undefined && !isProjectPath(input.project) && !isId) {
+    throw new Error(
+      idAllowed
+        ? 'project must be a group path with at least one slash, for example group/project, or a positive project id'
+        : 'project must be a group path with at least one slash, for example group/project',
+    );
   }
   if (input.host !== undefined && !HOST_PATTERN.test(input.host)) {
     throw new Error('host must be a host name such as gitlab.com');
