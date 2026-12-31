@@ -7,7 +7,21 @@
  * has sendable entries, sends them when due and exits once it holds no lock.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  ftruncateSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeSync,
+} from "node:fs";
 import { basename, join } from "node:path";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from "../lib/file-lock.js";
@@ -252,11 +266,30 @@ function serialize(entry: ChatEntry): string {
   return `${JSON.stringify(entry)}\n`;
 }
 
-/** Rewrites an entry whose file still exists. False when the file is gone: an entry removed meanwhile does not come back. */
+/**
+ * Rewrites an entry in place. The file is opened without creating it, so a file removed meanwhile (by dropQueuedChats, say)
+ * is not created again: the open fails, or the write goes to an unlinked file. A rename would create it again, so it is not
+ * used here. A crash mid-write leaves unreadable JSON, which the next read moves to corrupt/. False when the file is gone or
+ * cannot be written.
+ */
 function rewriteEntry(file: string, entry: ChatEntry): boolean {
-  if (!existsSync(file)) return false;
-  atomicWriteFileSync(file, serialize(entry), undefined, undefined, true);
-  return true;
+  let fd: number;
+  try {
+    fd = openSync(file, "r+");
+  } catch {
+    return false;
+  }
+  try {
+    ftruncateSync(fd, 0);
+    writeSync(fd, serialize(entry), 0, "utf8");
+    fsyncSync(fd);
+    // Removed after the open: the entry is not sent, as if it had been removed before.
+    return existsSync(file);
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function removeFile(file: string): boolean {
@@ -265,6 +298,16 @@ function removeFile(file: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Removes an entry that must not be sent. "next" when it is gone, "stop" when it stays, so the same entry is not picked again at once. */
+function dropEntry(file: string): "next" | "stop" {
+  try {
+    unlinkSync(file);
+    return "next";
+  } catch (error) {
+    return isMissing(error) ? "next" : "stop";
   }
 }
 
@@ -278,14 +321,30 @@ function quarantineCorrupt(file: string): void {
   }
 }
 
-/** Moves an entry to expired/ with its text removed, so the expired copy keeps no message. */
-function expireEntry(file: string, entry: ChatEntry): void {
-  const copy: ChatEntry = { ...entry, parts: [] };
-  delete copy.inFlight;
+/**
+ * Moves an entry to expired/ with its text removed, so the expired copy keeps no message. The file is renamed first, so an
+ * entry removed meanwhile is not copied. False when the entry was gone; another error throws.
+ */
+function expireEntry(file: string, entry: ChatEntry): boolean {
   const dir = join(chatDir(), EXPIRED_DIR);
   ensureDir(dir);
-  atomicWriteFileSync(join(dir, basename(file)), serialize(copy), undefined, undefined, true);
-  removeFile(file);
+  const target = join(dir, basename(file));
+  try {
+    renameSync(file, target);
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
+  }
+  const copy: ChatEntry = { ...entry, parts: [] };
+  delete copy.inFlight;
+  try {
+    atomicWriteFileSync(target, serialize(copy), undefined, undefined, true);
+  } catch (error) {
+    // The text must not stay in expired/.
+    removeFile(target);
+    throw error;
+  }
+  return true;
 }
 
 /** Removes expired copies older than seven days. A negative age after a clock change counts as zero. */
@@ -465,8 +524,21 @@ function groupEntries(platform: ChatPlatform, target: string): Stored[] {
     .sort((a, b) => Date.parse(a.entry.queuedAt) - Date.parse(b.entry.queuedAt));
 }
 
+/**
+ * Whether an entry of the target was refused with the key the chat is configured with now. Such a target sends nothing until
+ * a new key is set, later entries included: the target is treated as one without configuration.
+ */
+function refusedNow(entries: Stored[]): boolean {
+  return entries.some(({ entry }) => {
+    const config = entry.refusedKey === undefined ? undefined : chatConfigFor(entry.platform, entry.target, entry.event);
+    const key = config === undefined ? undefined : keyOf(entry.platform, config);
+    return key !== undefined && entry.refusedKey === keyHash(key);
+  });
+}
+
 function hasSendable(platform: ChatPlatform, target: string): boolean {
-  return groupEntries(platform, target).some((stored) => sendableConfig(stored.entry) !== undefined);
+  const entries = groupEntries(platform, target);
+  return !refusedNow(entries) && entries.some((stored) => sendableConfig(stored.entry) !== undefined);
 }
 
 /** The latest hold of a target: no request is made to it before this time. */
@@ -738,8 +810,7 @@ async function sendEntry(stored: Stored, group: HeldGroup, ctx: Context): Promis
   const at = ctx.now();
   if (ageOf(entry, at) > ENTRY_MAX_AGE_MS) {
     try {
-      expireEntry(file, entry);
-      ctx.report.dropped += 1;
+      if (expireEntry(file, entry)) ctx.report.dropped += 1;
       return "next";
     } catch {
       return "stop";
@@ -747,14 +818,12 @@ async function sendEntry(stored: Stored, group: HeldGroup, ctx: Context): Promis
   }
   // A session that went off the record sends nothing, queued copies included.
   if (entry.sessionIds.some((id) => offRecordMarkerExists(id))) {
-    removeFile(file);
     ctx.report.dropped += 1;
-    return "next";
+    return dropEntry(file);
   }
   if (entry.event === "session-idle" && hasNewerIdle(entry)) {
-    removeFile(file);
     ctx.report.dropped += 1;
-    return "next";
+    return dropEntry(file);
   }
   if (entry.inFlight) {
     // An earlier request had no answer (the worker died during it): its part may already be in the chat.
@@ -764,27 +833,37 @@ async function sendEntry(stored: Stored, group: HeldGroup, ctx: Context): Promis
   if (config === undefined || !holdsGroupLock(group)) return "stop";
   // Written before the request: a worker that dies during it leaves the part marked as unknown.
   entry.inFlight = true;
-  if (!rewriteEntry(file, entry)) return "next";
+  // Gone: removed meanwhile, so not sent. Not gone but not written: stop, or the same entry is picked again at once.
+  if (!rewriteEntry(file, entry)) return existsSync(file) ? "stop" : "next";
   const part = await sendPart(entry, config, at);
   return settlePart(file, entry, part, config, ctx.now(), ctx);
 }
 
-/** Sends the due entries of one held chat target, oldest first, until the target waits or fails. */
+/**
+ * Sends the due entries of one held chat target, oldest first, until the target waits or fails. A reply that is not due yet
+ * holds the replies behind it; an alert does not hold anything.
+ */
 async function drainGroup(group: HeldGroup, ctx: Context): Promise<void> {
   for (;;) {
     if (!holdsGroupLock(group)) return;
     const at = ctx.now();
     const entries = groupEntries(group.platform, group.target);
-    if (groupHoldUntil(entries) > at) return;
+    if (refusedNow(entries) || groupHoldUntil(entries) > at) return;
     let next: Stored | undefined;
+    let repliesHeld = false;
     for (const stored of entries) {
       if (sendableConfig(stored.entry) === undefined) continue;
-      if (Date.parse(stored.entry.dueAt) <= at) {
-        next = stored;
-        break;
+      if (stored.entry.purpose === "reply") {
+        if (repliesHeld) continue;
+        if (Date.parse(stored.entry.dueAt) > at) {
+          repliesHeld = true;
+          continue;
+        }
+      } else if (Date.parse(stored.entry.dueAt) > at) {
+        continue;
       }
-      // A reply that is not due yet keeps the replies behind it in order; an alert does not hold the others.
-      if (stored.entry.purpose === "reply") break;
+      next = stored;
+      break;
     }
     if (next === undefined) return;
     if ((await sendEntry(next, group, ctx)) === "stop") return;
@@ -797,8 +876,7 @@ function expireOld(entries: Stored[], ctx: Context): void {
   for (const { file, entry } of entries) {
     if (ageOf(entry, at) <= ENTRY_MAX_AGE_MS) continue;
     try {
-      expireEntry(file, entry);
-      ctx.report.dropped += 1;
+      if (expireEntry(file, entry)) ctx.report.dropped += 1;
     } catch {
       // The entry stays for the next run.
     }
@@ -811,9 +889,16 @@ function nextWaitMs(held: Map<string, HeldGroup>, ctx: Context): number {
   let wait = MAX_SLEEP_MS;
   for (const group of held.values()) {
     const entries = groupEntries(group.platform, group.target);
+    if (refusedNow(entries)) continue;
     const hold = groupHoldUntil(entries);
+    // Only the first sendable reply counts: the replies behind it wait for it, and a later one may be due already.
+    let firstReply = true;
     for (const stored of entries) {
       if (sendableConfig(stored.entry) === undefined) continue;
+      if (stored.entry.purpose === "reply") {
+        if (!firstReply) continue;
+        firstReply = false;
+      }
       wait = Math.min(wait, Math.max(1, Math.max(Date.parse(stored.entry.dueAt), hold) - now));
     }
   }
@@ -843,7 +928,7 @@ async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<Pass
     const { platform, target } = entries[0].entry;
     let group = held.get(key);
     if (group === undefined) {
-      const sendable = entries.some((stored) => sendableConfig(stored.entry) !== undefined);
+      const sendable = !refusedNow(entries) && entries.some((stored) => sendableConfig(stored.entry) !== undefined);
       const expired = entries.some((stored) => ageOf(stored.entry, at) > ENTRY_MAX_AGE_MS);
       if (!sendable && !expired) continue;
       const taken = takeGroupLock(platform, target);
