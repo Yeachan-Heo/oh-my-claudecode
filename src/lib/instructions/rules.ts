@@ -17,14 +17,19 @@ export interface InstructionRule {
   text: string;
 }
 
-// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask,
-// also the two further parts of a JWT. A `_` at its end can be Markdown emphasis and stays.
-const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}(?:[A-Za-z0-9_-]*[A-Za-z0-9-])?(?:\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{9,}[A-Za-z0-9-])?/g;
+// A GitHub installation token with a JWT, whose parts after the dots redactTokens leaves.
+const GITHUB_JWT = /(?<![A-Za-z0-9])ghs_(?:\d+_)?eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*[A-Za-z0-9-]/g;
+// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
+// end can be Markdown emphasis and stays.
+const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}[A-Za-z0-9_-]*[A-Za-z0-9-]/g;
+// The pattern of a `<hex>.<chars>` key does not look after a `=` or before the end of a sentence.
+const HEX_EDGES = /=(?=[0-9a-f]{24})|(?<=[A-Za-z0-9_-])(?=\.+(?![A-Za-z0-9_.-]))/g;
 
-// A NUL is a word boundary for every pattern. The pattern of a `<hex>.<chars>` key does not look after a `=`.
-const maskKeys = (text: string, keyShapes?: boolean): string =>
-  maskKeyShapes(redactTokens(text, { tokenShapedAuthorization: true, keyShapes }).replace(UNMASKED_TAIL, '$1****').replace(/=(?=[0-9a-f]{24})/g, '=\0'))
-    .replaceAll('\0', '');
+// A NUL is a word boundary for every pattern.
+const maskKeys = (text: string, keyShapes?: boolean): string => {
+  const tokens = redactTokens(text.replace(GITHUB_JWT, 'ghs_****'), { tokenShapedAuthorization: true, keyShapes });
+  return maskKeyShapes(tokens.replace(UNMASKED_TAIL, '$1****').replace(HEX_EDGES, '$&\0')).replaceAll('\0', '');
+};
 
 // The `_` of Markdown emphasis and the end of a sentence hide the edge of a key from the patterns.
 const RULE_EDGES = /(?<![A-Za-z0-9_.-])_+(?=[A-Za-z0-9])|(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;

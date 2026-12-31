@@ -102,12 +102,12 @@ describe('collectRules', () => {
   it.each(['', '1'])('keeps the emphasis around a phrase that ends with a key (OMC_REDACT_KEY_SHAPES=%s)', (keyShapes) => {
     vi.stubEnv('OMC_REDACT_KEY_SHAPES', keyShapes);
     expect(textsOf([`_Never use ghp_${'a'.repeat(36)}_.`, `__Never use ${hexKey}__`, `__Never use ${jwtToken}__`])).toEqual(['_Never use ghp_****_.', '__Never use [REDACTED]__', '__Never use ghs_****__']);
-    expect(textsOf(['Validate ghp_token.startsWith(prefix)'])).toEqual(['Validate ghp_****.startsWith(prefix)']);
+    expect(textsOf(['Validate ghp_token.credentials.accessToken'])).toEqual(['Validate ghp_****.credentials.accessToken']);
   });
 
   it('masks a key with an underscore at an edge of its parts', () => {
     const hex = '0a'.repeat(12);
-    const texts = [`Use ${hex}.abcdefg_ only`, `Use api_key=${hex}.abcdefg_ only`, `Use api_key=${hex}._${'b'.repeat(14)} only`];
+    const texts = [`Use ${hex}.abcdefg_.`, `Use ${hex}.abcdefg_ only`, `Use api_key=${hex}.abcdefg_ only`, `Use api_key=${hex}._${'b'.repeat(14)} only`];
     for (const [i, text] of textsOf(texts).entries()) expect(text, texts[i]).not.toContain(hex);
     expect(textsOf([`Send Bearer eyJ${'a'.repeat(20)}.${'b'.repeat(20)}._${'c'.repeat(20)} here`])).toEqual(['Send Bearer **** here']);
   });
