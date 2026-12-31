@@ -1086,6 +1086,7 @@ export async function cleanupSessionOwnedTeams(
         instanceId,
         force: true,
         timeoutMs: 0,
+        closedBy: 'leader-session-ended',
       });
       if (shutdown.outcome === 'cleaned') {
         cleaned.push(teamName);

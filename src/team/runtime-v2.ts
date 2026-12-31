@@ -313,6 +313,7 @@ import {
   taskRecoveryClaimTokenHash,
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
+import { registerLocalTeam, unregisterLocalTeam } from "./local-teams.js";
 import { admitHostLoadForStart } from "../lib/host-load-gate.js";
 import {
   completionMetadataFor,
@@ -420,6 +421,11 @@ import {
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
 import { hostBootNow } from "./host-boot.js";
+import {
+  teamHistoryEnabled,
+  writeTeamHistory,
+  type TeamClosedBy,
+} from "./team-history.js";
 
 export interface RecoverDeadWorkerV2Options {
   workerName: string;
@@ -1551,6 +1557,8 @@ export interface ShutdownOptionsV2 {
   timeoutMs?: number;
   /** Refuse to operate on a replacement sharing the same team name. */
   instanceId?: TeamInstanceId;
+  /** Why the team closes; recorded in the team history. */
+  closedBy?: TeamClosedBy;
 }
 
 export type ShutdownTeamV2Result =
@@ -9601,6 +9609,20 @@ export async function startTeamV2(
       });
       throw error;
     }
+    try {
+      registerLocalTeam({
+        schema_version: 1,
+        instance_id: instance.instance_id,
+        team_name: sanitized,
+        cwd: leaderCwd,
+        team_state_root: teamStateRoot(leaderCwd, sanitized),
+        created_at: teamConfig.created_at,
+      });
+    } catch (error) {
+      process.stderr.write(
+        `[team/runtime-v2] local team index not written: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
     const permissionsSnapshot = {
       approval_mode: process.env.OMC_APPROVAL_MODE || "default",
       sandbox_mode: process.env.OMC_SANDBOX_MODE || "default",
@@ -12808,6 +12830,25 @@ async function shutdownTeamState(
           workers: [],
         };
       }
+      // The record of the closed team is written before its state is disposed. A failed write
+      // is reported and never stops the shutdown.
+      if (config) {
+        try {
+          const tasks = teamHistoryEnabled() ? await teamListTasks(sanitized, cwd) : [];
+          writeTeamHistory({
+            cwd,
+            instanceId: shutdownInstance.instance_id,
+            config,
+            tasks,
+            closedBy: options.closedBy ?? "unknown",
+            forced: force,
+          });
+        } catch (err) {
+          process.stderr.write(
+            `[team/runtime-v2] team history not written: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+      }
       try {
         await disposeTeamInstanceUnderLock(
           shutdownInstance,
@@ -12836,6 +12877,15 @@ export async function shutdownTeamV2(
 ): Promise<ShutdownTeamV2Result> {
   const result = await shutdownTeamState(teamName, cwd, options);
   if (result.outcome === "cleaned") {
+    if (options.instanceId) {
+      try {
+        unregisterLocalTeam(options.instanceId);
+      } catch (error) {
+        process.stderr.write(
+          `[team/runtime-v2] local team index not updated: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+    }
     const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
     await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
   }

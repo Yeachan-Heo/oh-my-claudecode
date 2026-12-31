@@ -452,6 +452,24 @@ const features: FeatureEntry[] = [
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
+    id: 'team-history',
+    group: 'teams',
+    title: 'Keep a record of closed teams',
+    summary: 'Keep a record of each closed omc team, so that omc team list and show can still explain it.',
+    switch: { kind: 'env', env: 'OMC_TEAM_HISTORY', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each closed team adds one record to the .omc/state/team-history folder of the project. Task descriptions and messages are not stored.',
+      },
+    ],
+    surface: 'cli',
+    needs: [],
+    docs: 'docs/REFERENCE.md#team-history',
+  },
+  {
     id: 'team-custom-providers',
     group: 'teams',
     title: 'Use other AI programs in teams',

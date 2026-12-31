@@ -159,7 +159,7 @@ describe('team leader handover on /clear and /resume', () => {
 
     await cleanupSessionOwnedTeams(dir, NEW_SESSION, [], 'other');
 
-    expect(runtimeMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, dir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+    expect(runtimeMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, dir, { instanceId: INSTANCE, force: true, timeoutMs: 0, closedBy: 'leader-session-ended' });
   });
 
   it('a process that is not the recorded host does not take the team over', async () => {

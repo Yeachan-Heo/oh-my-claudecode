@@ -56,6 +56,7 @@ import {
   type WorkerInfo,
   type WorkerStatus,
 } from "./team-ops.js";
+import { recordRetiredWorker } from "./team-history.js";
 import {
   isValidTmuxServerIdentity,
   type TeamConfig,
@@ -3056,6 +3057,18 @@ export async function scaleDownOwned(
             ))
           )
             return false;
+          // The removed workers keep their branch for the team history. A failed record is reported
+          // and never stops the scale-down.
+          for (const worker of current.config.workers) {
+            if (!removedSet.has(worker.name)) continue;
+            try {
+              recordRetiredWorker(sanitized, leaderCwd, worker);
+            } catch (err) {
+              process.stderr.write(
+                `[team/scaling] retired worker not recorded: ${err instanceof Error ? err.message : String(err)}\n`,
+              );
+            }
+          }
           config = next;
           return true;
         },

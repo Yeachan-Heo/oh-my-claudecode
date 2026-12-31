@@ -382,6 +382,7 @@ async function executeTeamCleanupViaRuntime(
   const shutdown = await shutdownTeamV2(teamName, cwd, {
     ...options,
     instanceId,
+    closedBy: 'api',
   });
   if (shutdown.outcome !== 'cleaned') throw new Error(`team_shutdown_${shutdown.outcome}:${shutdown.reason}`);
 }

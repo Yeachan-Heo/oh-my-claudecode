@@ -316,6 +316,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS` | `15000` | Time to wait for the decision after a launch acknowledgement, in milliseconds. |
 | `OMC_TEAM_START_SUBMIT_TIMEOUT_MS` | `8000` | Time to wait for the start prompt to be submitted, in milliseconds. |
 | `OMC_TEAM_TRACK_RECORD` | `0` | Set to `1` to add each finished team task's outcome to the track-record file. |
+| `OMC_TEAM_HISTORY` | `0` | Set to `1` to keep a record of each team that closes, for `omc team list` and `omc team show`. |
 | `OMC_TEAM_SCALING_ENABLED` | _(unset)_ | Set to `1` (also `true`, `yes`, `on` or `enabled`) to enable dynamic team scaling. Off otherwise. |
 | `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
 | `OMC_TEAM_PREFLIGHT` | `0` | Set to `1` to turn on the check that runs before a team starts. With it on, a start that would fail is refused before any pane opens, such as Claude workers under the root account. |
@@ -3064,10 +3065,22 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 omc hud                              # Render the current HUD statusline
 OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
+omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
+omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team
 omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)
 OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: that DISPLAY is set; the X server is not probed)
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
+```
+
+### Team History
+
+A closed-team record is written only when `OMC_TEAM_HISTORY=1` is set while the team closes. The same variable must also be set during a scale-down, or the workers it removes are missing from the record. Without it at close, a closed team leaves no record: `omc team list` shows no closed section for the project, and `omc team show <name>` reports that no open or closed team has that name. A record keeps the team name, the workers and their branches, the tasks (up to 200 per team: a title, which is the start of the task text up to 200 characters, the status, the branch and commit, and the outcome), the close reason (`closed_by`) and the close time. Task descriptions and messages are not stored. The title and the outcome are masked like imported text, so a secret in either is replaced by `***`. The 50 newest records of a project are kept.
+
+```bash
+OMC_TEAM_HISTORY=1 omc team shutdown fix-login   # the shutdown writes the record
+omc team list --all                               # open teams, then every closed team of this project
+omc team show fix-login --json                    # one team as JSON
 ```
 
 ### Grade Sessions

@@ -471,7 +471,7 @@ export interface PersistentRecoveryOwnerLoopOptions {
   monitor?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<TeamSnapshotV2 | null>;
   verifyFence?: (input: RecoverDeadWorkerOwnerInput, fence: OwnerFence, expectedEpoch?: number) => boolean;
   shouldContinue?: (iteration: number) => boolean;
-  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string }) => Promise<void>;
+  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; closedBy: 'runtime-exit' }) => Promise<void>;
 }
 
 function ownsPersistentRecoveryFence(input: RecoverDeadWorkerOwnerInput, fence: OwnerFence, expectedEpoch?: number): boolean {
@@ -533,6 +533,7 @@ export async function runPersistentRecoveryOwnerLoop(
         await shutdown(input.teamName, input.cwd, {
           force: true,
           instanceId: expectedInstanceId,
+          closedBy: 'runtime-exit',
         });
       } catch (error) {
         process.stderr.write(`[runtime-cli/v2] recovery owner terminal cleanup failed: ${error}\n`);
@@ -606,6 +607,7 @@ export async function runPersistentRecoveryOwnerLoop(
         await shutdown(input.teamName, input.cwd, {
           force: true,
           instanceId: expectedInstanceId,
+          closedBy: 'runtime-exit',
         });
       } catch (error) {
         process.stderr.write(`[runtime-cli/v2] recovery owner terminal cleanup failed: ${error}\n`);
@@ -1057,6 +1059,7 @@ export async function main(): Promise<void> {
             instanceId,
             force: true,
             timeoutMs: 2_000,
+            closedBy: 'runtime-exit',
           });
           if (shutdown.outcome !== 'cleaned') {
             throw new Error(`team_shutdown_${shutdown.outcome}:${shutdown.reason}`);

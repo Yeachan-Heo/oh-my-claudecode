@@ -212,6 +212,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'TEAM_PHASE_GUARD',
     'TEAM_READ_GUARD',
     'TEAM_TRACK_RECORD',
+    'TEAM_HISTORY',
     'TEAM_CUSTOM_PROVIDERS',
     'TEAMS_AUTO_MERGE',
     'TEAMS_APP_ID',

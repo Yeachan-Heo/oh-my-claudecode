@@ -28,6 +28,18 @@ vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
   };
 });
 
+const localTeamsMocks = vi.hoisted(() => ({
+  readLocalTeams: vi.fn(async () => ({ teams: [], unreadable: [] })),
+}));
+
+vi.mock('../../../team/local-teams.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/local-teams.js')>();
+  return {
+    ...actual,
+    readLocalTeams: localTeamsMocks.readLocalTeams,
+  };
+});
+
 vi.mock('../../../agents/utils.js', () => ({
   loadAgentPrompt: agentUtilsMocks.loadAgentPrompt,
 }));
@@ -99,7 +111,48 @@ describe('teamCommand role-only shorthand', () => {
     expect(logSpy.mock.calls.flat().join('\n')).not.toContain('Usage: omc team');
   });
 
-  it.each(['list', 'ls', 'resume', 'logs', 'attach'])(
+  it('lists teams with `list` instead of rejecting it, without starting a team', async () => {
+    const { teamCommand } = await import('../team.js');
+    process.exitCode = 0;
+
+    await teamCommand(['list']);
+
+    expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+    expect(localTeamsMocks.readLocalTeams).toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('Unsupported team command'));
+    expect(process.exitCode).not.toBe(1);
+  });
+
+  it.each([['ls'], ['ls', '--json'], ['ls', '--all']])(
+    'lists teams with `%s` as an alias of list, without starting a team',
+    async (...tokens: string[]) => {
+      const { teamCommand } = await import('../team.js');
+      process.exitCode = 0;
+
+      await teamCommand(tokens);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(localTeamsMocks.readLocalTeams).toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('Unsupported team command'));
+      expect(process.exitCode).not.toBe(1);
+    },
+  );
+
+  it.each([['-a'], ['--bogus']])(
+    'rejects `ls %s` as an unknown list option without starting a team',
+    async (option: string) => {
+      const { teamCommand } = await import('../team.js');
+      process.exitCode = 0;
+
+      await teamCommand(['ls', option]);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Unknown option'));
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
+  it.each(['resume', 'logs', 'attach'])(
     'rejects `%s` instead of starting a team',
     async (subcommand) => {
       const { teamCommand } = await import('../team.js');
