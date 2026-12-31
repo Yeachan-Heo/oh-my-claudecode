@@ -1659,6 +1659,71 @@ OMC_SANDBOX=1 omc sandbox merge <branch-id|worktree-path>
 - Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
 - `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
 
+### `omc worktree report`
+
+Read-only report of the extra git worktrees ("copies") of your repositories. Each copy gets a verdict, `removable` or `keep`, the first reason that applies, its size, the time it was last used, and the commands that would remove it. The report removes nothing, runs no `git fetch`, and changes no branch, worktree or file; you run the printed commands yourself. It does not check pull request state or which session owns a copy.
+
+```bash
+omc worktree report
+omc worktree report --repo ~/src/app --repo ~/src/lib --json
+omc worktree report --scan ~/src --idle-days 14
+```
+
+Options (default in brackets):
+
+- `--repo <path>`: check only this repository. Repeatable. A path that is not a directory exits 2.
+- `--scan <dir>`: also look for repositories up to 4 levels below `<dir>`. It skips `node_modules` and directories whose names start with `.`, and does not follow symbolic links. It has no effect when `--repo` is given.
+- `--base <ref>` [the first that exists of `refs/remotes/origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`]: the branch a copy must be merged into. The `origin/HEAD` candidate is shown by the branch it points to, such as `origin/main`. A ref that does not resolve gives `no_base` to every copy that reaches that rule. A value starting with `-` exits 2.
+- `--idle-days <n>` [`7`]: a merged copy used within the last `n` days is kept (`recent`). `0` turns this rule off. A value that is not a whole number exits 2.
+- `--json`: print the report as JSON instead of text: `schemaVersion` (`1`), `entries`, `skipped`, and `processCheck` (`done` or `unavailable`). Text output shows the detail of each copy, not its reason code.
+
+**Where the repositories come from.** With `--repo`, only those are checked. Otherwise the report starts from the repository that contains the current directory; when the current directory is not inside a repository, from its direct subdirectories that contain `.git`. It always adds the repositories under `~/Workspace/omc-worktrees/` (up to 3 levels down), and the `--scan` results. From each starting point it runs `git worktree list --porcelain`. The first entry is the main working copy, which is never judged. A repository reached from several starting points is reported once. A starting point that is bare or not a repository is listed under `Skipped` and does not stop the report.
+
+**Verdicts.** The first matching rule decides:
+
+| Reason | Verdict | Meaning |
+| --- | --- | --- |
+| `locked` | keep | git reports the copy as locked; the lock reason is shown |
+| `missing` | removable | the directory is gone and its HEAD is reachable from a branch, tag or remote-tracking ref; see the note below |
+| `only_copy_commits` | keep | the copy's commits are on no branch, tag or remote, so only the copy holds them |
+| `current` | keep | the directory the report runs from is inside the copy |
+| `in_use` | keep | a process you can inspect has its working directory in the copy |
+| `team_active` | keep | the copy is under `<omc>/team/<team>/worktrees/` (the OMC state root of the main repository) and its team's state still exists |
+| `contains_worktree` | keep | another known copy, or a team worktree with a `.git` entry, lies inside it |
+| `unreadable` | keep | a git read of the copy failed or took more than 15 s |
+| `operation_in_progress` | keep | a rebase, merge, cherry-pick, revert or bisect is in progress |
+| `dirty` | keep | uncommitted or untracked changes, or a change to a file marked skip-worktree or assume-unchanged (`git status` does not show it); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
+| `submodules` | keep | a submodule is checked out in the copy |
+| `no_base` | keep | no base branch was found; pass `--base` |
+| `not_merged` | keep | not merged into the base, but its commits are on a branch, tag or remote ref |
+| `recent` | keep | merged, but used within `--idle-days` |
+| `local_files` | keep | ignored files or `.omc` content that the main repository does not have (see below) |
+| `merged` | removable | merged into the base |
+
+A copy counts as merged when its HEAD is an ancestor of the base; or it has no merge commit since the base and each of its commits has an equal patch on the base; or its whole change equals one commit on the base that touches the same files. Patches are compared with whitespace, so a commit that differs from the base only in indentation is not merged. The base side is the last 300 base commits after the fork point. A check that fails or times out counts as not merged.
+
+**`local_files`.** Ignored files of the copy that are missing from the main repository or differ from it in bytes, and ignored `.omc/` content that cannot be rebuilt from the repository, such as plans, notes, specifications, and the state of a team or ralph plan. Build and cache names (`node_modules`, `dist`, `build`, `target`, `coverage`, `__pycache__`, `*.log`, `*.pyc` and similar), symbolic links, and tracked `.omc` files do not count. The detail lists up to 5 paths and then `and more`. File contents are never shown.
+
+**Size.** The sum of the file sizes under each existing copy, measured without following symbolic links. Removable copies are measured first. All copies share one 10-second budget; a copy that is not measured shows `size unknown`, and a missing copy shows `-`.
+
+**Missing directories.** For a missing copy the printed command is `git -C <repo> worktree remove <path>`. It removes the entry of that one copy only. Do not use `git worktree prune` for it: prune drops the entries of every missing copy at once.
+
+**Processes.** On Linux the report reads the working directory of each process you can inspect; on macOS it asks `lsof`, with a 5-second limit. On other systems, or when some process could not be listed (on Linux, a process of your own user whose working directory cannot be read; on macOS, lsof printed nothing), `processCheck` is `unavailable` and the report warns that running processes could not be checked. A copy used by a process that was listed is still kept. Close agents that work in a copy before you remove it.
+
+```text
+Repository /srv/app (compared with origin/main as of the last fetch)
+  REMOVABLE  /srv/app-old  1.2 GB  merged into origin/main, last used 21 days ago
+  KEEP       /srv/app-fix  0.9 GB  3 uncommitted or untracked files
+  KEEP       /srv/app-x    1.1 GB  not merged; commits stay on branch feat/x if you remove this copy
+1 copy can be removed (1.2 GB), 2 stay. Nothing was deleted.
+To remove:
+  git -C '/srv/app' worktree remove '/srv/app-old'
+```
+
+Text output has one block per repository that has copies, then skipped repositories, then the summary. Without copies it prints `No extra worktrees found.`. The base is the local ref as it was at your last fetch; the report does not fetch.
+
+**Exit codes.** `0`: report printed, also when repositories were skipped or no copies exist. `2`: usage error: a bad option value, an unknown option, a `--repo` path that is not a directory, or a `--scan` directory that is not one when `--repo` is not given.
+
 ### `omc ci-evidence`
 
 Signed evidence that one push run passed on GitHub. The commands run only when you type them; no hook calls them. OMC reads the run through `gh api`, so `gh` holds the credentials and OMC never reads or passes a token.
