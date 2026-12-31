@@ -314,6 +314,57 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it('releases a worker that deleted another copy of a line, where the leader dropped a removal made below a third copy', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const copy = 'const duplicate = 1;';
+    const body = ({ extra = false, first = true, second = true } = {}): string => `${[
+      ...(extra ? [copy] : []),
+      ...Array.from({ length: 8 }, (_, i) => `const above${i} = ${i};`),
+      ...(first ? [copy] : []),
+      ...Array.from({ length: 8 }, (_, i) => `const between${i} = ${i};`),
+      ...(second ? [copy] : []),
+      ...Array.from({ length: 8 }, (_, i) => `const below${i} = ${i};`),
+    ].join('\n')}\n`;
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body({ extra: true }));
+    commit(config.repoRoot, 'x.ts', body({ extra: true, first: false }));
+    commit(config.repoRoot, 'x.ts', body({ extra: true }));
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', body({ second: false }));
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('newer.txt');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body({ second: false }).trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
+  it('releases a worker after the leader dropped a submodule update and its restoration', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const point = (sha: string): void => {
+      git(config.repoRoot, 'update-index', '--add', '--cacheinfo', `160000,${sha},module`);
+      git(config.repoRoot, 'commit', '-m', 'Move the submodule');
+    };
+    point('1'.repeat(40));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    point('2'.repeat(40));
+    point('1'.repeat(40));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it('releases a worker that deleted another copy of a line after the leader dropped its removal and restoration', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const duplicate = 'const duplicate = 1;';
