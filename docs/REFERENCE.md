@@ -1750,7 +1750,7 @@ Options (default in brackets):
 | `unreadable` | keep | a git read of the copy failed or took more than 15 s |
 | `operation_in_progress` | keep | a rebase, merge, cherry-pick, revert or bisect is in progress |
 | `dirty` | keep | uncommitted or untracked changes, or a file marked skip-worktree or assume-unchanged (`git status` does not show it; the mark blocks even when the content is unchanged); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
-| `submodules` | keep | a submodule is checked out in the copy |
+| `submodules` | keep | a submodule is checked out in the copy, its git directory has a `modules` folder, or a submodule that is not checked out has files in its folder; an empty folder does not count |
 | `no_base` | keep | no base branch was found; pass `--base` |
 | `not_merged` | keep | not merged into the base, but its commits are on a branch, tag or remote ref |
 | `recent` | keep | merged, but used within `--idle-days` |
@@ -1802,7 +1802,9 @@ The folder is `<path>/task/<workspace>-<name>`, where `<path>` is `~/Workspace/o
 
 The text output lists each copy with its branch, the `cd` command for the folder, and the command that removes it later. In the default root that command takes the folder name; outside it, the command takes the quoted full path.
 
-A failed create leaves nothing behind: the copies made by the call are removed again, and so is the folder when the call made it. Exit codes: `0` created, `1` failed (for example the folder exists, there is no `.omc-workspace`, or a repository has no commit to start from), `2` usage error.
+On Windows the printed path is in double quotes. PowerShell and Git Bash still expand `$` and a backtick inside double quotes, and cmd expands `%NAME%`, so a path that holds one of these does not paste as it is; check the path before you run a printed line. In cmd, `cd` does not change the drive unless `/d` is added, so `cd "D:\..."` from another drive stays where it is: use `cd /d "D:\..."` there. The `To remove:` line of `omc worktree report` has the same limit.
+
+A failed create leaves nothing behind: the copies made by the call are removed again, and so is the folder when the call made it. A folder that cannot be created, such as one under a `--path` that cannot be written, is a failed create too. Exit codes: `0` created, `1` failed (for example the folder exists, the folder cannot be created, there is no `.omc-workspace`, or a repository has no commit to start from), `2` usage error. With `--json` a failure prints `success: false` and `error`.
 
 **Linked `node_modules`.** When a repository has a `package.json` and a `node_modules` folder that git ignores, each copy gets a link to that repository's `node_modules` (a symbolic link, or a junction on Windows). This is on by default for task folders. Set `team.ops.linkNodeModules` to `false` to turn it off; team worktrees keep the opposite default (see [TEAM-WORKTREE-MODE.md](TEAM-WORKTREE-MODE.md)). A copy that cannot be linked prints a warning with the reason, such as `workspaces` or `different_dependencies`; a missing `package.json` gives no warning, while a repository with a `package.json` and no `node_modules` gives the warning `no_node_modules`. Do not install dependencies in a linked copy: the packages are those of the main checkout, so `npm install` there changes them for that checkout too.
 
@@ -1828,7 +1830,7 @@ A copy is blocked when any of these holds:
 
 - It has uncommitted or untracked files, or `git status` fails.
 - A file marked skip-worktree or assume-unchanged blocks, even when its content is unchanged. `git status` does not show it, so the command checks the marks separately; a skip-worktree file that is not on disk does not block. Clear a mark with `git update-index --no-assume-unchanged <path>` or `git update-index --no-skip-worktree <path>`.
-- It holds an initialized submodule: its git directory has a `modules` folder, or `git submodule status` shows a submodule that is checked out (a line that does not start with `-`). Git refuses to remove such a worktree. An uninitialized submodule does not block.
+- It holds an initialized submodule: its git directory has a `modules` folder, or `git submodule status` shows a submodule that is checked out (a line that does not start with `-`). Git refuses to remove such a worktree. An uninitialized submodule blocks only when its folder holds files, since removing the copy would delete them; an empty folder does not block.
 - It has an ignored file that the main repository lacks or holds with different content. Build and cache names (`node_modules`, `dist`, `build`, `target`, `*.log` and similar) are not checked and are removed with the copy.
 - Its HEAD commit is on no branch, tag or remote-tracking ref.
 - A rebase, merge, cherry-pick, revert or bisect is in progress.
@@ -1842,13 +1844,15 @@ The command also stops, with exit 1, when run from inside the task folder.
 
 Then each copy is removed in turn:
 
-1. Its links to the main checkout's `node_modules` are removed. The packages of the main checkout are never touched. A link that cannot be removed stops the command with an error.
+1. Its links to the main checkout's `node_modules` are removed. The packages of the main checkout are never touched. A link that cannot be removed stops the command, and the reason is listed as a blocker.
 2. Its worktree is removed with `git worktree remove`, without `--force`.
 3. Its branch (`feat/<name>` by default) is deleted only while it still points at the commit the copy started from. A branch with commits stays, and the command prints `Kept branch <branch> in <repo>: it has commits`.
 
-The marker drops each copy after it is gone, so an interrupted removal is finished by running the same command again. When a removal fails after some copies are gone, the command prints `Error: <copy>: ...` and exits 1; the copies already removed stay removed. If git drops a copy's registration but its directory stays, the directory is left in place, since it may hold work written after the checks: delete it by hand, then run the command again. The output says `Some copies were removed; the task folder stays.` when a check before a later copy finds a blocker, or when the folder still holds entries of its own after every copy is gone.
+Before a copy is removed, the command warns when a commit exists only in that copy's reflog, since removing the copy drops the reflog. The warning names every such commit, not only the newest, and a `git branch` command that keeps each one.
 
-Exit codes: `0` removed, `1` blocked, failed or stopped partway, `2` usage error. With `--json`, the output has `success`, `folder`, `notes` and `warnings`; when the folder stays it also has `error` and `blockers`. A removal that fails partway prints only `success: false` and `error`.
+The marker drops each copy after it is gone, so an interrupted removal is finished by running the same command again. A failure while a copy is removed is listed among the blockers, not thrown: the copies already removed stay removed, and the command exits 1. If git drops a copy's registration but its directory stays, the directory is left in place, since it may hold work written after the checks: the blocker names it, so delete it by hand, then run the command again. The output says `Some copies were removed; the task folder stays.` when a check before a later copy finds a blocker, when a later copy fails to be removed, or when the folder still holds entries of its own after every copy is gone.
+
+Exit codes: `0` removed, `1` blocked, failed or stopped partway, `2` usage error. Once the command reaches a result, `--json` prints `success`, `folder`, `notes` and `warnings`, and when the folder stays also `error` and `blockers`; notes and warnings found before a blocker are kept in both the text and the JSON output. A refusal before any check, such as running from inside the folder, prints only `success: false` and `error`.
 
 ### `omc ci-evidence`
 

@@ -37,7 +37,7 @@ import {
   type WorkspaceCopyPlan,
   type WorkspaceRepo,
 } from '../../lib/workspace-copies.js';
-import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
+import { submoduleBlocker, validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
 import {
   getOmcRoot,
   findWorkspaceRoot,
@@ -433,14 +433,14 @@ function linkingEnabled(cwd: string): boolean {
 
 /** Claims the folder with an exclusive mkdir, so two creates with one name cannot share it. */
 function claimFolder(folder: string): void {
-  mkdirSync(dirname(folder), { recursive: true });
   try {
+    mkdirSync(dirname(folder), { recursive: true });
     mkdirSync(folder);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
       throw new TaskFolderError(`The task folder already exists: ${folder}`);
     }
-    throw error;
+    throw new TaskFolderError(`The task folder could not be created: ${folder} (${errorMessage(error)})`);
   }
 }
 
@@ -663,24 +663,10 @@ function hiddenRows(label: string, copyPath: string): string[] {
   }
 }
 
-/** Git refuses to remove a copy that is left with a `modules` directory or has a submodule checked out. */
+/** Submodules that would stop git from removing the copy, or whose files git would delete with it. */
 function submoduleRows(label: string, copyPath: string): string[] {
-  const blocks = submoduleBlocks(copyPath);
-  if (blocks === null) return [`${label}: git submodule status failed; check this copy by hand`];
-  return blocks ? [`${label}: contains a submodule; git cannot remove this copy`] : [];
-}
-
-/**
- * True when git refuses to remove the copy because of its submodules; null when git cannot say. An uninitialized
- * submodule has a status line that starts with "-", and it does not block.
- */
-function submoduleBlocks(copyPath: string): boolean | null {
-  const modules = runGit(copyPath, ['rev-parse', '--git-path', 'modules']);
-  if (!modules.ok) return null;
-  if (isDirectory(resolve(copyPath, modules.stdout.trim()))) return true;
-  const status = runGit(copyPath, ['submodule', 'status']);
-  if (!status.ok) return null;
-  return status.stdout.split('\n').some((line) => line !== '' && !line.startsWith('-'));
+  const reason = submoduleBlocker(copyPath);
+  return reason === null ? [] : [`${label}: ${reason}`];
 }
 
 /** Commits that no branch, tag or remote branch holds: they exist only in this copy. */
@@ -692,20 +678,52 @@ function commitRows(label: string, copyPath: string): string[] {
 }
 
 /**
- * The newest commit in the copy's reflog that no branch, tag or remote holds. Removing the copy drops its reflog, so the
- * commit is then reachable from nothing. A warning, not a blocker: amend and rebase leave such commits too.
+ * The git directory of a copy, found through the `gitdir` file git keeps under the repository's worktrees. The copy's
+ * own directory may already be gone; this entry stays until git removes the copy.
  */
-function reflogWarning(label: string, copyPath: string): string | null {
-  const reflog = runGit(copyPath, ['reflog', 'show', '--format=%H', 'HEAD']);
+function copyAdminDir(repoRoot: string, copyPath: string): string | null {
+  const common = gitText(repoRoot, ['rev-parse', '--git-common-dir']);
+  if (common === null) return null;
+  for (const dir of listDirectories(join(resolve(repoRoot, common), 'worktrees'))) {
+    let link: string;
+    try {
+      link = readFileSync(join(dir, 'gitdir'), 'utf8').trim();
+    } catch {
+      continue;
+    }
+    if (samePath(dirname(link), copyPath)) return dir;
+  }
+  return null;
+}
+
+/**
+ * The commits that only the copy's reflog holds: no branch, tag or remote reaches them. Removing the copy drops its
+ * reflog, so they are then reachable from nothing. Names the tips of that history, the newest commit of each line, and
+ * the command that keeps one. A warning, not a blocker: amend and rebase leave such commits too.
+ */
+function reflogWarning(label: string, repoRoot: string, copyPath: string): string | null {
+  const admin = copyAdminDir(repoRoot, copyPath);
+  if (admin === null) return `${label}: git could not read the reflog of this copy`;
+  const reflog = runGit(repoRoot, ['--git-dir', admin, 'reflog', 'show', '--format=%H', 'HEAD']);
   if (!reflog.ok) return `${label}: git could not read the reflog of this copy`;
   const run = runGit(
-    copyPath,
-    ['rev-list', '--stdin', '--max-count=1', '--not', '--branches', '--tags', '--remotes'],
+    repoRoot,
+    ['--git-dir', admin, 'rev-list', '--parents', '--stdin', '--not', '--branches', '--tags', '--remotes'],
     { input: reflog.stdout },
   );
   if (!run.ok) return `${label}: git could not check the reflog of this copy`;
-  const sha = run.stdout.trim();
-  return sha === '' ? null : `${label}: commit ${sha} is only in this copy's reflog; removing the copy drops it`;
+  const commits = run.stdout
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => line.split(' '));
+  const parents = new Set(commits.flatMap(([, ...rest]) => rest));
+  const tips = commits.map(([sha]) => sha).filter((sha) => !parents.has(sha));
+  if (tips.length === 0) return null;
+  const many = tips.length > 1;
+  return (
+    `${label}: ${many ? 'commits' : 'commit'} ${tips.join(', ')} ${many ? 'are' : 'is'} only in this copy's reflog; ` +
+    `removing the copy drops ${many ? 'them' : 'it'}. To keep ${many ? 'one' : 'it'}, run: git -C "${repoRoot}" branch <name> <sha>`
+  );
 }
 
 function localRows(label: string, copyPath: string, repoRoot: string): string[] {
@@ -815,7 +833,7 @@ function removeCopy(folder: string, workspace: string, copy: TaskCopy, out: Noti
   const listed = listWorktrees(repoRoot);
   if (listed === null) throw new TaskFolderError(`${copy.name}: git could not list the worktrees of this repository`);
   if (listed.some((item) => samePath(item.path, copy.path))) {
-    const lost = reflogWarning(copy.name, copy.path);
+    const lost = reflogWarning(copy.name, repoRoot, copy.path);
     if (lost !== null) out.warnings.push(lost);
     // No time limit: removing a copy with installed packages can take longer than the limit of the other git calls.
     const run = runGit(repoRoot, ['worktree', 'remove', copy.path], { timeout: 0 });
@@ -865,7 +883,8 @@ function removeFolderContents(folder: string): void {
 /**
  * Removes a task folder and its copies. Every check runs before the first copy is touched: one blocker removes nothing
  * and returns the reasons. The checks run again before each later copy, so work that appears during an earlier removal
- * stops the rest. Copies are removed one by one; the marker drops each copy after it is gone.
+ * stops the rest. Copies are removed one by one; the marker drops each copy after it is gone. A copy whose removal fails
+ * stops the run too: its error comes back as the blocker, with the notes and warnings collected so far.
  */
 export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRemoveResult {
   const cwd = resolve(options.cwd);
@@ -898,7 +917,19 @@ export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRe
         };
       }
     }
-    removeCopy(folder, task.workspaceRoot, copy, out);
+    try {
+      removeCopy(folder, task.workspaceRoot, copy, out);
+    } catch (error) {
+      if (!(error instanceof TaskFolderError)) throw error;
+      return {
+        folder,
+        removed: false,
+        blockers: [error.message],
+        copiesRemoved: task.copies.length - remaining.length,
+        notes: out.notes,
+        warnings: out.warnings,
+      };
+    }
     remaining = remaining.filter((other) => other !== copy);
     writeTaskMarker(folder, { ...marker, task: { ...task, copies: remaining } });
   }

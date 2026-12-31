@@ -68,6 +68,11 @@ function git(dir: string, ...args: string[]): string {
   return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', env: GIT_ENV, stdio: 'pipe' }).trim();
 }
 
+/** A path quoted the way the report writes its commands on this platform. */
+function quoted(value: string): string {
+  return process.platform === 'win32' ? `"${value}"` : `'${value}'`;
+}
+
 function write(path: string, content: string): void {
   mkdirSync(resolve(path, '..'), { recursive: true });
   writeFileSync(path, content);
@@ -188,7 +193,7 @@ describe('worktree report verdicts', () => {
     expect(entryAt(result, notMerged).detail).toContain('commits stay on branch feat/x');
     expect(entryAt(result, local).detail).toContain('.env');
     for (const entry of result.report.entries) expect(typeof entry.sizeBytes).toBe('number');
-    expect(entryAt(result, merged).commands).toEqual([`git -C '${repo}' worktree remove '${merged}'`]);
+    expect(entryAt(result, merged).commands).toEqual([`git -C ${quoted(repo)} worktree remove ${quoted(merged)}`]);
     expect(result.report.processCheck).toBe('done');
     expect(result.report.schemaVersion).toBe(1);
     expect(existsSync(merged)).toBe(true);
@@ -446,7 +451,23 @@ describe('worktree report safety', () => {
     const entry = entryAt(report(repo), copy);
     expect(entry.verdict).toBe('removable');
     expect(entry.reason).toBe('merged');
-    expect(entry.commands).toEqual([`git -C '${repo}' worktree remove '${copy}'`]);
+    expect(entry.commands).toEqual([`git -C ${quoted(repo)} worktree remove ${quoted(copy)}`]);
+  });
+
+  it('keeps a copy with a file in an uninitialized submodule, which git status does not show, and leaves the file', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'my lib');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    const copy = detachedCopy(repo, 'filled-submodule');
+    write(join(copy, 'my lib', 'notes.ts'), 'notes\n');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('submodules');
+    expect(entry.detail).toContain(join(copy, 'my lib'));
+    expect(existsSync(join(copy, 'my lib', 'notes.ts'))).toBe(true);
   });
 
   it('keeps a copy whose several-commit cherry-pick is left with its sequencer directory', () => {

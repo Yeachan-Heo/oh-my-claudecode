@@ -3,7 +3,23 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TaskFolderRemoveResult } from '../../../features/task-folder/index.js';
 import { shellQuote, worktreeCommand } from '../worktree.js';
+
+// A removal result set by one test; the removal runs for real unless a test sets one.
+const removeOverride = vi.hoisted(() => ({ next: undefined as TaskFolderRemoveResult | undefined }));
+
+vi.mock('../../../features/task-folder/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/task-folder/index.js')>();
+  return {
+    ...actual,
+    removeTaskFolder: (options: Parameters<typeof actual.removeTaskFolder>[0]) => {
+      const next = removeOverride.next;
+      removeOverride.next = undefined;
+      return next ?? actual.removeTaskFolder(options);
+    },
+  };
+});
 
 // Git reads these before `-C`, so a value exported by a git hook would point the helpers at another repository.
 const GIT_REDIRECT_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'];
@@ -270,6 +286,66 @@ describe('omc worktree remove', () => {
     expect(result).toMatchObject({ success: true, folder });
     expect(result.notes).toContain('Kept branch feat/login in backend: it has commits');
     expect(() => git(join(root, 'shop', 'backend'), 'show-ref', '--verify', '--quiet', 'refs/heads/feat/login')).not.toThrow();
+  });
+});
+
+describe('omc worktree remove stopped by a blocker', () => {
+  const note = 'Kept branch feat/login in backend: it has commits';
+  const warning = "backend: commit 1234567 is only in this copy's reflog; removing the copy drops it";
+  const blocker = 'frontend: 1 uncommitted or untracked file';
+
+  /** A removal that removed the first copy (with its note and warning) and then found a blocker in the second. */
+  function stoppedRemoval(folder: string): TaskFolderRemoveResult {
+    return { folder, removed: false, blockers: [blocker], copiesRemoved: 1, notes: [note], warnings: [warning] };
+  }
+
+  it('keeps the notes and warnings with the blockers in the JSON output, and exits 1', async () => {
+    const folder = join(root, 'home', 'Workspace', 'omc-worktrees', 'task', 'shop-login');
+    removeOverride.next = stoppedRemoval(folder);
+    const lines = captureLog();
+
+    await runFrom(root, ['remove', 'shop-login', '--json']);
+
+    expect(JSON.parse(lines.join('\n'))).toEqual({
+      success: false,
+      folder,
+      error: 'Some copies were removed; the task folder stays.',
+      blockers: [blocker],
+      notes: [note],
+      warnings: [warning],
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('prints the notes and warnings before the blockers in text mode, and exits 1', async () => {
+    const folder = join(root, 'home', 'Workspace', 'omc-worktrees', 'task', 'shop-login');
+    removeOverride.next = stoppedRemoval(folder);
+    const logs = captureLog();
+    const warnings: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((line?: unknown) => {
+      warnings.push(String(line));
+    });
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((line?: unknown) => {
+      errors.push(String(line));
+    });
+
+    await runFrom(root, ['remove', 'shop-login']);
+
+    expect(logs.join('\n')).toContain(note);
+    expect(warnings.join('\n')).toContain(warning);
+    expect(errors.join('\n')).toContain('Some copies were removed; the task folder stays.');
+    expect(errors.join('\n')).toContain(blocker);
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('omc CLI program', () => {
+  it('registers the worktree command', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../../index.js');
+
+    expect(buildProgram().commands.map((command) => command.name())).toContain('worktree');
   });
 });
 

@@ -396,9 +396,31 @@ describe('task folder removal: blockers', () => {
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(false);
-    expect(result.blockers).toContain('frontend: contains a submodule; git cannot remove this copy');
+    expect(result.blockers).toContain(`frontend: submodule ${join(copy, 'libsub')} is checked out; git cannot remove this copy`);
     expect(existsSync(join(created.folder, 'backend'))).toBe(true);
     expect(existsSync(copy)).toBe(true);
+  });
+
+  it('keeps every copy when a file sits in an uninitialized submodule, which git status does not show', () => {
+    const workspace = makeWorkspace();
+    const submodule = join(root, 'submodule');
+    makeRepo(submodule);
+    const frontend = join(workspace, 'frontend');
+    git(frontend, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'my lib');
+    git(frontend, 'commit', '-q', '-m', 'add submodule');
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    write(join(copy, 'my lib', 'notes.ts'), 'notes\n');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.copiesRemoved).toBe(0);
+    expect(result.blockers).toContain(
+      `frontend: submodule directory ${join(copy, 'my lib')} is not empty; git would delete its files`,
+    );
+    expect(existsSync(join(created.folder, 'backend'))).toBe(true);
+    expect(existsSync(join(copy, 'my lib', 'notes.ts'))).toBe(true);
   });
 
   it('removes a copy whose submodule is not initialized', () => {
@@ -432,7 +454,9 @@ describe('task folder removal: blockers', () => {
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(false);
-    expect(result.blockers).toContain('frontend: contains a submodule; git cannot remove this copy');
+    expect(result.blockers).toEqual([
+      expect.stringMatching(/^frontend: git keeps submodule data in .*; git cannot remove this copy$/),
+    ]);
     expect(existsSync(copy)).toBe(true);
   });
 
@@ -654,7 +678,49 @@ describe('task folder removal: commits, branches and copies removed by hand', ()
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(true);
-    expect(result.warnings).toContain(`backend: commit ${detached} is only in this copy's reflog; removing the copy drops it`);
+    expect(result.warnings).toContain(
+      `backend: commit ${detached} is only in this copy's reflog; removing the copy drops it. To keep it, run: git -C "${join(workspace, 'backend')}" branch <name> <sha>`,
+    );
+  });
+
+  it('lists every commit that only the copy reflog holds, with the command that keeps one', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'backend');
+    git(copy, 'checkout', '-q', '--detach');
+    git(copy, 'commit', '-q', '--allow-empty', '-m', 'first');
+    const first = git(copy, 'rev-parse', 'HEAD');
+    git(copy, 'checkout', '-q', '--detach', 'HEAD~1');
+    git(copy, 'commit', '-q', '--allow-empty', '-m', 'second');
+    const second = git(copy, 'rev-parse', 'HEAD');
+    git(copy, 'checkout', '-q', 'feat/login');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(true);
+    expect(result.warnings).toHaveLength(1);
+    const [warning] = result.warnings;
+    expect(warning).toContain(first);
+    expect(warning).toContain(second);
+    expect(warning).toContain(
+      `are only in this copy's reflog; removing the copy drops them. To keep one, run: git -C "${join(workspace, 'backend')}" branch <name> <sha>`,
+    );
+  });
+
+  it('warns about a commit that only the reflog holds when the copy directory was deleted by hand', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'backend');
+    git(copy, 'checkout', '-q', '--detach');
+    git(copy, 'commit', '-q', '--allow-empty', '-m', 'detached work');
+    const detached = git(copy, 'rev-parse', 'HEAD');
+    git(copy, 'checkout', '-q', 'feat/login');
+    rmSync(copy, { recursive: true, force: true });
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(true);
+    expect(result.warnings).toEqual([expect.stringContaining(`backend: commit ${detached} is only in this copy's reflog`)]);
   });
 
   it('keeps a branch that another checkout of the repository has checked out', () => {
@@ -795,9 +861,10 @@ describe('task folder removal: interrupted', () => {
     const frontend = join(created.folder, 'frontend');
     linkState.hook = (_repoRoot, path) => (path === frontend ? ['node_modules'] : null);
 
-    expect(() => removeFrom(workspace, created.folder)).toThrow(
-      'frontend: node_modules links could not be removed: node_modules',
-    );
+    const stopped = removeFrom(workspace, created.folder);
+    expect(stopped.removed).toBe(false);
+    expect(stopped.copiesRemoved).toBe(1);
+    expect(stopped.blockers).toEqual(['frontend: node_modules links could not be removed: node_modules']);
     expect(existsSync(join(created.folder, 'backend'))).toBe(false);
     expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['frontend']);
     expect(existsSync(created.folder)).toBe(true);
@@ -805,6 +872,41 @@ describe('task folder removal: interrupted', () => {
     linkState.hook = null;
     expect(removeFrom(workspace, created.folder).removed).toBe(true);
     expect(existsSync(created.folder)).toBe(false);
+  });
+
+  it('keeps every copy and reports the blocker when the first copy cannot have its links removed', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const backend = join(created.folder, 'backend');
+    linkState.hook = (_repoRoot, path) => (path === backend ? ['node_modules'] : null);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.copiesRemoved).toBe(0);
+    expect(result.blockers).toEqual(['backend: node_modules links could not be removed: node_modules']);
+    expect(existsSync(backend)).toBe(true);
+    expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['backend', 'frontend']);
+  });
+
+  it('returns the blocker of a copy that fails together with the warnings of the copies removed before it', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const backend = join(created.folder, 'backend');
+    git(backend, 'checkout', '-q', '--detach');
+    git(backend, 'commit', '-q', '--allow-empty', '-m', 'detached work');
+    const detached = git(backend, 'rev-parse', 'HEAD');
+    git(backend, 'checkout', '-q', 'feat/login');
+    const frontend = join(created.folder, 'frontend');
+    linkState.hook = (_repoRoot, path) => (path === frontend ? ['node_modules'] : null);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.copiesRemoved).toBe(1);
+    expect(result.blockers).toEqual(['frontend: node_modules links could not be removed: node_modules']);
+    expect(result.warnings).toEqual([expect.stringContaining(`backend: commit ${detached} is only in this copy's reflog`)]);
+    expect(existsSync(backend)).toBe(false);
   });
 
   it('keeps the folder when a file appears in it during the removal', () => {
@@ -854,7 +956,9 @@ describe('task folder removal: interrupted', () => {
       return null;
     };
 
-    expect(() => removeFrom(workspace, created.folder)).toThrow('frontend: git worktree remove failed:');
+    const result = removeFrom(workspace, created.folder);
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toEqual([expect.stringContaining('frontend: git worktree remove failed:')]);
     expect(existsSync(join(frontend, 'late.txt'))).toBe(true);
     expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['frontend']);
   });

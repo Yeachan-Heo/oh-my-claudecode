@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hiddenChanges, localOnlyFiles } from '../../lib/local-only-files.js';
 import { processCwds } from '../../lib/process-cwd.js';
+import { submoduleBlocker } from '../../lib/worktree-cleanup-safety.js';
 import { getOmcRoot, getProjectOmcDir } from '../../lib/worktree-paths.js';
 
 export type WorktreeVerdict = 'keep' | 'removable';
@@ -450,19 +451,6 @@ function hasGitEntry(dir: string, depth: number): boolean {
   return listDirs(dir).some((name) => hasGitEntry(join(dir, name), depth - 1));
 }
 
-/**
- * True when git refuses to remove the copy because of its submodules; null when git cannot say. An uninitialized
- * submodule has a status line that starts with "-", and it does not block.
- */
-function submoduleBlocks(copy: string): boolean | null {
-  const modules = git(copy, ['rev-parse', '--git-path', 'modules']);
-  if (!modules.ok) return null;
-  if (isDirectory(resolve(copy, modules.stdout.trim()))) return true;
-  const status = git(copy, ['submodule', 'status']);
-  if (!status.ok) return null;
-  return status.stdout.split('\n').some((line) => line !== '' && !line.startsWith('-'));
-}
-
 /** Rules 7 to 15 for a copy whose directory exists. */
 function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState): Decision {
   const status = git(copy.path, ['status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal']);
@@ -501,9 +489,8 @@ function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, st
     );
   }
 
-  const submodules = submoduleBlocks(copy.path);
-  if (submodules === null) return keep('unreadable', 'git submodule status failed; check this copy by hand');
-  if (submodules) return keep('submodules', 'a submodule is registered in this copy; git cannot remove it');
+  const submodules = submoduleBlocker(copy.path);
+  if (submodules !== null) return keep('submodules', submodules);
 
   if (repo.base === null) return keep('no_base', 'no base branch found; pass --base <ref>');
   if (!isMerged(repo.main, copy.head, repo.base.sha)) return notMerged(copy, repo.main);
