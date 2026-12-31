@@ -50,25 +50,33 @@ const isEntry = (line: string): boolean => (
 /** Line numbers, each with the text that the line had in the first commit. */
 type Lines = ReadonlyMap<number, string>;
 
-/** Where these lines are after the hunks. An entry stays in its place when as many other ones replaced its hunk. */
+/**
+ * Where these lines are after the hunks. An entry stays in its place when as many other ones replaced its hunk. With another number of
+ * lines, nothing shows which new entry is the edited one and which was added next to it, so each of them counts.
+ */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
   const moved = new Map<number, string>();
   for (const [line, text] of lines) {
     let shift = 0;
-    let place: number | undefined = line;
+    let places = [line];
     for (const hunk of hunks) {
       if (hunk.end <= line) shift += hunk.added - (hunk.end - hunk.start);
       else if (hunk.start <= line) {
         const [from, to] = [linesWith(hunk, '-'), linesWith(hunk, '+')];
         const at = line - hunk.start;
-        const same = to.findIndex((next) => withoutComma(next) === withoutComma(from[at]!));
-        const isEdit = from.length === to.length && [...from, ...to].every(isEntry) && settingOf(from[at]!) === settingOf(to[at]!);
-        place = same >= 0 ? hunk.to + same : isEdit ? hunk.to + at : undefined;
+        const isSame = (a: string, b: string): boolean => withoutComma(a) === withoutComma(b);
+        const isEdit = (next: string): boolean => (
+          isEntry(next) && settingOf(next) === settingOf(from[at]!) && !from.some((old) => isSame(old, next))
+        );
+        const same = to.findIndex((next) => isSame(next, from[at]!));
+        if (same >= 0) places = [hunk.to + same];
+        else if (from.length === to.length && [...from, ...to].every(isEntry) && isEdit(to[at]!)) places = [hunk.to + at];
+        else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
         shift = 0;
         break;
       } else break;
     }
-    if (place !== undefined) moved.set(place + shift, text);
+    for (const place of places) moved.set(place + shift, text);
   }
   return moved;
 }
