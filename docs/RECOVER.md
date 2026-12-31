@@ -66,8 +66,8 @@ omc recover dismiss --all
   last activity of its start (`stopped before the restart`). The sessions of one start are those whose recorded boot time differs
   from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. The newest activity of each start is saved in
   `<global state root>/recover/age-cutoffs.json` when `auto` runs, so a later `auto` run still applies its cutoff after the newest
-  session of that start has resumed and no longer appears in the scan. Each cutoff records the machine id that wrote it and
-  applies only on that machine; a cutoff saved before machine ids were stored still applies conservatively until it expires. A session that leads an active team (its `team-state.json`
+  session of that start has resumed and no longer appears in the scan. Each cutoff records the machine id and host name that wrote it and
+  applies only there; a cutoff saved before these were stored still applies conservatively until it expires. A session that leads an active team (its `team-state.json`
   is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 - `auto` resumes nothing when a file it needs exists but cannot be read or parsed: the project index, a run ledger, a mode or turn
   state, a session record, or the time of a transcript. It names the file. A session it cannot see could be the newest of its start.
