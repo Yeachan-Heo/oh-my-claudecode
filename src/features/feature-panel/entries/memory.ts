@@ -735,7 +735,7 @@ const memory: GroupFile = {
       feature: 'memory-capture',
     },
     { kind: 'value', name: 'OMC_MEMORY_MODE', feature: 'memory-capture' },
-    { kind: 'value', name: 'OMC_MEMORY_CONFLICT_POLICY', feature: 'memory-guard' },
+    { kind: 'value', name: 'OMC_MEMORY_CONFLICT_POLICY', feature: 'memory-guard', readByOmc: true },
     {
       kind: 'option',
       name: 'OMC_MEMORY_MMR',
@@ -805,8 +805,8 @@ const memory: GroupFile = {
         },
       ],
     },
-    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', feature: 'memory-publish' },
-    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_EXCLUDE', feature: 'memory-publish' },
+    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', feature: 'memory-publish', readByOmc: true },
+    { kind: 'value', name: 'OMC_MEMORY_PUBLISH_EXCLUDE', feature: 'memory-publish', readByOmc: true },
     { kind: 'value', name: 'OMC_MEMORY_REMOTE_URL', feature: 'memory-remote-ingest' },
     { kind: 'value', name: 'OMC_MEMORY_REMOTE_KEY_ENV', feature: 'memory-remote-ingest' },
     {

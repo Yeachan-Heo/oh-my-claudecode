@@ -1281,6 +1281,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_NOTION_DATABASE_ID',
     feature: 'memory-publish',
+    readByOmc: true,
   },
   {
     kind: 'value',

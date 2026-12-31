@@ -313,6 +313,51 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     expect(env.OMC_NOTION_TOKEN).toBeUndefined();
   });
 
+  it('loads the publish switch, its targets and its exclude list for omc memory publish from settings.json, but not the Notion token', () => {
+    const values = {
+      OMC_MEMORY_PUBLISH: '1',
+      OMC_MEMORY_PUBLISH_GBRAIN: '1',
+      OMC_GBRAIN_BIN: '/invented/bin/gbrain',
+      OMC_GBRAIN_SLUG_PREFIX: 'invented',
+      OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/invented/vault',
+      OMC_NOTION_DATABASE_ID: 'invented-database',
+      OMC_MEMORY_PUBLISH_EXCLUDE: 'invented-project',
+      OMC_MEMORY_CONFLICT_POLICY: 'newest_wins',
+    };
+    const dir = configDir('publish-drain', { env: { ...values, OMC_NOTION_TOKEN: 'ntn_invented_token' } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = settingsEnv.loadSettingsSwitches({
+      env, argv: ['node', 'omc', 'memory', 'publish', 'drain'], configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(Object.fromEntries(loaded)).toEqual(values);
+    expect(env).toMatchObject(values);
+    expect(env.OMC_NOTION_TOKEN).toBeUndefined();
+  });
+
+  it('a shell value wins over the exclude list, and the vault from settings.json is still loaded', () => {
+    const dir = configDir('publish-shell-wins', {
+      env: { OMC_MEMORY_PUBLISH: '1', OMC_MEMORY_PUBLISH_EXCLUDE: 'invented-project', OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/invented/vault' },
+    });
+    const shell: NodeJS.ProcessEnv = { OMC_MEMORY_PUBLISH_EXCLUDE: 'shell-project' };
+    const loaded = loadRegistry(shell, dir);
+    expect(loaded.get('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT')).toBe('/invented/vault');
+    expect(loaded.has('OMC_MEMORY_PUBLISH_EXCLUDE')).toBe(false);
+    expect(shell.OMC_MEMORY_PUBLISH_EXCLUDE).toBe('shell-project');
+  });
+
+  it('loads the public boundary switch and its rules file from settings.json, and a shell value wins', () => {
+    const dir = configDir('public-boundary', { env: { OMC_PUBLIC_BOUNDARY: '1', OMC_PUBLIC_BOUNDARY_CONFIG: '/invented/public-rules.json' } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = loadRegistry(env, dir);
+    expect(loaded.get('OMC_PUBLIC_BOUNDARY')).toBe('1');
+    expect(loaded.get('OMC_PUBLIC_BOUNDARY_CONFIG')).toBe('/invented/public-rules.json');
+    expect(env.OMC_PUBLIC_BOUNDARY).toBe('1');
+
+    const shell: NodeJS.ProcessEnv = { OMC_PUBLIC_BOUNDARY: '0' };
+    expect(loadRegistry(shell, dir).has('OMC_PUBLIC_BOUNDARY')).toBe(false);
+    expect(shell.OMC_PUBLIC_BOUNDARY).toBe('0');
+  });
+
   it.each(['preserve-dirty', 'auto-checkpoint'])('passes an opt-out of %s in settings.json on to the container of a team worker', (id) => {
     const sw = envSwitchOf(id);
     const env: NodeJS.ProcessEnv = { OMC_TEAM_CONTAINER_IMAGE: 'worker:1' };

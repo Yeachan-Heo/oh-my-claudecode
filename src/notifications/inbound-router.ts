@@ -235,6 +235,11 @@ export interface InboundBatch {
   messages: InboundMessage[];
   text: string;
   attempts: number;
+  /**
+   * Set on a batch put back after its injection failed: the injection decided then, typed as it is. `messages` are the
+   * messages it carries (its context, then its mention), so the batch is addressed by its mention, see `addressee`.
+   */
+  decided?: Injection;
 }
 
 interface PendingBatch {
@@ -243,9 +248,10 @@ interface PendingBatch {
   dueAt: number;
 }
 
-/** Messages put back after a failed injection; they are released in order once `dueAt` has passed. */
-interface HeldBatch extends PendingBatch {
-  attempts: number;
+/** Batches put back after a failed delivery; they are released in order once `dueAt` has passed. */
+interface HeldBatch {
+  dueAt: number;
+  batches: InboundBatch[];
 }
 
 /**
@@ -291,21 +297,21 @@ export class InboundBatcher {
   }
 
   /**
-   * Puts back messages whose injection did not happen. They are released together and in order once `dueAt` has passed,
-   * and nothing else of the same sender and conversation is released before them. `attempts` counts the failed injections
-   * of the messages. The message ids stay remembered, so a redelivery of a put-back message is still a repeat. `messages`
-   * is not empty.
+   * Puts back a batch whose delivery did not happen. Put-back batches of one sender and conversation are released in
+   * order once `dueAt` has passed, and nothing else of them is released before. A put-back injection keeps its decided
+   * text and is typed as it is: it is not considered again, so its context is not repeated, and a message that arrives
+   * meanwhile stays in the context of the next mention. The message ids stay remembered, so a redelivery of a put-back
+   * message is still a repeat.
    */
-  requeue(messages: readonly InboundMessage[], match: RouteMatch, dueAt: number, attempts: number): void {
-    const key = batchKey(match, messages[0].senderId);
+  requeue(batch: InboundBatch, dueAt: number): void {
+    const key = batchKey(batch.match, addressee(batch).senderId);
     const held = this.held.get(key);
     if (held === undefined) {
-      this.held.set(key, { match, messages: [...messages], dueAt, attempts });
+      this.held.set(key, { dueAt, batches: [batch] });
       return;
     }
-    held.messages.push(...messages);
+    held.batches.push(batch);
     held.dueAt = Math.max(held.dueAt, dueAt);
-    held.attempts = Math.max(held.attempts, attempts);
   }
 
   /** Queues a message that was accepted: a command at once, a text after its debounce. */
@@ -346,7 +352,7 @@ export class InboundBatcher {
       blocked.add(key);
       if (held.dueAt > now) continue;
       this.held.delete(key);
-      out.push(...splitHeld(held));
+      out.push(...held.batches);
     }
     for (const batch of this.immediate.splice(0)) {
       if (blocked.has(batchKey(batch.match, batch.messages[0].senderId))) this.immediate.push(batch);
@@ -383,19 +389,16 @@ export function batchKey(match: RouteMatch, senderId: string): string {
   return `${match.key}|${senderId}`;
 }
 
-function toBatch(match: RouteMatch, messages: InboundMessage[], attempts: number): InboundBatch {
+export function toBatch(match: RouteMatch, messages: InboundMessage[], attempts: number): InboundBatch {
   return { match, messages, text: messages.map((message) => message.text).join(" / "), attempts };
 }
 
-/** Splits held messages into the batches they are delivered as: each command alone, consecutive texts together. */
-function splitHeld(held: HeldBatch): InboundBatch[] {
-  const groups: InboundMessage[][] = [];
-  for (const message of held.messages) {
-    const last = groups[groups.length - 1];
-    if (last !== undefined && !message.text.startsWith("/") && !last[0].text.startsWith("/")) last.push(message);
-    else groups.push([message]);
-  }
-  return groups.map((messages) => toBatch(held.match, messages, held.attempts));
+/**
+ * The message a batch is addressed by: its sender, its task and the refusal of its sender. A put-back injection is addressed
+ * by its last message, its mention; the messages before it are context and may come from any sender of the conversation.
+ */
+export function addressee(batch: InboundBatch): InboundMessage {
+  return batch.messages[batch.decided === undefined ? 0 : batch.messages.length - 1];
 }
 
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;

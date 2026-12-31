@@ -17,7 +17,7 @@ import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../f
 import type { EffectState } from '../features/effect-journal/types.js';
 import { A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
 import type { A2aAgentEntry } from './registry.js';
-import { rpcMethods, type RpcMethods } from './rpc.js';
+import { a2aVersionHeader, rpcMethods, type RpcMethods } from './rpc.js';
 
 export type DeliverStatus =
   | 'accepted'
@@ -75,6 +75,8 @@ interface Delivery {
   agent: A2aAgentEntry;
   endpoint: string;
   methods: RpcMethods;
+  /** The A2A-Version header of every request under this record; undefined for a pre-1.0 card. */
+  a2aVersion: string | undefined;
   env: NodeJS.ProcessEnv;
   stateDir: string;
   scope: string;
@@ -113,7 +115,7 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   if (!target) return { status: 'a2a_url_not_https' };
 
   // The card's methods come first: a card that cannot be read must leave no record behind.
-  const { methods } = target;
+  const { methods, a2aVersion } = target;
   const scope = scopeOf(input.agent, target.endpoint.href);
   const bindingSha256 = sha256Hex(JSON.stringify([input.agent.name, input.message, input.contextId ?? null]));
   const begun = beginEffect({ stateDir: input.stateDir, scope, key: input.idempotencyKey, bindingSha256 });
@@ -124,6 +126,7 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
     agent: input.agent,
     endpoint: target.endpoint.href,
     methods,
+    a2aVersion,
     env,
     stateDir: input.stateDir,
     scope,
@@ -184,6 +187,7 @@ async function storedTask(input: StoredDeliveryInput): Promise<StoredTask> {
     agent: input.agent,
     endpoint: target.endpoint.href,
     methods: target.methods,
+    a2aVersion: target.a2aVersion,
     env,
     stateDir: input.stateDir,
     scope,
@@ -219,13 +223,14 @@ function instanceId(stateDir: string): string {
 }
 
 /**
- * The agent card, its endpoint and its RPC methods; undefined when the endpoint is not an allowed address. A card with no
- * url names its address in supportedInterfaces (A2A 1.0), and the methods follow that interface's protocolVersion.
+ * The agent card, its endpoint, its RPC methods and its A2A-Version header; undefined when the endpoint is not an allowed
+ * address. A card with no url names its address in supportedInterfaces (A2A 1.0), and the methods and the version follow
+ * that interface's protocolVersion.
  */
 async function cardEndpoint(
   agent: A2aAgentEntry,
   env: NodeJS.ProcessEnv,
-): Promise<{ card: Record<string, unknown>; endpoint: URL; methods: RpcMethods } | undefined> {
+): Promise<{ card: Record<string, unknown>; endpoint: URL; methods: RpcMethods; a2aVersion: string | undefined } | undefined> {
   const card = await fetchAgentCard(agent, env);
   if (!isRecord(card)) throw new Error(`agent card for "${agent.name}" is not a JSON object`);
   const iface = typeof card.url === 'string' ? undefined : jsonRpcInterface(card);
@@ -233,7 +238,8 @@ async function cardEndpoint(
   if (typeof address !== 'string') throw new Error(`agent card for "${agent.name}" has no url`);
   const endpoint = new URL(address);
   if (!isAllowedEndpoint(endpoint)) return undefined;
-  return { card, endpoint, methods: rpcMethods(iface ?? card) };
+  const protocol = iface ?? card;
+  return { card, endpoint, methods: rpcMethods(protocol), a2aVersion: a2aVersionHeader(protocol) };
 }
 
 /** The first JSONRPC interface of a card that lists its addresses in supportedInterfaces (A2A 1.0). */
@@ -362,12 +368,14 @@ function advance(delivery: Delivery, from: EffectState, to: EffectState): void {
 
 /** One JSON-RPC call through the authenticated send. Throws on transport errors and non-2xx answers. */
 async function rpcCall(delivery: Delivery, method: string, params: Record<string, unknown>): Promise<RpcEnvelope> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (delivery.a2aVersion !== undefined) headers['A2A-Version'] = delivery.a2aVersion;
   const response = await fetchWithAuthRetry(
     delivery.agent,
     delivery.endpoint,
     {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     },
     delivery.env,

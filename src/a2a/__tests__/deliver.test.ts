@@ -34,7 +34,12 @@ interface Fake {
   errorOnSend: boolean;
   /** When set, the send answers with this task id instead of the stored one. */
   taskIdOverride?: string;
+  /** The A2A-Version header of each request, in arrival order; undefined when the request has none. */
+  a2aVersions: (string | undefined)[];
 }
+
+/** The 1.0 method names: a 1.0 agent refuses these unless the request names the version it speaks. */
+const V1_RPC_METHODS = ['SendMessage', 'GetTask', 'CancelTask'];
 
 let root: string;
 let stateDir: string;
@@ -53,6 +58,7 @@ function startFake(): Promise<Fake> {
     cancels: 0,
     cancelIgnored: false,
     errorOnSend: false,
+    a2aVersions: [],
   };
   fake.server.on('request', (req: IncomingMessage, res: ServerResponse) => {
     if (fake.redirectTo) {
@@ -66,6 +72,13 @@ function startFake(): Promise<Fake> {
     });
     req.on('end', () => {
       const rpc = JSON.parse(body) as { id: string; method: string; params: { id?: string; message?: { messageId: string } } };
+      const version = req.headers['a2a-version'];
+      fake.a2aVersions.push(typeof version === 'string' ? version : undefined);
+      if (V1_RPC_METHODS.includes(rpc.method) && version !== '1.0') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: { code: -32600, message: 'A2A-Version 1.0 is required' } }));
+        return;
+      }
       let result: unknown;
       if (rpc.method === 'message/send' || rpc.method === 'SendMessage') {
         fake.sends++;
@@ -76,11 +89,11 @@ function startFake(): Promise<Fake> {
           fake.tasks.set(messageId, task);
         }
         result = { kind: 'task', id: fake.taskIdOverride ?? task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts };
-      } else if (rpc.method === 'tasks/get') {
+      } else if (rpc.method === 'tasks/get' || rpc.method === 'GetTask') {
         fake.gets++;
         const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
         result = task ? { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts } : undefined;
-      } else if (rpc.method === 'tasks/cancel') {
+      } else if (rpc.method === 'tasks/cancel' || rpc.method === 'CancelTask') {
         fake.cancels++;
         const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
         if (task && !fake.cancelIgnored) task.state = 'canceled';
@@ -191,6 +204,40 @@ describe('deliverOnce: delivery and idempotency key', () => {
     const entry = agent(`${fake.baseUrl}/rpc`);
     await deliver(entry, 'hello', 'k1');
     expect(existsSync(join(stateDir, 'effects', scopeOf(entry, `${fake.baseUrl}/rpc`)))).toBe(true);
+  });
+});
+
+describe('A2A-Version header on RPC requests', () => {
+  it('sends A2A-Version 1.0 on send, read and cancel to a 1.0 card, which refuses requests without it', async () => {
+    const fake = await startFake();
+    const url = `${fake.baseUrl}/rpc`;
+    const entry = agent(url, { agentCardJson: { name: 'Peer', protocolVersion: '1.0', url } });
+    const key = { agent: entry, idempotencyKey: 'k1', stateDir, env: {} };
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await deliveryStatus(key)).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancelDelivery(key)).toEqual({ status: 'canceled', taskId: 'task-1' });
+    expect(fake.a2aVersions).toEqual(['1.0', '1.0', '1.0', '1.0']);
+    expect(fake.sends).toBe(1);
+    expect(fake.gets).toBe(2);
+    expect(fake.cancels).toBe(1);
+  });
+
+  it('sends A2A-Version 1.0 to a 1.0 card that names no protocolVersion', async () => {
+    const fake = await startFake();
+    const url = `${fake.baseUrl}/rpc`;
+    const entry = agent(url, { agentCardJson: { name: 'Peer', url } });
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(fake.a2aVersions).toEqual(['1.0']);
+  });
+
+  it('sends no A2A-Version header to a pre-1.0 card, on send, read and cancel', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    const key = { agent: entry, idempotencyKey: 'k1', stateDir, env: {} };
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await deliveryStatus(key)).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancelDelivery(key)).toEqual({ status: 'canceled', taskId: 'task-1' });
+    expect(fake.a2aVersions).toEqual([undefined, undefined, undefined, undefined]);
   });
 });
 

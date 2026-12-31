@@ -21,6 +21,8 @@ A switch is on only at exactly `1`, except the Obsidian switch, which is on for 
 
 The token is never written to a log.
 
+`omc memory publish` and `omc memory import` read these switches, their targets and `OMC_MEMORY_PUBLISH_EXCLUDE` from the `env` of your user settings.json, and a value set in the shell wins. `OMC_NOTION_TOKEN` is a secret and is not read from there, so export it in the shell before publishing to Notion from the terminal; without it the Notion sink sends nothing, stops with `OMC_NOTION_TOKEN (ntn_ or secret_) or OMC_NOTION_DATABASE_ID is not valid`, and its entries stay queued.
+
 ## What never leaves
 
 - Every published title, body, tag and source has the stored secrets, `<private>` blocks and secret shapes masked first.

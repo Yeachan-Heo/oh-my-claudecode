@@ -2,13 +2,14 @@
  * The publish queue: entries on disk, the drain with its retries, and the hooks that queue a stored page or note.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
+import { REGISTRY } from '../../../features/feature-panel/registry.js';
 import { drainPublishQueue, type PublishResult, type PublishSink } from '../drain.js';
 import {
   PUBLISH_QUEUE_MAX,
@@ -145,6 +146,44 @@ describe('enqueuePublish', () => {
     writeFileSync(join(project, '.omc'), 'not a directory');
     expect(() => enqueuePublish(project, [entry('a.md')])).not.toThrow();
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('could not queue'));
+  });
+});
+
+describe('switches read from settings.json', () => {
+  let settingsEnv: typeof import('../../../cli/settings-env.js');
+  let configRoot: string;
+
+  beforeAll(async () => {
+    configRoot = mkdtempSync(join(tmpdir(), 'omc-publish-settings-'));
+    // Importing the module loads the real settings.json unless the skip flag is set; the test loads its own file.
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    settingsEnv = await import('../../../cli/settings-env.js');
+    vi.unstubAllEnvs();
+  });
+
+  afterAll(() => {
+    rmSync(configRoot, { recursive: true, force: true });
+  });
+
+  /** The environment that omc builds from a settings.json whose `env` is `env`, starting from an empty shell. */
+  function loadedFrom(name: string, env: Record<string, string>): NodeJS.ProcessEnv {
+    const dir = join(configRoot, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ env }));
+    const loaded: NodeJS.ProcessEnv = {};
+    settingsEnv.loadSettingsSwitches({
+      env: loaded, argv: ['node', 'omc', 'memory', 'publish'], configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    return loaded;
+  }
+
+  it('skips the excluded project and queues the same project when the exclude list is not set', () => {
+    const switches = { OMC_MEMORY_PUBLISH: '1', OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/unused/vault' };
+    enqueuePublish(project, [entry('a.md')], loadedFrom('excluded', { ...switches, OMC_MEMORY_PUBLISH_EXCLUDE: project }));
+    expect(existsSync(publishQueueDir(project))).toBe(false);
+
+    enqueuePublish(project, [entry('a.md')], loadedFrom('included', switches));
+    expect(listPublishQueue(project)).toHaveLength(1);
   });
 });
 
