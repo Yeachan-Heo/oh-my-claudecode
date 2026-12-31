@@ -5380,6 +5380,10 @@ export async function sendToWorker(
       // Every other kind is refused: Codex and Claude directory trust are the
       // user's decision, and cursor-agent has already exited behind its banner.
       return false;
+    } else if (paneShowsChoiceDialog(initialCapture)) {
+      // A choice dialog takes typed text as its focused answer; direct MCP
+      // sends reach this path without the mailbox adapter's pre-check.
+      return false;
     }
 
     // Send text in literal mode with -- separator
