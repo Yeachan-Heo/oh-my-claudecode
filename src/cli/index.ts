@@ -3824,7 +3824,7 @@ prCmd
 program
   .command('refs [number]')
   .description('Show who works on an issue or pull request number, and who only mentions it')
-  .option('--all', 'Every repository, not only the one of this directory')
+  .option('--all', 'Every repository, not only the one of this directory; bindings made by hand still come only from the current project')
   .option('--json', 'Output as JSON')
   .action((number: string | undefined, options) => {
     const exitCode = refsCommand(number, { all: options.all, json: options.json });

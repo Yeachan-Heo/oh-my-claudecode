@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as providers from '../../../providers/index.js';
 import { GitHubProvider } from '../../../providers/github.js';
 import type { PRInfo } from '../../../providers/types.js';
+import { worktreeRefsOf } from '../../../../scripts/lib/work-refs.mjs';
 import { teleportCommand } from '../teleport.js';
 
 vi.mock('../../../config/loader.js', () => ({ loadConfig: () => ({}) }));
@@ -143,6 +144,22 @@ describe('teleport GitHub PR worktrees', () => {
     const result = await teleportCommand('#42', { worktreePath, base: 'absent', json: true });
     expect(result.success).toBe(true);
     expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it.each<[string | undefined, boolean]>([['1', true], [undefined, false]])('records the number of the worktree only with OMC_WORK_REFS=1 (switch: %s)', async (switchValue, recorded) => {
+    const omcHome = join(root, 'omc-home');
+    vi.stubEnv('OMC_HOME', omcHome);
+    vi.stubEnv('OMC_WORK_REFS', switchValue);
+    const head = publish(origin);
+
+    const result = await teleportCommand('#42', { worktreePath, json: true });
+
+    expect(result.success).toBe(true);
+    expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+    expect(worktreeRefsOf(result.worktreePath!)).toEqual(
+      recorded ? [{ number: 42, repo: 'repo', intent: 'work', source: 'teleport' }] : [],
+    );
+    expect(existsSync(join(omcHome, 'state', 'work-refs'))).toBe(recorded);
   });
 
   it.each([

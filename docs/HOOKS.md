@@ -2031,6 +2031,8 @@ The project file is `.claude/omc.jsonc` in the project folder. The user file is 
 
 No command is refused. The session name is read from `claude agents --json` with a 1.5 s limit; without an answer the first 8 characters of the session id are shown.
 
+**Teleported worktrees:** with `OMC_WORK_REFS=1`, `omc teleport <number>` records the number on the new worktree. A session whose directory is that worktree, its root or a folder below the root, takes the number with the source `teleport` on every prompt, even when the prompt names no number. The record has no session; it stays while the worktree directory exists. `omc refs` shows it as `from teleport`.
+
 **How to enable:** set `OMC_WORK_REFS=1` in the environment.
 
 **Sessions in one process:** `/clear` and `/resume` start or return to a session in the same process, so one host pid can hold several session records. Only the record written last for a process is live. Older records of that process count as dead for every session, so the session before `/clear` gets no notice and is not named. A prompt that names no number writes its record only when the host pid or the directory changed, or when a newer record of the same process exists. A `/resume` back to an older session therefore makes that session live again at its next prompt. A session with no record of its own gets an empty one, with no numbers, when another session record of its process exists, so after `/clear` the new session takes the place of the old one. A process with no other record writes nothing.

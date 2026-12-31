@@ -1,8 +1,9 @@
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { recordWorktreeRef } from '../../scripts/lib/work-refs.mjs';
 
 // The keyword detector as a process, for its work-refs notice. OMC_WORK_REFS=1 turns the notice on. A fake `claude` first on PATH
 // answers `claude agents --json` and logs each call, so no real claude runs. POSIX only: the fake is a shell script.
@@ -107,6 +108,21 @@ function recordOf(session: string, stateHome = home): { pid: number; refs: Array
   return JSON.parse(readFileSync(join(stateHome, 'state', 'work-refs', `session-${session}.json`), 'utf8'));
 }
 
+/** Records that the teleported worktree at `dir` works on `number`, in the global state root `stateHome`. */
+function teleportRecord(dir: string, number: number, stateHome: string): void {
+  vi.stubEnv('OMC_HOME', stateHome);
+  try {
+    recordWorktreeRef({ cwd: dir, number, repo: 'shop' });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}
+
+/** The name and text of every file of `dir`, so a run that writes nothing leaves the same map. */
+function filesOf(dir: string): Record<string, string> {
+  return Object.fromEntries(readdirSync(dir).map((name) => [name, readFileSync(join(dir, name), 'utf8')]));
+}
+
 beforeAll(() => {
   base = mkdtempSync(join(tmpdir(), 'omc-work-refs-hook-'));
   home = join(base, 'home');
@@ -209,6 +225,32 @@ describe.skipIf(process.platform === 'win32')('keyword detector: work refs', () 
     expect(runHook(branchDir, 'work-refs-branch', 'hello', { workRefs: '1' }).status).toBe(0);
 
     expect(recordOf('work-refs-branch').refs).toEqual([expect.objectContaining({ number: 123, repo: 'other', intent: 'work', source: 'branch' })]);
+  });
+
+  it('gives a session that works in a teleported worktree the number of the worktree, from teleport', () => {
+    const teleported = repo('teleport-shop', ORIGIN);
+    teleportRecord(teleported, 77, home);
+
+    const run = runHook(teleported, 'work-refs-teleport', 'hello', { workRefs: '1' });
+    expect(run.status).toBe(0);
+    expect(recordOf('work-refs-teleport').refs).toEqual([
+      expect.objectContaining({ number: 77, repo: 'shop', intent: 'work', source: 'teleport' }),
+    ]);
+  });
+
+  it('writes nothing for a teleported worktree while OMC_WORK_REFS is unset', () => {
+    const teleported = repo('teleport-off', ORIGIN);
+    const offHome = join(base, 'home-teleport-off');
+    teleportRecord(teleported, 88, offHome);
+    const workRefsDir = join(offHome, 'state', 'work-refs');
+    const before = filesOf(workRefsDir);
+    expect(Object.keys(before)).toHaveLength(1);
+    expect(Object.keys(before)[0]).toMatch(/^worktree-/);
+
+    const run = runHook(teleported, 'work-refs-teleport-off', 'hello', { home: offHome });
+    expect(run.status).toBe(0);
+    expect(systemMessage(run)).toBe('');
+    expect(filesOf(workRefsDir)).toEqual(before);
   });
 
   // Why this fails on the code before this change: the session before /clear keeps its record, so the watcher is told about it.
