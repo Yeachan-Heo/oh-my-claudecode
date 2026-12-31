@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
-import { readRecoverRecord } from '../../../scripts/lib/session-recover.mjs';
+import { readRecoverRecord, type RecoverRecord } from '../../../scripts/lib/session-recover.mjs';
 import type { ProcessLookup } from './scan.js';
 
 export type OfferState = 'dismissed' | 'reserved' | 'failed';
@@ -44,11 +44,15 @@ export function offersUnreadableMessage(globalRoot: string): string {
   return `${offersPath(globalRoot)} is unreadable; fix or remove it`;
 }
 
-/** The interruption of a session: sha256 of its record's host pid, host start and boot time. */
-export function interruptionOf(omcRoot: string, sessionId: string): string {
-  const record = readRecoverRecord(omcRoot, sessionId);
+/** The interruption a session record names: sha256 of its host pid, host start and boot time. */
+export function interruptionOfRecord(record: RecoverRecord | null): string {
   const fields = [record?.hostPid, record?.hostStart, record?.bootTime].map(String).join('|');
   return createHash('sha256').update(fields).digest('hex');
+}
+
+/** The interruption the session record of this session names now (see interruptionOfRecord). */
+export function interruptionOf(omcRoot: string, sessionId: string): string {
+  return interruptionOfRecord(readRecoverRecord(omcRoot, sessionId));
 }
 
 function isOffer(value: unknown): value is Offer {
@@ -137,20 +141,24 @@ function ownStart(lookup: ProcessLookup): string | null {
   }
 }
 
-export type ReserveResult = 'reserved' | 'held' | 'settled';
+export type ReserveResult = 'reserved' | 'held' | 'settled' | 'changed';
 
 /**
- * Reserves the resume of one interruption for this process. `held` when a live reservation of it is held by another process. With
- * `auto`, an interruption already dismissed or failed is not offered again: `settled`, and the existing entry is left as it is.
+ * Reserves the resume of one interruption for this process. `changed` when the session record in `omcRoot` no longer names the
+ * interruption of `target` (it changed after the scan): nothing is written. `held` when a live reservation of it is held by
+ * another process. With `auto`, an interruption already dismissed or failed is not offered again: `settled`, and the existing
+ * entry is left as it is.
  */
 export function reserveOffer(
   globalRoot: string,
+  omcRoot: string,
   target: OfferTarget,
   lookup: ProcessLookup,
   nowMs: number,
   options: { auto?: boolean } = {},
 ): ReserveResult {
   return locked(globalRoot, () => {
+    if (interruptionOf(omcRoot, target.sessionId) !== target.interruption) return 'changed';
     const offers = current(globalRoot);
     const existing = offers.find((offer) => offer.session_id === target.sessionId);
     if (existing?.interruption === target.interruption) {

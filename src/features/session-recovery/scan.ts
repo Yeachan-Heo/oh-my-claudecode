@@ -27,6 +27,7 @@ import {
   type RecoverRecord,
   sessionDir,
 } from '../../../scripts/lib/session-recover.mjs';
+import { interruptionOfRecord } from './offers.js';
 
 export type RecoverKind = 'interrupted_turn' | 'interrupted_prompt' | 'degraded_history';
 /** boot-changed: the machine restarted after the session was last started. host-exited: its host ended in the same boot. */
@@ -36,6 +37,8 @@ export type ProcessLookup = (pid: number) => ProcessInfo | null;
 
 export interface RecoverCandidate {
   sessionId: string;
+  /** The interruption this scan judged (see interruptionOfRecord): the offers key. The record it was read from may change later. */
+  interruption: string;
   kind: RecoverKind;
   reason: RecoverReason;
   projectRoot: string;
@@ -207,6 +210,7 @@ function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate
   const restarted = restartedSince(record, bootTime);
   return {
     sessionId: session.sessionId,
+    interruption: interruptionOfRecord(record),
     kind: classify(transcriptPath),
     reason: restarted ? 'boot-changed' : 'host-exited',
     projectRoot: session.projectRoot,

@@ -108,6 +108,9 @@ time, so a later interruption, which writes a new record, is a new offer and is 
 - `dismiss` does not overwrite a reservation that holds: the entry stays `reserved`, and the session is reported as held. A
   reservation whose owner is gone, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
 - A failed tmux start is recorded as `failed` with its reason. `auto` does not try such an interruption again.
+- The interruption is the one the scan judged: when the session record changes after the scan (a new host, or a cleared
+  one), `resume` reserves nothing, starts nothing and exits 2, and `dismiss` dismisses only the interruption the scan showed,
+  so the changed one is still listed.
 - Entries older than 30 days are dropped when the file is written.
 
 ## Kinds
@@ -135,8 +138,9 @@ transcript time against the boot time, so this limit stands. The JSON output lis
 - `1`: `tmux` or `claude` is not on PATH, `auto` runs without `OMC_RECOVER=1`, or `offers.json` is unreadable (`resume`, `auto`
   and `dismiss` refuse; `list` still works and shows every interrupted session). A failed tmux start is also `1`.
 - `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
-  its saved directory no longer exists, or another live process holds its reservation. `dismiss` exits 2 for an id that is not
-  an interrupted session, and also when it leaves a session held by another live process (`--all` included).
+  its saved directory no longer exists, another live process holds its reservation, or its session record changed after the
+  scan (nothing is reserved or started). `dismiss` exits 2 for an id that is not an interrupted session, and also when it
+  leaves a session held by another live process (`--all` included).
 - `3`: the session was resumed three times within five minutes. An `operator_required` row is written to
   `<global state root>/recover/resumes.jsonl`; a person decides what to do next.
 

@@ -147,6 +147,22 @@ function captured(): { lines: string[]; out: (line: string) => void } {
   return { lines, out: (line: string) => lines.push(line) };
 }
 
+/**
+ * Every host is gone. The first read of this process's own start runs `hook`: `resumeOne` reads it when it reserves a session, which
+ * is after the scan has judged all the sessions and before the reservations of the sessions resumed after it.
+ */
+function afterScan(hook: () => void = () => undefined): { lookup: ProcessLookup; ran: () => boolean } {
+  let ran = false;
+  const lookup: ProcessLookup = (pid) => {
+    if (pid === process.pid && !ran) {
+      ran = true;
+      hook();
+    }
+    return null;
+  };
+  return { lookup, ran: () => ran };
+}
+
 describe('omc recover offers', () => {
   it('a dismissed session leaves list and auto, and comes back when its host record changes', async () => {
     const f = fixture();
@@ -325,10 +341,90 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     const now = Date.now();
-    expect(reserveOffer(f.globalRoot, target, OWNER_ALIVE, now)).toBe('reserved');
+    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now)).toBe('reserved');
     expect(dismissOffers(f.globalRoot, [target], OWNER_ALIVE, now)).toEqual(['abc']);
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved' }]);
-    expect(reserveOffer(f.globalRoot, target, OWNER_ALIVE, now)).toBe('held');
+    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now)).toBe('held');
+  });
+
+  it('reserveOffer reports a record that no longer names the interruption as changed, and writes nothing', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    sessionRow(f, 'abc', { hostPid: 4343, hostStart: 'OTHER' });
+    expect(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, Date.now())).toBe('changed');
+    expect(existsSync(offersPath(f.globalRoot))).toBe(false);
+  });
+
+  const CHANGED_RECORDS: Array<[string, Record<string, unknown>]> = [
+    ['moved to another host', { hostPid: 4343, hostStart: 'OTHER' }],
+    ['cleared of its host', { hostPid: null, hostStart: null, hostUnreadable: false, machineId: null, hostname: null, pidNamespace: null }],
+  ];
+
+  it.each(CHANGED_RECORDS)('a session whose record was %s after the scan is not resumed: no tmux, exit 2, no reservation', async (_label, record) => {
+    const f = fixture();
+    sessionRow(f, 'first');
+    sessionRow(f, 'second');
+    useFake(f);
+    // The record of `second` changes after the scan has judged it and before its reservation; `first` is reserved in between.
+    const window = afterScan(() => sessionRow(f, 'second', record));
+    const io = captured();
+    expect(await recoverResumeCommand(['first', 'second'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: window.lookup }, io.out)).toBe(2);
+    expect(window.ran()).toBe(true);
+    expect(io.lines.filter((line) => line.startsWith('second:'))).toEqual(['second: session record changed after the scan; not resumed']);
+    expect(startedSessions(f)).toEqual(['omc-recover-first']);
+    expect(savedOffers(f).map((offer) => offer.session_id)).toEqual(['first']);
+  });
+
+  it('control: a record that did not change after the scan resumes both sessions as before', async () => {
+    const f = fixture();
+    sessionRow(f, 'first');
+    sessionRow(f, 'second');
+    useFake(f);
+    const window = afterScan();
+    const io = captured();
+    expect(await recoverResumeCommand(['first', 'second'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: window.lookup }, io.out)).toBe(0);
+    expect(window.ran()).toBe(true);
+    expect(io.lines.filter((line) => line.includes('changed'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-first', 'omc-recover-second']);
+  });
+
+  it('list --json prints the listed fields only, without the interruption', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const io = captured();
+    expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, json: true }, io.out)).toBe(0);
+    const listed = JSON.parse(io.lines.join('\n')) as Array<Record<string, unknown>>;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).not.toHaveProperty('interruption');
+    expect(Object.keys(listed[0]).sort()).toEqual([
+      'configDir', 'cwd', 'kind', 'omcRoot', 'permissionMode', 'pluginRoot', 'projectRoot', 'reason', 'sessionId', 'transcriptPath',
+    ]);
+  });
+
+  it('dismiss of a record that changed after the scan dismisses the interruption the scan showed; the new one stays listed', async () => {
+    const f = fixture();
+    sessionRow(f, 'held');
+    sessionRow(f, 'second');
+    writeReservation(f, { sessionId: 'held', interruption: interruptionOf(f.omcRoot, 'held') }, Date.now());
+    // The owner of the reservation of `held` is read while `second` is dismissed: the record of `second` changes at that read.
+    let moved = false;
+    const lookup: ProcessLookup = (pid) => {
+      if (pid !== 777) return null;
+      if (!moved) {
+        moved = true;
+        sessionRow(f, 'second', { hostPid: 4343, hostStart: 'OTHER' });
+      }
+      return { ppid: 1, start: 'OWNER', args: 'node worker.js' };
+    };
+    const dismiss = captured();
+    expect(await recoverDismissCommand(['held', 'second'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: lookup }, dismiss.out)).toBe(2);
+    expect(moved).toBe(true);
+    expect(dismiss.lines).toEqual(['held: another process is resuming it; not dismissed', 'second: dismissed']);
+    expect(savedOffers(f).map((offer) => [offer.session_id, offer.state]).sort()).toEqual([['held', 'reserved'], ['second', 'dismissed']]);
+    const list = captured();
+    expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: lookup }, list.out)).toBe(0);
+    expect(list.lines.join('\n')).toContain('second  interrupted_turn  boot-changed');
   });
 
   it('dismiss --all with one held and one free session: the held one is kept (exit 2), the free one is dismissed', async () => {
@@ -336,7 +432,7 @@ describe('omc recover offers', () => {
     sessionRow(f, 'held');
     sessionRow(f, 'free');
     const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: OWNER_ALIVE };
-    expect(reserveOffer(f.globalRoot, { sessionId: 'held', interruption: interruptionOf(f.omcRoot, 'held') }, OWNER_ALIVE, Date.now())).toBe('reserved');
+    expect(reserveOffer(f.globalRoot, f.omcRoot, { sessionId: 'held', interruption: interruptionOf(f.omcRoot, 'held') }, OWNER_ALIVE, Date.now())).toBe('reserved');
     const io = captured();
     expect(await recoverDismissCommand([], { ...settings, all: true }, io.out)).toBe(2);
     expect(io.lines.sort()).toEqual(['free: dismissed', 'held: another process is resuming it; not dismissed']);
