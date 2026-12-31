@@ -226,17 +226,26 @@ export function debounceMsFromEnv(): number {
   return Number(raw);
 }
 
-/** Texts of one conversation that are delivered together, joined by " / " (a sanitized reply has no newline). */
+/**
+ * Texts of one conversation that are delivered together, joined by " / " (a sanitized reply has no newline). `attempts`
+ * counts the failed injections of these messages before this batch; it is 0 for a batch that was never put back.
+ */
 export interface InboundBatch {
   match: RouteMatch;
   messages: InboundMessage[];
   text: string;
+  attempts: number;
 }
 
 interface PendingBatch {
   match: RouteMatch;
   messages: InboundMessage[];
   dueAt: number;
+}
+
+/** Messages put back after a failed injection; they are released in order once `dueAt` has passed. */
+interface HeldBatch extends PendingBatch {
+  attempts: number;
 }
 
 /**
@@ -248,6 +257,7 @@ export class InboundBatcher {
   private readonly seen = new Map<string, number>();
   private readonly pending = new Map<string, PendingBatch>();
   private readonly immediate: PendingBatch[] = [];
+  private readonly held = new Map<string, HeldBatch>();
 
   constructor(
     private readonly options: {
@@ -280,10 +290,28 @@ export class InboundBatcher {
     this.seen.delete(dedupKey(message));
   }
 
+  /**
+   * Puts back messages whose injection did not happen. They are released together and in order once `dueAt` has passed,
+   * and nothing else of the same sender and conversation is released before them. `attempts` counts the failed injections
+   * of the messages. The message ids stay remembered, so a redelivery of a put-back message is still a repeat. `messages`
+   * is not empty.
+   */
+  requeue(messages: readonly InboundMessage[], match: RouteMatch, dueAt: number, attempts: number): void {
+    const key = batchKey(match, messages[0].senderId);
+    const held = this.held.get(key);
+    if (held === undefined) {
+      this.held.set(key, { match, messages: [...messages], dueAt, attempts });
+      return;
+    }
+    held.messages.push(...messages);
+    held.dueAt = Math.max(held.dueAt, dueAt);
+    held.attempts = Math.max(held.attempts, attempts);
+  }
+
   /** Queues a message that was accepted: a command at once, a text after its debounce. */
   enqueue(message: InboundMessage, match: RouteMatch): void {
     const now = this.options.now();
-    const key = `${match.key}|${message.senderId}`;
+    const key = batchKey(match, message.senderId);
     if (message.text.startsWith("/")) {
       // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
       // that was selected when they were sent.
@@ -306,21 +334,30 @@ export class InboundBatcher {
     }
   }
 
-  /** The batches that are due now: commands at once, texts once their debounce has passed. */
+  /**
+   * The batches that are due now: held messages once their wait has passed, commands at once, texts once their debounce
+   * has passed. While a conversation has held messages, nothing else of it is released: the held ones go first.
+   */
   flush(): InboundBatch[] {
     const now = this.options.now();
-    const due = this.immediate.splice(0);
-    for (const [key, batch] of this.pending) {
-      if (batch.dueAt <= now) {
-        due.push(batch);
-        this.pending.delete(key);
-      }
+    const blocked = new Set<string>();
+    const out: InboundBatch[] = [];
+    for (const [key, held] of this.held) {
+      blocked.add(key);
+      if (held.dueAt > now) continue;
+      this.held.delete(key);
+      out.push(...splitHeld(held));
     }
-    return due.map(({ match, messages }) => ({
-      match,
-      messages,
-      text: messages.map((message) => message.text).join(" / "),
-    }));
+    for (const batch of this.immediate.splice(0)) {
+      if (blocked.has(batchKey(batch.match, batch.messages[0].senderId))) this.immediate.push(batch);
+      else out.push(toBatch(batch.match, batch.messages, 0));
+    }
+    for (const [key, batch] of this.pending) {
+      if (blocked.has(key) || batch.dueAt > now) continue;
+      this.pending.delete(key);
+      out.push(toBatch(batch.match, batch.messages, 0));
+    }
+    return out;
   }
 
   private remember(key: string, now: number): boolean {
@@ -339,6 +376,26 @@ export class InboundBatcher {
 
 function dedupKey(message: InboundMessage): string {
   return `${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`;
+}
+
+/** The key of one sender's messages in one route: their texts and commands keep their order within it. */
+export function batchKey(match: RouteMatch, senderId: string): string {
+  return `${match.key}|${senderId}`;
+}
+
+function toBatch(match: RouteMatch, messages: InboundMessage[], attempts: number): InboundBatch {
+  return { match, messages, text: messages.map((message) => message.text).join(" / "), attempts };
+}
+
+/** Splits held messages into the batches they are delivered as: each command alone, consecutive texts together. */
+function splitHeld(held: HeldBatch): InboundBatch[] {
+  const groups: InboundMessage[][] = [];
+  for (const message of held.messages) {
+    const last = groups[groups.length - 1];
+    if (last !== undefined && !message.text.startsWith("/") && !last[0].text.startsWith("/")) last.push(message);
+    else groups.push([message]);
+  }
+  return groups.map((messages) => toBatch(held.match, messages, held.attempts));
 }
 
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
