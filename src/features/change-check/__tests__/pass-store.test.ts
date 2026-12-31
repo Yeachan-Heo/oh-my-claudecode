@@ -1,0 +1,238 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PASS_FORMAT_VERSION, passKey, readPass, writePass } from '../pass-store.js';
+import { treeId } from '../tree-id.js';
+
+const HOUR_MS = 60 * 60 * 1000;
+const KEY = 'a'.repeat(64);
+const OTHER_KEY = 'b'.repeat(64);
+const bases: string[] = [];
+let state: string;
+
+afterAll(() => {
+  for (const base of bases) rmSync(base, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  const base = mkdtempSync(join(tmpdir(), 'pass-store-'));
+  bases.push(base);
+  state = join(base, 'state', 'check-passes');
+  vi.stubEnv('OMC_HOME', base);
+  vi.stubEnv('OMC_CHECK_REUSE', undefined);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+/** The environment of a git call without variables that point git at another repository. */
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_')) delete env[key];
+  }
+  return env;
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: cleanGitEnv(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+}
+
+/** A repository with the same committed content wherever it is created; node_modules and dist are ignored. */
+function makeRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '-q', '-b', 'main']);
+  writeFileSync(join(dir, 'src.ts'), 'export const a = 1;\n');
+  writeFileSync(join(dir, '.gitignore'), 'dist/\nnode_modules/\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init']);
+  return dir;
+}
+
+function workspace(): string {
+  const base = mkdtempSync(join(tmpdir(), 'pass-repos-'));
+  bases.push(base);
+  return base;
+}
+
+function keyOf(dir: string, treeIdValue: string | null, argv: string[], cwd = dir, earlier?: string[]): string | null {
+  return passKey({ root: dir, treeId: treeIdValue, argv, cwd, earlier });
+}
+
+describe('passKey', () => {
+  it('is the same for two copies with the same content, and differs once an ignored dist/ appears in one of them', () => {
+    const base = workspace();
+    const first = makeRepo(join(base, 'first'));
+    const second = makeRepo(join(base, 'second'));
+    const firstTree = treeId(first);
+    expect(firstTree).not.toBeNull();
+    expect(treeId(second)).toBe(firstTree);
+
+    const before = keyOf(first, firstTree, ['npm', 'run', 'typecheck']);
+    expect(before).not.toBeNull();
+    expect(keyOf(second, firstTree, ['npm', 'run', 'typecheck'])).toBe(before);
+
+    mkdirSync(join(first, 'dist'));
+    writeFileSync(join(first, 'dist', 'out.js'), 'x\n');
+    expect(keyOf(first, firstTree, ['npm', 'run', 'typecheck'])).not.toBe(before);
+    expect(keyOf(second, firstTree, ['npm', 'run', 'typecheck'])).toBe(before);
+  });
+
+  it('is different for two copies when the command is not npm or npx', () => {
+    const base = workspace();
+    const first = makeRepo(join(base, 'first'));
+    const second = makeRepo(join(base, 'second'));
+    const tree = treeId(first);
+    const argv = [process.execPath, '--version'];
+
+    const firstKey = keyOf(first, tree, argv);
+    expect(firstKey).not.toBeNull();
+    expect(keyOf(second, tree, argv)).not.toBe(firstKey);
+  });
+
+  it('gives no key when the program does not answer --version', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+
+    expect(keyOf(dir, treeId(dir), ['omc-no-such-program-for-pass-store'])).toBeNull();
+  });
+
+  it('gives no key to a build command', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+
+    expect(keyOf(dir, tree, ['npm', 'run', 'build'])).toBeNull();
+    expect(keyOf(dir, tree, ['npm', 'run-script', 'build', '--', '--watch'])).toBeNull();
+  });
+
+  it('gives no key without a tree id', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+
+    expect(keyOf(dir, null, ['npm', 'run', 'test'])).toBeNull();
+  });
+
+  it('changes with the earlier commands of the run', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+
+    const plain = keyOf(dir, tree, ['npm', 'run', 'test']);
+    const afterBuild = keyOf(dir, tree, ['npm', 'run', 'test'], dir, ['npm run build']);
+    expect(plain).not.toBeNull();
+    expect(afterBuild).not.toBeNull();
+    expect(afterBuild).not.toBe(plain);
+  });
+
+  it('changes with the exact arguments and with the directory of the command', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const web = join(dir, 'web');
+    mkdirSync(web);
+    const tree = treeId(dir);
+
+    const plain = keyOf(dir, tree, ['npm', 'run', 'test']);
+    expect(keyOf(dir, tree, ['npm', 'run', 'test', '--', '--run'])).not.toBe(plain);
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'], web)).not.toBe(plain);
+  });
+
+  it('changes with the node_modules lock file, which the key reads', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    mkdirSync(join(dir, 'node_modules'));
+    writeFileSync(join(dir, 'node_modules', '.package-lock.json'), '{"lockfileVersion":3}\n');
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    writeFileSync(join(dir, 'node_modules', '.package-lock.json'), '{"lockfileVersion":4}\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
+  });
+
+  it('reads .env files by size and modification time, not by contents', () => {
+    const dir = makeRepo(join(workspace(), 'repo'));
+    const tree = treeId(dir);
+    const env = join(dir, '.env.local');
+    const when = new Date('2026-12-30T10:00:00.000Z');
+
+    writeFileSync(env, 'A=1\n');
+    utimesSync(env, when, when);
+    const first = keyOf(dir, tree, ['npm', 'run', 'test']);
+
+    writeFileSync(env, 'A=2\n');
+    utimesSync(env, when, when);
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).toBe(first);
+
+    writeFileSync(env, 'A=22\n');
+    expect(keyOf(dir, tree, ['npm', 'run', 'test'])).not.toBe(first);
+  });
+});
+
+describe('readPass and writePass', () => {
+  it('reads back a pass that was written for the key', () => {
+    writePass(KEY, 1500);
+
+    expect(readPass(KEY)).toMatchObject({ version: PASS_FORMAT_VERSION, durationMs: 1500 });
+  });
+
+  it('does not use a pass older than 24 hours and uses one younger than that', () => {
+    mkdirSync(state, { recursive: true });
+    const record = (passedAt: number) => JSON.stringify({ version: PASS_FORMAT_VERSION, passedAt, durationMs: 1 });
+    writeFileSync(join(state, `${KEY}.json`), record(Date.now() - 25 * HOUR_MS));
+    expect(readPass(KEY)).toBeNull();
+
+    writeFileSync(join(state, `${KEY}.json`), record(Date.now() - 23 * HOUR_MS));
+    expect(readPass(KEY)).toMatchObject({ durationMs: 1 });
+  });
+
+  it('does not use a damaged record or a record of another format', () => {
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, `${KEY}.json`), '{not json');
+    expect(readPass(KEY)).toBeNull();
+
+    writeFileSync(join(state, `${KEY}.json`), JSON.stringify({ version: 0, passedAt: Date.now(), durationMs: 1 }));
+    expect(readPass(KEY)).toBeNull();
+  });
+
+  it('removes expired and damaged records on the next write and keeps the fresh ones', () => {
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, `${KEY}.json`), JSON.stringify({ version: PASS_FORMAT_VERSION, passedAt: Date.now() - 25 * HOUR_MS, durationMs: 1 }));
+    writeFileSync(join(state, `${OTHER_KEY}.json`), '{not json');
+
+    writePass('c'.repeat(64), 2);
+
+    expect(existsSync(join(state, `${KEY}.json`))).toBe(false);
+    expect(existsSync(join(state, `${OTHER_KEY}.json`))).toBe(false);
+    expect(readPass('c'.repeat(64))).toMatchObject({ durationMs: 2 });
+  });
+
+  it('neither reads nor writes with OMC_CHECK_REUSE=0', () => {
+    writePass(KEY, 1);
+    expect(readPass(KEY)).not.toBeNull();
+
+    vi.stubEnv('OMC_CHECK_REUSE', '0');
+    expect(readPass(KEY)).toBeNull();
+    writePass(OTHER_KEY, 1);
+    expect(existsSync(join(state, `${OTHER_KEY}.json`))).toBe(false);
+  });
+
+  it('never throws for a null, malformed or non-finite input', () => {
+    expect(readPass(null)).toBeNull();
+    expect(readPass('../escape')).toBeNull();
+    expect(() => writePass(null, 1)).not.toThrow();
+    expect(() => writePass('not-a-key', 1)).not.toThrow();
+    expect(() => writePass(KEY, Number.NaN)).not.toThrow();
+    expect(readPass(KEY)).toBeNull();
+  });
+
+  it('never throws when the state directory cannot be created', () => {
+    mkdirSync(join(state, '..'), { recursive: true });
+    writeFileSync(state, 'not a directory');
+
+    expect(() => writePass(KEY, 1)).not.toThrow();
+    expect(readPass(KEY)).toBeNull();
+  });
+});

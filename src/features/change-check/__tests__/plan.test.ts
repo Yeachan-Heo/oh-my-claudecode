@@ -1,0 +1,384 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { changeSince, judgeRelated, namedByTests, planChecks, ranTests, resolveBase } from '../plan.js';
+
+const SCRUBBED = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY'];
+const roots: string[] = [];
+let configDir = '';
+let savedConfigDir: string | undefined;
+
+beforeAll(() => {
+  configDir = mkdtempSync(join(tmpdir(), 'change-check-config-'));
+  savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = configDir;
+  for (const key of SCRUBBED) delete process.env[key];
+});
+
+afterAll(() => {
+  if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+  rmSync(configDir, { recursive: true, force: true });
+});
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+}
+
+/**
+ * A repository with `files` committed on `main`, then checked out on `feature`: the default base is then `main`, and the
+ * changes a test makes in the working tree are the change being checked.
+ */
+function repo(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), 'change-check-'));
+  roots.push(root);
+  git(root, ['init', '-q', '-b', 'main']);
+  git(root, ['config', 'user.email', 'test@example.com']);
+  git(root, ['config', 'user.name', 'test']);
+  git(root, ['config', 'commit.gpgSign', 'false']);
+  write(root, files);
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-q', '-m', 'base']);
+  git(root, ['checkout', '-q', '-b', 'feature']);
+  return root;
+}
+
+const mainSha = (root: string): string => git(root, ['rev-parse', 'main']);
+const packageJson = (scripts: Record<string, string>): string => `${JSON.stringify({ name: 'x', scripts }, null, 2)}\n`;
+
+describe('resolveBase', () => {
+  it('is a full run for a repository that has only main, checked out on main', () => {
+    const root = repo({ 'a.ts': 'export {};\n' });
+    git(root, ['checkout', '-q', 'main']);
+    expect(resolveBase(root)).toMatchObject({ label: 'main', full: true });
+  });
+
+  it('measures a feature branch from the merge base with main', () => {
+    const root = repo({ 'a.ts': 'export {};\n' });
+    expect(resolveBase(root)).toEqual({ sha: mainSha(root), label: 'main', full: false });
+  });
+
+  it('prefers origin/main over main', () => {
+    const root = repo({ 'a.ts': 'export {};\n' });
+    git(root, ['update-ref', 'refs/remotes/origin/main', 'main']);
+    expect(resolveBase(root).label).toBe('origin/main');
+  });
+
+  it('is full when HEAD is at origin/main on main and nothing changed', () => {
+    const root = repo({ 'a.ts': 'export {};\n' });
+    git(root, ['checkout', '-q', 'main']);
+    git(root, ['update-ref', 'refs/remotes/origin/main', 'main']);
+    expect(resolveBase(root).full).toBe(true);
+  });
+
+  it('refuses a --base that does not resolve', () => {
+    const root = repo({ 'a.ts': 'export {};\n' });
+    expect(() => resolveBase(root, 'no-such-branch')).toThrow('does not resolve');
+  });
+});
+
+describe('changeSince', () => {
+  it('lists modified, deleted and untracked files, and leaves out .omc/', () => {
+    const root = repo({ 'a.ts': 'a\n', 'b.ts': 'b\n' });
+    write(root, { 'a.ts': 'changed\n', 'new.ts': 'n\n', '.omc/state.json': '{}\n' });
+    unlinkSync(join(root, 'b.ts'));
+    expect(changeSince(root, mainSha(root))).toEqual([
+      { status: 'M', path: 'a.ts' },
+      { status: 'D', path: 'b.ts' },
+      { status: '?', path: 'new.ts' },
+    ]);
+  });
+});
+
+describe('namedByTests', () => {
+  it('pairs a file that a test runs or reads by path', () => {
+    const root = repo({
+      'scripts/x.mjs': 'export const a = 1;\n',
+      'tests/run.test.mjs': "import { join } from 'node:path';\nconst file = join(root, 'scripts/x.mjs');\n",
+    });
+    expect(namedByTests(root, ['scripts/x.mjs'])).toEqual([{ file: 'scripts/x.mjs', test: 'tests/run.test.mjs' }]);
+  });
+
+  it('does not pair a file that a test only imports, mocks or dynamically imports', () => {
+    const root = repo({
+      'scripts/x.mjs': 'export const a = 1;\n',
+      'tests/x.test.mjs': [
+        "import { a } from '../scripts/x.mjs';",
+        "const second = await import('../scripts/x.mjs');",
+        "vi.mock('../scripts/x.mjs');",
+        '',
+      ].join('\n'),
+    });
+    expect(namedByTests(root, ['scripts/x.mjs'])).toEqual([]);
+  });
+
+  it('pairs a file named by a URL built from import.meta.url', () => {
+    const root = repo({
+      'scripts/x.mjs': 'export const a = 1;\n',
+      'tests/run.test.mjs': "const url = new URL('../scripts/x.mjs', import.meta.url);\n",
+    });
+    expect(namedByTests(root, ['scripts/x.mjs'])).toEqual([{ file: 'scripts/x.mjs', test: 'tests/run.test.mjs' }]);
+  });
+});
+
+describe('planChecks scope', () => {
+  it('runs vitest on the changed files with --changed <base>', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'vitest run' }), 'src/a.ts': 'export {};\n' });
+    write(root, { 'src/a.ts': 'export const a = 1;\n' });
+    const plan = planChecks(root);
+    expect(plan.checks).toEqual([
+      {
+        name: 'tests',
+        cwd: root,
+        argv: ['npm', 'run', 'test', '--', '--changed', mainSha(root)],
+        fullArgv: ['npm', 'run', 'test'],
+        scope: 'related',
+      },
+    ]);
+  });
+
+  it('adds --run to a plain vitest script', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'vitest' }), 'src/a.ts': 'export {};\n' });
+    write(root, { 'src/a.ts': 'export const a = 1;\n' });
+    expect(planChecks(root).checks[0]?.argv).toEqual(['npm', 'run', 'test', '--', '--run', '--changed', mainSha(root)]);
+  });
+
+  it('runs a script with shell syntax in full', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'npm run build && vitest' }), 'src/a.ts': 'export {};\n' });
+    write(root, { 'src/a.ts': 'export const a = 1;\n' });
+    expect(planChecks(root).checks[0]).toMatchObject({ argv: ['npm', 'run', 'test'], scope: 'full' });
+  });
+
+  it('runs in full when a file was deleted', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'vitest run' }), 'src/a.ts': 'a\n', 'src/b.ts': 'b\n' });
+    unlinkSync(join(root, 'src/b.ts'));
+    expect(planChecks(root).checks[0]).toMatchObject({ argv: ['npm', 'run', 'test'], scope: 'full' });
+  });
+
+  it('runs in full when a changed file is neither JS/TS nor a document', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'vitest run' }), 'data.json': '{}\n' });
+    write(root, { 'data.json': '{"a":1}\n' });
+    expect(planChecks(root).checks[0]).toMatchObject({ argv: ['npm', 'run', 'test'], scope: 'full' });
+  });
+
+  it('runs in full when a test runs the changed script by path', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'scripts/x.mjs': 'export const a = 1;\n',
+      'tests/run.test.mjs': "const url = new URL('../scripts/x.mjs', import.meta.url);\n",
+    });
+    write(root, { 'scripts/x.mjs': 'export const a = 2;\n' });
+    expect(planChecks(root).checks[0]).toMatchObject({ argv: ['npm', 'run', 'test'], scope: 'full' });
+  });
+
+  it('keeps the related run when tests only import the changed script', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'scripts/x.mjs': 'export const a = 1;\n',
+      'tests/x.test.mjs': [
+        "import { a } from '../scripts/x.mjs';",
+        "const second = await import('../scripts/x.mjs');",
+        "vi.mock('../scripts/x.mjs');",
+        '',
+      ].join('\n'),
+    });
+    write(root, { 'scripts/x.mjs': 'export const a = 2;\n' });
+    expect(planChecks(root).checks[0]).toMatchObject({ scope: 'related' });
+  });
+
+  it('runs the root test command when a test reads a changed document by path', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'skills/demo/SKILL.md': '# demo\n',
+      'tests/skill.test.mjs': "readFileSync(join(root, 'skills/demo/SKILL.md'));\n",
+    });
+    write(root, { 'skills/demo/SKILL.md': '# demo changed\n' });
+    const plan = planChecks(root);
+    expect(plan.checks).toContainEqual({
+      name: 'tests',
+      cwd: root,
+      argv: ['npm', 'run', 'test'],
+      fullArgv: ['npm', 'run', 'test'],
+      scope: 'full',
+    });
+  });
+
+  it('reports no-changes on a feature branch without changes', () => {
+    const root = repo({ 'package.json': packageJson({ test: 'vitest run' }), 'a.ts': 'a\n' });
+    expect(planChecks(root)).toMatchObject({ base: { full: false }, checks: [], status: 'no-changes' });
+  });
+
+  it('reports unknown after a commit on main when the root has no check command', () => {
+    const root = repo({ 'a.ts': 'a\n' });
+    git(root, ['checkout', '-q', 'main']);
+    write(root, { 'a.ts': 'b\n' });
+    git(root, ['commit', '-q', '-am', 'change']);
+    const plan = planChecks(root);
+    expect(plan).toMatchObject({ base: { full: true }, changed: [], checks: [], status: 'unknown' });
+    expect(plan.notes.join('\n')).toContain('Pass --base <commit>.');
+  });
+
+  it('runs the lint script with only the changed files under its paths', () => {
+    const root = repo({
+      'package.json': packageJson({ lint: 'eslint src --max-warnings 0' }),
+      'eslint.config.js': 'export default [];\n',
+      'src/a.ts': 'a\n',
+      'tools/b.ts': 'b\n',
+    });
+    write(root, { 'src/a.ts': 'a2\n', 'tools/b.ts': 'b2\n' });
+    expect(planChecks(root).checks).toEqual([
+      {
+        name: 'lint',
+        cwd: root,
+        argv: ['npx', '--no-install', 'eslint', '--max-warnings', '0', '--no-warn-ignored', './src/a.ts'],
+        fullArgv: ['npm', 'run', 'lint'],
+        scope: 'related',
+      },
+    ]);
+  });
+
+  it('runs the root test command once for changed packages that the root covers', () => {
+    const root = repo({
+      'package.json': JSON.stringify({ workspaces: ['packages/*'], scripts: { test: 'vitest run' } }),
+      'packages/a/package.json': '{"name":"a"}\n',
+      'packages/b/package.json': '{"name":"b"}\n',
+      'packages/a/x.ts': 'a\n',
+      'packages/b/y.ts': 'b\n',
+    });
+    write(root, { 'packages/a/x.ts': 'a2\n', 'packages/b/y.ts': 'b2\n' });
+    const plan = planChecks(root);
+    expect(plan.checks).toEqual([
+      {
+        name: 'tests',
+        cwd: root,
+        argv: ['npm', 'run', 'test', '--', '--changed', mainSha(root)],
+        fullArgv: ['npm', 'run', 'test'],
+        scope: 'related',
+      },
+    ]);
+  });
+
+  it('honours a pnpm-workspace.yaml the same way as workspaces', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+      'packages/a/package.json': '{"name":"a"}\n',
+      'packages/a/x.ts': 'a\n',
+    });
+    write(root, { 'packages/a/x.ts': 'a2\n' });
+    expect(planChecks(root).checks.map(check => check.cwd)).toEqual([root]);
+  });
+
+  it('runs each changed package on its own when the root has no test command', () => {
+    const root = repo({
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      'packages/a/package.json': packageJson({ test: 'vitest run' }),
+      'packages/b/package.json': packageJson({ test: 'vitest run' }),
+      'packages/a/x.ts': 'a\n',
+      'packages/b/y.ts': 'b\n',
+    });
+    write(root, { 'packages/a/x.ts': 'a2\n', 'packages/b/y.ts': 'b2\n' });
+    const plan = planChecks(root);
+    expect(plan.checks.map(check => check.cwd)).toEqual([join(root, 'packages/a'), join(root, 'packages/b')]);
+    expect(plan.notes).toContain(
+      'The repository root has no tests command, so each changed package was checked on its own. Packages that depend on them were not checked.',
+    );
+  });
+
+  it('lists a changed file that no command covers as uncovered', () => {
+    const root = repo({
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      'packages/a/package.json': packageJson({ test: 'vitest run' }),
+      'packages/b/package.json': packageJson({ build: 'tsc -b' }),
+      'packages/a/x.ts': 'a\n',
+      'packages/b/y.ts': 'b\n',
+    });
+    write(root, { 'packages/a/x.ts': 'a2\n', 'packages/b/y.ts': 'b2\n' });
+    expect(planChecks(root).uncovered).toEqual(['packages/b/y.ts']);
+  });
+
+  it('runs pytest in a directory with a pytest config and the root test command is not run', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'api/pyproject.toml': '[tool.pytest.ini_options]\n',
+      'api/x.py': 'x = 1\n',
+    });
+    write(root, { 'api/x.py': 'x = 2\n' });
+    const plan = planChecks(root);
+    expect(plan.checks).toEqual([
+      { name: 'tests', cwd: join(root, 'api'), argv: ['pytest'], fullArgv: ['pytest'], scope: 'full' },
+    ]);
+    expect(plan.notes).toContain('The repository root checks did not run: no changed file belongs to them.');
+  });
+
+  it('also runs the root test command when a root test names the changed Python file', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'api/pyproject.toml': '[tool.pytest.ini_options]\n',
+      'api/x.py': 'x = 1\n',
+      'tests/x.test.ts': "spawnSync('python', [join(root, 'api/x.py')]);\n",
+    });
+    write(root, { 'api/x.py': 'x = 2\n' });
+    const cwds = planChecks(root).checks.map(check => check.cwd);
+    expect(cwds).toEqual(expect.arrayContaining([root, join(root, 'api')]));
+  });
+
+  it('runs a package test command in that package when the root does not cover it', () => {
+    const root = repo({
+      'package.json': JSON.stringify({ workspaces: ['packages/*'], scripts: { test: 'vitest run' } }),
+      'web/package.json': packageJson({ test: 'vitest run' }),
+      'web/x.ts': 'x\n',
+    });
+    write(root, { 'web/x.ts': 'x2\n' });
+    expect(planChecks(root).checks.map(check => check.cwd)).toEqual([join(root, 'web')]);
+  });
+
+  it('runs the root command for a changed package whose package.json has no scripts', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'web/package.json': '{"type":"module"}\n',
+      'web/x.ts': 'x\n',
+    });
+    write(root, { 'web/x.ts': 'x2\n' });
+    expect(planChecks(root).checks.map(check => check.cwd)).toEqual([root]);
+  });
+
+  it('with full, runs the root command and names the separate projects it did not run', () => {
+    const root = repo({
+      'package.json': packageJson({ test: 'vitest run' }),
+      'web/package.json': packageJson({ test: 'vitest run' }),
+      'web/x.ts': 'x\n',
+      'src/a.ts': 'a\n',
+    });
+    write(root, { 'src/a.ts': 'a2\n' });
+    const plan = planChecks(root, { full: true });
+    expect(plan.checks).toEqual([
+      { name: 'tests', cwd: root, argv: ['npm', 'run', 'test'], fullArgv: ['npm', 'run', 'test'], scope: 'full' },
+    ]);
+    expect(plan.notes).toContain('Separate projects that did not run: web.');
+  });
+});
+
+describe('judgeRelated and ranTests', () => {
+  it('judges a related run by its exit code and its output', () => {
+    expect(judgeRelated(0, 'No test files found')).toBe('run-full');
+    expect(judgeRelated(0, ' Tests  3 passed (3)')).toBe('passed');
+    expect(judgeRelated(1, 'SyntaxError')).toBe('failed');
+    expect(judgeRelated(1, 'No tests found, exiting with code 1')).toBe('run-full');
+  });
+
+  it('finds the tests line after the colours are removed', () => {
+    expect(ranTests('\u001b[32m Tests  2 passed\u001b[39m')).toBe(true);
+    expect(ranTests('Test Files  1 passed')).toBe(false);
+  });
+});

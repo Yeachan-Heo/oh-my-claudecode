@@ -31,6 +31,7 @@ This directory contains self-contained feature modules that enhance orchestratio
 | `context-injector/` | Context enhancement for prompts |
 | `background-agent/` | Background task management |
 | `rate-limit-wait/` | Rate limit detection and waiting |
+| `change-check/` | `omc check`: lint, type and test checks of the change since its base |
 | `builtin-skills/` | Built-in skill definitions |
 
 ## For AI Agents
@@ -97,5 +98,6 @@ npm test -- --grep "features"
 | context-injector | Prompt enhancement | In-memory |
 | background-agent | Concurrency control | In-memory |
 | rate-limit-wait | Rate limit handling | `.omc/state/rate-limits.json` |
+| change-check | `omc check`: lint, type and test checks of the change since its base | Global OMC state: `check-passes/`, `check/` |
 
 <!-- MANUAL: -->

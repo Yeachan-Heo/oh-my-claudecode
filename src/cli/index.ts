@@ -221,6 +221,7 @@ import {
 } from './commands/teleport.js';
 import { publishCommand } from './commands/publish.js';
 import { integrationBranchCommand } from './commands/integration-branch.js';
+import { registerCheckCommand } from './commands/change-check.js';
 
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
@@ -3540,6 +3541,9 @@ Examples:
 
 // Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
 verifyPrCommand(program);
+
+// Checks of the change since its base (lint, types, tests), reusing passes of an unchanged tree.
+registerCheckCommand(program);
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program

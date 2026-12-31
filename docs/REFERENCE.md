@@ -2064,6 +2064,22 @@ Exit codes: 0 when the command ran, 1 when the controller refused the step, 4 wh
 
 With `OMC_REVIEW_SUGGEST_UNITS=1` the plan also says whether the change is too large for one reader: `suggestUnits` is `true` at 30 or more included changed files or 1500 or more changed lines in them, and `extraPasses` is then two per unit, else 0. Excluded files (lockfiles, binary, generated, vendored, unreadable and OMC state files) are not counted. Unset, these keys are absent. The review skill (`skills/review/SKILL.md`) splits the review only when you agree.
 
+### `omc check`
+
+`omc check [--base <ref>] [--full] [--fresh] [--timeout <seconds>] [--json]` runs the lint, type and test checks of the change since its base, in that order. A failed check does not stop the others. Unless `--full` is given, only the tests related to the change run; the full suite stays in CI.
+
+- `--base <ref>`: commit or branch to compare with. Default: the first of `origin/HEAD`, `origin/main`, `origin/master`, `main` and `master` that exists.
+- `--full`: run every check of the repository, not only the tests related to the change.
+- `--fresh`: do not reuse a pass, but still record a success.
+- `--timeout <seconds>`: time limit of each command in seconds. Default: `1800`.
+- `--json`: print the result as JSON instead of text lines.
+
+Use --fresh after you rebuild ignored output such as dist/.
+
+A pass is remembered for 24 hours and reused while the tree is unchanged; a failure is never remembered. `OMC_CHECK_REUSE=0` turns the reuse off.
+
+Exit codes: `0` passed, nothing to check, or only documents changed; `1` failed or unknown; `2` bad usage. A stop by `SIGINT`, `SIGTERM` or `SIGHUP` exits `130`, `143` or `129`.
+
 ## CLI Commands: policy and secrets
 
 ### omc policy

@@ -1057,6 +1057,7 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'OMC_ROLE_BASH_GUARD_ROLES', feature: 'role-bash-guard' },
   { kind: 'value', name: 'OMC_PRE_TOOL_ADVISORY_COOLDOWN_MS', feature: 'quiet-notes' },
   { kind: 'value', name: 'OMC_RALPH_VERIFY_TIMEOUT_SECONDS', feature: 'ralph-loop' },
+  { kind: 'value', name: 'OMC_CHECK_REUSE', feature: 'ralph-verify-reuse' },
   { kind: 'value', name: 'OMC_RUNTIME_CLI_PATH', feature: 'runtime-v2' },
 ];
 
