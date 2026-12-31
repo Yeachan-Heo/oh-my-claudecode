@@ -15,6 +15,8 @@
  *
  * A job with --prompt-file also wakes a read-only model with that prompt and the script's output (cron-wake.ts). No model
  * takes part in a job without it.
+ *
+ * Every run is recorded in .omc/cron/<name>.history.jsonl (cron-history.ts), where `list` finds the last run and the missed runs.
  */
 
 import { Command } from 'commander';
@@ -38,6 +40,19 @@ import {
   type WakeLedgerRow,
 } from './cron-wake.js';
 import {
+  appendHistoryRow,
+  DETAIL_MAX_CHARS,
+  type CronRunStatus,
+  type JobTiming,
+  type LastRun,
+  lastRunOf,
+  MISSED_WINDOW_DAYS,
+  type MissedRuns,
+  missedRuns,
+  readHistoryRows,
+  unrecordedRuns,
+} from './cron-history.js';
+import {
   buildSchedulePlan,
   defaultIntakeRunner,
   type IntakeRunner,
@@ -57,6 +72,8 @@ export interface CronJob {
   timeoutSec: number;
   /** Present when the job wakes a model (see cron-wake.ts). */
   wake?: CronWake;
+  /** When the job was registered. Runs and missed runs are counted from here; absent on jobs registered before run history. */
+  addedAt?: string;
 }
 
 export interface CronResult {
@@ -126,6 +143,12 @@ type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string } | { k
 
 const refuse = (message: string): CronResult => ({ exitCode: 1, message });
 
+/** What one run did: the result `runCronJob` returns, and the status and detail its history row records. */
+type RunOutcome = CronResult & { status: CronRunStatus; detail?: string };
+
+/** A refusal that stops a run: the run is recorded as failed with the same text. */
+const refusedRun = (message: string): RunOutcome => ({ ...refuse(message), status: 'failed', detail: message });
+
 export function defaultCronEnv(): CronEnv {
   return {
     runner: defaultIntakeRunner,
@@ -137,6 +160,15 @@ export function defaultCronEnv(): CronEnv {
 
 function cronDir(cwd: string): string {
   return join(getProjectOmcDir(cwd), 'cron');
+}
+
+/** The run history of a job: its runs and the scheduled runs that did not happen. */
+function historyFile(cwd: string, name: string): string {
+  return join(cronDir(cwd), `${name}.history.jsonl`);
+}
+
+function jobTiming(job: CronJob, platform: NodeJS.Platform): JobTiming {
+  return { cron: job.cron, addedAt: job.addedAt, wakeUntil: job.wake?.until, platform };
 }
 
 function scriptsDir(cwd: string): string {
@@ -427,7 +459,15 @@ export function addCronJob(options: AddCronOptions, overrides: Partial<CronEnv> 
     : createScheduledTask(env, cwd, plan.schtaskArgs ?? []);
   if (error) return refuse(`job ${name} not registered: ${error}`);
 
-  const job: CronJob = { name, cron: expr, script: script.relPath, deliver, platforms: platforms as CronPlatform[], timeoutSec };
+  const job: CronJob = {
+    name,
+    cron: expr,
+    script: script.relPath,
+    deliver,
+    platforms: platforms as CronPlatform[],
+    timeoutSec,
+    addedAt: new Date().toISOString(),
+  };
   if (wake.wake) job.wake = wake.wake;
   writeJobs(cwd, [...jobs, job]);
   return { exitCode: 0, message: `job ${name} registered (${plan.platform === 'cron' ? plan.crontabLine : `scheduled task ${taskName(name, cwd)}`})` };
@@ -475,6 +515,49 @@ export function listCronJobs(cwd: string): CronJob[] {
   return readJobs(resolve(cwd));
 }
 
+export interface CronJobReport extends CronJob {
+  lastRun: LastRun | null;
+  missed: MissedRuns | null;
+}
+
+/** Every registered job with the state of its run history, as `list` prints it. `now` is the clock the report reads; `platform` is the host the jobs are registered on. */
+export function cronJobReports(cwd: string, now: Date = new Date(), platform: NodeJS.Platform = process.platform): CronJobReport[] {
+  const root = resolve(cwd);
+  return readJobs(root).map((job) => {
+    const rows = readHistoryRows(historyFile(root, job.name));
+    return { ...job, lastRun: lastRunOf(rows, job.timeoutSec, now), missed: missedRuns(rows, jobTiming(job, platform), now) };
+  });
+}
+
+/** A local time as `YYYY-MM-DD HH:MM`. */
+function localTime(iso: string): string {
+  const date = new Date(iso);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** The lines `list` prints for one job: its row, its last run and its missed runs. */
+function reportLines(report: CronJobReport): string[] {
+  const lines = [`${report.name}\t${report.cron}\t${report.deliver}\t${report.platforms.join(',') || '-'}\t${report.script}`];
+  const { lastRun, missed } = report;
+  if (lastRun) {
+    const detail = lastRun.detail === undefined ? '' : ` (${lastRun.detail})`;
+    lines.push(`  last run: ${localTime(lastRun.at)} ${lastRun.status}${detail}`);
+  } else if (report.addedAt !== undefined) {
+    lines.push('  last run: none recorded');
+  } else {
+    lines.push('  last run: unknown (job added before run history; remove and add it again)');
+  }
+  if (missed) {
+    const when = missed.count === 1
+      ? `(${localTime(missed.first)})`
+      : `(first ${localTime(missed.first)}, last ${localTime(missed.last)})`;
+    const runs = missed.count === 1 ? 'run' : 'runs';
+    lines.push(`  WARNING: ${missed.count} scheduled ${runs} did not happen in the last ${MISSED_WINDOW_DAYS} days ${when}`);
+  }
+  return lines;
+}
+
 /** Unregister a job and drop its crontab entry or scheduled task. Other jobs stay. */
 export function removeCronJob(options: { cwd: string; name: string }, overrides: Partial<CronEnv> = {}): CronResult {
   const env = { ...defaultCronEnv(), ...overrides };
@@ -508,70 +591,133 @@ function deleteScheduledTask(env: CronEnv, cwd: string, name: string): string | 
 /**
  * Run one job as the crontab entry does. A successful, quiet run prints
  * nothing, because cron mails any stdout to the owner. Failures print a line
- * and exit 1.
+ * and exit 1. Each run is recorded in the job's history; a history row that
+ * cannot be written is reported on stderr and leaves the exit code alone.
  */
 export async function runCronJob(options: { cwd: string; name: string }): Promise<CronResult> {
   const cwd = resolve(options.cwd);
   const job = readJobs(cwd).find((entry) => entry.name === options.name);
   if (!job) return refuse(`no such cron job: ${options.name}`);
+  // Past `until` a wake job runs nothing and records nothing. An unreadable `until` is refused by the run itself.
+  if (job.wake !== undefined && typeof job.wake.until === 'string' && Date.parse(job.wake.until) <= Date.now()) {
+    return { exitCode: 0, message: '' };
+  }
+
+  const file = historyFile(cwd, job.name);
+  const run = randomBytes(8).toString('hex');
+  const now = new Date();
+  keepHistory(job.name, () => {
+    const gap = unrecordedRuns(readHistoryRows(file), jobTiming(job, process.platform), now);
+    if (gap) {
+      appendHistoryRow(file, { event: 'missed', at: now.toISOString(), count: gap.count, first: gap.first.toISOString(), last: gap.last.toISOString() });
+    }
+  });
+  keepHistory(job.name, () => appendHistoryRow(file, { event: 'started', run, at: now.toISOString() }));
+
+  let outcome: RunOutcome;
+  try {
+    outcome = await runJobBody(cwd, job);
+  } catch (error) {
+    await recordFinish(job.name, file, run, 'failed', (error as Error).message);
+    throw error;
+  }
+  await recordFinish(job.name, file, run, outcome.status, outcome.detail);
+  return { exitCode: outcome.exitCode, message: outcome.message };
+}
+
+/** Records a history row; a row that cannot be written is reported on stderr and changes nothing else. */
+function keepHistory(name: string, write: () => void): void {
+  try {
+    write();
+  } catch (error) {
+    console.error(`cron ${name}: run history not written: ${(error as Error).message}`);
+  }
+}
+
+/** Records the end of a run. The detail is redacted like the notification text and cut to DETAIL_MAX_CHARS. */
+async function recordFinish(name: string, file: string, run: string, status: CronRunStatus, detail?: string): Promise<void> {
+  const text = detail === undefined ? undefined : await historyDetail(detail);
+  keepHistory(name, () => appendHistoryRow(file, {
+    event: 'finished',
+    run,
+    at: new Date().toISOString(),
+    status,
+    ...(text === undefined ? {} : { detail: text }),
+  }));
+}
+
+async function historyDetail(text: string): Promise<string> {
+  // Loaded here, not at import, like the notification stack: cron runs without it unless it sends.
+  const { redactTokens } = await import('../../notifications/redact.js');
+  return redactTokens(text, { tokenShapedAuthorization: true }).slice(0, DETAIL_MAX_CHARS);
+}
+
+/** The run itself: the script, then delivery or the model. A refusal comes back as a failed outcome, never as a throw. */
+async function runJobBody(cwd: string, job: CronJob): Promise<RunOutcome> {
   if (job.wake !== undefined) {
     const wake = checkWake(job.wake);
-    if (!wake.ok) return refuse(`job ${job.name} not run: ${wake.reason}`);
+    if (!wake.ok) return refusedRun(`job ${job.name} not run: ${wake.reason}`);
     return runWakeJob(cwd, job, wake.wake);
   }
   const script = checkScript(cwd, job.script);
-  if (!script.ok) return refuse(`job ${job.name} not run: ${script.reason}`);
+  if (!script.ok) return refusedRun(`job ${job.name} not run: ${script.reason}`);
 
   const outcome = executeScript(cwd, job, script);
-  if (outcome.kind === 'silent') return { exitCode: 0, message: '' };
+  if (outcome.kind === 'silent') return { exitCode: 0, message: '', status: 'quiet' };
+  if (outcome.kind === 'alert') return alertRun(outcome.text, await deliverOutcome(job, cwd, outcome.text));
   return deliverOutcome(job, cwd, outcome.text);
+}
+
+/** A failed script is sent as its alert; the run is recorded as failed with the first line of the alert. */
+function alertRun(text: string, delivery: RunOutcome): RunOutcome {
+  return { ...delivery, status: 'failed', detail: text.split('\n')[0] };
 }
 
 /**
  * Sends a job's text: to the local file, or to the notification platforms of the job. Notify is delivered only when every platform
  * of the job confirmed it. The run is not retried, so the platforms that did confirm are not sent again.
  */
-async function deliverOutcome(job: CronJob, cwd: string, text: string): Promise<CronResult> {
+async function deliverOutcome(job: CronJob, cwd: string, text: string): Promise<RunOutcome> {
   if (job.deliver === 'local') {
     saveLastOutput(cwd, job.name, text);
-    return { exitCode: 0, message: '' };
+    return { exitCode: 0, message: '', status: 'saved' };
   }
   const undelivered = await deliverNotify(job, cwd, text);
-  if (undelivered.length === 0) return { exitCode: 0, message: '' };
+  if (undelivered.length === 0) return { exitCode: 0, message: '', status: 'sent' };
 
   const file = saveLastOutput(cwd, job.name, text);
-  return refuse(`cron ${job.name}: not delivered to ${undelivered.join(', ')}; output saved to ${file}`);
+  return { ...refuse(`cron ${job.name}: not delivered to ${undelivered.join(', ')}; output saved to ${file}`), status: 'undelivered' };
 }
 
 /**
- * A run of a job with a wake object. Past `until` nothing runs, not even the script. One run at a time per job: a run that finds
- * the lock held does nothing. The script output wakes the model unless it is empty or the total budget is spent; a failed call
- * or a failed script is sent as an alert, and the model is not woken for an alert.
+ * A run of a job with a wake object, past its `until` check. One run at a time per job: a run that finds the lock held is skipped.
+ * The script output wakes the model unless it is empty or the total budget is spent; a failed call or a failed script is sent as
+ * an alert, and the model is not woken for an alert.
  */
-async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<CronResult> {
-  if (Date.parse(wake.until) <= Date.now()) return { exitCode: 0, message: '' };
+async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<RunOutcome> {
   const ledger = join(cronDir(cwd), `${job.name}.runs.jsonl`);
   const release = takeWakeLock(ledger);
-  if (!release) return { exitCode: 0, message: '' };
+  if (!release) return { exitCode: 0, message: '', status: 'skipped', detail: 'the previous run was still going' };
   try {
     const spent = wakeSpentUsd(ledger, wake.id);
-    if (!spent.ok) return refuse(`job ${job.name} not run: ${spent.reason}`);
+    if (!spent.ok) return refusedRun(`job ${job.name} not run: ${spent.reason}`);
     const script = checkScript(cwd, job.script);
-    if (!script.ok) return refuse(`job ${job.name} not run: ${script.reason}`);
+    if (!script.ok) return refusedRun(`job ${job.name} not run: ${script.reason}`);
     const promptFile = checkPromptFile(cwd, wake.promptFile);
-    if (!promptFile.ok) return refuse(`job ${job.name} not run: ${promptFile.reason}`);
+    if (!promptFile.ok) return refusedRun(`job ${job.name} not run: ${promptFile.reason}`);
     let prompt: string;
     try {
       prompt = readFileSync(resolve(cwd, promptFile.relPath), 'utf8');
     } catch (error) {
-      return refuse(`job ${job.name} not run: cannot read the prompt file: ${(error as Error).message}`);
+      return refusedRun(`job ${job.name} not run: cannot read the prompt file: ${(error as Error).message}`);
     }
 
     const outcome = executeScript(cwd, job, script);
-    if (outcome.kind === 'silent') return { exitCode: 0, message: '' };
-    if (outcome.kind === 'alert') return deliverOutcome(job, cwd, outcome.text);
+    if (outcome.kind === 'silent') return { exitCode: 0, message: '', status: 'quiet' };
+    if (outcome.kind === 'alert') return alertRun(outcome.text, await deliverOutcome(job, cwd, outcome.text));
     if (overBudget(spent.spent, wake.maxUsd, wake.maxTotalUsd)) {
-      return deliverOutcome(job, cwd, `cron ${job.name}: model not woken, the total budget of $${wake.maxTotalUsd} would be exceeded (spent $${spent.spent.toFixed(4)}); the script output was not sent`);
+      const notice = await deliverOutcome(job, cwd, `cron ${job.name}: model not woken, the total budget of $${wake.maxTotalUsd} would be exceeded (spent $${spent.spent.toFixed(4)}); the script output was not sent`);
+      return { ...notice, status: 'budget' };
     }
     return await wakeModelOnce(cwd, job, wake, ledger, prompt, outcome.text);
   } finally {
@@ -581,15 +727,15 @@ async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<Cr
 
 /**
  * One model call, booked in the cost ledger: `started` (reserving maxUsd) before the call, `done` with the reported cost after it.
- * A failed call is sent as an alert.
+ * A failed call is sent as an alert and recorded as failed.
  */
-async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: string, prompt: string, output: string): Promise<CronResult> {
+async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: string, prompt: string, output: string): Promise<RunOutcome> {
   const run = randomBytes(8).toString('hex');
   try {
     const started: WakeLedgerRow = { event: 'started', job: wake.id, run, maxUsd: wake.maxUsd, at: new Date().toISOString() };
     appendWakeRow(ledger, started);
   } catch (error) {
-    return refuse(`job ${job.name} not run: cannot write the cost ledger ${ledger}: ${(error as Error).message}`);
+    return refusedRun(`job ${job.name} not run: cannot write the cost ledger ${ledger}: ${(error as Error).message}`);
   }
 
   const reply = await callWake(wake, wakeInput(prompt, output), cwd);
@@ -607,10 +753,15 @@ async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: 
     ledgerError = (error as Error).message;
   }
 
-  const delivered = await deliverOutcome(job, cwd, reply.ok ? reply.text : `cron ${job.name} failed (${reply.reason})`);
-  if (ledgerError === undefined) return delivered;
+  const delivery = await deliverOutcome(job, cwd, reply.ok ? reply.text : `cron ${job.name} failed (${reply.reason})`);
+  const outcome: RunOutcome = reply.ok ? delivery : { ...delivery, status: 'failed', detail: reply.reason };
+  if (ledgerError === undefined) return outcome;
   const note = `cron ${job.name}: cost ledger not updated (${ledgerError}); this run stays counted at $${wake.maxUsd}`;
-  return refuse(delivered.exitCode === 0 ? note : `${delivered.message}\n${note}`);
+  return {
+    ...refuse(outcome.exitCode === 0 ? note : `${outcome.message}\n${note}`),
+    status: 'failed',
+    detail: `cost ledger not updated (${ledgerError})`,
+  };
 }
 
 function report(result: CronResult): void {
@@ -680,18 +831,18 @@ export function cronCommand(): Command {
 
   cmd
     .command('list')
-    .description('List registered cron jobs')
-    .option('--json', 'print the registry as JSON')
+    .description('List registered cron jobs with their last run and missed runs')
+    .option('--json', 'print the jobs as JSON, each with its last run and missed runs')
     .option('--cwd <dir>', 'project directory (defaults to the working directory)')
     .action((options: { json?: boolean; cwd?: string }) => {
-      const jobs = listCronJobs(options.cwd ?? process.cwd());
+      const reports = cronJobReports(options.cwd ?? process.cwd());
       if (options.json) {
-        console.log(JSON.stringify(jobs, null, 2));
+        console.log(JSON.stringify(reports, null, 2));
         return;
       }
-      console.log(jobs.length === 0
+      console.log(reports.length === 0
         ? 'no cron jobs registered'
-        : jobs.map((job) => `${job.name}\t${job.cron}\t${job.deliver}\t${job.platforms.join(',') || '-'}\t${job.script}`).join('\n'));
+        : reports.flatMap(reportLines).join('\n'));
     });
 
   cmd
