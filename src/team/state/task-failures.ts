@@ -1,4 +1,4 @@
-import type { TeamTaskFailure, TeamTaskFailureRecord, TeamTaskRetry } from '../types.js';
+import type { TeamTask, TeamTaskFailure, TeamTaskFailureRecord, TeamTaskRetry } from '../types.js';
 
 export const DEFAULT_TASK_FAILURE_LIMIT = 3;
 export const MAX_RECORDED_FAILURES = 10;
@@ -85,6 +85,68 @@ export function renderPreviousFailures(task: TaskWithFailureHistory): string {
     lines.push('Your worktree still holds the earlier changes. Check them with git status and git diff before you start.');
   }
   return lines.join('\n');
+}
+
+/**
+ * The leader's `omc team retry` command for a task. It names the worker when the owner is no longer in the team,
+ * so the retry has a worker to run on. `withOverride` adds the placeholder for the reason a blocked task needs.
+ */
+export function taskRetryCommand(
+  teamName: string,
+  task: Pick<TeamTask, 'id' | 'owner' | 'failure_record'>,
+  workerNames: string[],
+  withOverride: boolean,
+): string {
+  const record = readTaskFailureRecord(task);
+  const lastWorker = record.failures[record.failures.length - 1]?.worker;
+  const worker = task.owner && workerNames.includes(task.owner) ? undefined : task.owner || lastWorker;
+  const workerOption = worker ? ` --worker ${worker}` : '';
+  const override = withOverride ? " --override '<why it can work now>'" : '';
+  return `omc team retry ${teamName} ${task.id}${workerOption}${override}`;
+}
+
+/**
+ * Lines for `omc team status` about failed and interrupted tasks. A failed task that reached the limit lists
+ * its reasons. A limit of 0 never blocks, so a failed task shows its count without a limit.
+ */
+export function renderTaskFailureLines(
+  tasks: TeamTask[],
+  limit: number,
+  teamName: string,
+  workerNames: string[],
+): string[] {
+  const lines: string[] = [];
+  for (const task of tasks) {
+    if (task.status === 'failed') {
+      lines.push(...renderFailedTask(task, limit, teamName, workerNames));
+      continue;
+    }
+    if (task.status === 'completed') continue;
+    const interruptions = readTaskFailureRecord(task).interruptions;
+    if (!interruptions) continue;
+    const note = `the worker died during this task ${interruptions.count} times`;
+    lines.push(`task_interrupted=${task.id} times=${interruptions.count} subject=${JSON.stringify(task.subject)} note=${JSON.stringify(note)}`);
+  }
+  return lines;
+}
+
+function renderFailedTask(task: TeamTask, limit: number, teamName: string, workerNames: string[]): string[] {
+  const record = readTaskFailureRecord(task);
+  const last = record.failures[record.failures.length - 1];
+  const subject = JSON.stringify(task.subject);
+  if (!isTaskBlockedAfterFailures(task, limit)) {
+    const failures = limit > 0 ? `${record.count}/${limit}` : `${record.count}`;
+    const lastReason = last ? ` last_reason=${JSON.stringify(last.reason)}` : '';
+    const next = taskRetryCommand(teamName, task, workerNames, false);
+    return [`task_failed=${task.id} failures=${failures} subject=${subject}${lastReason} next=${JSON.stringify(next)}`];
+  }
+  const next = taskRetryCommand(teamName, task, workerNames, true);
+  const firstNumber = Math.max(1, record.total - record.failures.length + 1);
+  return [
+    `task_blocked_after_failures=${task.id} failures=${record.count}/${limit} subject=${subject} next=${JSON.stringify(next)}`,
+    ...record.failures.map((failure, index) =>
+      `  failure ${firstNumber + index} ${oneLine(failure.worker)}: ${oneLine(failure.reason)}`),
+  ];
 }
 
 /** Accepts an integer from 0 to 100; any other value means the default limit. */

@@ -34,6 +34,7 @@ import {
   teamReleaseTaskClaim,
   teamRenewTaskClaim,
   teamReadConfig,
+  teamRecordTaskInterruption,
   teamReadManifest,
   teamReadWorkerStatus,
   teamReadWorkerHeartbeat,
@@ -69,6 +70,7 @@ import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequest
 import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
 import { retryTeamTask } from './task-retry.js';
+import { notifyTaskBlocked } from './task-failure-notice.js';
 import { teamCommandErrorText } from './team-command-errors.js';
 import { readWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
@@ -86,6 +88,7 @@ const WRITE_TASK_CHECKPOINT_REQUEST_FIELDS = new Set([
 const READ_RECOVERY_RESULT_REQUEST_FIELDS = new Set(['team_name', 'request_id']);
 const RETRY_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'worker', 'model', 'reasoning_effort', 'override_reason']);
 const PR_RESULT_LINE = /^PR: https:\/\/\S+/m;
+const logRecordInterruptionFailure = createSwallowedErrorLogger('team.api recover-worker interruption not recorded');
 
 // Whether a task may have changed files: its owner's worktree changed since this task's baseline (the worktree HEAD when the task was
 // claimed), so commits from an earlier task in a persistent worker are not attributed to a later read-only task. A task whose worktree or
@@ -819,6 +822,16 @@ export async function executeTeamApiOperation(
           }
           throw error;
         }
+        if (result.outcome === 'recovered') {
+          // The recovery is committed; a counter that cannot be written must not turn it into an error.
+          for (const taskId of result.requeuedTaskIds) {
+            try {
+              await teamRecordTaskInterruption(teamName, taskId, result.recoveryId, cwd);
+            } catch (error) {
+              logRecordInterruptionFailure(error);
+            }
+          }
+        }
         return { ok: true, operation, data: { result } };
       }
       case 'write-task-checkpoint': {
@@ -1242,6 +1255,7 @@ export async function executeTeamApiOperation(
             error: typeof transitionError === 'string' ? transitionError : undefined,
           },
         );
+        if (result.ok && to === 'failed') await notifyTaskBlocked(teamName, result.task, cwd);
         return { ok: true, operation, data: result as unknown as Record<string, unknown> };
       }
       case 'release-task-claim': {

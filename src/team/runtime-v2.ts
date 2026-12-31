@@ -362,6 +362,7 @@ import {
   renderPreviousFailures,
   resolveTaskFailureLimit,
 } from "./state/task-failures.js";
+import { notifyTaskBlocked } from "./task-failure-notice.js";
 
 function workerInstructionStateRoot(
   cwd: string,
@@ -10982,7 +10983,7 @@ export async function processCliWorkerVerdicts(
     cwd,
     instanceId,
   });
-  return withTeamInstanceLifecycleLock(
+  const results = await withTeamInstanceLifecycleLock(
     instance.cwd,
     instance.team_name,
     async () => {
@@ -10994,6 +10995,20 @@ export async function processCliWorkerVerdicts(
       );
     },
   );
+  // Outside the lock: the leader notice writes to the leader's panel, which can wait on its pane.
+  const logBlockedNoticeFailure = createSwallowedErrorLogger(
+    "team.runtime-v2.processCliWorkerVerdicts blocked notice failed",
+  );
+  for (const result of results) {
+    if (result.status !== "failed" || result.taskId === null) continue;
+    try {
+      const task = await teamReadTask(sanitized, result.taskId, cwd);
+      if (task) await notifyTaskBlocked(sanitized, task, cwd);
+    } catch (error) {
+      logBlockedNoticeFailure(error);
+    }
+  }
+  return results;
 }
 
 /** Mutating verdict body; callers must already hold the instance lifecycle lock. */

@@ -99,7 +99,7 @@ import {
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { isTeamRoutingEnabled } from './routing-state.js';
-import { resolveTaskFailureLimit } from './state/task-failures.js';
+import { readTaskFailureRecord, recordTaskInterruption, resolveTaskFailureLimit } from './state/task-failures.js';
 import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 
 // Re-export types for consumers
@@ -1121,6 +1121,36 @@ export async function teamReleaseRecoveryReservation(teamName: string, cwd: stri
 /** Runtime-owner-only continuation adoption; call before provider launch. */
 export async function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string): Promise<TaskRecoveryAdoptionResult[]> {
   return adoptRecoveryReservationsImpl(taskIds, workerName, proof, recoveryTransitionDeps(teamName, cwd, launchAttemptId));
+}
+
+/**
+ * Counts one worker death against a task that recovery `recoveryId` requeued or adopted. Only the recovery that
+ * holds the task's reservation or adoption counts, and a repeated call for the same recovery counts once. The
+ * version is kept: the recovery committed its checkpoint against it.
+ */
+export async function teamRecordTaskInterruption(teamName: string, taskId: string, recoveryId: string, cwd: string): Promise<void> {
+  const timeoutMs = 5_000;
+  const deadline = Date.now() + timeoutMs;
+  let delayMs = 20;
+
+  while (Date.now() < deadline) {
+    const result = await withTaskClaimLock(teamName, taskId, cwd, async () => {
+      const existing = await teamReadTask(teamName, taskId, cwd);
+      if (!existing) return;
+
+      const task = normalizeTask(existing);
+      const held = task.recovery_reservation?.recovery_id === recoveryId || task.recovery_adoption?.recovery_id === recoveryId;
+      if (!held || readTaskFailureRecord(task).interruptions?.last_recovery_id === recoveryId) return;
+
+      const updated = normalizeTaskRecord({ ...task, failure_record: recordTaskInterruption(task, recoveryId) });
+      await writeAtomic(canonicalTaskFilePath(teamName, taskId, cwd), JSON.stringify(updated, null, 2));
+    });
+    if (result.ok) return;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    delayMs = Math.min(delayMs * 2, 200);
+  }
+
+  throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import { readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryFinal } from 
 import { readRecoverDeadWorkerV2Result as readRootRecoverDeadWorkerV2Result } from '../../index.js';
 import { finalizeRecoveryOwnerResult, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome, readRecoverDeadWorkerV2Result, setRuntimeOwnerRecoveryClient } from '../runtime-v2.js';
 import { absPath, TeamPaths } from '../state-paths.js';
+import { teamCreateTask, teamReadTask, teamUpdateTask } from '../team-ops.js';
 import {
   activateTeamInstanceUnderLock,
   createTeamInstanceBinding,
@@ -206,6 +207,42 @@ describe('public dead-worker recovery facade', () => {
       team_name: 'recovery-team', worker: 'worker-1', request_id: '../../../../tmp/owned', timeout_ms: 180_000,
     }, '/workspace')).resolves.toEqual(invalidEnvelope);
     expect(requestRuntimeOwnerRecovery).not.toHaveBeenCalled();
+  });
+
+  it('counts a worker interruption on a requeued task once per recovery, even when the request repeats', async () => {
+    setRuntimeOwnerRecoveryClient({ requestRuntimeOwnerRecovery: vi.fn(async () => recovered) });
+    const cwd = mkdtempSync(join(tmpdir(), 'recovery-public-interruption-'));
+    try {
+      await seedTeamInstance(cwd);
+      await teamCreateTask('recovery-team', { subject: 'Export', description: 'd', status: 'pending' }, cwd);
+      await teamUpdateTask('recovery-team', '1', {
+        recovery_reservation: {
+          recovery_id: 'recovery-a',
+          request_id: 'request-a',
+          continuation_sequence: 4,
+          checkpoint_path: '/checkpoint',
+          checkpoint_hash: 'checkpoint-hash',
+          replacement_worker: 'worker-1',
+          replacement_generation: 2,
+          adoption_token_hash: 'adoption-hash',
+          reserved_at: '2026-07-10T00:00:00.000Z',
+        },
+      }, cwd);
+      const call = { team_name: 'recovery-team', worker: 'worker-1', request_id: 'request-a', timeout_ms: 180_000 };
+
+      await executeTeamApiOperation('recover-worker', call, cwd);
+      await expect(teamReadTask('recovery-team', '1', cwd)).resolves.toMatchObject({
+        status: 'pending',
+        failure_record: { interruptions: { count: 1, last_recovery_id: 'recovery-a' } },
+      });
+
+      await executeTeamApiOperation('recover-worker', call, cwd);
+      await expect(teamReadTask('recovery-team', '1', cwd)).resolves.toMatchObject({
+        failure_record: { interruptions: { count: 1, last_recovery_id: 'recovery-a' } },
+      });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it('maps canonical snake_case CLI fields to the package facade and returns the canonical envelope', async () => {

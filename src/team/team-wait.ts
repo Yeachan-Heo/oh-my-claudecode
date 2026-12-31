@@ -23,6 +23,7 @@ import {
   type WorkerAttention,
   type WorkerAttentionKind,
 } from './worker-attention.js';
+import { isTaskBlockedAfterFailures, readTaskFailureRecord, resolveTaskFailureLimit } from './state/task-failures.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import type { TeamConfig } from './types.js';
 
@@ -42,6 +43,7 @@ export const TEAM_WAIT_REASONS = [
   'superseded',
   'team_closed',
   'all_tasks_finished',
+  'task_blocked_after_failures',
   'worker_dead',
   'worker_provider_error',
   'worker_blocked',
@@ -281,15 +283,21 @@ function openTaskIds(tasks: SnapshotTasks): string[] {
 }
 
 /** The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install. */
-function nextStep(reason: TeamWaitReason, team: string): string {
+function nextStep(reason: TeamWaitReason, team: string, blockedIds: string[]): string {
   const waitAgain = (): string => `${formatOmcCliInvocation(`team wait ${team}`)} again in the background`;
+  const status = formatOmcCliInvocation(`team status ${team}`);
   switch (reason) {
     case 'superseded':
       return 'A newer wait is running for this team. Nothing to do here.';
     case 'team_closed':
       return 'The team is closed or closing. Nothing to wait for.';
     case 'all_tasks_finished':
+      if (blockedIds.length > 0) {
+        return `Task ${blockedIds.join(', ')} reached the failure limit. Read ${status}, then retry it with --override or drop it. Shut down only after that decision.`;
+      }
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
+    case 'task_blocked_after_failures':
+      return `Decide on task ${blockedIds.join(', ')}: read ${status}, then retry it with --override or drop it.`;
     case 'worker_dead':
       return `Recover the worker with ${formatOmcCliInvocation('team api recover-worker')} or finish its tasks yourself, then run ${waitAgain()}.`;
     case 'worker_provider_error':
@@ -341,7 +349,13 @@ export async function waitForTeam(
   const waiter = ownWaiter(token);
   const startedAt = now();
 
-  const done = (reason: TeamWaitReason, at: number, tasks: TeamWaitTasks | null, workers: TeamWaitWorker[]): TeamWaitResult => ({
+  const done = (
+    reason: TeamWaitReason,
+    at: number,
+    tasks: TeamWaitTasks | null,
+    workers: TeamWaitWorker[],
+    blockedIds: string[] = [],
+  ): TeamWaitResult => ({
     ok: true,
     team,
     instance_id: instanceId,
@@ -350,7 +364,7 @@ export async function waitForTeam(
     waited_ms: at - startedAt,
     tasks,
     workers,
-    next: nextStep(reason, team),
+    next: nextStep(reason, team, blockedIds),
   });
 
   // Writes only when the content changes from the last write of this wait. Returns true when
@@ -434,6 +448,11 @@ export async function waitForTeam(
     const visible = attention.filter((entry) => entry.kind !== 'dead' || previousDeadKeys.has(entry.key));
 
     const tasks = countTasks(snap.tasks);
+    // A failed task at the failure limit is not handed out again. A limit of 0 turns this off.
+    const limit = resolveTaskFailureLimit(cfg.task_failure_limit);
+    const blocked = snap.tasks.items.filter((task) => task.status === 'failed' && isTaskBlockedAfterFailures(task, limit));
+    const blockedIds = blocked.map((task) => task.id);
+    const blockedKeys = blocked.map((task) => `task_blocked_after_failures:${task.id}:${readTaskFailureRecord(task).total}`);
     const tasksOpen = !snap.allTasksTerminal;
     const allDead = tasksOpen && recovering === null && snap.workers.length > 0
       && snap.workers.every((worker) => isWorkerDead(worker));
@@ -453,7 +472,7 @@ export async function waitForTeam(
 
     // Keys of the full condition list, including unconfirmed dead entries and team_idle before its grace ends.
     reported = { ...current.reported };
-    const currentKeys = new Set<string>([...attention.map((entry) => entry.key), ...(idleKey === null ? [] : [idleKey])]);
+    const currentKeys = new Set<string>([...attention.map((entry) => entry.key), ...(idleKey === null ? [] : [idleKey]), ...blockedKeys]);
     if (previousKeys !== null) {
       for (const key of Object.keys(reported)) {
         if (!currentKeys.has(key) && !previousKeys.has(key)) delete reported[key];
@@ -471,10 +490,11 @@ export async function waitForTeam(
         if (isNew(key)) reported[key] = new Date(at).toISOString();
       }
       await release();
-      return done(reason, at, tasks, workers);
+      return done(reason, at, tasks, workers, blockedIds);
     };
 
-    if (snap.allTasksTerminal) return finish('all_tasks_finished');
+    if (snap.allTasksTerminal) return finish('all_tasks_finished', ...blockedKeys);
+    if (blockedKeys.some(isNew)) return finish('task_blocked_after_failures', ...blockedKeys);
     if (allDeadConfirmed) return finish('worker_dead');
     for (const reason of ATTENTION_REASON_ORDER) {
       if (visible.some((entry) => ATTENTION_REASON[entry.kind] === reason && isNew(entry.key))) return finish(reason);
