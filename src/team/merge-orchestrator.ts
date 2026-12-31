@@ -1973,15 +1973,20 @@ export async function startMergeOrchestrator(
     }
     if (before !== originalSha) return false;
     // A rebase keeps the author, the author date and the subject, also when a conflict changed the commit.
+    // Different commits can share all of them (for example `git commit -C` reuses message and author), so each
+    // original commit must have exactly one copy at the same position, and commits on top must not reuse an
+    // original's metadata. Otherwise a newer leader commit inserted before the copies would look like one too.
     const authors = (tip: string): string[] => gitOutput(
       config.repoRoot, 'log', '--no-show-signature', '--reverse', '--topo-order', '--format=%P%x00%an%x00%ae%x00%at%x00%s', `${target}..${tip}`,
     ).split('\n').filter(Boolean);
     const commits = authors(workerSha);
     if (commits.some((line) => line.split('\0')[0]!.includes(' '))) return false;
     const author = (line: string): string => line.slice(line.indexOf('\0'));
-    const originals = new Set(authors(originalSha).map(author));
-    const copied = commits.map((line) => originals.has(author(line)));
-    return copied[0] === true && copied.slice(0, copied.lastIndexOf(true)).every(Boolean);
+    const originals = authors(originalSha).map(author);
+    if (originals.length === 0) return false;
+    const copies = commits.map(author);
+    if (copies.length < originals.length || originals.some((key, index) => copies[index] !== key)) return false;
+    return !copies.slice(originals.length).some((key) => originals.includes(key));
   }
 
   /**

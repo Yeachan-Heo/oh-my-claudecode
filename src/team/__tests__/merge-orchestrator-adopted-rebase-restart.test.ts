@@ -330,6 +330,33 @@ describe('a worker-started rebase that finishes between two owners', () => {
     active = undefined;
   }, 30_000);
 
+  it('without reflogs, does not restore withdrawn leader work when a newer leader commit reuses the worker commit metadata', async () => {
+    const { repoRoot, worker, finish, startSuccessor, inLeader } = await stopOwnerDuringRebase('off', 'leader');
+    const target = fixture.getBranchSha(fixture.leaderBranch);
+    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
+    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
+    const wt = worker.worktreePath;
+    const original = git(wt, 'rev-parse', worker.branch);
+    writeFileSync(join(repoRoot, 'newer.txt'), 'newer\n');
+    git(repoRoot, 'add', 'newer.txt');
+    git(repoRoot, 'commit', '-q', '-C', original);
+    git(wt, 'rebase', '--abort');
+    expect(() => git(wt, 'rebase', fixture.leaderBranch)).toThrow();
+    finish();
+    const tip = fixture.getBranchSha(worker.branch);
+    expect(existsSync(join(wt, 'newer.txt'))).toBe(true);
+    expect(git(wt, 'rev-parse', 'ORIG_HEAD')).toBe(original);
+    git(repoRoot, 'reset', '-q', '--hard', target);
+    expect(git(repoRoot, 'reflog', 'show', fixture.leaderBranch)).toBe('');
+
+    const successor = await startSuccessor();
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    expect(existsSync(join(repoRoot, 'newer.txt'))).toBe(false);
+    expect(inLeader(tip)).toBe(false);
+    expect((await successor.drainAndStop()).unmerged).toHaveLength(1);
+    active = undefined;
+  }, 30_000);
+
   /** An owner sees the worker rebase a temporary branch or a detached HEAD, not its own branch, and stops unless it is kept. */
   async function stopOwnerDuringOtherRebase(reflogs: 'on' | 'off', head: 'branch' | 'detached', keepOwner: boolean) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
