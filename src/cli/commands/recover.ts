@@ -261,12 +261,12 @@ function ageVerdicts(
 /**
  * Age verdicts whose saved cutoff snapshot and cutoff save happen under the age-cutoffs lock. A concurrent `auto` that saves a cutoff
  * cannot then resume the newest session and have SessionStart rewrite its record while this run judges from an older snapshot.
+ * Throws when the lock cannot be taken or the cutoffs cannot be saved: without them, a later run could resume what this one leaves out.
  */
 function ageVerdictsLocked(
   globalRoot: string,
   candidates: RecoverCandidate[],
   bootTime: number,
-  onSaveError: (error: unknown) => void,
 ): Map<string, AgeVerdict> {
   const path = ageCutoffsPath(globalRoot);
   mkdirSync(dirname(path), { recursive: true });
@@ -274,13 +274,7 @@ function ageVerdictsLocked(
     const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs);
     // Only the sessions a restart interrupted are recorded: a host-exited session of the current start is not resumed by auto.
     const restartRows = rows.filter((row) => row.candidate.reason === 'boot-changed');
-    if (restartRows.length > 0) {
-      try {
-        writeAgeCutoffs(globalRoot, restartRows);
-      } catch (error) {
-        onSaveError(error);
-      }
-    }
+    if (restartRows.length > 0) writeAgeCutoffs(globalRoot, restartRows);
     return verdicts;
   }, AGE_CUTOFF_LOCK_OPTIONS);
 }
@@ -497,11 +491,11 @@ export async function recoverAutoCommand(
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
   let verdicts: Map<string, AgeVerdict>;
   try {
-    verdicts = ageVerdictsLocked(globalRoot, candidates, bootTime, (error) => out(`age cutoffs not saved: ${errorMessage(error)}`));
+    verdicts = ageVerdictsLocked(globalRoot, candidates, bootTime);
   } catch (error) {
-    // The lock could not be taken: judge this scan without saving, as a failed cutoff write does.
-    out(`age cutoffs not saved: ${errorMessage(error)}`);
-    verdicts = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs).verdicts;
+    // A resumed session leaves the scan, and only the saved cutoff then keeps the older ones of its start out of a later run.
+    out(`age cutoffs not saved: ${errorMessage(error)}; nothing resumed`);
+    return 1;
   }
   const sids: string[] = [];
   for (const candidate of candidates) {
