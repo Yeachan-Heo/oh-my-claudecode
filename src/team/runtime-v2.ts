@@ -142,7 +142,13 @@ import {
   isContainerLaunch,
 } from "./container-launch.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
-import { resolveWorkerConversation } from "./worker-conversation.js";
+import {
+  locateTranscript,
+  readWorkerConversation,
+  resolveWorkerConversation,
+  withConversationResume,
+  type WorkerConversation,
+} from "./worker-conversation.js";
 import {
   assertHostRecordedLaunch,
   forgetContainerLaunches,
@@ -446,6 +452,8 @@ export interface RecoverDeadWorkerV2Options {
   /** Persistent callers provide the original team incarnation. */
   instanceId?: TeamInstanceId;
   timeoutMs?: number;
+  /** Re-open the worker's provider conversation when it was recorded; absent means a fresh start. */
+  resumeConversation?: boolean;
 }
 
 export interface RuntimeOwnerRecoveryClient {
@@ -456,6 +464,7 @@ export interface RuntimeOwnerRecoveryClient {
     workerName: string;
     instanceId: TeamInstanceId;
     timeoutMs?: number;
+    resumeConversation?: boolean;
   }): Promise<RecoverDeadWorkerV2Result>;
 }
 
@@ -488,6 +497,7 @@ export async function recoverDeadWorkerV2(
     requestId = randomUUID(),
     instanceId: expectedInstanceId,
     timeoutMs = 180_000,
+    resumeConversation,
   }: RecoverDeadWorkerV2Options,
 ): Promise<RecoverDeadWorkerV2Result> {
   try {
@@ -609,6 +619,7 @@ export async function recoverDeadWorkerV2(
     workerName,
     instanceId,
     timeoutMs,
+    ...(resumeConversation === true ? { resumeConversation: true } : {}),
   };
   const client = runtimeOwnerRecoveryClient ?? {
     requestRuntimeOwnerRecovery: (input: typeof ownerInput) =>
@@ -2577,6 +2588,32 @@ async function startupEvidenceFailureReason(
     : startupEvidenceMissingReason(paneBusy, agentType);
 }
 
+/** Failures of the startup wait that were found because the provider process ended. */
+const PROVIDER_GONE_STARTUP_FAILURES = new Set([
+  "provider_exited",
+  "worker_notify_failed:provider_exited",
+  "worker_startup_not_ready:provider_exited",
+]);
+
+/** Startup reasons that mean a resumed conversation did not open: the provider is alive, but never got past them. */
+const RESUME_NOT_OPENED_REASONS = new Set([
+  "claude_resume_choice_pending",
+  "codex_resume_picker_active",
+  "selector_persistent",
+  "readiness_timeout",
+]);
+
+/**
+ * Whether a failed startup of a resumed conversation ends the recovery attempt: the provider is gone, or it is alive and
+ * stopped on a reason in RESUME_NOT_OPENED_REASONS. A reason ending in `_pane_busy` is not one of them; it keeps its
+ * transient handling.
+ */
+export function isResumeStartupFailure(failure: string, providerGone: boolean): boolean {
+  if (providerGone || failure === "worker_startup_evidence_missing") return true;
+  const prefix = /^(?:worker_notify_failed|worker_startup_not_ready):/.exec(failure);
+  return prefix !== null && RESUME_NOT_OPENED_REASONS.has(failure.slice(prefix[0].length));
+}
+
 const CLAIM_ERROR_CAPTURE_MAX = 16_384;
 const CLAIM_ERROR_JSON_LINES_MAX = 80;
 const CLAIM_ERROR_LINE_MAX = 240;
@@ -3383,6 +3420,147 @@ interface PendingRecoveryPane {
   gate: RecoveryActivationGate;
   promptMode: boolean;
   startupContext?: StartupPaneContext;
+  /** Present only for a recovery that asked to resume its conversation. */
+  conversation?: RecoveryConversationDecision;
+}
+
+/**
+ * The conversation decision of a recovery that asked to resume. A resumed decision carries the session and transcript it
+ * reopens; a fresh one carries the reason it starts over.
+ */
+type RecoveryConversationDecision =
+  | {
+      schema_version: 1;
+      recovery_id: string;
+      conversation: "resumed";
+      reason: null;
+      session_id: string;
+      transcript_path: string;
+    }
+  | {
+      schema_version: 1;
+      recovery_id: string;
+      conversation: "fresh";
+      reason: string;
+      session_id: string | null;
+      transcript_path: null;
+    };
+
+function validateRecoveryConversation(
+  value: unknown,
+  recoveryId: string,
+): RecoveryConversationDecision {
+  const record = value as Partial<RecoveryConversationDecision> | null;
+  const valid =
+    record?.schema_version === 1 &&
+    record.recovery_id === recoveryId &&
+    (record.conversation === "resumed"
+      ? record.reason === null &&
+        typeof record.session_id === "string" &&
+        typeof record.transcript_path === "string"
+      : record.conversation === "fresh" &&
+        typeof record.reason === "string" &&
+        (record.session_id === null || typeof record.session_id === "string") &&
+        record.transcript_path === null);
+  if (!valid) throw new Error("invalid_persisted_state");
+  return record as RecoveryConversationDecision;
+}
+
+/** Whether the worker's recorded conversation can be reopened; anything else starts fresh, with the reason. */
+async function decideRecoveryConversation(
+  teamName: string,
+  workerName: string,
+  recoveryId: string,
+  worker: WorkerInfo,
+  descriptor: WorkerLaunchDescriptor,
+  leaderCwd: string,
+): Promise<RecoveryConversationDecision> {
+  const fresh = (
+    reason: string,
+    sessionId: string | null = null,
+  ): RecoveryConversationDecision => ({
+    schema_version: 1,
+    recovery_id: recoveryId,
+    conversation: "fresh",
+    reason,
+    session_id: sessionId,
+    transcript_path: null,
+  });
+  // A container launch runs the provider inside `docker run`: a resume argument appended there would reach the runtime.
+  if (containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName, leaderCwd)))
+    return fresh("container");
+  const provider = descriptor.provider;
+  if (provider !== "claude" && provider !== "codex") return fresh("provider_not_supported");
+  // The hook and the Codex rollout match write the record under the team state root of the leader.
+  const record = await readWorkerConversation(teamName, workerName, leaderCwd);
+  if (!record || record.provider !== provider) return fresh("conversation_not_recorded");
+  if (record.launch_attempt_id !== worker.launch_attempt_id)
+    return fresh("belongs_to_earlier_launch", record.session_id);
+  const transcriptPath = locateTranscript(worker, record);
+  if (transcriptPath === null) return fresh("transcript_missing", record.session_id);
+  if (withConversationResume(provider, descriptor.args, record.session_id) === null)
+    return fresh("conversation_not_recorded");
+  return {
+    schema_version: 1,
+    recovery_id: recoveryId,
+    conversation: "resumed",
+    reason: null,
+    session_id: record.session_id,
+    transcript_path: transcriptPath,
+  };
+}
+
+/**
+ * The decision of a recovery that asked to resume. It is written once per recovery, exclusively, so every later call reads the
+ * same decision and therefore the same arguments. A record that does not validate is an error, never a different decision.
+ */
+async function readOrCreateRecoveryConversation(
+  input: RecoverDeadWorkerOwnerInput,
+  workerName: string,
+  recoveryId: string,
+  worker: WorkerInfo,
+  descriptor: WorkerLaunchDescriptor,
+  leaderCwd: string,
+): Promise<RecoveryConversationDecision> {
+  const existing = await readRecoveryConversation(
+    input.cwd,
+    input.teamName,
+    recoveryId,
+  );
+  if (existing) return existing;
+  const path = absPath(
+    input.cwd,
+    TeamPaths.recoveryConversation(input.teamName, recoveryId),
+  );
+  const decision = await decideRecoveryConversation(
+    input.teamName,
+    workerName,
+    recoveryId,
+    worker,
+    descriptor,
+    leaderCwd,
+  );
+  await mkdir(join(path, ".."), { recursive: true });
+  const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
+  const candidateHandle = await open(candidate, "wx", 0o600);
+  try {
+    await candidateHandle.writeFile(JSON.stringify(decision, null, 2), "utf8");
+    await candidateHandle.sync();
+  } finally {
+    await candidateHandle.close();
+  }
+  try {
+    await link(candidate, path);
+    return decision;
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return validateRecoveryConversation(
+      JSON.parse(await readFile(path, "utf8")),
+      recoveryId,
+    );
+  } finally {
+    await unlink(candidate).catch(() => undefined);
+  }
 }
 
 interface RecoveryAttemptSecret {
@@ -4091,6 +4269,49 @@ async function refuseRecordedRecoveryPanes(
 }
 
 /**
+ * Stops every split pane an earlier attempt of this recovery left behind, for a refusal that ends the recovery before any
+ * provider starts. Each pane is stopped and its marker cleared only when that is proven. Null when all are stopped;
+ * worker_cleanup_incomplete while a stop or a marker read is not proven, so the refusal stays transient.
+ */
+async function discardRecordedRecoveryPanes(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  adopt: (paneId: string) => Promise<WorkerPaneOwnership | null>,
+  unadopted: (paneId: string) => WorkerPaneOwnership | null,
+): Promise<RecoverDeadWorkerV2Error | null> {
+  const splits = await readRecoveryPaneSplits(input, recoveryId);
+  if (!splits) return "worker_cleanup_incomplete";
+  for (const split of splits) {
+    const ownership = await adopt(split.paneId);
+    if (!ownership) {
+      if (!(await paneProvenDead(unadopted(split.paneId))))
+        return "worker_cleanup_incomplete";
+      await withTeamInstanceLifecycleLock(
+        instance.cwd,
+        instance.team_name,
+        async () => {
+          await assertTeamInstanceUnderLock(instance);
+          await clearRecoveryPaneSplit(input, recoveryId, split.paneAttemptId);
+        },
+      );
+      continue;
+    }
+    const stopped = await withTeamInstanceLifecycleLock(
+      instance.cwd,
+      instance.team_name,
+      async () => {
+        await assertTeamInstanceUnderLock(instance);
+        return discardRecoveryPane(input, recoveryId, ownership, split.paneAttemptId);
+      },
+    );
+    if (!stopped) return "worker_cleanup_incomplete";
+    pendingRecoveryPanes.delete(recoveryId);
+  }
+  return null;
+}
+
+/**
  * Ends an adopted recovery pane whose binary fails attestation. The provider in it was started by this recovery's
  * current launch, so it is stopped with that launch's fenced cleanup, the same cleanup a prior launch gets. The pane is
  * reported stopped only when that cleanup proves the provider gone; otherwise the marker stays and the retry is transient.
@@ -4309,6 +4530,27 @@ export async function buildRecoveryPaneContext(
       inherited: providerEnv,
     }),
   );
+  const conversation =
+    input.resumeConversation === true
+      ? await readOrCreateRecoveryConversation(
+          input,
+          sagaInput.workerName,
+          sagaInput.recoveryId,
+          worker,
+          descriptor,
+          leaderCwd,
+        )
+      : undefined;
+  let providerArgs: readonly string[] = descriptor.args;
+  if (conversation?.conversation === "resumed") {
+    const resumeArgs = withConversationResume(
+      agentType,
+      descriptor.args,
+      conversation.session_id,
+    );
+    if (!resumeArgs) throw new Error("invalid_persisted_state");
+    providerArgs = resumeArgs;
+  }
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
     workerName: sagaInput.workerName,
@@ -4338,7 +4580,7 @@ export async function buildRecoveryPaneContext(
         paneAttemptId,
       ),
     ),
-    providerArgv: [descriptor.binary, ...descriptor.args],
+    providerArgv: [descriptor.binary, ...providerArgs],
     agentType,
     ...(descriptor.binary_attestation && isWorkerBinaryAttestEnabled()
       ? { binaryAttestation: descriptor.binary_attestation }
@@ -4371,6 +4613,7 @@ export async function buildRecoveryPaneContext(
     gate,
     promptMode,
     ...(startupContext ? { startupContext } : {}),
+    ...(conversation ? { conversation } : {}),
   };
 }
 
@@ -4506,10 +4749,100 @@ interface RecoveryOwnerFinalizationDeps {
   ) => "none" | "selected" | "reserved" | "adopted";
 }
 
-export async function finalizeRecoveryOwnerResult(
+/** The decision record of a recovery, or null when none was written: a recovery that did not ask to resume has none. */
+async function readRecoveryConversation(
+  cwd: string,
+  teamName: string,
+  recoveryId: string,
+): Promise<RecoveryConversationDecision | null> {
+  try {
+    return validateRecoveryConversation(
+      JSON.parse(
+        await readFile(
+          absPath(cwd, TeamPaths.recoveryConversation(teamName, recoveryId)),
+          "utf8",
+        ),
+      ),
+      recoveryId,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/**
+ * A resumed Codex conversation continues in its rollout under the replacement's launch attempt, so the worker's record moves
+ * to that attempt. When the rollout cannot be found, the record stays at the earlier attempt: the next recovery reads it as
+ * belongs_to_earlier_launch and starts fresh, with that reason.
+ */
+async function refreshResumedCodexRecord(
+  input: RecoverDeadWorkerOwnerInput,
+  decision: Extract<RecoveryConversationDecision, { conversation: "resumed" }>,
+  deps: RecoveryOwnerFinalizationDeps,
+): Promise<void> {
+  const current = await deps.readRevisionedConfig(input.teamName, input.cwd);
+  const worker = current?.config.workers.find(
+    (candidate) => candidate.name === input.workerName,
+  );
+  if (!current || !worker || worker.worker_cli !== "codex" || !worker.launch_attempt_id)
+    return;
+  const leaderCwd = current.config.leader_cwd ?? input.cwd;
+  const record: WorkerConversation = {
+    schema_version: 1,
+    provider: "codex",
+    session_id: decision.session_id,
+    transcript_path: null,
+    cwd: worker.working_dir ?? leaderCwd,
+    launch_attempt_id: worker.launch_attempt_id,
+    host_pid: null,
+    source: "rollout",
+    recorded_at: new Date().toISOString(),
+  };
+  const transcriptPath = locateTranscript(worker, record);
+  if (transcriptPath === null) return;
+  atomicWriteJson(
+    absPath(
+      leaderCwd,
+      `${TeamPaths.workerDir(input.teamName, input.workerName)}/provider-session.json`,
+    ),
+    { ...record, transcript_path: transcriptPath },
+  );
+}
+
+/**
+ * The conversation fields of a recovery that asked to resume, taken from its decision record. An unreadable record adds no
+ * fields and never yields another decision: the recovery still ends with its own outcome, so the owner can release it.
+ */
+async function withConversationOutcome(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
   result: RecoverDeadWorkerV2Result,
+  deps: RecoveryOwnerFinalizationDeps,
+): Promise<RecoverDeadWorkerV2Result> {
+  if (input.resumeConversation !== true) return result;
+  let decision: RecoveryConversationDecision | null;
+  try {
+    decision = await readRecoveryConversation(
+      input.cwd,
+      input.teamName,
+      recoveryId,
+    );
+  } catch {
+    return result;
+  }
+  if (!decision) return result;
+  if (decision.conversation === "fresh")
+    return { ...result, conversation: "fresh", conversation_reason: decision.reason };
+  if (result.outcome === "recovered")
+    await refreshResumedCodexRecord(input, decision, deps);
+  return { ...result, conversation: "resumed" };
+}
+
+export async function finalizeRecoveryOwnerResult(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  reported: RecoverDeadWorkerV2Result,
   deps: RecoveryOwnerFinalizationDeps = {
     readRevisionedConfig: readRevisionedTeamConfig,
     saveConfigAtRevision: saveTeamConfigAtRevision,
@@ -4517,7 +4850,7 @@ export async function finalizeRecoveryOwnerResult(
     withConfigLock: withTeamConfigMutationLock,
   },
 ): Promise<RecoverDeadWorkerV2Result> {
-  if (!hasRequiredRecoveryPaneIdentities(result)) {
+  if (!hasRequiredRecoveryPaneIdentities(reported)) {
     return recoveryError(
       input,
       recoveryId,
@@ -4525,6 +4858,7 @@ export async function finalizeRecoveryOwnerResult(
       "Recovery success result omitted a required actual pane identity.",
     );
   }
+  const result = await withConversationOutcome(input, recoveryId, reported, deps);
   const durableContinuation = deps.readDurableContinuation
     ? deps.readDurableContinuation(input.cwd, input.requestId, recoveryId)
     : (() => {
@@ -6838,38 +7172,42 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           .filter((paneId): paneId is string => Boolean(paneId));
         const leaderPaneId = config.leader_pane_id ?? "";
         if (!leaderPaneId) return { ok: false, error: "spawn_failed" };
+        const adoptRecordedPane = async (
+          paneId: string,
+        ): Promise<WorkerPaneOwnership | null> => {
+          const adopted = await adoptWorkerPaneOwnership({
+            provider: providerForTeamTarget(
+              owner.config.tmux_session!,
+              paneId,
+            ),
+            providerTarget: owner.config.tmux_session!,
+            paneId,
+            leaderPaneId,
+            reservedPaneIds,
+            ...(tmuxServerIdentityForTarget(
+              owner.config.tmux_session!,
+              owner.config.tmux_server_identity,
+            )
+              ? {
+                  tmuxServerIdentity: tmuxServerIdentityForTarget(
+                    owner.config.tmux_session!,
+                    owner.config.tmux_server_identity,
+                  ),
+                }
+              : {}),
+          });
+          return adopted.ok ? adopted.ownership : null;
+        };
+        const unadoptedRecordedPane = (paneId: string) =>
+          configuredPaneOwnership(owner.config, { pane_id: paneId });
         const settleRecordedRecoveryPanes = (error: unknown) =>
           refuseRecordedRecoveryPanes(
             instance,
             input,
             sagaInput.recoveryId,
             error,
-            async (paneId) => {
-              const adopted = await adoptWorkerPaneOwnership({
-                provider: providerForTeamTarget(
-                  owner.config.tmux_session!,
-                  paneId,
-                ),
-                providerTarget: owner.config.tmux_session!,
-                paneId,
-                leaderPaneId,
-                reservedPaneIds,
-                ...(tmuxServerIdentityForTarget(
-                  owner.config.tmux_session!,
-                  owner.config.tmux_server_identity,
-                )
-                  ? {
-                      tmuxServerIdentity: tmuxServerIdentityForTarget(
-                        owner.config.tmux_session!,
-                        owner.config.tmux_server_identity,
-                      ),
-                    }
-                  : {}),
-              });
-              return adopted.ok ? adopted.ownership : null;
-            },
-            (paneId) =>
-              configuredPaneOwnership(owner.config, { pane_id: paneId }),
+            adoptRecordedPane,
+            unadoptedRecordedPane,
           );
         const latchRefusal = async (error: unknown): Promise<void> => {
           if (!isWorkerBinaryAttestationRefusal(error)) return;
@@ -7354,6 +7692,32 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           }))
         )
           return { ok: false, error: "worker_activation_failed" };
+        // The decision record is read before any pane is split for this recovery. One that cannot be read ends the recovery
+        // here, and the panes an earlier attempt of it split are stopped.
+        if (input.resumeConversation === true) {
+          let readable = true;
+          try {
+            await readRecoveryConversation(
+              input.cwd,
+              input.teamName,
+              sagaInput.recoveryId,
+            );
+          } catch {
+            readable = false;
+          }
+          if (!readable)
+            return {
+              ok: false,
+              error:
+                (await discardRecordedRecoveryPanes(
+                  instance,
+                  input,
+                  sagaInput.recoveryId,
+                  adoptRecordedPane,
+                  unadoptedRecordedPane,
+                )) ?? "invalid_persisted_state",
+            };
+        }
         try {
           await recordRecoveryPaneSplit(
             input,
@@ -8048,6 +8412,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         // provider is found gone, it ends the recovery as not ready, which tears the replacement down and
         // persists the final result, so the recover-worker caller reads the code instead of timing out on a
         // retried transient failure. An unknown exit keeps its own failure.
+        const conversationResumed = pending.conversation?.conversation === "resumed";
+        // Only a resumed Claude conversation can open the "Resume this conversation?" choice.
+        const resumeChoice = conversationResumed && pending.agentType === "claude";
         const failStartup = async (failure: string, providerGone: boolean): Promise<never> => {
           const providerError = providerGone
             ? await readProviderExitError(
@@ -8058,6 +8425,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             : undefined;
           if (providerError)
             failure = `worker_startup_not_ready:provider_exited:${providerError}`;
+          else if (conversationResumed && isResumeStartupFailure(failure, providerGone))
+            // The resumed conversation did not open: one attempt only, then the owner reports it to the caller.
+            failure = "worker_startup_not_ready:conversation_resume_failed";
           if (failure.startsWith("worker_startup_not_ready:")) {
             // This failure is final, so a later recover (new request) must
             // find the worker dead and relaunch it, not confirm the not-ready
@@ -8283,6 +8653,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               const ready = await waitForStartupPaneReady(startupContext, {
                 timeoutMs: resolveStartupReadyTimeoutMs(process.env),
                 attemptAlreadyFenced: true,
+                ...(resumeChoice ? { resumeChoice: true } : {}),
               });
               if (!ready.ok)
                 return {
@@ -8313,7 +8684,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   const attempted = await deliverStartupInbox(
                     startupContext,
                     triggerMessage,
-                    { attemptAlreadyFenced: true },
+                    {
+                      attemptAlreadyFenced: true,
+                      ...(resumeChoice ? { resumeChoice: true } : {}),
+                    },
                   );
                   if (!attempted.ok) {
                     return {
@@ -8363,7 +8737,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         if (!effects.value.ok)
           await failStartup(
             effects.value.error,
-            effects.value.error === "provider_exited",
+            conversationResumed
+              ? PROVIDER_GONE_STARTUP_FAILURES.has(effects.value.error)
+              : effects.value.error === "provider_exited",
           );
         pendingRecoveryPanes.delete(sagaInput.recoveryId);
       },

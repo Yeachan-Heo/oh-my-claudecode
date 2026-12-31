@@ -267,6 +267,8 @@ export const TeamPaths = {
     `.omc/state/team/${teamName}/recovery/intents`,
   recoveryIntent: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/intents/${recoveryId}.json`,
+  recoveryConversation: (teamName: string, recoveryId: string) =>
+    `.omc/state/team/${teamName}/recovery/conversations/${recoveryId}.json`,
   recoveryAttempts: (teamName: string) =>
     `.omc/state/team/${teamName}/recovery/attempts`,
   recoveryAttempt: (teamName: string, recoveryId: string) =>

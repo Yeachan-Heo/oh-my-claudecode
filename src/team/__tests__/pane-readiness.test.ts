@@ -1,7 +1,83 @@
 import { describe, expect, it } from 'vitest';
-import { paneShowsChoiceDialog } from '../pane-readiness.js';
+import {
+  claudeResumeChoiceFocus,
+  detectClaudeStartupDialog,
+  paneAcceptsReply,
+  paneShowsChoiceDialog,
+} from '../pane-readiness.js';
 
 const TYPED = '1. Fix the build';
+
+const RESUME_OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new conversation\n';
+
+describe('the Claude resume offer', () => {
+  it('reads the offer as its own startup dialog, with Resume focused', () => {
+    expect(detectClaudeStartupDialog(RESUME_OFFER, { resumeChoice: true })).toBe('claude_resume_choice');
+    expect(claudeResumeChoiceFocus(RESUME_OFFER)).toBe('resume');
+  });
+
+  it.each([
+    ['Start a new conversation', 'Resume this conversation?\n  1. Resume\n❯ 2. Start a new conversation\n'],
+    ["Don't ask again", 'Resume this conversation?\n  1. Resume\n  2. Start a new conversation\n❯ 3. Don\'t ask again\n'],
+    ['Resume from summary', 'Resume this conversation?\n  1. Resume\n❯ 2. Resume from summary\n'],
+  ])('reads %s focused as another option, not as Resume', (_label, offer) => {
+    expect(detectClaudeStartupDialog(offer, { resumeChoice: true })).toBe('claude_resume_choice');
+    expect(claudeResumeChoiceFocus(offer)).toBe('other');
+  });
+
+  it('reads the question and the options wrapped over narrow lines', () => {
+    const wrapped = 'Resume this\nconversation?\n❯ 1. Resume\n  2. Start a new\n  conversation\n';
+    expect(detectClaudeStartupDialog(wrapped, { resumeChoice: true })).toBe('claude_resume_choice');
+    expect(claudeResumeChoiceFocus(wrapped)).toBe('resume');
+  });
+
+  it('reads a Resume focused without its number, framed by a box border', () => {
+    const framed = '│ Resume this conversation? │\n│ ❯ Resume                  │\n│   Start a new conversation │\n';
+    expect(claudeResumeChoiceFocus(framed)).toBe('resume');
+  });
+
+  it('does not read a conversation that quotes the question above an empty input line', () => {
+    const reply = '⏺ I saw the "Resume this conversation?" dialog earlier.\n────\n❯ \n────\n';
+    expect(detectClaudeStartupDialog(reply, { resumeChoice: true })).toBeNull();
+    expect(claudeResumeChoiceFocus(reply)).toBeNull();
+  });
+
+  it('does not read the question above typed text in the input line as an offer', () => {
+    const typed = 'Resume this conversation?\n❯ hello\n';
+    expect(detectClaudeStartupDialog(typed, { resumeChoice: true })).toBeNull();
+    expect(claudeResumeChoiceFocus(typed)).toBeNull();
+  });
+
+  it('reads no offer when the question is not on screen', () => {
+    expect(claudeResumeChoiceFocus('❯ 1. Resume\n  2. Start a new conversation\n')).toBeNull();
+  });
+
+  it('refuses a typed reply while the offer is open', () => {
+    expect(paneAcceptsReply(RESUME_OFFER, false, 'claude')).toBe(false);
+  });
+
+  it('reads no offer unless the caller resumes a conversation', () => {
+    expect(detectClaudeStartupDialog(RESUME_OFFER)).toBeNull();
+    expect(detectClaudeStartupDialog(RESUME_OFFER, { resumeChoice: false })).toBeNull();
+  });
+
+  it('reads a focused Resume whose label wraps under it as another option', () => {
+    const wrapped = 'Resume this conversation?\n❯ 1. Resume\nfrom summary\n  2. Start a new conversation\n';
+    expect(detectClaudeStartupDialog(wrapped, { resumeChoice: true })).toBe('claude_resume_choice');
+    expect(claudeResumeChoiceFocus(wrapped)).toBe('other');
+  });
+
+  it('lets an ask-user-question reply through when the offer is only quoted above its choices', () => {
+    const ask = [
+      '⏺ Earlier I wrote "Resume from summary" in the notes.',
+      'Which one should I use?',
+      '❯ 1. Tak',
+      '  2. Nie',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ].join('\n');
+    expect(paneAcceptsReply(ask, true, 'claude')).toBe(true);
+  });
+});
 
 describe('paneShowsChoiceDialog without typed text', () => {
   it('reads a focused numbered line as an open choice dialog', () => {

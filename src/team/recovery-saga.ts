@@ -62,6 +62,8 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     writeRecoveryPhase(deps.cwd, { schema_version: 1, kind: 'phase', request_id: input.requestId, recovery_id: input.recoveryId, team_name: input.teamName, worker_name: input.workerName, phase: value, continuation, adoption, services, manifest: 'not_started', updated_at: new Date().toISOString() });
   };
   const finalize = (result: RecoverDeadWorkerV2Result, _continuation: 'none' | 'selected' | 'reserved' | 'adopted', _adoption: 'not_started' | 'pending' | 'adopted', _services: 'synced' | 'repair_required' | 'terminal_degraded' = 'terminal_degraded'): RecoverDeadWorkerV2Result => result;
+  // A pane refusal that comes before any provider starts. Its reservations go back to the queue, where claims can take them again; the refusal is then final, since nothing is left to wait for.
+  const finalPaneRefusal = (error: RecoverDeadWorkerV2Error): boolean => error === 'worker_binary_attestation_failed' || error === 'invalid_persisted_state';
   const releaseClaimTasks = async (initial: TeamTask[]): Promise<RecoverDeadWorkerV2Failure | null> => {
     const signature = (task: TeamTask): string => `${task.version ?? 1}:${task.owner ?? ''}:${task.claim?.token ?? ''}`;
     const released = new Map<string, string>();
@@ -128,7 +130,7 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
   if (refusal === 'refused_resources_held') {
     // Settle a known refusal without letting checkpoint validity defer or strand its pane and claims.
     const pane = await deps.spawnGatedPane(input, { cleanupOnly: true });
-    if (!pane.ok && pane.error === 'worker_binary_attestation_failed') {
+    if (!pane.ok && finalPaneRefusal(pane.error)) {
       const released = await releaseClaimTasks(tasks);
       if (released) return finalize(released, 'reserved', 'not_started');
       try {
@@ -160,8 +162,8 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     }
   }
   const pane = await deps.spawnGatedPane(input);
-  if (!pane.ok && pane.error === 'worker_binary_attestation_failed') {
-    // The refused binary never ran and its pane is settled. The reservations go back to the queue, where claims can take them again; the refusal is then final, since nothing is left to wait for.
+  if (!pane.ok && finalPaneRefusal(pane.error)) {
+    // The refused pane never started a provider and is settled before this result.
     const released = await releaseClaimTasks(tasks);
     if (released) return finalize(released, 'reserved', 'not_started');
     try {

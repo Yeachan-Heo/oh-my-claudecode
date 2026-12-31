@@ -2248,3 +2248,93 @@ describe('startup readiness wait set by OMC_TEAM_READY_TIMEOUT_MS', () => {
     expect(warnings[0]).toContain('timed out after 50ms; OMC_TEAM_READY_TIMEOUT_MS unset (effective 50ms;');
   });
 });
+
+describe('Claude resume offer in the startup wait', () => {
+  const OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new conversation\n';
+  const IDLE = '❯ \n';
+  const sentKeys = () => tmuxState.args
+    .filter(args => args[0] === 'send-keys' && !args.includes('-l'))
+    .map(args => String(args.at(-1)));
+  const enters = () => sentKeys().filter(key => key === 'Enter').length;
+
+  strictTmuxIt('answers a focused Resume with one Enter and ends once the offer is gone', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captureAt = () => (enters() > 0 ? IDLE : OFFER);
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt.each([
+    ['Start a new conversation', '  1. Resume\n❯ 2. Start a new conversation\n'],
+    ['Resume from summary', '  1. Resume\n❯ 2. Resume from summary\n'],
+    ["Don't ask again", "  1. Resume\n  2. Start a new conversation\n❯ 3. Don't ask again\n"],
+    ['Resume label wrapped under it', '❯ 1. Resume\nfrom summary\n  2. Start a new conversation\n'],
+  ])('sends no key when %s is focused', async (_label, offer) => {
+    const context = await acceptedContext('claude');
+    tmuxState.captures = [`Resume this conversation?\n${offer}`];
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: false, reason: 'claude_resume_choice_pending' });
+    expect(sentKeys()).toEqual([]);
+  });
+
+  strictTmuxIt('reads the screen for 5 s after its Enter, then reports the offer still drawn, with no second Enter', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captureAt = () => OFFER;
+    const startedAt = Date.now();
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 50, pollIntervalMs: 50, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: false, reason: 'claude_resume_choice_pending' });
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(5_000);
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt('gives an Enter sent at the deadline the whole 5 s grace', async () => {
+    const context = await acceptedContext('claude');
+    let enteredAt: number | null = null;
+    tmuxState.captureAt = () => {
+      if (enters() === 0) return OFFER;
+      if (enteredAt === null) enteredAt = Date.now();
+      return Date.now() - enteredAt < 1_000 ? OFFER : IDLE;
+    };
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 100, pollIntervalMs: 10, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt('reports an offer drawn again after its Enter without a second Enter', async () => {
+    const context = await acceptedContext('claude');
+    let readsAfterEnter = 0;
+    tmuxState.captureAt = () => {
+      if (enters() === 0) return OFFER;
+      readsAfterEnter += 1;
+      return readsAfterEnter === 1 ? 'Resuming session...\n' : OFFER;
+    };
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: false, reason: 'claude_resume_choice_pending' });
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt('sends no key to a reply that quotes the offer above an empty input line', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captures = ['⏺ The dialog said "Resume this conversation?" and I went on.\n────\n❯ \n────\n'];
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual([]);
+  });
+
+  strictTmuxIt('sends no key to the offer when the caller does not resume a conversation', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captures = [OFFER];
+
+    // Without resumeChoice the offer is not read, so its focused "❯ 1." line reads as the idle prompt.
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual([]);
+  });
+});
