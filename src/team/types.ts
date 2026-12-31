@@ -467,6 +467,40 @@ export interface WorkerInfo {
    * guards a read-role worker (isReadOnlyTeamWorker) and leaves any other worker unguarded.
    */
   read_guard?: boolean;
+  /**
+   * Environment the worker was launched with, so a recovered worker starts with the same provider settings. Holds only values
+   * recordableLaunchEnv allows on disk. Absent on records written before this field existed.
+   */
+  launch_env?: Record<string, string>;
+  /** Names of launch variables whose values are not kept (see recordableLaunchEnv). Written to the record only; nothing reads them back or reports them. */
+  launch_env_missing_names?: string[];
+}
+
+/** A launch environment variable name: the same shape the worker launch accepts for passthrough and provider keys. */
+export const WORKER_LAUNCH_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Longest value a recorded launch environment keeps. */
+export const WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH = 4096;
+
+/**
+ * Structural check of a worker's recorded launch environment. A record without either field predates them and is valid, and so
+ * are `{}` and an empty name list.
+ */
+export function isValidWorkerLaunchEnv(worker: unknown): boolean {
+  if (!worker || typeof worker !== 'object' || Array.isArray(worker)) return false;
+  const { launch_env, launch_env_missing_names } = worker as Record<string, unknown>;
+  if (launch_env !== undefined) {
+    if (!launch_env || typeof launch_env !== 'object' || Array.isArray(launch_env)) return false;
+    for (const [name, value] of Object.entries(launch_env)) {
+      if (!WORKER_LAUNCH_ENV_NAME_PATTERN.test(name)) return false;
+      if (typeof value !== 'string' || value.length > WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH) return false;
+    }
+  }
+  if (launch_env_missing_names !== undefined) {
+    if (!Array.isArray(launch_env_missing_names)) return false;
+    return launch_env_missing_names.every((name) => typeof name === 'string' && WORKER_LAUNCH_ENV_NAME_PATTERN.test(name));
+  }
+  return true;
 }
 
 export interface TeamScaleDownAttempt {

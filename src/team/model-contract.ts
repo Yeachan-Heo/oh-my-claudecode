@@ -5,10 +5,15 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as 
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
+import { isAllowedLoopbackProxyUrl } from '../utils/ssrf-guard.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
-import type { WorkerLaunchDescriptor } from './types.js';
+import {
+  WORKER_LAUNCH_ENV_NAME_PATTERN,
+  WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH,
+  type WorkerLaunchDescriptor,
+} from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
@@ -1121,7 +1126,7 @@ export function getWorkerEnv(
       }
     }
     // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
-    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+    if (joinsAccountSession(agentType, env)) {
       for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
         const value = env[key];
         if (typeof value === 'string' && value.length > 0) {
@@ -1144,6 +1149,83 @@ export function getWorkerEnv(
   }
 
   return workerEnv;
+}
+
+/** Variables that a launch never records, even when a list above would carry them. */
+const UNRECORDED_LAUNCH_ENV_KEYS: ReadonlySet<string> = new Set([
+  'OMC_PROXY_TRANSPARENT',
+  'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
+  'OMC_PRESERVE_DIRTY',
+  'OMC_AUTO_CHECKPOINT',
+]);
+
+function hasValue(value: string | undefined): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** Whether a worker takes the lead's account session (ACCOUNT_SESSION_ENV_ALLOWLIST): a Claude worker, and a lead that is the account pool. */
+function joinsAccountSession(agentType: CliAgentType, env: NodeJS.ProcessEnv): boolean {
+  return agentType === 'claude' && env.OMC_ACCOUNT_POOL === 'anthropic';
+}
+
+/** Names listed in OMC_TEAM_WORKER_ENV_PASSTHROUGH that can be environment variable names. */
+function passthroughNames(env: NodeJS.ProcessEnv): string[] {
+  return (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '')
+    .split(',')
+    .map((key) => key.trim())
+    .filter((key) => WORKER_LAUNCH_ENV_NAME_PATTERN.test(key));
+}
+
+/** True when the URL carries no username or password. A value that does not parse as a URL is treated as carrying them. */
+function urlHasNoCredentials(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The launch environment a worker record may keep, as two parts. `stored` holds the values that are safe on disk. `namesOnly` holds the
+ * names of variables whose values stay out of the record: passthrough values, the account gateway header, a base URL with credentials,
+ * and a value over the record limit. A value on the transparent proxy's loopback address is in neither part: that address does not
+ * exist after a restart. The variable lists are the ones getWorkerEnv reads.
+ */
+export function recordableLaunchEnv(
+  agentType: CliAgentType,
+  env: NodeJS.ProcessEnv,
+): { stored: Record<string, string>; namesOnly: string[] } {
+  const passthrough = passthroughNames(env);
+  const namesOnly = new Set<string>(passthrough.filter((key) => hasValue(env[key])));
+  const stored: Record<string, string> = {};
+  const keys: readonly string[] = agentType === 'claude'
+    ? [...WORKER_MODEL_ENV_ALLOWLIST, ...CLAUDE_WORKER_ENV_ALLOWLIST]
+    : WORKER_MODEL_ENV_ALLOWLIST;
+  for (const key of keys) {
+    const value = env[key];
+    if (!hasValue(value) || UNRECORDED_LAUNCH_ENV_KEYS.has(key) || passthrough.includes(key)) continue;
+    if (key === 'ANTHROPIC_BASE_URL') {
+      if (env.OMC_PROXY_TRANSPARENT === '1' && isAllowedLoopbackProxyUrl(value, loopbackProxyPortOf(env))) continue;
+      if (!urlHasNoCredentials(value)) {
+        namesOnly.add(key);
+        continue;
+      }
+    }
+    if (value.length > WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH) {
+      namesOnly.add(key);
+      continue;
+    }
+    stored[key] = value;
+  }
+  // The gateway header is a credential; it is recorded by name only, and only where getWorkerEnv would pass it to the worker.
+  if (joinsAccountSession(agentType, env) && hasValue(env.ANTHROPIC_CUSTOM_HEADERS)) namesOnly.add('ANTHROPIC_CUSTOM_HEADERS');
+  return { stored, namesOnly: [...namesOnly] };
+}
+
+function loopbackProxyPortOf(env: NodeJS.ProcessEnv): number | undefined {
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT;
+  return raw && /^\d+$/.test(raw) ? Number(raw) : undefined;
 }
 
 export function parseCliOutput(agentType: CliAgentType, rawOutput: string): string {
