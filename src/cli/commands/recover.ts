@@ -26,6 +26,7 @@ import {
   offerOfInterruption,
   offersUnreadableMessage,
   readOffers,
+  markLaunching,
   type ReservationOwner,
   reserveOffer,
   type ReserveResult,
@@ -385,6 +386,15 @@ function resumeOne(
 
   // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
   takeLoadedSwitches();
+  try {
+    if (!markLaunching(globalRoot, target, owner, Date.now())) {
+      out(`${sid}: another process is resuming it; not resumed`);
+      return 2;
+    }
+  } catch (error) {
+    out(`${sid}: ${errorMessage(error)}; not resumed`);
+    return 1;
+  }
   try {
     tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
   } catch (error) {

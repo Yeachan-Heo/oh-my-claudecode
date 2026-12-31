@@ -22,6 +22,8 @@ export interface Offer {
   owner_pid: number | null;
   owner_start: string | null;
   reason: string | null;
+  /** Set right before tmux starts: from then on the session can run although the owner is gone. */
+  launching?: true;
 }
 
 export interface OfferTarget {
@@ -67,7 +69,8 @@ function isOffer(value: unknown): value is Offer {
     && typeof offer.at === 'string'
     && (typeof offer.owner_pid === 'number' || offer.owner_pid === null)
     && (typeof offer.owner_start === 'string' || offer.owner_start === null)
-    && (typeof offer.reason === 'string' || offer.reason === null);
+    && (typeof offer.reason === 'string' || offer.reason === null)
+    && (offer.launching === undefined || offer.launching === true);
 }
 
 export type OffersRead = { ok: true; offers: Offer[] } | { ok: false };
@@ -123,11 +126,12 @@ function offerOf(
   return { session_id: target.sessionId, interruption: target.interruption, state, at: new Date(nowMs).toISOString(), ...owner };
 }
 
-/** A reservation of the same interruption still holds: it is reserved, young, and its owner is alive (or the resume has started). */
+/** A reservation of the same interruption still holds: it is reserved, young, and its owner is alive (or the resume can have started). */
 function isHeld(offer: Offer, nowMs: number, lookup: ProcessLookup): boolean {
   if (offer.state !== 'reserved' || nowMs - Date.parse(offer.at) >= RESERVATION_MS) return false;
-  // A started resume has no owner left to check: it holds until the record changes or the reservation expires.
-  if (offer.owner_pid === null) return true;
+  // A started resume has no owner left to check, and an owner that died while tmux started the session can have left it running:
+  // both hold until the record changes or the reservation expires.
+  if (offer.owner_pid === null || offer.launching) return true;
   try {
     const info = lookup(offer.owner_pid);
     return info !== null && (offer.owner_start === null || info.start === offer.owner_start);
@@ -183,6 +187,27 @@ export function reserveOffer(
   });
 }
 
+function isReservationOf(offer: Offer | undefined, target: OfferTarget, owner: ReservationOwner): offer is Offer {
+  return offer?.interruption === target.interruption
+    && offer.state === 'reserved'
+    && offer.owner_pid === owner.pid
+    && offer.owner_start === owner.start;
+}
+
+/**
+ * Records that `owner` is about to start the session, so the reservation holds even if this process dies before `settleOffer`. False
+ * when the offer is no longer that reservation: nothing is written, and the session must not be started.
+ */
+export function markLaunching(globalRoot: string, target: OfferTarget, owner: ReservationOwner, nowMs: number): boolean {
+  return locked(globalRoot, () => {
+    const offers = current(globalRoot);
+    const existing = offers.find((offer) => offer.session_id === target.sessionId);
+    if (!isReservationOf(existing, target, owner)) return false;
+    save(globalRoot, withOffer(offers, { ...existing, at: new Date(nowMs).toISOString(), launching: true }), nowMs);
+    return true;
+  });
+}
+
 /**
  * Ends the reservation `owner` took for the interruption: a started resume (`failure` null) keeps it until the record changes or the
  * time runs out; a failed one is recorded with its reason. The offer is left untouched when it is no longer that reservation: its
@@ -199,9 +224,7 @@ export function settleOffer(
   locked(globalRoot, () => {
     const offers = current(globalRoot);
     const existing = offers.find((offer) => offer.session_id === target.sessionId);
-    if (existing?.interruption !== target.interruption) return;
-    if (existing.state !== 'reserved') return;
-    if (existing.owner_pid !== owner.pid || existing.owner_start !== owner.start) return;
+    if (!isReservationOf(existing, target, owner)) return;
     const ended = { owner_pid: null, owner_start: null, reason: failure };
     const state: OfferState = failure === null ? 'reserved' : 'failed';
     save(globalRoot, withOffer(offers, offerOf(target, state, nowMs, ended)), nowMs);

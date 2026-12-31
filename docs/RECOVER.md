@@ -101,16 +101,17 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 
 `<global state root>/recover/offers.json` holds what the operator dismissed and what `resume` reserved or failed. It is changed
 under a file lock. Each entry is one session: `session_id`, `interruption`, `state` (`dismissed`, `reserved` or `failed`), `at`,
-`owner_pid`, `owner_start`, `reason`. The `interruption` is the sha256 of the session record's host pid, host start, boot time and
+`owner_pid`, `owner_start`, `reason`, and `launching` (`true` from right before tmux starts until the resume is recorded). The `interruption` is the sha256 of the session record's host pid, host start, boot time and
 `hostUnreadable` (`true` or `false`; a record without the field counts as `false`), so a later interruption, which writes a new
 record, is a new offer and is listed again. A record whose unreadable host was cleared after the scan has a new `interruption`, so
 `resume` does not start it a second time.
 
 - A reservation is taken before tmux starts. While the process that took it is alive and the reservation is under ten minutes
   old, the same interruption cannot be resumed by another process. A reservation whose owner died before tmux started is
-  free at once. A started resume keeps its reservation until the record changes or ten minutes pass.
+  free at once. A started resume keeps its reservation until the record changes or ten minutes pass, and so does one whose
+  owner died while tmux started the session (`launching`), since the session can be running.
 - `dismiss` does not overwrite a reservation that holds: the entry stays `reserved`, and the session is reported as held. A
-  reservation whose owner is gone, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
+  reservation whose owner was gone before tmux started, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
 - A failed tmux start is recorded as `failed` with its reason. `auto` does not try such an interruption again.
 - The interruption is the one the scan judged: when the session record changes after the scan (a new host, or a cleared
   one), `resume` reserves nothing, starts nothing and exits 2, and `dismiss` dismisses only the interruption the scan showed,
