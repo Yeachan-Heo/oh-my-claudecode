@@ -60,6 +60,7 @@ beforeEach(async () => {
   delete process.env.OMC_STATE_DIR;
   delete process.env.OMC_TEAM_WORKER;
   delete process.env.OMX_TEAM_WORKER;
+  vi.clearAllMocks();
   steps = [];
   vi.mocked(stopWorkerProvider).mockImplementation(async () => {
     steps.push('stop');

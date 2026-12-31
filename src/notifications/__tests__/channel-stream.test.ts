@@ -1088,6 +1088,8 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
   });
 
   it('drops a refused block whose session turns off-record while the chat answers, without queuing it', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(base, 'jev');
     process.env.OMC_NOTIFY_OUTBOX = '1';
     const queued: string[][] = [];
     const refusedAsOffRecord = async (): Promise<HttpResponse> => {

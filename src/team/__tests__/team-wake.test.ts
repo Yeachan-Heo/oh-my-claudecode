@@ -362,7 +362,7 @@ describe('wakeTeam', () => {
       {
         active_recovery: {
           request_id: 'r-busy', recovery_id: 'rec-busy', worker_name: 'worker-2', owner_epoch: 1, owner_nonce: 'n',
-          phase: 'active', state_revision: 3, created_at: NOW, updated_at: NOW,
+          phase: 'active', state_revision: 1, created_at: NOW, updated_at: NOW,
         },
       },
     ));
@@ -531,7 +531,7 @@ describe('wakeTeam', () => {
         runtime_owner_epoch: { epoch: 1, nonce: 'n', pid: DEAD_PID, process_started_at: 'linux:1', created_at: NOW },
         active_recovery: {
           request_id: 'dead-request', recovery_id: 'rec-dead', worker_name: 'worker-1', owner_epoch: 1, owner_nonce: 'n',
-          phase: 'active', state_revision: 2, created_at: NOW, updated_at: NOW,
+          phase: 'active', state_revision: 1, created_at: NOW, updated_at: NOW,
         },
       },
     ));

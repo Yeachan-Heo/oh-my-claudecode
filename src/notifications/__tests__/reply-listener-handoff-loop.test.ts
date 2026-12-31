@@ -353,8 +353,11 @@ describe("the poll loop's handoff to newer code", () => {
       cfg.reply = replyConfig({ discordBotToken: "bot-token", authorizedDiscordUserIds: ["1"] });
     });
 
-    /** Starts the loop with the voice channel up before the newer code is offered, so the first check sees it. */
-    async function startWithVoice(live: unknown[]): Promise<Promise<void>> {
+    /**
+     * Starts the loop with the voice channel up before the newer code is offered, so the first check sees it. The loop is
+     * returned in an object: an async function that returns the loop's promise would wait until the loop ends.
+     */
+    async function startWithVoice(live: unknown[]): Promise<{ run: Promise<void> }> {
       codeGate.open = false;
       mocks.startDiscordVoice.mockResolvedValue({
         connections: () => live,
@@ -366,11 +369,11 @@ describe("the poll loop's handoff to newer code", () => {
       codeGate.open = true;
       // The offers made while the voice channel was still starting do not count toward the waits below.
       mocks.nextDaemonCode.mockClear();
-      return run;
+      return { run };
     }
 
     it("hands over when the voice channel has no connection", async () => {
-      const run = await startWithVoice([]);
+      const { run } = await startWithVoice([]);
       await runUntil(() => mocks.spawn.mock.calls.length > 0);
 
       children[0]!.emit("exit", 0, null);
@@ -379,7 +382,7 @@ describe("the poll loop's handoff to newer code", () => {
 
     it("waits while the voice channel has one connection, and hands over once it has none", async () => {
       const live: unknown[] = [{}];
-      const run = await startWithVoice(live);
+      const { run } = await startWithVoice(live);
       await runUntil(() => mocks.nextDaemonCode.mock.calls.length >= 3);
 
       expect(mocks.loadsInChild).not.toHaveBeenCalled();

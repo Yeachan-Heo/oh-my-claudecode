@@ -9,7 +9,7 @@ import { classifyAllDeadRecoveryEvidence } from '../runtime-cli.js';
 import { sleepStopsWorkers } from '../runtime-v2.js';
 import { removeWorkerContainer } from '../model-contract.js';
 import { absPath, TeamPaths } from '../state-paths.js';
-import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import { sleepTeam } from '../team-sleep.js';
 import type { TeamConfig, TeamRecoveryAttempt, TeamRuntimeOwnerEpoch, WorkerInfo, WorkerLaunchDescriptor, WorkerParked } from '../types.js';
 import { retireAndCleanupCurrentWorkerLaunchAttempt } from '../worker-launch-ack.js';
@@ -730,7 +730,7 @@ describe('sleepTeam', () => {
   describe('leader_gone', () => {
     const liveLeader = () => ({
       pid: process.pid,
-      start_identity: currentStrictProcessStartIdentity()!,
+      start_identity: currentProcessStartIdentity()!,
       boot_id: null,
       pid_namespace: null,
     });

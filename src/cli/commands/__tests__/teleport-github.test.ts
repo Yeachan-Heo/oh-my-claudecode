@@ -109,6 +109,22 @@ describe('teleport GitHub PR worktrees', () => {
     expect(git('-C', result.worktreePath!, 'branch', '--show-current')).toBe('topic');
   });
 
+  it.each(['existing', 'checked out'])(
+    'keeps a local topic branch (%s) and names the pull request branch pr-42-topic', async branch => {
+      const target = publish(upstream);
+      if (branch === 'existing') git('branch', 'topic');
+      else git('switch', '-c', 'topic');
+      const topic = git('rev-parse', 'refs/heads/topic');
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, branch: 'pr-42-topic' });
+      expect(git('rev-parse', 'refs/heads/topic')).toBe(topic);
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+      expect(git('-C', result.worktreePath!, 'branch', '--show-current')).toBe('pr-42-topic');
+    },
+  );
+
   it('uses a matching SSH fetch remote even with an HTTPS origin', async () => {
     const target = publish(upstream);
     git('remote', 'rename', 'upstream', 'source');
@@ -151,12 +167,9 @@ describe('teleport GitHub PR worktrees', () => {
     ['non-commit', 'absent'],
     ['fetch failure', 'absent'],
     ['missing', 'existing'],
-    ['valid', 'existing'],
-    ['valid', 'checked out'],
   ])('preserves user state on failure (remote: %s, local topic: %s)', async (remote, branch) => {
     if (remote === 'offline') rmSync(upstream, { recursive: true });
     if (remote === 'non-commit') git('-C', upstream, 'update-ref', prRef, 'HEAD^{tree}');
-    if (remote === 'valid') publish(upstream);
     if (remote === 'fetch failure') {
       // Cache the real head first, then make fetch fail while ls-remote still succeeds.
       const target = publish(upstream);
@@ -166,7 +179,6 @@ describe('teleport GitHub PR worktrees', () => {
       expect(git('rev-parse', 'FETCH_HEAD')).toBe(target);
     }
     if (branch === 'existing') git('branch', 'topic');
-    if (branch === 'checked out') git('switch', '-c', 'topic');
     writeFileSync('note', 'local edits');
     const branches = git('show-ref', '--heads');
     const worktrees = git('worktree', 'list', '--porcelain');

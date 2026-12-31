@@ -4,7 +4,8 @@ import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
 import { configuredPaneOwnership, paneTreeFence } from './runtime-v2.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import { scaleUpFenceBlocks } from './scaling.js';
-import { observeProcessIdentity, currentProcessStartIdentity, isProcessIdentityDead } from './team-owner-epoch.js';
+import { currentProcessStartIdentity, isProcessIdentityDead } from './team-owner-epoch.js';
+import { describeTeamLeader } from './team-leader.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import { teamListTasks } from './team-ops.js';
@@ -92,9 +93,10 @@ function leaderRefusal(config: TeamConfig, expected: SleepTeamOptions['expectedL
   if (!leader) return 'leader_unknown';
   const recorded = config.leader_process;
   if (!recorded || recorded.pid !== leader.pid || recorded.start_identity !== leader.start_identity) return 'leader_changed';
-  const observed = observeProcessIdentity({ pid: leader.pid, process_started_at: leader.start_identity });
-  if (observed === 'matching') return 'leader_alive';
-  if (observed === 'unknown') return 'leader_unknown';
+  // Leader records hold the non-strict start identity (team-leader.ts), so the leader is judged by describeTeamLeader, as the hooks judge it.
+  const state = describeTeamLeader(config).state;
+  if (state === 'alive') return 'leader_alive';
+  if (state === 'unknown') return 'leader_unknown';
   return undefined;
 }
 

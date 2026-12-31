@@ -380,7 +380,8 @@ describe('runtime-v2 PR flow wiring', () => {
   ] as const)('stores no task failure limit when OMC_TEAM_TASK_FAILURE_LIMIT is %s', async (label, value) => {
     vi.stubEnv('OMC_TEAM_TASK_FAILURE_LIMIT', value);
     const { startTeamV2 } = await import('../runtime-v2.js');
-    const teamName = `task-failure-limit-${label}`;
+    // A team name is cut to 30 characters (sanitizeTeamName), so the name stays short enough to find its state directory.
+    const teamName = `limit-${label}`;
 
     await startTeamV2({
       teamName,

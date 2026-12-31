@@ -53,6 +53,8 @@ describe('teleportCommand', () => {
       if (command === 'git' && args.join(' ') === 'rev-parse --show-toplevel') return '/repo';
       if (command === 'git' && args.join(' ') === 'remote get-url origin') return 'git@github.com:owner/repo.git';
       if (command === 'git' && args[0] === 'ls-remote') return `${'a'.repeat(40)}\t${args.at(-1)}\n`;
+      // A branch lookup for refs/heads/<name> finds nothing unless a test says otherwise.
+      if (command === 'git' && args.includes('--quiet') && args.at(-1)?.startsWith('refs/heads/')) throw new Error('no such branch');
       if (command === 'git' && args.includes('--verify')) return 'a'.repeat(40);
       // A plain GitHub repository, not a fork: the fork source search finds nothing.
       if (command === 'gh') return '{"isFork":false,"parent":null}';

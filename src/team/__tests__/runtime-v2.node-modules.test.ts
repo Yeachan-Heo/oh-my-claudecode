@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, writeFileSync } from 'fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { tmpdir } from 'os';
 import type { PluginConfig } from '../../shared/types.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
@@ -110,6 +110,7 @@ const INSTALL_NOTE = 'Install dependencies in this worktree';
 describe('runtime-v2 linked node_modules', () => {
   let cwd = '';
   let home = '';
+  let podmanRoot = '';
 
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -208,6 +209,8 @@ describe('runtime-v2 linked node_modules', () => {
     vi.unstubAllEnvs();
     if (cwd) removeWithPushGuards(cwd);
     if (home) await rm(home, { recursive: true, force: true });
+    if (podmanRoot) await rm(podmanRoot, { recursive: true, force: true });
+    podmanRoot = '';
   });
 
   // Starts a one-worker team in a named worktree. `linkNodeModules` is left out of the config when it is undefined.
@@ -264,12 +267,15 @@ describe('runtime-v2 linked node_modules', () => {
     const teamName = 'link-podman';
     initLeaderRepo(cwd, PLAIN_PACKAGE);
     const { ensureWorkerWorktree } = await import('../git-worktree.js');
-    // The container launch checks the image by running the runtime binary, so a stub podman that exits 0 stands in for it.
-    const binDir = join(home, 'bin');
+    // The launch finds podman on PATH (the system temp dir is refused there, so the stub sits under the working directory, as in
+    // container-launch.test.ts) and runs it to check the image. The stub goes first on PATH and exits 0 for an image that is present.
+    podmanRoot = mkdtempSync(join(process.cwd(), '.node-modules-link-podman-'));
+    const binDir = join(podmanRoot, 'bin');
     mkdirSync(binDir, { recursive: true });
     writeFileSync(join(binDir, 'podman'), '#!/bin/sh\nexit 0\n');
     chmodSync(join(binDir, 'podman'), 0o755);
     mocks.containerBinDir = binDir;
+    vi.stubEnv('PATH', [binDir, process.env.PATH ?? ''].join(delimiter));
     vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', 'podman');
     vi.stubEnv('OMC_TEAM_CONTAINER_IMAGE', 'img:1');
 
