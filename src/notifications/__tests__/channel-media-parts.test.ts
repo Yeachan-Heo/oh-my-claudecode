@@ -53,6 +53,9 @@ import { INBOUND_MAX_FILES, discordInboundFiles, renderInboundParts, type Inboun
 /** 50 lines of 98 characters: about 5000 characters, which Telegram sends as two messages. */
 const longText = Array.from({ length: 50 }, (_, index) => `${String(index).padStart(2, "0")}${"x".repeat(97)}`).join("\n");
 
+/** Two copies of longText: about 10000 characters, which Telegram sends as three messages. */
+const threeParts = `${longText}\n${longText}`;
+
 const TELEGRAM = { enabled: true, botToken: "123456:ABC_def-GHI", chatId: "100" };
 
 describe("every part of a split message is registered", () => {
@@ -67,6 +70,29 @@ describe("every part of a split message is registered", () => {
   afterEach(() => {
     if (previousChannelMedia === undefined) delete process.env.OMC_CHANNEL_MEDIA;
     else process.env.OMC_CHANNEL_MEDIA = previousChannelMedia;
+  });
+
+  it("returns the text of the last of three parts, exactly as it was sent", async () => {
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    const texts = telegram.bodies.map((body) => (JSON.parse(body) as { text: string }).text);
+    expect(texts).toHaveLength(3);
+    expect(result.success).toBe(true);
+    expect(result.lastText).toBe(texts[2]);
+    expect(threeParts.endsWith(`\n${result.lastText}`)).toBe(true);
+    expect(result.lastText).not.toBe(texts[1]);
+  });
+
+  it.each([
+    ["first", [500]],
+    ["last", [200, 200, 500]],
+  ])("returns no last text when the %s part failed", async (_name, statuses) => {
+    telegram.statuses.push(...statuses);
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    expect(telegram.bodies).toHaveLength(statuses.length);
+    expect(result.success).toBe(false);
+    expect(result).not.toHaveProperty("lastText");
   });
 
   it("returns the id of each part sent, so a reply to any part is correlated", async () => {
@@ -89,6 +115,68 @@ describe("every part of a split message is registered", () => {
     expect(result.error).toBeDefined();
     expect(result.messageIds).toHaveLength(1);
     expect(replyMessageIds(result)).toEqual(result.messageIds);
+  });
+
+  it("keeps the parts after a rate-limited part as unsent, so a retry sends them", async () => {
+    telegram.statuses.push(200, 429);
+
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    expect(telegram.bodies).toHaveLength(2);
+    expect(result.success).toBe(false);
+    expect(result.retry).toMatchObject({ delivered: "no" });
+    expect(result.retry?.unsent).toHaveLength(2);
+  });
+
+  it("leaves the part with an unknown outcome out of retry.unsent on a 5xx", async () => {
+    telegram.statuses.push(200, 500);
+
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    expect(telegram.bodies).toHaveLength(2);
+    expect(result.success).toBe(false);
+    expect(result.retry).toEqual({ delivered: "unknown", unsent: [expect.any(String)] });
+  });
+
+  it("advertises no unsent parts when the only part is ambiguous", async () => {
+    telegram.statuses.push(500);
+
+    const result = await sendTelegram(TELEGRAM as never, { message: "short" } as never);
+
+    expect(result.success).toBe(false);
+    expect(result.retry).toEqual({ delivered: "unknown" });
+  });
+
+  it("leaves the in-flight part out of retry.unsent when a part runs out of series time", async () => {
+    telegram.statuses.push(-1);
+    vi.useFakeTimers();
+    try {
+      const pending = sendTelegram(TELEGRAM as never, { message: longText } as never);
+      await vi.advanceTimersByTimeAsync(14_000);
+      const result = await pending;
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("Chunk series timeout");
+      expect(result.retry).toEqual({ delivered: "unknown", unsent: [expect.any(String)] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks a part skipped after the series deadline as not delivered", async () => {
+    const now = vi.spyOn(Date, "now");
+    now.mockImplementation(() => (telegram.bodies.length === 0 ? 0 : 1_000_000));
+    try {
+      const result = await sendTelegram(TELEGRAM as never, { message: longText } as never);
+
+      expect(telegram.bodies).toHaveLength(1);
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("Chunk series timeout");
+      expect(result.retry).toEqual({ delivered: "no", unsent: [expect.any(String)] });
+      expect(result.messageIds).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("registers nothing for a failed result without sent parts", () => {

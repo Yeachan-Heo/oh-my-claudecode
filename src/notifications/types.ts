@@ -6,6 +6,8 @@
  * session lifecycle events (start, stop, end, ask-user-question).
  */
 
+import type { RetryHint } from "./send-failure.js";
+
 /** Verbosity levels for notification filtering (ordered most to least verbose) */
 export type VerbosityLevel = "verbose" | "agent" | "session" | "minimal";
 
@@ -337,6 +339,12 @@ export interface NotificationResult {
   messageId?: string; // NEW: platform message ID for reply correlation
   /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
   threadId?: string;
+  /** Set on a failed send that may be repeated: whether the message went out, and the unsent parts of a split message. */
+  retry?: RetryHint;
+  /** Set when the message waits in the queue for a later try. */
+  queued?: true;
+  /** Text of the last part, set when every part of a split message went out. */
+  lastText?: string;
 }
 
 /** Result of dispatching notifications for an event */
