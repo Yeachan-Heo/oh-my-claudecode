@@ -1935,13 +1935,16 @@ export async function startMergeOrchestrator(
 
   /**
    * Whether a worker tip that still contains originalSha may have taken a leader version that was dropped since,
-   * without a reflog to show it. A complete leader reflog settles it instead: workerStatus() then finds a removed
-   * leader commit in the worker.
+   * without a reflog to show it. Without a worker HEAD reflog, a leader reflog that reaches the tip can still have
+   * lost unreachable publication/rewind entries to `reflog expire --expire-unreachable`, so its SHA continuity
+   * alone cannot settle the worker's movement.
    */
   function mayHaveTakenNewerLeader(
     leaderTip: string, originalSha: string, workerSha: string, leaderSha: string, worktreePath: string,
+    workerReflogAbsent: boolean,
   ): boolean {
-    if (workerSha === originalSha || leaderReflogIsComplete(leaderSha)) return false;
+    if (workerSha === originalSha) return false;
+    if (!workerReflogAbsent && leaderReflogIsComplete(leaderSha)) return false;
     if (gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--merges', `${originalSha}..${workerSha}`) !== '') return true;
     // A linear history keeps originalSha through a rebase only if that leader version contained it.
     const originalInLeader = isAncestor(originalSha, leaderSha);
@@ -1961,7 +1964,7 @@ export async function startMergeOrchestrator(
    * It leaves another tip in ORIG_HEAD, or puts the newer leader commits below the copies of the worker's commits.
    */
   function isResultOfRebase(target: string, originalSha: string, workerSha: string, leaderSha: string, worktreePath: string): boolean {
-    if (workerSha === target || leaderReflogIsComplete(leaderSha)) return true;
+    if (workerSha === target) return true;
     let before: string;
     try {
       before = gitOutput(worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD').trim();
@@ -2037,14 +2040,14 @@ export async function startMergeOrchestrator(
         // unknown, also when it moved forward first and back to the saved tip afterwards.
         return isAncestor(originalSha, workerSha) && isAncestor(evidence.leaderSha, leaderSha)
           && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
-          && !mayHaveTakenNewerLeader(evidence.leaderSha, originalSha, workerSha, leaderSha, worktreePath)
+          && !mayHaveTakenNewerLeader(evidence.leaderSha, originalSha, workerSha, leaderSha, worktreePath, true)
           ? { base: baseSha }
           : {};
       }
       const kept = unchanged || (target !== undefined && isAncestor(originalSha, workerSha)
         && (gitObjectMissing(config.repoRoot, target)
           || ((!isAncestor(target, workerSha) || isAncestor(target, originalSha))
-            && !mayHaveTakenNewerLeader(target, originalSha, workerSha, leaderSha, worktreePath))));
+            && !mayHaveTakenNewerLeader(target, originalSha, workerSha, leaderSha, worktreePath, true))));
       if (kept && baseSha && ontoSha) {
         return isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha) && isAncestor(ontoSha, leaderSha)
           ? { base: baseSha }
@@ -2066,7 +2069,7 @@ export async function startMergeOrchestrator(
       if (!savedLeaderSha || !baseSha) return { unproven: true };
       return isAncestor(originalSha, workerSha) && isAncestor(savedLeaderSha, leaderSha)
         && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
-        && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha, worktreePath)
+        && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha, worktreePath, false)
         ? { base: baseSha }
         : { unproven: true };
     }
@@ -2271,7 +2274,7 @@ export async function startMergeOrchestrator(
     if (isAncestor(evidence.originalSha, workerSha)) {
       const plain = workerOnlyPlainCommits(evidence.originalSha, workerSha, wtPath);
       if (plain && published && readReflog(wtPath)?.length === 0
-        && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath)) return { unproven: true };
+        && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath, true)) return { unproven: true };
       if (plain) return { base: evidence.baseSha };
       if (plain === false) return { unproven: true };
     }

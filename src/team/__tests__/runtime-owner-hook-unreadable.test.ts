@@ -2,8 +2,8 @@
 // proving it unrelated. Only a vanished process, another user's process, or a permanently denied
 // (EACCES/EPERM) process that nothing ties to the team may be skipped.
 
-import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -230,7 +230,7 @@ describe.skipIf(process.platform !== 'linux')('unreadable /proc entries of fence
     )).toEqual({ status: 'stopped' });
   }, 20_000);
 
-  it.each(['unreadable', 'empty'])('does not block shutdown on a terminal process in a team path whose environment is %s', async (kind) => {
+  it.each(['unreadable', 'empty'])('handles a terminal process in a team path whose environment is %s', async (kind) => {
     const root = tempDir('omc-terminal-environ-');
     const instanceId = `terminal-environ-${kind}`;
     const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
@@ -253,9 +253,100 @@ describe.skipIf(process.platform !== 'linux')('unreadable /proc entries of fence
     expect(readFileSync(`/proc/${pid}/environ`, 'utf8')).toBe('');
     if (kind === 'unreadable') fault.environAlways.add(pid);
 
-    expect(inspectServiceOwnerGroup(
-      DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
-    )).toEqual({ status: 'stopped' });
+    if (kind === 'unreadable') {
+      expect(inspectServiceOwnerGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+      )).toMatchObject({ status: 'unknown' });
+      expect(isServiceOwnerGroupConfirmedStopped(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+      )).toBe(false);
+    } else {
+      expect(inspectServiceOwnerGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+      )).toEqual({ status: 'stopped' });
+    }
     expect(readLinuxProcStat(pid)?.state).not.toMatch(/^[ZX]$/);
+  }, 20_000);
+
+  it('keeps a marked Git hook with its own controlling terminal unknown after one EIO on its environment', async () => {
+    const root = tempDir('omc-hook-env-eio-pty-');
+    const instanceId = 'hook-env-eio-pty';
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const hookPidFile = join(root, 'hook.pid');
+    const hookScript = join(root, 'hook.py');
+    writeFileSync(hookScript, `
+import fcntl, os, pty, termios, time
+os.setsid()
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+with open(${JSON.stringify(hookPidFile)}, 'w') as handle:
+    handle.write(str(os.getpid()))
+while True:
+    time.sleep(1)
+`);
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId };
+    delete env.GIT_PREFIX;
+    const git = (...args: string[]) => execFileSync(
+      'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env, stdio: 'pipe' },
+    );
+    git('init');
+    git('commit', '--allow-empty', '-m', 'base');
+    const hook = join(root, '.git', 'hooks', 'post-checkout');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hook, `#!/bin/sh\nexec python3 '${hookScript}'\n`);
+    chmodSync(hook, 0o755);
+    const gitChild = track(spawn('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'checkout', '-b', 'next'], {
+      cwd: root, env, stdio: 'ignore',
+    }));
+    let hookPid = 0;
+    try {
+      await waitFor(() => {
+        try {
+          const pid = Number(readFileSync(hookPidFile, 'utf8').trim());
+          if (!(pid > 0)) return false;
+          const stat = readLinuxProcStat(pid);
+          if (!stat || stat.tty === 0) return false;
+          hookPid = pid;
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      const environment = readFileSync(`/proc/${hookPid}/environ`, 'utf8').split('\0');
+      expect(environment).toContain(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId}`);
+      expect(environment.some((entry) => entry.startsWith('GIT_PREFIX='))).toBe(true);
+      const inspect = () => inspectServiceOwnerGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+      );
+      const terminate = () => terminateServiceOwnerProcessGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+      );
+      expect(inspect()).toMatchObject({ status: 'unknown' });
+
+      fault.environOnce.add(hookPid);
+      expect(inspect()).toMatchObject({ status: 'unknown' });
+      expect(readLinuxProcStat(hookPid)?.state).not.toMatch(/^[ZX]$/);
+
+      fault.environOnce.add(hookPid);
+      await expect(terminate()).resolves.toBe('unknown');
+      expect(readLinuxProcStat(hookPid)?.state).not.toMatch(/^[ZX]$/);
+      expect(inspect()).toMatchObject({ status: 'unknown' });
+
+      process.kill(-hookPid, 'SIGKILL');
+      await waitFor(() => inspect().status === 'stopped');
+      await expect(terminate()).resolves.toBe('already-dead');
+    } finally {
+      try {
+        if (hookPid > 0) process.kill(-hookPid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+      await Promise.race([
+        gitChild.exitCode !== null || gitChild.signalCode !== null
+          ? Promise.resolve()
+          : new Promise<void>(resolve => gitChild.once('exit', () => resolve())),
+        new Promise<void>(resolve => setTimeout(resolve, 2_000)),
+      ]);
+    }
   }, 20_000);
 });

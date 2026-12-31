@@ -188,8 +188,8 @@ export function classifyFencedOwnerHook(
     const owner = linuxProcEntryOwner(pid);
     if (owner === 'gone') return { status: 'exited' };
     if (owner === 'other') return { status: 'skip' };
-    if (hookTerminalMembership(pid) === 'terminal') return { status: 'skip' };
-    // Inside a team path, an unreadable environment of this user may carry the marker: retry, never skip.
+    // Inside a team path, an unreadable environment of this user may carry the marker: retry, never skip,
+    // even for a terminal process that could be a Git hook with GIT_PREFIX and its own controlling PTY.
     return { status: 'inconclusive' };
   }
   if (!environment.value.split('\0').includes(context.marker)) {

@@ -173,6 +173,54 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
+  it('does not let a surviving leader creation reflog authorize restoring a worker base after an expired publication cycle', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-creation-survives-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const leaderRef = `refs/heads/${fixture.leaderBranch}`;
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const original = await fixture.commitFile(worker.name, 'removed.txt', 'removed\n');
+    const first = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
+    active = first;
+    await first.registerWorker(worker.name, base);
+    await first.drainAndStop();
+    active = undefined;
+
+    git(repoRoot, 'update-ref', '-m', 'publish worker', leaderRef, original);
+    const newer = commitWithFile(repoRoot, original, [original], { path: 'leader.txt', content: 'leader\n' }, 'leader after publish');
+    git(repoRoot, 'update-ref', '-m', 'leader after publish', leaderRef, newer);
+    git(worker.worktreePath, 'rebase', '-q', newer);
+    git(repoRoot, 'update-ref', '-m', 'withdraw publish', leaderRef, base);
+    // `--expire-unreachable` prunes the dropped publication cycle but keeps the creation entry.
+    git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', leaderRef);
+    expect(git(repoRoot, 'reflog', 'show', '--format=%H', leaderRef).split('\n').filter(Boolean)).toEqual([base]);
+    for (const cwd of [repoRoot, worker.worktreePath]) {
+      const reported = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+      rmSync(isAbsolute(reported) ? reported : join(cwd, reported), { force: true });
+    }
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestor(repoRoot, original, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it.each([
     ['holds an integrated worker level with the leader that took a leader commit removed before the next owner', true, true],
     ['holds an integrated worker behind the leader that took a leader commit removed before the next owner', true, false],
