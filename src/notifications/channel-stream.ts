@@ -900,15 +900,16 @@ export class ChannelStream {
   /**
    * Whether the first end or error row that a turn's first read finds is answered. A row older than LATE_REPLY_MS is not. A turn with
    * an `answeredEnd` answers its next row without the chat queue switch, since the chat already had the turn's answer, unless a start
-   * row comes before that row. Any other turn that ended before the daemon first saw it is answered only with OMC_NOTIFY_OUTBOX, and an
-   * error row only when it came after this stream started, since an earlier error is left to its alert.
+   * row comes before that row. An error row written after this stream started is answered with or without OMC_NOTIFY_OUTBOX, so a turn
+   * that failed before the first read still gets its sentence; an error row written before it is left to its alert. Any other end row
+   * is answered only with OMC_NOTIFY_OUTBOX.
    */
   private answersLateTurn(turn: Turn, finish: ProgressRow, before: readonly ProgressRow[]): boolean {
     const at = Date.parse(finish.ts ?? '');
     if (Number.isNaN(at) || Date.now() - at > LATE_REPLY_MS) return false;
     if (turn.answeredEnd !== null && !before.some((row) => row.kind === 'start')) return true;
-    if (!chatOutboxEnabled(process.env)) return false;
-    return finish.kind === 'end' || at >= this.startedAt;
+    if (finish.kind === 'error') return at >= this.startedAt;
+    return chatOutboxEnabled(process.env);
   }
 
   /** Deletes the sent drafts of a turn that ended or was cut off. */

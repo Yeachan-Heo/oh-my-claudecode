@@ -789,8 +789,9 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(sentMessages()).toEqual([LIMIT_SENTENCE]);
   });
 
-  it('answers a turn whose start and error rows are written before the first tick, once, unless its error is deferred', async () => {
-    process.env.OMC_NOTIFY_OUTBOX = '1';
+  it.each([undefined, '1'])('answers a turn whose start and error rows are written before the first tick, once, unless its error is deferred (OMC_NOTIFY_OUTBOX=%s)', async (outbox) => {
+    if (outbox === undefined) delete process.env.OMC_NOTIFY_OUTBOX;
+    else process.env.OMC_NOTIFY_OUTBOX = outbox;
     const stream = blocksStream();
     const limit = { error: 'rate_limit', last_assistant_message: LIMIT_TEXT };
     recordChannelStreamRow('UserPromptSubmit', { session_id: 'pad1', cwd: proj }, proj);

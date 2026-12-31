@@ -3,24 +3,32 @@
 /**
  * StopFailure hook that sends the turn-failed alert: a chat message that a turn stopped on an API error, with the one-sentence
  * reason from scripts/lib/turn-failure.mjs. notify() sends it only when events.turn-failed is enabled. run.cjs starts this script
- * only when a chat switch is on and that entry is enabled (turnFailedPreCheck), so a session without them starts no process here.
+ * only when the gate turnFailedPreCheck (scripts/run.cjs) is open, so a session without it starts no process here. The script checks
+ * the same gate first, so a direct run without it writes and sends nothing either.
  *
  * Sends nothing for an account worker (OMC_ACCOUNTS_WORKER_ID, whose alert is decided elsewhere), an off-record session or
- * OMC_NOTIFY=0. A repeat of the same key within 10 minutes is not sent. The key is OMC_TEAM_NAME, else the session id, then the
- * error code. The sent keys are kept in <global state>/state/turn-failed-notified.json as { key: epoch ms }; a key older than a
+ * OMC_NOTIFY=0 (both part of the gate). A repeat of the same key within 10 minutes is not sent. The key is OMC_TEAM_NAME, else the
+ * session id, then the error code. The sent keys are kept in <global state>/state/turn-failed-notified.json as { key: epoch ms }; a key older than a
  * day is removed. The key is written before the alert is handed over, under a lock, so two hooks of one turn cannot both send.
  *
  * Input: the StopFailure JSON object on stdin. Output: none. Exit code 0 always. A time limit of 4 s ends the hook the same way.
  */
 
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync, ensureDirSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { dispatchNotificationAndHandOver } from './lib/notify-background.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { describeTurnFailure } from './lib/turn-failure.mjs';
+
+// run.cjs holds the gate; the script loads it rather than keeping a second copy of the rule.
+const require = createRequire(import.meta.url);
+const { turnFailedPreCheck } = require('../run.cjs');
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
 /** A repeat of the same key inside this window is not sent. */
 const REPEAT_MS = 10 * 60_000;
@@ -63,6 +71,7 @@ export function claimTurnFailedKey(file, key, now) {
 
 /** Sends the turn-failed alert for one StopFailure payload, or nothing. Always returns 0. */
 export async function main(stdin, env = process.env, now = Date.now()) {
+  if (turnFailedPreCheck(SCRIPT_PATH, env) === 0) return 0;
   let data;
   try {
     data = JSON.parse(stdin);
@@ -71,8 +80,6 @@ export async function main(stdin, env = process.env, now = Date.now()) {
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return 0;
   if (data.hook_event_name !== 'StopFailure') return 0;
-  if (String(env.OMC_ACCOUNTS_WORKER_ID ?? '').trim() !== '') return 0;
-  if (env.OMC_NOTIFY === '0') return 0;
   const sessionId = typeof data.session_id === 'string' ? data.session_id : '';
   if (offRecordMarkedSync(sessionId, env)) return 0;
 

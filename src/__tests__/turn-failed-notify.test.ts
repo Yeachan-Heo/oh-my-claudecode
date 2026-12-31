@@ -1,7 +1,8 @@
 /**
  * The turn-failed alert (scripts/turn-failed-notify.mjs, started through scripts/run.cjs): it starts only with a chat switch and an
- * enabled events.turn-failed entry, sends one alert per key within 10 minutes, and sends nothing for an off-record session or an
- * account worker. The built dist module is a stand-in that records every notify call.
+ * enabled events.turn-failed entry, and the script checks the same gate itself, so a direct run without them writes and sends nothing.
+ * It sends one alert per key within 10 minutes, and nothing for an off-record session or an account worker. The built dist module is
+ * a stand-in that records every notify call.
  */
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
@@ -92,6 +93,17 @@ function hookEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 
 function runStopFailure(env: NodeJS.ProcessEnv = hookEnv(), payload: Record<string, unknown> = stopFailure()) {
   return spawnSync(process.execPath, [join(process.cwd(), 'scripts', 'run.cjs'), join(process.cwd(), 'scripts', SCRIPT)], {
+    input: JSON.stringify(payload),
+    env,
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+  });
+}
+
+/** The script on its own, as a direct run: no run.cjs in front of it, so the script's own gate decides. */
+function runScriptDirect(env: NodeJS.ProcessEnv = hookEnv(), payload: Record<string, unknown> = stopFailure()) {
+  return spawnSync(process.execPath, [join(process.cwd(), 'scripts', SCRIPT)], {
     input: JSON.stringify(payload),
     env,
     encoding: 'utf8',
@@ -218,6 +230,36 @@ describe('turn-failed-notify.mjs (StopFailure)', () => {
   it('sends nothing, and writes no sent key, without an events.turn-failed entry', async () => {
     writeConfig({ notifications: { enabled: true, events: { 'session-stop': { enabled: true } } } });
     const run = runStopFailure();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+    await settle();
+    expect(notifyCalls()).toEqual([]);
+    expect(existsSync(sentFile())).toBe(false);
+  }, 60_000);
+
+  it('sends the alert on a direct run with a chat switch and the entry', async () => {
+    const run = runScriptDirect();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+    await waitForCalls(1, 10_000);
+    expect(notifyCalls().map((call) => call.event)).toEqual(['turn-failed']);
+    expect(notifyCalls()[0].payload).toMatchObject({ reason: SENTENCE });
+  }, 60_000);
+
+  it('writes no sent key and sends nothing on a direct run without a chat switch', async () => {
+    const env = hookEnv();
+    delete env.OMC_TELEGRAM;
+    const run = runScriptDirect(env);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+    await settle();
+    expect(notifyCalls()).toEqual([]);
+    expect(existsSync(sentFile())).toBe(false);
+  }, 60_000);
+
+  it('writes no sent key and sends nothing on a direct run without an events.turn-failed entry', async () => {
+    writeConfig({ notifications: { enabled: true, events: { 'session-stop': { enabled: true } } } });
+    const run = runScriptDirect();
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
     await settle();

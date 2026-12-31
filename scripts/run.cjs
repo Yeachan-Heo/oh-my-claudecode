@@ -1180,7 +1180,8 @@ function turnFailedEntryOn(env) {
 
 // turn-failed-notify.mjs (StopFailure) sends the alert only when OMC_NOTIFY is not 0, the session is not an account worker, a chat
 // switch is 1 (or OMC_WORKER_ALERT_ENV is set for a team worker) and events.turn-failed is enabled. Returns 0 to exit without
-// starting it, or null to run it. Without a switch, or without the entry, only run.cjs itself starts.
+// starting it, or null to run it. Without a switch, or without the entry, only run.cjs itself starts. turn-failed-notify.mjs
+// calls this function too (through require), so a direct run is gated the same way.
 function turnFailedPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'turn-failed-notify.mjs') return null;
   if (env.OMC_NOTIFY === '0') return 0;

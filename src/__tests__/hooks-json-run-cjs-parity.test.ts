@@ -249,16 +249,9 @@ const SCENARIOS: Scenario[] = [
   { id: 'cs-interrupt', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'Interrupt', session_id: 'sess-cs', source: 'user', reason: 'stop' } },
   // With OMC_JEV_STOP_FAILURE unset run.cjs ends the record before its script starts, and direct execution writes nothing.
   { id: 'sfr-stopfailure', script: 'stop-failure-record.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-sfr', error: 'rate_limit' } },
-  // Without an events.turn-failed entry in the sandbox config the alert is not sent: the direct run exits 0 with no output.
-  {
-    id: 'tf-stopfailure',
-    script: 'turn-failed-notify.mjs',
-    payload: { hook_event_name: 'StopFailure', session_id: 'sess-tf', error: 'rate_limit' },
-    check: (direct) => {
-      expect(direct.status).toBe(0);
-      expect(direct.stdout).toBe('');
-    },
-  },
+  // Without a chat switch and an events.turn-failed entry in the sandbox config the alert is not sent: run.cjs ends before the script
+  // starts, and the direct run, which checks the same gate itself, exits 0 with no output and writes no file.
+  { id: 'tf-stopfailure', script: 'turn-failed-notify.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-tf', error: 'rate_limit' }, check: noEffect },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
   { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
