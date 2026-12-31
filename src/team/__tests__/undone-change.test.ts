@@ -196,6 +196,7 @@ describe('remerge', () => {
   it.each([
     ['recognizes an edited dropped addition whose identifiers are already', 'const limit = 100;', 'const limit = 250;', true],
     ['recognizes an edited dropped addition whose only shared word is its name', 'timeout: 100;', 'timeout: 250;', true],
+    ['recognizes an edited dropped addition with another numeric sign', 'timeout: 100;', 'timeout: -250;', true],
     ['does not take a new line for an edit of a dropped addition whose shared words are already', 'const a = 5;', 'const b = 5;', false],
   ])('%s elsewhere in the leader file', (_name, addition, own, expected) => {
     const body = (addition?: string): string => {
@@ -302,6 +303,8 @@ describe('remerge', () => {
 
   it.each([
     ['holds another value of a property', '  "timeout": 100,', '  "timeout": 250,', true],
+    ['holds another value of a property with a sign', '  "timeout": 100,', '  "timeout": -250,', true],
+    ['holds another value of a setting with a sign', 'timeout: 100', 'timeout: -250', true],
     ['holds another value of a property in one line', '{ "timeout": 100, "unit": "ms" }', '{ "timeout": 250, "unit": "ms" }', true],
     ['holds another text in a choice', "mode = fast ? 'a' : 'b';", "mode = fast ? 'c' : 'b';", true],
     ['holds another switch', 'timeout: true', 'timeout: false', true],
@@ -345,6 +348,7 @@ describe('remerge', () => {
     it.each([
       ['the same line', 'maxRetries: 1', '  maxRetries: 1  \n', false],
       ['a longer line', 'maxRetries: 1', 'maxRetries: 10\n', true],
+      ['a line with another numeric sign', 'maxRetries: 1', 'maxRetries: -10\n', true],
       ['the same line with a NUL byte', 'maxRetries: 1\0', 'maxRetries: 1\0\n', false],
       ['a line that lacks the NUL byte', 'maxRetries: 1\0', 'maxRetries: 1\n', true],
       ['nothing of a line with only NUL bytes', '\0'.repeat(9), 'other\n', true],
