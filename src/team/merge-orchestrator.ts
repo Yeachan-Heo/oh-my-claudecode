@@ -89,7 +89,9 @@ import {
   pinPendingMergedTip, pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
-import { addsLinesOf, dropsLinesOf, editsLinesOf, keepsLinesOf, movesLinesOf, remerge, tookVersionOf } from './undone-change.js';
+import {
+  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsLinesOf, movesLinesOf, remerge, tookVersionOf,
+} from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -3442,9 +3444,10 @@ export async function startMergeOrchestrator(
         .map((line) => line.split(' ') as [string, string?])
         .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
       const workerBases = mergeBases(workerSha, leaderSha);
-      // The worker can have kept what one commit removed although a later one restored it, which the result does not show.
-      const keepsRemoval = (sha: string, parent: string): boolean => (
-        (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha) === 'altered')
+      // The worker can have kept what one commit changed although a later one undid it, which the result does not show.
+      const keepsUndone = (sha: string, parent: string): boolean => (
+        editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
+          || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha) === 'altered')
           || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha))
       );
       if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
@@ -3454,9 +3457,8 @@ export async function startMergeOrchestrator(
         const copies = patchSetNotIn(leaderSha, tip).ids;
         const patches = patchSetNotIn(tip, leaderSha).byCommit;
         return missing.some(([sha, parent]) => parent && !copies.has(patches.get(sha) ?? '')
-          && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsRemoval(sha, parent)
-            || workerBases.some((base) => keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha)
-              || editsLinesOf(repoRoot, sha, base, leaderSha, workerSha))));
+          && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsUndone(sha, parent)
+            || workerBases.some((base) => keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha))));
       }
       if (missing.some(([, parent]) => !parent)) return true;
       // The worker can have taken the commits out together, where one of them alone would conflict.
@@ -3465,8 +3467,9 @@ export async function startMergeOrchestrator(
       const dropped = missing.map(([sha]) => sha);
       if ((bases.every(tookOut)
         || (workerBases.length > 0 && workerBases.every((base) => tookVersionOf(repoRoot, dropped, tip, base, workerSha))))
-        && !workerBases.some((base) => addsLinesOf(repoRoot, dropped, base, workerSha))
-        && !missing.some(([sha, parent]) => keepsRemoval(sha, parent!))) return false;
+        && !workerBases.some((base) => addsOnlyLinesOf(repoRoot, dropped, base, workerSha)
+          || dropped.some((sha) => movesLinesOf(repoRoot, sha, base, workerSha)))
+        && !missing.some(([sha, parent]) => keepsUndone(sha, parent!))) return false;
       return missing.some(([sha, parent]) => (
         // Where the worker's files are the leader's, a merge changes nothing; only moved lines could still come back.
         sameInPathsOf(repoRoot, parent!, sha, leaderSha, workerSha)

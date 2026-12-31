@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { dropsLinesOf, editsLinesOf, movesLinesOf, remerge } from '../undone-change.js';
+import { dropsLinesOf, movesLinesOf, remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
@@ -203,6 +203,22 @@ describe('remerge', () => {
     expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(true);
   });
 
+  it.each([
+    ['another place in the file', [4], false],
+    ['the same place in the file', [1, 4], true],
+  ])('matches retained removals by occurrence when the worker removes %s', (_name, without, expected) => {
+    const body = (missing: number[] = []): string => [
+      'function one() {', '  return;', '}', 'function two() {', '  return;', '}',
+    ].filter((_, index) => !missing.includes(index)).join('\n') + '\n';
+    base = commit({ 'src/a.txt': body() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const worker = commit({ 'src/a.txt': body(without) });
+    git('checkout', '-q', 'lead');
+    const removed = commit({ 'src/a.txt': body([1]) });
+    const restored = commit({ 'src/a.txt': body() });
+    expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(expected);
+  });
+
   it('does not match the same removed text in another file', () => {
     base = commit({ 'one.txt': 'return;\nkeep\n', 'two.txt': 'return;\nother\n' });
     git('checkout', '-q', '-b', 'worker', base);
@@ -213,14 +229,6 @@ describe('remerge', () => {
     expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(false);
   });
 
-  it('finds an edited line where a dropped commit added one', () => {
-    base = commit({ 'src/a.txt': 'line1\nline2\nline3\n' });
-    git('checkout', '-q', '-b', 'worker', base);
-    const worker = commit({ 'src/a.txt': 'line1\nconst limit = 250;\nline2\nline3\n' });
-    git('checkout', '-q', 'lead');
-    const added = commit({ 'src/a.txt': 'line1\nconst limit = 100;\nline2\nline3\n' });
-    expect(editsLinesOf(repo, added, base, base, worker)).toBe(true);
-  });
 
   describe('movesLinesOf', () => {
     const block = ['const first = 1;', 'const second = 2;', 'const third = 3;'];

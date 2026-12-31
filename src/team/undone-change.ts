@@ -8,6 +8,9 @@ const MAX_BUFFER = 256 * 1024 * 1024;
 
 interface Side { mode: string; sha: string }
 
+/** The mode Git gives for the side of a change that does not have the file. */
+const NO_FILE = '000000';
+
 /** What merging a change again does: nothing, alter something without a conflict, or only conflict. */
 export type RemergeResult = 'same' | 'altered' | 'conflict';
 
@@ -175,7 +178,7 @@ function addedLines(repoRoot: string, from: string, to: string, gap = 0): string
 }
 
 /** addedLines() by Git's header line for the file, which is the same in both directions. */
-function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths: string[] = [], lossless = false): Map<string, string[][]> {
+function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths: string[] = []): Map<string, string[][]> {
   const files = new Map<string, string[][]>();
   let hunks: string[][] = [];
   let inHunk = false;
@@ -190,9 +193,7 @@ function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths:
       inHunk = false;
       hunks = [];
       files.set(line, hunks);
-    } else if (inHunk && line.startsWith('+') && (lossless || line.trim() !== '+')) {
-      hunks.at(-1)!.push(lossless ? line.slice(1) : line.slice(1).trim());
-    }
+    } else if (inHunk && line.startsWith('+') && line.trim() !== '+') hunks.at(-1)!.push(line.slice(1).trim());
   }
   return files;
 }
@@ -219,6 +220,10 @@ export function addsLinesOf(repoRoot: string, commits: string[], base: string, t
   });
 }
 
+function hasPath(repoRoot: string, commit: string, path: string): boolean {
+  return git(repoRoot, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', '--name-only', commit, '--', path).length > 0;
+}
+
 /** Whether a file of this commit has this line, without surrounding space. */
 function hasLine(repoRoot: string, commit: string, line: string): boolean {
   // An argument cannot have a NUL byte, and bytes that are not UTF-8 were replaced. Search for a part without them.
@@ -237,79 +242,235 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
 }
 
 /**
- * Whether merging `tip` into the leader would remove a line that this commit removed. The worker's history does not tell
- * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker.
+ * Whether the change `base..tip` adds, in any file, lines of one of these commits and nothing else next to them. At least
+ * one of them must be nowhere in `base`. A line such as `return null;` among new lines of the worker is its own work.
  */
-export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  // Lossless, so a blank or space-only line that the commit removed still counts, and per file, so a deletion of the same text in another file does not.
-  const removed = addedByFile(repoRoot, commit, `${commit}^`, 0, [], true);
-  const files = Array.from(removed).filter(([, hunks]) => hunks.some((hunk) => hunk.length > 0));
-  if (files.length === 0) return false;
-  const inLeader = addedByFile(repoRoot, tip, leaderSha, 0, [], true);
-  const inBase = addedByFile(repoRoot, tip, base, 0, [], true);
-  return files.some(([file, hunks]) => {
-    const leader = new Set((inLeader.get(file) ?? []).flat());
-    const workerBase = new Set((inBase.get(file) ?? []).flat());
-    return hunks.flat().some((line) => leader.has(line) && workerBase.has(line));
+export function addsOnlyLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
+  const hunks = addedLines(repoRoot, base, tip).flat().filter((hunk) => hunk.length > 0);
+  return commits.some((commit) => {
+    const lines = addedLines(repoRoot, `${commit}^`, commit).flat(2);
+    const counts = lines.some(isTelling) ? isTelling : (): boolean => true;
+    const known = new Set(lines);
+    return hunks.filter((hunk) => hunk.every((line) => known.has(line))).flat()
+      .some((line) => counts(line) && !hasLine(repoRoot, base, line));
   });
 }
 
+/** The lines of `from` that `to` lacks, by file and line number in `from`. Blank lines are left out unless `blank` is set. */
+function lackedLines(repoRoot: string, from: string, to: string, blank = false): Map<string, string> {
+  const lacked = new Map<string, string>();
+  let file = '';
+  let number = 0;
+  let left = 0;
+  for (const line of git(
+    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames', '--no-ext-diff', '--no-textconv',
+    '--no-color', '--ignore-submodules=none', from, to,
+  ).toString('utf-8').split('\n')) {
+    const hunk = /^@@ -(\d+)(?:,(\d+))? /.exec(line);
+    if (hunk) {
+      number = Number(hunk[1]);
+      left = Number(hunk[2] ?? '1');
+    } else if (left > 0) {
+      if (blank || line.slice(1).trim() !== '') lacked.set(`${file}\0${number}`, line.slice(1).trim());
+      number += 1;
+      left -= 1;
+    } else if (line.startsWith('diff ')) file = line;
+  }
+  return lacked;
+}
+
+/** The files of `from` that `to` does not have, by the header line that lackedLines() uses. */
+function deletedFiles(repoRoot: string, from: string, to: string): Set<string> {
+  return new Set(git(
+    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
+    '--diff-filter=D', from, to,
+  ).toString('utf-8').split('\n').filter((line) => line.startsWith('diff ')));
+}
+
 /**
- * Whether merging `tip` into the leader would add a line that this commit added, in the same file. One line is enough:
+ * Whether merging `tip` into the leader would remove a line that this commit removed. The worker's history does not tell
+ * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker. The place
+ * does: the commit and the worker must lack the same line of `base`. Equal text elsewhere, such as `}`, says nothing. A
+ * worker that deleted or renamed the whole file did not keep the removal, unless the commit deleted the file as well.
+ */
+export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+  const lines = (from: string, to: string): Set<string> => {
+    const file = (place: string): string => place.slice(0, place.lastIndexOf('\0'));
+    return new Set(Array.from(lackedLines(repoRoot, from, to, true), ([place, line]) => `${file(place)}\0${line}`));
+  };
+  const removed = lines(`${commit}^`, commit);
+  if (removed.size === 0) return false;
+  const inLeader = lines(leaderSha, tip);
+  const byCommit = lackedLines(repoRoot, base, commit, true);
+  const byBoth = deletedFiles(repoRoot, base, commit);
+  const ownDeletions = new Set(Array.from(deletedFiles(repoRoot, base, tip)).filter((file) => !byBoth.has(file)));
+  return Array.from(lackedLines(repoRoot, base, tip, true)).some(([place, line]) => {
+    const file = place.slice(0, place.lastIndexOf('\0'));
+    const key = `${file}\0${line}`;
+    return !ownDeletions.has(file) && byCommit.has(place) && removed.has(key) && inLeader.has(key);
+  });
+}
+
+/** The lines that `to` added to `from` and `tip` still has where `to` has them, by the header line of the file. */
+function keptLines(repoRoot: string, from: string, to: string, tip: string): Array<[string, string]> {
+  const gone = lackedLines(repoRoot, to, tip);
+  return Array.from(lackedLines(repoRoot, to, from)).filter(([place]) => !gone.has(place))
+    .map(([place, line]) => [place.slice(0, place.lastIndexOf('\0')), line]);
+}
+
+/**
+ * Whether a line that `tip` still has is there by chance: it is among other lines that `tip` adds to the leader's version
+ * and the commits do not have, and the leader has the same line elsewhere, such as `return null;` in a new function.
+ */
+function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunks: string[][], leaderSha: string): boolean {
+  return hunks.filter((hunk) => hunk.includes(line)).every((hunk) => hunk.some((other) => !dropped.has(other)))
+    && hasLine(repoRoot, leaderSha, line);
+}
+
+/**
+ * Whether merging `tip` into the leader would add a line that this commit added, in the same place. One line is enough:
  * the worker can have kept a part of the commit where a later commit removed all of it. Lines without a letter or digit,
- * such as `}`, count only if the commit added no others. movesLinesOf() finds lines in other files, where one line can
- * match by chance.
+ * such as `}`, count only if the commit added no others. The same text in new code of the worker says nothing.
+ * movesLinesOf() finds lines in other places, where one line can match by chance.
  */
 export function keepsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
   const added = addedByFile(repoRoot, base, tip);
   const notInLeader = addedByFile(repoRoot, leaderSha, tip);
-  return Array.from(addedByFile(repoRoot, `${commit}^`, commit)).some(([file, hunks]) => {
-    const texts = hunks.flat().filter((line) => /[\p{L}\p{N}]/u.test(line));
-    const lines = new Set(texts.length > 0 ? texts : hunks.flat());
-    const missing = new Set(notInLeader.get(file)?.flat());
-    return (added.get(file) ?? []).flat().some((line) => lines.has(line) && missing.has(line));
-  });
-}
-
-/**
- * Whether the worker changed the place of a line that this commit added, even when the line's text is edited. Matching the
- * text alone misses an inherited line whose value the worker changed, which would bring the dropped addition back.
- */
-export function editsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  return Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).some((path) => {
-    const former = hunksOf(repoRoot, base, commit, path).filter((place) => place.added > 0);
-    if (former.length === 0) return false;
-    const mine = hunksOf(repoRoot, base, tip, path).filter((place) => place.added > 0);
-    if (!mine.some((hunk) => former.some((theirs) => samePlace(hunk, theirs)))) return false;
-    const workerAdded = Array.from(addedByFile(repoRoot, base, tip, 0, [path]).values()).flat(2);
-    const notInLeader = new Set(Array.from(addedByFile(repoRoot, leaderSha, tip, 0, [path]).values()).flat(2));
-    return workerAdded.some((line) => notInLeader.has(line));
-  });
+  const own = addedByFile(repoRoot, `${commit}^`, commit);
+  const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
+  return keptLines(repoRoot, `${commit}^`, commit, tip).some(([file, line]) => (
+    (word(line) || !own.get(file)?.flat().some(word))
+      && [added, notInLeader].every((lines) => lines.get(file)?.flat().includes(line))
+      && !isCommonLine(repoRoot, line, new Set(own.get(file)?.flat()), notInLeader.get(file)!, leaderSha)
+  ));
 }
 
 /** Where a hunk changes the old file: the lines from `start` up to `end`, which are equal for an insertion. */
-interface Place { start: number; end: number; added: number }
+interface Place { start: number; end: number; added: number; text: string }
 
 function hunksOf(repoRoot: string, from: string, to: string, path: string): Place[] {
-  const diff = git(
+  return parseHunks(git(
     repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames', '--no-ext-diff',
     '--no-textconv', '--no-color', from, to, '--', path,
-  ).toString('utf-8');
-  return Array.from(diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/gm), ([, line, removed = '1', added = '1']) => {
+  ).toString('utf-8'));
+}
+
+/** The same between two file contents, for a file that has another path on each side. */
+function blobHunksOf(repoRoot: string, from: string, to: string): Place[] {
+  return parseHunks(git(
+    repoRoot, 'diff', '--text', '--unified=0', '--inter-hunk-context=0', '--no-ext-diff', '--no-textconv', '--no-color', from, to,
+  ).toString('utf-8'));
+}
+
+function parseHunks(diff: string): Place[] {
+  return diff.split(/^(?=@@ -)/m).slice(1).map((hunk) => {
+    const [header, line, removed = '1', added = '1'] = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(hunk)!;
     // Git names the line before an insertion.
     const start = Number(line) + (removed === '0' ? 1 : 0);
-    return { start, end: start + Number(removed), added: Number(added) };
+    return { start, end: start + Number(removed), added: Number(added), text: hunk.slice(header.length) };
   });
 }
 
 /**
  * Whether the worker changed what the dropped commits had changed. Lines right next to each other are not the same place,
- * unless one side inserts there: that can be an edit of a line which the commits had added.
+ * unless the commits had more lines there: what the worker has there can be an edit of a line which they had added.
  */
 function samePlace(mine: Place, theirs: Place): boolean {
   if (mine.start < theirs.end && theirs.start < mine.end) return true;
   const touches = mine.start <= theirs.end && theirs.start <= mine.end;
-  return touches && (theirs.start === theirs.end || mine.added > mine.end - mine.start);
+  const grows = (place: Place): boolean => place.added > place.end - place.start;
+  return touches && (theirs.start === theirs.end || (grows(mine) && grows(theirs)));
+}
+
+const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$]+/gu));
+
+/**
+ * Whether `mine` has an edited form of a line that `theirs` adds: more than half of its words are the same, and one of
+ * them is not in the leader's file, which has only common words such as `const` in both. Equal lines are not edited.
+ */
+function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
+  const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
+  const lines = added(mine);
+  return added(theirs).filter((line) => !lines.includes(line)).map(wordsOf).some((words) => lines.map(wordsOf).some((own) => {
+    const shared = Array.from(words).filter((word) => own.has(word));
+    return shared.length * 2 > words.size && shared.some((word) => !known.has(word));
+  }));
+}
+
+/** Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. */
+function editsHunksOf(
+  repoRoot: string, leaderSha: string, tip: string, path: string, hunks: Place[], mine = hunksOf(repoRoot, leaderSha, tip, path),
+): boolean {
+  const pairs = mine.flatMap((own) => hunks.filter((theirs) => samePlace(own, theirs)).map((theirs) => [own, theirs] as const));
+  if (pairs.length === 0) return false;
+  const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
+  const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
+  // New work can be where the commits had only added lines, so its place alone says nothing.
+  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known));
+}
+
+/**
+ * Where the files of `commit` are in `tip` if its history renamed them. Each step is compared alone: a small file that was
+ * renamed and then edited has nothing in common with its first version. A squash leaves only the first and last version.
+ */
+function renamesSince(repoRoot: string, commit: string, tip: string): Map<string, string> {
+  const renames = new Map<string, string>();
+  for (const args of [['log', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
+    const fields = git(
+      repoRoot, args[0]!, '-M', '-l0', '--diff-filter=R', '--name-status', '-z', ...args.slice(1), '--',
+    ).toString('utf-8').split('\0').filter(Boolean);
+    const steps = new Map<string, string>();
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+      const [from, to] = [fields[i + 1]!, fields[i + 2]!];
+      const first = Array.from(steps).filter(([, path]) => path === from).map(([path]) => path);
+      for (const path of first.length > 0 ? first : [from]) steps.set(path, to);
+    }
+    for (const [from, to] of steps) if (!renames.has(from)) renames.set(from, to);
+  }
+  return renames;
+}
+
+/**
+ * Whether `tip` differs from the leader in the place that this commit had changed, where a later commit up to `formerTip`
+ * undid it. The worker can have kept an edited form of the change, which no comparison of lines finds. What differs
+ * between the leader and `formerTip` as well is newer leader work and not a change of the commit. A file that the worker
+ * renamed is compared under its new name.
+ */
+export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string, leaderSha: string, tip: string): boolean {
+  const edited = changedPaths(repoRoot, leaderSha, tip);
+  const undoneIn = (path: string): Place[] => {
+    const newer = new Set(hunksOf(repoRoot, leaderSha, formerTip, path).map(({ start, text }) => `${start} ${text}`));
+    return hunksOf(repoRoot, leaderSha, commit, path).filter(({ start, text }) => !newer.has(`${start} ${text}`));
+  };
+  let renames: Map<string, string> | undefined;
+  return Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).some((path) => {
+    const own = edited.get(path);
+    if (own && own.to.mode !== NO_FILE) {
+      const undone = undoneIn(path);
+      return undone.length > 0 && editsHunksOf(repoRoot, leaderSha, tip, path, undone);
+    }
+    // The path is the same as on the leader, or gone. A file that both lack can still be in the worker under another name.
+    renames ??= renamesSince(repoRoot, commit, tip);
+    const renamed = renames.get(path);
+    const target = renamed === undefined ? undefined : edited.get(renamed);
+    if (!target || target.to.mode === NO_FILE || (!own && hasPath(repoRoot, leaderSha, path))) return false;
+    const undone = undoneIn(path);
+    return undone.length > 0 && editsHunksOf(repoRoot, leaderSha, tip, path, undone, own
+      ? blobHunksOf(repoRoot, own.from.sha, target.to.sha) : hunksOf(repoRoot, leaderSha, tip, renamed!));
+  });
+}
+
+/**
+ * Whether `tip` adds, in or right next to the place that `formerTip` had changed, an edited form of a line that `formerTip`
+ * added there: an edited copy of a dropped line beside the leader's later version of it.
+ */
+function addsEditedCopy(repoRoot: string, formerTip: string, base: string, tip: string, path: string): boolean {
+  const pairs = hunksOf(repoRoot, base, tip, path).flatMap((mine) => hunksOf(repoRoot, base, formerTip, path)
+    .filter((theirs) => mine.start <= theirs.end && theirs.start <= mine.end).map((theirs) => [mine, theirs] as const));
+  if (pairs.length === 0) return false;
+  const { mode, sha } = changedPaths(repoRoot, base, tip).get(path)!.from;
+  const known = wordsOf(/^100/.test(mode) ? git(repoRoot, 'cat-file', 'blob', sha).toString('utf-8') : '');
+  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known));
 }
 
 /** So many paths in conflict are not compared line by line: Git takes them as arguments, which have a limited size. */
@@ -327,19 +488,20 @@ export function tookVersionOf(repoRoot: string, commits: string[], formerTip: st
     ?? remergePaths(repoRoot, formerTip, base, tip, ignored);
   if (altered) return false;
   if (ignored.size === 0 && conflicts.length === 0) return true;
-  const dropped = new Set([...commits.map((commit) => [`${commit}^`, commit]), [base, formerTip]].flatMap(([from, to]) => {
-    const added = addedLines(repoRoot, from!, to!).flat(2);
-    return added.some(isTelling) ? added.filter(isTelling) : added;
-  }));
-  if (addedLines(repoRoot, base, tip).flat(2).some((line) => dropped.has(line))) return false;
+  const added = addedByFile(repoRoot, base, tip);
+  if ([...commits.map((commit) => [`${commit}^`, commit]), [base, formerTip]].some(([from, to]) => {
+    const lines = addedLines(repoRoot, from!, to!).flat(2);
+    const counts = lines.some(isTelling) ? isTelling : (): boolean => true;
+    return keptLines(repoRoot, from!, to!, tip).some(([file, line]) => (
+      counts(line) && added.get(file)?.flat().includes(line) && !isCommonLine(repoRoot, line, new Set(lines), added.get(file)!, base)
+    ));
+  })) return false;
   if (conflicts.length === 0) return true;
   if (conflicts.length > MAX_COMPARED_PATHS || driverSettles(repoRoot, conflicts, tip)) return false;
   const changes = changedPaths(repoRoot, base, tip);
   if (conflicts.some((path) => changes.get(path)?.from.mode !== changes.get(path)?.to.mode)) return false;
-  if (conflicts.some((path) => {
-    const former = hunksOf(repoRoot, base, formerTip, path);
-    return hunksOf(repoRoot, base, tip, path).some((mine) => former.some((theirs) => samePlace(mine, theirs)));
-  })) return false;
+  if (conflicts.some((path) => editsHunksOf(repoRoot, base, tip, path, hunksOf(repoRoot, base, formerTip, path))
+    || addsEditedCopy(repoRoot, formerTip, base, tip, path))) return false;
   const lines = (from: string, to: string): string[] => Array.from(addedByFile(repoRoot, from, to, 0, conflicts).values()).flat(2);
   const lacks = new Set(lines(tip, base));
   return !lines(formerTip, base).some((line) => lacks.has(line));
