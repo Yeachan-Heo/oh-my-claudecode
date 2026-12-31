@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -71,6 +71,48 @@ async function writeRaw(text: string): Promise<void> {
 function sizedJson(bytes: number): string {
   const empty = JSON.stringify(record({ turn_id: '' }));
   return JSON.stringify(record({ turn_id: 'x'.repeat(bytes - Buffer.byteLength(empty)) }));
+}
+
+const MTIME = NOW - 5 * 60_000;
+
+function rolloutPath(): string {
+  return join(cwd, 'sessions', 'rollout-2026-12-31T05-00-00-session-1.jsonl');
+}
+
+/** Writes the rollout and dates its file five minutes back, so the file's mtime is fixed and never ahead of NOW. */
+async function writeRollout(lines: string[]): Promise<void> {
+  await mkdir(dirname(rolloutPath()), { recursive: true });
+  await writeFile(rolloutPath(), `${lines.join('\n')}\n`);
+  await utimes(rolloutPath(), new Date(MTIME), new Date(MTIME));
+}
+
+/** One rollout line: an event_msg record stamped `offsetMs` from NOW. */
+function eventLine(offsetMs: number, payload: Record<string, unknown>): string {
+  return JSON.stringify({ timestamp: iso(offsetMs), type: 'event_msg', payload });
+}
+
+/** Seventeen records of about 64 KiB, which together push every earlier record out of the last 1 MiB. */
+function bulkLines(offsetMs: number): string[] {
+  const payload = { text: 'x'.repeat(64 * 1024) };
+  return Array.from({ length: 17 }, () => JSON.stringify({ timestamp: iso(offsetMs), type: 'response_item', payload }));
+}
+
+/** The worker's recorded conversation, pointing at the rollout unless overridden. */
+async function writeConversation(overrides: Record<string, unknown> = {}): Promise<void> {
+  const file = absPath(cwd, `${TeamPaths.workerDir(TEAM, WORKER)}/provider-session.json`);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({
+    schema_version: 1,
+    provider: 'codex',
+    session_id: 'session-1',
+    transcript_path: rolloutPath(),
+    cwd,
+    launch_attempt_id: ATTEMPT,
+    host_pid: null,
+    source: 'hook',
+    recorded_at: iso(0),
+    ...overrides,
+  }));
 }
 
 describe('TeamPaths.providerState', () => {
@@ -173,6 +215,255 @@ describe('readProviderState', () => {
   });
 });
 
+describe('readProviderState with the Codex rollout of the conversation', () => {
+  it('reads a started turn as working, from the rollout alone', async () => {
+    await writeRollout([eventLine(0, { type: 'task_started', turn_id: 't1' })]);
+    await writeConversation();
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toStrictEqual({
+      schema_version: 1,
+      provider: 'codex',
+      source: 'rollout',
+      launch_attempt_id: ATTEMPT,
+      state: 'working',
+      turn_id: 't1',
+      updated_at: iso(0),
+      transcript_path: rolloutPath(),
+    });
+  });
+
+  it('reads a completed turn as idle', async () => {
+    await writeRollout([
+      eventLine(0, { type: 'task_started', turn_id: 't1' }),
+      eventLine(1000, { type: 'task_complete', turn_id: 't1' }),
+    ]);
+    await writeConversation();
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      source: 'rollout',
+      state: 'idle',
+      turn_id: 't1',
+      updated_at: iso(1000),
+    });
+  });
+
+  it('reads a turn that ends with an error as failed, with the named reason', async () => {
+    await writeRollout([
+      eventLine(0, { type: 'task_started', turn_id: 't1' }),
+      eventLine(1000, { type: 'task_complete', turn_id: 't1', error: { codex_error_info: 'usage_limit_exceeded' } }),
+    ]);
+    await writeConversation();
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      source: 'rollout',
+      state: 'failed',
+      reason: 'usage_limit_exceeded',
+      turn_id: 't1',
+    });
+  });
+
+  it('names a failed turn after the key of its error object, and falls back to provider_error', async () => {
+    await writeRollout([eventLine(0, { type: 'task_complete', turn_id: 't1', error: { codex_error_info: { usage_limit_exceeded: {} } } })]);
+    await writeConversation();
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      state: 'failed',
+      reason: 'usage_limit_exceeded',
+    });
+
+    await writeRollout([eventLine(0, { type: 'task_complete', turn_id: 't1', error: { codex_error_info: 'Not A Reason' } })]);
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      state: 'failed',
+      reason: 'provider_error',
+    });
+  });
+
+  it('reads an interrupted turn as idle with reason interrupted', async () => {
+    await writeRollout([
+      eventLine(0, { type: 'task_started', turn_id: 't1' }),
+      eventLine(1000, { type: 'turn_aborted', turn_id: 't1', reason: 'interrupted' }),
+    ]);
+    await writeConversation();
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      state: 'idle',
+      reason: 'interrupted',
+      turn_id: 't1',
+    });
+  });
+
+  it('reads a turn of more than 1 MiB of later records as working, without a turn id', async () => {
+    await writeRollout([eventLine(0, { type: 'task_started', turn_id: 't1' }), ...bulkLines(500)]);
+    await writeConversation();
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toStrictEqual({
+      schema_version: 1,
+      provider: 'codex',
+      source: 'rollout',
+      launch_attempt_id: ATTEMPT,
+      state: 'working',
+      updated_at: iso(500),
+      transcript_path: rolloutPath(),
+    });
+  });
+
+  it('reads the error that ends a turn started before the last 1 MiB as failed, with that turn id', async () => {
+    await writeRollout([
+      eventLine(0, { type: 'task_started', turn_id: 't1' }),
+      ...bulkLines(500),
+      eventLine(1000, { type: 'task_complete', turn_id: 't1', error: { codex_error_info: 'usage_limit_exceeded' } }),
+    ]);
+    await writeConversation();
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      state: 'failed',
+      reason: 'usage_limit_exceeded',
+      turn_id: 't1',
+      updated_at: iso(1000),
+    });
+  });
+
+  it('reads the same ending without an error as idle, with no reason', async () => {
+    await writeRollout([
+      eventLine(0, { type: 'task_started', turn_id: 't1' }),
+      ...bulkLines(500),
+      eventLine(1000, { type: 'task_complete', turn_id: 't1' }),
+    ]);
+    await writeConversation();
+
+    const result = await readProviderState(TEAM, WORKER, cwd, ATTEMPT);
+    expect(result).toMatchObject({ state: 'idle', turn_id: 't1' });
+    expect(result).not.toHaveProperty('reason');
+  });
+
+  it('dates a rollout with no readable record by the file mtime', async () => {
+    const oneLine = JSON.stringify({ timestamp: iso(0), type: 'response_item', payload: 'x'.repeat(1024 * 1024 + 1) });
+    await writeRollout([oneLine]);
+    await writeConversation();
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toStrictEqual({
+      schema_version: 1,
+      provider: 'codex',
+      source: 'rollout',
+      launch_attempt_id: ATTEMPT,
+      state: 'working',
+      updated_at: new Date(MTIME).toISOString(),
+      transcript_path: rolloutPath(),
+    });
+  });
+
+  it('refuses a rollout time more than 60 s ahead, and accepts one exactly 60 s ahead', async () => {
+    await writeConversation();
+    await writeRollout([eventLine(60_000, { type: 'task_started', turn_id: 't1' })]);
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.not.toBeNull();
+
+    await writeRollout([eventLine(60_001, { type: 'task_started', turn_id: 't1' })]);
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toBeNull();
+  });
+
+  it('reads no rollout of another launch attempt', async () => {
+    await writeRollout([eventLine(0, { type: 'task_started', turn_id: 't1' })]);
+    await writeConversation({ launch_attempt_id: 'attempt-b' });
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toBeNull();
+  });
+
+  it('reads no file whose name is not a rollout', async () => {
+    const sessionFile = join(cwd, 'sessions', 'session-1.jsonl');
+    await mkdir(dirname(sessionFile), { recursive: true });
+    await writeFile(sessionFile, `${eventLine(0, { type: 'task_started', turn_id: 't1' })}\n`);
+    await writeConversation({ transcript_path: sessionFile });
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toBeNull();
+  });
+});
+
+describe('readProviderState with a hook record and the rollout of the same worker', () => {
+  it('ends a working hook turn with the rollout error of that turn, and leaves the hook file as it was', async () => {
+    writeProviderStateSync(statePath(), record({ state: 'working', turn_id: 't1', transcript_path: rolloutPath() }));
+    await writeRollout([
+      eventLine(0, { type: 'task_started', turn_id: 't1' }),
+      eventLine(1000, { type: 'task_complete', turn_id: 't1', error: { codex_error_info: 'usage_limit_exceeded' } }),
+    ]);
+    const before = await readFile(statePath(), 'utf8');
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      source: 'rollout',
+      state: 'failed',
+      reason: 'usage_limit_exceeded',
+      turn_id: 't1',
+    });
+    await expect(readFile(statePath(), 'utf8')).resolves.toBe(before);
+  });
+
+  it('keeps the hook record when the rollout ends an earlier turn', async () => {
+    const stored = record({ state: 'working', turn_id: 't1', transcript_path: rolloutPath(), updated_at: iso(2000) });
+    writeProviderStateSync(statePath(), stored);
+    await writeRollout([
+      eventLine(0, { type: 'task_started', turn_id: 't0' }),
+      eventLine(1000, { type: 'task_complete', turn_id: 't0', error: { codex_error_info: 'usage_limit_exceeded' } }),
+    ]);
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toStrictEqual(stored);
+  });
+
+  it('dates a working hook turn that the rollout still shows running by the newer time, so it is not dropped as stale', async () => {
+    writeProviderStateSync(
+      statePath(),
+      record({ state: 'working', turn_id: 't1', transcript_path: rolloutPath(), updated_at: iso(-PROVIDER_STATE_STALE_MS - 1000) }),
+    );
+    await writeRollout([eventLine(-1000, { type: 'task_started', turn_id: 't1' })]);
+
+    const result = await readProviderState(TEAM, WORKER, cwd, ATTEMPT);
+
+    expect(result).toMatchObject({ source: 'hook', state: 'working', updated_at: iso(-1000) });
+    expect(reconcileWithPane(result, { busy: false, idle: true, choiceOpen: false }, NOW)).not.toBeNull();
+  });
+
+  it('takes a rollout end without a turn id as the end of the hook turn', async () => {
+    writeProviderStateSync(statePath(), record({ state: 'working', turn_id: 't1', transcript_path: rolloutPath(), updated_at: iso(-1000) }));
+    await writeRollout([eventLine(0, { type: 'task_complete' })]);
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      source: 'rollout',
+      state: 'idle',
+      updated_at: iso(0),
+    });
+  });
+
+  it('takes a newer turn of the rollout over an older hook turn', async () => {
+    writeProviderStateSync(statePath(), record({ state: 'idle', turn_id: 't1', transcript_path: rolloutPath(), updated_at: iso(-5000) }));
+    await writeRollout([eventLine(-1000, { type: 'task_started', turn_id: 't2' })]);
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      source: 'rollout',
+      state: 'working',
+      turn_id: 't2',
+      updated_at: iso(-1000),
+    });
+  });
+
+  it('keeps a hook turn the rollout still runs, when its idle record was replaced by a working one', async () => {
+    writeProviderStateSync(statePath(), record({ state: 'idle', turn_id: 't1', transcript_path: rolloutPath(), updated_at: iso(-60_000) }));
+    writeProviderStateSync(statePath(), record({ state: 'working', turn_id: 't1', transcript_path: rolloutPath(), updated_at: iso(-30_000) }));
+    await writeRollout([eventLine(-20_000, { type: 'task_started', turn_id: 't1' })]);
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({
+      source: 'hook',
+      state: 'working',
+      turn_id: 't1',
+      updated_at: iso(-20_000),
+    });
+  });
+
+  it('returns a hook record of another provider as it is, without reading its rollout', async () => {
+    const stored = record({ provider: 'claude', state: 'working', transcript_path: rolloutPath() });
+    writeProviderStateSync(statePath(), stored);
+    await writeRollout([eventLine(1000, { type: 'task_complete', turn_id: 't1' })]);
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toStrictEqual(stored);
+  });
+});
+
 describe('reconcileWithPane', () => {
   const idlePane = { busy: false, idle: true, choiceOpen: false };
   const busyPane = { busy: true, idle: false, choiceOpen: false };
@@ -247,6 +538,10 @@ describe('reconcileWithPane', () => {
     const old = record({ updated_at: stale });
 
     expect(reconcileWithPane(old, busyPane, NOW)).toBe(old);
+  });
+
+  it('drops a stale working rollout record on an idle screen, as it does a hook record', () => {
+    expect(reconcileWithPane(record({ source: 'rollout', updated_at: stale }), idlePane, NOW)).toBeNull();
   });
 
   it.each(['idle', 'failed'] as const)('keeps a %s record unchanged on an idle screen', (state) => {

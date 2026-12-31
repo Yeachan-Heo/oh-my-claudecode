@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { canonicalizeTeamConfigWorkers } from '../worker-canonicalization.js';
 import { awaitWorkerLaunchAcknowledgement, prepareWorkerLaunchAttempt } from '../worker-launch-ack.js';
@@ -1107,6 +1108,34 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       };
     }
 
+    // The Codex rollout of the launch attempt, in the home of the worker: HOME, which the test sets to the cwd. Each
+    // payload becomes an event_msg record after the first user message, which carries the launch marker.
+    async function writeCodexRollout(payloads: Array<Record<string, unknown>>): Promise<void> {
+      const startedPath = absPath(cwd, TeamPaths.workerLaunchStarted('demo-team', 'worker-1', PROVIDER_ATTEMPT_ID));
+      await mkdir(dirname(startedPath), { recursive: true });
+      await writeFile(startedPath, JSON.stringify({
+        attempt_id: PROVIDER_ATTEMPT_ID,
+        written_at: new Date(Date.now() - 60_000).toISOString(),
+      }), 'utf8');
+      const dir = join(cwd, '.codex', 'sessions', '2026', '12', '31');
+      await mkdir(dir, { recursive: true });
+      const now = new Date().toISOString();
+      const records = [
+        { type: 'session_meta', payload: { id: 'codex-provider', cwd, timestamp: now } },
+        {
+          type: 'event_msg',
+          timestamp: now,
+          payload: { type: 'user_message', message: `[launch:${PROVIDER_ATTEMPT_ID.slice(0, 12)}] Demo task` },
+        },
+        ...payloads.map((payload) => ({ type: 'event_msg', timestamp: now, payload })),
+      ];
+      await writeFile(
+        join(dir, 'rollout-2026-12-31T04-00-00-provider.jsonl'),
+        records.map((record) => JSON.stringify(record)).join('\n') + '\n',
+        'utf8',
+      );
+    }
+
     // One Codex worker with a launch attempt and, when given, its provider state file.
     async function monitorCodexWorker(
       prefix: string,
@@ -1116,6 +1145,10 @@ describe('monitorTeamV2 pane-based stall inference', () => {
         taskStatus?: 'pending' | 'in_progress';
         assignedTasks?: string[];
         withoutPane?: boolean;
+        /** The worker's launch env: a known home, even when empty. Without it the worker has no known Codex home. */
+        launchEnv?: Record<string, string>;
+        /** Event payloads of a rollout the worker's conversation lives in; the monitor records it in the background. */
+        rollout?: Array<Record<string, unknown>>;
       } = {},
     ) {
       cwd = await mkdtemp(join(tmpdir(), prefix));
@@ -1126,6 +1159,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       const worker: Record<string, unknown> = { ...config.workers[0], launch_attempt_id: PROVIDER_ATTEMPT_ID };
       if (options.assignedTasks) worker.assigned_tasks = options.assignedTasks;
       if (options.withoutPane) delete worker.pane_id;
+      if (options.launchEnv) worker.launch_env = options.launchEnv;
       config.workers[0] = worker;
       await writeFile(configPath, JSON.stringify(config), 'utf8');
       if (options.state) {
@@ -1134,7 +1168,13 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
         { stdout: args[0] === 'capture-pane' ? capture : '', stderr: '' }
       ));
+      if (options.rollout) await writeCodexRollout(options.rollout);
       const { monitorTeamV2 } = await import('../runtime-v2.js');
+      if (!options.rollout) return monitorTeamV2('demo-team', cwd);
+      // The lookup of the rollout runs in the background: the first cycle starts it, a later cycle reads its record.
+      await monitorTeamV2('demo-team', cwd);
+      const recordPath = absPath(cwd, `${TeamPaths.workerDir('demo-team', 'worker-1')}/provider-session.json`);
+      await vi.waitFor(() => expect(existsSync(recordPath)).toBe(true));
       return monitorTeamV2('demo-team', cwd);
     }
 
@@ -1256,6 +1296,58 @@ describe('monitorTeamV2 pane-based stall inference', () => {
 
       expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
       expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+    });
+
+    it('reports a failed turn that only the rollout records, with no hook', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-rollout-failed-', '› \n', {
+        launchEnv: {},
+        rollout: [
+          { type: 'task_started', turn_id: 'turn-1' },
+          { type: 'task_complete', turn_id: 'turn-1', error: { codex_error_info: 'usage_limit_exceeded' } },
+        ],
+      });
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({
+        state: 'failed',
+        reason: 'usage_limit_exceeded',
+        source: 'rollout',
+      });
+      expect(snapshot?.recommendations).toContain(
+        'Investigate worker-1: the last codex turn failed (usage_limit_exceeded)',
+      );
+    });
+
+    it('reports a choice dialog over a turn the rollout shows as running, with no hook', async () => {
+      const snapshot = await monitorCodexWorker(
+        'omc-runtime-v2-provider-rollout-choice-',
+        '› 1. Yes, proceed\n  2. No, cancel\n',
+        { launchEnv: {}, rollout: [{ type: 'task_started', turn_id: 'turn-2' }] },
+      );
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({
+        state: 'waiting',
+        reason: 'choice_dialog',
+        source: 'rollout',
+      });
+      expect(snapshot?.nonReportingWorkers).toEqual([]);
+    });
+
+    it('finds the rollout in the home the worker launched with, not the leader home', async () => {
+      const savedCodexHome = process.env.CODEX_HOME;
+      const leaderHome = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-leader-codex-'));
+      process.env.CODEX_HOME = leaderHome;
+      try {
+        const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-launch-home-', '› \n', {
+          launchEnv: {},
+          rollout: [{ type: 'task_started', turn_id: 'turn-3' }],
+        });
+
+        expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'working', source: 'rollout' });
+      } finally {
+        if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = savedCodexHome;
+        await rm(leaderHome, { recursive: true, force: true });
+      }
     });
 
     it('gives a worker without a pane no provider state', async () => {
