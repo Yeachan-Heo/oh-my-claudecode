@@ -274,11 +274,14 @@ describe('dropped leader commits that a worker still has', () => {
       ['takes the line out and edits a line far from it', 'none', false, true],
       ['takes a replaced line back and edits the next line', 'next', false, true],
       ['has a new function where the dropped one was', 'function', false, true],
+      ['keeps an edited form of an added list entry', 'entry', false, false],
+      ['keeps edited forms of two added list entries', 'entries', false, false],
+      ['takes the list entry out and keeps its own one beside it', 'ownEntry', false, true],
     ])('when the leader drops a change together with its undo, handles a worker that %s', async (_name, how, squash, expected) => {
       const cwd = fixture.workers[0]!.worktreePath;
       const lines = Array.from({ length: 12 }, (_, i) => (i === 5 ? '' : `const line${i} = ${i};`));
       const body = (edits: Record<number, string[]> = {}): string => `${lines.flatMap((line, i) => edits[i] ?? [line]).join('\n')}\n`;
-      const [dropped, mine] = ({
+      const [dropped, mine, earlier] = ({
         added: [body({ 3: ['const limit = 100;', lines[3]!] }), body({ 3: ['const limit = 250;', lines[3]!] })],
         blank: [body({ 5: [] }), body({ 5: [], 6: ['const line6 = 60;'] })],
         replaced: [body({ 3: ['const line3 = 30;'] }), body({ 3: ['const line3 = 33;'] })],
@@ -288,7 +291,12 @@ describe('dropped leader commits that a worker still has', () => {
           body({ 11: [lines[11]!, 'function mine() {', '  work();', '  return null;', '}'] }),
         ],
         next: [body({ 3: ['const line3 = 30;'] }), body({ 4: ['const line4 = 40;'] })],
-      } as Record<string, [string, string]>)[how]!;
+        entry: [body({ 3: ['- fast', lines[3]!] }), body({ 3: ['- slow', lines[3]!] })],
+        entries: [body({ 3: ['- fast', '- cheap', lines[3]!] }), body({ 3: ['- slow', '- costly', lines[3]!] })],
+        ownEntry: [
+          body({ 3: ['- fast', lines[3]!] }), body({ 3: ['- lint', lines[3]!] }), body({ 3: ['- fast', '- lint', lines[3]!] }),
+        ],
+      } as Record<string, [string, string, string?]>)[how]!;
       commit(config.repoRoot, 'common.ts', 'function common() {\n  return null;\n}\n');
       commit(config.repoRoot, 'x.ts', body());
       git(cwd, 'reset', '--hard', config.leaderBranch);
@@ -299,7 +307,10 @@ describe('dropped leader commits that a worker still has', () => {
       commit(cwd, 'newer.txt', 'newer work\n');
       commit(config.repoRoot, 'x.ts', body());
       const other = extra ? commit(config.repoRoot, 'extra.txt', 'another dropped commit\n') : undefined;
-      git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
+      if (earlier) {
+        commit(cwd, 'x.ts', earlier);
+        expect(() => git(cwd, 'merge', '--no-edit', config.leaderBranch)).toThrow(); // Its own entry is right next to the removed one.
+      } else git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
       writeFileSync(join(cwd, 'x.ts'), mine);
       git(cwd, 'commit', '--no-edit', '-a');
       if (squash) {
