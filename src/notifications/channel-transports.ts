@@ -104,12 +104,18 @@ async function fetchCall(request: HttpRequest): Promise<HttpResponse> {
   } catch (error) {
     throw new SendNetworkError(error instanceof Error ? error.message : String(error), networkRetry(error));
   }
+  let body: string;
   try {
-    return { status: response.status, body: await response.text(), retryAfter: response.headers?.get('retry-after') ?? undefined };
+    body = await response.text();
   } catch (error) {
-    // The platform answered the request, so the message may already be in the chat.
-    throw new SendNetworkError(error instanceof Error ? error.message : String(error), { delivered: 'unknown' });
+    // The platform accepted the request, so the message may already be in the chat.
+    if (response.status >= 200 && response.status < 300) {
+      throw new SendNetworkError(error instanceof Error ? error.message : String(error), { delivered: 'unknown' });
+    }
+    // The status alone says whether a refused request may be repeated.
+    body = '';
   }
+  return { status: response.status, body, retryAfter: response.headers?.get('retry-after') ?? undefined };
 }
 
 /** Retry hint for a body that did not parse: a successful status may already have accepted the request. */
@@ -205,7 +211,11 @@ export function discordDestination(config: { botToken: string; channelId: string
     textLimit: DISCORD_TEXT_LIMIT,
     async sendText(text) {
       const response = await send('POST', `${base}/messages`, { content: maskChatText(text), allowed_mentions: { parse: [] } });
-      return String((JSON.parse(response.body) as { id: string }).id);
+      try {
+        return String((JSON.parse(response.body) as { id: string }).id);
+      } catch {
+        throw new ChannelApiError(`discord POST: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
+      }
     },
     async editText(messageId, text) {
       await send('PATCH', `${base}/messages/${messageId}`, { content: maskChatText(text), allowed_mentions: { parse: [] } });

@@ -850,7 +850,25 @@ describe('channel transport failure hints', () => {
     expect((failure as SendNetworkError).retry).toEqual({ delivered: 'unknown' });
   });
 
-  it('marks a malformed 200 answer from Telegram or Slack as possibly delivered', async () => {
+  it.each([[400, undefined], [429, { delivered: 'no', afterMs: 2000 }], [500, { delivered: 'unknown', afterMs: 2000 }]] as const)(
+    'takes the hint of a %i answer from its status when the body cannot be read',
+    async (status, retry) => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        status,
+        headers: new Headers({ 'retry-after': '2' }),
+        text: async () => { throw new DOMException('timed out', 'TimeoutError'); },
+      }));
+
+      const failure = await discordDestination({ botToken: 'B', channelId: '1' }, defaultChannelHttp)
+        .sendText('hi', false)
+        .then(() => undefined, (error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(ChannelApiError);
+      expect((failure as ChannelApiError).retry).toEqual(retry);
+    },
+  );
+
+  it('marks a malformed 200 answer from Telegram, Slack or Discord as possibly delivered', async () => {
     const malformed = async (): Promise<HttpResponse> => ({ status: 200, body: '{"ok":true' });
     const telegram = await telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, malformed)
       .sendText('hi', false)
@@ -863,6 +881,12 @@ describe('channel transport failure hints', () => {
       .then(() => undefined, (error: unknown) => error);
     expect(slack).toBeInstanceOf(ChannelApiError);
     expect((slack as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
+
+    const discord = await discordDestination({ botToken: 'B', channelId: '1' }, malformed)
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+    expect(discord).toBeInstanceOf(ChannelApiError);
+    expect((discord as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
   });
 
   it('keeps a malformed 400 answer as a permanent refusal', async () => {

@@ -173,7 +173,7 @@ describe("relay send through the configured adapter", () => {
     );
 
     const first = await sendConfiguredRelay(payload());
-    expect(first).toEqual({ platform: RELAY_PLATFORM_ID, success: false, error: expect.stringContaining("queued for retry") });
+    expect(first).toEqual({ platform: RELAY_PLATFORM_ID, success: false, error: expect.stringContaining("queued for retry"), queued: true });
     expect(outboxStatus().queued).toBe(1);
     // The queued copy names its session, so a drain can drop it once that session is off-record.
     const queue = join(outboxRoot(), readdirSync(outboxRoot()).filter((name) => name.endsWith(".json"))[0]);
