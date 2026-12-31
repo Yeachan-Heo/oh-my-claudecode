@@ -43,6 +43,9 @@ const logTrackRecordFailure = createSwallowedErrorLogger(
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
 
+/** Lease a claim gets when its worker asks the leader a question and waits for the answer. */
+export const TEAM_QUESTION_LEASE_MS = 24 * 60 * 60 * 1000;
+
 /** Upper bound for OMC_TEAM_TASK_LEASE_MS. */
 const TASK_LEASE_CAP_MS = 4 * 60 * 60 * 1000;
 
@@ -514,17 +517,24 @@ export async function releaseTaskClaim(
 type RenewTaskClaimDeps = ClaimTaskDeps;
 
 /**
- * Extends the lease of a live claim so a worker on a long-running task can
- * still complete, release, or checkpoint it after the original 15-minute
- * window. Fencing is preserved: an expired lease is never renewed (dead-worker
- * recovery owns it), the claim token and owner must match, and a task with a
- * recovery reservation is never renewed. An adopted claim is renewed like any
- * other: adoption issues a new token, so the old attempt cannot renew it.
+ * A renewal or question extension never shortens the lease: the later of the
+ * current end and now + window wins. Otherwise a routine renewal would cut a
+ * 24 h question lease back to 15 minutes.
  */
-export async function renewTaskClaim(
+function extendedLeaseUntil(currentLeasedUntil: string, windowMs: number): string {
+  return new Date(Math.max(Date.parse(currentLeasedUntil), Date.now() + windowMs)).toISOString();
+}
+
+/**
+ * Shared fencing for extending a live claim. When claimToken is given it must
+ * match the stored token; when it is undefined the stored claim is trusted as
+ * long as its owner is workerName. Refusals leave the task untouched.
+ */
+async function extendLiveClaim(
   taskId: string,
-  claimToken: string,
   workerName: string,
+  claimToken: string | undefined,
+  windowMs: number,
   deps: RenewTaskClaimDeps,
 ): Promise<RenewTaskClaimResult> {
   const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
@@ -532,8 +542,8 @@ export async function renewTaskClaim(
     if (!current) return { ok: false as const, error: 'task_not_found' as const };
 
     // Dead-worker recovery commits active_recovery before it reserves the task, so a
-    // delayed renewal from the old attempt must not move the lease the saga will requeue.
-    // Read under the claim lock: the reservation write needs the same lock, so a renewal
+    // delayed extension from the old attempt must not move the lease the saga will requeue.
+    // Read under the claim lock: the reservation write needs the same lock, so an extension
     // either finishes before recovery touches the task or sees the marker.
     const teamConfig = await deps.readTeamConfig(deps.teamName, deps.cwd);
     if (teamConfig?.active_recovery?.worker_name === workerName) {
@@ -545,7 +555,8 @@ export async function renewTaskClaim(
     if (v.status !== 'in_progress') return { ok: false as const, error: 'invalid_transition' as const };
     if (v.recovery_reservation) return { ok: false as const, error: 'claim_conflict' as const };
 
-    if (!v.owner || !hasValidLease(v.claim) || v.claim.owner !== v.owner || v.claim.owner !== workerName || v.claim.token !== claimToken) {
+    if (!v.owner || !hasValidLease(v.claim) || v.claim.owner !== v.owner || v.claim.owner !== workerName
+      || (claimToken !== undefined && v.claim.token !== claimToken)) {
       return { ok: false as const, error: 'claim_conflict' as const };
     }
     if (Date.parse(v.claim.leased_until) <= Date.now()) return { ok: false as const, error: 'lease_expired' as const };
@@ -554,7 +565,7 @@ export async function renewTaskClaim(
       ...v,
       claim: {
         ...v.claim,
-        leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
+        leased_until: extendedLeaseUntil(v.claim.leased_until, windowMs),
       },
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -563,6 +574,38 @@ export async function renewTaskClaim(
 
   if (!lock.ok) return { ok: false, error: 'claim_conflict' };
   return lock.value;
+}
+
+/**
+ * Extends the lease of a live claim so a worker on a long-running task can
+ * still complete, release, or checkpoint it after the original 15-minute
+ * window. Fencing is preserved: an expired lease is never renewed (dead-worker
+ * recovery owns it), the claim token and owner must match, and a task with a
+ * recovery reservation is never renewed. An adopted claim is renewed like any
+ * other: adoption issues a new token, so the old attempt cannot renew it.
+ * The lease never shrinks: a renewal keeps a longer end set by a question.
+ */
+export async function renewTaskClaim(
+  taskId: string,
+  claimToken: string,
+  workerName: string,
+  deps: RenewTaskClaimDeps,
+): Promise<RenewTaskClaimResult> {
+  return extendLiveClaim(taskId, workerName, claimToken, deps.leaseMs ?? taskLeaseMs(), deps);
+}
+
+/**
+ * Gives a live claim the question lease while its worker waits for the leader's
+ * answer. Same refusals as renewTaskClaim, except the token is not supplied by the
+ * caller: the claim read under the lock is the one extended, so an adopted claim
+ * qualifies too.
+ */
+export async function extendClaimForQuestion(
+  taskId: string,
+  workerName: string,
+  deps: RenewTaskClaimDeps,
+): Promise<RenewTaskClaimResult> {
+  return extendLiveClaim(taskId, workerName, undefined, TEAM_QUESTION_LEASE_MS, deps);
 }
 
 export async function listTasks(

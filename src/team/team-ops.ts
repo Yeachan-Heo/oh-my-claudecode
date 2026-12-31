@@ -51,6 +51,7 @@ import type {
   WorkerHeartbeat,
   TeamEvent,
   TeamMailboxMessage,
+  TeamMessageKind,
   TeamMailbox,
   TaskApprovalRecord,
   ClaimTaskResult,
@@ -74,6 +75,7 @@ import type {
   RecoverDeadWorkerV2Result,
   RecoverDeadWorkerV2Warning,
 } from './types.js';
+import { TEAM_MESSAGE_KINDS } from './types.js';
 
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
@@ -83,6 +85,7 @@ import {
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
   renewTaskClaim as renewTaskClaimImpl,
+  extendClaimForQuestion as extendClaimForQuestionImpl,
   listTasks as listTasksImpl,
   createTaskRecord,
   validateTaskDependencies,
@@ -1008,14 +1011,8 @@ export async function teamReleaseTaskClaim(
   });
 }
 
-export async function teamRenewTaskClaim(
-  teamName: string,
-  taskId: string,
-  claimToken: string,
-  workerName: string,
-  cwd: string,
-): Promise<RenewTaskClaimResult> {
-  return renewTaskClaimImpl(taskId, claimToken, workerName, {
+function claimExtensionDeps(teamName: string, cwd: string) {
+  return {
     teamName,
     cwd,
     readTask: teamReadTask,
@@ -1025,7 +1022,30 @@ export async function teamRenewTaskClaim(
     isTerminalTaskStatus: isTerminalTeamTaskStatus,
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
-  });
+  };
+}
+
+export async function teamRenewTaskClaim(
+  teamName: string,
+  taskId: string,
+  claimToken: string,
+  workerName: string,
+  cwd: string,
+): Promise<RenewTaskClaimResult> {
+  return renewTaskClaimImpl(taskId, claimToken, workerName, claimExtensionDeps(teamName, cwd));
+}
+
+/**
+ * Gives every task the worker holds in progress the question lease, so a claim
+ * survives the wait for the leader's answer. A refused extension (dead lease,
+ * recovery, lost ownership) leaves that task as it is and does not throw.
+ */
+export async function teamExtendClaimForQuestion(teamName: string, workerName: string, cwd: string): Promise<void> {
+  const tasks = await teamListTasks(teamName, cwd);
+  for (const task of tasks) {
+    if (task.status !== 'in_progress' || task.owner !== workerName) continue;
+    await extendClaimForQuestionImpl(task.id, workerName, claimExtensionDeps(teamName, cwd));
+  }
 }
 
 function recoveryTransitionDeps(teamName: string, cwd: string, launchAttemptId?: string) {
@@ -1070,6 +1090,10 @@ export async function teamAdoptRecoveryReservations(teamName: string, cwd: strin
 // Messaging
 // ---------------------------------------------------------------------------
 
+function parseMessageKind(value: unknown): TeamMessageKind | undefined {
+  return (TEAM_MESSAGE_KINDS as readonly unknown[]).includes(value) ? value as TeamMessageKind : undefined;
+}
+
 function normalizeLegacyMailboxMessage(raw: Record<string, unknown>): TeamMailboxMessage | null {
   if (raw.type === 'notified') return null;
   const messageId = typeof raw.message_id === 'string' && raw.message_id.trim() !== ''
@@ -1087,6 +1111,7 @@ function normalizeLegacyMailboxMessage(raw: Record<string, unknown>): TeamMailbo
     : (typeof raw.createdAt === 'string' ? raw.createdAt : '');
 
   if (!messageId || !fromWorker || !toWorker || !body || !createdAt) return null;
+  const kind = parseMessageKind(raw.kind);
   return {
     message_id: messageId,
     from_worker: fromWorker,
@@ -1097,6 +1122,8 @@ function normalizeLegacyMailboxMessage(raw: Record<string, unknown>): TeamMailbo
     ...(typeof raw.notifiedAt === 'string' ? { notified_at: raw.notifiedAt } : {}),
     ...(typeof raw.delivered_at === 'string' ? { delivered_at: raw.delivered_at } : {}),
     ...(typeof raw.deliveredAt === 'string' ? { delivered_at: raw.deliveredAt } : {}),
+    ...(kind ? { kind } : {}),
+    ...(typeof raw.answered_at === 'string' && raw.answered_at.trim() !== '' ? { answered_at: raw.answered_at } : {}),
   };
 }
 
@@ -1168,6 +1195,10 @@ function materializeStrictCanonicalMailboxMessage(raw: Record<string, unknown>):
   };
   if ('notified_at' in raw) message.notified_at = raw.notified_at as string;
   if ('delivered_at' in raw) message.delivered_at = raw.delivered_at as string;
+  // An unknown kind or a malformed answered_at is dropped; it does not reject the whole mailbox.
+  const kind = parseMessageKind(raw.kind);
+  if (kind) message.kind = kind;
+  if (isStrictCanonicalMailboxTimestamp(raw.answered_at)) message.answered_at = raw.answered_at;
   return message;
 }
 
@@ -1256,6 +1287,7 @@ export async function teamSendMessage(
   toWorker: string,
   body: string,
   cwd: string,
+  options: { kind?: TeamMessageKind } = {},
 ): Promise<TeamMailboxMessage> {
   return withMailboxLock(teamName, toWorker, cwd, async () => {
     const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
@@ -1265,6 +1297,7 @@ export async function teamSendMessage(
       to_worker: toWorker,
       body,
       created_at: new Date().toISOString(),
+      ...(options.kind ? { kind: options.kind } : {}),
     };
     mailbox.messages.push(message);
     await writeMailbox(teamName, toWorker, mailbox, cwd);
@@ -1335,6 +1368,33 @@ export async function teamMarkMessageNotified(
     msg.notified_at = new Date().toISOString();
     await writeMailbox(teamName, workerName, mailbox, cwd);
     return true;
+  });
+}
+
+/**
+ * Stamps answered_at on the questions workerName sent to leader-fixed that were
+ * created at or before answeredAt and are not yet answered. Returns how many were
+ * stamped; an existing answered_at is never moved.
+ */
+export async function teamMarkQuestionsAnswered(
+  teamName: string,
+  workerName: string,
+  answeredAt: string,
+  cwd: string,
+): Promise<number> {
+  const answeredMs = Date.parse(answeredAt);
+  return withMailboxLock(teamName, 'leader-fixed', cwd, async () => {
+    const mailbox = await readMailbox(teamName, 'leader-fixed', cwd, { failClosed: true });
+    let marked = 0;
+    for (const message of mailbox.messages) {
+      if (message.kind !== 'question' || message.from_worker !== workerName || message.answered_at) continue;
+      const createdMs = Date.parse(message.created_at);
+      if (!Number.isFinite(createdMs) || !Number.isFinite(answeredMs) || createdMs > answeredMs) continue;
+      message.answered_at = answeredAt;
+      marked += 1;
+    }
+    if (marked > 0) await writeMailbox(teamName, 'leader-fixed', mailbox, cwd);
+    return marked;
   });
 }
 

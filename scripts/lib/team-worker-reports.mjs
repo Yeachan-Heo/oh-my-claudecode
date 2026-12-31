@@ -237,7 +237,7 @@ function activeClaimReport(ctx, task, config) {
     `[TEAM WORKER REPORT] Task ${id} is still in progress and you have not reported to the leader. Do one of these now:`,
     `- Finished: ${apiCommand('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token, result })}`,
     `- Failed: ${apiCommand('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token, error: '<reason>' })}`,
-    `- Blocked or waiting: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, body: '<what you need>' })}`,
+    `- Blocked or waiting: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'question', body: '<what you need>' })}`,
     '- Not finished: continue the task.',
     'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');
@@ -249,7 +249,7 @@ function expiredClaimReport(ctx, task) {
   const body = `Task ${id}: <finished, failed or blocked>. Changes: <what changed>. Checks: <checks run>. My claim expired, so the task still shows in_progress.`;
   return [
     `[TEAM WORKER REPORT] Task ${id} is still in progress and its claim has expired, so you can no longer change its status. Do one of these now:`,
-    `- Finished, failed or blocked: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, body })}`,
+    `- Finished, failed or blocked: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'report', body })}`,
     '- Not finished: continue the task, then send that message.',
     'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');

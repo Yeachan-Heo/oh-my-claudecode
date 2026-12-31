@@ -50,6 +50,8 @@ import {
   teamWriteTaskApproval,
   teamPublishTaskRecoveryCheckpoint,
   teamReadCanonicalMailboxMessageStrict,
+  teamMarkQuestionsAnswered,
+  teamExtendClaimForQuestion,
   type TeamMonitorSnapshotState,
 } from './team-ops.js';
 import {
@@ -72,8 +74,15 @@ import { readWorkerConversation, type WorkerConversation } from './worker-conver
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
 import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
-import { isValidTeamInstanceId } from './types.js';
-import type { RecoverDeadWorkerV2Result, TeamConfig, TeamTaskDelegationPlan, WorkerInfo } from './types.js';
+import { isValidTeamInstanceId, TEAM_MESSAGE_KINDS } from './types.js';
+import type {
+  RecoverDeadWorkerV2Result,
+  TeamConfig,
+  TeamMailboxMessage,
+  TeamMessageKind,
+  TeamTaskDelegationPlan,
+  WorkerInfo,
+} from './types.js';
 
 const TEAM_UPDATE_TASK_MUTABLE_FIELDS = new Set(['subject', 'description', 'blocked_by', 'requires_code_change', 'delegation']);
 const TEAM_UPDATE_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'workingDirectory', ...TEAM_UPDATE_TASK_MUTABLE_FIELDS]);
@@ -748,6 +757,32 @@ async function syncMailboxDispatchDelivered(
   ).catch(logDispatchSyncFailure);
 }
 
+function isTeamMessageKind(value: unknown): value is TeamMessageKind {
+  return (TEAM_MESSAGE_KINDS as readonly unknown[]).includes(value);
+}
+
+/**
+ * Runs the question bookkeeping after a direct message is saved. A leader message closes the helper's questions created up to it;
+ * a helper question extends the claims the helper holds. Each step logs its own failure, and the saved message stays sent.
+ */
+async function applyQuestionStateAfterSend(
+  teamName: string,
+  fromWorker: string,
+  toWorker: string,
+  kind: TeamMessageKind | undefined,
+  sent: TeamMailboxMessage,
+  cwd: string,
+): Promise<void> {
+  const logAnswerFailure = createSwallowedErrorLogger('team.api-interop send-message marking questions answered failed');
+  const logExtendFailure = createSwallowedErrorLogger('team.api-interop send-message extending question claims failed');
+  if (fromWorker === 'leader-fixed' && toWorker !== 'leader-fixed') {
+    await teamMarkQuestionsAnswered(teamName, toWorker, sent.created_at, cwd).catch(logAnswerFailure);
+  }
+  if (toWorker === 'leader-fixed' && kind === 'question') {
+    await teamExtendClaimForQuestion(teamName, fromWorker, cwd).catch(logExtendFailure);
+  }
+}
+
 function validateCommonFields(args: Record<string, unknown>): void {
   const teamName = String(args.team_name || '').trim();
   if (teamName && !TEAM_NAME_SAFE_PATTERN.test(teamName)) {
@@ -884,6 +919,17 @@ export async function executeTeamApiOperation(
         if (!teamName || !toWorker || !body.trim()) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, to_worker, body are required' } };
         }
+        let kind: TeamMessageKind | undefined;
+        if (args.kind !== undefined) {
+          if (!isTeamMessageKind(args.kind)) {
+            return {
+              ok: false,
+              operation,
+              error: { code: 'invalid_input', message: `kind must be one of: ${TEAM_MESSAGE_KINDS.join(', ')}` },
+            };
+          }
+          kind = args.kind;
+        }
 
         const config = await teamReadConfig(teamName, cwd);
         if (!config) throw new Error(`Team ${teamName} not found`);
@@ -917,8 +963,17 @@ export async function executeTeamApiOperation(
           }),
           deps: {
             sendDirectMessage: async (resolvedTeamName, resolvedFromWorker, resolvedToWorker, resolvedBody, resolvedCwd) => {
-              message = await sendDirectMessage(resolvedTeamName, resolvedFromWorker, resolvedToWorker, resolvedBody, resolvedCwd);
-              return message;
+              const saved = await sendDirectMessage(
+                resolvedTeamName,
+                resolvedFromWorker,
+                resolvedToWorker,
+                resolvedBody,
+                resolvedCwd,
+                { kind },
+              );
+              message = saved;
+              await applyQuestionStateAfterSend(resolvedTeamName, resolvedFromWorker, resolvedToWorker, kind, saved, resolvedCwd);
+              return saved;
             },
             broadcastMessage,
             markMessageNotified: (resolvedTeamName, workerName, messageId, resolvedCwd) =>
