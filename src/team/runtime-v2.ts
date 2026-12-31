@@ -141,7 +141,10 @@ import {
   isContainerLaunch,
 } from "./container-launch.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
-import { resolveWorkerConversation } from "./worker-conversation.js";
+import {
+  readWorkerConversation,
+  resolveWorkerConversation,
+} from "./worker-conversation.js";
 import {
   assertHostRecordedLaunch,
   forgetContainerLaunches,
@@ -11247,6 +11250,40 @@ async function processCliWorkerVerdictsUnderLock(
 // monitorTeam — snapshot-based, event-driven (no watchdog)
 // ---------------------------------------------------------------------------
 
+/** A Codex worker's rollout lookup starts at most once per interval for one launch attempt. */
+const CONVERSATION_LOOKUP_INTERVAL_MS = 30_000;
+/** Bounds the lookup map: the least recently started launch attempt is forgotten first. */
+const CONVERSATION_LOOKUP_MAX_KEYS = 256;
+const conversationLookupStartedMs = new Map<string, number>();
+
+/**
+ * Starts the rollout lookup of a Codex worker whose conversation record is missing or belongs to another launch attempt.
+ * Not awaited: a lookup reads rollout files, and the monitor of other workers must not wait for it. The record it writes
+ * is read by a later monitor cycle. Failures leave the conversation unrecorded; the next lookup tries again.
+ */
+function startCodexConversationLookup(cwd: string, teamName: string, worker: WorkerInfo): void {
+  const attemptId = worker.launch_attempt_id;
+  if (worker.worker_cli !== "codex" || attemptId === undefined) return;
+  const key = `${cwd}\0${teamName}\0${worker.name}\0${attemptId}`;
+  const lastStartedMs = conversationLookupStartedMs.get(key);
+  const nowMs = Date.now();
+  if (lastStartedMs !== undefined && nowMs - lastStartedMs < CONVERSATION_LOOKUP_INTERVAL_MS) return;
+  if (lastStartedMs === undefined && conversationLookupStartedMs.size >= CONVERSATION_LOOKUP_MAX_KEYS) {
+    const oldest = conversationLookupStartedMs.keys().next().value;
+    if (oldest !== undefined) conversationLookupStartedMs.delete(oldest);
+  }
+  conversationLookupStartedMs.set(key, nowMs);
+  void (async () => {
+    try {
+      const recorded = await readWorkerConversation(teamName, worker.name, cwd);
+      if (recorded?.launch_attempt_id === attemptId) return;
+      await resolveWorkerConversation({ name: teamName }, worker, cwd);
+    } catch {
+      // The conversation stays unrecorded; the next lookup after the interval tries again.
+    }
+  })();
+}
+
 /**
  * Take a single monitor snapshot of team state.
  * Caller drives the loop (e.g., runtime-cli poll interval or event trigger).
@@ -11325,6 +11362,7 @@ export async function monitorTeamV2(
         worker,
       );
       const paneAlive = liveness === "alive";
+      startCodexConversationLookup(cwd, sanitized, worker);
       const [status, heartbeat, paneCapture, providerRecord, providerFailure] = await Promise.all([
         readWorkerStatus(sanitized, worker.name, cwd),
         readWorkerHeartbeat(sanitized, worker.name, cwd),
