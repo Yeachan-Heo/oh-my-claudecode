@@ -2348,7 +2348,15 @@ export async function startMergeOrchestrator(
     if (rebaseDir) {
       if (tips.workerSha === pending.originalSha) {
         // The branch has not moved since registration, so the active rebase is the first possible rewrite.
-        entry.baseSha = pending.baseSha;
+        if (pending.leaderSha && pending.leaderLog) {
+          // The leader can have published and removed the saved tip since. Like a base retired before a merge, this one
+          // takes that check through the rebase, also when the worker aborts it.
+          entry.retiredBase ??= {
+            baseSha: pending.baseSha, originalSha: pending.originalSha, ontoSha: pending.leaderSha, leaderLog: pending.leaderLog, kind: 'merge',
+          };
+        } else {
+          entry.baseSha = pending.baseSha;
+        }
         entry.pendingBase = undefined;
       }
       // A branch that moved while no owner watched keeps the pending evidence until the active rebase resolves:

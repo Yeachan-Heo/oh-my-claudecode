@@ -51,7 +51,7 @@ import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
 
 type Probe = 'works' | 'rebase-state' | 'worker-tip';
-type Change = 'append' | 'amend' | 'nothing';
+type Change = 'append' | 'amend' | 'nothing' | 'aborts a rebase' | 'finishes a rebase';
 type Log = 'complete' | 'without the saved tip' | 'missing';
 
 describe('saved worker bases after a publication that the leader reflog no longer shows', () => {
@@ -125,8 +125,21 @@ describe('saved worker bases after a publication that the leader reflog no longe
       writeFileSync(headLog, entries.slice(last + 1).map((line) => `${line}\n`).join(''));
     }
 
+    const rebases = change === 'aborts a rebase' || change === 'finishes a rebase';
+    if (rebases) {
+      // Another committer date, so the copy is another commit also within the same second.
+      vi.stubEnv('GIT_COMMITTER_DATE', '2020-01-01T00:00:00Z');
+      expect(() => git(cwd, 'rebase', '-q', '--force-rebase', '--exec', 'false', base)).toThrow();
+      vi.stubEnv('GIT_COMMITTER_DATE', undefined);
+    }
+
     const next = active = await startMergeOrchestrator(config);
     await next.registerWorker(worker.name, base);
+    if (rebases) {
+      await next.pollOnce();
+      git(cwd, 'rebase', change === 'aborts a rebase' ? '--abort' : '--continue');
+      expect(fixture.getBranchSha(worker.branch) === saved).toBe(change === 'aborts a rebase');
+    }
     for (let poll = 0; poll < 5; poll += 1) await next.pollOnce();
     const { unmerged } = await next.drainAndStop();
     active = undefined;
@@ -141,6 +154,8 @@ describe('saved worker bases after a publication that the leader reflog no longe
     ['works', 'nothing', 'complete'],
     ['rebase-state', 'append', 'complete'],
     ['rebase-state', 'amend', 'complete'],
+    ['works', 'aborts a rebase', 'complete'],
+    ['works', 'finishes a rebase', 'complete'],
   ] as Array<[Probe, Change, Log]>)('holds removed work (first read: %s, worker then: %s, worker reflog: %s)', async (probe, change, log) => {
     expect(await handOver(probe, change, log, true)).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
   }, 30_000);
@@ -153,6 +168,8 @@ describe('saved worker bases after a publication that the leader reflog no longe
     ['rebase-state', 'append', 'complete'],
     ['rebase-state', 'amend', 'complete'],
     ['worker-tip', 'append', 'complete'],
+    ['works', 'aborts a rebase', 'complete'],
+    ['works', 'finishes a rebase', 'complete'],
   ] as Array<[Probe, Change, Log]>)('merges work that was never published (first read: %s, worker then: %s, worker reflog: %s)', async (probe, change, log) => {
     expect(await handOver(probe, change, log, false)).toEqual({ reasons: [], onLeader: true });
   }, 30_000);
