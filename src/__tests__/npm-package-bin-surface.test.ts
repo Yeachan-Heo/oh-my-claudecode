@@ -57,6 +57,7 @@ const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
   "bridge/claude-md-coordinator.cjs",
   "bridge/cli.cjs",
   "bridge/mcp-server.cjs",
+  "bridge/mcp-shared.cjs",
   "bridge/runtime-cli.cjs",
   "bridge/team-mcp.cjs",
   "dist/hooks/skill-bridge.cjs",
