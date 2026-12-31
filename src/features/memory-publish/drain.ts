@@ -5,6 +5,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { outwardEntry } from './guard.js';
 import {
   listPublishQueue,
   publishQueueDir,
@@ -55,7 +56,10 @@ export interface DrainReport {
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. */
+/**
+ * Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. Each attempt passes the entry
+ * through outwardEntry first: an entry that may not leave is skipped with a reason, and the sink does not see it.
+ */
 export async function drainPublishQueue(project: string, sinks: PublishSink[], options: DrainOptions = {}): Promise<DrainReport> {
   const sleep = options.sleep ?? defaultSleep;
   const log = options.log ?? (line => console.error(line));
@@ -85,7 +89,7 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
         Object.assign(entry, patch);
         atomicWriteFileSync(join(dir, name), `${JSON.stringify(entry)}\n`);
       };
-      const outcome = await publishWithRetry(sink, entry, maxRetries, sleep, log, progress);
+      const outcome = await publishWithRetry(project, sink, entry, maxRetries, sleep, log, progress);
       if (outcome.kind === 'stop') {
         report.stopped[sink.name] = outcome.reason;
         log(`[memory-publish] ${sink.name} stopped: ${outcome.reason}; the remaining entries stay queued`);
@@ -112,6 +116,7 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
 }
 
 async function publishWithRetry(
+  project: string,
   sink: PublishSink,
   entry: PublishEntry,
   maxRetries: number,
@@ -120,7 +125,11 @@ async function publishWithRetry(
   progress: PublishProgress,
 ): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'stop'; reason: string }> {
   for (let attempt = 0; ; attempt++) {
-    const result = await sink.publish(entry, progress);
+    // Asked again on every attempt: a source switched off-record while the drain runs holds the entry from its next attempt on.
+    const outward = outwardEntry(project, entry);
+    const result: PublishResult = outward === null
+      ? { kind: 'skip', reason: 'it must not leave this computer (off-record, a secret in the title, an unreadable secret store or a public boundary finding)' }
+      : await sink.publish(outward, progress);
     if (result.kind === 'done') return { kind: 'done' };
     if (result.kind === 'stop') return { kind: 'stop', reason: result.reason };
     if (result.kind === 'skip') {

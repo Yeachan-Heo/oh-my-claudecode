@@ -480,7 +480,7 @@ const group: GroupFile = {
           text: 'Marked sessions send and record as usual.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [],
       docs: 'docs/HOOKS.md',
     },

@@ -288,7 +288,7 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     },
   );
 
-  it.each(['memory-guard', 'memory-publish', 'auto-memory', 'private-tags', 'secrets-helper', 'secrets-op'])(
+  it.each(['memory-guard', 'memory-publish', 'auto-memory', 'private-tags', 'secrets-helper', 'secrets-op', 'off-record'])(
     'loads the %s switch from settings.json now that its surface is both, and a shell value wins',
     (id) => {
       const sw = envSwitchOf(id);
@@ -413,6 +413,20 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     expect(loadRegistry({}, empty).has(name)).toBe(false);
     const blank = configDir('readbyomc-blank', { env: { [name]: '   ' } });
     expect(loadRegistry({}, blank).has(name)).toBe(false);
+  });
+
+  it('loads the Jev log directory from settings.json, so omc sees the off-record markers, and a shell value wins', () => {
+    const name = 'OMC_JEV_LOG_DIR';
+    const dir = configDir('jev-log-dir', { env: { [name]: '/invented/jev' } });
+    expect(loadRegistry({}, dir).get(name)).toBe('/invented/jev');
+
+    // Control: a blank value is not loaded.
+    const blank = configDir('jev-log-dir-blank', { env: { [name]: '   ' } });
+    expect(loadRegistry({}, blank).has(name)).toBe(false);
+
+    const shell: NodeJS.ProcessEnv = { [name]: '/invented/shell-jev' };
+    expect(loadRegistry(shell, dir).has(name)).toBe(false);
+    expect(shell[name]).toBe('/invented/shell-jev');
   });
 
   it('loads the engaged pane recheck limit of team-runtime from settings.json', () => {

@@ -10,6 +10,8 @@ import { writePage } from '../../../hooks/wiki/storage.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { REGISTRY } from '../../../features/feature-panel/registry.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
+import { setSecret } from '../../../../scripts/lib/secret-store.mjs';
 import { drainPublishQueue, type PublishResult, type PublishSink } from '../drain.js';
 import {
   PUBLISH_QUEUE_MAX,
@@ -56,6 +58,8 @@ beforeEach(() => {
   project = mkdtempSync(join(tmpdir(), 'omc-publish-queue-'));
   // A git repository gives each fixture its own state root; a plain directory shares one with every other plain directory.
   execFileSync('git', ['init', '-q', project]);
+  // The secret store is read on every publish: keep it inside the fixture, not in the developer's own OMC home.
+  vi.stubEnv('OMC_HOME', join(project, 'omc-home'));
   vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', '/unused/vault');
   vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', '');
@@ -184,6 +188,55 @@ describe('switches read from settings.json', () => {
 
     enqueuePublish(project, [entry('a.md')], loadedFrom('included', switches));
     expect(listPublishQueue(project)).toHaveLength(1);
+  });
+
+  it('queues nothing of a source session that is off-record when OMC_OFF_RECORD is set only in settings.json', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omc-publish-marker-'));
+    try {
+      // The marker is where the session wrote it: the Jev state under HOME.
+      setOffRecord({ sessionId: 'session-off', offRecord: true }, { OMC_OFF_RECORD: '1', HOME: home });
+      // The environment of an omc command: its shell (HOME) and the switches that settings.json loads.
+      const env = { HOME: home, ...loadedFrom('off-record', { OMC_MEMORY_PUBLISH: '1', OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/unused/vault', OMC_OFF_RECORD: '1' }) };
+      enqueuePublish(project, [entry('a.md', { sources: ['session-off'] })], env);
+      expect(existsSync(publishQueueDir(project))).toBe(false);
+
+      // Control: a source session that is on record is queued with the same settings.
+      enqueuePublish(project, [entry('b.md', { sources: ['session-on'] })], env);
+      expect(listPublishQueue(project)).toHaveLength(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('stored secrets in a queued entry', () => {
+  const value = 'invented-stored-value-4417';
+  let omcHome: string;
+
+  beforeEach(() => {
+    omcHome = mkdtempSync(join(tmpdir(), 'omc-publish-secrets-'));
+    vi.stubEnv('OMC_HOME', omcHome);
+    // The store is read whatever the tool switches say: OMC_ENABLE_TOOLS is unset here.
+    vi.stubEnv('OMC_ENABLE_TOOLS', '');
+  });
+
+  afterEach(() => {
+    rmSync(omcHome, { recursive: true, force: true });
+  });
+
+  it('masks a stored value in the queued entry', () => {
+    setSecret(join(omcHome, 'secrets'), { name: 'PUBLISH_TEST_VALUE', kind: 'protected', value });
+    enqueuePublish(project, [entry('a.md', { body: `the token is ${value} in this note` })]);
+    const text = readFileSync(join(publishQueueDir(project), listPublishQueue(project)[0]), 'utf8');
+    expect(text).not.toContain(value);
+    expect(text).toContain('[REDACTED]');
+  });
+
+  it('holds the entry while the secret store cannot be read', () => {
+    mkdirSync(join(omcHome, 'secrets'), { recursive: true });
+    writeFileSync(join(omcHome, 'secrets', 'store.json'), '{');
+    enqueuePublish(project, [entry('a.md')]);
+    expect(listPublishQueue(project)).toEqual([]);
   });
 });
 

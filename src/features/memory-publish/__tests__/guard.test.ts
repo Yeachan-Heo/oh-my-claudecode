@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
+import { drainPublishQueue, type PublishSink } from '../drain.js';
 import { enqueuePublish, listPublishQueue, publishQueueDir, readPublishEntry, type PublishEntry } from '../queue.js';
 
 vi.mock('../drainer.js', async importOriginal => ({ ...(await importOriginal<typeof import('../drainer.js')>()), startPublishDrain: () => {} }));
@@ -29,6 +30,7 @@ beforeEach(() => {
   vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', '');
   vi.stubEnv('OMC_JEV_LOG_DIR', home);
+  vi.stubEnv('OMC_HOME', join(home, 'omc'));
   vi.stubEnv('CLAUDE_CONFIG_DIR', home);
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
   vi.stubEnv('OMC_SECURITY', '');
@@ -51,6 +53,31 @@ describe('publish guard', () => {
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'session-off');
     enqueuePublish(project, [entry()]);
     expect(queued()).toEqual([]);
+  });
+
+  it('does not send an entry queued before its source was switched off-record, and logs why', async () => {
+    enqueuePublish(project, [entry({ key: 'held.md', sources: ['session-late'] }), entry({ key: 'kept.md' })]);
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    setOffRecord({ sessionId: 'session-late', offRecord: true });
+    const sent: string[] = [];
+    const logs: string[] = [];
+    const sinkNamed = (name: 'obsidian' | 'gbrain'): PublishSink => ({
+      name,
+      async publish(item) {
+        sent.push(`${name}:${item.key}`);
+        return { kind: 'done' };
+      },
+    });
+    const report = await drainPublishQueue(project, [sinkNamed('obsidian'), sinkNamed('gbrain')], {
+      sleep: async () => {},
+      log: line => logs.push(line),
+    });
+    expect(sent.sort()).toEqual(['gbrain:kept.md', 'obsidian:kept.md']);
+    expect(logs).toHaveLength(2);
+    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('obsidian skipped held.md: it must not leave this computer')]));
+    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('gbrain skipped held.md: it must not leave this computer')]));
+    expect(report.skipped).toBe(2);
+    expect(listPublishQueue(project)).toEqual([]);
   });
 
   it('writes the queue with private blocks removed and secrets masked, and holds an entry with a secret in its title', () => {
