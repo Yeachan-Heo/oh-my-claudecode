@@ -129,6 +129,35 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('not_reporting row: without a stallDetail, the stall reason is the reason text', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-15',
+          stallReason: 'no_work_start_evidence',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(12) },
+          assignedTasks: ['17'],
+        }),
+      ],
+      [task('17', 'pending', { owner: 'worker-15' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-15',
+        kind: 'not_reporting',
+        reason: 'no_work_start_evidence',
+        since: minutesAgo(12),
+        task_ids: ['17'],
+        key: 'not_reporting:worker-15:no_work_start_evidence',
+      },
+    ]);
+    expect(formatWorkerAttention(entries[0], NOW)).toBe(
+      `attention worker=worker-15 kind=not_reporting tasks=1 since=${minutesAgo(12)} for=12m reason="no_work_start_evidence"`,
+    );
+  });
+
   it('not_reporting row: a missing dependency counts open tasks, not only workable ones', () => {
     const snapshot = snapshotOf(
       [
