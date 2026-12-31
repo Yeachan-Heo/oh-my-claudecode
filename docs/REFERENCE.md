@@ -3315,6 +3315,20 @@ Off unless `OMC_ADVISOR=1`. With it on, each counted main-session tool call may 
 
 `omc advisor status [--json]` prints the switch, the review counters, their cost, the last error and the last notes. `omc advisor dump` prints every note of the inbox, one JSON object per line. Both only read that folder.
 
+## GitHub account of a project (`omc github-account`)
+
+`omc github-account set <login> [--host <host>]` assigns the clone of the current directory to one GitHub account. `show [--json]` checks the assignment and `clear` removes it. `set` needs `gh` 2.40 or later and a login for the account in `gh` (`gh auth login --hostname <host>`).
+
+The assignment is kept in the clone's local git config as `omc.githubAccount` and `omc.githubHost`, so every worktree of the clone uses it, and a separate clone of the same repository needs its own `set`. At session start, `gh` gets the token of the account through a line that `CLAUDE_ENV_FILE` runs before each Bash command. `git push` over HTTPS for the host gets the token from a credential helper, and SSH push URLs of the host are rewritten to HTTPS with `url.https://<host>/.pushInsteadOf`. The token is never written to a file or to the config.
+
+- `set` writes the values above, the helper and the rewrite rules, then checks every push URL of every remote on the host (`git remote get-url --push --all`; an SSH alias is resolved with `ssh -G` within 2 s). A URL that would still go over SSH, or that holds a login, makes `set` exit 1 with the remote name and no URL, and it undoes its own writes. The config is then as it was before.
+- `set` refuses (exit 1, nothing changed) when `gh` has no login for the account, when a team with the pull request flow (`pr_flow_base_branch` in `<omc root>/state/team/*/config.json`) exists, or when `credential.https://<host>.helper` holds a value OMC did not write.
+- `clear` refuses in the same team case. It removes only the values `set` wrote: the rewrite rules listed in `omc.githubPushRewrite` and the OMC helper. Other config is kept.
+- A project without an assignment is not changed, and no `gh` command runs for it. The `githubIdentity` profile is separate from this assignment and takes precedence in OMC tools.
+- The assignment covers the project's `gh` and `git push`. An agent that moves to another repository with `cd` keeps the account of the project the session started in.
+- With the PowerShell tool on (`CLAUDE_CODE_USE_POWERSHELL_TOOL=1`, or by default on Windows), the session line is the plain form that PowerShell reads. `gh` is then blocked for the project, and `git push` still uses the account. Set `CLAUDE_CODE_USE_POWERSHELL_TOOL=0` and restart Claude Code to use `gh`.
+- Restart open Claude Code sessions after `set` or `clear`; they read the assignment at start.
+
 ## Session pull request binding (`omc pr`)
 
 Off unless `OMC_SESSION_PR=1`. `omc pr bind <number|#N|url>` resolves the pull request with `gh pr view` and records it in the session's state under the project (`.omc/state/sessions/<session>/pr.json`). The session is `--session`, else the first of `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CLAUDECODE_SESSION_ID`.

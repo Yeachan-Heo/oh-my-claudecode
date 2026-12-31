@@ -76,6 +76,7 @@ import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semant
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
+import { ensureGithubAccountEnv } from './lib/github-account.mjs';
 import { isTopLevelSession, leanWorkerStart } from './lib/top-level-session.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -2776,6 +2777,8 @@ async function main() {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
+    // The project's GitHub account goes to CLAUDE_ENV_FILE (scripts/lib/github-account.mjs). Only a workspace has one, so this runs after the no-workspace branch.
+    const githubAccountWarning = ensureGithubAccountEnv(process.env.CLAUDE_ENV_FILE, directory, process.env, process.platform);
     // The bridge writes under the state root of this directory, so it reports only for a workspace anchor (validateCwd above).
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionStart', data), () => {});
     const sessionId = data.session_id || data.sessionId || '';
@@ -2836,7 +2839,7 @@ async function main() {
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
-    let messages = [];
+    let messages = githubAccountWarning ? [githubAccountWarning] : [];
     const userMessages = [];
     let pendingRestore = null;
     let pendingRestoreMessage = null;
