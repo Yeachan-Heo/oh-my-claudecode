@@ -370,6 +370,40 @@ describe('teamCommand role-only shorthand', () => {
     );
   });
 
+  it('prints worker attention lines with the reason and since time on name-only status', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      phase: 'team-exec',
+      workers: [{
+        name: 'worker-1',
+        alive: false,
+        liveness: 'dead',
+        providerLiveness: 'dead',
+        status: { state: 'working', updated_at: '' },
+        heartbeat: null,
+        assignedTasks: ['1'],
+        turnsWithoutProgress: 0,
+      }],
+      nonReportingWorkers: [],
+      tasks: {
+        total: 1,
+        pending: 0,
+        blocked: 0,
+        in_progress: 1,
+        completed: 0,
+        failed: 0,
+        items: [{ id: '1', status: 'in_progress', owner: 'worker-1' }],
+      },
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    expect(logSpy.mock.calls.flat().join('\n')).toContain(
+      'attention worker=worker-1 kind=dead tasks=1 since=unknown reason="the worker process has exited"',
+    );
+  });
+
   it('surfaces startup failures without appending the generic team usage block', async () => {
     runtimeV2Mocks.startTeamV2.mockRejectedValueOnce(new Error('leader_worktree_dirty: commit or stash changes before launch'));
     const { teamCommand } = await import('../team.js');
