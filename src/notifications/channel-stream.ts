@@ -49,8 +49,12 @@ const BLOCK_MAX_CHARS = 800;
 const BLOCK_JOIN = '\n\n';
 /** A turn that ended while the daemon was down is answered up to this long after its end row (see answersLateTurn). */
 const LATE_REPLY_MS = 60 * 60 * 1000;
-/** An unfinished turn's `.sent` file is kept this long without a pointer: a tool can run for hours (see progressIdle). */
-const UNFINISHED_SENT_MS = 24 * 60 * 60 * 1000;
+/** A `.sent` file with no pointer is kept this long after its last write: a tool can run for hours (see progressIdle). */
+const SENT_KEEP_MS = 24 * 60 * 60 * 1000;
+/** A cut end row waits this long for its full text in the transcript; then its own text goes out (see waitsForFinalText). */
+const FINAL_TEXT_WAIT_MS = 2000;
+/** The start of a cut end text that identifies its full text in the transcript (see fullTextOf). */
+const FINAL_MATCH_CHARS = 1000;
 
 const RETRY_MS = 5000;
 const TURN_ROWS_MAX = 200;
@@ -166,6 +170,8 @@ interface Turn {
   endAt: string;
   /** Transcript entries before this time belong to answered segments; the segment being read starts here. */
   textSince: string;
+  /** When a cut end row began waiting for its full text in the transcript (see waitsForFinalText); null when none waits. */
+  finalWaitSince: number | null;
 }
 
 /** The message of a failure, with any token masked, for the log. */
@@ -236,6 +242,21 @@ function isFinishRow(row: ProgressRow): boolean {
 }
 
 /**
+ * The time the transcript is read up to for the segment that the finish row at `index` closes: the next start row when one follows in
+ * the read, so the turn's text stays with it; otherwise the row itself, so the text written after it belongs to the next segment.
+ */
+function segmentEnd(rows: readonly ProgressRow[], index: number): number {
+  const next = rows.slice(index + 1).find((later) => later.kind === 'start' || isFinishRow(later));
+  return Date.parse((next?.kind === 'start' ? next.ts : undefined) ?? rows[index].ts ?? '');
+}
+
+/** The newest queued block that starts with the start of a cut end text: the full text of that end row. */
+function fullTextOf(queue: readonly QueuedBlock[], endText: string): QueuedBlock | undefined {
+  const head = endText.trim().slice(0, FINAL_MATCH_CHARS);
+  return head === '' ? undefined : queue.filter((block) => block.text.startsWith(head)).pop();
+}
+
+/**
  * The rows after the end or error row a turn was last answered for: the rows before it were answered already. When that row is
  * not in the read, no row is taken.
  */
@@ -250,6 +271,26 @@ function progressIdle(turn: Turn): boolean {
   try {
     // The file's mtime is wall-clock time, so the comparison uses the wall clock, not the time passed to tick().
     return Date.now() - statSync(turn.pointer.progressPath).mtimeMs >= TYPING_SILENCE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** True when a complete row was written to the turn's progress file after its last read. */
+function rowWrittenSince(turn: Turn): boolean {
+  const path = turn.pointer.progressPath;
+  const from = turn.offset ?? 0;
+  try {
+    const size = statSync(path).size;
+    if (size <= from) return false;
+    const chunk = Buffer.alloc(Math.min(size - from, READ_CHUNK_MAX));
+    const fd = openSync(path, 'r');
+    try {
+      const read = readSync(fd, chunk, 0, chunk.length, from);
+      return chunk.subarray(0, read).includes(0x0a);
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return false;
   }
@@ -419,13 +460,14 @@ export class ChannelStream {
         sentIds: [],
         answeredEnd: null,
         endAt: '',
+        finalWaitSince: null,
       });
     }
   }
 
   /**
-   * Deletes the `.sent` files of sessions with no pointer: an answered turn's file after LATE_REPLY_MS, an unfinished turn's after
-   * UNFINISHED_SENT_MS, since nothing reads them after that. A session with a turn in memory keeps its file.
+   * Deletes the `.sent` files of sessions with no pointer, SENT_KEEP_MS after their last write, since nothing reads them after that.
+   * A session with a turn in memory keeps its file.
    */
   private sweepSent(names: readonly string[]): void {
     const pointed = new Set(names.filter((name) => name.endsWith('.json')).map((name) => name.slice(0, -'.json'.length)));
@@ -435,8 +477,7 @@ export class ChannelStream {
       if (pointed.has(sessionId) || this.turns.has(sessionId)) continue;
       const path = join(this.pointerDir, name);
       try {
-        const limit = readSent(path)?.answeredEnd === undefined ? UNFINISHED_SENT_MS : LATE_REPLY_MS;
-        if (Date.now() - statSync(path).mtimeMs >= limit) unlinkSync(path);
+        if (Date.now() - statSync(path).mtimeMs >= SENT_KEEP_MS) unlinkSync(path);
       } catch {
         // Removed by someone else meanwhile.
       }
@@ -461,6 +502,7 @@ export class ChannelStream {
 
   private async advance(turn: Turn, now: number): Promise<void> {
     const first = turn.offset === null;
+    const offsetBefore = turn.offset;
     // The marker alone decides: a daemon started without the switch must still keep an off-record session silent.
     if (offRecordMarkerExists(turn.sessionId, process.env)) {
       // An off-record session sends nothing: its draft is deleted, and its rows and pointer are dropped unread.
@@ -481,20 +523,22 @@ export class ChannelStream {
       // The turn ended before the daemon first saw it (the daemon was down, or the turn was short), or its end is not answered yet.
       // It is answered only when answersLateTurn says so; otherwise only its pointer is cleared, and nothing is sent.
       if (!this.answersLateTurn(turn, rows[finishIndex], rows.slice(0, finishIndex))) {
-        this.turns.delete(turn.sessionId);
-        this.removePointer(turn);
+        this.endTurn(turn);
         return;
       }
     } else if (first && turn.answeredEnd !== null && rows.length === 0) {
       // Answered, and nothing came after its end row: the pointer is left over from the answer. A later row writes a new one.
-      this.turns.delete(turn.sessionId);
-      this.removePointer(turn);
+      this.endTurn(turn);
       return;
     } else if (first && progressIdle(turn)) {
       // No progress write for TYPING_SILENCE_MS: a turn left over from a dead session, or a long tool. Its pointer is cleared and its
       // `.sent` file stays, so when the turn goes on the blocks already sent are not sent again; nothing is sent now.
-      this.turns.delete(turn.sessionId);
-      this.removePointer(turn);
+      this.endTurn(turn);
+      return;
+    }
+    // A cut end row whose full text the transcript does not hold yet waits here, without holding the other turns.
+    if (this.waitsForFinalText(turn, rows, now)) {
+      turn.offset = offsetBefore;
       return;
     }
     let ended = false;
@@ -503,21 +547,55 @@ export class ChannelStream {
       this.apply(turn, row, now);
       ended = isFinishRow(row);
       if (ended) {
-        // The segment ends at this row. Its transcript is read up to the next start row when one follows in this read, so that
-        // turn's text stays with it; otherwise up to this row, so the text written after it belongs to the next segment.
-        const next = rows.slice(index + 1).find((later) => later.kind === 'start');
-        await this.finishSegment(turn, now, Date.parse(next?.ts ?? row.ts ?? ''));
+        // The segment ends at this row: its transcript is read up to segmentEnd.
+        await this.finishSegment(turn, now, segmentEnd(rows, index));
       }
     }
     if (ended) {
       // The last row ended the turn and nothing after it in this read goes on: the turn is over, and its pointer goes.
-      this.turns.delete(turn.sessionId);
-      this.removePointer(turn);
+      this.endTurn(turn);
       return;
     }
     await this.syncDrafts(turn, now);
     await this.syncTyping(turn, now);
     await this.syncBlocks(turn, now);
+  }
+
+  /**
+   * Whether this read waits for the full text of a cut end row, which the transcript may write after the end row. The turn is read again
+   * on the next tick, so no other turn waits; the wait ends FINAL_TEXT_WAIT_MS after it began, and the row's text goes out then.
+   */
+  private waitsForFinalText(turn: Turn, rows: readonly ProgressRow[], now: number): boolean {
+    if (!this.options.flags.has('blocks') || turn.transcriptPath === null) return false;
+    let missing = false;
+    // The text of each segment starts where the rows before it leave it, as apply and finishSegment set it.
+    let since = turn.textSince;
+    for (const [index, row] of rows.entries()) {
+      if (row.kind === 'end' && row.cut === true) {
+        this.readBlocks(turn, now, segmentEnd(rows, index), since);
+        if (fullTextOf(turn.queue, row.text ?? '') === undefined) missing = true;
+      }
+      if (row.kind === 'start' || isFinishRow(row)) since = row.ts ?? '';
+    }
+    if (!missing) {
+      turn.finalWaitSince = null;
+      return false;
+    }
+    const began = turn.finalWaitSince ?? now;
+    turn.finalWaitSince = began;
+    if (now - began < FINAL_TEXT_WAIT_MS) return true;
+    turn.finalWaitSince = null;
+    return false;
+  }
+
+  /**
+   * Forgets a turn whose rows are all read. Its pointer goes too, unless a row was written after the read: the pointer then stays, so the
+   * next discovery reads that row, and the `.sent` file carries on the answers already given.
+   */
+  private endTurn(turn: Turn): void {
+    this.turns.delete(turn.sessionId);
+    if (rowWrittenSince(turn)) return;
+    this.removePointer(turn);
   }
 
   private apply(turn: Turn, row: ProgressRow, now: number): void {
@@ -658,8 +736,8 @@ export class ChannelStream {
 
   /**
    * Last step of a segment, at its end or error row: the transcript is read once more, then the blocks not sent go out, then the
-   * last block. The last block is the end row's text, except that a long text cut in the row is replaced by the newest
-   * transcript block. A block the transcript already gave is not sent twice. The transcript is read only up to `until` (see
+   * last block. The last block is the end row's text, except that a long text cut in the row is replaced by the transcript block
+   * that starts with it. A block the transcript already gave is not sent twice. The transcript is read only up to `until` (see
    * advance), so the text after it stays unread for the segment that owns it.
    */
   private async finishBlocks(turn: Turn, now: number, until: number): Promise<void> {
@@ -670,9 +748,16 @@ export class ChannelStream {
     if (turn.ended === 'end') {
       const endText = turn.endText?.trim() ?? '';
       if (turn.endCut) {
-        const newest = turn.queue.pop();
-        finalText = newest?.text ?? (endText || undefined);
-        finalIds = newest ? [newest.id] : [];
+        // The end row keeps only the start of its text: the full text is the newest transcript block that starts with it. When the
+        // transcript never has it (see waitsForFinalText), the row's text goes out and the queued blocks stay queued.
+        const full = fullTextOf(turn.queue, endText);
+        if (full) {
+          turn.queue = turn.queue.filter((block) => block !== full);
+          finalIds = [full.id];
+          finalText = full.text;
+        } else {
+          finalText = endText || undefined;
+        }
       } else if (endText) {
         const newest = turn.queue[turn.queue.length - 1];
         if (newest?.text === endText) {
@@ -691,11 +776,11 @@ export class ChannelStream {
   }
 
   /** Adds the transcript's new assistant text blocks to the queue. A missing or unreadable transcript adds none. */
-  private readBlocks(turn: Turn, now: number, until?: number): void {
+  private readBlocks(turn: Turn, now: number, until?: number, since = turn.textSince): void {
     if (turn.transcriptPath === null || !existsSync(turn.transcriptPath)) return;
     let texts: Array<{ id: string; text: string }>;
     try {
-      texts = readNewAssistantTexts(turn, turn.transcriptPath, turn.textSince, until);
+      texts = readNewAssistantTexts(turn, turn.transcriptPath, since, until);
     } catch {
       return;
     }

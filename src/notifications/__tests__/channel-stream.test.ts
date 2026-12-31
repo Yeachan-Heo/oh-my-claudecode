@@ -804,7 +804,7 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(sentMessages()).toEqual([blockText]);
 
     // The daemon stops here: block B is held, and the turn ends while the daemon is down.
-    recordChannelStreamRow('Stop', { session_id: 'gap1', cwd: proj, last_assistant_message: 'reply' }, proj);
+    recordChannelStreamRow('Stop', { session_id: 'gap1', cwd: proj, transcript_path: transcript, last_assistant_message: 'reply' }, proj);
     await blocksStream().tick(4000);
     expect(sentMessages()).toEqual([blockText, blockTwo, 'reply']);
     expect(existsSync(pointerPath('gap1'))).toBe(false);
@@ -912,6 +912,93 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(existsSync(pointerPath('pass'))).toBe(false);
   });
 
+  it('sends a turn that goes on with no tool row between its end rows, with no chat queue switch', async () => {
+    delete process.env.OMC_NOTIFY_OUTBOX;
+    const transcript = join(base, 'cont.jsonl');
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'cont', 0, { transcript_path: transcript });
+    await feed(stream, 'Stop', 'cont', 1000, { transcript_path: transcript, last_assistant_message: 'done' });
+    expect(sentMessages()).toEqual(['done']);
+    expect(existsSync(pointerPath('cont'))).toBe(false);
+
+    // Another hook blocked Stop: the turn goes on with a text block and a second end row, and no tool row in between.
+    appendAssistant(transcript, 'cont-a', blockText);
+    await feed(stream, 'Stop', 'cont', 2000, { transcript_path: transcript, last_assistant_message: 'fixed' });
+    expect(sentMessages()).toEqual(['done', blockText, 'fixed']);
+    expect(existsSync(pointerPath('cont'))).toBe(false);
+  });
+
+  it('sends the text between two end rows read in one pass once, to the segment that owns it', async () => {
+    const transcript = join(base, 'pass3.jsonl');
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'pass3', 0, { transcript_path: transcript });
+    appendAssistant(transcript, 'pass3-a', 'done');
+    recordChannelStreamRow('Stop', { session_id: 'pass3', cwd: proj, transcript_path: transcript, last_assistant_message: 'done' }, proj);
+    // A later millisecond, so the block written after the first end row is later than it.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    appendAssistant(transcript, 'pass3-b', 'mid block');
+    recordChannelStreamRow('Stop', { session_id: 'pass3', cwd: proj, transcript_path: transcript, last_assistant_message: 'fixed' }, proj);
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'pass3', cwd: proj, transcript_path: transcript }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['done', 'mid block', 'fixed']);
+    expect(existsSync(pointerPath('pass3'))).toBe(true);
+  });
+
+  it('keeps the pointer of a turn whose next end row is written while its text is sent, and answers that row on the next tick', async () => {
+    // Another hook blocks Stop while the first text goes out: its end row is written during the send.
+    const writesWhileSending = async (request: HttpRequest): Promise<HttpResponse> => {
+      const response = await fakeHttp(request);
+      if (calls[calls.length - 1]?.body.text === 'done') {
+        recordChannelStreamRow('Stop', { session_id: 'race', cwd: proj, last_assistant_message: 'fixed' }, proj);
+      }
+      return response;
+    };
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, writesWhileSending)],
+    });
+    await feed(stream, 'UserPromptSubmit', 'race', 0);
+    await feed(stream, 'Stop', 'race', 1000, { last_assistant_message: 'done' });
+    expect(sentMessages()).toEqual(['done']);
+    expect(existsSync(pointerPath('race'))).toBe(true);
+
+    await stream.tick(1500);
+    expect(sentMessages()).toEqual(['done', 'fixed']);
+    expect(existsSync(pointerPath('race'))).toBe(false);
+  });
+
+  it('waits for the full text of a cut end row that the transcript writes late, then sends it whole once', async () => {
+    const transcript = join(base, 'cut1.jsonl');
+    const longText = `${'long '.repeat(400)}end.`;
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'cut1', 0, { transcript_path: transcript });
+    // Claude Code times the entry before the end row, but the entry reaches the transcript after the daemon's read.
+    const at = new Date().toISOString();
+    await feed(stream, 'Stop', 'cut1', 1000, { transcript_path: transcript, last_assistant_message: longText });
+    expect(sentMessages()).toEqual([]);
+    appendFileSync(transcript, `${JSON.stringify({ type: 'assistant', uuid: 'cut1-a', timestamp: at, isSidechain: false, message: { role: 'assistant', content: [{ type: 'text', text: longText }] } })}\n`);
+    await stream.tick(1500);
+    expect(sentMessages()).toEqual([longText]);
+    await stream.tick(2000);
+    expect(sentMessages()).toEqual([longText]);
+    expect(existsSync(pointerPath('cut1'))).toBe(false);
+  });
+
+  it('sends the row text of a cut end row once two seconds have passed, when the transcript never has the full text', async () => {
+    const transcript = join(base, 'cut2.jsonl');
+    const longText = `${'long '.repeat(400)}end.`;
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'cut2', 0, { transcript_path: transcript });
+    await feed(stream, 'Stop', 'cut2', 1000, { transcript_path: transcript, last_assistant_message: longText });
+    await stream.tick(2500);
+    expect(sentMessages()).toEqual([]);
+    await stream.tick(3000);
+    expect(sentMessages()).toHaveLength(1);
+    expect(longText.startsWith(sentMessages()[0])).toBe(true);
+    expect(sentMessages()[0].length).toBeLessThan(longText.length);
+    expect(existsSync(pointerPath('cut2'))).toBe(false);
+  });
+
   it('records a turn answered in its .sent file when the end row has no text, and sends nothing', async () => {
     const stream = blocksStream();
     await feed(stream, 'UserPromptSubmit', 'notext', 0);
@@ -965,7 +1052,7 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(existsSync(pointerPath('again'))).toBe(false);
   });
 
-  it('deletes the .sent file of an answered turn with no pointer after an hour, and of an unfinished one after a day', async () => {
+  it('keeps the .sent file of a turn with no pointer for a day, answered or not', async () => {
     const stream = blocksStream();
     const dir = join(process.env.OMC_HOME as string, 'state', 'channel-stream');
     mkdirSync(dir, { recursive: true });
@@ -973,19 +1060,23 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     const unfinishedHour = join(dir, 'unfinished-hour.sent');
     const unfinishedDay = join(dir, 'unfinished-day.sent');
     const fresh = join(dir, 'fresh.sent');
+    const answeredDay = join(dir, 'answered-day.sent');
     const answeredRecord = JSON.stringify({ turnStartedAt: '2026-12-31T10:00:00.000Z', blockIds: [], answeredEnd: '2026-12-31T10:00:01.000Z' });
     const unfinishedRecord = JSON.stringify({ turnStartedAt: '2026-12-31T10:00:00.000Z', blockIds: [] });
     writeFileSync(answered, answeredRecord);
     writeFileSync(unfinishedHour, unfinishedRecord);
     writeFileSync(unfinishedDay, unfinishedRecord);
     writeFileSync(fresh, answeredRecord);
+    writeFileSync(answeredDay, answeredRecord);
     const hourAgo = new Date(Date.now() - 60 * 60 * 1000 - 60_000);
     const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000 - 60_000);
     utimesSync(answered, hourAgo, hourAgo);
     utimesSync(unfinishedHour, hourAgo, hourAgo);
+    utimesSync(answeredDay, dayAgo, dayAgo);
     utimesSync(unfinishedDay, dayAgo, dayAgo);
     await stream.tick(0);
-    expect(existsSync(answered)).toBe(false);
+    expect(existsSync(answeredDay)).toBe(false);
+    expect(existsSync(answered)).toBe(true);
     expect(existsSync(unfinishedHour)).toBe(true);
     expect(existsSync(unfinishedDay)).toBe(false);
     expect(existsSync(fresh)).toBe(true);
