@@ -20,12 +20,17 @@ import { join } from 'node:path';
 const MAX_INPUT_BYTES = 1024 * 1024;
 const INPUT_TIMEOUT_MS = 2000;
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+// On win32 a reader that holds the record file makes the rename fail for a moment; these retries wait out that moment.
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RENAME_RETRIES = 5;
+const RENAME_RETRY_MS = 20;
 
 /** The state of a Codex hook event, or null when the event does not change the state. */
 function codexState(event, input) {
   switch (event) {
     case 'SessionStart':
-      return { state: 'idle' };
+      // Codex sends the SessionStart of a compaction inside a turn, so a compaction leaves the state as it is.
+      return input.source === 'compact' ? null : { state: 'idle' };
     case 'UserPromptSubmit':
     case 'PostToolUse':
       return { state: 'working' };
@@ -93,23 +98,41 @@ function readRecord(file) {
   }
 }
 
-/** A Codex SessionStart from a clear or a resume takes the file over from another session of the same launch. */
-function takesOver(event, input) {
-  return event === 'SessionStart' && (input.source === 'clear' || input.source === 'resume');
+/**
+ * A new Codex session takes the file over from another session of the same launch: a clear always, a startup, fork or
+ * resume only when the current record is idle, so a turn that is still working keeps its state.
+ */
+function takesOver(event, input, current) {
+  if (event !== 'SessionStart') return false;
+  if (input.source === 'clear') return true;
+  return ['startup', 'fork', 'resume'].includes(input.source) && current?.state === 'idle';
 }
 
-/** Another session of the same launch owns the file: its events are left out. */
-function ownedByOtherSession(file, launchAttemptId, sessionId) {
-  const current = readRecord(file);
+/** Another session of the same launch owns the record: its events are left out. */
+function ownedByOtherSession(current, launchAttemptId, sessionId) {
   return current !== null && current.launch_attempt_id === launchAttemptId && (current.session_id ?? null) !== (sessionId ?? null);
 }
 
+/** Renames the temporary file over the record; on win32 a transient rename error is retried a few times. */
+async function renameRecord(temp, file) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(temp, file);
+      return;
+    } catch (error) {
+      const transient = process.platform === 'win32' && RENAME_RETRY_CODES.has(error?.code);
+      if (!transient || attempt >= RENAME_RETRIES) throw error;
+      await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_MS));
+    }
+  }
+}
+
 /** Writes the record through a temporary file next to it and a rename, so a reader sees the old or the new file. */
-function writeRecord(file, record) {
+async function writeRecord(file, record) {
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-    renameSync(temp, file);
+    await renameRecord(temp, file);
   } catch (error) {
     try {
       unlinkSync(temp);
@@ -147,7 +170,8 @@ async function main() {
 
   // The worker directory must already exist; it is never created here, so a missing one ends the hook silently.
   const file = join(stateRoot, 'workers', workerName, 'provider-state.json');
-  if (!takesOver(event, input) && ownedByOtherSession(file, launchAttemptId, input.session_id)) return;
+  const current = readRecord(file);
+  if (!takesOver(event, input, current) && ownedByOtherSession(current, launchAttemptId, input.session_id)) return;
 
   const record = {
     schema_version: 1,
@@ -161,7 +185,7 @@ async function main() {
     ...(typeof input.transcript_path === 'string' ? { transcript_path: input.transcript_path } : {}),
     updated_at: new Date().toISOString(),
   };
-  writeRecord(file, record);
+  await writeRecord(file, record);
 }
 
 main()

@@ -107,6 +107,36 @@ describe('provider state hook', () => {
     expect(readFileSync(stateFile()).equals(before)).toBe(true);
   });
 
+  it('keeps a working record when the SessionStart of a compaction arrives inside the turn', () => {
+    expect(runHook(eventInput('UserPromptSubmit')).status).toBe(0);
+
+    expect(runHook(eventInput('SessionStart', { source: 'compact' })).status).toBe(0);
+
+    expect(JSON.parse(readFileSync(stateFile(), 'utf8')).state).toBe('working');
+  });
+
+  it('lets a startup, fork or resume SessionStart take an idle file over, but not a working one', () => {
+    for (const source of ['startup', 'fork', 'resume']) {
+      expect(runHook(eventInput('SessionStart', { session_id: 'session-a', source: 'clear' })).status).toBe(0);
+      expect(runHook(eventInput('Stop', { session_id: 'session-a' })).status).toBe(0);
+      expect(runHook(eventInput('SessionStart', { session_id: 'session-b', source })).status).toBe(0);
+      expect(JSON.parse(readFileSync(stateFile(), 'utf8'))).toMatchObject({ session_id: 'session-b', state: 'idle' });
+
+      expect(runHook(eventInput('UserPromptSubmit', { session_id: 'session-b' })).status).toBe(0);
+      const before = readFileSync(stateFile());
+      expect(runHook(eventInput('SessionStart', { session_id: 'session-c', source })).status).toBe(0);
+      expect(readFileSync(stateFile()).equals(before)).toBe(true);
+    }
+  });
+
+  it('lets a clear SessionStart take the file over even while the record is working', () => {
+    expect(runHook(eventInput('UserPromptSubmit', { session_id: 'session-a' })).status).toBe(0);
+
+    expect(runHook(eventInput('SessionStart', { session_id: 'session-b', source: 'clear' })).status).toBe(0);
+
+    expect(JSON.parse(readFileSync(stateFile(), 'utf8'))).toMatchObject({ session_id: 'session-b', state: 'idle' });
+  });
+
   it('exits 0 with no output and writes nothing without OMC_TEAM_WORKER and with non-JSON input', () => {
     const run = runHook('nie json', teamEnv({ OMC_TEAM_WORKER: undefined }));
 
