@@ -848,6 +848,23 @@ const file: GroupFile = {
         },
       ],
     },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_SNAPSHOT_DELTA',
+      feature: 'browser',
+      title: 'Page snapshots show only what changed',
+      summary: 'After the first read of a page, a snapshot lists only what changed, and an element keeps its uid.',
+      // scripts/browser-mcp.mjs snapshotMemoryFor reads OMC_BROWSER_SNAPSHOT_DELTA === '1' and gives the relay its memory.
+      switch: { kind: 'env', env: 'OMC_BROWSER_SNAPSHOT_DELTA', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Claude sees only the changed lines of a repeated page snapshot.',
+        },
+      ],
+    },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_CHANNELS', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_FOLLOW', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_VOICE_LANG', feature: 'discord-voice' },
