@@ -146,4 +146,25 @@ describe('a push that carries a merge', () => {
 
     expect(denial('Bash', 'git push origin feature', dir)).not.toBeNull();
   });
+
+  it('a three-parent merge that writes a path line by hand is read', () => {
+    const dir = mergeRepo('octopus');
+    for (const name of ['uno', 'dos']) {
+      gitIn(dir, ['checkout', '-q', '-b', name, 'main']);
+      writeFileSync(join(dir, `${name}.txt`), `${name}\n`);
+      gitIn(dir, ['add', `${name}.txt`]);
+      gitIn(dir, ['commit', '-q', '-m', name]);
+    }
+    gitIn(dir, ['checkout', '-q', '-b', 'feature', 'main']);
+    writeFileSync(join(dir, 'praca.txt'), 'praca\n');
+    gitIn(dir, ['add', 'praca.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'feature work']);
+    gitIn(dir, ['merge', '-q', '--no-edit', 'uno', 'dos']);
+    // The line is written into the octopus merge itself, so the merge commit keeps its three parents.
+    writeFileSync(join(dir, 'skrypt.txt'), 'uruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'skrypt.txt']);
+    gitIn(dir, ['commit', '-q', '--amend', '--no-edit']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).not.toBeNull();
+  });
 });

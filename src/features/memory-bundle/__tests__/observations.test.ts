@@ -150,6 +150,22 @@ describe('observations in the memory bundle and the snapshots', () => {
     }
   });
 
+  it('keeps a commit SHA and masks the value of AWS_SECRET_ACCESS_KEY in a stored observation', () => {
+    const sha = '3f9c2b7e1a4d8f06c5b2e9d71a3f8c0b6e4d2a95';
+    const secret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+    const db = openTestEvents(tempDir('omc-obs-aws-'));
+    try {
+      insertObservation(db, 'session-1', Date.UTC(2026, 11, 3), {
+        type: 'change', title: 'Rotated AWS key', narrative: `Commit ${sha} restores it. export AWS_SECRET_ACCESS_KEY=${secret}`, files: '', concepts: '',
+      });
+      const narratives = observationRows(db, 10).map((row) => row.narrative).join('\n');
+      expect(narratives).toContain(sha);
+      expect(narratives).not.toContain(secret);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
   it('imports observations and summaries into an empty project once and skips them on a second import', async () => {
     const src = tempDir('omc-obs-import-src-');
     seedEvents(src);

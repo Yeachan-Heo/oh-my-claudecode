@@ -3,12 +3,14 @@
  * optional dependency, loaded on first use like the FTS index). Capture writes the raw tool events into `events`; the observer
  * turns batches of them into `observations` and `summaries`, and the FTS index (fts-store.mjs) is built from these tables.
  * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText). The masking keeps commit
- * SHAs and long names readable, so it uses the credential patterns only.
+ * SHAs and long names readable, so it uses the credential patterns only: maskSpecific, then maskHighConfidenceSecrets (jev-mask.mjs),
+ * which has no long-string rule.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { maskHighConfidenceSecrets } from './jev-mask.mjs';
 import { stripPrivate } from './private-tags.mjs';
 import { providerLib } from './provider-lib.mjs';
 
@@ -173,7 +175,7 @@ export function vacuumEventsInto(file, target) {
 
 /** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
 export function sanitizeText(text) {
-  return redact(stripPrivate(String(text ?? '')));
+  return maskHighConfidenceSecrets(redact(stripPrivate(String(text ?? ''))));
 }
 
 /** Stores one captured tool event. */

@@ -2843,6 +2843,8 @@ function commandReason(command, config, powershellTool = false) {
 const mcpKeyName = (key) => String(key).toLowerCase().replace(/[_-]/g, '');
 const MCP_CONTENT_KEY = new Set(['content', 'contents', 'text', 'body', 'message', 'description', 'prompt', 'filetext', 'filecontent', 'newstring', 'oldstring', 'newtext', 'newcontent', 'replacement', 'patch', 'diff', 'commitmessage', 'title', 'summary', 'comment', 'sourcecode']);
 const MCP_COMMAND_KEY = new Set(['command', 'cmd', 'commandline', 'shellcommand', 'commands', 'argv', 'args']);
+// A text that cannot be one path is split into words the way powershellWriteReason splits its text: a space, a quote or a separator ends a word.
+const MCP_WORD_SPLIT = /[\s'"`;,()|&{}=<>]+/;
 function mcpArgumentReason(value, config, key = '', depth = 0) {
   const name = mcpKeyName(key);
   if (typeof value === 'string') {
@@ -2852,9 +2854,15 @@ function mcpArgumentReason(value, config, key = '', depth = 0) {
       if (w) return w;
     }
     if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
-    // A text that cannot be a path (longComponent) is no path to judge: the lookup of it fails with ENAMETOOLONG, which the path rules read as a denial.
-    if (config.scope === 'worker' && !longComponent(value) && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
-      return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+    // The path rules read the value with `\` as `/` on Windows (slashed). A short value is checked whole. A value that cannot be one path (longComponent)
+    // is split into words: a word that cannot be a path is dropped (its lookup fails with ENAMETOOLONG), and each other distinct word is checked, so the
+    // protected path in a long text is still refused, and long prose or code passes.
+    if (config.scope === 'worker') {
+      const text = slashed(value);
+      const candidates = longComponent(text) ? [...new Set(text.split(MCP_WORD_SPLIT))].filter((word) => word && !longComponent(word)) : [text];
+      if (candidates.some((word) => writesSupervision(word) || writesGit(word) || inExtraPaths(word, config))) {
+        return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+      }
     }
     return null;
   }

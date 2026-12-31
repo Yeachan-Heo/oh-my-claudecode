@@ -493,4 +493,18 @@ describe('worker session: a long text argument of an MCP tool is not read as a p
     expect(denied(mcp({ path: '/repo/.git/hooks/pre-commit' }))).toBe(true);
     expect(denied(mcp({ query: `${'x '.repeat(200)} /home/u/.claude/.credentials.json` }))).toBe(true);
   });
+
+  it('still refuses a .git hook at the end of a long list of paths', () => {
+    expect(denied(mcp({ paths: `${'/repo/src/a.ts\n'.repeat(300)}/repo/.git/hooks/pre-commit` }))).toBe(true);
+  });
+
+  it('still refuses a long Windows path with backslashes, read as a Windows path', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(denied(mcp({ path: `C:\\repo\\${'a'.repeat(120)}\\${'b'.repeat(120)}\\.git\\hooks\\pre-commit` }))).toBe(true);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
 });
