@@ -1,0 +1,220 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHmac } from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+const restart = vi.hoisted(() => ({ systemState: 'running' }));
+const teamMocks = vi.hoisted(() => ({
+  teamReadConfig: vi.fn(async (_teamName: string, _cwd: string): Promise<unknown> => null),
+  teamReadManifest: vi.fn(async (_teamName: string, _cwd: string): Promise<unknown> => null),
+  shutdownTeamV2: vi.fn(async (_teamName: string, _cwd: string, _options: unknown) => ({ outcome: 'cleaned' as const })),
+}));
+
+// Only `systemctl is-system-running` is answered here; every other process call is the real one.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return {
+    ...actual,
+    spawnSync: (...args: Parameters<typeof actual.spawnSync>) => (args[0] === 'systemctl'
+      ? { pid: 0, output: [], status: 0, signal: null, stdout: `${restart.systemState}\n`, stderr: '' }
+      : actual.spawnSync(...args)),
+  };
+});
+vi.mock('../callbacks.js', () => ({ triggerStopCallbacks: vi.fn(async () => undefined) }));
+vi.mock('../../../notifications/index.js', () => ({ notify: vi.fn(async () => undefined) }));
+vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({
+  cleanupBridgeSessions: vi.fn(async () => ({ requestedSessions: 0, foundSessions: 0, terminatedSessions: 0, errors: [] })),
+}));
+vi.mock('../../../team/team-ops.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../team/team-ops.js')>()),
+  teamReadManifest: teamMocks.teamReadManifest,
+  teamReadConfig: teamMocks.teamReadConfig,
+}));
+vi.mock('../../../team/runtime-v2.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../team/runtime-v2.js')>()),
+  shutdownTeamV2: teamMocks.shutdownTeamV2,
+}));
+vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../platform/process-utils.js')>()),
+  getProcessStartIdentity: vi.fn(async () => 'test-process-start'),
+  isProcessIdentityLive: vi.fn(async () => 'dead' as const),
+}));
+vi.mock('../../../lib/presence.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../lib/presence.js')>()),
+  readSessionEndPresence: vi.fn(async () => ({ state: 'active' as const, source: 'cmd' as const, idleSeconds: 3 })),
+}));
+// The worker runs the real cleanupSessionOwnedTeams; the other actions are stubbed.
+vi.mock('../index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../index.js')>()),
+  cleanupSessionPython: vi.fn(async () => undefined),
+  cleanupSessionReplies: vi.fn(async () => undefined),
+  runSessionEndCallbacks: vi.fn(async () => undefined),
+  runSessionEndNotifications: vi.fn(async () => undefined),
+  runSessionEndOpenClaw: vi.fn(async () => undefined),
+  runForegroundSessionEndCleanup: vi.fn(async () => undefined),
+  exportSessionSummary: vi.fn(() => undefined),
+}));
+vi.mock('../action-runner.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../action-runner.js')>()),
+  runSessionEndAction: vi.fn(async (_context: unknown, execute: () => Promise<void>) => {
+    await execute();
+    return { code: 'completed', completed: true };
+  }),
+}));
+
+import { prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, sessionEndJobPath } from '../cleanup-manifest.js';
+import { processSessionEndWorker } from '../worker.js';
+import { runnerEnvironment } from '../action-runner.js';
+import { getGlobalOmcStatePath } from '../../../utils/paths.js';
+
+const TEAM = 'restart-team';
+const INSTANCE = '11111111-1111-4111-8111-111111111111';
+const BOOT_ENV = 'OMC_SESSION_END_TEST_BOOT_ID';
+const BEFORE_RESTART = 'boot-before-restart';
+const AFTER_RESTART = 'boot-after-restart';
+const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_RECOVER', 'OMC_KEEP_TEAMS_AFTER_RESTART', BOOT_ENV] as const;
+
+let tmpDir: string;
+let savedEnv: Record<string, string | undefined>;
+
+function teamDirectory(): string {
+  return path.join(tmpDir, '.omc', 'state', 'team', TEAM);
+}
+
+/** The team as a session of this machine leaves it: its directory, its config, and the session's team state. */
+function seedTeam(sessionId: string): void {
+  fs.mkdirSync(teamDirectory(), { recursive: true });
+  fs.writeFileSync(path.join(teamDirectory(), 'config.json'), JSON.stringify({ instance_id: INSTANCE, leader_session_id: sessionId }));
+  const sessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, 'team-state.json'), JSON.stringify({ active: true, session_id: sessionId, team_name: TEAM, current_phase: 'team-exec' }));
+  teamMocks.teamReadConfig.mockResolvedValue({ instance_id: INSTANCE, leader_session_id: sessionId, workers: [{ name: 'worker-1', pane_id: '%1' }] });
+  teamMocks.teamReadManifest.mockResolvedValue({ instance_id: INSTANCE, leader: { session_id: sessionId } });
+}
+
+/** Ends the session as the SessionEnd hook does: the core and the wiki producer are sealed, and the worker then runs the job. */
+function endSession(sessionId: string): void {
+  expect(prepareCoreManifest(tmpDir, sessionId, { initialTeamNames: [TEAM], reason: 'other' })).not.toBeNull();
+  expect(sealCoreManifest(tmpDir, sessionId)).not.toBeNull();
+  expect(sealWikiManifest(tmpDir, sessionId)).not.toBeNull();
+}
+
+function runWorker(sessionId: string): Promise<void> {
+  return processSessionEndWorker({ directory: tmpDir, sessionId });
+}
+
+function bootStartSeconds(): number {
+  return Math.round(Date.now() / 1000 - os.uptime());
+}
+
+/** Edits a job on disk and signs it again with the machine key, as a job of an older build would be. */
+function resignJob(sessionId: string, edit: (job: Record<string, unknown>) => void): void {
+  const jobPath = sessionEndJobPath(tmpDir, sessionId);
+  const job = JSON.parse(fs.readFileSync(jobPath, 'utf8')) as Record<string, unknown>;
+  delete job.provenance;
+  edit(job);
+  const key = fs.readFileSync(getGlobalOmcStatePath('session-end-job.key'), 'utf8').trim();
+  fs.writeFileSync(jobPath, JSON.stringify({ ...job, provenance: createHmac('sha256', key).update(JSON.stringify(job)).digest('hex') }));
+}
+
+beforeEach(() => {
+  savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-restart-'));
+  process.env.HOME = tmpDir;
+  process.env.USERPROFILE = tmpDir;
+  delete process.env.OMC_RECOVER;
+  delete process.env.OMC_KEEP_TEAMS_AFTER_RESTART;
+  delete process.env[BOOT_ENV];
+  teamMocks.teamReadConfig.mockResolvedValue(null);
+  teamMocks.teamReadManifest.mockResolvedValue(null);
+  teamMocks.shutdownTeamV2.mockReset();
+  teamMocks.shutdownTeamV2.mockResolvedValue({ outcome: 'cleaned' });
+});
+
+afterEach(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+  restart.systemState = 'running';
+  vi.clearAllMocks();
+});
+
+describe('team cleanup after a restart', () => {
+  it('keeps a team a restart left behind: a job of an earlier boot shuts nothing down and completes', async () => {
+    const sessionId = 'restart-earlier-boot';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    // After the restart the machine has another boot id; a new session has another id too, and OMC_RECOVER is unset.
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+    expect(readSessionEndJob(tmpDir, sessionId)).toMatchObject({ phase: 'complete' });
+    expect(fs.existsSync(teamDirectory())).toBe(true);
+    expect(fs.existsSync(path.join(teamDirectory(), 'config.json'))).toBe(true);
+  });
+
+  it('shuts the team down once when the job was recorded in the same boot, as before', async () => {
+    const sessionId = 'restart-same-boot';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+  });
+
+  it('treats a job of an older build, created before the boot began, as a job of an earlier boot', async () => {
+    const sessionId = 'restart-older-build';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    resignJob(sessionId, (job) => {
+      delete job.boot;
+      job.createdAt = new Date((bootStartSeconds() - 3600) * 1000).toISOString();
+    });
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+    expect(readSessionEndJob(tmpDir, sessionId)).toMatchObject({ phase: 'complete' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('leaves the team alone while the system is stopping, in the same boot', async () => {
+    const sessionId = 'restart-stopping';
+    restart.systemState = 'stopping';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
+  it('restores the shutdown of both points with OMC_KEEP_TEAMS_AFTER_RESTART=0, and passes the switch to team-cleanup', async () => {
+    const sessionId = 'restart-switch-off';
+    process.env.OMC_KEEP_TEAMS_AFTER_RESTART = '0';
+    restart.systemState = 'stopping';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(runnerEnvironment({ actionName: 'team-cleanup' } as Parameters<typeof runnerEnvironment>[0]))
+      .toMatchObject({ OMC_KEEP_TEAMS_AFTER_RESTART: '0' });
+  });
+});

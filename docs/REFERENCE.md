@@ -316,6 +316,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_TRACK_RECORD` | `0` | Set to `1` to add each finished team task's outcome to the track-record file. |
 | `OMC_TEAM_SCALING_ENABLED` | _(unset)_ | Set to `1` (also `true`, `yes`, `on` or `enabled`) to enable dynamic team scaling. Off otherwise. |
 | `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
+| `OMC_KEEP_TEAMS_AFTER_RESTART` | `1` | Keeps a team left over from before a computer restart instead of letting the next session shut it down. Set to `0` for the old behavior. On macOS this works only if the team cleanup had not started before the computer went down. |
 | `OMC_TELEGRAM_NOTIFIER_BOT_TOKEN` | _(unset)_ | Telegram bot token for notifications (`OMC_TELEGRAM_BOT_TOKEN` is read too). |
 | `OMC_TELEGRAM_NOTIFIER_CHAT_ID` | _(unset)_ | Telegram chat ID for notifications. |
 | `OMC_TELEGRAM_NOTIFIER_UID` | _(unset)_ | Last fallback for the Telegram chat ID, read after the other chat ID variables. |

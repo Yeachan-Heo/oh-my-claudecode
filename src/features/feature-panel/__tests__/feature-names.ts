@@ -247,6 +247,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'BOARD',
     'OBSERVATIONS',
     'LOCK_DEBUG',
+    'KEEP_TEAMS_AFTER_RESTART',
   ],
   planning: [
     'RALPLAN_INTENT',
