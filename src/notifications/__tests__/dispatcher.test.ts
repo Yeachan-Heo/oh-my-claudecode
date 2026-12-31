@@ -820,6 +820,75 @@ describe("sendTelegram", () => {
     });
   });
 
+  // The next https request answers with `status` and `headers`; `finish` then drives the response events. Returns the request.
+  async function answerNextRequest(
+    status: number,
+    headers: Record<string, string>,
+    finish: (res: EventEmitter & { complete: boolean }) => void,
+  ) {
+    const { request } = await import("https");
+    const req = Object.assign(new EventEmitter(), { write: vi.fn(), destroy: vi.fn(), end: vi.fn() });
+    vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+      const callback = args[args.length - 1] as (res: unknown) => void;
+      req.end.mockImplementation(() => {
+        const res = Object.assign(new EventEmitter(), { statusCode: status, headers, complete: false });
+        callback(res);
+        finish(res);
+      });
+      return req as any;
+    });
+    return req;
+  }
+
+  it.each(["aborted", "error", "close"])(
+    "resolves a 200 answer that emits %s before its body ends as an unknown outcome and destroys the request",
+    async (event) => {
+      const req = await answerNextRequest(200, {}, (res) => {
+        if (event === "error") res.emit("error", new Error("aborted"));
+        else res.emit(event);
+      });
+
+      const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+      expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted", retry: { delivered: "unknown" } });
+      expect(req.destroy).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["aborted", "error", "close"])(
+    "keeps the 429 status and Retry-After when the response emits %s before its body ends",
+    async (event) => {
+      const req = await answerNextRequest(429, { "retry-after": "7" }, (res) => {
+        if (event === "error") res.emit("error", new Error("aborted"));
+        else res.emit(event);
+      });
+
+      const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+      expect(result).toEqual({
+        platform: "telegram",
+        success: false,
+        error: "HTTP 429",
+        retry: { delivered: "no", afterMs: 7000 },
+      });
+      expect(req.destroy).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps a complete answer successful when the response closes after its end", async () => {
+    const req = await answerNextRequest(200, {}, (res) => {
+      res.complete = true;
+      res.emit("data", Buffer.from(JSON.stringify({ ok: true, result: { message_id: 4242 } })));
+      res.emit("end");
+      res.emit("close");
+    });
+
+    const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+    expect(result).toEqual({ platform: "telegram", success: true, messageId: "4242" });
+    expect(req.destroy).not.toHaveBeenCalled();
+  });
+
   it("handles response parse failure gracefully", async () => {
     const { request } = await import("https");
     const EventEmitter = require("events");
