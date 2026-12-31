@@ -572,9 +572,33 @@ function githubRemoteUrl(repoRoot: string, target: string): string {
   const names = new Set(remotes.split(/\r?\n/).map(line => line.split(/\s/)[0]));
   if (!names.has(remote)) return remote;
 
-  const url = gitConfigValue(repoRoot, `remote.${remote}.pushurl`) ?? gitConfigValue(repoRoot, `remote.${remote}.url`);
+  // git push goes to the push addresses. A pushurl that names another repository must not become the target.
+  const pushesToTarget = pushAddresses(remotes, remote).every(address => namesGitHubRepository(address, target));
+  const url = (pushesToTarget ? gitConfigValue(repoRoot, `remote.${remote}.pushurl`) : null)
+    ?? gitConfigValue(repoRoot, `remote.${remote}.url`);
   if (url === null) throw new Error(`remote ${remote} has no URL`);
   return url;
+}
+
+/** The push addresses of a remote: the `(push)` lines of `git remote -v`. */
+function pushAddresses(remotes: string, name: string): string[] {
+  const addresses: string[] = [];
+  for (const line of remotes.split(/\r?\n/)) {
+    const match = line.match(/^(\S+)\s+(\S+)\s+\(push\)(?:\s|$)/);
+    if (match && match[1] === name) addresses.push(match[2]);
+  }
+  return addresses;
+}
+
+/** Whether an address names the GitHub repository `target`. */
+function namesGitHubRepository(address: string, target: string): boolean {
+  const parsed = parseRemoteUrl(address);
+  return parsed?.provider === 'github' && `${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase();
+}
+
+/** The address without the user name and password of an http(s) or ssh URL. Credentials stay with the credential helper. */
+function withoutCredentials(address: string): string {
+  return address.replace(/^(https?:\/\/)[^/]*@/i, '$1').replace(/^(ssh:\/\/[^/:@]+):[^/@]*@/i, '$1@');
 }
 
 /** Whether gh reports that the account can push to a repository. null when gh cannot say. */
@@ -615,10 +639,11 @@ function configurePrPush(request: {
   const sourceAccess = canPushTo(repository);
   if (sourceAccess === null) return refused(`Could not check push access to ${repository}. No push target was set.`);
   if (!sourceAccess) {
-    if (!head.maintainerCanModify) {
+    if (head.crossRepository && !head.maintainerCanModify) {
       return refused('You cannot push to this pull request: the author did not allow edits by maintainers.');
     }
-    const targetAccess = canPushTo(target);
+    // Without an author fork the branch is in the target repository, so its access is the one that counts.
+    const targetAccess = head.crossRepository ? canPushTo(target) : sourceAccess;
     if (targetAccess === null) return refused(`Could not check push access to ${target}. No push target was set.`);
     if (!targetAccess) {
       return refused(`You cannot push to this pull request: your GitHub account has no write access to ${target}.`);
@@ -630,19 +655,26 @@ function configurePrPush(request: {
     execFileSync('git', ['check-ref-format', `refs/heads/${headBranch}`], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
     if (!REPOSITORY_PATTERN.test(repository)) throw new Error(`${repository} is not a repository name`);
 
-    const url = githubRemoteUrl(repoRoot, repository);
+    const url = withoutCredentials(githubRemoteUrl(repoRoot, repository));
     const existing = gitConfigValue(repoRoot, `remote.${remote}.url`);
     if (existing !== null && existing !== url) {
       return refused(`Remote ${remote} already points to another address. It was not changed, and no push target was set.`);
+    }
+
+    // The push refspec names the local branch it sends from. Another branch that still exists keeps its target.
+    const previousPush = gitConfigValue(repoRoot, `remote.${remote}.push`);
+    const previousBranch = previousPush?.split(':')[0].replace(/^\+?(refs\/heads\/)?/, '');
+    if (previousBranch !== undefined && previousBranch !== branch && branchExists(repoRoot, previousBranch)) {
+      return refused(`Remote ${remote} already pushes from branch ${previousBranch}, which still exists. It was not changed, and no push target was set.`);
     }
 
     const options = { cwd: repoRoot, stdio: 'pipe', windowsHide: true } as const;
     execFileSync('git', ['config', `remote.${remote}.url`, url], options);
     execFileSync('git', ['config', `remote.${remote}.push`, `refs/heads/${branch}:refs/heads/${headBranch}`], options);
     execFileSync('git', ['config', `branch.${branch}.pushRemote`, remote], options);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return refused(`Could not set the push target for PR #${number}: ${message}. No push target was set.`);
+  } catch {
+    // git's error text names the command and so the address it was given, so none of it is reported.
+    return refused(`Could not set the push target for PR #${number}. No push target was set.`);
   }
   return { pushTarget: { repository, branch: headBranch }, warnings: [] };
 }

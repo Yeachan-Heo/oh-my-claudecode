@@ -546,5 +546,104 @@ describe('teleport GitHub PR worktrees', () => {
       });
       expect(hasPushRemote('topic')).toBe(false);
     });
+
+    it('reports the missing write access to the target for a pull request from the target repository', async () => {
+      publish(upstream);
+      pullRequestFrom({ repository: 'parent/repo', crossRepository: false, maintainerCanModify: false });
+      stubGhPushAccess({ 'parent/repo': false });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['You cannot push to this pull request: your GitHub account has no write access to parent/repo.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+    });
+
+    it('does not send fixes to a push address that names another repository', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+      git('remote', 'add', 'alice', 'https://github.com/alice/repo.git');
+      git('remote', 'set-url', '--push', 'alice', 'https://github.com/mallory/repo.git');
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/alice/repo.git');
+      expect(dryRun(result.worktreePath!)).toContain('alice/repo.git');
+      expect(dryRun(result.worktreePath!)).not.toContain('mallory');
+    });
+
+    it('does not copy credentials from the author address into the push remote', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+      git('remote', 'add', 'alice', 'https://user:token@github.com/alice/repo.git');
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/alice/repo.git');
+    });
+
+    it('keeps the git command and the address out of a warning about a failed write', async () => {
+      git('remote', 'add', 'alice', 'https://user:token@github.com/alice/repo.git');
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      // The gh stub runs after the checkout and before the first config write. It leaves a lock file, so every write fails.
+      const bin = join(root, 'bin');
+      mkdirSync(bin);
+      writeFileSync(join(bin, 'gh'), `#!/bin/sh\n: > '${join(root, 'repo/.git/config.lock')}'\nprintf '%s' true\n`, { mode: 0o755 });
+      vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, pushTarget: null });
+      expect(result.warnings).toEqual(['Could not set the push target for PR #42. No push target was set.']);
+      expect(hasPushRemote('topic')).toBe(false);
+    });
+
+    it('keeps the push target of the previous checkout while its branch still exists', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+      const first = await teleportCommand(prUrl, { worktreePath, json: true });
+      expect(first).toMatchObject({ branch: 'topic', pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      git('worktree', 'remove', '--force', first.worktreePath!);
+
+      // The old local topic branch still exists, so this checkout takes a new name.
+      const second = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(second).toMatchObject({ success: true, branch: 'pr-42-topic', pushTarget: null });
+      expect(second.warnings).toEqual([
+        'Remote omc-pr-42 already pushes from branch topic, which still exists. It was not changed, and no push target was set.',
+      ]);
+      expect(git('config', '--get', 'remote.omc-pr-42.push')).toBe('refs/heads/topic:refs/heads/topic');
+      expect(hasPushRemote('pr-42-topic')).toBe(false);
+      // The old branch still pushes to its own destination.
+      git('switch', 'topic');
+      expect(git('push', '--dry-run', '--porcelain')).toContain('refs/heads/topic:refs/heads/topic');
+    });
+
+    it('overwrites the push target of a previous branch that is gone', async () => {
+      git('branch', 'topic');
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+      const first = await teleportCommand(prUrl, { worktreePath, json: true });
+      expect(first.branch).toBe('pr-42-topic');
+      git('worktree', 'remove', '--force', first.worktreePath!);
+      git('branch', '-D', 'pr-42-topic');
+      git('branch', '-D', 'topic');
+
+      const second = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(second).toMatchObject({ success: true, branch: 'topic', pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(git('config', '--get', 'remote.omc-pr-42.push')).toBe('refs/heads/topic:refs/heads/topic');
+      expect(dryRun(second.worktreePath!)).toContain('refs/heads/topic:refs/heads/topic');
+    });
   });
 });
