@@ -4,7 +4,7 @@
  * host start, boot time and unreadable-host flag of the session record: a later interruption (a new record) is a new offer.
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -61,11 +61,33 @@ export function readSessionRecoverRecord(omcRoot: string, sessionId: string): Re
     return null;
   }
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as RecoverRecord) : null;
+    return parseRecoverRecord(readFileSync(path, 'utf8'));
   } catch {
     return null;
   }
+}
+
+function parseRecoverRecord(text: string): RecoverRecord | null {
+  const parsed: unknown = JSON.parse(text);
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as RecoverRecord) : null;
+}
+
+/**
+ * The same for a decision that must not take an unreadable record for a missing one: only a file that does not exist gives null.
+ * Any other failure to read or parse it throws.
+ */
+export function readSessionRecoverRecordStrict(omcRoot: string, sessionId: string): RecoverRecord | null {
+  const path = resolveSessionStatePaths('recover', sessionId, undefined, { omcRoot, fileName: 'recover.json' }).sessionScoped;
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  const record = parseRecoverRecord(text);
+  if (!record) throw new Error(`${path} is not a session record`);
+  return record;
 }
 
 /** The interruption the session record of this session names now (see interruptionOfRecord). */
@@ -102,12 +124,19 @@ export type OffersRead = { ok: true; offers: Offer[] } | { ok: false };
 
 type OffersFileRead = { ok: true; file: OffersFile } | { ok: false };
 
-/** The offers file as it is on disk; an empty one when it is missing. `ok: false` when it exists but does not match OffersFileSchema. */
+/** The offers file as it is on disk; an empty one only when it is missing (ENOENT). `ok: false` when it cannot be read or does not match OffersFileSchema. */
 function readOffersFile(globalRoot: string): OffersFileRead {
   const path = offersPath(globalRoot);
-  if (!existsSync(path)) return { ok: true, file: { schema_version: 1, offers: [] } };
+  let raw: string;
   try {
-    const parsed = OffersFileSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, file: { schema_version: 1, offers: [] } };
+    // Any other read failure leaves the existing store unreadable rather than reporting it empty: a write must not overwrite it.
+    return { ok: false };
+  }
+  try {
+    const parsed = OffersFileSchema.safeParse(JSON.parse(raw));
     if (parsed.success) return { ok: true, file: parsed.data };
   } catch {
     // Not JSON: reported as unreadable below.
@@ -124,6 +153,11 @@ export function readOffers(globalRoot: string): OffersRead {
 /** The offer of this interruption of the session, if there is one. */
 export function offerOfInterruption(offers: Offer[], target: OfferTarget): Offer | undefined {
   return offers.find((offer) => offer.session_id === target.sessionId && offer.interruption === target.interruption);
+}
+
+/** The operator dismissed this interruption. Nothing is dismissed while the offers file cannot be read: the session is listed then. */
+export function isDismissed(offers: OffersRead, target: OfferTarget): boolean {
+  return offers.ok && offerOfInterruption(offers.offers, target)?.state === 'dismissed';
 }
 
 function locked<T>(globalRoot: string, change: () => T): T {
