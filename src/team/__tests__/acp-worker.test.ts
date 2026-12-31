@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { STUB, adapterPid, isAlive } from '../../acp/__tests__/support.js';
+import { stringWidth } from '../../utils/string-width.js';
 import { runAcpWorker, type AcpWorkerProvider } from '../acp-worker.js';
 import { paneHasActiveTask, paneLooksReady } from '../pane-readiness.js';
 import { writeProviderStateSync, type ProviderStateRecord } from '../provider-state.js';
@@ -25,6 +26,8 @@ interface StartOptions {
   startTimeoutMs?: number;
   /** The input is a terminal: readline puts it in raw mode. */
   tty?: boolean;
+  /** The terminal fails when readline leaves raw mode, as a terminal that has gone away does. */
+  rawModeError?: boolean;
   /** The width of the pane. */
   columns?: number;
   env?: NodeJS.ProcessEnv;
@@ -98,7 +101,14 @@ function start(options: StartOptions): Run {
   const log = join(proj, 'stub.log');
   mkdirSync(dirname(absPath(proj, TeamPaths.providerState('team-a', 'w1'))), { recursive: true });
   const input = new PassThrough();
-  if (options.tty) Object.assign(input, { isTTY: true, setRawMode: () => undefined });
+  if (options.tty) {
+    Object.assign(input, {
+      isTTY: true,
+      setRawMode: (on: boolean) => {
+        if (!on && options.rawModeError) input.emit('error', Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }));
+      },
+    });
+  }
   let raw = '';
   const output = new Writable({
     write(chunk, _encoding, callback) {
@@ -188,7 +198,9 @@ const ask = (sessionId, title) => {
 };
 const prompt = async (params) => {
   const text = (params.prompt || []).map((block) => block.text || '').join('');
-  if (text === 'two') {
+  if (text === 'tool') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'git log --oneline --all --graph --decorate -n 50', status: 'pending' } } });
+  } else if (text === 'two') {
     const answers = await Promise.all([ask(params.sessionId, 'first file'), ask(params.sessionId, 'second file')]);
     update(params.sessionId, 'answers ' + JSON.stringify(answers.map((message) => message.result.outcome)));
   } else {
@@ -387,8 +399,92 @@ describe('runAcpWorker', () => {
     expect(lines.filter((line) => line.startsWith('| ')).every((line) => line.length <= 20)).toBe(true);
   }, 20_000);
 
+  it('shows the text typed into the input line in the bottom row, before Enter', async () => {
+    const run = start({ provider: 'gemini', tty: true });
+    await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
+    run.input.write('abc');
+    await waitFor(() => run.screen().split('\n').at(-1) === '› abc', 'the typed text');
+    expect(paneLooksReady(run.screen(), 'gemini')).toBe(true);
+    run.input.write('\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    expect(run.screen()).toContain('| abc');
+  }, 20_000);
+
+  it('keeps the status in the bottom row when text is typed during a turn, and that row is not ready', async () => {
+    const run = start({ provider: 'gemini', stub: ['--delay-ms', '600'], tty: true });
+    run.input.write('hi\n');
+    await waitFor(() => run.raw().includes('Working (esc to interrupt)'), 'the status line');
+    run.input.write('next');
+    await waitFor(() => run.screen().split('\n').at(-1) === 'Working (esc to interrupt) next', 'the typed text under the status');
+    expect(paneHasActiveTask(run.screen(), 'gemini')).toBe(true);
+    expect(paneLooksReady(run.screen(), 'gemini')).toBe(false);
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the first turn to end');
+    run.input.write('\n');
+    await waitFor(() => count(run.states(), 'idle') >= 3, 'the queued turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+  }, 20_000);
+
+  it('shows the typed answer after "answer: " while a question waits, and that row is not ready', async () => {
+    const run = start({ provider: 'opencode', stub: ['--mode', 'write'], tty: true });
+    run.input.write('hello\n');
+    await waitFor(() => run.raw().includes('Permission needed: write file.'), 'the question');
+    run.input.write('y');
+    await waitFor(() => run.screen().split('\n').at(-1) === 'answer: y', 'the typed answer');
+    expect(paneLooksReady(run.screen(), 'opencode')).toBe(false);
+    run.input.write('\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+  }, 20_000);
+
+  it('cuts the typed text to the width of a narrow pane, so the bottom row stays one row', async () => {
+    const run = start({ provider: 'gemini', tty: true, columns: 20 });
+    await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
+    run.input.write('x'.repeat(40));
+    await waitFor(() => (run.screen().split('\n').at(-1) ?? '').startsWith('› xxx'), 'the typed text');
+    expect((run.screen().split('\n').at(-1) ?? '').length).toBeLessThanOrEqual(19);
+    run.input.end();
+    expect(await run.done).toBe(0);
+  }, 20_000);
+
+  it('closes the adapter when the terminal fails as the worker stops', async () => {
+    const run = start({ provider: 'gemini', tty: true, rawModeError: true });
+    await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
+    run.input.write('\x03');
+    expect(await run.done).toBe(0);
+    expect(isAlive(adapterPid(run.log))).toBe(false);
+  }, 20_000);
+
+  it('wraps a tool title and an agent line at the width of a narrow pane, and expands tabs', async () => {
+    const run = start({ provider: 'gemini', script: SCRIPT, columns: 20 });
+    run.input.write('tool\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the tool turn to end');
+    run.input.write('a\tb 中文中文中文中文中文中文\n');
+    await waitFor(() => count(run.states(), 'idle') >= 3, 'the text turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    const lines = run.screen().split('\n');
+    expect(lines.some((line) => line.startsWith('[tool] git log'))).toBe(true);
+    expect(lines).toContain('| a' + ' '.repeat(7) + 'b 中文中文');
+    expect(lines.every((line) => stringWidth(line) <= 20)).toBe(true);
+  }, 20_000);
+
+  it('writes an agent row that exactly fills the pane once, with no empty row after it', async () => {
+    const run = start({ provider: 'gemini', script: SCRIPT, columns: 20 });
+    run.input.write('abcdefghijklmnopqr\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    const lines = run.screen().split('\n');
+    expect(lines.filter((line) => line === '| abcdefghijklmnopqr')).toHaveLength(1);
+    expect(lines).not.toContain('|');
+  }, 20_000);
+
   it('ends with acp_start_failed when the adapter never answers the start, and closes it', async () => {
-    const run = start({ provider: 'gemini', stub: ['--mode', 'silent'], startTimeoutMs: 1_000 });
+    const run = start({ provider: 'gemini', stub: ['--mode', 'silent'], startTimeoutMs: 5_000 });
     // The adapter must have started before its start times out, so that its pid is in the log.
     await waitFor(() => /^pid \d+/m.test(logText(run)), 'the adapter to start');
     expect(await run.done).toBe(1);

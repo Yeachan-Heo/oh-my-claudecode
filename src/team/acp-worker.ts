@@ -15,6 +15,7 @@ import { processStartedAt } from '../acp/process-identity.js';
 import type { SessionRecord } from '../acp/registry.js';
 import { beatSession, recordTurnEnd, recordTurnStart } from '../acp/session-record.js';
 import { eventsPathFor, newRunId } from '../acp/turn.js';
+import { characterAt, getCharWidth, truncateToWidth } from '../utils/string-width.js';
 import { writeProviderStateSync, type ProviderStateKind, type ProviderStateRecord } from './provider-state.js';
 import { absPath, TeamPaths } from './state-paths.js';
 
@@ -36,6 +37,7 @@ const WORKING_WRITE_MS = 5_000;
 const QUEUE_LIMIT = 50;
 const STATUS_LINE = 'Working (esc to interrupt)';
 const PROMPT_LINE = '› ';
+const ANSWER_LINE = 'answer: ';
 const STOP_SIGNALS = ['SIGTERM', 'SIGHUP'] as const;
 const ESCAPE_SEQUENCE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
 // Control characters other than the line feed and the tab, and the C1 controls, which some terminals read as escape sequences.
@@ -72,15 +74,19 @@ interface Question {
 }
 
 type TurnEnd = { ok: true; stopReason: string } | { ok: false; error: unknown };
-type Tail = 'none' | 'status' | 'prompt';
+type Tail = 'none' | 'status' | 'prompt' | 'answer';
+type DrawnTail = Exclude<Tail, 'none'>;
+const TAIL_LABEL: Record<DrawnTail, string> = { status: STATUS_LINE, prompt: PROMPT_LINE, answer: ANSWER_LINE };
 
 /**
- * What the pane shows: whole rows, and below them the status or the prompt, redrawn after each row. A row that is written is never
- * moved back to, so the rows keep their text whatever the width of the pane.
+ * What the pane shows: whole rows, and below them the tail: the status, the prompt or the answer prompt, with the text typed into the
+ * input line, redrawn after each change. A row that is written is never moved back to, so the rows keep their text whatever the width
+ * of the pane.
  */
 class Screen {
   private tail: Tail = 'none';
   private wanted: Tail = 'none';
+  private typed = '';
 
   constructor(private readonly output: Writable) {}
 
@@ -93,6 +99,16 @@ class Screen {
 
   setTail(wanted: Tail): void {
     this.wanted = wanted;
+    this.redraw();
+  }
+
+  /** Shows the text of the input line in the tail. */
+  setTyped(typed: string): void {
+    this.typed = clean(typed).replace(/\t/g, ' ');
+    this.redraw();
+  }
+
+  private redraw(): void {
     this.leaveTail();
     this.drawTail();
   }
@@ -104,10 +120,78 @@ class Screen {
   }
 
   private drawTail(): void {
-    if (this.wanted === 'none' || this.tail !== 'none') return;
-    this.output.write(this.wanted === 'status' ? STATUS_LINE : PROMPT_LINE);
+    if (this.wanted === 'none') return;
+    this.output.write(tailText(this.wanted, this.typed, columnsOf(this.output)));
     this.tail = this.wanted;
   }
+}
+
+/** The tail row: its label and the typed text, cut to the width so that it stays one row. */
+function tailText(tail: DrawnTail, typed: string, columns: number | undefined): string {
+  const label = TAIL_LABEL[tail];
+  const text = tail === 'status' && typed !== '' ? `${label} ${typed}` : `${label}${typed}`;
+  return columns === undefined ? text : truncateToWidth(text, columns - 1, '');
+}
+
+/**
+ * Cuts text into rows of at most `limit()` columns. A tab goes to the next stop of 8 columns and a wide character takes two. A row ends
+ * only when the next character does not fit or a line feed ends it, so a text that fills a row exactly gets no empty row after it.
+ * `emit` gets each row, and whether it goes on from the row before it on the same line.
+ */
+class RowCutter {
+  private cells = '';
+  private used = 0;
+  private continued = false;
+
+  constructor(
+    private readonly limit: () => number,
+    private readonly emit: (cells: string, continued: boolean) => void,
+  ) {}
+
+  add(text: string): void {
+    for (let at = 0; at < text.length; ) {
+      const character = characterAt(text, at);
+      at += character.length;
+      if (character === '\n') {
+        this.newline();
+      } else if (character === '\t') {
+        const spaces = 8 - (this.used % 8);
+        for (let space = 0; space < spaces; space += 1) this.cell(' ', 1);
+      } else {
+        this.cell(character, getCharWidth(character));
+      }
+    }
+  }
+
+  /** Ends the line and emits its row, empty or not. */
+  newline(): void {
+    this.emit(this.cells, this.continued);
+    this.cells = '';
+    this.used = 0;
+    this.continued = false;
+  }
+
+  /** Emits the row being cut, if it holds anything. */
+  flush(): void {
+    if (this.cells !== '') this.newline();
+  }
+
+  private cell(text: string, width: number): void {
+    if (this.cells !== '' && this.used + width > this.limit()) {
+      this.emit(this.cells, this.continued);
+      this.cells = '';
+      this.used = 0;
+      this.continued = true;
+    }
+    this.cells += text;
+    this.used += width;
+  }
+}
+
+/** The width of a stream that is a terminal, in columns; undefined when the stream has no usable width. */
+function columnsOf(stream: object): number | undefined {
+  const columns = (stream as { columns?: number }).columns;
+  return typeof columns === 'number' && columns > 2 ? columns : undefined;
 }
 
 function clean(text: string): string {
@@ -187,13 +271,12 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   let fireCancel: (() => void) | undefined;
   let lastWorkingAt = 0;
   let wake: (() => void) | undefined;
-  /** Agent text of the row being written; it is written when the row ends, so no row is ever redrawn. */
-  let row: string[] = [];
   const queue: string[] = [];
   const questions: Question[] = [];
   const seenTools = new Set<string>();
 
   let finished = false;
+  let adapterExited = false;
   let stopRun: (code: number) => void = () => undefined;
   const stopped = new Promise<number>((resolveStop) => {
     stopRun = resolveStop;
@@ -232,40 +315,27 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     writeState('working');
   };
 
-  /** Writes the agent row being written, if it has text. */
-  const writeRow = (): void => {
-    screen.line(`| ${row.join('')}`);
-    row = [];
+  /** Columns of text per row: the pane width less the "| " in front. No limit when the output has no width. */
+  const textColumns = (): number => {
+    const columns = columnsOf(output);
+    return columns === undefined ? Number.POSITIVE_INFINITY : columns - 2;
   };
+  /** Agent text. A row is written when it ends, so no row is ever redrawn. */
+  const agentRow = new RowCutter(textColumns, (cells) => screen.line(`| ${cells}`));
+  /** A line that is not agent text. Its wrapped rows go on indented by two spaces. */
+  const sayRow = new RowCutter(textColumns, (cells, continued) => screen.line(continued ? `  ${cells}` : cells));
 
   /** Writes the agent row being written, if it has text: before any other line, so the text stays in order. */
-  const endRow = (): void => {
-    if (row.length > 0) writeRow();
-  };
+  const endRow = (): void => agentRow.flush();
 
   /** Writes a line that is not agent text, after the agent row being written. */
   const say = (text: string): void => {
     endRow();
-    screen.line(text);
+    sayRow.add(clean(text));
+    sayRow.newline();
   };
 
-  /** Characters of agent text per row: the pane width less the "| " in front. No limit when the output has no width. */
-  const textColumns = (): number => {
-    const columns = (output as { columns?: number }).columns;
-    return typeof columns === 'number' && columns > 2 ? columns - 2 : Number.POSITIVE_INFINITY;
-  };
-
-  const agentText = (raw: string): void => {
-    const columns = textColumns();
-    for (const character of clean(raw)) {
-      if (character === '\n') {
-        writeRow();
-        continue;
-      }
-      row.push(character);
-      if (row.length >= columns) writeRow();
-    }
-  };
+  const agentText = (raw: string): void => agentRow.add(clean(raw));
 
   const onUpdate = (params: unknown): void => {
     appendFileSync(eventsPath, `${JSON.stringify({ method: 'session/update', params })}\n`);
@@ -287,6 +357,7 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   const showQuestion = (question: Question): void => {
     screen.setTail('none');
     say(`Permission needed: ${question.title}. Type y or n and press Enter.`);
+    screen.setTail('answer');
     writeState('waiting', 'permission');
   };
 
@@ -355,6 +426,7 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     wake = undefined;
   };
 
+  // Registered after readline, so each key has been applied to rl.line when the input line is drawn.
   const onKeypress = (_text: string | undefined, key: { name?: string; ctrl?: boolean } | undefined): void => {
     if (key?.name === 'escape') {
       cancelTurn();
@@ -362,16 +434,21 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
       if (turnActive) cancelTurn();
       else finish(0);
     }
+    screen.setTyped(rl.line);
   };
   const onSignal = (): void => finish(0);
+  // A failing terminal or pane ends the worker; the adapter is closed in the finally block.
+  const onStreamError = (): void => finish(0);
 
   emitKeypressEvents(input);
-  input.on('keypress', onKeypress);
   const rl = createInterface({ input, terminal: isTerminal(input) });
   rl.on('line', onLine);
   rl.on('close', () => finish(0));
+  rl.on('error', onStreamError);
+  output.on('error', onStreamError);
   // Ctrl+C reaches the keypress listener; without a listener here readline would pause the input on it.
   rl.on('SIGINT', () => undefined);
+  input.on('keypress', onKeypress);
   for (const signal of STOP_SIGNALS) process.on(signal, onSignal);
 
   const failStart = (error: unknown): number => {
@@ -476,8 +553,10 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     heartbeat.unref();
     live.heartbeat = heartbeat;
     writeState('idle');
-    // An adapter that exits while no turn runs ends the worker here; during a turn the turn's request fails instead.
+    // An adapter that exits while no turn runs ends the worker here. During a turn its request fails; when the exit came before the
+    // reply was read, the loop below sees the flag once the turn has ended.
     void connection.exited.then(() => {
+      adapterExited = true;
       if (turnActive || finished) return;
       writeState('failed', 'acp_adapter_exited');
       say('The agent exited.');
@@ -485,6 +564,12 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     });
 
     for (;;) {
+      if (finished) return 0;
+      if (adapterExited) {
+        writeState('failed', 'acp_adapter_exited');
+        say('The agent exited.');
+        return 1;
+      }
       if (queue.length === 0) {
         screen.setTail('prompt');
         await new Promise<void>((resolveWake) => {
@@ -505,13 +590,19 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   } finally {
     if (live.heartbeat) clearInterval(live.heartbeat);
     input.off('keypress', onKeypress);
-    rl.close();
-    // A start still in progress is cancelled; the adapter is closed once it is up or stopped, so none is left running.
+    output.off('error', onStreamError);
+    // A start still in progress is cancelled; the adapter is closed once it is up or stopped, so none is left running. It is closed
+    // before the input, so a failing terminal cannot leave it running.
     if (live.connection) {
       await live.connection.close();
     } else if (live.opening) {
       startAbort.abort();
       await live.opening.then((connection) => connection.close(), () => undefined);
+    }
+    try {
+      rl.close();
+    } catch {
+      // The terminal is gone; the adapter is already closed.
     }
     recordTurnEnd(recordCwd, record, false, lastStop);
     for (const signal of STOP_SIGNALS) process.off(signal, onSignal);

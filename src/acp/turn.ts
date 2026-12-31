@@ -68,16 +68,19 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     throw new AcpError('ACP_RESUME_UNSUPPORTED', `ACP_RESUME_UNSUPPORTED: session ${resume.id} has no agent session to continue`);
   }
   const now = new Date().toISOString();
-  const base: SessionRecord = resume ?? {
-    id: newRunId(),
-    ...(options.label ? { label: options.label } : {}),
-    alias: options.alias,
-    cwd,
-    mode: options.mode,
-    status: 'idle',
-    createdAt: now,
-    updatedAt: now,
-  };
+  // A resumed record is saved in this project's directory, whatever cwd the record was saved with.
+  const base: SessionRecord = resume
+    ? { ...resume, cwd }
+    : {
+        id: newRunId(),
+        ...(options.label ? { label: options.label } : {}),
+        alias: options.alias,
+        cwd,
+        mode: options.mode,
+        status: 'idle',
+        createdAt: now,
+        updatedAt: now,
+      };
   const eventsPath = eventsPathFor(cwd, base.id);
   // The exclusive claim is what makes two turns of one session impossible, and it alone decides whether an earlier turn is still running.
   const releaseClaim = claimSessionTurn(cwd, base.id);
