@@ -237,6 +237,39 @@ describe('dropped leader commits that a worker still has', () => {
   });
 
   it.each([
+    ['keeps the removal and edits the replaced line', 'merge', false],
+    ['keeps the removal of a short line only', 'short', false],
+    ['keeps the removal and adds the line to a new file', 'elsewhere', false],
+    ['takes the lines back and later removes them itself', 'own', true],
+  ])('when the leader drops a commit that removed and replaced lines together with its undo, handles a worker that %s', async (_name, how, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const lines = Array.from({ length: 12 }, (_, i) => (i === 5 ? 'x = 5;' : `const line${i} = ${i};`));
+    const body = (without: number[] = [], six = '6'): string => `${lines.map((line, i) => (i === 6 ? `const line6 = ${six};` : line))
+      .filter((_, i) => !without.includes(i)).join('\n')}\n`;
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body([4, 5], '60'));
+    mergeLeader(cwd);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
+    const kept = { merge: body([4, 5], '66'), elsewhere: body([4, 5], '66'), short: body([5], '66'), own: body() }[how]!;
+    writeFileSync(join(cwd, 'x.ts'), kept);
+    if (how === 'elsewhere') writeFileSync(join(cwd, 'y.ts'), 'const line4 = 4;\nx = 5;\n');
+    git(cwd, 'add', '-A', '.');
+    git(cwd, 'commit', '--no-edit');
+    if (how === 'own') commit(cwd, 'x.ts', body([4, 5], '66'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body(...(expected ? [[4, 5], '66'] as const : []) as [number[]?, string?]).trim());
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it.each([
     ['reverted the dropped work', false, true, false, false, undefined, true],
     ['reverted the dropped work, after a restart', false, true, false, true, undefined, true],
     ['did not revert the dropped work', false, false, false, false, undefined, false],

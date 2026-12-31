@@ -166,23 +166,29 @@ export function remerge(repoRoot: string, base: string, commit: string, ontoSha:
 
 /**
  * The lines a diff adds, without surrounding space, as a list of files with their hunks. Binary files are read as text,
- * and a renamed file adds all its lines. Hunks with at most `gap` unchanged lines between them count as one. With
- * `pure`, hunks that also remove lines are left out.
+ * and a renamed file adds all its lines. Hunks with at most `gap` unchanged lines between them count as one.
  */
-function addedLines(repoRoot: string, from: string, to: string, gap = 0, pure = false): string[][][] {
-  const files: string[][][] = [];
+function addedLines(repoRoot: string, from: string, to: string, gap = 0): string[][][] {
+  return Array.from(addedByFile(repoRoot, from, to, gap).values());
+}
+
+/** addedLines() by Git's header line for the file, which is the same in both directions. */
+function addedByFile(repoRoot: string, from: string, to: string, gap = 0): Map<string, string[][]> {
+  const files = new Map<string, string[][]>();
+  let hunks: string[][] = [];
   let inHunk = false;
   for (const line of git(
     repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', `--inter-hunk-context=${gap}`, '--no-renames', '--no-ext-diff', '--no-textconv',
     '--no-color', '--ignore-submodules=none', from, to,
   ).toString('utf-8').split('\n')) {
     if (line.startsWith('@@')) {
-      inHunk = !pure || /^@@ -\d+,0 /.test(line);
-      files.at(-1)!.push([]);
+      inHunk = true;
+      hunks.push([]);
     } else if (line.startsWith('diff ')) {
       inHunk = false;
-      files.push([]);
-    } else if (inHunk && line.startsWith('+') && line.trim() !== '+') files.at(-1)!.at(-1)!.push(line.slice(1).trim());
+      hunks = [];
+      files.set(line, hunks);
+    } else if (inHunk && line.startsWith('+') && line.trim() !== '+') hunks.at(-1)!.push(line.slice(1).trim());
   }
   return files;
 }
@@ -226,18 +232,27 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
   }
 }
 
+/** The lines that `to` lacks of `from`, each as the file it was in and the line. */
+function removedLines(repoRoot: string, from: string, to: string): [file: string, line: string][] {
+  return Array.from(addedByFile(repoRoot, to, from)).flatMap(([file, hunks]) => (
+    hunks.flat().map((line): [string, string] => [file, line])
+  ));
+}
+
 /**
- * Whether merging `tip` into the leader would remove a line that this commit removed without a replacement. Lines that
- * `tip` added elsewhere do not count, because it can have moved them. A copy that `base` already had is no such move.
+ * Whether merging `tip` into the leader would remove a line that this commit removed. A removal that one of the worker's
+ * own commits made in that file does not count. One that is only in a merge does: the worker kept it from the commit.
  */
-export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const removed = addedLines(repoRoot, commit, `${commit}^`, 0, true).flat(2);
-  if (removed.length === 0) return false;
-  const inLeader = new Set(addedLines(repoRoot, tip, leaderSha).flat(2));
-  const inBase = new Set(addedLines(repoRoot, tip, base).flat(2));
-  const added = new Set(addedLines(repoRoot, base, tip).flat(2));
-  return (removed.some(isTelling) ? removed.filter(isTelling) : removed)
-    .some((line) => inLeader.has(line) && inBase.has(line) && !added.has(line));
+export function dropsLinesOf(
+  repoRoot: string, commit: string, base: string, leaderSha: string, tip: string, ownCommits: string[],
+): boolean {
+  const removed = new Set(removedLines(repoRoot, `${commit}^`, commit).map(([, line]) => line));
+  if (removed.size === 0) return false;
+  const inLeader = new Set(removedLines(repoRoot, leaderSha, tip).map(([, line]) => line));
+  const kept = removedLines(repoRoot, base, tip).filter(([, line]) => removed.has(line) && inLeader.has(line));
+  if (kept.length === 0) return false;
+  const own = new Set(ownCommits.flatMap((sha) => removedLines(repoRoot, `${sha}^`, sha)).map((entry) => entry.join('\0')));
+  return kept.some((entry) => !own.has(entry.join('\0')));
 }
 
 /**
