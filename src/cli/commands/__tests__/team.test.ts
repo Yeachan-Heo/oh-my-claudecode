@@ -168,6 +168,7 @@ describe('teamCommand help output', () => {
     expect(logs[0]).toContain('Supported operations');
     expect(logs[0]).toContain('send-message');
     expect(logs[0]).toContain('transition-task-status');
+    expect(logs[0]).toContain("<<'OMC_TEXT'");
   });
 
   it('prints operation-specific help for omc team api <op> --help', async () => {

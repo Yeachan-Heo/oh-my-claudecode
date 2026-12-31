@@ -69,7 +69,9 @@ function count(key) {
 // single simple command counts (`omc team api <operation> ...`, or the plugin bridge form `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api
 // <operation> ...`, as the worker bootstrap prints them): the operation must be the command itself, not text that merely occurs in a longer command line,
 // so the budget cannot be bypassed by adding such text. Quoted text (the JSON input) may hold any character; outside quotes no shell control operator,
-// redirection, command substitution or newline is allowed.
+// redirection, command substitution or newline is allowed. The two canonical rendered stdin forms (scripts/lib/team-api-text-command.mjs: a quoted
+// here-document of the marker OMC_TEXT) are read by their command line without the data body: the closing marker must stand alone on the last line,
+// no marker line may close the document early, and the JSON must re-serialize to the exact text OMC renders.
 const LIFECYCLE_OPERATIONS = 'claim-task|transition-task-status|release-task-claim|renew-task-claim|send-message|read-task';
 const LIFECYCLE_COMMAND = new RegExp(`^\\s*(?:(?:[\\w.~/-]*/)?omc|node\\s+(?:"[^"]*"|[^\\s"]*)/bridge/cli\\.cjs)\\s+team\\s+api\\s+(?:${LIFECYCLE_OPERATIONS})(?=\\s|$)`);
 // The free-text form (scripts/lib/team-api-text-command.mjs): the text is a quoted here-document that ends the command with a line OMC_TEXT. The text is data, so when
@@ -82,14 +84,14 @@ const TEXT_HEAD = new RegExp(`^\\s*(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cl
 function isLifecycleCommand(input) {
   if (!input || typeof input !== 'object') return false;
   if (input.tool_name !== 'Bash') return false;
-  let cmd = String(input.tool_input?.command ?? '');
-  const at = cmd.indexOf(TEXT_START);
-  if (at >= 0 && TEXT_TAIL.test(cmd.slice(at))) {
-    cmd = cmd.slice(0, at);
-    if (!TEXT_HEAD.test(cmd)) return false;
-  }
+  const raw = String(input.tool_input?.command ?? '');
+  const at = raw.indexOf(TEXT_START);
+  const head = at >= 0 && TEXT_TAIL.test(raw.slice(at)) ? raw.slice(0, at) : null;
+  if (head !== null && !TEXT_HEAD.test(head)) return false;
+  const cmd = head ?? raw;
   if (!LIFECYCLE_COMMAND.test(cmd)) return false;
-  if (/`|\$\(/.test(cmd)) return false; // command substitution runs inside double quotes too
+  // In a canonical stdin form the JSON is single-quoted or absent and the here-document body is data, so only a single-line command can expand a substitution.
+  if (head === null && /`|\$\(/.test(cmd)) return false;
   const outsideQuotes = cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""');
   return !/[;&|<>\n]/.test(outsideQuotes);
 }

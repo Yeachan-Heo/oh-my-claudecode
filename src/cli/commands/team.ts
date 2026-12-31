@@ -135,6 +135,7 @@ Examples:
 --input - reads the JSON object from standard input.
 --text-stdin <field> reads the field's text from standard input; only one final newline is removed.
 Use --text-stdin with a quoted here-document for free text or code.
+Standard input here-documents must use the quoted delimiter <<'OMC_TEXT'; guarded worker roles accept only that form.
 `;
 
 const TEAM_API_OPERATION_REQUIRED_FIELDS: Record<TeamApiOperation, string[]> = {

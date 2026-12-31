@@ -925,6 +925,16 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       ]) expect(denied(respond(command)), command).toBe(true);
     }
   });
+  it('(26a-stdin-early) an otherwise valid text-form worker channel with an internal OMC_TEXT line is denied under both prefixes, so the lines after that early delimiter never run', () => {
+    const prefixes = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    for (const prefix of prefixes) {
+      const valid = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: 'hello' });
+      expect(respond(valid), valid).toBe(null);
+      const early = valid.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT');
+      expect(denied(respond(early)), early).toBe(true);
+    }
+  });
   it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX and TMUX_PANE are set', () => {
     const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
     const yes = ['tmux capture-pane -p', 'tmux capture-pane -p -J -S -50', 'tmux capture-pane -p -e', 'tmux capture-pane -e -p -E 10', 'tmux capture-pane -p -S -50 -E -1'];
