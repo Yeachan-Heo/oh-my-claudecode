@@ -13,6 +13,7 @@ import {
   markLaunching,
   type OfferTarget,
   offersPath,
+  offersUnreadableMessage,
   type ReservationOwner,
   type ReserveResult,
   reserveOffer,
@@ -220,6 +221,72 @@ describe('omc recover offers', () => {
     expect(calls(f)).toHaveLength(0);
   });
 
+  it('an offers file with an unreadable date refuses dismiss and auto, and is left byte for byte', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    // The offer is of another session, which is not interrupted now, so `abc` is the one dismiss and auto would act on.
+    const text = JSON.stringify({
+      schema_version: 1,
+      offers: [{ session_id: 'stale', interruption: 'stale-interruption', state: 'dismissed', at: 'not a date', owner_pid: null, owner_start: null, reason: null }],
+    });
+    writeFileSync(offersPath(f.globalRoot), text);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const dismiss = captured();
+    expect(await recoverDismissCommand(['abc'], settings, dismiss.out)).toBe(1);
+    expect(dismiss.lines).toEqual([offersUnreadableMessage(f.globalRoot)]);
+    expect(readFileSync(offersPath(f.globalRoot), 'utf-8')).toBe(text);
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(1);
+    expect(calls(f)).toHaveLength(0);
+    expect(readFileSync(offersPath(f.globalRoot), 'utf-8')).toBe(text);
+  });
+
+  it('an offer older than 30 days is dropped by the next write; one a minute younger than that stays', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const now = Date.now();
+    const day = 24 * 60 * 60_000;
+    const dismissed = (sessionId: string, at: number) => ({
+      session_id: sessionId,
+      interruption: `${sessionId}-interruption`,
+      state: 'dismissed',
+      at: new Date(at).toISOString(),
+      owner_pid: null,
+      owner_start: null,
+      reason: null,
+    });
+    writeFileSync(offersPath(f.globalRoot), JSON.stringify({
+      schema_version: 1,
+      offers: [dismissed('past', now - 30 * day - 60_000), dismissed('edge', now - 30 * day + 60_000)],
+    }));
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc'), omcRoot: f.omcRoot };
+    expect(dismissOffers(f.globalRoot, [target], GONE, now)).toEqual({ held: [], changed: [] });
+    expect(savedOffers(f).map((offer) => offer.session_id).sort()).toEqual(['abc', 'edge']);
+  });
+
+  it('fields this code does not know are kept on the offers file and on an offer that a write replaces', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const now = new Date().toISOString();
+    const interruption = interruptionOf(f.omcRoot, 'abc');
+    writeFileSync(offersPath(f.globalRoot), JSON.stringify({
+      schema_version: 1,
+      written_by: 'a later version',
+      offers: [
+        { session_id: 'abc', interruption, state: 'failed', at: now, owner_pid: null, owner_start: null, reason: 'earlier', note: 'kept' },
+        { session_id: 'other', interruption: 'other-interruption', state: 'dismissed', at: now, owner_pid: null, owner_start: null, reason: null, note: 'kept too' },
+      ],
+    }));
+    expect(dismissOffers(f.globalRoot, [{ sessionId: 'abc', interruption, omcRoot: f.omcRoot }], GONE, Date.now())).toEqual({ held: [], changed: [] });
+    const saved = JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as Record<string, unknown>;
+    expect(saved).toMatchObject({ written_by: 'a later version' });
+    expect(saved.offers).toEqual([
+      expect.objectContaining({ session_id: 'other', state: 'dismissed', note: 'kept too' }),
+      expect.objectContaining({ session_id: 'abc', state: 'dismissed', reason: null, note: 'kept' }),
+    ]);
+  });
+
   it('dismiss refuses an id that is not an interrupted session', async () => {
     const f = fixture();
     const io = captured();
@@ -250,10 +317,10 @@ describe('omc recover offers', () => {
     // Its owner is gone before the launch: free at once.
     const second = ownerOf(reserve(now));
     expect(second).toEqual(first);
-    expect(markLaunching(f.globalRoot, target, { pid: 777, start: 'OTHER' }, now)).toBe(false);
+    expect(markLaunching(f.globalRoot, f.omcRoot, target, { pid: 777, start: 'OTHER' }, now)).toBe('held');
     expect(reserve(now).outcome).toBe('reserved');
 
-    expect(markLaunching(f.globalRoot, target, second, now)).toBe(true);
+    expect(markLaunching(f.globalRoot, f.omcRoot, target, second, now)).toBe('marked');
     expect(reserve(now + 1).outcome).toBe('held');
     expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], GONE, now + 1).held).toEqual(['abc']);
     expect(reserve(now + 10 * 60_000).outcome).toBe('reserved');
@@ -265,7 +332,7 @@ describe('omc recover offers', () => {
     const target: OfferTarget = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     const now = Date.now();
     const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, now));
-    expect(markLaunching(f.globalRoot, target, mine, now)).toBe(true);
+    expect(markLaunching(f.globalRoot, f.omcRoot, target, mine, now)).toBe('marked');
     settleOffer(f.globalRoot, target, mine, 'tmux failed', now);
     const [saved] = (JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf8')) as { offers: Array<Record<string, unknown>> }).offers;
     expect(saved).toMatchObject({ state: 'failed', owner_pid: null, reason: 'tmux failed' });
@@ -371,6 +438,26 @@ describe('omc recover offers', () => {
     expect(io.lines.filter((line) => line.startsWith('second:'))).toEqual(['second: session record changed after the scan; not resumed']);
     expect(startedSessions(f)).toEqual(['omc-recover-first']);
     expect(savedOffers(f).map((offer) => offer.session_id)).toEqual(['first']);
+  });
+
+  it.each(CHANGED_RECORDS)('a session whose record was %s after its reservation is not resumed: no tmux, exit 2, no reservation left', async (_label, record) => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    // The reservation reads the start of this process after it has compared the record, so the record changes right after that check.
+    let changed = false;
+    const lookup: ProcessLookup = (pid) => {
+      if (pid !== process.pid) return null;
+      changed = true;
+      sessionRow(f, 'abc', record);
+      return { ppid: 1, start: 'MINE', args: 'omc' };
+    };
+    const io = captured();
+    expect(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: lookup }, io.out)).toBe(2);
+    expect(changed).toBe(true);
+    expect(io.lines.at(-1)).toBe('abc: session record changed after the scan; not resumed');
+    expect(startedSessions(f)).toEqual([]);
+    expect(savedOffers(f)).toEqual([]);
   });
 
   it('a record with an unreadable host after a restart, cleared after the scan, is not resumed again: no tmux, exit 2', async () => {

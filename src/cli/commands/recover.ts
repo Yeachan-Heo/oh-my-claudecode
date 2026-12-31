@@ -8,6 +8,7 @@
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
+import { z } from 'zod';
 import {
   appendJsonLine,
   BOOT_CHANGE_TOLERANCE_SECONDS,
@@ -33,6 +34,7 @@ import {
   type ReserveResult,
   settleOffer,
 } from '../../features/session-recovery/offers.js';
+import { interruptionOfRecord } from '../../features/session-recovery/interruption.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
@@ -158,29 +160,31 @@ function ageCutoffsPath(globalRoot: string): string {
   return join(globalRoot, 'recover', 'age-cutoffs.json');
 }
 
-function isAgeCutoff(value: unknown): value is AgeCutoff {
-  if (typeof value !== 'object' || value === null) return false;
-  const entry = value as Record<string, unknown>;
-  return (entry.boot_time === null || (typeof entry.boot_time === 'number' && Number.isFinite(entry.boot_time)))
-    && typeof entry.newest_ms === 'number'
-    && Number.isFinite(entry.newest_ms)
-    && typeof entry.at === 'string'
-    && Number.isFinite(Date.parse(entry.at));
-}
+const AgeCutoffSchema = z
+  .object({
+    boot_time: z.number().finite().nullable(),
+    newest_ms: z.number().finite(),
+    at: z.string().refine((at) => !Number.isNaN(Date.parse(at))),
+  })
+  .passthrough();
 
-/** The saved cutoffs; none when the file is missing or unreadable (an unreadable file is replaced on the next save). */
-function readAgeCutoffs(globalRoot: string): AgeCutoff[] {
+const AgeCutoffFileSchema = z.object({ schema_version: z.literal(1), cutoffs: z.array(AgeCutoffSchema) }).passthrough();
+
+/** The saved cutoffs file. A field this code does not know is kept on the file and on each cutoff, so a later write does not drop it. */
+type AgeCutoffFile = { schema_version: 1; cutoffs: AgeCutoff[]; [field: string]: unknown };
+
+/** The saved cutoffs file; an empty one when the file is missing or unreadable (an unreadable file is replaced on the next save). */
+function readAgeCutoffs(globalRoot: string): AgeCutoffFile {
   const path = ageCutoffsPath(globalRoot);
-  if (!existsSync(path)) return [];
+  const empty: AgeCutoffFile = { schema_version: 1, cutoffs: [] };
+  if (!existsSync(path)) return empty;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { schema_version?: unknown; cutoffs?: unknown };
-    if (parsed.schema_version === 1 && Array.isArray(parsed.cutoffs) && parsed.cutoffs.every(isAgeCutoff)) {
-      return parsed.cutoffs;
-    }
+    const parsed = AgeCutoffFileSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+    if (parsed.success) return parsed.data;
   } catch {
     // Not JSON: treated as none below.
   }
-  return [];
+  return empty;
 }
 
 function sameStart(a: unknown, b: unknown): boolean {
@@ -198,7 +202,8 @@ function saveAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   const nowMs = Date.now();
   mkdirSync(dirname(path), { recursive: true });
   withFileLockSync(`${path}.lock`, () => {
-    const cutoffs = readAgeCutoffs(globalRoot);
+    const file = readAgeCutoffs(globalRoot);
+    const cutoffs = file.cutoffs;
     for (const row of rows) {
       // A resume by another window can update the record after the scan judged it: its new boot and activity are not this candidate.
       if (interruptionOf(row.candidate.omcRoot, row.candidate.sessionId) !== row.candidate.interruption) continue;
@@ -213,7 +218,7 @@ function saveAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
       }
     }
     const kept = cutoffs.filter((entry) => nowMs - Date.parse(entry.at) < AGE_CUTOFF_RETENTION_MS);
-    atomicWriteFileSync(path, `${JSON.stringify({ schema_version: 1, cutoffs: kept }, null, 2)}\n`);
+    atomicWriteFileSync(path, `${JSON.stringify({ ...file, schema_version: 1, cutoffs: kept }, null, 2)}\n`);
   }, AGE_CUTOFF_LOCK_OPTIONS);
 }
 
@@ -230,8 +235,12 @@ function ageVerdicts(
   savedCutoffs: readonly AgeCutoff[],
 ): { verdicts: Map<string, AgeVerdict>; rows: AgeRow[] } {
   const rows: AgeRow[] = candidates.flatMap((candidate) => {
+    // Another window may have started the session since the scan: its record no longer names this interruption, so its new
+    // activity is not part of the cohort.
+    const record = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId);
+    if (interruptionOfRecord(record) !== candidate.interruption) return [];
     const at = lastActivityMs(candidate);
-    const recordedBoot = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId)?.bootTime;
+    const recordedBoot = record?.bootTime;
     const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
     return at === undefined ? [] : [{ candidate, at, boot }];
   });
@@ -395,8 +404,9 @@ function resumeOne(
   // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
   takeLoadedSwitches();
   try {
-    if (!markLaunching(globalRoot, target, owner, Date.now())) {
-      out(`${sid}: another process is resuming it; not resumed`);
+    const marked = markLaunching(globalRoot, candidate.omcRoot, target, owner, Date.now());
+    if (marked !== 'marked') {
+      out(`${sid}: ${marked === 'held' ? 'another process is resuming it' : 'session record changed after the scan'}; not resumed`);
       return 2;
     }
   } catch (error) {
@@ -459,7 +469,7 @@ export async function recoverAutoCommand(
   const { candidates, unknown } = scanAll(options);
   // These hosts could not be read this time: nothing is resumed for them, and the operator is told why.
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
-  const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot));
+  const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs);
   // Only the sessions a restart interrupted are recorded: a host-exited session of the current start is not resumed by auto.
   const restartRows = rows.filter((row) => row.candidate.reason === 'boot-changed');
   if (restartRows.length > 0) {

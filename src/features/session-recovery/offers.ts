@@ -4,13 +4,14 @@
  * host start, boot time and unreadable-host flag of the session record: a later interruption (a new record) is a new offer.
  */
 
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { z } from 'zod';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { isSafeSessionId, type RecoverRecord } from '../../../scripts/lib/session-recover.mjs';
+import { interruptionOfRecord } from './interruption.js';
 import type { ProcessLookup } from './scan.js';
 
 export type OfferState = 'dismissed' | 'reserved' | 'failed';
@@ -37,7 +38,6 @@ export const RESERVATION_MS = 10 * 60_000;
 /** Offers older than this are dropped on the next write. */
 const RETENTION_MS = 30 * 24 * 60 * 60_000;
 const LOCK_OPTIONS = { timeoutMs: 5_000, retryDelayMs: 25 };
-const STATES: readonly unknown[] = ['dismissed', 'reserved', 'failed'];
 
 export function offersPath(globalRoot: string): string {
   return join(globalRoot, 'recover', 'offers.json');
@@ -45,15 +45,6 @@ export function offersPath(globalRoot: string): string {
 
 export function offersUnreadableMessage(globalRoot: string): string {
   return `${offersPath(globalRoot)} is unreadable; fix or remove it`;
-}
-
-/**
- * The interruption a session record names: sha256 of its host pid, host start, boot time and `hostUnreadable` (true or false; a record
- * without the field is false). The flag is part of it: clearing an unreadable host leaves the other three fields as they were.
- */
-export function interruptionOfRecord(record: RecoverRecord | null): string {
-  const fields = [record?.hostPid, record?.hostStart, record?.bootTime, record?.hostUnreadable === true].map(String).join('|');
-  return createHash('sha256').update(fields).digest('hex');
 }
 
 /**
@@ -82,34 +73,52 @@ export function interruptionOf(omcRoot: string, sessionId: string): string {
   return interruptionOfRecord(readSessionRecoverRecord(omcRoot, sessionId));
 }
 
-function isOffer(value: unknown): value is Offer {
-  if (typeof value !== 'object' || value === null) return false;
-  const offer = value as Record<string, unknown>;
-  return typeof offer.session_id === 'string'
-    && typeof offer.interruption === 'string'
-    && STATES.includes(offer.state)
-    && typeof offer.at === 'string'
-    && (typeof offer.owner_pid === 'number' || offer.owner_pid === null)
-    && (typeof offer.owner_start === 'string' || offer.owner_start === null)
-    && (typeof offer.reason === 'string' || offer.reason === null)
-    && (offer.launching === undefined || offer.launching === true);
-}
+/**
+ * The offers file. A field this code does not know is kept (passthrough) on the file and on each offer, so a later write does not drop
+ * it. An `at` that is not a readable date makes the whole file unreadable: nothing is written over it.
+ */
+const OfferSchema = z
+  .object({
+    session_id: z.string(),
+    interruption: z.string(),
+    state: z.enum(['dismissed', 'reserved', 'failed']),
+    at: z.string().refine((at) => !Number.isNaN(Date.parse(at))),
+    owner_pid: z.number().nullable(),
+    owner_start: z.string().nullable(),
+    reason: z.string().nullable(),
+    launching: z.literal(true).optional(),
+  })
+  .passthrough();
+
+const OffersFileSchema = z.object({ schema_version: z.literal(1), offers: z.array(OfferSchema) }).passthrough();
+
+/** The fields an offer has in this code; any other field of an offer is one it does not know. */
+const OFFER_FIELDS: ReadonlySet<string> = new Set(Object.keys(OfferSchema.shape));
+
+/** The offers file: its offers, and the fields this code does not know. */
+type OffersFile = { schema_version: 1; offers: Offer[]; [field: string]: unknown };
 
 export type OffersRead = { ok: true; offers: Offer[] } | { ok: false };
 
-/** The offers of the state root; none when the file is missing. `ok: false` when the file exists but is not a valid offers file. */
-export function readOffers(globalRoot: string): OffersRead {
+type OffersFileRead = { ok: true; file: OffersFile } | { ok: false };
+
+/** The offers file as it is on disk; an empty one when it is missing. `ok: false` when it exists but does not match OffersFileSchema. */
+function readOffersFile(globalRoot: string): OffersFileRead {
   const path = offersPath(globalRoot);
-  if (!existsSync(path)) return { ok: true, offers: [] };
+  if (!existsSync(path)) return { ok: true, file: { schema_version: 1, offers: [] } };
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { schema_version?: unknown; offers?: unknown };
-    if (parsed.schema_version === 1 && Array.isArray(parsed.offers) && parsed.offers.every(isOffer)) {
-      return { ok: true, offers: parsed.offers as Offer[] };
-    }
+    const parsed = OffersFileSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+    if (parsed.success) return { ok: true, file: parsed.data };
   } catch {
     // Not JSON: reported as unreadable below.
   }
   return { ok: false };
+}
+
+/** The offers of the state root; none when the file is missing. `ok: false` when the file exists but is not a valid offers file. */
+export function readOffers(globalRoot: string): OffersRead {
+  const read = readOffersFile(globalRoot);
+  return read.ok ? { ok: true, offers: read.file.offers } : { ok: false };
 }
 
 /** The offer of this interruption of the session, if there is one. */
@@ -122,21 +131,32 @@ function locked<T>(globalRoot: string, change: () => T): T {
   return withFileLockSync(`${offersPath(globalRoot)}.lock`, change, LOCK_OPTIONS);
 }
 
-/** The offers as they are now, read under the lock. Throws when the file is unreadable: a change never overwrites it. */
-function current(globalRoot: string): Offer[] {
-  const read = readOffers(globalRoot);
+/** The offers file as it is now, read under the lock. Throws when the file is unreadable: a change never overwrites it. */
+function current(globalRoot: string): OffersFile {
+  const read = readOffersFile(globalRoot);
   if (!read.ok) throw new Error(offersUnreadableMessage(globalRoot));
-  return read.offers;
+  return read.file;
 }
 
-function save(globalRoot: string, offers: Offer[], nowMs: number): void {
-  const kept = offers.filter((offer) => nowMs - Date.parse(offer.at) < RETENTION_MS);
-  atomicWriteFileSync(offersPath(globalRoot), `${JSON.stringify({ schema_version: 1, offers: kept }, null, 2)}\n`);
+/** Writes the file without the offers past the retention; the fields this code does not know are written as they were read. */
+function save(globalRoot: string, file: OffersFile, nowMs: number): void {
+  const kept = file.offers.filter((offer) => nowMs - Date.parse(offer.at) < RETENTION_MS);
+  atomicWriteFileSync(offersPath(globalRoot), `${JSON.stringify({ ...file, schema_version: 1, offers: kept }, null, 2)}\n`);
 }
 
-/** The offers with `offer` in place of the offer of the same session. */
-function withOffer(offers: Offer[], offer: Offer): Offer[] {
-  return [...offers.filter((other) => other.session_id !== offer.session_id), offer];
+/** The fields of an offer this code does not know. */
+function unknownFieldsOf(offer: Offer): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(offer).filter(([key]) => !OFFER_FIELDS.has(key)));
+}
+
+/**
+ * The file with `offer` in place of the offer of the same session. The fields this code does not know are kept from the offer it
+ * replaces, so a rewrite does not drop them.
+ */
+function withOffer(file: OffersFile, offer: Offer): OffersFile {
+  const replaced = file.offers.find((other) => other.session_id === offer.session_id);
+  const others = file.offers.filter((other) => other.session_id !== offer.session_id);
+  return { ...file, offers: [...others, replaced ? { ...unknownFieldsOf(replaced), ...offer } : offer] };
 }
 
 function offerOf(
@@ -196,15 +216,15 @@ export function reserveOffer(
 ): ReserveResult {
   return locked(globalRoot, (): ReserveResult => {
     if (interruptionOf(omcRoot, target.sessionId) !== target.interruption) return { outcome: 'changed' };
-    const offers = current(globalRoot);
-    const existing = offers.find((offer) => offer.session_id === target.sessionId);
+    const file = current(globalRoot);
+    const existing = file.offers.find((offer) => offer.session_id === target.sessionId);
     if (existing?.interruption === target.interruption) {
       if (options.auto && (existing.state === 'dismissed' || existing.state === 'failed')) return { outcome: 'settled' };
       if (isHeld(existing, nowMs, lookup)) return { outcome: 'held' };
     }
     const owner: ReservationOwner = { pid: process.pid, start: ownStart(lookup) };
     const reserved = offerOf(target, 'reserved', nowMs, { owner_pid: owner.pid, owner_start: owner.start, reason: null });
-    save(globalRoot, withOffer(offers, reserved), nowMs);
+    save(globalRoot, withOffer(file, reserved), nowMs);
     return { outcome: 'reserved', owner };
   });
 }
@@ -217,16 +237,28 @@ function isReservationOf(offer: Offer | undefined, target: OfferTarget, owner: R
 }
 
 /**
- * Records that `owner` is about to start the session, so the reservation holds even if this process dies before `settleOffer`. False
- * when the offer is no longer that reservation: nothing is written, and the session must not be started.
+ * Records that `owner` is about to start the session, so the reservation holds even if this process dies before `settleOffer`. The
+ * session must be started only when this returns `marked`. `held` when the offer is no longer that reservation: nothing is written.
+ * `changed` when the session record in `omcRoot` no longer names the interruption (the session was started elsewhere after the
+ * reservation): the reservation is dropped.
  */
-export function markLaunching(globalRoot: string, target: OfferTarget, owner: ReservationOwner, nowMs: number): boolean {
+export function markLaunching(
+  globalRoot: string,
+  omcRoot: string,
+  target: OfferTarget,
+  owner: ReservationOwner,
+  nowMs: number,
+): 'marked' | 'held' | 'changed' {
   return locked(globalRoot, () => {
-    const offers = current(globalRoot);
-    const existing = offers.find((offer) => offer.session_id === target.sessionId);
-    if (!isReservationOf(existing, target, owner)) return false;
-    save(globalRoot, withOffer(offers, { ...existing, at: new Date(nowMs).toISOString(), launching: true }), nowMs);
-    return true;
+    const file = current(globalRoot);
+    const existing = file.offers.find((offer) => offer.session_id === target.sessionId);
+    if (!isReservationOf(existing, target, owner)) return 'held';
+    if (interruptionOf(omcRoot, target.sessionId) !== target.interruption) {
+      save(globalRoot, { ...file, offers: file.offers.filter((offer) => offer !== existing) }, nowMs);
+      return 'changed';
+    }
+    save(globalRoot, withOffer(file, { ...existing, at: new Date(nowMs).toISOString(), launching: true }), nowMs);
+    return 'marked';
   });
 }
 
@@ -244,12 +276,12 @@ export function settleOffer(
   nowMs: number,
 ): void {
   locked(globalRoot, () => {
-    const offers = current(globalRoot);
-    const existing = offers.find((offer) => offer.session_id === target.sessionId);
+    const file = current(globalRoot);
+    const existing = file.offers.find((offer) => offer.session_id === target.sessionId);
     if (!isReservationOf(existing, target, owner)) return;
     const ended = { owner_pid: null, owner_start: null, reason: failure };
     const state: OfferState = failure === null ? 'reserved' : 'failed';
-    save(globalRoot, withOffer(offers, offerOf(target, state, nowMs, ended)), nowMs);
+    save(globalRoot, withOffer(file, offerOf(target, state, nowMs, ended)), nowMs);
   });
 }
 
@@ -272,7 +304,7 @@ export interface DismissResult {
 export function dismissOffers(globalRoot: string, targets: DismissTarget[], lookup: ProcessLookup, nowMs: number): DismissResult {
   return locked(globalRoot, () => {
     const owner = { owner_pid: null, owner_start: null, reason: null };
-    let offers: Offer[] | null = null;
+    let file: OffersFile | null = null;
     const held: string[] = [];
     const changed: string[] = [];
     for (const target of targets) {
@@ -280,15 +312,15 @@ export function dismissOffers(globalRoot: string, targets: DismissTarget[], look
         changed.push(target.sessionId);
         continue;
       }
-      offers ??= current(globalRoot);
-      const existing = offers.find((offer) => offer.session_id === target.sessionId);
+      file ??= current(globalRoot);
+      const existing = file.offers.find((offer) => offer.session_id === target.sessionId);
       if (existing?.interruption === target.interruption && isHeld(existing, nowMs, lookup)) {
         held.push(target.sessionId);
         continue;
       }
-      offers = withOffer(offers, offerOf(target, 'dismissed', nowMs, owner));
+      file = withOffer(file, offerOf(target, 'dismissed', nowMs, owner));
     }
-    if (offers !== null) save(globalRoot, offers, nowMs);
+    if (file !== null) save(globalRoot, file, nowMs);
     return { held, changed };
   });
 }
