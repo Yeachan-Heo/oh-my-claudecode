@@ -393,12 +393,13 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   let inherited: Set<string> | undefined;
   // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
   const isInherited = (line: string, others: string[]): boolean => (
-    others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other))
+    (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other)))
       && (inherited ??= inheritedLines(repoRoot, commit, tip)).has(line)
   );
   return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
     const lines = own.get(file)?.flat() ?? [];
-    if (!word(line) && lines.some(line === '' ? (other) => other !== '' : word)) return false;
+    if (!word(line) && lines.some(line === '' ? (other) => other !== '' : word)
+      && !(line === '' && isInherited(line, lines))) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
       && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(line, lines));
   });
@@ -484,23 +485,34 @@ function editsHunksOf(
 }
 
 /**
- * Where the files of `commit` are in `tip` if its history renamed them. Each step is compared alone: a small file that was
- * renamed and then edited has nothing in common with its first version. A squash leaves only the first and last version.
- * A merge commit can rename a file too, so it is compared with each parent. A path that was made again after its file moved
- * away can be renamed again: then both names count.
+ * Where the files of `commit` are in `tip` if its history renamed or copied them. Each step is compared alone: a small file
+ * that was renamed and then edited has nothing in common with its first version. A squash leaves only the first and last
+ * version. A merge commit can rename or copy a file too, so it is compared with each parent. A path that was made again
+ * after its file moved away can be renamed again: then both names count. Copies are followed as well, since an edited copy
+ * of a dropped file is no rename of it.
  */
 function renamesSince(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
   const renames = new Map<string, Set<string>>();
   for (const args of [['log', '-m', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
     const fields = git(
-      repoRoot, '-c', 'log.diffMerges=separate', args[0]!, '-M', '-l0', '--diff-filter=R', '--name-status', '-z', ...args.slice(1), '--',
+      repoRoot, '-c', 'log.diffMerges=separate', args[0]!, '-M', '-C', '--find-copies-harder', '-l0', '--diff-filter=RC',
+      '--name-status', '-z', ...args.slice(1), '--',
     ).toString('utf-8').split('\0').filter(Boolean);
     const steps = new Map<string, Set<string>>();
     for (let i = 0; i + 2 < fields.length; i += 3) {
-      const [from, to] = [fields[i + 1]!, fields[i + 2]!];
-      const moved = Array.from(steps.values()).filter((names) => names.delete(from));
-      for (const names of moved) names.add(to);
-      if (moved.length === 0) steps.set(from, (steps.get(from) ?? new Set()).add(to));
+      const [status, from, to] = [fields[i]!, fields[i + 1]!, fields[i + 2]!];
+      const copied = status.startsWith('C');
+      const moved = Array.from(steps.values()).filter((names) => names.has(from));
+      if (moved.length > 0) {
+        for (const names of moved) {
+          if (!copied) names.delete(from);
+          names.add(to);
+        }
+      } else {
+        const names = steps.get(from) ?? new Set<string>();
+        names.add(to);
+        steps.set(from, names);
+      }
     }
     for (const [from, names] of steps) if (!renames.has(from)) renames.set(from, names);
   }

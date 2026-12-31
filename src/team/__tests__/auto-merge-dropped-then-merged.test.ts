@@ -430,6 +430,26 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
+  it('holds a worker that kept only the blank line the leader added with another line and then removed', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'other.ts', 'plain\n');
+    commit(config.repoRoot, 'x.ts', body('text: |', '  second'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body('text: |', '', '  first', '  second'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', body('text: |', '  second'));
+    git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    commit(cwd, 'x.ts', body('text: |', '', '  second edited'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('text: |', '  second').trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
+  });
+
   it('releases a worker that deleted another copy of a line after the leader dropped its removal and restoration', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const duplicate = 'const duplicate = 1;';
@@ -485,6 +505,33 @@ describe('dropped leader commits that a worker still has', () => {
     expect(leaderFiles()).not.toContain('newer.txt');
     expect(leaderFiles()).not.toContain('renamed.js');
     expect(leaderFiles()).not.toContain('config.js');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
+  });
+
+  it('holds a worker that kept an edited copy of a line the leader added and then dropped', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+    const body = (limit?: number): string => `${[
+      ...(limit === undefined ? [] : [`const limit = ${limit};`]),
+      ...lines,
+    ].join('\n')}\n`;
+    commit(config.repoRoot, 'config.js', body());
+    commit(config.repoRoot, 'other.txt', 'base\n');
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'config.js', body(100));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    writeFileSync(join(cwd, 'copy.js'), body(100));
+    git(cwd, 'add', '--', 'copy.js');
+    git(cwd, 'commit', '-m', 'Copy the config');
+    commit(cwd, 'copy.js', body(250));
+    commit(config.repoRoot, 'config.js', body());
+    git(cwd, 'merge', '--no-edit', config.leaderBranch);
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('copy.js');
     expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
   });
 
