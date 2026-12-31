@@ -1408,7 +1408,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_KEEP_TEAMS_AFTER_RESTART',
     feature: 'team-runtime',
     title: 'Keep teams after a restart',
-    summary: 'A team left over from before a computer restart is kept, not shut down by the next session. On by default.',
+    summary: 'The cleanup of an old session does not shut down its team during or after a computer restart. On by default.',
     switch: { kind: 'env', env: 'OMC_KEEP_TEAMS_AFTER_RESTART', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [],
