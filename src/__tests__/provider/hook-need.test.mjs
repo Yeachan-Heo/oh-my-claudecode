@@ -130,7 +130,7 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
     const send = `omc team api send-message --input '{}' --text-stdin body`;
     const allowed = [
       `${send} <<'OMC_TEXT'\nkill-session $(kill 1) ; rm x && echo > y\nOMC_TEXT`,
-      `${send} <<'OMC_TEXT'\nit\'s "done"\nOMC_TEXT\n`,
+      `${send} <<'OMC_TEXT'\nit's "done"\nOMC_TEXT\n`,
       `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api transition-task-status --input '{}' --text-stdin result <<'OMC_TEXT'\nok\nOMC_TEXT`,
       `omc team api read-task --input - --json <<'OMC_TEXT'\n{}\nOMC_TEXT`,
     ];
