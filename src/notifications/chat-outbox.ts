@@ -47,7 +47,7 @@ import {
   sendTelegram,
 } from "./dispatcher.js";
 import { registerMessage } from "./session-registry.js";
-import { SendNetworkError, type RetryHint } from "./send-failure.js";
+import { partsToRepeat, SendNetworkError, type RetryHint } from "./send-failure.js";
 import { replyMappingOf, type ReplyMapping } from "./reply-mapping.js";
 import type {
   DiscordBotNotificationConfig,
@@ -100,7 +100,7 @@ export interface ChatEnqueueInput {
   event: NotificationEvent | "channel-block";
   ownerSessionId: string;
   sessionIds: string[];
-  /** Masked later by the queue; the first part is the one the failed try sent. */
+  /** Masked later by the queue. With `failed`, the first part is the one the failed try stopped at: the uncertain part, or the first unsent one. */
   parts: string[];
   /** The failed first try, which sets the first term. Absent: the message is due at once. */
   failed?: RetryHint;
@@ -481,6 +481,7 @@ export function ensureChatWorker(): void {
 
 /** The message of one chat platform: the parts to send and, for a failed send, the hint that says when to try again. */
 interface ChatMessage {
+  /** Absent: the whole message is queued. */
   parts?: string[];
   failed?: RetryHint;
 }
@@ -538,9 +539,10 @@ export function queueChatNow(
 
 /**
  * Stores the messages of failed chat sends that may be repeated. A result with a retry hint on a chat platform is queued
- * with its unsent parts, and gets `queued` when the queue took it. When the chat already holds an entry refused with its
- * key, nothing is sent to it until a new key is set, so the result also gets `refusedKey`. Any other result, and one the
- * queue did not take, keeps its failure as it was. The worker is started by the caller.
+ * with the parts to repeat (`partsToRepeat`: the uncertain part first, then the unsent ones), and gets `queued` when the
+ * queue took it. When the chat already holds an entry refused with its key, nothing is sent to it until a new key is set,
+ * so the result also gets `refusedKey`. Any other result, and one the queue did not take, keeps its failure as it was.
+ * The worker is started by the caller.
  */
 export function queueFailedChats(
   config: NotificationConfig,
@@ -552,7 +554,7 @@ export function queueFailedChats(
   for (const result of results) {
     if (result.retry === undefined || !isChatPlatform(result.platform)) continue;
     const input = chatInput(result.platform, config, event, payload, platformMessages, {
-      parts: result.retry.unsent,
+      parts: partsToRepeat(result.retry),
       failed: result.retry,
     });
     if (input === undefined || !enqueueChat(input)) continue;
@@ -820,18 +822,18 @@ function settleFailure(
     return "stop";
   }
   if (retry.delivered === "no") {
-    entry.parts = retry.unsent ? [...retry.unsent, ...entry.parts.slice(1)] : entry.parts;
+    const repeat = partsToRepeat(retry);
+    entry.parts = repeat ? [...repeat, ...entry.parts.slice(1)] : entry.parts;
     entry.attempts += 1;
     delete entry.inFlight;
     setWait(entry, at, NO_TERMS_MS[Math.min(entry.attempts - 1, NO_TERMS_MS.length - 1)], retry.afterMs);
     rewriteEntry(file, entry);
     return "stop";
   }
-  // Unknown: the failed piece may already be in the chat. The unsent list starts with that piece.
-  const dropped = retry.unsent ? retry.unsent.slice(1) : [];
+  // Unknown: the uncertain piece may already be in the chat. Dropping it keeps the parts after it, the unsent ones.
   if (entry.purpose === "alert") entry.unknownTries += 1;
   if (entry.purpose === "reply" || entry.unknownTries >= MAX_UNKNOWN_TRIES) {
-    entry.parts = [...dropped, ...entry.parts.slice(1)];
+    entry.parts = [...(retry.unsent ?? []), ...entry.parts.slice(1)];
     entry.unknownTries = 0;
     delete entry.inFlight;
     ctx.report.dropped += 1;
@@ -844,7 +846,8 @@ function settleFailure(
     rewriteEntry(file, entry);
     return "again";
   }
-  entry.parts = retry.unsent ? [...retry.unsent, ...entry.parts.slice(1)] : entry.parts;
+  const resend = partsToRepeat(retry);
+  entry.parts = resend ? [...resend, ...entry.parts.slice(1)] : entry.parts;
   delete entry.inFlight;
   setWait(entry, at, UNKNOWN_TERMS_MS[entry.unknownTries - 1], retry.afterMs);
   rewriteEntry(file, entry);

@@ -311,6 +311,31 @@ describe("notify() with the chat queue", () => {
     expect(parts[0]).not.toContain("aaa");
   });
 
+  // Fails today: queueFailedChats passes only retry.unsent, so the part with the unknown outcome (the 500) is left out and
+  // the queue holds just the third part.
+  it("queues the uncertain part and the unsent parts of a split message, in order", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    telegram.answer = (_body, n) =>
+      n === 1 ? { status: 200, body: '{"ok":true,"result":{"message_id":77}}' } : { status: 500, body: '{"ok":false}' };
+    const text = `${"a".repeat(3000)}\n${"b".repeat(3000)}\n${"c".repeat(3000)}`;
+
+    const result = (await notify("ask-user-question", {
+      sessionId: "s1",
+      tmuxPaneId: "%7",
+      message: text,
+    })) as DispatchResult;
+
+    expect(telegram.bodies).toHaveLength(2);
+    expect(result.results[0]).toMatchObject({ platform: "telegram", success: false, queued: true, retry: { delivered: "unknown" } });
+    expect(queueFiles()).toHaveLength(1);
+    const parts = queuedEntry().parts;
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toContain("bbb");
+    expect(parts[0]).not.toContain("ccc");
+    expect(parts[1]).toContain("ccc");
+    expect(parts[1]).not.toContain("bbb");
+  });
+
   // Fails today: the 401 entry holds the chat, so the network failure is queued but nothing sends it until a new key.
   // Today's result has no refusedKey, so willRetryByItself counts it as repeated by the queue.
   it("does not count a network failure as repeated by the queue while the chat waits for a new key", async () => {
