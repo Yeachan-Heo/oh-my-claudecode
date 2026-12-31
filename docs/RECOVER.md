@@ -12,7 +12,7 @@ The switch is off by default. With it off, no recovery file is written and no pe
   time, permission mode (when the host sends it), model, plugin root, config directory, and the claude host process (its
   pid and start time), the machine id, the host name and the pid namespace (Linux, when readable).
 - `<global state root>/recover/projects.jsonl`: one row per project state root (no duplicates).
-- Nothing for a team worker: when `OMC_TEAM_WORKER` is set, SessionStart writes no record, and an existing record of the same session id keeps its files but loses its host fields, so a live worker is not listed. The team's leader is the session that is resumed.
+- Nothing for a team worker: when `OMC_TEAM_WORKER` or `OMX_TEAM_WORKER` is set, SessionStart writes no record, and an existing record of the same session id keeps its files but loses its host fields, so a live worker is not listed. The team's leader is the session that is resumed.
 - `<omc state root>/state/sessions/<session id>/pending-ask.json` while an `AskUserQuestion` waits for an answer. It is
   removed by the answer (PostToolUse with the same tool use id), by an interrupt (Interrupt hook), or shown once on resume.
 
@@ -66,8 +66,14 @@ omc recover dismiss --all
   last activity of its start (`stopped before the restart`). The sessions of one start are those whose recorded boot time differs
   from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. The newest activity of each start is saved in
   `<global state root>/recover/age-cutoffs.json` when `auto` runs, so a later `auto` run still applies its cutoff after the newest
-  session of that start has resumed and no longer appears in the scan. A session that leads an active team (its `team-state.json`
-  is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
+  session of that start has resumed and no longer appears in the scan. Each cutoff records the machine id and host name that wrote it and
+  applies only there; a cutoff saved before these were stored still applies conservatively until it expires. A session that leads an active team (its `team-state.json`
+  is `active: true`, or the config of a team that `omc team` started names it and is not `stopped`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
+- `auto` resumes nothing when a file it needs exists but cannot be read or parsed: the project index, a run ledger, a mode or turn
+  state (also when `active` or `state` has the wrong type), a team config, a session record, or the time of a transcript. It names the file. A session it cannot see could be the newest of its start.
+  A session from before the restart whose host cannot be checked, or whose pid another live Claude process has now, is not resumed,
+  but its activity counts for the 30-minute limit.
+  A crash can cut off the last line of the index or a ledger: `auto` then names the line and stays off until that line is removed.
 
 ```
 [Unit]
@@ -143,7 +149,8 @@ transcript time against the boot time, so this limit stands. The JSON output lis
 
 - `0`: done.
 - `1`: `tmux` or `claude` is not on PATH, `auto` runs without `OMC_RECOVER=1`, or `offers.json` is unreadable (`resume`, `auto`
-  and `dismiss` refuse; `list` still works and shows every interrupted session). A failed tmux start is also `1`.
+  and `dismiss` refuse; `list` still works and shows every interrupted session). `auto` also exits 1 when its scan is not
+  complete. A failed tmux start is also `1`.
 - `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
   its saved directory no longer exists, another live process holds its reservation, or its session record changed after the
   scan (nothing is reserved or started). `dismiss` exits 2 for an id that is not an interrupted session, and also when it
@@ -165,4 +172,4 @@ transcript time against the boot time, so this limit stands. The JSON output lis
 - How the host answers an unclosed `tool_use` on resume is not verified on a live host.
 - A session resumed by hand without the OMC hooks (for example with `DISABLE_OMC=1`, or with the plugin not loaded) is listed while it runs, as described above. Not verified on a live host.
 - A container restart (devcontainer, WSL2) keeps the machine id and gets a new pid namespace. That namespace is not compared after a boot-time change, so the host start time decides. The identifiers after a restart are not verified on a live container.
-- Where `/etc/machine-id` cannot be read, the host name is the machine id; a host name change makes the records foreign, so they are not listed. Records written before this change have no machine id or host name and are not listed until the session starts again.
+- Where there is no `/etc/machine-id` or `/var/lib/dbus/machine-id`, the host name is the machine id. If one exists but cannot be read, `auto` resumes nothing, and SessionStart records the host name; a host name change makes the records foreign, so they are not listed. Records written before this change have no machine id or host name and are not listed until the session starts again.
