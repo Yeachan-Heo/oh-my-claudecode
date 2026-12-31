@@ -2119,6 +2119,7 @@ command="node '<OMC install>/scripts/remote-serve.mjs' --grant NAME",restrict <p
 The other host reads these files from its OMC config root: `OMC_HOME` when it is set, otherwise `$XDG_CONFIG_HOME/omc` (default `~/.config/omc`) on Linux, and `~/.omc` on macOS and Windows:
 
 - `remote-workspaces.json`: a JSON array of absolute workspace paths it trusts. A workspace is compared after symlinks resolve. Any other path is refused with `workspace_not_trusted` before claude starts.
+- `remote-grants.json`: the operations each grant may run, as `{"<grant>": {"ops": ["task", "overview"]}}`. A grant with no entry may run `task` only; an entry is the full list. Bad JSON, a wrong shape or an unknown operation name refuse every request except `status` with `grants_invalid`, before anything runs. `omc remote allow` and `omc remote deny` write it with mode 0600.
 - `remote-ceiling.json`: `{"permission_mode": "default"}` by default. A requested mode above the ceiling is lowered to it. Only the host's owner changes this file.
 - `remote-runs/<grant>/`: the run slots of a grant. A grant runs 16 tasks at a time; the 17th gets `grant_limit`.
 
@@ -2134,7 +2135,15 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 
 ### Grants on the host
 
-`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key, and prints `grant NAME allows: ...` on stderr when `remote-grants.json` has an entry for NAME. `omc remote list` shows the live runs.
+
+`omc remote allow NAME OP` adds an operation to a grant and `omc remote deny NAME OP` removes it. `OP` is `task` or `overview`; another name fails with `unknown operation OP; known: task, overview`. Both print the list the grant now has, for example `grant laptop now allows: task, overview`. A grant with no entry starts from `task`.
+
+A request names its operation with `"op"`; a request without it is a `task`. An operation the runner does not know is refused with `unsupported_op`; one the grant lacks with `op_not_allowed`.
+
+`overview` returns a summary of the sessions on this computer: the session names, their directories, the open questions and the last answers. Off-record sessions are left out. The summary is not limited to the trusted workspaces, and it does not take one of the grant's run slots. It runs `attention --agents --json --exclude-off-record` through the bundled OMC CLI, in the home directory, with a limit of 8 s; a timeout, a failure or a missing CLI file is refused with `overview_failed`. The text comes back in parts. Closing the connection stops it. `allow NAME overview` adds a line that says what the key can now read.
+
+`omc remote revoke NAME` stops the live runs of a grant and removes every operation except `task` from its entry. An entry left with only `task` is removed; an entry with nothing left is kept as `"ops": []`, which allows no operation, not even `task`. A key added later under the same name therefore does not inherit `overview`. It prints `removed the extra permissions of grant NAME` when it removed something. Removing the grant's line from `authorized_keys` stops new runs.
 
 ---
 

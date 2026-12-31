@@ -1,14 +1,23 @@
 /**
  * `omc remote`: the grants and the live runs of the remote task runner on this host (scripts/remote-serve.mjs). A grant
- * is an authorized ssh key whose forced command runs the runner under the grant name. `grant` prints that line, `list`
- * shows the live runs, and `revoke` stops the runs of one grant. Removing the line from authorized_keys stops new runs.
+ * is an authorized ssh key whose forced command runs the runner under the grant name. `grant` prints that line, `allow` and
+ * `deny` set the operations a grant may run, `list` shows the live runs, and `revoke` stops the runs of one grant and takes
+ * away its operations beyond task. Removing the line from authorized_keys stops new runs.
  */
 
 import { Command } from 'commander';
 import { existsSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { GRANT_PATTERN, listLiveRuns, revokeGrant } from '../../../scripts/lib/remote-runs.mjs';
+import {
+  GRANT_PATTERN,
+  REMOTE_OPS,
+  dropGrantOps,
+  explicitGrantOps,
+  listLiveRuns,
+  revokeGrant,
+  setGrantOp,
+} from '../../../scripts/lib/remote-runs.mjs';
 
 const PUBLIC_KEY_PATTERN = /^(ssh|ecdsa|sk)-\S+ [A-Za-z0-9+/=]+( \S.*)?$/;
 
@@ -28,6 +37,10 @@ function invalidGrantName(name: string): boolean {
   return true;
 }
 
+function formatOps(ops: string[]): string {
+  return ops.length === 0 ? 'none' : ops.join(', ');
+}
+
 function grantLine(name: string, options: { pubkey?: string }): number {
   if (invalidGrantName(name)) return 1;
   const script = runnerScript();
@@ -35,6 +48,8 @@ function grantLine(name: string, options: { pubkey?: string }): number {
     console.error('the install path has a quote character, which the forced command cannot hold');
     return 1;
   }
+  const ops = explicitGrantOps(name);
+  if (ops !== undefined) console.error(`grant ${name} allows: ${formatOps(ops)}`);
   const prefix = `command="node '${script}' --grant ${name}",restrict`;
   if (options.pubkey === undefined) {
     console.log(`${prefix} <public key>`);
@@ -58,6 +73,22 @@ function listRuns(): number {
   return 0;
 }
 
+function setOpCommand(name: string, op: string, allowed: boolean): number {
+  if (invalidGrantName(name)) return 1;
+  if (!REMOTE_OPS.includes(op)) {
+    console.error(`unknown operation ${op}; known: ${REMOTE_OPS.join(', ')}`);
+    return 1;
+  }
+  const ops = setGrantOp(name, op, allowed);
+  console.log(`grant ${name} now allows: ${formatOps(ops)}`);
+  if (allowed && op === 'overview') {
+    console.log(
+      'This key can now read the session names, directories, open questions and last answers on this computer. Off-record sessions are left out.',
+    );
+  }
+  return 0;
+}
+
 function revokeRuns(name: string): number {
   if (invalidGrantName(name)) return 1;
   const { stopped, unstopped } = revokeGrant(name);
@@ -67,6 +98,7 @@ function revokeRuns(name: string): number {
   for (const run of unstopped) {
     console.log(`not stopped: pid ${run.pid} (run ${run.id}): ${run.reason}`);
   }
+  if (dropGrantOps(name)) console.log(`removed the extra permissions of grant ${name}`);
   // A run that is still alive after revoke is not a success.
   return unstopped.length > 0 ? 1 : 0;
 }
@@ -96,6 +128,20 @@ export function remoteCommand(): Command {
     });
 
   cmd
+    .command('allow <name> <op>')
+    .description('Let a grant run one more operation: task or overview')
+    .action((name: string, op: string) => {
+      guard(() => setOpCommand(name, op, true));
+    });
+
+  cmd
+    .command('deny <name> <op>')
+    .description('Stop a grant from running an operation: task or overview')
+    .action((name: string, op: string) => {
+      guard(() => setOpCommand(name, op, false));
+    });
+
+  cmd
     .command('list')
     .description('List the live remote runs')
     .action(() => {
@@ -104,7 +150,7 @@ export function remoteCommand(): Command {
 
   cmd
     .command('revoke <name>')
-    .description('Stop the live runs of a grant')
+    .description('Stop the live runs of a grant and take away its operations beyond task')
     .action((name: string) => {
       guard(() => revokeRuns(name));
     });

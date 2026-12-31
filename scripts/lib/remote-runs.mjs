@@ -8,6 +8,7 @@ import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, re
 import { homedir } from 'os';
 import { isAbsolute, join, relative, sep } from 'path';
 import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 
 /** Run slots per grant. A run holds one slot until it settles. */
 export const REMOTE_SLOT_LIMIT = 16;
@@ -24,6 +25,9 @@ export const GRANT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** Permission modes, least permissive first. A request above the ceiling is lowered to it. */
 const PERMISSION_RANK = { plan: 0, default: 1, acceptEdits: 2, bypassPermissions: 3 };
 export const PERMISSION_MODES = Object.keys(PERMISSION_RANK);
+
+/** Operations a grant may run. task starts a run; overview reads the attention overview of this host. */
+export const REMOTE_OPS = ['task', 'overview'];
 
 /** A failure with the code the remote caller sees, for example workspace_not_trusted or grant_limit. */
 export class RemoteError extends Error {
@@ -70,6 +74,63 @@ export function readCeiling() {
     );
   }
   return mode;
+}
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function grantsInvalid() {
+  return new RemoteError('grants_invalid', 'remote-grants.json needs an object whose entries are { "ops": [...] } with task or overview in ops');
+}
+
+/** The entries of remote-grants.json. A missing file has none; a malformed one is an error, never a wider grant. */
+function readGrants() {
+  const data = readJsonFile(join(remoteRoot(), 'remote-grants.json'), {}, 'grants_invalid');
+  if (!isPlainObject(data)) throw grantsInvalid();
+  for (const entry of Object.values(data)) {
+    if (!isPlainObject(entry) || !Array.isArray(entry.ops) || !entry.ops.every((op) => REMOTE_OPS.includes(op))) throw grantsInvalid();
+  }
+  return data;
+}
+
+function writeGrants(grants) {
+  atomicWriteFileSync(join(remoteRoot(), 'remote-grants.json'), `${JSON.stringify(grants, null, 2)}\n`);
+}
+
+/** The operations remote-grants.json lists for a grant, or undefined when it has no entry for the grant. */
+export function explicitGrantOps(grant) {
+  const grants = readGrants();
+  return Object.hasOwn(grants, grant) ? grants[grant].ops : undefined;
+}
+
+/** The operations a grant may run. Without an entry a grant may run task only, as before overview existed. */
+export function allowedOps(grant) {
+  return explicitGrantOps(grant) ?? ['task'];
+}
+
+/** Allows or denies one operation of a grant. The entry is the full list, so it is written as a whole. Returns that list. */
+export function setGrantOp(grant, op, allowed) {
+  const grants = readGrants();
+  const current = Object.hasOwn(grants, grant) ? grants[grant].ops : ['task'];
+  const ops = REMOTE_OPS.filter((name) => (name === op ? allowed : current.includes(name)));
+  writeGrants({ ...grants, [grant]: { ops } });
+  return ops;
+}
+
+/**
+ * Takes away what a grant got beyond task. An entry left with task alone is removed, so the grant is back to its default;
+ * an entry left with nothing is kept as an empty list, so the grant may not run task either. Returns whether it changed.
+ */
+export function dropGrantOps(grant) {
+  const grants = readGrants();
+  if (!Object.hasOwn(grants, grant)) return false;
+  const ops = grants[grant].ops;
+  const kept = ops.filter((name) => name === 'task');
+  if (kept.length === ops.length) return false;
+  if (kept.length === 0) writeGrants({ ...grants, [grant]: { ops: [] } });
+  else writeGrants(Object.fromEntries(Object.entries(grants).filter(([name]) => name !== grant)));
+  return true;
 }
 
 /** Whether `path` is `root` or lies inside it. Both paths are real paths. */

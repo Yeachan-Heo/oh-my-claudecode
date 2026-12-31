@@ -3054,6 +3054,10 @@ stopomc
 
 > **Note**: `ssh_exec` is registered only when the `ssh` group is enabled with `OMC_ENABLE_TOOLS=ssh` (default off). See [MCP Tools — SSH](./TOOLS.md#ssh) for the host registry format, probes, cwd quoting and output limits; `OMC_DISABLE_TOOLS=ssh` hides the tool again.
 
+### Remote Task Tool (opt-in)
+
+`remote_task` is registered only when `OMC_ENABLE_TOOLS` names `remote`. On the host that runs the tasks, `omc remote allow NAME OP` and `omc remote deny NAME OP` set the operations a grant may run (`task`, `overview`) in `remote-grants.json` in the OMC config root, mode 0600. A grant with no entry may run `task` only. `omc remote revoke NAME` stops the live runs of a grant and removes every operation except `task`; an entry left with nothing allows no operation. `overview` lets the key read the session names, directories, open questions and last answers on that computer; off-record sessions are left out. See [MCP Tools — Remote Tasks](./TOOLS.md#remote-tasks) for the file format, the messages and the overview.
+
 ### Telegram Tool (opt-in)
 
 | Tool                | Status                           | Description |

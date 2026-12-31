@@ -3,18 +3,23 @@
 //   command="node .../remote-serve.mjs --grant NAME",restrict
 // It reads one JSON request line from stdin, checks the workspace against this host's trusted list, lowers the
 // permission mode to this host's ceiling, takes one of the grant's run slots and runs `claude -p` in the workspace.
+// Its `op` is task (the default) or overview; remote-grants.json in the config root lists what each grant may run.
 // It writes NDJSON events to stdout. The caller keeps stdin open while the run lasts; closing stdin stops the run.
 // Event names and limits follow docs/design/2026-12-02-cross-instance-sub-sessions.md of qwen-code (Apache-2.0).
 
-import { spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
-import { isAbsolute } from 'path';
+import { homedir } from 'os';
+import { dirname, isAbsolute, join } from 'path';
+import { fileURLToPath } from 'url';
 import {
   GRANT_PATTERN,
   PERMISSION_MODES,
+  REMOTE_OPS,
   REMOTE_SLOT_LIMIT,
   RemoteError,
   acquireSlot,
+  allowedOps,
   freeSlots,
   isTrustedWorkspace,
   permissionAtMost,
@@ -30,6 +35,8 @@ const KILL_GRACE_MS = 1_000;
 const MAX_REQUEST_BYTES = 64 * 1024;
 const STDERR_TAIL_CHARS = 2048;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/;
+const OVERVIEW_TIMEOUT_MS = 8_000;
+const OVERVIEW_MAX_BYTES = 4 * 1024 * 1024;
 
 function grantFromArgs(args) {
   const index = args.indexOf('--grant');
@@ -231,6 +238,46 @@ function startRun(request) {
   child.on('close', onClose);
 }
 
+/**
+ * The attention overview of this host, from the OMC CLI that sits beside scripts/. It runs in the home directory and keeps
+ * no run slot. Its output goes out in parts like a completion, then `settled`.
+ */
+function sendOverview() {
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bridge', 'cli.cjs');
+  child = execFile(
+    process.execPath,
+    [cli, 'attention', '--agents', '--json', '--exclude-off-record'],
+    {
+      cwd: homedir(),
+      timeout: OVERVIEW_TIMEOUT_MS,
+      maxBuffer: OVERVIEW_MAX_BYTES,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    },
+    (error, stdout) => {
+      if (cancelled) {
+        finish();
+        return;
+      }
+      if (error) {
+        fail('overview_failed', error.message.slice(0, 200));
+        return;
+      }
+      const parts = Math.max(1, Math.ceil(stdout.length / COMPLETION_PART_CHARS));
+      for (let part = 0; part < parts; part += 1) {
+        emit({
+          event: 'overview',
+          part,
+          parts,
+          text: stdout.slice(part * COMPLETION_PART_CHARS, (part + 1) * COMPLETION_PART_CHARS),
+        });
+      }
+      emit({ event: 'settled' });
+      finish();
+    },
+  );
+}
+
 function handleRequest(line) {
   let request;
   try {
@@ -248,8 +295,18 @@ function handleRequest(line) {
     finish();
     return;
   }
+  const op = request.op ?? 'task';
+  if (!REMOTE_OPS.includes(op)) {
+    fail('unsupported_op', 'this runner does not know the operation');
+    return;
+  }
   try {
-    startRun(request);
+    if (!allowedOps(grant).includes(op)) {
+      fail('op_not_allowed', 'the grant does not allow ' + op);
+      return;
+    }
+    if (op === 'overview') sendOverview();
+    else startRun(request);
   } catch (error) {
     if (error instanceof RemoteError) fail(error.code, error.message);
     else fail('internal', error instanceof Error ? error.message : String(error));
