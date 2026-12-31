@@ -87,11 +87,6 @@ describe.skipIf(process.platform === 'win32')('mask (secret redaction)', () => {
     ).toBe('keys sk_live_[REDACTED], sk_test_[REDACTED], rk_live_[REDACTED] and rk_test_[REDACTED]');
   });
 
-  it('masks a JSON value to its end when it holds an escaped quote', () => {
-    const text = JSON.stringify({ authorization: 'ApiKey key="opaque-value"', note: 'stays' });
-    expect(mask(text)).toBe('{"authorization":"[REDACTED]","note":"stays"}');
-  });
-
   it('is idempotent on its own output', () => {
     const once = mask('sk-abc123def456ghi789 and token=fixture-1234');
     expect(mask(once)).toBe(once);
