@@ -29,7 +29,6 @@ import {
 } from "../lib/file-lock.js";
 import {
   ChannelApiError,
-  SendNetworkError,
   defaultChannelHttp,
   discordDestination,
   slackDestination,
@@ -40,7 +39,7 @@ import { chatConfigFor, type ChatPlatformConfig } from "./chat-delivery.js";
 import { maskedQueueBody, outboxEnabled, outboxRoot, spawnOutboxFlush } from "./outbox.js";
 import { replyMessageIds, sendDiscord, sendDiscordBot, sendSlack, sendSlackBot, sendTelegram } from "./dispatcher.js";
 import { registerMessage, type SessionMapping } from "./session-registry.js";
-import type { RetryHint } from "./send-failure.js";
+import { SendNetworkError, type RetryHint } from "./send-failure.js";
 import type {
   DiscordBotNotificationConfig,
   DiscordNotificationConfig,
