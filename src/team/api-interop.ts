@@ -839,11 +839,11 @@ export async function executeTeamApiOperation(
         const teamName = String(args.team_name || '').trim();
         const fromWorker = String(args.from_worker || '').trim();
         const toWorker = String(args.to_worker || '').trim();
-        const body = String(args.body || '').trim();
+        const body = String(args.body || '');
         if (!fromWorker) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'from_worker is required. You must identify yourself.' } };
         }
-        if (!teamName || !toWorker || !body) {
+        if (!teamName || !toWorker || !body.trim()) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, to_worker, body are required' } };
         }
 
@@ -887,8 +887,8 @@ export async function executeTeamApiOperation(
       case 'broadcast': {
         const teamName = String(args.team_name || '').trim();
         const fromWorker = String(args.from_worker || '').trim();
-        const body = String(args.body || '').trim();
-        if (!teamName || !fromWorker || !body) {
+        const body = String(args.body || '');
+        if (!teamName || !fromWorker || !body.trim()) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, body are required' } };
         }
 

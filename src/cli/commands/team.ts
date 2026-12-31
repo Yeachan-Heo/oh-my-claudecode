@@ -20,6 +20,7 @@ import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/t
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 import { existsSync } from 'node:fs';
+import { isatty } from 'node:tty';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -102,7 +103,7 @@ Roles (optional): architect, executor, planner, analyst, critic, debugger, verif
 `;
 
 const TEAM_API_HELP = `
-Usage: omc team api <operation> [--input <json>] [--json]
+Usage: omc team api <operation> [--input <json>|--input -] [--text-stdin <field>] [--json]
        omc team api <operation> --help
 
 Supported operations:
@@ -111,6 +112,11 @@ Supported operations:
 Examples:
   omc team api list-tasks --input '{"team_name":"my-team"}' --json
   omc team api claim-task --input '{"team_name":"my-team","task_id":"1","worker":"worker-1","expected_version":1}' --json
+
+--input - reads the JSON object from standard input.
+--text-stdin <field> reads the field's text from standard input; only one final newline is removed.
+Use --text-stdin with a quoted here-document for free text or code.
+Standard input here-documents must use the quoted delimiter <<'OMC_TEXT'; guarded worker roles accept only that form.
 `;
 
 const TEAM_API_OPERATION_REQUIRED_FIELDS: Record<TeamApiOperation, string[]> = {
@@ -735,17 +741,50 @@ ${required}${optional}${note}Example:
 `.trim();
 }
 
-function parseTeamApiArgs(args: string[]): {
+// Operations whose free text may come from standard input through --text-stdin, and the field each one fills.
+const TEAM_API_TEXT_FIELDS: Partial<Record<TeamApiOperation, readonly string[]>> = {
+  'send-message': ['body'],
+  'broadcast': ['body'],
+  'transition-task-status': ['result', 'error'],
+};
+
+async function readTeamApiStdin(): Promise<string> {
+  if (isatty(0)) {
+    throw new Error('standard input is a terminal; pass the text through a here-document');
+  }
+  // Not readFileSync(0): any module that imports node:process creates process.stdin, which makes a pipe non-blocking, and
+  // reading it before the writer is done then fails with EAGAIN.
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function parseTeamApiInputJson(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('input must be a JSON object');
+    }
+    return parsed as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(`Invalid --input JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function parseTeamApiArgs(args: string[]): Promise<{
   operation: TeamApiOperation;
   input: Record<string, unknown>;
   json: boolean;
-} {
+}> {
   const operation = resolveTeamApiOperation(args[0] || '');
   if (!operation) {
-    throw new Error(`Usage: omc team api <operation> [--input <json>] [--json]\nSupported operations: ${TEAM_API_OPERATIONS.join(', ')}`);
+    throw new Error(`Usage: omc team api <operation> [--input <json>|--input -] [--text-stdin <field>] [--json]\nSupported operations: ${TEAM_API_OPERATIONS.join(', ')}`);
   }
   let input: Record<string, unknown> = {};
   let json = false;
+  // A call takes its input once: `--input -` takes the whole JSON object, `--text-stdin` one field's text.
+  let inputGiven = false;
+  let stdinSource: { kind: 'json' } | { kind: 'text'; field: string } | undefined;
   for (let i = 1; i < args.length; i += 1) {
     const token = args[i];
     if (token === '--json') {
@@ -755,32 +794,48 @@ function parseTeamApiArgs(args: string[]): {
     if (token === '--input') {
       const next = args[i + 1];
       if (!next) throw new Error('Missing value after --input');
-      try {
-        const parsed = JSON.parse(next) as unknown;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new Error('input must be a JSON object');
-        }
-        input = parsed as Record<string, unknown>;
-      } catch (error) {
-        throw new Error(`Invalid --input JSON: ${error instanceof Error ? error.message : String(error)}`);
+      if (next === '-') {
+        if (stdinSource) throw new Error('standard input can be used only once');
+        if (inputGiven) throw new Error('--input can be given only once');
+        inputGiven = true;
+        stdinSource = { kind: 'json' };
+      } else {
+        if (inputGiven) throw new Error('--input can be given only once');
+        inputGiven = true;
+        input = parseTeamApiInputJson(next);
       }
       i += 1;
       continue;
     }
     if (token.startsWith('--input=')) {
-      const raw = token.slice('--input='.length);
-      try {
-        const parsed = JSON.parse(raw) as unknown;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new Error('input must be a JSON object');
-        }
-        input = parsed as Record<string, unknown>;
-      } catch (error) {
-        throw new Error(`Invalid --input JSON: ${error instanceof Error ? error.message : String(error)}`);
+      if (inputGiven) throw new Error('--input can be given only once');
+      inputGiven = true;
+      input = parseTeamApiInputJson(token.slice('--input='.length));
+      continue;
+    }
+    if (token === '--text-stdin') {
+      const field = args[i + 1];
+      if (!field) throw new Error('Missing value after --text-stdin');
+      if (!(TEAM_API_TEXT_FIELDS[operation] ?? []).includes(field)) {
+        throw new Error(`--text-stdin ${field} is not supported for ${operation}`);
       }
+      if (stdinSource) throw new Error('standard input can be used only once');
+      stdinSource = { kind: 'text', field };
+      i += 1;
       continue;
     }
     throw new Error(`Unknown argument for "omc team api": ${token}`);
+  }
+  // Standard input is read after the arguments are checked, so a bad argument never reaches a write.
+  if (stdinSource?.kind === 'json') {
+    input = parseTeamApiInputJson(await readTeamApiStdin());
+  } else if (stdinSource?.kind === 'text') {
+    const field = stdinSource.field;
+    // Checked before reading, so a duplicate field never waits on a slow or open-ended pipe.
+    if (Object.hasOwn(input, field)) throw new Error(`${field} is given twice: in --input and on standard input`);
+    const text = (await readTeamApiStdin()).replace(/\r?\n$/, '');
+    if (text === '') throw new Error('--text-stdin: standard input is empty');
+    input[field] = text;
   }
   return { operation, input, json };
 }
@@ -1149,9 +1204,9 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
     timestamp: new Date().toISOString(),
   };
 
-  let parsedApi: ReturnType<typeof parseTeamApiArgs>;
+  let parsedApi: Awaited<ReturnType<typeof parseTeamApiArgs>>;
   try {
-    parsedApi = parseTeamApiArgs(args);
+    parsedApi = await parseTeamApiArgs(args);
   } catch (error) {
     if (wantsJson) {
       console.log(JSON.stringify({

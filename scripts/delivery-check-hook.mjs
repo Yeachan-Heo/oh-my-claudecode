@@ -8,11 +8,13 @@
  * or merge runs in. Only an accepted verdict lets the call through: exit 0. Any other verdict (pending, repair, refused),
  * a directory or push that cannot be read, and a failure of the hook itself exit 2 with the reason on stderr.
  * A Bash call is read by the git guard (git-guardrails.mjs); a PowerShell call by its own reader (delivery-powershell.mjs).
+ * The here-document of a rendered team API command is report text that no shell runs, so only its command line is read.
  */
 
 import { readStdin } from './lib/stdin.mjs';
 import { MAX_TIMEOUT_S, runDeliveryCheck } from './lib/delivery-check.mjs';
 import { powershellDelivery } from './lib/delivery-powershell.mjs';
+import { teamApiCommandHead } from './lib/team-api-text-command.mjs';
 
 // The time a PowerShell call may take to read; a longer reading is refused as a call that cannot be read.
 const PS_READ_LIMIT_MS = 10_000;
@@ -70,12 +72,13 @@ async function main() {
     ({ checks, headMoves } = powershellDelivery(command, cwd, checkReadTime));
   } else {
     const guard = await import('./git-guardrails.mjs');
-    checks = checksFor(command, cwd, guard);
+    const read = payload.tool_name === 'Bash' ? teamApiCommandHead(command) : command;
+    checks = checksFor(read, cwd, guard);
     // A call that runs an alias the check cannot read is refused whatever else it names: the push or merge behind the alias is not known.
     if (checks.some((check) => check.alias)) {
       refuse('the command uses a git alias that cannot be read; write the git or gh command itself, not through an alias, in its own call');
     }
-    headMoves = headMovesBeforeDelivery(command, guard);
+    headMoves = headMovesBeforeDelivery(read, guard);
   }
   if (headMoves) {
     refuse('the call changes HEAD before its push or merge; run the push or merge in a separate call, after the change');
