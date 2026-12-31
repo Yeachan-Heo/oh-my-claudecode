@@ -1351,12 +1351,12 @@ describe('worker launch acknowledgement', () => {
     const launchAttempt = await attempt();
     const expected = await acceptFixtureAttempt(launchAttempt);
     const groupId = childAlive ? await spawnGroupWithLiveChild() : 999_998;
-    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('boot-now');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('11111111-1111-4111-8111-111111111111');
     try {
       // The record predates the boot time and its pid is dead. Only the equal boot id keeps the provider unproven here.
       await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
         kind: 'worker_launch_provider_started', pid: groupId, process_start_identity: '1',
-        process_group_id: groupId, boot_id: 'boot-now', written_at: new Date(Date.now() - 600_000).toISOString() }), 'utf8');
+        process_group_id: groupId, boot_id: '11111111-1111-4111-8111-111111111111', written_at: new Date(Date.now() - 600_000).toISOString() }), 'utf8');
       await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) - 60 })).resolves.toBe(false);
       await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
       if (childAlive) expect(() => process.kill(-groupId, 0)).not.toThrow();
@@ -1372,11 +1372,11 @@ describe('worker launch acknowledgement', () => {
     const launchAttempt = await attempt();
     const expected = await acceptFixtureAttempt(launchAttempt);
     const groupId = await spawnGroupWithLiveChild();
-    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('boot-now');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('11111111-1111-4111-8111-111111111111');
     try {
       await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
         kind: 'worker_launch_provider_started', pid: groupId, process_start_identity: '1',
-        process_group_id: groupId, boot_id: 'boot-earlier', written_at: new Date().toISOString() }), 'utf8');
+        process_group_id: groupId, boot_id: '22222222-2222-4222-8222-222222222222', written_at: new Date().toISOString() }), 'utf8');
       // The boot ids prove the restart, so the clock and the group are not checked; the group number now belongs to other processes.
       await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) - 3_600 })).resolves.toBe(true);
       await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).resolves.toContain('"reason":"previous_boot"');
@@ -1392,11 +1392,11 @@ describe('worker launch acknowledgement', () => {
     const expected = await acceptFixtureAttempt(launchAttempt);
     const currentIdentity = await getProcessStartIdentity(process.pid);
     expect(currentIdentity).toBeTruthy();
-    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('boot-now');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('11111111-1111-4111-8111-111111111111');
     try {
       await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
         kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: currentIdentity,
-        process_group_id: 999_998, boot_id: 'boot-earlier', written_at: new Date().toISOString() }), 'utf8');
+        process_group_id: 999_998, boot_id: '22222222-2222-4222-8222-222222222222', written_at: new Date().toISOString() }), 'utf8');
       await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: Math.floor(Date.now() / 1000) - 3_600 })).resolves.toBe(false);
     } finally {
       bootSpy.mockRestore();

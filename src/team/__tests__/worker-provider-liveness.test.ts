@@ -281,13 +281,14 @@ describe('getWorkerProviderLiveness', () => {
   });
 
   it.runIf(process.platform === 'linux').each([
-    ['the current boot id', 'boot-new'],
+    ['the current boot id', '11111111-1111-4111-8111-111111111111'],
     ['no boot id', undefined],
+    ['a malformed boot id', 'boot-earlier'],
   ])('does not let a forward clock step grant previous-boot cleanup to a launch with %s', async (_name, bootId) => {
     const attempt = await acceptedAttempt();
     const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
     const groupId = await spawnGroupWithLiveChild();
-    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('boot-new');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('11111111-1111-4111-8111-111111111111');
     try {
       // The provider launched now, then the wall clock stepped forward: its start looks pre-boot to the clock check.
       const steppedBootTime = Math.floor(Date.now() / 1000) + 3_600;

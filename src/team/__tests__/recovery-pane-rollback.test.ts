@@ -1599,7 +1599,7 @@ describe('recovery pane rollback evidence', () => {
       ...started,
       pid: process.pid,
       process_start_identity: reusedIdentity,
-      boot_id: 'earlier-boot',
+      boot_id: '22222222-2222-4222-8222-222222222222',
       written_at: new Date((nowBoot.boot_time - 600) * 1000).toISOString(),
       process_group_id: 999_999,
     }));

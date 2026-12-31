@@ -1933,9 +1933,11 @@ export async function terminateWorkerLaunchProvider(
   return false;
 }
 
-/** The boot id the provider start was recorded in; a value that is not a non-empty string counts as absent. */
+const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** The boot id the provider start was recorded in; a value the kernel cannot have written counts as absent, so it proves no restart. */
 function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string | undefined {
-  return typeof record.boot_id === 'string' && record.boot_id.length > 0 ? record.boot_id : undefined;
+  return typeof record.boot_id === 'string' && BOOT_ID.test(record.boot_id) ? record.boot_id : undefined;
 }
 
 /**
