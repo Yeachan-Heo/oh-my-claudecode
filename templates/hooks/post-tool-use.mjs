@@ -347,6 +347,25 @@ function maskInputStrings(toolInput, mask) {
   );
 }
 
+// The requires notice (project-requirements.mjs) of a run that starts through the Skill tool (ralph, autopilot, team). It is shown once
+// per session: the keyword detector records the notice it shows under the same name, and this hook records the one it shows. Without a
+// valid session id the notice is shown and nothing is recorded. Returns '' when there is nothing to show. Never throws.
+async function requirementsSkillNotice(directory, rawSessionId) {
+  try {
+    const { projectRequirementsNotice, noticeShown, recordNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'project-requirements.mjs')).href);
+    const text = projectRequirementsNotice(directory, process.env, process.platform);
+    if (!text) return '';
+    if (typeof rawSessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(rawSessionId)) return text;
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', rawSessionId);
+    const now = Date.now();
+    if (noticeShown(writePath, text, now)) return '';
+    recordNotice(writePath, text, now);
+    return text;
+  } catch {
+    return '';
+  }
+}
+
 async function main() {
   try {
     const input = await readStdin();
@@ -415,6 +434,7 @@ async function main() {
       if (isConsensusPlanningSkillInvocation(skillName, toolInput)) {
         await deactivateRalplanState(directory, sessionId);
       }
+      const requirementsNotice = ['ralph', 'autopilot', 'team'].includes(completingSkill) ? await requirementsSkillNotice(directory, sessionId) : '';
       if (skillName === 'ralph') {
         const now = new Date().toISOString();
         const promptText = secrets.mask(data.prompt || data.message || 'Ralph loop activated via Skill tool');
@@ -428,7 +448,9 @@ async function main() {
           project_path: directory,
         }, sessionId);
       }
-      answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
+      answerHook(requirementsNotice
+        ? { continue: true, systemMessage: requirementsNotice, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `[OMC CHECK] ${requirementsNotice} Tell the user this first, before other work.` } }
+        : { continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
