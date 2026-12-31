@@ -2102,6 +2102,30 @@ async function jevDeliveryGuardAtSessionStart(data) {
   }
 }
 
+/**
+ * Moved project notice (OMC_PROJECT_MOVE=1, scripts/lib/project-move.mjs). The module is loaded only with the switch on. A startup or
+ * resume of the top-level session gets the notice when the project folder was renamed and its memory is still under the old path.
+ * Any failure leaves session start unchanged.
+ */
+async function projectMoveNotice(data, directory) {
+  if (process.env.OMC_PROJECT_MOVE !== '1') return null;
+  if (!['startup', 'resume'].includes(data.source) || !isTopLevelSession(data)) return null;
+  try {
+    const { checkProjectMove } = await import(pathToFileURL(join(__dirname, 'lib', 'project-move.mjs')).href);
+    const move = checkProjectMove({ directory, omcRoot: await resolveOmcStateRoot(directory), env: process.env });
+    if (move === null) return null;
+    const from = cleanHost(move.sources[move.sources.length - 1].path, 500);
+    const earlier = move.sources.length - 1;
+    const fromText = earlier > 0 ? `${from} (and ${earlier} earlier paths)` : from;
+    const left = move.memoryFiles > 0
+      ? `Claude Code files its memory by path, so ${move.memoryFiles} memory files are still under the old path.`
+      : 'The OMC state of the project is still under the old name.';
+    return `OMC: this project moved from ${fromText} to ${cleanHost(move.to.path, 500)}. ${left} To copy them here, run: omc memory relocate. To stop this notice, run: omc memory relocate --dismiss`;
+  } catch {
+    return null;
+  }
+}
+
 // Main
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the context read from state files, notepad and project memory is
 // cleaned only when the switch is on. main() loads the module; with the switch off the text passes unchanged.
@@ -2799,7 +2823,8 @@ async function main() {
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
       const noWorkspaceRemoteKey = remoteKeyNameNoticeAtSessionStart(noWorkspaceSessionId);
-      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired, noWorkspaceRemoteKey?.notice].filter(Boolean).join('\n'));
+      const moveNotice = await projectMoveNotice(data, rawDirectory);
+      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired, noWorkspaceRemoteKey?.notice, moveNotice].filter(Boolean).join('\n'));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
@@ -2894,6 +2919,10 @@ async function main() {
     if (!offRecord) await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
+    if (!leanStart) {
+      const moveNotice = await projectMoveNotice(data, directory);
+      if (moveNotice) userMessages.push(moveNotice);
+    }
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 

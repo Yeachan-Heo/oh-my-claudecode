@@ -342,10 +342,10 @@ function reclaimDeadOwner(path, observed, identity) {
   return 'changed';
 }
 
-// Some file systems (DrvFs, exFAT, some network shares) refuse hard links. There the owner
+// Some file systems (DrvFs, exFAT, some network shares) refuse hard links; libuv reports FAT and exFAT as EISDIR. There the owner
 // file is published by an exclusive open of the final path. EEXIST from that open is the same
 // "held" answer linkSync gives, so callers keep their existing contention handling.
-const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR']);
 
 export function publishOwnerFile(tempPath, path, content) {
   try {

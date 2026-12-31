@@ -134,20 +134,26 @@ function writeChangeLines(dir, entries) {
   atomicWriteFileSync(join(dir, 'changes.jsonl'), entries.map((entry) => `${entry.line}\n`).join(''));
 }
 
-// Rewrites changes.jsonl with `rows` appended. Rows older than 90 days are left to pruneChanges, which runs at most once a
-// day. When the count or the size is over its limit, the oldest rows go first. Lines that are not rows stay where they are.
+// Rewrites changes.jsonl with `rows` appended, held to the limits. Rows older than 90 days are left to pruneChanges, which
+// runs at most once a day.
 function storeChanges(dir, rows) {
-  const entries = readChangeLines(dir).concat(rows.map((row) => ({ line: JSON.stringify(row), row })));
+  writeChangeLines(dir, withinLimits(readChangeLines(dir).concat(rows.map((row) => ({ line: JSON.stringify(row), row })))));
+}
+
+// The entries held to the row count and the byte size limits: the oldest rows go first. Lines that are not rows stay where
+// they are.
+function withinLimits(entries) {
   let count = entries.filter((entry) => entry.row).length;
   let bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(entry.line) + 1, 0);
+  const dropped = new Set();
   for (const entry of entries) {
     if (count <= MAX_ROWS && bytes <= MAX_HISTORY_BYTES) break;
     if (!entry.row) continue;
-    entry.dropped = true;
+    dropped.add(entry);
     count -= 1;
     bytes -= Buffer.byteLength(entry.line) + 1;
   }
-  writeChangeLines(dir, entries.filter((entry) => !entry.dropped));
+  return entries.filter((entry) => !dropped.has(entry));
 }
 
 // The time of the last prune recorded in pruned.json, or null when there is none.
@@ -178,6 +184,36 @@ function pruneUnderLock(dir, now) {
   const kept = withinKeep(entries, now);
   if (kept.length !== entries.length) writeChangeLines(dir, kept);
   atomicWriteFileSync(join(dir, 'pruned.json'), `${JSON.stringify({ at: now })}\n`);
+}
+
+/**
+ * Merges the rows of the history of `oldMemoryDir` into the history of `newMemoryDir`, under the lock of the new history. A
+ * row whose id the new history already has is skipped; the others are sorted with its rows by `at` (at the same time, the
+ * new history's rows come first) and held to the same limits. Lines that are not rows of the new history stay first.
+ * The old history is left as it is. Does nothing when the old history folder is missing. Throws when the lock is busy, so
+ * the caller can report that nothing was merged.
+ */
+export function mergeHistory(oldMemoryDir, newMemoryDir) {
+  const oldDir = historyDirOf(oldMemoryDir);
+  if (!existsSync(oldDir)) return;
+  const dir = historyDirOf(newMemoryDir);
+  mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+  const result = withStateFileLockSync(join(dir, 'index.json'), () => mergeUnderLock(oldDir, dir), true, 50, 2000, 3000, 10000);
+  if (!result.acquired && result.callbackRan !== true) throw new Error(`the memory history of ${newMemoryDir} is busy; nothing was merged`);
+}
+
+// The merge of mergeHistory, run under the lock of the new history `dir`.
+function mergeUnderLock(oldDir, dir) {
+  const current = readChangeLines(dir);
+  const seen = new Set(current.flatMap((entry) => (entry.row ? [entry.row.id] : [])));
+  const incoming = readChangeLines(oldDir).filter((entry) => {
+    if (!entry.row || seen.has(entry.row.id)) return false;
+    seen.add(entry.row.id);
+    return true;
+  });
+  if (incoming.length === 0) return;
+  const rows = [...current, ...incoming].filter((entry) => entry.row).sort((a, b) => Date.parse(a.row.at) - Date.parse(b.row.at));
+  writeChangeLines(dir, withinLimits([...current.filter((entry) => !entry.row), ...rows]));
 }
 
 function isMemoryName(name) {

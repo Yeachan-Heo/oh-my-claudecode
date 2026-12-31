@@ -1374,7 +1374,7 @@ omc memory restore <snapshot>
 - A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
 - Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
 - With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals or fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
-- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over, for example after the project was moved. With `OMC_STATE_DIR` the snapshots live under `$OMC_STATE_DIR/<project identifier>/backups/memory/`, and the identifier changes with the project, so after a move copy the snapshot into `backups/memory/` of the new state folder first, then restore it with `--other-project`. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.
+- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over, for example after the project was moved. With `OMC_STATE_DIR` the snapshots live under `$OMC_STATE_DIR/<project identifier>/backups/memory/`, and the identifier changes with the project, so after a move, `omc memory relocate` copies the snapshots into `backups/memory/` of the new state folder; then restore one of them with `--other-project`. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.
 
 ### `omc memory changes` (`OMC_MEMORY_HISTORY=1`)
 
@@ -1393,6 +1393,23 @@ omc memory changes --clear [--project <dir>]
 - `--clear` deletes all recorded changes of this project at once, also with the switch off. Other projects keep theirs.
 - Where the project settings or the switch of Claude Code keep the memory elsewhere (`autoMemoryDirectory`, `autoMemoryEnabled`), nothing is recorded for the project.
 - Recorded text, also text you deleted on purpose, stays on this computer. Changes older than 90 days are never listed or undone; with `OMC_MEMORY_HISTORY=1` the next Claude Code event in this project removes them from disk, at most once a day. `--clear` removes all recorded changes of the project at once, the ones younger than 90 days too.
+
+### `omc memory relocate`
+
+```bash
+omc memory relocate [--dry-run] [--project <dir>]
+omc memory relocate --from <old path> [--dry-run] [--project <dir>]
+omc memory relocate --dismiss [--project <dir>]
+```
+
+- Copies the memory of this project from the path it had before a rename or move: Claude Code's memory files (top-level `*.md`), the OMC project memory, the notepad, wiki pages, plans, backups, the events database, and the automatic memory store (with its consent). Earlier conversations are not copied; `claude --resume <id>` finds them from any folder.
+- Without `--from`, OMC uses the old paths it noticed; it notices a move only with `OMC_PROJECT_MOVE=1`. `--from <old path>` names the old path by hand and works without the switch. It refuses an old path that still exists as a folder of its own (a copy, not a move).
+- Nothing is overwritten and nothing is removed from the old place. A file that is in both places keeps the current text; `MEMORY.md` gets the lines of the old file that the new one lacks, added at its end. A file that differs is kept and its old path is printed. A `MEMORY.md` that is a symbolic link is never replaced: it is kept and its old path is printed. Symbolic links in the old place are not copied; each one is named. The events database is copied only when the new state has none; when the new state has one, that database is kept and the old one is named. A copy goes through a temporary file and is published only where nothing exists yet, so an existing file is never overwritten.
+- Several old paths are used newest first, so the newest copy of a file wins.
+- `--dry-run` prints the same decisions and writes nothing: no files, no move record, no history and no consent. `--dismiss` stops the offer for that move in both directions. It works on a move that OMC has already noticed, with or without `OMC_PROJECT_MOVE=1`; when there is no such move it writes nothing and exits 1, and with the switch unset it says so. With `--from`, an old path with no memory under it exits 1 and settles nothing; only the named old path is settled, and any other noticed path stays in the offer.
+- With `OMC_MEMORY_HISTORY=1` the copies and merges of Claude Code's memory files are recorded as one change per old path, so `omc memory changes --undo <id>` takes them back; the old history is merged into the new one.
+- Run state, logs and indexes under the old OMC state path are not copied; the command names that path.
+- Open sessions read the copied memory after `/clear` or a restart.
 
 ### `omc session stuck`
 

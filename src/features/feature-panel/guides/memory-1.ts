@@ -9,7 +9,7 @@ export const guide: GuideFile = {
       youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
     },
     'memory-copies': {
-      does: 'You can keep dated copies of your project notes, sync them with your other computers through git, send them to Obsidian, Notion or gbrain, or put them on one HTML page. A fifth choice records changes in Claude Code\'s own memory, so you can undo one; it does not copy your notes.',
+      does: 'You can keep dated copies of your notes, sync them through git, send them to Obsidian, Notion or gbrain, or make one HTML page. A fifth choice records changes in Claude Code\'s own memory, so you can undo one. A sixth offers to copy memory left under a renamed folder\'s old path.',
       when: 'You work on the same project on a laptop and a desktop, and each of them has different notes.',
       after: 'Nothing is on until you choose. Git sync and Notion send notes out of this computer; gbrain or a synced Obsidian vault may too. The rest stays here; the record of changes also keeps text you deleted. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only on command.',
       youNeed: 'For dated copies and the record of memory changes, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
@@ -234,6 +234,15 @@ export const guide: GuideFile = {
       after: 'What Claude saves or asks goes to the server in OMC_HINDSIGHT_URL; without that address every call fails. The address must start with https, unless the server runs on your own computer. Nothing is saved or searched unless Claude uses a tool. The tools appear after you restart Claude Code.',
       with: [
         { feature: 'recall-search', why: 'Searches OMC\'s own notes and past sessions, not Hindsight.' },
+      ],
+    },
+    'project-move': {
+      does: 'Renaming a project folder makes Claude Code start with an empty memory. OMC notices the new path and tells you the one command that brings the old memory over.',
+      when: 'You renamed shop to shop-api, and Claude no longer knows how the tests are run.',
+      example: 'omc memory relocate --dry-run shows what would be copied, and omc memory relocate copies it.',
+      after: 'Nothing is copied until you run the command, nothing is overwritten, and the old files stay. A copy of a project whose original still exists is left alone. A folder without git that moved to another disk needs --from with the old path. Needs the OMC plugin.',
+      with: [
+        { feature: 'memory-backup', why: 'Dated copies help when a folder was deleted, not moved.' },
       ],
     },
   },
