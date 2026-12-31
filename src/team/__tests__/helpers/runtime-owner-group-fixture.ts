@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
   mkdirSync,
@@ -20,7 +21,8 @@ import {
   isValidProcessStartIdentity,
 } from '../../team-owner-epoch.js';
 
-export const INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
+// Hooks are found by this ID among all processes, so test files that run at the same time must not share it.
+export const INSTANCE_ID: string = randomUUID();
 export const TEAM = 'owner-group-recovery-team';
 
 export function installOwnerGroupEnvironmentHooks(): void {

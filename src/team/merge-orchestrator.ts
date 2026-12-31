@@ -2290,12 +2290,11 @@ export async function startMergeOrchestrator(
       return published ? { unproven: true } : {};
     }
     if (isAncestor(evidence.originalSha, workerSha)) {
-      const plain = workerOnlyPlainCommits(evidence.originalSha, workerSha, wtPath);
+      const plain = baseBelowPlainCommits(evidence, workerSha, leaderSha, wtPath);
       // Without a worker reflog, a worker moved onto a leader that published this tip and withdrew it looks plain too.
-      if (plain && readReflog(wtPath)?.length === 0
+      if (plain?.base && readReflog(wtPath)?.length === 0
         && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath)) return { unproven: true };
-      if (plain) return { base: evidence.baseSha };
-      if (plain === false) return { unproven: true };
+      if (plain) return plain;
     }
     // A rewritten worker needs the HEAD reflog rewrite proof instead of inherited ancestry.
     const resolved = resolveRewrittenBase(
@@ -2318,14 +2317,18 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Whether every entry after originalSha in the worker HEAD reflog is a commit or amendment made on this branch. A rebase
-   * that was aborted changed nothing. Undefined when the reflog cannot reach originalSha or shows another rebase, so the
-   * normal rewrite proof decides. Entries that Git expired can have been resets, so a gap is no proof either.
+   * The base of a worker that, by its HEAD reflog, only committed or amended since originalSha. A rebase that was aborted
+   * changed nothing. A reset, checkout or fast-forward to a commit the leader still has discards what came before, so that
+   * commit is the base if only commits follow. Any other move is unproven. Undefined when the reflog cannot reach originalSha
+   * or shows another rebase, so the normal rewrite proof decides. Entries that Git expired can have been resets, so a gap is
+   * no proof either.
    */
-  function workerOnlyPlainCommits(originalSha: string, workerSha: string, wtPath: string): boolean | undefined {
+  function baseBelowPlainCommits(
+    { baseSha, originalSha }: RetiredBaseEvidence, workerSha: string, leaderSha: string, wtPath: string,
+  ): { base?: string; unproven?: true } | undefined {
     const entries = readReflog(wtPath);
-    if (!entries) return false;
-    if (entries.length === 0) return true;
+    if (!entries) return { unproven: true };
+    if (entries.length === 0) return { base: baseSha };
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
     // The entry that made originalSha can have expired. The first one left then already moved the worker away from it.
@@ -2344,20 +2347,24 @@ export async function startMergeOrchestrator(
       else if (phase === 'finish') start = undefined;
       rest.push(entry);
     }
-    const others = rest.filter((entry) => !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message));
-    if (others.length === 0) {
-      let cursor = originalSha;
-      for (const entry of since) {
-        if (isNoOpReflogEntry(entry)) continue;
-        if (entry.oldSha !== cursor) return false;
+    const isPlain = (entry: HeadReflogEntry): boolean => /^commit(?::| \((?:initial|amend)\):)/.test(entry.message);
+    const reachesWorker = (from: string, made: HeadReflogEntry[]): boolean => {
+      let cursor = from;
+      for (const entry of made) {
+        if (!isPlain(entry) || entry.oldSha !== cursor) return false;
         cursor = entry.newSha;
       }
       return cursor === workerSha;
-    }
-    return others.every((entry) => /: (?:Fast-forward|updating HEAD)$/.test(entry.message)
-      || !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))
-      ? undefined
-      : false;
+    };
+    const others = rest.filter((entry) => !isPlain(entry));
+    if (others.length === 0) return reachesWorker(originalSha, rest) ? { base: baseSha } : { unproven: true };
+    if (others.every((entry) => !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))) return undefined;
+    const lastMove = others[others.length - 1]!;
+    const landed = lastMove.newSha;
+    // Amending the leader's own commit would leave it out of the worker's history.
+    return reachesWorker(landed, rest.slice(rest.indexOf(lastMove) + 1)) && isAncestor(landed, leaderSha) && isAncestor(landed, workerSha)
+      ? { base: landed }
+      : { unproven: true };
   }
 
   /** True when a merge on the worker branch brought in commits the leader no longer contains. */

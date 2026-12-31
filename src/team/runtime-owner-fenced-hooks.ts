@@ -85,6 +85,7 @@ type HookClassification =
   | { status: 'hook'; member: OwnerGroupMember }
   | { status: 'skip' }
   | { status: 'exited' }
+  /** `blocking`: Git still waits for it, so nothing is ended while it runs. */
   | { status: 'inconclusive'; blocking?: boolean };
 
 type ProcRead =
@@ -145,15 +146,29 @@ const GIT_HOOK_NAMES: ReadonlySet<string> = new Set([
   'sendemail-validate', 'fsmonitor-watchman', 'post-index-change',
 ]);
 
+/** Agents that Git, or a program it runs, starts and leaves running. They serve every repository of the user and move no refs. */
+const AGENT_NAMES: ReadonlySet<string> = new Set([
+  'gpg-agent', 'scdaemon', 'dirmngr', 'keyboxd', 'ssh-agent', 'watchman', 'git-credential-cache--daemon',
+]);
+const GIT_AGENT_COMMANDS: ReadonlySet<string> = new Set(['credential-cache--daemon', 'fsmonitor--daemon']);
+
+function isAgent(command: string[]): boolean {
+  const name = basename(command[0] ?? '');
+  // A shared SSH connection renames itself to `ssh: <socket> [mux]`.
+  return AGENT_NAMES.has(name) || (name === 'git' && GIT_AGENT_COMMANDS.has(command[1] ?? '')) || /^ssh: .*\[mux\]/.test(command[0] ?? '');
+}
+
 /**
- * A process that works outside the team paths. It is a hook of the owner only if it has the owner's marker, Git started it, and
- * it runs a hook file. Git also starts agents that outlive it, such as gpg-agent, with the same environment: they serve every
- * repository of the user and must neither block cleanup nor be ended.
+ * A process that works outside the team paths. It belongs to a hook of the owner only if it has the owner's marker and Git
+ * started it. Agents that Git starts have the same environment and must neither block cleanup nor be ended, so known ones are
+ * skipped. A process that runs a hook file is a hook. Any other one can be a helper that a hook became with `exec`, which can still
+ * move refs, or an agent that is not known here: it is not ended, but cleanup waits for it.
  */
 function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | 'skip' | 'exited' | 'inconclusive' | 'blocking' {
   const environment = readLinuxHookEnvironment(pid);
   if (environment.kind === 'gone') return 'exited';
-  if (environment.kind !== 'ok') return 'skip';
+  // A denied one, such as that of an agent that hides its memory, ties nothing to the team. A failed read proves nothing.
+  if (environment.kind !== 'ok') return environment.kind === 'denied' ? 'skip' : 'inconclusive';
   const entries = environment.value.split('\0');
   if (!entries.includes(marker) || !entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return 'skip';
   let command: string;
@@ -162,19 +177,17 @@ function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | '
   } catch (error) {
     return procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive';
   }
-  if (command.split('\0').some((argument) => GIT_HOOK_NAMES.has(basename(argument)))) return 'hook';
-  // A foreground hook can replace itself with a helper that leaves the team paths and session while keeping
-  // the marker and GIT_PREFIX. While Git is still waiting for that replaced hook (its parent is the Git
-  // process), the helper can still update refs: keep it inconclusive instead of skipping it like an agent.
-  if (ppid <= 1) return 'skip';
-  let parentCommand: string;
+  const words = command.split('\0');
+  if (isAgent(words)) return 'skip';
+  if (words.some((argument) => GIT_HOOK_NAMES.has(basename(argument)))) return 'hook';
+  if (ppid <= 1) return 'inconclusive';
   try {
-    parentCommand = readFileSync(`/proc/${ppid}/cmdline`, 'utf8');
+    const parent = basename(readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0')[0] ?? '');
+    // Git waits for a hook that replaced itself with this helper. Ending Git now would leave the helper behind.
+    return parent === 'git' || parent.startsWith('git-') ? 'blocking' : 'inconclusive';
   } catch {
-    return 'blocking';
+    return 'inconclusive';
   }
-  const parentName = basename(parentCommand.split('\0')[0] ?? '');
-  return parentName === 'git' || parentName.startsWith('git-') ? 'blocking' : 'skip';
 }
 
 /**

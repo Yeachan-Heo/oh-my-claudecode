@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,7 +12,8 @@ import { absPath, TeamPaths } from '../state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, publishOwnerEpoch } from '../team-owner-epoch.js';
 import { readRevisionedTeamConfig } from '../monitor.js';
 
-const INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
+// Hooks are found by this ID among all processes, so test files that run at the same time must not share it.
+const INSTANCE_ID: string = randomUUID();
 const TEAM = 'shutdown-group-team';
 
 let previousHome: string | undefined;

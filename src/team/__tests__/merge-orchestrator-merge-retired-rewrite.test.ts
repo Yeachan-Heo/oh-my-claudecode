@@ -631,35 +631,6 @@ describe('retired merge base rewritten by the worker', () => {
     expect(isAncestor(originalSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(!moved);
   }, 30_000);
 
-  it('merges a worker fast-forwarded to a current leader tip after its retired merge tip was integrated', async () => {
-    const teamName = `merge-retired-ff-integrated-${randomUUID().slice(0, 12)}`;
-    const { repoRoot, worker } = await startRestartFixture(teamName);
-    const base = fixture.getBranchSha(fixture.leaderBranch);
-    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
-    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
-    git(repoRoot, 'add', 'leader.txt');
-    git(repoRoot, 'commit', '-qm', 'leader advance');
-    const ontoSha = fixture.getBranchSha(fixture.leaderBranch);
-    git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'integrate worker', worker.branch);
-    writeFileSync(join(repoRoot, 'after.txt'), 'after\n');
-    git(repoRoot, 'add', 'after.txt');
-    git(repoRoot, 'commit', '-qm', 'leader after integration');
-    git(worker.worktreePath, 'merge', '-q', '--ff-only', fixture.leaderBranch);
-    const newerWorkerSha = await fixture.commitFile(worker.name, 'newer.txt', 'newer\n');
-    const instanceId = randomUUID();
-    writeRetiredState({
-      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch, workerName: worker.name,
-      evidence: { baseSha: base, originalSha, ontoSha, kind: 'merge' },
-    });
-    const handle = await startHandle(repoRoot, teamName, instanceId);
-    await handle.registerWorker(worker.name);
-    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
-    const drained = await handle.drainAndStop();
-    active = undefined;
-    expect(drained.unmerged).toEqual([]);
-    expect(isAncestor(newerWorkerSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(true);
-  }, 30_000);
-
   it('merges a worker that ran reset --hard HEAD before committing after a retired merge', async () => {
     const teamName = `merge-retired-noop-${randomUUID().slice(0, 12)}`;
     const { repoRoot, worker } = await startRestartFixture(teamName);
@@ -686,4 +657,61 @@ describe('retired merge base rewritten by the worker', () => {
     expect(isAncestor(newerWorkerSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(true);
   }, 30_000);
 
+  /** The leader has the worker tip of the retired merge and a newer commit. The worker ran `move` and committed again. */
+  async function moveAfterPublication(name: string, move: string[]) {
+    const teamName = `merge-retired-${name}-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, worker } = await startRestartFixture(teamName);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    git(repoRoot, 'merge', '-q', '--ff-only', worker.branch);
+    const commitInLeader = (file: string, text: string): void => {
+      writeFileSync(join(repoRoot, file), text);
+      git(repoRoot, 'add', file);
+      git(repoRoot, 'commit', '-qm', `leader ${file}`);
+    };
+    commitInLeader('leader.txt', 'leader\n');
+    git(worker.worktreePath, ...move.map((word) => (word === 'LEADER' ? fixture.leaderBranch : word)));
+    const later = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    const instanceId = randomUUID();
+    writeRetiredState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch, workerName: worker.name,
+      evidence: { baseSha: base, originalSha, ontoSha: base, kind: 'merge' },
+    });
+    const start = async (): Promise<OrchestratorHandle> => {
+      const handle = await startHandle(repoRoot, teamName, instanceId);
+      await handle.registerWorker(worker.name);
+      await handle.pollOnce();
+      return handle;
+    };
+    return { repoRoot, base, originalSha, later, commitInLeader, start };
+  }
+
+  it.each([
+    ['fast-forwarded', ['merge', '-q', '--ff-only', 'LEADER']],
+    ['reset', ['reset', '-q', '--hard', 'LEADER']],
+  ])('merges new work of a worker that was %s to the newer leader after its retired merge was integrated', async (name, move) => {
+    const { later, start } = await moveAfterPublication(name, move);
+    const handle = await start();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestor(later, fixture.getBranchSha(fixture.leaderBranch))).toBe(true);
+  }, 30_000);
+
+  it.each([
+    ['fast-forwarded', ['merge', '-q', '--ff-only', 'LEADER']],
+    ['rebased in place', ['rebase', '-q', '--exec', 'true', 'HEAD~1']],
+  ])('does not bring back an integrated merge that the leader withdrew after the worker was %s', async (name, move) => {
+    const { repoRoot, base, originalSha, commitInLeader, start } = await moveAfterPublication(`withdrawn-${name.replaceAll(' ', '-')}`, move);
+    // The new work conflicts, so only its base is settled.
+    commitInLeader('later.txt', 'leader version\n');
+    const handle = await start();
+    git(repoRoot, 'reset', '-q', '--hard', base);
+    expireUnreachableLeaderReflog(repoRoot, fixture.leaderBranch);
+    git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', 'HEAD');
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    await handle.drainAndStop();
+    active = undefined;
+    expect(isAncestor(originalSha, fixture.getBranchSha(fixture.leaderBranch))).toBe(false);
+  }, 30_000);
 });

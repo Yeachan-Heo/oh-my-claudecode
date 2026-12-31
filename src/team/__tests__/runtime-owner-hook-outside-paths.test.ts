@@ -1,5 +1,6 @@
 // A Git hook can leave the owner's session and the team's directories and still move refs. It keeps the owner's marker, so it
-// must fence cleanup. Agents that Git starts, such as gpg-agent, look the same except for their command, and must not.
+// must fence cleanup, also when it runs another program by now. Agents that Git starts, such as gpg-agent, look the same except for
+// their command, and must not.
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -85,7 +86,10 @@ describe.skipIf(process.platform !== 'linux')('owner Git hooks outside the team 
     await terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 5_000, roots, instance);
     const stat = readLinuxProcStat(pid);
     expect(stat === null || stat.state === 'Z' || stat.state === 'X' || stat.exiting).toBe(true);
-    expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe('stopped');
+    // The hook's last `sleep 1` can outlive it for a moment, and it counts as a helper until then.
+    await expect.poll(
+      () => inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status, { timeout: 5_000 },
+    ).toBe('stopped');
   }, 20_000);
 
   it('keeps a foreground hook helper that execs outside the team paths inconclusive', async () => {
@@ -147,20 +151,25 @@ while True:
     }
   }, 20_000);
 
-  it('does not block on or end an agent that a hook started outside the team paths', async () => {
+  it.each([
+    ['does not block on or end an agent', 'gpg-agent', 'stopped'],
+    ['waits for a helper that a hook became, without ending it,', 'helper', 'unknown'],
+  ])('%s outside the team paths', async (_name, command, status) => {
     const { root, pid } = await runHook((outside, pidFile) => [
       '#!/bin/sh',
       `cd '${outside}'`,
-      `setsid sh -c 'echo $$ > "${pidFile}"; exec sleep 60' </dev/null >/dev/null 2>&1 &`,
+      `cp "$(command -v sleep)" ./${command}`,
+      `setsid sh -c 'echo $$ > "${pidFile}"; exec ./${command} 60' </dev/null >/dev/null 2>&1 &`,
       '',
     ].join('\n'));
+    await expect.poll(() => readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0]).toBe(`./${command}`);
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
     expect(environment).toContain(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=outside-instance`);
     expect(environment.some((entry) => entry.startsWith('GIT_PREFIX='))).toBe(true);
     const [ownerPid, started, strictStarted, roots, instance] = owner(root);
 
-    expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe('stopped');
-    await terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 5_000, roots, instance);
+    expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe(status);
+    await terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 1_000, roots, instance);
     expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
   }, 20_000);
 });
