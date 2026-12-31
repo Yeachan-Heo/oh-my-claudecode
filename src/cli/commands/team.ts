@@ -19,7 +19,7 @@ import type { CliAgentType } from '../../team/model-contract.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { isatty } from 'node:tty';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
@@ -747,12 +747,15 @@ const TEAM_API_TEXT_FIELDS: Partial<Record<TeamApiOperation, readonly string[]>>
   'transition-task-status': ['result', 'error'],
 };
 
-function readTeamApiStdin(): string {
-  // isatty(0) checks the descriptor without creating process.stdin: that would make a pipe non-blocking, and a late write would then fail with EAGAIN.
+async function readTeamApiStdin(): Promise<string> {
   if (isatty(0)) {
     throw new Error('standard input is a terminal; pass the text through a here-document');
   }
-  return readFileSync(0, 'utf8');
+  // Not readFileSync(0): any module that imports node:process creates process.stdin, which makes a pipe non-blocking, and
+  // reading it before the writer is done then fails with EAGAIN.
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function parseTeamApiInputJson(raw: string): Record<string, unknown> {
@@ -767,11 +770,11 @@ function parseTeamApiInputJson(raw: string): Record<string, unknown> {
   }
 }
 
-function parseTeamApiArgs(args: string[]): {
+async function parseTeamApiArgs(args: string[]): Promise<{
   operation: TeamApiOperation;
   input: Record<string, unknown>;
   json: boolean;
-} {
+}> {
   const operation = resolveTeamApiOperation(args[0] || '');
   if (!operation) {
     throw new Error(`Usage: omc team api <operation> [--input <json>|--input -] [--text-stdin <field>] [--json]\nSupported operations: ${TEAM_API_OPERATIONS.join(', ')}`);
@@ -824,10 +827,10 @@ function parseTeamApiArgs(args: string[]): {
   }
   // Standard input is read after the arguments are checked, so a bad argument never reaches a write.
   if (stdinSource?.kind === 'json') {
-    input = parseTeamApiInputJson(readTeamApiStdin());
+    input = parseTeamApiInputJson(await readTeamApiStdin());
   } else if (stdinSource?.kind === 'text') {
     const field = stdinSource.field;
-    const text = readTeamApiStdin().replace(/\r?\n$/, '');
+    const text = (await readTeamApiStdin()).replace(/\r?\n$/, '');
     if (text === '') throw new Error('--text-stdin: standard input is empty');
     if (Object.hasOwn(input, field)) throw new Error(`${field} is given twice: in --input and on standard input`);
     input[field] = text;
@@ -1199,9 +1202,9 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
     timestamp: new Date().toISOString(),
   };
 
-  let parsedApi: ReturnType<typeof parseTeamApiArgs>;
+  let parsedApi: Awaited<ReturnType<typeof parseTeamApiArgs>>;
   try {
-    parsedApi = parseTeamApiArgs(args);
+    parsedApi = await parseTeamApiArgs(args);
   } catch (error) {
     if (wantsJson) {
       console.log(JSON.stringify({

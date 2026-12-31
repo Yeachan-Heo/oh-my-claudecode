@@ -21,17 +21,14 @@ const MULTI_RUN_TEST_TIMEOUT_MS = 3 * CLI_TIMEOUT_MS + 30_000;
 // The late-input test writes standard input this long after the command has started reading it.
 const LATE_STDIN_DELAY_MS = 300;
 const STDIN_READ_MARKER = 'omc-test: standard input read started';
-// Preloaded after tsx (--import). It wraps fs.readFileSync and, when fd 0 is read, writes STDIN_READ_MARKER to stderr before the
-// original read blocks. syncBuiltinESMExports makes the named import in team.ts see the wrapper.
+// Preloaded after tsx (--import). It writes STDIN_READ_MARKER to stderr when the command starts reading process.stdin. Creating
+// process.stdin here also makes the pipe non-blocking, as an import of node:process does.
 const STDIN_READ_MARKER_SOURCE = `
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
-const readFileSync = fs.readFileSync;
-fs.readFileSync = (file, ...rest) => {
-  if (file === 0) process.stderr.write(${JSON.stringify(`${STDIN_READ_MARKER}\n`)});
-  return readFileSync(file, ...rest);
+const iterate = process.stdin[Symbol.asyncIterator];
+process.stdin[Symbol.asyncIterator] = function () {
+  process.stderr.write(${JSON.stringify(`${STDIN_READ_MARKER}\n`)});
+  return iterate.call(this);
 };
-syncBuiltinESMExports();
 `;
 const STDIN_READ_MARKER_LOADER = `data:text/javascript,${encodeURIComponent(STDIN_READ_MARKER_SOURCE)}`;
 // Preloaded after tsx (--import). It makes fd 0 report as a terminal; every other descriptor still goes to the original tty.isatty.
