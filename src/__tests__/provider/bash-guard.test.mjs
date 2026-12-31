@@ -901,6 +901,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
         `echo x && ${json}`,
         text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT trailing'),
         text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT '),
+        text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT'),
+        json.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT'),
         `${prefix} team api send-message --input - --json <<'OMC_TEXT'\n{ "team_name": "fix-tmux", "body": "Do not kill the worker" }\nOMC_TEXT`,
       ]) expect(denied(respond(command)), command).toBe(true);
     }
